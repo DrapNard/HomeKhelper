@@ -1,0 +1,23 @@
+[package]
+name = "homekhelperd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+homekhelper-api = { path = "../homekhelper-api" }
+homekhelper-config = { path = "../homekhelper-config" }
+homekhelper-core = { path = "../homekhelper-core" }
+homekhelper-state = { path = "../homekhelper-state" }
+homekhelper-module-system = { path = "../../modules/system" }
+homekhelper-module-apps = { path = "../../modules/apps" }
+homekhelper-module-notifications = { path = "../../modules/notifications" }
+homekhelper-module-audit = { path = "../../modules/audit" }
+homekhelper-module-shares = { path = "../../modules/shares" }
+homekhelper-module-tailnet-policy = { path = "../../modules/tailnet-policy" }

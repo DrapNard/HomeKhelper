@@ -1,0 +1,93 @@
+# Roadmap
+
+The roadmap is intentionally staged to avoid rebuilding an entire NAS
+ecosystem before the architecture is proven.
+
+## Phase 0 --- Foundation
+
+-   Rust workspace
+-   `homekhelperd`
+-   configuration system
+-   SQLite state
+-   event bus
+-   service registry
+-   scheduler
+-   structured logging
+-   platform detection
+-   basic Linux backend
+-   basic macOS backend
+-   initial API
+-   initial CLI
+
+## Phase 1 --- Security and plugins
+
+-   local authentication
+-   sessions and RBAC
+-   SecretStore abstraction
+-   macOS Keychain backend
+-   Linux encrypted vault
+-   Linux TPM2 integration
+-   capability manager
+-   compile-time module model
+-   native plugin model
+-   WASM backend runtime
+-   plugin manifests
+-   signing/provenance
+
+## Phase 2 --- Snapshot-safe system
+
+-   Btrfs SnapshotFS backend
+-   APFS SnapshotFS backend
+-   generation format
+-   `corec`
+-   generation activation
+-   health checks
+-   rollback
+-   configuration migrations
+
+## Phase 3 --- Extensible UI
+
+-   web shell
+-   plugin UI WASM runtime
+-   UI SDK
+-   plugin pages
+-   widgets
+-   settings contributions
+-   typed frontend/backend RPC
+
+## Phase 4 --- Home-server essentials
+
+-   storage module
+-   file manager
+-   network module
+-   monitoring
+-   notifications
+-   application abstraction
+-   Docker/Podman plugin
+-   application store
+-   SMB/NFS plugins
+-   backup framework
+
+## Phase 5 --- Advanced server features
+
+-   RAID/storage plugins
+-   ZFS plugin where supported
+-   cloud backup providers
+-   synchronization
+-   remote access
+-   Linux virtualization
+-   macOS virtualization
+-   UPS integration
+-   richer device management
+
+## Later possibilities
+
+-   cluster support
+-   distributed storage integrations
+-   GPU resource management
+-   local AI integrations
+-   remote builders
+-   reproducible public generation infrastructure
+
+No phase is a release promise. Priorities should follow architecture
+maturity and real-world testing.

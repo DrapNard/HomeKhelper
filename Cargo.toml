@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/homekhelper-core",
+  "crates/homekhelper-daemon",
+  "crates/homekhelper-api",
+  "crates/homekhelper-events",
+  "crates/homekhelper-auth",
+  "crates/homekhelper-config",
+  "crates/homekhelper-state",
+  "crates/homekhelper-capabilities",
+  "crates/homekhelper-plugin-api",
+  "crates/homekhelper-platform",
+  "crates/homekhelper-sdk",
+  "crates/homekhelper-secrets",
+  "crates/homekhelper-snapshotfs",
+  "modules/system",
+  "modules/apps",
+  "modules/notifications",
+  "modules/audit",
+  "modules/shares",
+  "modules/tailnet-policy",
+  "tools/homectl",
+  "tools/corec",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+rust-version = "1.97"
+authors = ["HomeKhelper contributors"]
+repository = "https://github.com/HomeKhelper/HomeKhelper"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "net", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = 3

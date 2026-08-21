@@ -1,0 +1,83 @@
+# Authentication and SSO
+
+HomeKhelper includes a small identity layer but should not embed a large
+identity platform as a mandatory daemon dependency.
+
+## Built-in authentication
+
+The built-in identity layer should support:
+
+-   local accounts;
+-   secure password authentication;
+-   sessions;
+-   API tokens;
+-   role-based authorization;
+-   WebAuthn/passkeys when implemented;
+-   recovery mechanisms.
+
+## External SSO
+
+HomeKhelper should support standards-based identity providers, with OIDC
+as the primary integration target.
+
+The architecture should permit support for:
+
+-   OpenID Connect;
+-   OAuth 2.0 where appropriate;
+-   SAML through an optional integration if required;
+-   external identity platforms such as Authentik, Keycloak, Kanidm,
+    Zitadel, Authelia, or any compatible generic OIDC provider.
+
+HomeKhelper must not require one specific SSO product.
+
+## Authentik
+
+Authentik is a recommended optional integration, not part of the
+mandatory core.
+
+A future HomeKhelper application/plugin may automate deployment and
+configuration of Authentik for users who want a local full-featured
+identity provider.
+
+## Bootstrap
+
+Initial setup should remain simple:
+
+``` text
+Authentication
+
+● HomeKhelper account
+○ Connect existing SSO
+```
+
+SSO setup should be guided through the web interface and secrets must be
+sent directly to the SecretStore.
+
+## Authorization
+
+Authentication answers **who the user is**.
+
+HomeKhelper authorization answers **what the user may do**.
+
+Plugins register permissions/resources with the HomeKhelper
+authorization layer rather than implementing unrelated authorization
+systems themselves.
+
+## Multi-user authorization
+
+HomeKhelper is multi-user by design.
+
+Administrators can grant users and groups access to specific:
+
+- applications;
+- files and folders;
+- shares;
+- plugins;
+- dashboard widgets;
+- navigation tabs;
+- system resources;
+- actions.
+
+Each user's dashboard and navigation may differ, but every permission is enforced by the backend rather than only hidden in the UI.
+
+See [Multi-User Model](../architecture/multi-user.md).

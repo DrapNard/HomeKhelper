@@ -1,0 +1,17 @@
+[package]
+name = "homekhelper-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+homekhelper-auth = { path = "../homekhelper-auth" }
+homekhelper-events = { path = "../homekhelper-events" }
+homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
+homekhelper-platform = { path = "../homekhelper-platform" }
+homekhelper-state = { path = "../homekhelper-state" }

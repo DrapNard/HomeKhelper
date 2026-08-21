@@ -1,0 +1,112 @@
+# Plugin Model
+
+HomeKhelper deliberately supports multiple extension levels.
+
+## Tier 0 --- Compile-time Rust modules
+
+These modules are compiled directly into the daemon by `corec`.
+
+Use them when a feature requires:
+
+-   maximum performance;
+-   deep system integration;
+-   low-overhead calls;
+-   privileged access;
+-   strong compile-time type integration.
+
+Examples may include core storage primitives or platform-specific
+low-level integrations.
+
+A compile-time module change creates a new HomeKhelper generation.
+
+## Tier 1 --- Trusted native plugins
+
+Native plugins are dynamically installable system extensions.
+
+They are intended for functionality that needs native operating-system
+access but does not need to be permanently compiled into the daemon.
+
+A native plugin must use a deliberately stable, versioned plugin
+boundary. HomeKhelper must not assume that Rust's internal ABI is stable
+across compiler releases.
+
+The SDK may expose ergonomic Rust traits while translating them at the
+binary boundary to ABI-safe structures or IPC.
+
+Native plugins are high-trust code. Installation must clearly
+communicate their privilege level.
+
+## Tier 2 --- Sandboxed WASM plugins
+
+WASM plugins are the preferred format for community extensions that do
+not require unrestricted native control.
+
+Possible uses include:
+
+-   notification providers;
+-   webhooks;
+-   DDNS providers;
+-   cloud APIs;
+-   backup providers;
+-   metadata integrations;
+-   automation;
+-   monitoring integrations.
+
+WASM plugins receive host functions according to granted capabilities.
+
+## Frontend rule
+
+Regardless of backend tier, plugin-provided web interfaces use the
+HomeKhelper WASM UI mechanism.
+
+``` text
+Backend
+├── Compile-time Rust ─┐
+├── Native plugin ─────┼──► frontend.wasm
+└── WASM plugin ───────┘
+```
+
+## Lifecycle
+
+A plugin has a lifecycle conceptually equivalent to:
+
+``` text
+discovered
+  ↓
+validated
+  ↓
+initialized
+  ↓
+started
+  ↓
+healthy
+  ↓
+stopped
+```
+
+Failure during initialization must not leave the system in a partially
+configured state.
+
+## Dependencies
+
+Plugins may depend on:
+
+-   a minimum HomeKhelper API version;
+-   another plugin interface;
+-   a platform;
+-   a platform feature;
+-   a capability;
+-   an application runtime.
+
+Dependency solving is performed automatically.
+
+## Trust levels
+
+The UI should distinguish at least:
+
+-   Official / verified;
+-   Community signed;
+-   Unsigned.
+
+Unsigned native plugins should be rejected by default in normal security
+mode.

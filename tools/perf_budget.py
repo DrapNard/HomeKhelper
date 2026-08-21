@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Lightweight smoke budget for the HomeKhelper daemon.
+
+Uses only the Python standard library so CI does not need benchmark tooling.
+Linux RSS is read directly from /proc. Startup is measured until /api/v1/health
+answers successfully.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+TARGET_RSS_MIB = 50.0
+TARGET_STARTUP_MS = 500.0
+# Hard CI limits leave headroom for noisy shared runners while still catching
+# serious regressions. Targets are reported independently and stay stricter.
+HARD_RSS_MIB = 64.0
+HARD_STARTUP_MS = 1500.0
+
+
+def current_rss_mib(pid: int) -> float | None:
+    status = Path(f"/proc/{pid}/status")
+    if not status.exists():
+        return None
+    for line in status.read_text().splitlines():
+        if line.startswith("VmRSS:"):
+            kib = int(line.split()[1])
+            return kib / 1024.0
+    return None
+
+
+def wait_for_health(timeout: float) -> float:
+    started = time.perf_counter()
+    deadline = started + timeout
+    while time.perf_counter() < deadline:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:9080/api/v1/health", timeout=0.1) as response:
+                if response.status == 200:
+                    return (time.perf_counter() - started) * 1000.0
+        except Exception:
+            time.sleep(0.01)
+    raise RuntimeError("daemon did not become healthy before timeout")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", default="target/release/homekhelperd")
+    parser.add_argument("--enforce", action="store_true")
+    args = parser.parse_args()
+
+    binary = Path(args.binary).resolve()
+    if not binary.exists():
+        raise SystemExit(f"missing daemon binary: {binary}")
+
+    with tempfile.TemporaryDirectory(prefix="homekhelper-perf-") as workdir:
+        proc = subprocess.Popen(
+            [str(binary)],
+            cwd=workdir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "RUST_BACKTRACE": "0"},
+        )
+        try:
+            startup_ms = wait_for_health(5.0)
+            # Give allocator/runtime startup temporaries time to settle.
+            time.sleep(0.5)
+            rss_mib = current_rss_mib(proc.pid)
+            result = {
+                "startup_ms": round(startup_ms, 2),
+                "startup_target_ms": TARGET_STARTUP_MS,
+                "rss_mib": round(rss_mib, 2) if rss_mib is not None else None,
+                "rss_target_mib": TARGET_RSS_MIB,
+                "hard_startup_limit_ms": HARD_STARTUP_MS,
+                "hard_rss_limit_mib": HARD_RSS_MIB,
+            }
+            print(json.dumps(result, indent=2))
+
+            if args.enforce:
+                if startup_ms > HARD_STARTUP_MS:
+                    print(f"startup hard limit exceeded: {startup_ms:.2f} ms")
+                    return 1
+                if rss_mib is not None and rss_mib > HARD_RSS_MIB:
+                    print(f"RSS hard limit exceeded: {rss_mib:.2f} MiB")
+                    return 1
+            return 0
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

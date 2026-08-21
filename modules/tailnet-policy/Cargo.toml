@@ -1,0 +1,12 @@
+[package]
+name="homekhelper-module-tailnet-policy"
+version.workspace=true
+edition.workspace=true
+license.workspace=true
+rust-version.workspace=true
+[dependencies]
+anyhow.workspace=true
+async-trait.workspace=true
+homekhelper-auth={path="../../crates/homekhelper-auth"}
+homekhelper-core={path="../../crates/homekhelper-core"}
+homekhelper-plugin-api={path="../../crates/homekhelper-plugin-api"}

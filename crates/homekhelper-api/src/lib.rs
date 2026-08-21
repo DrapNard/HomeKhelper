@@ -1,0 +1,106 @@
+use axum::{
+    extract::{State, WebSocketUpgrade, ws::{Message, WebSocket}},
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use homekhelper_auth::Subject;
+use homekhelper_core::{Core, PolicyRequest};
+use serde::Serialize;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct ApiState { pub core: Arc<Core>, pub dev_bootstrap_auth: bool }
+
+#[derive(Serialize)]
+struct ApiError { error: String }
+
+fn subject_from_headers(headers: &HeaderMap, dev_bootstrap_auth: bool) -> Result<Subject, Response> {
+    if dev_bootstrap_auth {
+        return Ok(Subject::bootstrap_admin());
+    }
+    let _bearer = headers.get("authorization").ok_or_else(|| (
+        StatusCode::UNAUTHORIZED,
+        Json(ApiError { error: "authentication required".into() })
+    ).into_response())?;
+    Err((StatusCode::NOT_IMPLEMENTED, Json(ApiError { error: "persistent session authentication is not implemented yet".into() })).into_response())
+}
+
+async fn authorize(state: &ApiState, headers: &HeaderMap, resource: &str, action: &str) -> Result<Subject, Response> {
+    let subject = subject_from_headers(headers, state.dev_bootstrap_auth)?;
+    let decision = state.core.policy.evaluate(&subject, &PolicyRequest { resource: resource.into(), action: action.into(), context: Default::default() }).await;
+    if decision.allowed { Ok(subject) } else {
+        Err((StatusCode::FORBIDDEN, Json(ApiError { error: decision.reason })).into_response())
+    }
+}
+
+async fn health(State(state): State<ApiState>) -> impl IntoResponse {
+    Json(serde_json::json!({"status":"ok","platform":state.core.platform.info()}))
+}
+
+async fn performance(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authorize(&state, &headers, "system.performance", "system.performance.view").await { return r; }
+    Json(state.core.runtime_footprint()).into_response()
+}
+
+async fn plugin_ui(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authorize(&state, &headers, "plugins.ui", "plugin.view").await { return r; }
+    Json(state.core.plugins.ui_contributions()).into_response()
+}
+
+async fn plugin_statuses(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authorize(&state, &headers, "plugins", "plugin.view").await { return r; }
+    Json(state.core.plugins.statuses()).into_response()
+}
+
+async fn plugins(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authorize(&state, &headers, "plugins", "plugin.view").await { return r; }
+    Json(state.core.plugins.list()).into_response()
+}
+
+async fn policy_check(State(state): State<ApiState>, headers: HeaderMap, Json(request): Json<PolicyRequest>) -> Response {
+    let subject = match subject_from_headers(&headers, state.dev_bootstrap_auth) { Ok(s) => s, Err(r) => return r };
+    Json(state.core.policy.evaluate(&subject, &request).await).into_response()
+}
+
+async fn events_ws(State(state): State<ApiState>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if let Err(r) = authorize(&state, &headers, "events", "event.subscribe").await { return r; }
+    ws.on_upgrade(move |socket| stream_events(socket, state)).into_response()
+}
+
+async fn stream_events(mut socket: WebSocket, state: ApiState) {
+    let mut rx = state.core.events.subscribe();
+    while let Ok(event) = rx.recv().await {
+        match serde_json::to_string(&event) {
+            Ok(data) if socket.send(Message::Text(data.into())).await.is_err() => break,
+            _ => {}
+        }
+    }
+}
+
+
+async fn web_index() -> Html<&'static str> { Html(include_str!("../../../web/index.html")) }
+
+async fn web_js() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../../../web/app.js"))
+}
+
+async fn web_css() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../../../web/style.css"))
+}
+
+pub fn router(state: ApiState) -> Router {
+    Router::new()
+        .route("/", get(web_index))
+        .route("/app.js", get(web_js))
+        .route("/style.css", get(web_css))
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/plugins", get(plugins))
+        .route("/api/v1/plugins/status", get(plugin_statuses))
+        .route("/api/v1/ui/contributions", get(plugin_ui))
+        .route("/api/v1/performance", get(performance))
+        .route("/api/v1/policy/check", post(policy_check))
+        .route("/api/v1/events", get(events_ws))
+        .with_state(state)
+}
