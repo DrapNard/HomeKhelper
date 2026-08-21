@@ -1,5 +1,5 @@
 use axum::{
-    extract::{State, WebSocketUpgrade, ws::{Message, WebSocket}},
+    extract::{Path, State, WebSocketUpgrade, ws::{Message, WebSocket}},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -59,6 +59,33 @@ async fn plugins(State(state): State<ApiState>, headers: HeaderMap) -> Response 
     Json(state.core.plugins.list()).into_response()
 }
 
+async fn plugin_operations(State(state): State<ApiState>, headers: HeaderMap, Path(plugin_id): Path<String>) -> Response {
+    if let Err(r) = authorize(&state, &headers, &format!("plugin:{plugin_id}"), "plugin.view").await { return r; }
+    match state.core.plugins.operations(&plugin_id) {
+        Some(operations) => Json(operations).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(ApiError{error:"plugin not found".into()})).into_response(),
+    }
+}
+
+async fn plugin_invoke(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path((plugin_id, operation_id)): Path<(String, String)>,
+    Json(input): Json<serde_json::Value>,
+) -> Response {
+    let Some(plugin) = state.core.plugins.get(&plugin_id) else {
+        return (StatusCode::NOT_FOUND, Json(ApiError{error:"plugin not found".into()})).into_response();
+    };
+    let Some(operation) = plugin.operations().into_iter().find(|op| op.id == operation_id) else {
+        return (StatusCode::NOT_FOUND, Json(ApiError{error:"operation not found".into()})).into_response();
+    };
+    if let Err(r) = authorize(&state, &headers, &format!("plugin:{plugin_id}"), &operation.capability).await { return r; }
+    match plugin.invoke(&operation_id, input).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError{error:error.to_string()})).into_response(),
+    }
+}
+
 async fn policy_check(State(state): State<ApiState>, headers: HeaderMap, Json(request): Json<PolicyRequest>) -> Response {
     let subject = match subject_from_headers(&headers, state.dev_bootstrap_auth) { Ok(s) => s, Err(r) => return r };
     Json(state.core.policy.evaluate(&subject, &request).await).into_response()
@@ -98,6 +125,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/plugins", get(plugins))
         .route("/api/v1/plugins/status", get(plugin_statuses))
+        .route("/api/v1/plugins/{plugin_id}/operations", get(plugin_operations))
+        .route("/api/v1/plugins/{plugin_id}/operations/{operation_id}", post(plugin_invoke))
         .route("/api/v1/ui/contributions", get(plugin_ui))
         .route("/api/v1/performance", get(performance))
         .route("/api/v1/policy/check", post(policy_check))

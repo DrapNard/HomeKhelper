@@ -119,13 +119,15 @@ pub struct PluginManager {
     // Plugin registration is an administrative operation, not a hot path.
     plugins: RwLock<HashMap<String, Arc<dyn Plugin>>>,
     events: EventBus,
+    state: StateStore,
 }
 
 impl PluginManager {
-    pub fn new(events: EventBus) -> Self {
+    pub fn new(events: EventBus, state: StateStore) -> Self {
         Self {
             plugins: RwLock::new(HashMap::new()),
             events,
+            state,
         }
     }
 
@@ -142,6 +144,7 @@ impl PluginManager {
         plugin
             .init(PluginContext {
                 events: self.events.clone(),
+                state: self.state.clone(),
             })
             .await?;
         plugin.start().await?;
@@ -158,6 +161,15 @@ impl PluginManager {
             serde_json::to_value(meta)?,
         ));
         Ok(())
+    }
+
+
+    pub fn get(&self, id: &str) -> Option<Arc<dyn Plugin>> {
+        self.plugins.read().expect("plugin lock poisoned").get(id).cloned()
+    }
+
+    pub fn operations(&self, id: &str) -> Option<Vec<homekhelper_plugin_api::PluginOperation>> {
+        self.get(id).map(|plugin| plugin.operations())
     }
 
     pub fn list(&self) -> Vec<PluginMetadata> {
@@ -207,7 +219,7 @@ impl Core {
     pub fn new(state: StateStore) -> Self {
         let events = EventBus::default();
         Self {
-            plugins: Arc::new(PluginManager::new(events.clone())),
+            plugins: Arc::new(PluginManager::new(events.clone(), state.clone())),
             policy: Arc::new(PolicyEngine::default()),
             platform: homekhelper_platform::current(),
             events,

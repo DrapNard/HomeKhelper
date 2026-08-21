@@ -4,6 +4,7 @@ use homekhelper_config::Config;
 use homekhelper_core::Core;
 use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_apps::AppsPlugin;
+use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
 use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_shares::SharesPlugin;
@@ -23,6 +24,7 @@ async fn main() -> Result<()> {
     let core = Arc::new(Core::new(state_store));
     core.plugins.register(Arc::new(SystemPlugin::new(core.platform.clone()))).await?;
     core.plugins.register(Arc::new(AppsPlugin::default())).await?;
+    core.plugins.register(Arc::new(FilesPlugin::new("data"))).await?;
     core.plugins.register(Arc::new(NotificationsPlugin::default())).await?;
     core.plugins.register(Arc::new(AuditPlugin)).await?;
     core.plugins.register(Arc::new(SharesPlugin::default())).await?;

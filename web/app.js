@@ -15,3 +15,33 @@ function wireDrag(){let dragging;document.querySelectorAll('.widget').forEach(el
 document.querySelector('[data-action="customize"]').onclick=()=>{renderSettings();document.querySelector('#customize-dialog').showModal()};document.querySelector('#refresh').onclick=refresh;renderNav();refresh();
 
 function renderPluginNav(){const root=document.querySelector('#nav');for(const [plugin,item] of pluginUi){if(item.type!=='page')continue;if(root.querySelector(`[data-plugin="${plugin}"]`))continue;const b=document.createElement('button');b.className='nav-item';b.dataset.plugin=plugin;b.innerHTML=`<span>◇</span><span>${item.title}</span>`;b.title=item.route;root.append(b)}}
+
+
+async function hkPluginConsole(pluginId, target) {
+  const operations = await api(`/api/v1/plugins/${encodeURIComponent(pluginId)}/operations`);
+  target.innerHTML = `<div class="plugin-console"><h2>${escapeHtml(pluginId)}</h2></div>`;
+  const host = target.querySelector(".plugin-console");
+  for (const op of operations) {
+    const card = document.createElement("section");
+    card.className = "card operation";
+    const example = JSON.stringify(op.input_example ?? {}, null, 2);
+    card.innerHTML = `
+      <h3>${escapeHtml(op.title)}</h3>
+      <p>${escapeHtml(op.description)}</p>
+      <small>${escapeHtml(op.kind)} · ${escapeHtml(op.capability)}</small>
+      <textarea spellcheck="false">${escapeHtml(example)}</textarea>
+      <button>Run</button>
+      <pre></pre>`;
+    card.querySelector("button").onclick = async () => {
+      const output = card.querySelector("pre");
+      try {
+        const input = JSON.parse(card.querySelector("textarea").value || "{}");
+        const result = await api(`/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(op.id)}`, {
+          method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify(input)
+        });
+        output.textContent = JSON.stringify(result, null, 2);
+      } catch (error) { output.textContent = String(error); }
+    };
+    host.appendChild(card);
+  }
+}

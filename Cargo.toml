@@ -16,6 +16,7 @@ members = [
   "crates/homekhelper-snapshotfs",
   "modules/system",
   "modules/apps",
+  "modules/files",
   "modules/notifications",
   "modules/audit",
   "modules/shares",

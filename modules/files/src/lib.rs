@@ -1,0 +1,52 @@
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use homekhelper_plugin_api::{OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution};
+use std::{fs, path::{Component, Path, PathBuf}};
+
+pub struct FilesPlugin { root: PathBuf }
+impl FilesPlugin {
+    pub fn new(root: impl Into<PathBuf>) -> Self { Self { root: root.into() } }
+    fn path(&self, value: &str, allow_missing: bool) -> Result<PathBuf> {
+        let relative = Path::new(value);
+        if relative.is_absolute() || relative.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
+            return Err(anyhow!("path escapes managed data root"));
+        }
+        fs::create_dir_all(&self.root)?;
+        let root = fs::canonicalize(&self.root)?;
+        let candidate = root.join(relative);
+        if candidate.exists() {
+            let canonical = fs::canonicalize(&candidate)?;
+            if !canonical.starts_with(&root) { return Err(anyhow!("symlink escapes managed data root")); }
+            Ok(canonical)
+        } else if allow_missing {
+            let parent = candidate.parent().ok_or_else(|| anyhow!("invalid path"))?;
+            fs::create_dir_all(parent)?;
+            let canonical_parent = fs::canonicalize(parent)?;
+            if !canonical_parent.starts_with(&root) { return Err(anyhow!("parent escapes managed data root")); }
+            Ok(canonical_parent.join(candidate.file_name().ok_or_else(|| anyhow!("invalid path"))?))
+        } else { Err(anyhow!("path does not exist")) }
+    }
+}
+#[async_trait]
+impl Plugin for FilesPlugin {
+    fn metadata(&self)->PluginMetadata { PluginMetadata{id:"files.core".into(),name:"Files".into(),version:env!("CARGO_PKG_VERSION").into(),tier:PluginTier::CompileTime,platforms:vec!["linux".into(),"macos".into()]}}
+    fn ui(&self)->Vec<UiContribution>{vec![UiContribution::Page{route:"/files".into(),title:"Files".into(),icon:"folder".into()}]}
+    fn operations(&self)->Vec<PluginOperation>{vec![
+        PluginOperation{id:"list".into(),title:"List directory".into(),description:"List a directory inside the managed data root.".into(),kind:OperationKind::Query,capability:"files.read".into(),input_example:serde_json::json!({"path":""})},
+        PluginOperation{id:"read_text".into(),title:"Read text".into(),description:"Read a UTF-8 text file.".into(),kind:OperationKind::Query,capability:"files.read".into(),input_example:serde_json::json!({"path":"notes/hello.txt"})},
+        PluginOperation{id:"write_text".into(),title:"Write text".into(),description:"Write a UTF-8 text file.".into(),kind:OperationKind::Command,capability:"files.write".into(),input_example:serde_json::json!({"path":"notes/hello.txt","content":"Hello from HomeKhelper!"})},
+        PluginOperation{id:"mkdir".into(),title:"Create directory".into(),description:"Create a directory.".into(),kind:OperationKind::Command,capability:"files.write".into(),input_example:serde_json::json!({"path":"documents"})},
+        PluginOperation{id:"remove".into(),title:"Remove".into(),description:"Remove a file or empty directory.".into(),kind:OperationKind::Command,capability:"files.write".into(),input_example:serde_json::json!({"path":"notes/hello.txt"})},
+    ]}
+    async fn invoke(&self, op:&str, input:serde_json::Value)->Result<serde_json::Value>{
+        let rel=input.get("path").and_then(|x|x.as_str()).unwrap_or("");
+        match op {
+            "list" => { let p=self.path(rel,false)?; let mut out=Vec::new(); for e in fs::read_dir(p)? { let e=e?; let m=e.metadata()?; out.push(serde_json::json!({"name":e.file_name().to_string_lossy(),"directory":m.is_dir(),"bytes":m.len()})); } Ok(serde_json::Value::Array(out)) }
+            "read_text" => Ok(serde_json::json!({"content":fs::read_to_string(self.path(rel,false)?)?})),
+            "write_text" => { let p=self.path(rel,true)?; let content=input.get("content").and_then(|x|x.as_str()).ok_or_else(||anyhow!("content required"))?; fs::write(&p,content)?; Ok(serde_json::json!({"written":rel,"bytes":content.len()})) }
+            "mkdir" => { fs::create_dir_all(self.path(rel,true)?)?; Ok(serde_json::json!({"created":rel})) }
+            "remove" => { let p=self.path(rel,false)?; if p.is_dir(){fs::remove_dir(p)?}else{fs::remove_file(p)?}; Ok(serde_json::json!({"removed":rel})) }
+            _ => Err(anyhow!("unknown operation {op}"))
+        }
+    }
+}
