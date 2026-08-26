@@ -1,66 +1,117 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HomeKhelper</title>
-  <link rel="stylesheet" href="/style.css" />
-</head>
-<body>
-  <div class="shell">
-    <aside class="sidebar">
-      <div class="brand"><div class="brand-mark">H</div><span>HomeKhelper</span></div>
-      <nav id="nav"></nav>
-      <div class="sidebar-foot">
-        <button class="nav-item" data-action="customize"><span>✦</span><span>Customize</span></button>
-        <button class="nav-item" data-action="settings"><span>⚙</span><span>Server settings</span></button>
-      </div>
-    </aside>
-    <main>
-      <header>
-        <div><div class="eyebrow" id="page-kicker">Good evening</div><h1 id="page-title">Home</h1></div>
-        <div class="header-actions">
-          <button class="icon-button" data-action="search" title="Search">⌘K</button>
-          <button class="icon-button" data-action="theme" title="Toggle dark theme">◐</button>
-          <div class="avatar">D</div>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HomeKhelper</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">H</div>
+          <span>HomeKhelper</span>
         </div>
-      </header>
-      <section class="hero">
-        <div><span class="status-dot"></span><strong id="server-status">Connecting…</strong><p id="server-meta">HomeKhelper daemon</p></div>
-        <button id="refresh" class="soft-button">Refresh</button>
-      </section>
-      <div class="section-title"><h2>Apps & services</h2><button class="link-button" data-action="add-app">+ Add app</button></div>
-      <section id="apps" class="apps-grid"></section>
-      <div class="section-title"><h2>At a glance</h2><span class="hint">Drag cards to reorder</span></div>
-      <section id="widgets" class="widget-grid"></section>
-    </main>
-  </div>
-  <dialog id="customize-dialog">
-    <form method="dialog">
-      <div class="dialog-head"><div><div class="eyebrow">Personalize</div><h2>Navigation</h2></div><button class="icon-button">×</button></div>
-      <p>Choose which tabs appear in your sidebar. Administrator policy will later define which entries you are allowed to expose.</p>
-      <div id="nav-settings" class="settings-list"></div>
-      <div class="dialog-actions"><button class="soft-button">Done</button></div>
-    </form>
-  </dialog>
-  <dialog id="login-dialog">
-    <form id="login-form">
-      <div class="dialog-head"><div><div class="eyebrow">Welcome</div><h2>Sign in to HomeKhelper</h2></div></div>
-      <p id="login-error" class="login-error" hidden></p>
-      <label class="field-label">Username<input id="login-username" name="username" autocomplete="username" required></label>
-      <label class="field-label">Password<input id="login-password" name="password" type="password" autocomplete="current-password" required></label>
-      <div class="dialog-actions"><button class="soft-button" type="submit">Sign in</button></div>
-    </form>
-  </dialog>
-  <dialog id="server-settings-dialog">
-    <form method="dialog">
-      <div class="dialog-head"><div><div class="eyebrow">Server</div><h2>Server settings</h2></div><button class="icon-button">×</button></div>
-      <p>These settings describe the running HomeKhelper server. Personal navigation choices remain under Customize.</p>
-      <div id="server-settings" class="settings-list"></div>
-      <div class="dialog-actions"><button class="soft-button">Done</button></div>
-    </form>
-  </dialog>
-  <div id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js"></script>
-</body>
+        <nav id="nav"></nav>
+        <div class="sidebar-foot">
+          <button class="nav-item" data-action="customize">
+            <span>✦</span><span>Customize</span>
+          </button>
+          <button class="nav-item" data-action="settings">
+            <span>⚙</span><span>Server settings</span>
+          </button>
+        </div>
+      </aside>
+      <main>
+        <header>
+          <div>
+            <div class="eyebrow" id="page-kicker">Good evening</div>
+            <h1 id="page-title">Home</h1>
+          </div>
+          <div class="header-actions">
+            <button class="icon-button" data-action="search" title="Search">⌘K</button>
+            <button class="icon-button" data-action="theme" title="Toggle dark theme">◐</button>
+            <div class="avatar">D</div>
+          </div>
+        </header>
+        <section class="hero">
+          <div>
+            <span class="status-dot"></span><strong id="server-status">Connecting…</strong>
+            <p id="server-meta">HomeKhelper daemon</p>
+          </div>
+          <button id="refresh" class="soft-button">Refresh</button>
+        </section>
+        <div class="section-title">
+          <h2>Apps & services</h2>
+          <button class="link-button" data-action="add-app">+ Add app</button>
+        </div>
+        <section id="apps" class="apps-grid"></section>
+        <div class="section-title">
+          <h2>At a glance</h2>
+          <span class="hint">Drag cards to reorder</span>
+        </div>
+        <section id="widgets" class="widget-grid"></section>
+      </main>
+    </div>
+    <dialog id="customize-dialog">
+      <form method="dialog">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Personalize</div>
+            <h2>Navigation</h2>
+          </div>
+          <button class="icon-button">×</button>
+        </div>
+        <p>
+          Choose which tabs appear in your sidebar. Administrator policy will later define which
+          entries you are allowed to expose.
+        </p>
+        <div id="nav-settings" class="settings-list"></div>
+        <div class="dialog-actions"><button class="soft-button">Done</button></div>
+      </form>
+    </dialog>
+    <dialog id="login-dialog">
+      <form id="login-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Welcome</div>
+            <h2>Sign in to HomeKhelper</h2>
+          </div>
+        </div>
+        <p id="login-error" class="login-error" hidden></p>
+        <label class="field-label"
+          >Username<input id="login-username" name="username" autocomplete="username" required
+        /></label>
+        <label class="field-label"
+          >Password<input
+            id="login-password"
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            required
+        /></label>
+        <div class="dialog-actions"><button class="soft-button" type="submit">Sign in</button></div>
+      </form>
+    </dialog>
+    <dialog id="server-settings-dialog">
+      <form method="dialog">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Server</div>
+            <h2>Server settings</h2>
+          </div>
+          <button class="icon-button">×</button>
+        </div>
+        <p>
+          These settings describe the running HomeKhelper server. Personal navigation choices remain
+          under Customize.
+        </p>
+        <div id="server-settings" class="settings-list"></div>
+        <div class="dialog-actions"><button class="soft-button">Done</button></div>
+      </form>
+    </dialog>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
 </html>
