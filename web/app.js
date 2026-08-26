@@ -64,7 +64,11 @@ async function refresh() {
       json('/api/v1/plugins'),
       json('/api/v1/performance'),
       json('/api/v1/ui/contributions'),
-      json('/api/v1/plugins/apps.core/operations/list', { method: 'POST' }),
+      json('/api/v1/plugins/apps.core/operations/list', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      }),
     ]);
     pluginUi = ui;
     document.querySelector('#server-status').textContent = 'Server online';
