@@ -1,7 +1,19 @@
-use homekhelper_capabilities::CapabilitySet;
+use anyhow::{Context, Result, bail};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use getrandom::fill as random_fill;
+use homekhelper_capabilities::{Capability, CapabilitySet};
+use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
+
+const USERS_NAMESPACE: &str = "auth.users";
+const SESSIONS_NAMESPACE: &str = "auth.sessions";
+const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Subject {
@@ -17,8 +29,7 @@ impl Subject {
         let mut roles = BTreeSet::new();
         roles.insert("administrator".into());
         let mut caps = CapabilitySet::default();
-        caps.0
-            .insert(homekhelper_capabilities::Capability("*".into()));
+        caps.0.insert(Capability("*".into()));
         Self {
             id: Uuid::nil(),
             username: "bootstrap".into(),
@@ -39,6 +50,7 @@ pub struct UserRecord {
     pub roles: BTreeSet<String>,
     pub capabilities: CapabilitySet,
 }
+
 impl UserRecord {
     pub fn subject(&self) -> Subject {
         Subject {
@@ -48,5 +60,273 @@ impl UserRecord {
             roles: self.roles.clone(),
             capabilities: self.capabilities.clone(),
         }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredUser {
+    #[serde(flatten)]
+    user: UserRecord,
+    password_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredSession {
+    user_id: Uuid,
+    expires_at_unix: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub token: String,
+    pub subject: Subject,
+    pub expires_at_unix: u64,
+}
+
+#[derive(Clone)]
+pub struct AuthService {
+    state: StateStore,
+}
+
+impl AuthService {
+    pub fn new(state: StateStore) -> Self {
+        Self { state }
+    }
+
+    pub fn has_users(&self) -> Result<bool> {
+        Ok(!self.state.list(USERS_NAMESPACE)?.is_empty())
+    }
+
+    pub fn create_user(
+        &self,
+        username: &str,
+        display_name: &str,
+        password: &str,
+        administrator: bool,
+    ) -> Result<UserRecord> {
+        let username = normalize_username(username)?;
+        if display_name.trim().is_empty() || display_name.len() > 128 {
+            bail!("display name must contain between 1 and 128 characters")
+        }
+        if password.chars().count() < 12 {
+            bail!("password must contain at least 12 characters")
+        }
+
+        let password_hash = hash_password(password)?;
+        let mut roles = BTreeSet::new();
+        if administrator {
+            roles.insert("administrator".into());
+        }
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            username: username.clone(),
+            display_name: display_name.trim().into(),
+            enabled: true,
+            groups: BTreeSet::new(),
+            roles,
+            capabilities: CapabilitySet::default(),
+        };
+        let stored = serde_json::to_string(&StoredUser {
+            user: user.clone(),
+            password_hash,
+        })?;
+        if !self
+            .state
+            .insert_if_absent(USERS_NAMESPACE, &username, &stored)?
+        {
+            bail!("username already exists")
+        }
+        Ok(user)
+    }
+
+    pub fn bootstrap_administrator(
+        &self,
+        username: &str,
+        display_name: &str,
+        password: &str,
+    ) -> Result<UserRecord> {
+        if self.has_users()? {
+            bail!("initial administrator has already been created")
+        }
+        self.create_user(username, display_name, password, true)
+    }
+
+    pub fn authenticate_password(&self, username: &str, password: &str) -> Result<Session> {
+        let stored = self.load_user_by_username(username)?;
+        if !stored.user.enabled {
+            bail!("user is disabled")
+        }
+        let hash = PasswordHash::new(&stored.password_hash)
+            .map_err(|error| anyhow::anyhow!("stored password hash is invalid: {error}"))?;
+        Argon2::default()
+            .verify_password(password.as_bytes(), &hash)
+            .map_err(|_| anyhow::anyhow!("invalid username or password"))?;
+        self.issue_session(&stored.user)
+    }
+
+    pub fn authenticate_session(&self, token: &str) -> Result<Subject> {
+        let token_hash = token_hash(token)?;
+        let Some(encoded) = self.state.get(SESSIONS_NAMESPACE, &token_hash)? else {
+            bail!("invalid or expired session")
+        };
+        let session: StoredSession =
+            serde_json::from_str(&encoded).context("stored session is invalid")?;
+        if session.expires_at_unix <= now_unix()? {
+            self.state.delete(SESSIONS_NAMESPACE, &token_hash)?;
+            bail!("invalid or expired session")
+        }
+        let user = self.load_user_by_id(session.user_id)?;
+        if !user.enabled {
+            bail!("user is disabled")
+        }
+        Ok(user.subject())
+    }
+
+    pub fn revoke_sessions_for_user(&self, user_id: Uuid) -> Result<()> {
+        for (key, value) in self.state.list(SESSIONS_NAMESPACE)? {
+            let session: StoredSession =
+                serde_json::from_str(&value).context("stored session is invalid")?;
+            if session.user_id == user_id {
+                self.state.delete(SESSIONS_NAMESPACE, &key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn issue_session(&self, user: &UserRecord) -> Result<Session> {
+        let mut bytes = [0u8; 32];
+        random_fill(&mut bytes)
+            .map_err(|error| anyhow::anyhow!("could not generate session token: {error}"))?;
+        let token = hex(&bytes);
+        let expires_at_unix = now_unix()? + SESSION_LIFETIME.as_secs();
+        let encoded = serde_json::to_string(&StoredSession {
+            user_id: user.id,
+            expires_at_unix,
+        })?;
+        self.state
+            .put(SESSIONS_NAMESPACE, &token_hash(&token)?, &encoded)?;
+        Ok(Session {
+            token,
+            subject: user.subject(),
+            expires_at_unix,
+        })
+    }
+
+    fn load_user_by_username(&self, username: &str) -> Result<StoredUser> {
+        let username = normalize_username(username)?;
+        let value = self
+            .state
+            .get(USERS_NAMESPACE, &username)?
+            .context("invalid username or password")?;
+        serde_json::from_str(&value).context("stored user is invalid")
+    }
+
+    fn load_user_by_id(&self, id: Uuid) -> Result<UserRecord> {
+        for (_, value) in self.state.list(USERS_NAMESPACE)? {
+            let stored: StoredUser =
+                serde_json::from_str(&value).context("stored user is invalid")?;
+            if stored.user.id == id {
+                return Ok(stored.user);
+            }
+        }
+        bail!("session user no longer exists")
+    }
+}
+
+fn normalize_username(username: &str) -> Result<String> {
+    let username = username.trim().to_ascii_lowercase();
+    if !(3..=64).contains(&username.len())
+        || !username.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+    {
+        bail!(
+            "username must be 3-64 lowercase ASCII characters using letters, digits, '.', '_' or '-'"
+        )
+    }
+    Ok(username)
+}
+
+fn hash_password(password: &str) -> Result<String> {
+    let mut salt_bytes = [0u8; 16];
+    random_fill(&mut salt_bytes)
+        .map_err(|error| anyhow::anyhow!("could not generate password salt: {error}"))?;
+    let salt = SaltString::encode_b64(&salt_bytes)
+        .map_err(|error| anyhow::anyhow!("could not encode password salt: {error}"))?;
+    Ok(Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|error| anyhow::anyhow!("could not hash password: {error}"))?
+        .to_string())
+}
+
+fn token_hash(token: &str) -> Result<String> {
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid session token")
+    }
+    Ok(format!("{:x}", Sha256::digest(token.as_bytes())))
+}
+
+fn now_unix() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service() -> AuthService {
+        AuthService::new(StateStore::open(":memory:").unwrap())
+    }
+
+    #[test]
+    fn password_and_session_round_trip() {
+        let auth = service();
+        let user = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("ADMIN", "correct horse battery staple")
+            .unwrap();
+        assert_eq!(session.subject.id, user.id);
+        assert_eq!(
+            auth.authenticate_session(&session.token).unwrap().id,
+            user.id
+        );
+        assert!(
+            auth.authenticate_password("admin", "not the password")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bootstrap_is_single_use_and_session_tokens_are_not_stored_plaintext() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        assert!(
+            auth.bootstrap_administrator("other", "Other", "correct horse battery staple")
+                .is_err()
+        );
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        assert!(
+            !auth
+                .state
+                .list(SESSIONS_NAMESPACE)
+                .unwrap()
+                .iter()
+                .any(|(_, value)| value.contains(&session.token))
+        );
     }
 }

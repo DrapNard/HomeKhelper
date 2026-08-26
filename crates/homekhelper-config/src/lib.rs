@@ -16,7 +16,7 @@ impl Default for Config {
         Self {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9080),
             state_path: PathBuf::from("./homekhelper.db"),
-            dev_bootstrap_auth: true,
+            dev_bootstrap_auth: false,
         }
     }
 }

@@ -37,6 +37,18 @@ impl StateStore {
         Ok(())
     }
 
+    /// Inserts a value only when the key is absent. This is used for security-sensitive
+    /// first-write flows such as account creation, where replacing another record would
+    /// be unsafe.
+    pub fn insert_if_absent(&self, namespace: &str, key: &str, value: &str) -> Result<bool> {
+        let conn = self.inner.lock().expect("state mutex poisoned");
+        let changed = conn.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO NOTHING",
+            (namespace, key, value),
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn delete(&self, namespace: &str, key: &str) -> Result<()> {
         let conn = self.inner.lock().expect("state mutex poisoned");
         conn.execute(
@@ -72,5 +84,13 @@ mod tests {
         assert_eq!(s.list("x").unwrap().len(), 1);
         s.delete("x", "a").unwrap();
         assert!(s.get("x", "a").unwrap().is_none());
+    }
+
+    #[test]
+    fn insert_if_absent_does_not_replace_a_value() {
+        let s = StateStore::open(":memory:").unwrap();
+        assert!(s.insert_if_absent("x", "a", "first").unwrap());
+        assert!(!s.insert_if_absent("x", "a", "second").unwrap());
+        assert_eq!(s.get("x", "a").unwrap().as_deref(), Some("first"));
     }
 }

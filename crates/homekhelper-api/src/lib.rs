@@ -8,9 +8,9 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use homekhelper_auth::Subject;
+use homekhelper_auth::{AuthService, Session, Subject};
 use homekhelper_core::{Core, PolicyRequest};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -22,6 +22,26 @@ pub struct ApiState {
 #[derive(Serialize)]
 struct ApiError {
     error: String,
+}
+
+#[derive(Deserialize)]
+struct BootstrapRequest {
+    username: String,
+    display_name: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct SessionResponse {
+    token: String,
+    expires_at_unix: u64,
+    subject: Subject,
 }
 
 struct ApiErrorResponse {
@@ -47,17 +67,25 @@ impl IntoResponse for ApiErrorResponse {
 fn subject_from_headers(
     headers: &HeaderMap,
     dev_bootstrap_auth: bool,
+    auth: &AuthService,
 ) -> Result<Subject, ApiErrorResponse> {
     if dev_bootstrap_auth {
         return Ok(Subject::bootstrap_admin());
     }
-    let _bearer = headers.get("authorization").ok_or_else(|| {
+    let bearer = headers.get("authorization").ok_or_else(|| {
         ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "authentication required")
     })?;
-    Err(ApiErrorResponse::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "persistent session authentication is not implemented yet",
-    ))
+    let bearer = bearer.to_str().map_err(|_| {
+        ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid authorization header")
+    })?;
+    let token = bearer
+        .strip_prefix("Bearer ")
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "Bearer authentication required")
+        })?;
+    auth.authenticate_session(token)
+        .map_err(|_| ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session"))
 }
 
 async fn authorize(
@@ -66,7 +94,7 @@ async fn authorize(
     resource: &str,
     action: &str,
 ) -> Result<Subject, ApiErrorResponse> {
-    let subject = subject_from_headers(headers, state.dev_bootstrap_auth)?;
+    let subject = subject_from_headers(headers, state.dev_bootstrap_auth, &state.core.auth)?;
     let decision = state
         .core
         .policy
@@ -91,6 +119,44 @@ async fn authorize(
 
 async fn health(State(state): State<ApiState>) -> impl IntoResponse {
     Json(serde_json::json!({"status":"ok","platform":state.core.platform.info()}))
+}
+
+async fn bootstrap(
+    State(state): State<ApiState>,
+    Json(request): Json<BootstrapRequest>,
+) -> Response {
+    match state.core.auth.bootstrap_administrator(
+        &request.username,
+        &request.display_name,
+        &request.password,
+    ) {
+        Ok(user) => (StatusCode::CREATED, Json(user)).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "could not create the initial administrator",
+        )
+        .into_response(),
+    }
+}
+
+async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>) -> Response {
+    match state
+        .core
+        .auth
+        .authenticate_password(&request.username, &request.password)
+    {
+        Ok(session) => Json(session_response(session)).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid username or password")
+            .into_response(),
+    }
+}
+
+fn session_response(session: Session) -> SessionResponse {
+    SessionResponse {
+        token: session.token,
+        expires_at_unix: session.expires_at_unix,
+        subject: session.subject,
+    }
 }
 
 async fn performance(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -210,7 +276,7 @@ async fn policy_check(
     headers: HeaderMap,
     Json(request): Json<PolicyRequest>,
 ) -> Response {
-    let subject = match subject_from_headers(&headers, state.dev_bootstrap_auth) {
+    let subject = match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth) {
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };
@@ -268,6 +334,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/app.js", get(web_js))
         .route("/style.css", get(web_css))
         .route("/api/v1/health", get(health))
+        .route("/api/v1/auth/bootstrap", post(bootstrap))
+        .route("/api/v1/auth/login", post(login))
         .route("/api/v1/plugins", get(plugins))
         .route("/api/v1/plugins/status", get(plugin_statuses))
         .route(

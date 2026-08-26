@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use homekhelper_auth::Subject;
+use homekhelper_auth::{AuthService, Subject};
 use homekhelper_events::{Event, EventBus};
 use homekhelper_platform::Platform;
 use homekhelper_plugin_api::{Plugin, PluginContext, PluginMetadata, UiContribution};
@@ -222,6 +222,7 @@ impl PluginManager {
 
 #[derive(Clone)]
 pub struct Core {
+    pub auth: Arc<AuthService>,
     pub events: EventBus,
     pub plugins: Arc<PluginManager>,
     pub policy: Arc<PolicyEngine>,
@@ -233,6 +234,7 @@ impl Core {
     pub fn new(state: StateStore) -> Self {
         let events = EventBus::default();
         Self {
+            auth: Arc::new(AuthService::new(state.clone())),
             plugins: Arc::new(PluginManager::new(events.clone(), state.clone())),
             policy: Arc::new(PolicyEngine::default()),
             platform: homekhelper_platform::current(),
