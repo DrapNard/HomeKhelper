@@ -246,3 +246,37 @@ pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
         Box::new(UnavailableSecretStore)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_identifiers_reject_path_and_shell_injection_characters() {
+        for value in [
+            "",
+            "../secret",
+            "with/slash",
+            "with space",
+            "semi;colon",
+            "dollar$",
+        ] {
+            assert!(safe_component(value).is_err(), "{value:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn secret_identifiers_accept_safe_components() {
+        for value in ["oidc", "plugin.api_key", "backup-1", "UPPER_case"] {
+            assert!(safe_component(value).is_ok(), "{value:?} must be accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_store_fails_closed() {
+        let store = UnavailableSecretStore;
+        assert!(store.put("x", "y", b"secret").await.is_err());
+        assert!(store.get("x", "y").await.is_err());
+        assert!(store.delete("x", "y").await.is_err());
+    }
+}

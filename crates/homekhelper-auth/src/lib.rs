@@ -445,4 +445,39 @@ mod tests {
             .unwrap();
         assert!(session.subject.groups.contains("family"));
     }
+
+    #[test]
+    fn browser_sessions_require_the_session_bound_csrf_token() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        assert!(
+            auth.authenticate_browser_session(&session.token, &session.csrf_token)
+                .is_ok()
+        );
+        assert!(
+            auth.authenticate_browser_session(&session.token, "not-the-session-token")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn account_creation_validates_names_and_prevents_duplicates() {
+        let auth = service();
+        assert!(
+            auth.create_user("../admin", "Admin", "correct horse battery staple", false)
+                .is_err()
+        );
+        auth.create_user("admin", "Admin", "correct horse battery staple", false)
+            .unwrap();
+        assert!(
+            auth.create_user("ADMIN", "Admin", "correct horse battery staple", false)
+                .is_err()
+        );
+        assert!(auth.create_group("family", "Family").is_ok());
+        assert!(auth.create_group("family", "Family").is_err());
+    }
 }

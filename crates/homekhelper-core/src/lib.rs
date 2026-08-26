@@ -410,4 +410,86 @@ mod tests {
                 .allowed
         );
     }
+
+    #[tokio::test]
+    async fn higher_priority_rule_overrides_lower_priority_rule() {
+        let state = StateStore::open(":memory:").unwrap();
+        let policy = PolicyEngine::new(state);
+        policy
+            .upsert_rule(&AclRule {
+                id: "allow".into(),
+                priority: 20,
+                subject: AclSubject::Everyone,
+                resource: "file:*".into(),
+                action: "files.read".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        policy
+            .upsert_rule(&AclRule {
+                id: "deny".into(),
+                priority: 10,
+                subject: AclSubject::Everyone,
+                resource: "file:private/*".into(),
+                action: "files.read".into(),
+                effect: AclEffect::Deny,
+            })
+            .unwrap();
+        let subject = Subject {
+            id: uuid::Uuid::nil(),
+            username: "alice".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        };
+        assert!(
+            policy
+                .evaluate(
+                    &subject,
+                    &PolicyRequest {
+                        resource: "file:private/notes.txt".into(),
+                        action: "files.read".into(),
+                        context: Default::default()
+                    }
+                )
+                .await
+                .allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn unmatched_subject_is_not_granted_access() {
+        let state = StateStore::open(":memory:").unwrap();
+        let policy = PolicyEngine::new(state);
+        policy
+            .upsert_rule(&AclRule {
+                id: "family".into(),
+                priority: 1,
+                subject: AclSubject::Group("family".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        let subject = Subject {
+            id: uuid::Uuid::nil(),
+            username: "guest".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        };
+        assert!(
+            !policy
+                .evaluate(
+                    &subject,
+                    &PolicyRequest {
+                        resource: "app:jellyfin".into(),
+                        action: "app.open".into(),
+                        context: Default::default()
+                    }
+                )
+                .await
+                .allowed
+        );
+    }
 }

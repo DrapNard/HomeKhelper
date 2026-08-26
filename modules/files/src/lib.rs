@@ -157,3 +157,77 @@ impl Plugin for FilesPlugin {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn plugin() -> (FilesPlugin, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-files-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        (FilesPlugin::new(&root), root)
+    }
+
+    #[tokio::test]
+    async fn rejects_path_traversal_and_absolute_paths() {
+        let (plugin, root) = plugin();
+        for path in ["../escape", "/etc/passwd", "nested/../../escape"] {
+            assert!(
+                plugin
+                    .invoke("write_text", serde_json::json!({"path":path,"content":"x"}))
+                    .await
+                    .is_err()
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn write_read_and_remove_stay_under_the_managed_root() {
+        let (plugin, root) = plugin();
+        plugin
+            .invoke(
+                "write_text",
+                serde_json::json!({"path":"notes/hello.txt","content":"hello"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plugin
+                .invoke("read_text", serde_json::json!({"path":"notes/hello.txt"}))
+                .await
+                .unwrap()["content"],
+            "hello"
+        );
+        plugin
+            .invoke("remove", serde_json::json!({"path":"notes/hello.txt"}))
+            .await
+            .unwrap();
+        assert!(!root.join("notes/hello.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_operations_and_missing_content() {
+        let (plugin, root) = plugin();
+        assert!(
+            plugin
+                .invoke("unknown", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke("write_text", serde_json::json!({"path":"a"}))
+                .await
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}

@@ -185,3 +185,29 @@ pub fn platform_default(snapshot_dir: impl Into<PathBuf>) -> Option<Box<dyn Snap
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_names_reject_traversal_and_invalid_characters() {
+        for name in ["", "../bad", "with/slash", "with space", "semi;colon"] {
+            assert!(safe_name(name).is_err(), "{name:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn snapshot_names_allow_portable_identifiers() {
+        for name in ["before-update", "generation_42", "v1.2.3"] {
+            assert!(safe_name(name).is_ok(), "{name:?} must be allowed");
+        }
+    }
+
+    #[test]
+    fn apfs_does_not_advertise_unsupported_mutation_capabilities() {
+        let capabilities = ApfsSnapshotFs.capabilities();
+        assert!(capabilities.create);
+        assert!(!capabilities.delete && !capabilities.clone && !capabilities.rollback);
+    }
+}
