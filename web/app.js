@@ -59,17 +59,18 @@ async function json(url, options = {}) {
 }
 async function refresh() {
   try {
-    const [health, plugins, performance, ui] = await Promise.all([
+    const [health, plugins, performance, ui, apps] = await Promise.all([
       json('/api/v1/health'),
       json('/api/v1/plugins'),
       json('/api/v1/performance'),
       json('/api/v1/ui/contributions'),
+      json('/api/v1/plugins/apps.core/operations/list', { method: 'POST' }),
     ]);
     pluginUi = ui;
     document.querySelector('#server-status').textContent = 'Server online';
     document.querySelector('#server-meta').textContent =
       `${health.platform.os} · ${health.platform.architecture} · ${plugins.length} plugin${plugins.length === 1 ? '' : 's'}`;
-    renderApps(plugins);
+    renderApps(apps);
     renderWidgets(health, plugins, performance);
     renderPluginNav();
   } catch (e) {
@@ -77,19 +78,42 @@ async function refresh() {
     document.querySelector('#server-meta').textContent = e.message;
   }
 }
-function renderApps(plugins) {
+function renderApps(apps) {
   const root = document.querySelector('#apps');
-  const userApps = [];
-  if (!userApps.length) {
-    root.innerHTML = `<div class="empty-app"><strong>No applications installed yet.</strong><div class="app-sub">Apps managed by a runtime plugin will appear here automatically.</div></div>`;
+  root.replaceChildren();
+  const enabled = apps.filter((app) => app.enabled);
+  if (!enabled.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-app';
+    const title = document.createElement('strong');
+    title.textContent = 'No applications installed yet.';
+    const description = document.createElement('div');
+    description.className = 'app-sub';
+    description.textContent = 'Add an application launcher from an authorized app runtime.';
+    empty.append(title, description);
+    root.append(empty);
     return;
   }
-  root.innerHTML = userApps
-    .map(
-      (a) =>
-        `<article class="app-card"><div class="app-icon">${a.name[0]}</div><div><div class="app-name">${a.name}</div><div class="app-sub">${a.status}</div></div></article>`,
-    )
-    .join('');
+  for (const app of enabled) {
+    const card = document.createElement('a');
+    card.className = 'app-card';
+    card.href = app.url;
+    card.target = '_blank';
+    card.rel = 'noopener noreferrer';
+    const icon = document.createElement('div');
+    icon.className = 'app-icon';
+    icon.textContent = (app.icon || app.name).slice(0, 1).toUpperCase();
+    const details = document.createElement('div');
+    const name = document.createElement('div');
+    name.className = 'app-name';
+    name.textContent = app.name;
+    const status = document.createElement('div');
+    status.className = 'app-sub';
+    status.textContent = 'Open application';
+    details.append(name, status);
+    card.append(icon, details);
+    root.append(card);
+  }
 }
 function renderWidgets(health, plugins, performance) {
   const data = {

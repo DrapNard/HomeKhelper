@@ -32,12 +32,48 @@ impl AppsPlugin {
             .ok_or_else(|| anyhow!("plugin not initialized"))
     }
     fn list(&self) -> Result<Vec<App>> {
-        self.store()?
+        let mut apps: Vec<App> = self
+            .store()?
             .list("apps")?
             .into_iter()
             .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
-            .collect()
+            .collect::<Result<_>>()?;
+        apps.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(apps)
     }
+    fn validate(app: &App) -> Result<()> {
+        if app.id.is_empty()
+            || app.id.len() > 96
+            || !app
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(anyhow!("app id must be a portable identifier"));
+        }
+        if app.name.trim().is_empty() || app.name.len() > 128 {
+            return Err(anyhow!(
+                "app name must contain between 1 and 128 characters"
+            ));
+        }
+        validate_url(&app.url)?;
+        if let Some(embed_url) = &app.embed_url {
+            validate_url(embed_url)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_url(value: &str) -> Result<()> {
+    let lower = value.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://"))
+        || value.contains(char::is_whitespace)
+    {
+        return Err(anyhow!(
+            "app URLs must use http or https without whitespace"
+        ));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -105,6 +141,7 @@ impl Plugin for AppsPlugin {
             "list" => Ok(serde_json::to_value(self.list()?)?),
             "upsert" => {
                 let app: App = serde_json::from_value(input)?;
+                Self::validate(&app)?;
                 self.store()?
                     .put("apps", &app.id, &serde_json::to_string(&app)?)?;
                 Ok(serde_json::to_value(app)?)
@@ -119,5 +156,44 @@ impl Plugin for AppsPlugin {
             }
             _ => Err(anyhow!("unknown operation {operation}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(url: &str) -> App {
+        App {
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            url: url.into(),
+            embed_url: None,
+            icon: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn launcher_urls_must_use_safe_web_schemes() {
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://media.example path",
+        ] {
+            assert!(
+                AppsPlugin::validate(&app(url)).is_err(),
+                "{url} must be rejected"
+            );
+        }
+        assert!(AppsPlugin::validate(&app("https://media.example")).is_ok());
+        assert!(AppsPlugin::validate(&app("http://127.0.0.1:8096")).is_ok());
+    }
+
+    #[test]
+    fn launcher_ids_must_not_contain_path_components() {
+        let mut invalid = app("https://media.example");
+        invalid.id = "../jellyfin".into();
+        assert!(AppsPlugin::validate(&invalid).is_err());
     }
 }
