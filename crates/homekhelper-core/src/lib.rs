@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use homekhelper_auth::Subject;
 use homekhelper_events::{Event, EventBus};
@@ -55,7 +55,11 @@ pub struct PolicyDecision {
 #[async_trait]
 pub trait PolicyProvider: Send + Sync {
     fn id(&self) -> &str;
-    async fn evaluate(&self, subject: &Subject, request: &PolicyRequest) -> Result<Option<PolicyDecision>>;
+    async fn evaluate(
+        &self,
+        subject: &Subject,
+        request: &PolicyRequest,
+    ) -> Result<Option<PolicyDecision>>;
 }
 
 #[derive(Default)]
@@ -163,9 +167,12 @@ impl PluginManager {
         Ok(())
     }
 
-
     pub fn get(&self, id: &str) -> Option<Arc<dyn Plugin>> {
-        self.plugins.read().expect("plugin lock poisoned").get(id).cloned()
+        self.plugins
+            .read()
+            .expect("plugin lock poisoned")
+            .get(id)
+            .cloned()
     }
 
     pub fn operations(&self, id: &str) -> Option<Vec<homekhelper_plugin_api::PluginOperation>> {
@@ -184,7 +191,6 @@ impl PluginManager {
         list
     }
 
-
     pub fn ui_contributions(&self) -> Vec<(String, UiContribution)> {
         let plugins = self.plugins.read().expect("plugin lock poisoned");
         let mut out = Vec::new();
@@ -195,14 +201,22 @@ impl PluginManager {
     }
 
     pub fn statuses(&self) -> Vec<(PluginMetadata, serde_json::Value)> {
-        self.plugins.read().expect("plugin lock poisoned").values().map(|p| (p.metadata(), p.status())).collect()
+        self.plugins
+            .read()
+            .expect("plugin lock poisoned")
+            .values()
+            .map(|p| (p.metadata(), p.status()))
+            .collect()
     }
     pub fn len(&self) -> usize {
         self.plugins.read().expect("plugin lock poisoned").len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.plugins.read().expect("plugin lock poisoned").is_empty()
+        self.plugins
+            .read()
+            .expect("plugin lock poisoned")
+            .is_empty()
     }
 }
 

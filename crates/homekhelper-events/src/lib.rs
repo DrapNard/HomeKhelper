@@ -11,7 +11,11 @@ pub struct Event {
 }
 
 impl Event {
-    pub fn new(topic: impl Into<String>, source: impl Into<String>, payload: serde_json::Value) -> Self {
+    pub fn new(
+        topic: impl Into<String>,
+        source: impl Into<String>,
+        payload: serde_json::Value,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             topic: topic.into(),

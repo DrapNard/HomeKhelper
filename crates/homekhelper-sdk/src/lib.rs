@@ -18,12 +18,25 @@ pub mod ui {
     }
 
     impl Page {
-        pub fn new(title: impl Into<String>) -> Self { Self { title: title.into(), components: vec![] } }
+        pub fn new(title: impl Into<String>) -> Self {
+            Self {
+                title: title.into(),
+                components: vec![],
+            }
+        }
         pub fn stat(mut self, label: impl Into<String>, value: impl Into<String>) -> Self {
-            self.components.push(Component::Stat { label: label.into(), value: value.into() }); self
+            self.components.push(Component::Stat {
+                label: label.into(),
+                value: value.into(),
+            });
+            self
         }
         pub fn action(mut self, id: impl Into<String>, label: impl Into<String>) -> Self {
-            self.components.push(Component::Action { id: id.into(), label: label.into() }); self
+            self.components.push(Component::Action {
+                id: id.into(),
+                label: label.into(),
+            });
+            self
         }
     }
 }

@@ -1,14 +1,20 @@
 use anyhow::Result;
 use rusqlite::Connection;
-use std::{path::Path, sync::{Arc, Mutex}};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone)]
-pub struct StateStore { inner: Arc<Mutex<Connection>> }
+pub struct StateStore {
+    inner: Arc<Mutex<Connection>>,
+}
 
 impl StateStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path)?;
-        conn.execute_batch(r#"
+        conn.execute_batch(
+            r#"
             PRAGMA journal_mode=WAL;
             PRAGMA cache_size=-1024;
             PRAGMA synchronous=NORMAL;
@@ -18,8 +24,11 @@ impl StateStore {
                 value TEXT NOT NULL,
                 PRIMARY KEY(namespace, key)
             );
-        "#)?;
-        Ok(Self { inner: Arc::new(Mutex::new(conn)) })
+        "#,
+        )?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(conn)),
+        })
     }
 
     pub fn put(&self, namespace: &str, key: &str, value: &str) -> Result<()> {
@@ -30,22 +39,38 @@ impl StateStore {
 
     pub fn delete(&self, namespace: &str, key: &str) -> Result<()> {
         let conn = self.inner.lock().expect("state mutex poisoned");
-        conn.execute("DELETE FROM kv WHERE namespace=?1 AND key=?2", (namespace,key))?; Ok(())
+        conn.execute(
+            "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+            (namespace, key),
+        )?;
+        Ok(())
     }
 
-    pub fn list(&self, namespace: &str) -> Result<Vec<(String,String)>> {
+    pub fn list(&self, namespace: &str) -> Result<Vec<(String, String)>> {
         let conn = self.inner.lock().expect("state mutex poisoned");
         let mut stmt = conn.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
-        let rows = stmt.query_map([namespace], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        let rows = stmt.query_map([namespace], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn get(&self, namespace: &str, key: &str) -> Result<Option<String>> {
         let conn = self.inner.lock().expect("state mutex poisoned");
         let mut stmt = conn.prepare("SELECT value FROM kv WHERE namespace=?1 AND key=?2")?;
-        let mut rows = stmt.query((namespace,key))?;
+        let mut rows = stmt.query((namespace, key))?;
         Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
     }
 }
 
-#[cfg(test)] mod tests { use super::*; #[test] fn kv_roundtrip(){let s=StateStore::open(":memory:").unwrap();s.put("x","a","1").unwrap();assert_eq!(s.get("x","a").unwrap().as_deref(),Some("1"));assert_eq!(s.list("x").unwrap().len(),1);s.delete("x","a").unwrap();assert!(s.get("x","a").unwrap().is_none());} }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn kv_roundtrip() {
+        let s = StateStore::open(":memory:").unwrap();
+        s.put("x", "a", "1").unwrap();
+        assert_eq!(s.get("x", "a").unwrap().as_deref(), Some("1"));
+        assert_eq!(s.list("x").unwrap().len(), 1);
+        s.delete("x", "a").unwrap();
+        assert!(s.get("x", "a").unwrap().is_none());
+    }
+}

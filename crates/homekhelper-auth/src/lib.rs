@@ -14,9 +14,18 @@ pub struct Subject {
 
 impl Subject {
     pub fn bootstrap_admin() -> Self {
-        let mut roles = BTreeSet::new(); roles.insert("administrator".into());
-        let mut caps = CapabilitySet::default(); caps.0.insert(homekhelper_capabilities::Capability("*".into()));
-        Self { id: Uuid::nil(), username: "bootstrap".into(), groups: BTreeSet::new(), roles, capabilities: caps }
+        let mut roles = BTreeSet::new();
+        roles.insert("administrator".into());
+        let mut caps = CapabilitySet::default();
+        caps.0
+            .insert(homekhelper_capabilities::Capability("*".into()));
+        Self {
+            id: Uuid::nil(),
+            username: "bootstrap".into(),
+            groups: BTreeSet::new(),
+            roles,
+            capabilities: caps,
+        }
     }
 }
 
@@ -31,5 +40,13 @@ pub struct UserRecord {
     pub capabilities: CapabilitySet,
 }
 impl UserRecord {
-    pub fn subject(&self) -> Subject { Subject { id:self.id, username:self.username.clone(), groups:self.groups.clone(), roles:self.roles.clone(), capabilities:self.capabilities.clone() } }
+    pub fn subject(&self) -> Subject {
+        Subject {
+            id: self.id,
+            username: self.username.clone(),
+            groups: self.groups.clone(),
+            roles: self.roles.clone(),
+            capabilities: self.capabilities.clone(),
+        }
+    }
 }

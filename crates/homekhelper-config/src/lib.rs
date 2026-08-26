@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, path::PathBuf};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {

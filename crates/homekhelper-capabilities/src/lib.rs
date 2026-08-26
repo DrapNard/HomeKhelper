@@ -9,9 +9,22 @@ pub struct CapabilitySet(pub BTreeSet<Capability>);
 
 impl CapabilitySet {
     pub fn allows(&self, capability: &str) -> bool {
-        self.0.contains(&Capability(capability.to_owned())) ||
-        self.0.iter().any(|c| c.0.ends_with(".*") && capability.starts_with(c.0.trim_end_matches('*')))
+        self.0.contains(&Capability(capability.to_owned()))
+            || self
+                .0
+                .iter()
+                .any(|c| c.0.ends_with(".*") && capability.starts_with(c.0.trim_end_matches('*')))
     }
 }
 
-#[cfg(test)] mod tests { use super::*; #[test] fn wildcard_capability(){let mut s=CapabilitySet::default();s.0.insert(Capability("app.*".into()));assert!(s.allows("app.open"));assert!(!s.allows("storage.view"));} }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wildcard_capability() {
+        let mut s = CapabilitySet::default();
+        s.0.insert(Capability("app.*".into()));
+        assert!(s.allows("app.open"));
+        assert!(!s.allows("storage.view"));
+    }
+}
