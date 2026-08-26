@@ -18,9 +18,10 @@
     </aside>
     <main>
       <header>
-        <div><div class="eyebrow">Good evening</div><h1>Home</h1></div>
+        <div><div class="eyebrow" id="page-kicker">Good evening</div><h1 id="page-title">Home</h1></div>
         <div class="header-actions">
-          <button class="icon-button" title="Search">⌘K</button>
+          <button class="icon-button" data-action="search" title="Search">⌘K</button>
+          <button class="icon-button" data-action="theme" title="Toggle dark theme">◐</button>
           <div class="avatar">D</div>
         </div>
       </header>
@@ -28,7 +29,7 @@
         <div><span class="status-dot"></span><strong id="server-status">Connecting…</strong><p id="server-meta">HomeKhelper daemon</p></div>
         <button id="refresh" class="soft-button">Refresh</button>
       </section>
-      <div class="section-title"><h2>Apps & services</h2><button class="link-button">+ Add app</button></div>
+      <div class="section-title"><h2>Apps & services</h2><button class="link-button" data-action="add-app">+ Add app</button></div>
       <section id="apps" class="apps-grid"></section>
       <div class="section-title"><h2>At a glance</h2><span class="hint">Drag cards to reorder</span></div>
       <section id="widgets" class="widget-grid"></section>
@@ -51,6 +52,7 @@
       <div class="dialog-actions"><button class="soft-button" type="submit">Sign in</button></div>
     </form>
   </dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>
