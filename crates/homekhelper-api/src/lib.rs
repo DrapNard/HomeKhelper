@@ -159,6 +159,10 @@ async fn health(State(state): State<ApiState>) -> impl IntoResponse {
     Json(serde_json::json!({"status":"ok","platform":state.core.platform.info()}))
 }
 
+async fn favicon() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
 async fn bootstrap(
     State(state): State<ApiState>,
     Json(request): Json<BootstrapRequest>,
@@ -504,6 +508,7 @@ async fn web_css() -> impl IntoResponse {
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/", get(web_index))
+        .route("/favicon.ico", get(favicon))
         .route("/app.js", get(web_js))
         .route("/style.css", get(web_css))
         .route("/api/v1/health", get(health))

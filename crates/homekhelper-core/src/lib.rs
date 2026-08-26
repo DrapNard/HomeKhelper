@@ -176,6 +176,20 @@ impl PolicyEngine {
             };
         }
 
+        // Every authenticated user needs these read-only shell endpoints to reach their
+        // authorized workspace. Plugin commands and resource operations remain subject to
+        // their explicit capabilities or ACL rules.
+        if matches!(
+            request.action.as_str(),
+            "plugin.view" | "system.performance.view"
+        ) {
+            return PolicyDecision {
+                allowed: true,
+                reason: "authenticated shell access".into(),
+                obligations: vec![],
+            };
+        }
+
         let providers: Vec<_> = self
             .providers
             .read()

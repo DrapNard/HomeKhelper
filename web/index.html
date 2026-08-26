@@ -13,7 +13,7 @@
       <nav id="nav"></nav>
       <div class="sidebar-foot">
         <button class="nav-item" data-action="customize"><span>✦</span><span>Customize</span></button>
-        <button class="nav-item"><span>⚙</span><span>Settings</span></button>
+        <button class="nav-item" data-action="settings"><span>⚙</span><span>Server settings</span></button>
       </div>
     </aside>
     <main>
@@ -50,6 +50,14 @@
       <label class="field-label">Username<input id="login-username" name="username" autocomplete="username" required></label>
       <label class="field-label">Password<input id="login-password" name="password" type="password" autocomplete="current-password" required></label>
       <div class="dialog-actions"><button class="soft-button" type="submit">Sign in</button></div>
+    </form>
+  </dialog>
+  <dialog id="server-settings-dialog">
+    <form method="dialog">
+      <div class="dialog-head"><div><div class="eyebrow">Server</div><h2>Server settings</h2></div><button class="icon-button">×</button></div>
+      <p>These settings describe the running HomeKhelper server. Personal navigation choices remain under Customize.</p>
+      <div id="server-settings" class="settings-list"></div>
+      <div class="dialog-actions"><button class="soft-button">Done</button></div>
     </form>
   </dialog>
   <div id="toast" role="status" aria-live="polite"></div>
