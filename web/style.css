@@ -4,3 +4,4 @@
 .plugin-console { display:grid; gap:1rem; }
 .operation textarea { width:100%; min-height:9rem; box-sizing:border-box; margin:.75rem 0; font-family:ui-monospace,monospace; }
 .operation pre { overflow:auto; white-space:pre-wrap; }
+.field-label{display:grid;gap:6px;margin:14px 0;color:#535560;font-size:13px}.field-label input{border:1px solid var(--border);border-radius:10px;padding:10px;font:inherit}.login-error{color:#ad2334;background:#fff0f2;padding:10px;border-radius:10px}
