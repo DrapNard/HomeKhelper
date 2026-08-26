@@ -59,6 +59,7 @@ struct MembershipRequest {
 #[derive(Serialize)]
 struct SessionResponse {
     token: String,
+    csrf_token: String,
     expires_at_unix: u64,
     subject: Subject,
 }
@@ -91,19 +92,37 @@ fn subject_from_headers(
     if dev_bootstrap_auth {
         return Ok(Subject::bootstrap_admin());
     }
-    let bearer = headers.get("authorization").ok_or_else(|| {
-        ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "authentication required")
-    })?;
-    let bearer = bearer.to_str().map_err(|_| {
-        ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid authorization header")
-    })?;
-    let token = bearer
-        .strip_prefix("Bearer ")
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| {
-            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "Bearer authentication required")
+    if let Some(bearer) = headers.get("authorization") {
+        let bearer = bearer.to_str().map_err(|_| {
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid authorization header")
         })?;
-    auth.authenticate_session(token)
+        let token = bearer
+            .strip_prefix("Bearer ")
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "Bearer authentication required")
+            })?;
+        return auth.authenticate_session(token).map_err(|_| {
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+        });
+    }
+    let cookie = headers
+        .get("cookie")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .split(';')
+                .map(str::trim)
+                .find_map(|part| part.strip_prefix("homekhelper_session="))
+        })
+        .ok_or_else(|| {
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "authentication required")
+        })?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required"))?;
+    auth.authenticate_browser_session(cookie, csrf)
         .map_err(|_| ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session"))
 }
 
@@ -164,7 +183,18 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
         .auth
         .authenticate_password(&request.username, &request.password)
     {
-        Ok(session) => Json(session_response(session)).into_response(),
+        Ok(session) => {
+            let max_age = session.expires_at_unix.saturating_sub(current_unix());
+            let cookie = format!(
+                "homekhelper_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}",
+                session.token
+            );
+            (
+                [(axum::http::header::SET_COOKIE, cookie)],
+                Json(session_response(session)),
+            )
+                .into_response()
+        }
         Err(_) => ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid username or password")
             .into_response(),
     }
@@ -289,9 +319,17 @@ async fn upsert_acl_rule(
 fn session_response(session: Session) -> SessionResponse {
     SessionResponse {
         token: session.token,
+        csrf_token: session.csrf_token,
         expires_at_unix: session.expires_at_unix,
         subject: session.subject,
     }
+}
+
+fn current_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 async fn performance(State(state): State<ApiState>, headers: HeaderMap) -> Response {

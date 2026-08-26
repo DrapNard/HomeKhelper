@@ -81,11 +81,13 @@ struct StoredUser {
 struct StoredSession {
     user_id: Uuid,
     expires_at_unix: u64,
+    csrf_token: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct Session {
     pub token: String,
+    pub csrf_token: String,
     pub subject: Subject,
     pub expires_at_unix: u64,
 }
@@ -238,15 +240,18 @@ impl AuthService {
     }
 
     pub fn authenticate_session(&self, token: &str) -> Result<Subject> {
-        let token_hash = token_hash(token)?;
-        let Some(encoded) = self.state.get(SESSIONS_NAMESPACE, &token_hash)? else {
-            bail!("invalid or expired session")
-        };
-        let session: StoredSession =
-            serde_json::from_str(&encoded).context("stored session is invalid")?;
-        if session.expires_at_unix <= now_unix()? {
-            self.state.delete(SESSIONS_NAMESPACE, &token_hash)?;
-            bail!("invalid or expired session")
+        let session = self.load_session(token)?;
+        let user = self.load_user_by_id(session.user_id)?;
+        if !user.enabled {
+            bail!("user is disabled")
+        }
+        Ok(user.subject())
+    }
+
+    pub fn authenticate_browser_session(&self, token: &str, csrf_token: &str) -> Result<Subject> {
+        let session = self.load_session(token)?;
+        if csrf_token != session.csrf_token {
+            bail!("invalid CSRF token")
         }
         let user = self.load_user_by_id(session.user_id)?;
         if !user.enabled {
@@ -271,18 +276,37 @@ impl AuthService {
         random_fill(&mut bytes)
             .map_err(|error| anyhow::anyhow!("could not generate session token: {error}"))?;
         let token = hex(&bytes);
+        random_fill(&mut bytes)
+            .map_err(|error| anyhow::anyhow!("could not generate CSRF token: {error}"))?;
+        let csrf_token = hex(&bytes);
         let expires_at_unix = now_unix()? + SESSION_LIFETIME.as_secs();
         let encoded = serde_json::to_string(&StoredSession {
             user_id: user.id,
             expires_at_unix,
+            csrf_token: csrf_token.clone(),
         })?;
         self.state
             .put(SESSIONS_NAMESPACE, &token_hash(&token)?, &encoded)?;
         Ok(Session {
             token,
+            csrf_token,
             subject: user.subject(),
             expires_at_unix,
         })
+    }
+
+    fn load_session(&self, token: &str) -> Result<StoredSession> {
+        let token_hash = token_hash(token)?;
+        let Some(encoded) = self.state.get(SESSIONS_NAMESPACE, &token_hash)? else {
+            bail!("invalid or expired session")
+        };
+        let session: StoredSession =
+            serde_json::from_str(&encoded).context("stored session is invalid")?;
+        if session.expires_at_unix <= now_unix()? {
+            self.state.delete(SESSIONS_NAMESPACE, &token_hash)?;
+            bail!("invalid or expired session")
+        }
+        Ok(session)
     }
 
     fn load_user_by_username(&self, username: &str) -> Result<StoredUser> {
