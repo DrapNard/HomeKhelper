@@ -11,6 +11,34 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+const ACL_NAMESPACE: &str = "policy.acl";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AclSubject {
+    User(String),
+    Group(String),
+    Role(String),
+    Everyone,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AclEffect {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AclRule {
+    pub id: String,
+    pub priority: i32,
+    pub subject: AclSubject,
+    pub resource: String,
+    pub action: String,
+    pub effect: AclEffect,
+}
+
 /// Performance budgets are architectural targets, not release guarantees.
 /// Keeping them in code makes regressions visible to tooling and the API.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -62,14 +90,53 @@ pub trait PolicyProvider: Send + Sync {
     ) -> Result<Option<PolicyDecision>>;
 }
 
-#[derive(Default)]
 pub struct PolicyEngine {
     // Policy providers are registered rarely and read frequently. A std RwLock keeps
     // the idle footprint smaller than a concurrent map and no lock is held over await.
     providers: RwLock<HashMap<String, Arc<dyn PolicyProvider>>>,
+    state: StateStore,
 }
 
 impl PolicyEngine {
+    pub fn new(state: StateStore) -> Self {
+        Self {
+            providers: RwLock::new(HashMap::new()),
+            state,
+        }
+    }
+
+    pub fn upsert_rule(&self, rule: &AclRule) -> Result<()> {
+        if rule.id.is_empty() || rule.resource.is_empty() || rule.action.is_empty() {
+            return Err(anyhow!("ACL rules require id, resource, and action"));
+        }
+        self.state
+            .put(ACL_NAMESPACE, &rule.id, &serde_json::to_string(rule)?)
+    }
+
+    pub fn remove_rule(&self, id: &str) -> Result<()> {
+        self.state.delete(ACL_NAMESPACE, id)
+    }
+
+    pub fn rules(&self) -> Result<Vec<AclRule>> {
+        let mut rules: Vec<AclRule> = self
+            .state
+            .list(ACL_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        rules.sort_by(|left, right| {
+            right
+                .priority
+                .cmp(&left.priority)
+                .then_with(|| {
+                    matches!(left.effect, AclEffect::Allow)
+                        .cmp(&matches!(right.effect, AclEffect::Allow))
+                })
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(rules)
+    }
+
     pub fn register(&self, provider: Arc<dyn PolicyProvider>) {
         self.providers
             .write()
@@ -78,6 +145,26 @@ impl PolicyEngine {
     }
 
     pub async fn evaluate(&self, subject: &Subject, request: &PolicyRequest) -> PolicyDecision {
+        match self.rules() {
+            Ok(rules) => {
+                for rule in rules {
+                    if rule_matches(&rule, subject, request) {
+                        return PolicyDecision {
+                            allowed: rule.effect == AclEffect::Allow,
+                            reason: format!("ACL rule {}", rule.id),
+                            obligations: vec![],
+                        };
+                    }
+                }
+            }
+            Err(error) => {
+                return PolicyDecision {
+                    allowed: false,
+                    reason: format!("ACL state unavailable: {error}"),
+                    obligations: vec![],
+                };
+            }
+        }
         if subject.roles.contains("administrator")
             || subject.capabilities.allows("*")
             || subject.capabilities.allows(&request.action)
@@ -116,6 +203,25 @@ impl PolicyEngine {
             reason: "no policy allowed this action".into(),
             obligations: vec![],
         }
+    }
+}
+
+fn rule_matches(rule: &AclRule, subject: &Subject, request: &PolicyRequest) -> bool {
+    let subject_matches = match &rule.subject {
+        AclSubject::User(username) => username == &subject.username,
+        AclSubject::Group(group) => subject.groups.contains(group),
+        AclSubject::Role(role) => subject.roles.contains(role),
+        AclSubject::Everyone => true,
+    };
+    subject_matches
+        && pattern_matches(&rule.resource, &request.resource)
+        && pattern_matches(&rule.action, &request.action)
+}
+
+fn pattern_matches(pattern: &str, value: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) => value.starts_with(prefix) && value.ends_with(suffix),
+        None => pattern == value,
     }
 }
 
@@ -236,7 +342,7 @@ impl Core {
         Self {
             auth: Arc::new(AuthService::new(state.clone())),
             plugins: Arc::new(PluginManager::new(events.clone(), state.clone())),
-            policy: Arc::new(PolicyEngine::default()),
+            policy: Arc::new(PolicyEngine::new(state.clone())),
             platform: homekhelper_platform::current(),
             events,
             state,
@@ -252,5 +358,56 @@ impl Core {
             background_metric_pollers: 0,
             budget: PERFORMANCE_BUDGET,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn acl_deny_wins_at_the_same_priority() {
+        let state = StateStore::open(":memory:").unwrap();
+        let policy = PolicyEngine::new(state);
+        policy
+            .upsert_rule(&AclRule {
+                id: "allow".into(),
+                priority: 10,
+                subject: AclSubject::Everyone,
+                resource: "app:*".into(),
+                action: "app.view".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        policy
+            .upsert_rule(&AclRule {
+                id: "deny".into(),
+                priority: 10,
+                subject: AclSubject::User("alice".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.view".into(),
+                effect: AclEffect::Deny,
+            })
+            .unwrap();
+        let subject = Subject {
+            id: uuid::Uuid::nil(),
+            username: "alice".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        };
+        assert!(
+            !policy
+                .evaluate(
+                    &subject,
+                    &PolicyRequest {
+                        resource: "app:jellyfin".into(),
+                        action: "app.view".into(),
+                        context: Default::default()
+                    }
+                )
+                .await
+                .allowed
+        );
     }
 }

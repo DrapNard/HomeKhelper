@@ -548,6 +548,8 @@ dependencies = [
  "homekhelper-state",
  "serde",
  "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

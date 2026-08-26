@@ -9,7 +9,7 @@ use axum::{
     routing::{get, post},
 };
 use homekhelper_auth::{AuthService, Session, Subject};
-use homekhelper_core::{Core, PolicyRequest};
+use homekhelper_core::{AclRule, Core, PolicyRequest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -35,6 +35,25 @@ struct BootstrapRequest {
 struct LoginRequest {
     username: String,
     password: String,
+}
+
+#[derive(Deserialize)]
+struct CreateUserRequest {
+    username: String,
+    display_name: String,
+    password: String,
+    #[serde(default)]
+    administrator: bool,
+}
+#[derive(Deserialize)]
+struct CreateGroupRequest {
+    name: String,
+    display_name: String,
+}
+#[derive(Deserialize)]
+struct MembershipRequest {
+    username: String,
+    member: bool,
 }
 
 #[derive(Serialize)]
@@ -147,6 +166,122 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
     {
         Ok(session) => Json(session_response(session)).into_response(),
         Err(_) => ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid username or password")
+            .into_response(),
+    }
+}
+
+async fn users(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(error) = authorize(&state, &headers, "users", "users.manage").await {
+        return error.into_response();
+    }
+    match state.core.auth.list_users() {
+        Ok(users) => Json(users).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "could not load users")
+            .into_response(),
+    }
+}
+
+async fn create_user(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateUserRequest>,
+) -> Response {
+    if let Err(error) = authorize(&state, &headers, "users", "users.manage").await {
+        return error.into_response();
+    }
+    match state.core.auth.create_user(
+        &request.username,
+        &request.display_name,
+        &request.password,
+        request.administrator,
+    ) {
+        Ok(user) => (StatusCode::CREATED, Json(user)).into_response(),
+        Err(_) => {
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not create user").into_response()
+        }
+    }
+}
+
+async fn groups(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(error) = authorize(&state, &headers, "groups", "groups.manage").await {
+        return error.into_response();
+    }
+    match state.core.auth.list_groups() {
+        Ok(groups) => Json(groups).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "could not load groups")
+            .into_response(),
+    }
+}
+
+async fn create_group(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateGroupRequest>,
+) -> Response {
+    if let Err(error) = authorize(&state, &headers, "groups", "groups.manage").await {
+        return error.into_response();
+    }
+    match state
+        .core
+        .auth
+        .create_group(&request.name, &request.display_name)
+    {
+        Ok(group) => (StatusCode::CREATED, Json(group)).into_response(),
+        Err(_) => {
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not create group").into_response()
+        }
+    }
+}
+
+async fn set_membership(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(group): Path<String>,
+    Json(request): Json<MembershipRequest>,
+) -> Response {
+    if let Err(error) =
+        authorize(&state, &headers, &format!("group:{group}"), "groups.manage").await
+    {
+        return error.into_response();
+    }
+    match state
+        .core
+        .auth
+        .set_group_membership(&request.username, &group, request.member)
+    {
+        Ok(user) => Json(user).into_response(),
+        Err(_) => {
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update group membership")
+                .into_response()
+        }
+    }
+}
+
+async fn acl_rules(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(error) = authorize(&state, &headers, "policy", "policy.manage").await {
+        return error.into_response();
+    }
+    match state.core.policy.rules() {
+        Ok(rules) => Json(rules).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not load ACL rules",
+        )
+        .into_response(),
+    }
+}
+
+async fn upsert_acl_rule(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(rule): Json<AclRule>,
+) -> Response {
+    if let Err(error) = authorize(&state, &headers, "policy", "policy.manage").await {
+        return error.into_response();
+    }
+    match state.core.policy.upsert_rule(&rule) {
+        Ok(()) => Json(rule).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not save ACL rule")
             .into_response(),
     }
 }
@@ -336,6 +471,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/users", get(users).post(create_user))
+        .route("/api/v1/groups", get(groups).post(create_group))
+        .route("/api/v1/groups/{group}/members", post(set_membership))
+        .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))
         .route("/api/v1/plugins", get(plugins))
         .route("/api/v1/plugins/status", get(plugin_statuses))
         .route(

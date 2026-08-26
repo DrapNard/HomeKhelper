@@ -12,6 +12,7 @@ use std::{
 use uuid::Uuid;
 
 const USERS_NAMESPACE: &str = "auth.users";
+const GROUPS_NAMESPACE: &str = "auth.groups";
 const SESSIONS_NAMESPACE: &str = "auth.sessions";
 const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -49,6 +50,12 @@ pub struct UserRecord {
     pub groups: BTreeSet<String>,
     pub roles: BTreeSet<String>,
     pub capabilities: CapabilitySet,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GroupRecord {
+    pub name: String,
+    pub display_name: String,
 }
 
 impl UserRecord {
@@ -95,6 +102,72 @@ impl AuthService {
 
     pub fn has_users(&self) -> Result<bool> {
         Ok(!self.state.list(USERS_NAMESPACE)?.is_empty())
+    }
+
+    pub fn list_users(&self) -> Result<Vec<UserRecord>> {
+        let mut users: Vec<_> = self
+            .state
+            .list(USERS_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| {
+                serde_json::from_str::<StoredUser>(&value)
+                    .map(|stored| stored.user)
+                    .map_err(Into::into)
+            })
+            .collect::<Result<_>>()?;
+        users.sort_by(|left, right| left.username.cmp(&right.username));
+        Ok(users)
+    }
+
+    pub fn create_group(&self, name: &str, display_name: &str) -> Result<GroupRecord> {
+        let name = normalize_group(name)?;
+        if display_name.trim().is_empty() || display_name.len() > 128 {
+            bail!("group display name must contain between 1 and 128 characters")
+        }
+        let group = GroupRecord {
+            name: name.clone(),
+            display_name: display_name.trim().into(),
+        };
+        if !self
+            .state
+            .insert_if_absent(GROUPS_NAMESPACE, &name, &serde_json::to_string(&group)?)?
+        {
+            bail!("group already exists")
+        }
+        Ok(group)
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<GroupRecord>> {
+        let mut groups: Vec<GroupRecord> = self
+            .state
+            .list(GROUPS_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        groups.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(groups)
+    }
+
+    pub fn set_group_membership(
+        &self,
+        username: &str,
+        group: &str,
+        member: bool,
+    ) -> Result<UserRecord> {
+        let username = normalize_username(username)?;
+        let group = normalize_group(group)?;
+        if self.state.get(GROUPS_NAMESPACE, &group)?.is_none() {
+            bail!("group does not exist")
+        }
+        let mut stored = self.load_user_by_username(&username)?;
+        if member {
+            stored.user.groups.insert(group);
+        } else {
+            stored.user.groups.remove(&group);
+        }
+        self.state
+            .put(USERS_NAMESPACE, &username, &serde_json::to_string(&stored)?)?;
+        Ok(stored.user)
     }
 
     pub fn create_user(
@@ -247,6 +320,10 @@ fn normalize_username(username: &str) -> Result<String> {
     Ok(username)
 }
 
+fn normalize_group(group: &str) -> Result<String> {
+    normalize_username(group)
+}
+
 fn hash_password(password: &str) -> Result<String> {
     let mut salt_bytes = [0u8; 16];
     random_fill(&mut salt_bytes)
@@ -328,5 +405,20 @@ mod tests {
                 .iter()
                 .any(|(_, value)| value.contains(&session.token))
         );
+    }
+
+    #[test]
+    fn group_membership_is_reflected_in_new_sessions() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        auth.create_user("alice", "Alice", "correct horse battery staple", false)
+            .unwrap();
+        auth.create_group("family", "Family").unwrap();
+        auth.set_group_membership("alice", "family", true).unwrap();
+        let session = auth
+            .authenticate_password("alice", "correct horse battery staple")
+            .unwrap();
+        assert!(session.subject.groups.contains("family"));
     }
 }
