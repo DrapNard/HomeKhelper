@@ -10,3 +10,7 @@ async-trait.workspace=true
 homekhelper-auth={path="../../crates/homekhelper-auth"}
 homekhelper-core={path="../../crates/homekhelper-core"}
 homekhelper-plugin-api={path="../../crates/homekhelper-plugin-api"}
+
+[dev-dependencies]
+tokio.workspace=true
+uuid.workspace=true

@@ -43,3 +43,68 @@ impl Plugin for TailnetPolicyPlugin {
         }]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subject() -> Subject {
+        Subject {
+            id: uuid::Uuid::nil(),
+            username: "alice".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_tag_grants_the_documented_policy_decision() {
+        let request = PolicyRequest {
+            resource: "server".into(),
+            action: "server.view".into(),
+            context: [("tailnet_tags".into(), "tag:member,tag:admin".into())]
+                .into_iter()
+                .collect(),
+        };
+        assert!(
+            TailnetPolicyPlugin
+                .evaluate(&subject(), &request)
+                .await
+                .unwrap()
+                .unwrap()
+                .allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_or_non_admin_tags_do_not_grant_access() {
+        let plugin = TailnetPolicyPlugin;
+        let request = PolicyRequest {
+            resource: "server".into(),
+            action: "server.view".into(),
+            context: Default::default(),
+        };
+        assert!(
+            plugin
+                .evaluate(&subject(), &request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let request = PolicyRequest {
+            resource: "server".into(),
+            action: "server.view".into(),
+            context: [("tailnet_tags".into(), "tag:member".into())]
+                .into_iter()
+                .collect(),
+        };
+        assert!(
+            plugin
+                .evaluate(&subject(), &request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

@@ -378,6 +378,102 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct TestPlugin {
+        id: String,
+        init_calls: Arc<AtomicUsize>,
+        start_calls: Arc<AtomicUsize>,
+        fail_init: bool,
+    }
+
+    #[async_trait]
+    impl Plugin for TestPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: self.id.clone(),
+                name: "Test plugin".into(),
+                version: "1".into(),
+                tier: homekhelper_plugin_api::PluginTier::CompileTime,
+                platforms: vec!["test".into()],
+            }
+        }
+
+        async fn init(&self, context: PluginContext) -> Result<()> {
+            self.init_calls.fetch_add(1, Ordering::SeqCst);
+            context.state.put("plugin-tests", &self.id, "initialized")?;
+            if self.fail_init {
+                return Err(anyhow!("test init failure"));
+            }
+            Ok(())
+        }
+
+        async fn start(&self) -> Result<()> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn test_plugin(
+        id: &str,
+        fail_init: bool,
+    ) -> (Arc<TestPlugin>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let start_calls = Arc::new(AtomicUsize::new(0));
+        let plugin = Arc::new(TestPlugin {
+            id: id.into(),
+            init_calls: Arc::clone(&init_calls),
+            start_calls: Arc::clone(&start_calls),
+            fail_init,
+        });
+        (plugin, init_calls, start_calls)
+    }
+
+    #[tokio::test]
+    async fn plugin_registration_initializes_starts_and_publishes_an_event() {
+        let state = StateStore::open(":memory:").unwrap();
+        let events = EventBus::new(4);
+        let mut receiver = events.subscribe();
+        let manager = PluginManager::new(events, state.clone());
+        let (plugin, init_calls, start_calls) = test_plugin("test.lifecycle", false);
+
+        manager.register(plugin).await.unwrap();
+
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1);
+        assert!(manager.get("test.lifecycle").is_some());
+        assert_eq!(
+            state
+                .get("plugin-tests", "test.lifecycle")
+                .unwrap()
+                .as_deref(),
+            Some("initialized")
+        );
+        let event = receiver.recv().await.unwrap();
+        assert_eq!(event.topic, "plugin.started");
+        assert_eq!(event.payload["id"], "test.lifecycle");
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_failed_plugins_are_not_registered() {
+        let state = StateStore::open(":memory:").unwrap();
+        let manager = PluginManager::new(EventBus::new(4), state);
+        let (first, _, _) = test_plugin("test.duplicate", false);
+        manager.register(first).await.unwrap();
+        let (duplicate, duplicate_init, duplicate_start) = test_plugin("test.duplicate", false);
+        assert!(manager.register(duplicate).await.is_err());
+        assert_eq!(duplicate_init.load(Ordering::SeqCst), 0);
+        assert_eq!(duplicate_start.load(Ordering::SeqCst), 0);
+
+        let (failed, failed_init, failed_start) = test_plugin("test.failed", true);
+        assert!(manager.register(failed).await.is_err());
+        assert_eq!(failed_init.load(Ordering::SeqCst), 1);
+        assert_eq!(failed_start.load(Ordering::SeqCst), 0);
+        assert!(manager.get("test.failed").is_none());
+    }
 
     #[tokio::test]
     async fn acl_deny_wins_at_the_same_priority() {

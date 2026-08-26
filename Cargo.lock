@@ -637,6 +637,8 @@ dependencies = [
  "homekhelper-auth",
  "homekhelper-core",
  "homekhelper-plugin-api",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

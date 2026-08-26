@@ -46,3 +46,24 @@ impl Plugin for NotificationsPlugin {
         serde_json::json!({"state":"healthy","count":self.items.read().unwrap().len()})
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_buffer_is_bounded_and_keeps_recent_entries() {
+        let plugin = NotificationsPlugin::default();
+        for index in 0..65 {
+            plugin.push(Notification {
+                level: "info".into(),
+                title: index.to_string(),
+                body: String::new(),
+            });
+        }
+        let notifications = plugin.list();
+        assert_eq!(notifications.len(), 64);
+        assert_eq!(notifications.first().unwrap().title, "1");
+        assert_eq!(notifications.last().unwrap().title, "64");
+    }
+}
