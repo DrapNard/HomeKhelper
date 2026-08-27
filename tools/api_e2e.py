@@ -153,6 +153,88 @@ def main() -> int:
             expect_status(
                 lambda: request(
                     opener,
+                    "/api/v1/users",
+                    {
+                        "username": "limiteduser",
+                        "display_name": "Limited User",
+                        "password": "limited-user-password-is-long-enough",
+                    },
+                    csrf,
+                ),
+                201,
+            )
+            limited_cookies = http.cookiejar.CookieJar()
+            limited_opener = urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(limited_cookies)
+            )
+            with request(
+                limited_opener,
+                "/api/v1/auth/login",
+                {"username": "limiteduser", "password": "limited-user-password-is-long-enough"},
+            ) as response:
+                limited_csrf = json.load(response)["csrf_token"]
+            expect_status(
+                lambda: request(
+                    limited_opener,
+                    "/api/v1/plugins/apps.core/operations/upsert",
+                    {
+                        "id": "limited-app",
+                        "name": "Limited app",
+                        "url": "https://example.invalid",
+                        "embed_url": None,
+                        "icon": None,
+                        "enabled": True,
+                    },
+                    limited_csrf,
+                ),
+                403,
+            )
+            allow_rule = {
+                "id": "e2e-allow-limited-apps",
+                "priority": 100,
+                "subject": {"user": "limiteduser"},
+                "resource": "plugin:apps.core",
+                "action": "app.manage",
+                "effect": "allow",
+            }
+            expect_status(lambda: request(opener, "/api/v1/policy/rules", allow_rule, csrf), 200)
+            expect_status(
+                lambda: request(
+                    limited_opener,
+                    "/api/v1/plugins/apps.core/operations/upsert",
+                    {
+                        "id": "limited-app",
+                        "name": "Limited app",
+                        "url": "https://example.invalid",
+                        "embed_url": None,
+                        "icon": None,
+                        "enabled": True,
+                    },
+                    limited_csrf,
+                ),
+                200,
+            )
+            deny_rule = {**allow_rule, "id": "e2e-deny-limited-apps", "effect": "deny"}
+            expect_status(lambda: request(opener, "/api/v1/policy/rules", deny_rule, csrf), 200)
+            expect_status(
+                lambda: request(
+                    limited_opener,
+                    "/api/v1/plugins/apps.core/operations/upsert",
+                    {
+                        "id": "limited-app",
+                        "name": "Limited app",
+                        "url": "https://example.invalid",
+                        "embed_url": None,
+                        "icon": None,
+                        "enabled": True,
+                    },
+                    limited_csrf,
+                ),
+                403,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
                     "/api/v1/users/e2euser",
                     {"password": "e2e-user-new-password-is-long-enough"},
                     csrf,
@@ -193,7 +275,7 @@ def main() -> int:
             )
             print(
                 "API E2E passed: auth, browser CSRF restore, generic plugin operations, "
-                "user safety, throttle, and audit log"
+                "ACL deny precedence, user safety, throttle, and audit log"
             )
             return 0
         finally:
