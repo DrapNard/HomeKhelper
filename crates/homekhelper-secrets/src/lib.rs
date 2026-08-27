@@ -7,6 +7,201 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(target_os = "macos")]
+mod macos_keychain {
+    use anyhow::{Context, Result, bail};
+    use std::{ffi::CString, os::raw::c_char, ptr};
+
+    type CfTypeRef = *const std::ffi::c_void;
+    type CfStringRef = CfTypeRef;
+    type CfDataRef = CfTypeRef;
+    type CfDictionaryRef = CfTypeRef;
+    type CfMutableDictionaryRef = *mut std::ffi::c_void;
+    type OsStatus = i32;
+
+    const ERR_SEC_DUPLICATE_ITEM: OsStatus = -25299;
+    const ERR_SEC_ITEM_NOT_FOUND: OsStatus = -25300;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "Security", kind = "framework")]
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: CfTypeRef;
+        static kSecClass: CfTypeRef;
+        static kSecClassGenericPassword: CfTypeRef;
+        static kSecAttrService: CfTypeRef;
+        static kSecAttrAccount: CfTypeRef;
+        static kSecValueData: CfTypeRef;
+        static kSecReturnData: CfTypeRef;
+        static kSecMatchLimit: CfTypeRef;
+        static kSecMatchLimitOne: CfTypeRef;
+
+        fn CFStringCreateWithCString(
+            allocator: CfTypeRef,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CfStringRef;
+        fn CFDataCreate(allocator: CfTypeRef, bytes: *const u8, length: isize) -> CfDataRef;
+        fn CFDataGetLength(data: CfDataRef) -> isize;
+        fn CFDataGetBytePtr(data: CfDataRef) -> *const u8;
+        fn CFDictionaryCreateMutable(
+            allocator: CfTypeRef,
+            capacity: isize,
+            key_callbacks: *const std::ffi::c_void,
+            value_callbacks: *const std::ffi::c_void,
+        ) -> CfMutableDictionaryRef;
+        fn CFDictionarySetValue(
+            dictionary: CfMutableDictionaryRef,
+            key: *const std::ffi::c_void,
+            value: *const std::ffi::c_void,
+        );
+        fn CFRelease(value: CfTypeRef);
+        fn SecItemAdd(attributes: CfDictionaryRef, result: *mut CfTypeRef) -> OsStatus;
+        fn SecItemCopyMatching(query: CfDictionaryRef, result: *mut CfTypeRef) -> OsStatus;
+        fn SecItemUpdate(query: CfDictionaryRef, attributes_to_update: CfDictionaryRef)
+        -> OsStatus;
+        fn SecItemDelete(query: CfDictionaryRef) -> OsStatus;
+    }
+
+    struct CfOwned(CfTypeRef);
+
+    impl CfOwned {
+        fn new(value: CfTypeRef, what: &str) -> Result<Self> {
+            if value.is_null() {
+                bail!("{what} returned null")
+            }
+            Ok(Self(value))
+        }
+
+        fn as_ref(&self) -> CfTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            // Invariant: CfOwned is created only from CoreFoundation objects returned with
+            // ownership by the APIs above, so exactly one CFRelease balances that ownership.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    fn status(operation: &str, value: OsStatus) -> Result<()> {
+        if value == 0 {
+            Ok(())
+        } else {
+            bail!("{operation} failed with OSStatus {value}")
+        }
+    }
+
+    fn cf_string(value: &str) -> Result<CfOwned> {
+        let value = CString::new(value).context("Keychain identifier contains a NUL byte")?;
+        // The CString is valid UTF-8 input and CoreFoundation copies it before this call returns.
+        let raw = unsafe {
+            CFStringCreateWithCString(ptr::null(), value.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        };
+        CfOwned::new(raw, "CFStringCreateWithCString")
+    }
+
+    fn cf_data(value: &[u8]) -> Result<CfOwned> {
+        let length = isize::try_from(value.len()).context("secret is too large for Keychain")?;
+        // The byte slice stays alive for the duration of the call; CFDataCreate copies its bytes.
+        let raw = unsafe { CFDataCreate(ptr::null(), value.as_ptr(), length) };
+        CfOwned::new(raw, "CFDataCreate")
+    }
+
+    fn dictionary() -> Result<CfOwned> {
+        // No-retain callbacks are safe here: each referenced CF value is held by a local CfOwned
+        // for the entire synchronous Security.framework call that consumes this dictionary.
+        let raw = unsafe { CFDictionaryCreateMutable(ptr::null(), 0, ptr::null(), ptr::null()) };
+        CfOwned::new(raw, "CFDictionaryCreateMutable")
+    }
+
+    fn set(dictionary: &CfOwned, key: CfTypeRef, value: CfTypeRef) {
+        // All pointers are valid CoreFoundation values for this synchronous dictionary mutation.
+        unsafe { CFDictionarySetValue(dictionary.as_ref() as _, key, value) };
+    }
+
+    fn query(service: &str, account: &str) -> Result<(CfOwned, CfOwned, CfOwned)> {
+        let service = cf_string(service)?;
+        let account = cf_string(account)?;
+        let query = dictionary()?;
+        // Security.framework constants are immutable process-lifetime CF objects.
+        unsafe {
+            set(&query, kSecClass, kSecClassGenericPassword);
+            set(&query, kSecAttrService, service.as_ref());
+            set(&query, kSecAttrAccount, account.as_ref());
+        }
+        Ok((query, service, account))
+    }
+
+    pub fn put(service: &str, account: &str, secret: &[u8]) -> Result<()> {
+        let (query, _service, _account) = query(service, account)?;
+        let secret = cf_data(secret)?;
+        let updates = dictionary()?;
+        // kSecValueData is the documented binary Keychain value field.
+        unsafe { set(&updates, kSecValueData, secret.as_ref()) };
+        let updated = unsafe { SecItemUpdate(query.as_ref(), updates.as_ref()) };
+        if updated == 0 {
+            return Ok(());
+        }
+        if updated != ERR_SEC_ITEM_NOT_FOUND {
+            return status("SecItemUpdate", updated);
+        }
+
+        let attributes = dictionary()?;
+        unsafe {
+            set(&attributes, kSecClass, kSecClassGenericPassword);
+            set(&attributes, kSecAttrService, _service.as_ref());
+            set(&attributes, kSecAttrAccount, _account.as_ref());
+            set(&attributes, kSecValueData, secret.as_ref());
+        }
+        let added = unsafe { SecItemAdd(attributes.as_ref(), ptr::null_mut()) };
+        if added == ERR_SEC_DUPLICATE_ITEM {
+            // A concurrent writer created the item between update and add; update it once.
+            return status("SecItemUpdate after concurrent add", unsafe {
+                SecItemUpdate(query.as_ref(), updates.as_ref())
+            });
+        }
+        status("SecItemAdd", added)
+    }
+
+    pub fn get(service: &str, account: &str) -> Result<Option<Vec<u8>>> {
+        let (query, _service, _account) = query(service, account)?;
+        unsafe {
+            set(&query, kSecReturnData, kCFBooleanTrue);
+            set(&query, kSecMatchLimit, kSecMatchLimitOne);
+        }
+        let mut result = ptr::null();
+        let found = unsafe { SecItemCopyMatching(query.as_ref(), &mut result) };
+        if found == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok(None);
+        }
+        status("SecItemCopyMatching", found)?;
+        let data = CfOwned::new(result, "SecItemCopyMatching result")?;
+        let length = unsafe { CFDataGetLength(data.as_ref()) };
+        if length < 0 {
+            bail!("Keychain returned a negative data length")
+        }
+        let bytes = unsafe { CFDataGetBytePtr(data.as_ref()) };
+        if bytes.is_null() && length != 0 {
+            bail!("Keychain returned null data")
+        }
+        // CFData remains owned by `data` until the copied Vec has been constructed.
+        let value = unsafe { std::slice::from_raw_parts(bytes, length as usize) }.to_vec();
+        Ok(Some(value))
+    }
+
+    pub fn delete(service: &str, account: &str) -> Result<()> {
+        let (query, _service, _account) = query(service, account)?;
+        let deleted = unsafe { SecItemDelete(query.as_ref()) };
+        if deleted == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok(());
+        }
+        status("SecItemDelete", deleted)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub enum SecretBackendKind {
     MacOsKeychain,
@@ -53,67 +248,48 @@ impl SecretStore for MacOsKeychainStore {
     async fn put(&self, ns: &str, key: &str, secret: &[u8]) -> Result<()> {
         safe_component(ns)?;
         safe_component(key)?;
-        let value = String::from_utf8(secret.to_vec())
-            .context("Keychain backend currently accepts UTF-8 secrets")?;
-        let status = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                &self.service(ns),
-                "-a",
-                key,
-                "-w",
-                &value,
-            ])
-            .status()?;
-        if !status.success() {
-            bail!("security add-generic-password failed")
-        };
-        Ok(())
+        macos_put(&self.service(ns), key, secret)
     }
     async fn get(&self, ns: &str, key: &str) -> Result<Option<Vec<u8>>> {
         safe_component(ns)?;
         safe_component(key)?;
-        let out = Command::new("security")
-            .args([
-                "find-generic-password",
-                "-s",
-                &self.service(ns),
-                "-a",
-                key,
-                "-w",
-            ])
-            .output()?;
-        if out.status.success() {
-            let mut v = out.stdout;
-            if v.last() == Some(&b'\n') {
-                v.pop();
-            }
-            Ok(Some(v))
-        } else {
-            Ok(None)
-        }
+        macos_get(&self.service(ns), key)
     }
     async fn delete(&self, ns: &str, key: &str) -> Result<()> {
         safe_component(ns)?;
         safe_component(key)?;
-        let out = Command::new("security")
-            .args([
-                "delete-generic-password",
-                "-s",
-                &self.service(ns),
-                "-a",
-                key,
-            ])
-            .output()?;
-        if !out.status.success()
-            && !String::from_utf8_lossy(&out.stderr).contains("could not be found")
-        {
-            bail!("security delete-generic-password failed")
-        };
-        Ok(())
+        macos_delete(&self.service(ns), key)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_put(service: &str, account: &str, secret: &[u8]) -> Result<()> {
+    macos_keychain::put(service, account, secret)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_put(_: &str, _: &str, _: &[u8]) -> Result<()> {
+    bail!("macOS Keychain is unavailable on this platform")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_get(service: &str, account: &str) -> Result<Option<Vec<u8>>> {
+    macos_keychain::get(service, account)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_get(_: &str, _: &str) -> Result<Option<Vec<u8>>> {
+    bail!("macOS Keychain is unavailable on this platform")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_delete(service: &str, account: &str) -> Result<()> {
+    macos_keychain::delete(service, account)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_delete(_: &str, _: &str) -> Result<()> {
+    bail!("macOS Keychain is unavailable on this platform")
 }
 
 /// Linux store backed by systemd-creds. With TPM2 available, ciphertext is sealed to
@@ -278,5 +454,19 @@ mod tests {
         assert!(store.put("x", "y", b"secret").await.is_err());
         assert!(store.get("x", "y").await.is_err());
         assert!(store.delete("x", "y").await.is_err());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn macos_keychain_fails_closed_when_not_on_macos() {
+        let store = MacOsKeychainStore::new("app.homekhelper");
+        assert!(
+            store
+                .put("plugin", "token", b"binary\0secret")
+                .await
+                .is_err()
+        );
+        assert!(store.get("plugin", "token").await.is_err());
+        assert!(store.delete("plugin", "token").await.is_err());
     }
 }
