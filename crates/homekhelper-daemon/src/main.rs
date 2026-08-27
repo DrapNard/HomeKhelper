@@ -19,7 +19,7 @@ async fn main() -> Result<()> {
         .compact()
         .with_max_level(tracing::Level::INFO)
         .init();
-    let config = Config::default();
+    let config = Config::from_environment()?;
     let state_store = StateStore::open(&config.state_path)?;
     let core = Arc::new(Core::new(state_store));
     core.plugins
