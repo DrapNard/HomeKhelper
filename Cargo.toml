@@ -11,6 +11,7 @@ members = [
   "crates/homekhelper-capabilities",
   "crates/homekhelper-plugin-api",
   "crates/homekhelper-plugin-runtime",
+  "crates/homekhelper-wasm-runtime",
   "crates/homekhelper-oidc",
   "crates/homekhelper-platform",
   "crates/homekhelper-privileged",
@@ -54,6 +55,8 @@ tokio = { version = "1", default-features = false, features = ["macros", "rt", "
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+wasmi = "0.31"
+wat = "1"
 
 [profile.release]
 opt-level = 3
