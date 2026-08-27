@@ -10,8 +10,11 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, RwLock},
 };
+use uuid::Uuid;
 
 const ACL_NAMESPACE: &str = "policy.acl";
+const AUDIT_NAMESPACE: &str = "audit.records";
+const AUDIT_RETENTION: usize = 10_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +81,84 @@ pub struct PolicyDecision {
     pub reason: String,
     #[serde(default)]
     pub obligations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub id: String,
+    pub timestamp_unix: u64,
+    pub subject: String,
+    pub resource: String,
+    pub action: String,
+    pub allowed: bool,
+    pub reason: String,
+}
+
+#[derive(Clone)]
+pub struct AuditLog {
+    state: StateStore,
+}
+
+impl AuditLog {
+    pub fn new(state: StateStore) -> Self {
+        Self { state }
+    }
+
+    pub fn record(
+        &self,
+        subject: impl Into<String>,
+        resource: impl Into<String>,
+        action: impl Into<String>,
+        allowed: bool,
+        reason: impl Into<String>,
+    ) -> Result<()> {
+        let record = AuditRecord {
+            id: Uuid::new_v4().to_string(),
+            timestamp_unix: current_unix(),
+            subject: subject.into(),
+            resource: resource.into(),
+            action: action.into(),
+            allowed,
+            reason: reason.into(),
+        };
+        self.state.put(
+            AUDIT_NAMESPACE,
+            &format!("{:020}-{}", record.timestamp_unix, record.id),
+            &serde_json::to_string(&record)?,
+        )?;
+        let records = self.state.list(AUDIT_NAMESPACE)?;
+        if records.len() > AUDIT_RETENTION {
+            let excess = records.len() - AUDIT_RETENTION;
+            for (key, _) in records.into_iter().take(excess) {
+                self.state.delete(AUDIT_NAMESPACE, &key)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list(&self, limit: usize) -> Result<Vec<AuditRecord>> {
+        let mut records: Vec<AuditRecord> = self
+            .state
+            .list(AUDIT_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        records.sort_by(|left, right| {
+            right
+                .timestamp_unix
+                .cmp(&left.timestamp_unix)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        records.truncate(limit.min(AUDIT_RETENTION));
+        Ok(records)
+    }
+}
+
+fn current_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 #[async_trait]
@@ -342,6 +423,7 @@ impl PluginManager {
 
 #[derive(Clone)]
 pub struct Core {
+    pub audit: Arc<AuditLog>,
     pub auth: Arc<AuthService>,
     pub events: EventBus,
     pub plugins: Arc<PluginManager>,
@@ -354,6 +436,7 @@ impl Core {
     pub fn new(state: StateStore) -> Self {
         let events = EventBus::default();
         Self {
+            audit: Arc::new(AuditLog::new(state.clone())),
             auth: Arc::new(AuthService::new(state.clone())),
             plugins: Arc::new(PluginManager::new(events.clone(), state.clone())),
             policy: Arc::new(PolicyEngine::new(state.clone())),
@@ -601,5 +684,23 @@ mod tests {
                 .await
                 .allowed
         );
+    }
+
+    #[test]
+    fn audit_log_persists_security_records() {
+        let audit = AuditLog::new(StateStore::open(":memory:").unwrap());
+        audit
+            .record(
+                "alice",
+                "share:family",
+                "share.manage",
+                false,
+                "ACL rule deny",
+            )
+            .unwrap();
+        let records = audit.list(10).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].subject, "alice");
+        assert!(!records[0].allowed);
     }
 }

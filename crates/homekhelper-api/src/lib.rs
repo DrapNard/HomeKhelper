@@ -132,7 +132,22 @@ async fn authorize(
     resource: &str,
     action: &str,
 ) -> Result<Subject, ApiErrorResponse> {
-    let subject = subject_from_headers(headers, state.dev_bootstrap_auth, &state.core.auth)?;
+    let subject = match subject_from_headers(headers, state.dev_bootstrap_auth, &state.core.auth) {
+        Ok(subject) => subject,
+        Err(error) => {
+            state
+                .core
+                .audit
+                .record("anonymous", resource, action, false, &error.error)
+                .map_err(|_| {
+                    ApiErrorResponse::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "could not record audit event",
+                    )
+                })?;
+            return Err(error);
+        }
+    };
     let decision = state
         .core
         .policy
@@ -145,6 +160,22 @@ async fn authorize(
             },
         )
         .await;
+    state
+        .core
+        .audit
+        .record(
+            &subject.username,
+            resource,
+            action,
+            decision.allowed,
+            &decision.reason,
+        )
+        .map_err(|_| {
+            ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not record audit event",
+            )
+        })?;
     if decision.allowed {
         Ok(subject)
     } else {
@@ -152,6 +183,20 @@ async fn authorize(
             StatusCode::FORBIDDEN,
             decision.reason,
         ))
+    }
+}
+
+async fn audit_records(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(error) = authorize(&state, &headers, "audit", "audit.view").await {
+        return error.into_response();
+    }
+    match state.core.audit.list(500) {
+        Ok(records) => Json(records).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not load audit log",
+        )
+        .into_response(),
     }
 }
 
@@ -172,12 +217,41 @@ async fn bootstrap(
         &request.display_name,
         &request.password,
     ) {
-        Ok(user) => (StatusCode::CREATED, Json(user)).into_response(),
-        Err(_) => ApiErrorResponse::new(
-            StatusCode::BAD_REQUEST,
-            "could not create the initial administrator",
-        )
-        .into_response(),
+        Ok(user) => {
+            if state
+                .core
+                .audit
+                .record(
+                    &user.username,
+                    "users",
+                    "users.bootstrap",
+                    true,
+                    "initial administrator created",
+                )
+                .is_err()
+            {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not record audit event",
+                )
+                .into_response();
+            }
+            (StatusCode::CREATED, Json(user)).into_response()
+        }
+        Err(_) => {
+            let _ = state.core.audit.record(
+                "anonymous",
+                "users",
+                "users.bootstrap",
+                false,
+                "initial administrator creation rejected",
+            );
+            ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "could not create the initial administrator",
+            )
+            .into_response()
+        }
     }
 }
 
@@ -188,6 +262,24 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
         .authenticate_password(&request.username, &request.password)
     {
         Ok(session) => {
+            if state
+                .core
+                .audit
+                .record(
+                    &session.subject.username,
+                    "auth",
+                    "auth.login",
+                    true,
+                    "password login",
+                )
+                .is_err()
+            {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not record audit event",
+                )
+                .into_response();
+            }
             let max_age = session.expires_at_unix.saturating_sub(current_unix());
             let cookie = format!(
                 "homekhelper_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}",
@@ -199,8 +291,17 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
             )
                 .into_response()
         }
-        Err(_) => ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid username or password")
-            .into_response(),
+        Err(_) => {
+            let _ = state.core.audit.record(
+                "anonymous",
+                "auth",
+                "auth.login",
+                false,
+                "invalid password login",
+            );
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid username or password")
+                .into_response()
+        }
     }
 }
 
@@ -531,6 +632,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/ui/contributions", get(plugin_ui))
         .route("/api/v1/performance", get(performance))
         .route("/api/v1/policy/check", post(policy_check))
+        .route("/api/v1/audit", get(audit_records))
         .route("/api/v1/events", get(events_ws))
         .with_state(state)
 }
