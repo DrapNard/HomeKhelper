@@ -161,15 +161,22 @@ impl Plugin for FilesPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static TEMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
     fn plugin() -> (FilesPlugin, PathBuf) {
         let root = std::env::temp_dir().join(format!(
-            "homekhelper-files-{}",
+            "homekhelper-files-{}-{}-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed),
         ));
         (FilesPlugin::new(&root), root)
     }
