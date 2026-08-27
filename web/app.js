@@ -178,8 +178,43 @@ document.querySelector('[data-action="theme"]').onclick = () => {
 };
 document.querySelector('[data-action="search"]').onclick = () =>
   toast('Search will include apps, files, and plugins as they are installed.');
-document.querySelector('[data-action="add-app"]').onclick = () =>
-  toast('Install a container or native runtime plugin before adding apps.');
+document.querySelector('[data-action="add-app"]').onclick = () => {
+  const dialog = document.querySelector('#add-app-dialog');
+  const form = document.querySelector('#add-app-form');
+  document.querySelector('#add-app-error').hidden = true;
+  form.reset();
+  dialog.showModal();
+};
+document.querySelectorAll('[data-action="close-add-app"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#add-app-dialog').close();
+});
+document.querySelector('#add-app-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const error = document.querySelector('#add-app-error');
+  error.hidden = true;
+  const icon = form.get('icon').trim();
+  try {
+    await json('/api/v1/plugins/apps.core/operations/upsert', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: form.get('id').trim(),
+        name: form.get('name').trim(),
+        url: form.get('url').trim(),
+        embed_url: null,
+        icon: icon || null,
+        enabled: form.get('enabled') === 'on',
+      }),
+    });
+    document.querySelector('#add-app-dialog').close();
+    toast('Application launcher saved');
+    await refresh();
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'The application launcher could not be saved.');
+    error.hidden = false;
+  }
+};
 document.querySelector('[data-action="settings"]').onclick = async () => {
   const root = document.querySelector('#server-settings');
   root.textContent = 'Loading server information…';
@@ -209,6 +244,11 @@ function toast(message) {
   node.classList.add('visible');
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => node.classList.remove('visible'), 3200);
+}
+function errorMessage(reason, fallback) {
+  const message = String(reason.message || reason);
+  if (!message || message === '[object Object]') return fallback;
+  return message.replace(/^\"|\"$/g, '');
 }
 applyTheme();
 renderNav();

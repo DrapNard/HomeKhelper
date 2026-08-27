@@ -94,6 +94,54 @@
         <div class="dialog-actions"><button class="soft-button" type="submit">Sign in</button></div>
       </form>
     </dialog>
+    <dialog id="add-app-dialog">
+      <form id="add-app-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Applications</div>
+            <h2>Add application launcher</h2>
+          </div>
+          <button class="icon-button" type="button" data-action="close-add-app">×</button>
+        </div>
+        <p>
+          Create a launcher for an application you already manage. Only secure HTTP or HTTPS URLs
+          are accepted.
+        </p>
+        <p id="add-app-error" class="login-error" hidden></p>
+        <label class="field-label"
+          >Identifier<input
+            name="id"
+            pattern="[A-Za-z0-9._-]+"
+            maxlength="96"
+            placeholder="jellyfin"
+            required
+          />
+        </label>
+        <label class="field-label"
+          >Name<input name="name" maxlength="128" placeholder="Jellyfin" required />
+        </label>
+        <label class="field-label"
+          >Application URL<input
+            name="url"
+            type="url"
+            inputmode="url"
+            placeholder="https://media.example"
+            required
+          />
+        </label>
+        <label class="field-label"
+          >Icon letter <span class="hint">optional</span
+          ><input name="icon" maxlength="8" placeholder="J" />
+        </label>
+        <label class="checkbox-label"
+          ><input name="enabled" type="checkbox" checked /> Show on dashboard</label
+        >
+        <div class="dialog-actions">
+          <button class="link-button" type="button" data-action="close-add-app">Cancel</button>
+          <button class="soft-button" type="submit">Save application</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="server-settings-dialog">
       <form method="dialog">
         <div class="dialog-head">
