@@ -738,6 +738,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-privileged"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "homekhelper-sdk"
 version = "0.0.1"
 dependencies = [

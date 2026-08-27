@@ -11,6 +11,7 @@ members = [
   "crates/homekhelper-capabilities",
   "crates/homekhelper-plugin-api",
   "crates/homekhelper-platform",
+  "crates/homekhelper-privileged",
   "crates/homekhelper-sdk",
   "crates/homekhelper-secrets",
   "crates/homekhelper-snapshotfs",
