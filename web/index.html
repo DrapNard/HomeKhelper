@@ -35,23 +35,26 @@
             <div class="avatar">D</div>
           </div>
         </header>
-        <section class="hero">
-          <div>
-            <span class="status-dot"></span><strong id="server-status">Connecting…</strong>
-            <p id="server-meta">HomeKhelper daemon</p>
+        <div id="dashboard-content">
+          <section class="hero">
+            <div>
+              <span class="status-dot"></span><strong id="server-status">Connecting…</strong>
+              <p id="server-meta">HomeKhelper daemon</p>
+            </div>
+            <button id="refresh" class="soft-button">Refresh</button>
+          </section>
+          <div class="section-title">
+            <h2>Apps & services</h2>
+            <button class="link-button" data-action="add-app">+ Add app</button>
           </div>
-          <button id="refresh" class="soft-button">Refresh</button>
-        </section>
-        <div class="section-title">
-          <h2>Apps & services</h2>
-          <button class="link-button" data-action="add-app">+ Add app</button>
+          <section id="apps" class="apps-grid"></section>
+          <div class="section-title">
+            <h2>At a glance</h2>
+            <span class="hint">Drag cards to reorder</span>
+          </div>
+          <section id="widgets" class="widget-grid"></section>
         </div>
-        <section id="apps" class="apps-grid"></section>
-        <div class="section-title">
-          <h2>At a glance</h2>
-          <span class="hint">Drag cards to reorder</span>
-        </div>
-        <section id="widgets" class="widget-grid"></section>
+        <section id="plugin-page" hidden></section>
       </main>
     </div>
     <dialog id="customize-dialog">

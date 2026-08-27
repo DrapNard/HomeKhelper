@@ -29,6 +29,7 @@ function renderNav() {
     b.onclick = () => selectView(id, label);
     root.append(b);
   }
+  renderPluginNav();
 }
 function renderSettings() {
   const root = document.querySelector('#nav-settings');
@@ -232,11 +233,17 @@ function selectView(id, label) {
   document.querySelector('#page-kicker').textContent =
     id === 'home' ? 'Good evening' : `Workspace · ${label}`;
   renderNav();
-  toast(
-    id === 'home'
-      ? 'Dashboard selected'
-      : `${label} is available when its supporting plugin is installed.`,
-  );
+  const dashboard = document.querySelector('#dashboard-content');
+  const page = document.querySelector('#plugin-page');
+  if (id === 'files') {
+    dashboard.hidden = true;
+    page.hidden = false;
+    hkPluginConsole('files.core', page).catch((error) => renderPluginError(page, error));
+    return;
+  }
+  dashboard.hidden = false;
+  page.hidden = true;
+  if (id === 'apps') document.querySelector('#apps').scrollIntoView({ behavior: 'smooth' });
 }
 function toast(message) {
   const node = document.querySelector('#toast');
@@ -298,12 +305,36 @@ function renderPluginNav() {
     if (item.type !== 'page') continue;
     if (root.querySelector(`[data-plugin="${plugin}"]`)) continue;
     const b = document.createElement('button');
-    b.className = 'nav-item';
+    b.className = 'nav-item' + (activeView === `plugin:${plugin}` ? ' active' : '');
     b.dataset.plugin = plugin;
     b.innerHTML = `<span>◇</span><span>${item.title}</span>`;
     b.title = item.route;
+    b.onclick = () => selectPluginPage(plugin, item.title);
     root.append(b);
   }
+}
+
+async function selectPluginPage(pluginId, title) {
+  activeView = `plugin:${pluginId}`;
+  document.querySelector('#page-title').textContent = title;
+  document.querySelector('#page-kicker').textContent = 'Installed plugin';
+  document.querySelector('#dashboard-content').hidden = true;
+  const page = document.querySelector('#plugin-page');
+  page.hidden = false;
+  renderNav();
+  try {
+    await hkPluginConsole(pluginId, page);
+  } catch (error) {
+    renderPluginError(page, error);
+  }
+}
+
+function renderPluginError(target, error) {
+  target.replaceChildren();
+  const message = document.createElement('p');
+  message.className = 'login-error';
+  message.textContent = errorMessage(error, 'The plugin page could not be loaded.');
+  target.append(message);
 }
 
 function escapeHtml(value) {
