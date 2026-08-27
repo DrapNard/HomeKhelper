@@ -4,6 +4,106 @@ use homekhelper_events::EventBus;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 
+/// The version of the stable C ABI used by trusted native plugins.
+pub const NATIVE_PLUGIN_ABI_V1: u32 = 1;
+pub const NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL: &str = "homekhelper_plugin_descriptor_v1";
+const MAX_NATIVE_ABI_STRING_BYTES: usize = 1024;
+
+/// A byte string that may cross the native plugin boundary. It deliberately has no
+/// Rust ownership or allocator semantics; the plugin owns the memory for the life of
+/// its loaded library.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeAbiString {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl NativeAbiString {
+    pub const fn from_static(value: &'static str) -> Self {
+        Self {
+            ptr: value.as_ptr(),
+            len: value.len(),
+        }
+    }
+}
+
+/// A versioned, C-compatible native plugin descriptor. Rust `String`, `Vec`, trait
+/// objects, `Result`, and Rust enums are intentionally absent from this boundary.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginDescriptorV1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub id: NativeAbiString,
+    pub name: NativeAbiString,
+    pub version: NativeAbiString,
+}
+
+pub type NativePluginDescriptorV1Fn = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedNativePluginDescriptor {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+}
+
+/// Validate a descriptor returned by a trusted native plugin.
+///
+/// # Safety
+///
+/// `descriptor` and its strings must point to readable memory owned by a loaded plugin
+/// library and remain valid for this call. Native plugins are privileged by design.
+pub unsafe fn validate_native_plugin_descriptor_v1(
+    descriptor: *const NativePluginDescriptorV1,
+) -> Result<ValidatedNativePluginDescriptor> {
+    if descriptor.is_null() {
+        return Err(anyhow!("native plugin returned a null descriptor"));
+    }
+    // Safety: upheld by this function's caller contract; the pointer is checked for null first.
+    let descriptor = unsafe { &*descriptor };
+    if descriptor.abi_version != NATIVE_PLUGIN_ABI_V1 {
+        return Err(anyhow!(
+            "native plugin ABI {} is incompatible with host ABI {}",
+            descriptor.abi_version,
+            NATIVE_PLUGIN_ABI_V1
+        ));
+    }
+    if descriptor.struct_size != std::mem::size_of::<NativePluginDescriptorV1>() as u32 {
+        return Err(anyhow!("native plugin descriptor has an incompatible size"));
+    }
+    let id = unsafe { decode_native_abi_string(descriptor.id) }?;
+    if !id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || id.is_empty()
+    {
+        return Err(anyhow!("native plugin descriptor id is not portable"));
+    }
+    Ok(ValidatedNativePluginDescriptor {
+        id,
+        name: unsafe { decode_native_abi_string(descriptor.name) }?,
+        version: unsafe { decode_native_abi_string(descriptor.version) }?,
+    })
+}
+
+/// # Safety
+///
+/// `value.ptr` must be readable for `value.len` bytes and remain valid throughout this call.
+unsafe fn decode_native_abi_string(value: NativeAbiString) -> Result<String> {
+    if value.len > MAX_NATIVE_ABI_STRING_BYTES || (value.ptr.is_null() && value.len != 0) {
+        return Err(anyhow!("native plugin returned an invalid ABI string"));
+    }
+    // Safety: upheld by this function's caller contract, after enforcing the allocation bound.
+    let bytes = unsafe { std::slice::from_raw_parts(value.ptr, value.len) };
+    let text = std::str::from_utf8(bytes).map_err(|_| anyhow!("native ABI string is not UTF-8"))?;
+    if text.is_empty() {
+        return Err(anyhow!("native ABI string cannot be empty"));
+    }
+    Ok(text.into())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum PluginTier {
     CompileTime,
@@ -86,5 +186,50 @@ pub trait Plugin: Send + Sync {
         _input: serde_json::Value,
     ) -> Result<serde_json::Value> {
         Err(anyhow!("unknown operation {operation}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn descriptor() -> NativePluginDescriptorV1 {
+        NativePluginDescriptorV1 {
+            abi_version: NATIVE_PLUGIN_ABI_V1,
+            struct_size: std::mem::size_of::<NativePluginDescriptorV1>() as u32,
+            id: NativeAbiString::from_static("storage.zfs"),
+            name: NativeAbiString::from_static("ZFS Storage"),
+            version: NativeAbiString::from_static("1.0.0"),
+        }
+    }
+
+    #[test]
+    fn native_descriptor_uses_a_validated_c_abi() {
+        let descriptor = descriptor();
+        let parsed = unsafe { validate_native_plugin_descriptor_v1(&descriptor) }.unwrap();
+        assert_eq!(parsed.id, "storage.zfs");
+        assert_eq!(parsed.version, "1.0.0");
+    }
+
+    #[test]
+    fn native_descriptor_rejects_abi_mismatch_and_invalid_ids() {
+        let mut incompatible = descriptor();
+        incompatible.abi_version += 1;
+        assert!(unsafe { validate_native_plugin_descriptor_v1(&incompatible) }.is_err());
+
+        let mut invalid_id = descriptor();
+        invalid_id.id = NativeAbiString::from_static("../../unsafe");
+        assert!(unsafe { validate_native_plugin_descriptor_v1(&invalid_id) }.is_err());
+    }
+
+    #[test]
+    fn native_descriptor_rejects_null_and_oversized_strings() {
+        assert!(unsafe { validate_native_plugin_descriptor_v1(std::ptr::null()) }.is_err());
+        let mut oversized = descriptor();
+        oversized.name = NativeAbiString {
+            ptr: b"x".as_ptr(),
+            len: MAX_NATIVE_ABI_STRING_BYTES + 1,
+        };
+        assert!(unsafe { validate_native_plugin_descriptor_v1(&oversized) }.is_err());
     }
 }
