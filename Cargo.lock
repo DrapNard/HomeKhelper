@@ -687,6 +687,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "homekhelper-plugin-api",
+ "homekhelper-state",
  "serde",
  "serde_json",
 ]
