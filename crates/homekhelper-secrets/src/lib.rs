@@ -1,8 +1,13 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use chacha20poly1305::{
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use getrandom::fill as random_fill;
 use serde::Serialize;
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -395,6 +400,190 @@ impl SecretStore for UnavailableSecretStore {
     }
 }
 
+/// Encrypted local vault used only when platform facilities cannot protect a secret. Its master
+/// key is generated once with the operating system RNG and restricted to the local account that
+/// runs HomeKhelper. Each secret is independently XChaCha20-Poly1305 authenticated and encrypted.
+///
+/// This is intentionally a fallback, not a substitute for a TPM-backed store or macOS Keychain.
+pub struct EncryptedVaultStore {
+    root: PathBuf,
+    master_key: [u8; 32],
+}
+
+impl EncryptedVaultStore {
+    const MASTER_KEY_FILE: &'static str = ".homekhelper-vault-key";
+    const NONCE_LENGTH: usize = 24;
+
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        std::fs::create_dir_all(&root).context("create encrypted vault directory")?;
+        reject_symlink(&root)?;
+        let master_key = load_or_create_master_key(&root.join(Self::MASTER_KEY_FILE))?;
+        Ok(Self { root, master_key })
+    }
+
+    fn path(&self, namespace: &str, key: &str) -> Result<PathBuf> {
+        safe_component(namespace)?;
+        safe_component(key)?;
+        Ok(self.root.join(namespace).join(format!("{key}.secret")))
+    }
+
+    fn associated_data(namespace: &str, key: &str) -> Vec<u8> {
+        format!("homekhelper-secret-v1\0{namespace}\0{key}").into_bytes()
+    }
+
+    fn cipher(&self) -> Result<XChaCha20Poly1305> {
+        XChaCha20Poly1305::new_from_slice(&self.master_key)
+            .map_err(|_| anyhow::anyhow!("initialize encrypted vault"))
+    }
+}
+
+#[async_trait]
+impl SecretStore for EncryptedVaultStore {
+    fn kind(&self) -> SecretBackendKind {
+        SecretBackendKind::EncryptedVault
+    }
+
+    async fn put(&self, namespace: &str, key: &str, secret: &[u8]) -> Result<()> {
+        let path = self.path(namespace, key)?;
+        let parent = path
+            .parent()
+            .context("encrypted vault secret has no parent")?;
+        std::fs::create_dir_all(parent).context("create encrypted vault namespace")?;
+        reject_symlink(parent)?;
+        let mut nonce = [0_u8; Self::NONCE_LENGTH];
+        random_fill(&mut nonce).map_err(|_| anyhow::anyhow!("generate encrypted vault nonce"))?;
+        let ciphertext = self
+            .cipher()?
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: secret,
+                    aad: &Self::associated_data(namespace, key),
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("encrypt encrypted vault secret"))?;
+        let mut stored = nonce.to_vec();
+        stored.extend(ciphertext);
+        atomic_private_write(&path, &stored)
+    }
+
+    async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.path(namespace, key)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        reject_symlink(&path)?;
+        require_private_file(&path)?;
+        let mut stored = Vec::new();
+        std::fs::File::open(&path)
+            .context("open encrypted vault secret")?
+            .read_to_end(&mut stored)
+            .context("read encrypted vault secret")?;
+        if stored.len() <= Self::NONCE_LENGTH {
+            bail!("encrypted vault ciphertext is malformed")
+        }
+        let (nonce, ciphertext) = stored.split_at(Self::NONCE_LENGTH);
+        self.cipher()?
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &Self::associated_data(namespace, key),
+                },
+            )
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("encrypted vault ciphertext authentication failed"))
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
+        let path = self.path(namespace, key)?;
+        if !path.exists() {
+            return Ok(());
+        }
+        reject_symlink(&path)?;
+        std::fs::remove_file(path).context("delete encrypted vault secret")?;
+        Ok(())
+    }
+}
+
+fn reject_symlink(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path).with_context(|| format!("inspect {path:?}"))?;
+    if metadata.file_type().is_symlink() {
+        bail!("encrypted vault path must not be a symbolic link")
+    }
+    Ok(())
+}
+
+fn require_private_file(path: &Path) -> Result<()> {
+    let metadata = std::fs::metadata(path).with_context(|| format!("inspect {path:?}"))?;
+    if !metadata.is_file() {
+        bail!("encrypted vault secret must be a regular file")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            bail!("encrypted vault secret permissions are too broad")
+        }
+    }
+    Ok(())
+}
+
+fn load_or_create_master_key(path: &Path) -> Result<[u8; 32]> {
+    if path.exists() {
+        reject_symlink(path)?;
+        require_private_file(path)?;
+        let mut key = [0_u8; 32];
+        let mut file = std::fs::File::open(path).context("open encrypted vault master key")?;
+        file.read_exact(&mut key)
+            .context("read encrypted vault master key")?;
+        if file.read(&mut [0_u8; 1])? != 0 {
+            bail!("encrypted vault master key has an invalid length")
+        }
+        return Ok(key);
+    }
+    let mut key = [0_u8; 32];
+    random_fill(&mut key).map_err(|_| anyhow::anyhow!("generate encrypted vault master key"))?;
+    match private_create_new(path, &key) {
+        Ok(()) => Ok(key),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            load_or_create_master_key(path)
+        }
+        Err(error) => Err(error).context("write encrypted vault master key"),
+    }
+}
+
+fn private_create_new(path: &Path, value: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(value)?;
+    file.sync_all()
+}
+
+fn atomic_private_write(path: &Path, value: &[u8]) -> Result<()> {
+    let mut random = [0_u8; 16];
+    random_fill(&mut random)
+        .map_err(|_| anyhow::anyhow!("generate encrypted vault temporary name"))?;
+    let suffix = random
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let temporary = path.with_extension(format!("secret.tmp-{suffix}"));
+    private_create_new(&temporary, value).context("write encrypted vault temporary secret")?;
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error).context("activate encrypted vault secret");
+    }
+    Ok(())
+}
+
 pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
     #[cfg(target_os = "macos")]
     {
@@ -404,16 +593,20 @@ pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
     #[cfg(target_os = "linux")]
     {
         let root = root.as_ref().to_owned();
-        let tpm = Path::new("/sys/class/tpm/tpm0").exists()
-            && Command::new("systemd-creds")
-                .arg("--version")
-                .output()
-                .map(|x| x.status.success())
-                .unwrap_or(false);
-        if tpm {
+        let systemd_creds = Command::new("systemd-creds")
+            .arg("--version")
+            .output()
+            .map(|x| x.status.success())
+            .unwrap_or(false);
+        if systemd_creds && Path::new("/sys/class/tpm/tpm0").exists() {
             Box::new(SystemdCredentialsStore::tpm2(root))
-        } else {
+        } else if systemd_creds {
             Box::new(SystemdCredentialsStore::host_encrypted(root))
+        } else {
+            match EncryptedVaultStore::new(root) {
+                Ok(store) => Box::new(store),
+                Err(_) => Box::new(UnavailableSecretStore),
+            }
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -426,6 +619,18 @@ pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temporary_vault_root() -> PathBuf {
+        let mut suffix = [0_u8; 16];
+        random_fill(&mut suffix).expect("random temporary vault suffix");
+        std::env::temp_dir().join(format!(
+            "homekhelper-secrets-test-{}",
+            suffix
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ))
+    }
 
     #[test]
     fn secret_identifiers_reject_path_and_shell_injection_characters() {
@@ -454,6 +659,46 @@ mod tests {
         assert!(store.put("x", "y", b"secret").await.is_err());
         assert!(store.get("x", "y").await.is_err());
         assert!(store.delete("x", "y").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn encrypted_vault_round_trips_and_rejects_tampering() {
+        let root = temporary_vault_root();
+        let store = EncryptedVaultStore::new(&root).unwrap();
+        store.put("oidc", "client", b"secret value").await.unwrap();
+        assert_eq!(
+            store.get("oidc", "client").await.unwrap(),
+            Some(b"secret value".to_vec())
+        );
+        let path = root.join("oidc/client.secret");
+        let mut ciphertext = std::fs::read(&path).unwrap();
+        *ciphertext.last_mut().unwrap() ^= 1;
+        std::fs::write(path, ciphertext).unwrap();
+        assert!(store.get("oidc", "client").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_vault_rejects_unsafe_identifiers() {
+        let root = temporary_vault_root();
+        let store = EncryptedVaultStore::new(&root).unwrap();
+        assert!(store.put("../oidc", "client", b"secret").await.is_err());
+        assert!(store.put("oidc", "client/name", b"secret").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn encrypted_vault_refuses_broad_secret_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temporary_vault_root();
+        let store = EncryptedVaultStore::new(&root).unwrap();
+        store.put("oidc", "client", b"secret").await.unwrap();
+        let path = root.join("oidc/client.secret");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.get("oidc", "client").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(not(target_os = "macos"))]
