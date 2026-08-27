@@ -59,13 +59,43 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
 /// Linux Btrfs backend. Mutations are intentionally explicit and require the caller
 /// to provide a managed subvolume; HomeKhelper never snapshots arbitrary paths.
 pub struct BtrfsSnapshotFs {
+    managed_root: PathBuf,
     snapshots_dir: PathBuf,
 }
 impl BtrfsSnapshotFs {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self {
-            snapshots_dir: dir.into(),
+    pub fn new(
+        managed_root: impl Into<PathBuf>,
+        snapshots_dir: impl Into<PathBuf>,
+    ) -> Result<Self> {
+        let managed_root = std::fs::canonicalize(managed_root.into())?;
+        let snapshots_dir = snapshots_dir.into();
+        if snapshots_dir
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            bail!("Btrfs snapshot directory cannot contain parent traversal")
         }
+        let snapshots_dir = if snapshots_dir.is_absolute() {
+            snapshots_dir
+        } else {
+            managed_root.join(snapshots_dir)
+        };
+        if !snapshots_dir.starts_with(&managed_root) {
+            bail!("Btrfs snapshot directory must be inside the managed root")
+        }
+        Ok(Self {
+            managed_root,
+            snapshots_dir,
+        })
+    }
+
+    fn managed_snapshot_dir(&self) -> Result<PathBuf> {
+        std::fs::create_dir_all(&self.snapshots_dir)?;
+        let snapshots = std::fs::canonicalize(&self.snapshots_dir)?;
+        if !snapshots.starts_with(&self.managed_root) {
+            bail!("Btrfs snapshot directory escaped the managed root")
+        }
+        Ok(snapshots)
     }
 }
 #[async_trait]
@@ -82,8 +112,12 @@ impl SnapshotFs for BtrfsSnapshotFs {
         }
     }
     async fn verify_managed_path(&self, path: &Path) -> Result<()> {
-        let p = path.to_str().context("non UTF-8 path")?;
-        let out = run("btrfs", &["subvolume", "show", p])?;
+        let path = std::fs::canonicalize(path)?;
+        if !path.starts_with(&self.managed_root) {
+            bail!("snapshot path is outside HomeKhelper's managed root")
+        }
+        let path = path.to_str().context("non UTF-8 path")?;
+        let out = run("btrfs", &["subvolume", "show", path])?;
         if !out.contains("Subvolume ID:") {
             bail!("path is not a Btrfs subvolume")
         }
@@ -92,8 +126,7 @@ impl SnapshotFs for BtrfsSnapshotFs {
     async fn create(&self, path: &Path, name: &str) -> Result<Snapshot> {
         safe_name(name)?;
         self.verify_managed_path(path).await?;
-        std::fs::create_dir_all(&self.snapshots_dir)?;
-        let dest = self.snapshots_dir.join(name);
+        let dest = self.managed_snapshot_dir()?.join(name);
         if dest.exists() {
             bail!("snapshot already exists")
         }
@@ -115,7 +148,7 @@ impl SnapshotFs for BtrfsSnapshotFs {
         })
     }
     async fn delete(&self, _: &Path, snapshot: &Snapshot) -> Result<()> {
-        let root = std::fs::canonicalize(&self.snapshots_dir)?;
+        let root = self.managed_snapshot_dir()?;
         let target = std::fs::canonicalize(&snapshot.native_path)?;
         if !target.starts_with(root) {
             bail!("snapshot is outside managed snapshot directory")
@@ -169,18 +202,25 @@ impl SnapshotFs for ApfsSnapshotFs {
     }
 }
 
-pub fn platform_default(snapshot_dir: impl Into<PathBuf>) -> Option<Box<dyn SnapshotFs>> {
+pub fn platform_default(
+    managed_root: impl Into<PathBuf>,
+    snapshot_dir: impl Into<PathBuf>,
+) -> Option<Box<dyn SnapshotFs>> {
     #[cfg(target_os = "linux")]
     {
-        Some(Box::new(BtrfsSnapshotFs::new(snapshot_dir)))
+        BtrfsSnapshotFs::new(managed_root, snapshot_dir)
+            .ok()
+            .map(|snapshot_fs| Box::new(snapshot_fs) as Box<dyn SnapshotFs>)
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = managed_root;
         let _ = snapshot_dir;
         Some(Box::new(ApfsSnapshotFs))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
+        let _ = managed_root;
         let _ = snapshot_dir;
         None
     }
