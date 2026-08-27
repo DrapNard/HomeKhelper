@@ -90,8 +90,13 @@ fn pointer(root: &Path, name: &str) -> PathBuf {
 
 fn read_pointer(root: &Path, name: &str) -> Result<Option<Uuid>> {
     let path = pointer(root, name);
-    if !path.exists() {
-        return Ok(None);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() {
+        bail!("generation pointer {name} must not be a symbolic link")
     }
     Ok(Some(fs::read_to_string(path)?.trim().parse()?))
 }
@@ -100,13 +105,39 @@ fn write_atomic(path: &Path, value: &[u8]) -> Result<()> {
     let parent = path.parent().context("output path has no parent")?;
     fs::create_dir_all(parent)?;
     let temporary = parent.join(format!(
-        ".{}.tmp",
+        ".{}.{}.tmp",
         path.file_name()
             .context("output filename")?
-            .to_string_lossy()
+            .to_string_lossy(),
+        Uuid::new_v4(),
     ));
-    fs::write(&temporary, value)?;
-    fs::rename(temporary, path)?;
+    let write_result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        use std::io::Write;
+        file.write_all(value)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        sync_directory(parent)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
     Ok(())
 }
 
@@ -246,6 +277,21 @@ fn verify_generation(dir: &Path, trusted: &VerifyingKey) -> Result<GenerationMan
     Ok(manifest)
 }
 
+fn verify_platform_compatibility(manifest: &GenerationManifest) -> Result<()> {
+    if manifest.unsigned.target_os != std::env::consts::OS
+        || manifest.unsigned.target_arch != std::env::consts::ARCH
+    {
+        bail!(
+            "generation targets {}/{} but this host is {}/{}",
+            manifest.unsigned.target_os,
+            manifest.unsigned.target_arch,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+    }
+    Ok(())
+}
+
 fn trusted_key_path(root: &Path) -> PathBuf {
     root.join(TRUSTED_PUBLIC_KEY_FILE)
 }
@@ -263,7 +309,8 @@ fn activate(root: &Path, id: Uuid) -> Result<()> {
     if !dir.is_dir() {
         bail!("generation {id} is not installed")
     }
-    verify_generation(&dir, &stored_trusted_key(root)?)?;
+    let manifest = verify_generation(&dir, &stored_trusted_key(root)?)?;
+    verify_platform_compatibility(&manifest)?;
     if let Some(current) = read_pointer(root, "current")? {
         write_pointer(root, "previous", current)?;
     }
@@ -294,6 +341,37 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn install_generation(root: &Path, generation: &Path, trusted: &VerifyingKey) -> Result<Uuid> {
+    let manifest = verify_generation(generation, trusted)?;
+    verify_platform_compatibility(&manifest)?;
+    fs::create_dir_all(root)?;
+    let trust_path = trusted_key_path(root);
+    if trust_path.exists() && stored_trusted_key(root)?.as_bytes() != trusted.as_bytes() {
+        bail!("generation root already has a different trusted public key")
+    }
+    let destination = root.join(manifest.unsigned.id.to_string());
+    if destination.exists() {
+        bail!("generation already installed")
+    }
+    let staging = root.join(format!(".{}.installing", manifest.unsigned.id));
+    if staging.exists() {
+        bail!("generation installation staging path already exists")
+    }
+    let result = (|| -> Result<()> {
+        copy_dir(generation, &staging)?;
+        verify_generation(&staging, trusted)?;
+        fs::rename(&staging, &destination)?;
+        sync_directory(root)?;
+        persist_trusted_key(root, trusted)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result?;
+    Ok(manifest.unsigned.id)
 }
 
 fn build(output: &Path, key: &SigningKey) -> Result<Uuid> {
@@ -336,20 +414,8 @@ fn main() -> Result<()> {
             trusted_public_key,
         } => {
             let trusted = verifying_key(&trusted_public_key)?;
-            let manifest = verify_generation(&generation, &trusted)?;
-            fs::create_dir_all(&root)?;
-            let trust_path = trusted_key_path(&root);
-            if trust_path.exists() && stored_trusted_key(&root)?.as_bytes() != trusted.as_bytes() {
-                bail!("generation root already has a different trusted public key")
-            }
-            let destination = root.join(manifest.unsigned.id.to_string());
-            if destination.exists() {
-                bail!("generation already installed")
-            }
-            copy_dir(&generation, &destination)?;
-            persist_trusted_key(&root, &trusted)?;
-            verify_generation(&destination, &trusted)?;
-            println!("installed {}", manifest.unsigned.id)
+            let id = install_generation(&root, &generation, &trusted)?;
+            println!("installed {id}")
         }
         Command::Activate { id, root } => {
             activate(&root, id)?;
@@ -393,6 +459,23 @@ mod tests {
         SigningKey::from_bytes(&[7; 32])
     }
 
+    fn rewrite_manifest(
+        root: &Path,
+        key: &SigningKey,
+        mutate: impl FnOnce(&mut GenerationManifest),
+    ) {
+        let mut generation = manifest(root).unwrap();
+        mutate(&mut generation);
+        generation.signature = hex(&key
+            .sign(&signed_bytes(&generation.unsigned).unwrap())
+            .to_bytes());
+        fs::write(
+            root.join("generation.json"),
+            serde_json::to_vec(&generation).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn signed_generation_verifies_and_detects_payload_tampering() {
         let root = temp_dir("signature");
@@ -427,5 +510,62 @@ mod tests {
             assert!(payload_hashes(&root).is_err());
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn install_and_activation_refuse_a_signed_foreign_platform_generation() {
+        let source = temp_dir("foreign-source");
+        let install_root = temp_dir("foreign-install");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("daemon"), b"payload").unwrap();
+        let id = build(&source, &key()).unwrap();
+        rewrite_manifest(&source, &key(), |generation| {
+            generation.unsigned.target_os = "unsupported-test-os".into();
+        });
+        assert!(install_generation(&install_root, &source, &key().verifying_key()).is_err());
+        assert!(!install_root.join(id.to_string()).exists());
+        assert!(!install_root.join(format!(".{id}.installing")).exists());
+        fs::remove_dir_all(source).unwrap();
+        let _ = fs::remove_dir_all(install_root);
+    }
+
+    #[test]
+    fn activation_records_previous_generation_only_after_verification() {
+        let first = temp_dir("activation-first");
+        let second = temp_dir("activation-second");
+        let install_root = temp_dir("activation-root");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("daemon"), b"first").unwrap();
+        fs::write(second.join("daemon"), b"second").unwrap();
+        let first_id = build(&first, &key()).unwrap();
+        let second_id = build(&second, &key()).unwrap();
+        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        activate(&install_root, first_id).unwrap();
+        activate(&install_root, second_id).unwrap();
+        assert_eq!(
+            read_pointer(&install_root, "current").unwrap(),
+            Some(second_id)
+        );
+        assert_eq!(
+            read_pointer(&install_root, "previous").unwrap(),
+            Some(first_id)
+        );
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
+        fs::remove_dir_all(install_root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_generation_pointers_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("pointer-symlink");
+        fs::create_dir_all(&root).unwrap();
+        symlink("missing", root.join("current")).unwrap();
+        assert!(read_pointer(&root, "current").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }

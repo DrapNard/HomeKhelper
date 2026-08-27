@@ -29,10 +29,13 @@ cargo run -p homectl -- policy plugins plugin.view
 ## Build a generation manifest
 
 ```bash
-cargo run -p corec -- build
+cargo run -p corec -- build --signing-key /path/to/ed25519-private-key
 ```
 
-The current `corec` implementation only creates the initial generation manifest. Compilation, signing, migration planning, snapshot activation, and rollback are staged roadmap work.
+`corec` requires an explicit 32-byte raw or 64-character hexadecimal Ed25519 private key. The
+resulting artifact is signed and can be installed only with the matching trusted public key.
+Compilation, migration planning, SnapshotFS activation, and health-gated rollback remain staged
+work.
 
 ## Validate
 
