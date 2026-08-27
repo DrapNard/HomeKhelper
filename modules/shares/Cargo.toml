@@ -10,3 +10,4 @@ async-trait.workspace=true
 serde.workspace=true
 serde_json.workspace=true
 homekhelper-plugin-api={path="../../crates/homekhelper-plugin-api"}
+homekhelper-state={path="../../crates/homekhelper-state"}

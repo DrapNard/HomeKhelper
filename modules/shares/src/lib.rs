@@ -1,27 +1,151 @@
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_plugin_api::{Plugin, PluginMetadata, PluginTier, UiContribution};
+use homekhelper_plugin_api::{
+    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
+    UiContribution,
+};
+use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
-use std::sync::RwLock;
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    sync::RwLock,
+};
+
+const SHARES_NAMESPACE: &str = "shares";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareProtocol {
+    Smb,
+    Nfs,
+    Webdav,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Share {
     pub id: String,
     pub name: String,
+    /// A relative directory below HomeKhelper's managed share root.
     pub path: String,
-    pub protocol: String,
+    pub protocol: ShareProtocol,
     pub read_only: bool,
+    #[serde(default)]
+    pub allowed_clients: Vec<String>,
 }
-#[derive(Default)]
+
 pub struct SharesPlugin {
-    shares: RwLock<Vec<Share>>,
+    root: PathBuf,
+    state: RwLock<Option<StateStore>>,
 }
+
+impl Default for SharesPlugin {
+    fn default() -> Self {
+        Self::new("data/shares")
+    }
+}
+
 impl SharesPlugin {
-    pub fn list(&self) -> Vec<Share> {
-        self.shares.read().unwrap().clone()
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            state: RwLock::new(None),
+        }
     }
-    pub fn add(&self, s: Share) {
-        self.shares.write().unwrap().push(s)
+
+    fn store(&self) -> Result<StateStore> {
+        self.state
+            .read()
+            .expect("shares state lock poisoned")
+            .clone()
+            .ok_or_else(|| anyhow!("plugin not initialized"))
+    }
+
+    fn list(&self) -> Result<Vec<Share>> {
+        let mut shares: Vec<Share> = self
+            .store()?
+            .list(SHARES_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        shares.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(shares)
+    }
+
+    fn managed_path(&self, value: &str) -> Result<PathBuf> {
+        let relative = Path::new(value);
+        if value.is_empty()
+            || relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            bail!("share path must be a relative path inside the managed share root")
+        }
+        fs::create_dir_all(&self.root)?;
+        let root = fs::canonicalize(&self.root)?;
+        let candidate = root.join(relative);
+        if !candidate.exists() {
+            bail!("share path does not exist")
+        }
+        let canonical = fs::canonicalize(candidate)?;
+        if !canonical.starts_with(&root) || !canonical.is_dir() {
+            bail!("share path escapes the managed share root or is not a directory")
+        }
+        Ok(canonical)
+    }
+
+    fn validate(share: &Share) -> Result<()> {
+        if !portable_identifier(&share.id) {
+            bail!("share id must be a portable identifier")
+        }
+        if share.name.trim().is_empty()
+            || share.name.len() > 80
+            || share.name.contains(['\n', '\r', '[', ']', '"'])
+        {
+            bail!("share name contains unsafe characters")
+        }
+        for client in &share.allowed_clients {
+            validate_client(&share.protocol, client)?;
+        }
+        Ok(())
+    }
+
+    fn upsert(&self, share: Share) -> Result<Share> {
+        Self::validate(&share)?;
+        self.managed_path(&share.path)?;
+        self.store()?
+            .put(SHARES_NAMESPACE, &share.id, &serde_json::to_string(&share)?)?;
+        Ok(share)
     }
 }
+
+fn portable_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn validate_client(protocol: &ShareProtocol, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 253
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'/' | b'-'))
+    {
+        bail!("share client is not a safe hostname or CIDR")
+    }
+    if matches!(protocol, ShareProtocol::Nfs) && matches!(value, "*" | "0.0.0.0/0" | "::/0") {
+        bail!("broad NFS exports are refused by default")
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Plugin for SharesPlugin {
     fn metadata(&self) -> PluginMetadata {
@@ -33,6 +157,12 @@ impl Plugin for SharesPlugin {
             platforms: vec!["linux".into(), "macos".into()],
         }
     }
+
+    async fn init(&self, context: PluginContext) -> Result<()> {
+        *self.state.write().expect("shares state lock poisoned") = Some(context.state);
+        Ok(())
+    }
+
     fn ui(&self) -> Vec<UiContribution> {
         vec![UiContribution::Page {
             route: "/shares".into(),
@@ -40,7 +170,110 @@ impl Plugin for SharesPlugin {
             icon: "folder".into(),
         }]
     }
+
     fn status(&self) -> serde_json::Value {
-        serde_json::json!({"state":"healthy","shares":self.shares.read().unwrap().len()})
+        serde_json::json!({"state":"healthy","shares":self.list().map(|shares| shares.len()).unwrap_or(0)})
+    }
+
+    fn operations(&self) -> Vec<PluginOperation> {
+        vec![
+            PluginOperation {
+                id: "list".into(),
+                title: "List shares".into(),
+                description: "List configured HomeKhelper shares.".into(),
+                kind: OperationKind::Query,
+                capability: "share.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "upsert".into(),
+                title: "Add or update share".into(),
+                description: "Validate and persist a managed share definition.".into(),
+                kind: OperationKind::Command,
+                capability: "share.manage".into(),
+                input_example: serde_json::json!({"id":"family-media","name":"Family Media","path":"family-media","protocol":"smb","read_only":false,"allowed_clients":[]}),
+            },
+            PluginOperation {
+                id: "remove".into(),
+                title: "Remove share".into(),
+                description: "Remove a share definition; this does not delete its files.".into(),
+                kind: OperationKind::Command,
+                capability: "share.manage".into(),
+                input_example: serde_json::json!({"id":"family-media"}),
+            },
+        ]
+    }
+
+    async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        match operation {
+            "list" => Ok(serde_json::to_value(self.list()?)?),
+            "upsert" => Ok(serde_json::to_value(
+                self.upsert(serde_json::from_value(input)?)?,
+            )?),
+            "remove" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("share id is required"))?;
+                self.store()?.delete(SHARES_NAMESPACE, id)?;
+                Ok(serde_json::json!({"removed": id}))
+            }
+            _ => bail!("unknown operation {operation}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn root() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "homekhelper-shares-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn share(protocol: ShareProtocol) -> Share {
+        Share {
+            id: "family-media".into(),
+            name: "Family Media".into(),
+            path: "media".into(),
+            protocol,
+            read_only: false,
+            allowed_clients: vec![],
+        }
+    }
+
+    #[test]
+    fn rejects_share_name_and_client_injection() {
+        let mut item = share(ShareProtocol::Smb);
+        item.name = "media]\ninclude = /etc/passwd".into();
+        assert!(SharesPlugin::validate(&item).is_err());
+        item = share(ShareProtocol::Smb);
+        item.allowed_clients = vec!["host;rm".into()];
+        assert!(SharesPlugin::validate(&item).is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_nfs_wildcard_exports() {
+        for client in ["*", "0.0.0.0/0", "::/0"] {
+            assert!(validate_client(&ShareProtocol::Nfs, client).is_err());
+        }
+    }
+
+    #[test]
+    fn share_path_cannot_escape_the_managed_root() {
+        let root = root();
+        let plugin = SharesPlugin::new(&root);
+        for path in ["../outside", "/etc", "nested/../../outside"] {
+            assert!(plugin.managed_path(path).is_err());
+        }
+        let _ = fs::remove_dir_all(root);
     }
 }
