@@ -8,7 +8,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, patch, post},
 };
-use homekhelper_auth::{AuthService, Session, Subject, UserUpdate};
+use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -142,7 +142,6 @@ struct MembershipRequest {
 
 #[derive(Serialize)]
 struct SessionResponse {
-    token: String,
     csrf_token: String,
     expires_at_unix: u64,
     subject: Subject,
@@ -223,7 +222,17 @@ fn subject_from_headers(
             ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
         });
     }
-    let cookie = headers
+    let cookie = browser_session_cookie(headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required"))?;
+    auth.authenticate_browser_session(cookie, csrf)
+        .map_err(|_| ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session"))
+}
+
+fn browser_session_cookie(headers: &HeaderMap) -> Result<&str, ApiErrorResponse> {
+    headers
         .get("cookie")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| {
@@ -232,15 +241,7 @@ fn subject_from_headers(
                 .map(str::trim)
                 .find_map(|part| part.strip_prefix("homekhelper_session="))
         })
-        .ok_or_else(|| {
-            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "authentication required")
-        })?;
-    let csrf = headers
-        .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required"))?;
-    auth.authenticate_browser_session(cookie, csrf)
-        .map_err(|_| ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session"))
+        .ok_or_else(|| ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "authentication required"))
 }
 
 async fn authorize(
@@ -439,6 +440,20 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
     }
 }
 
+/// Restore the session-bound CSRF token after a browser reload. This endpoint only accepts the
+/// HttpOnly same-origin cookie and never returns the opaque session token itself.
+async fn browser_session(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let Ok(token) = browser_session_cookie(&headers) else {
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "authentication required")
+            .into_response();
+    };
+    match state.core.auth.browser_session(token) {
+        Ok(session) => Json(browser_session_response(session)).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+            .into_response(),
+    }
+}
+
 async fn users(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if let Err(error) = authorize(&state, &headers, "users", "users.manage").await {
         return error.into_response();
@@ -610,7 +625,14 @@ async fn upsert_acl_rule(
 
 fn session_response(session: Session) -> SessionResponse {
     SessionResponse {
-        token: session.token,
+        csrf_token: session.csrf_token,
+        expires_at_unix: session.expires_at_unix,
+        subject: session.subject,
+    }
+}
+
+fn browser_session_response(session: BrowserSession) -> SessionResponse {
+    SessionResponse {
         csrf_token: session.csrf_token,
         expires_at_unix: session.expires_at_unix,
         subject: session.subject,
@@ -802,6 +824,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/session", get(browser_session))
         .route("/api/v1/users", get(users).post(create_user))
         .route(
             "/api/v1/users/{username}",

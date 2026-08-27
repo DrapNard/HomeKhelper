@@ -98,6 +98,15 @@ pub struct Session {
     pub expires_at_unix: u64,
 }
 
+/// Browser-safe session data. The opaque session token remains in its HttpOnly cookie and is
+/// deliberately not returned to application JavaScript.
+#[derive(Clone, Debug)]
+pub struct BrowserSession {
+    pub csrf_token: String,
+    pub subject: Subject,
+    pub expires_at_unix: u64,
+}
+
 #[derive(Clone)]
 pub struct AuthService {
     state: StateStore,
@@ -295,15 +304,24 @@ impl AuthService {
     }
 
     pub fn authenticate_browser_session(&self, token: &str, csrf_token: &str) -> Result<Subject> {
-        let session = self.load_session(token)?;
+        let session = self.browser_session(token)?;
         if csrf_token != session.csrf_token {
             bail!("invalid CSRF token")
         }
+        Ok(session.subject)
+    }
+
+    pub fn browser_session(&self, token: &str) -> Result<BrowserSession> {
+        let session = self.load_session(token)?;
         let user = self.load_user_by_id(session.user_id)?;
         if !user.enabled {
             bail!("user is disabled")
         }
-        Ok(user.subject())
+        Ok(BrowserSession {
+            csrf_token: session.csrf_token,
+            subject: user.subject(),
+            expires_at_unix: session.expires_at_unix,
+        })
     }
 
     pub fn revoke_sessions_for_user(&self, user_id: Uuid) -> Result<()> {

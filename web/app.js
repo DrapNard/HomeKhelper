@@ -252,7 +252,18 @@ function errorMessage(reason, fallback) {
 }
 applyTheme();
 renderNav();
-refresh();
+
+async function initialize() {
+  try {
+    const session = await json('/api/v1/auth/session');
+    sessionStorage.setItem(csrfKey, session.csrf_token);
+    await refresh();
+  } catch {
+    showLogin();
+  }
+}
+
+initialize();
 
 function showLogin() {
   const dialog = document.querySelector('#login-dialog');

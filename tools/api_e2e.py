@@ -104,7 +104,39 @@ def main() -> int:
             ) as response:
                 login = json.load(response)
             csrf = login["csrf_token"]
+            if "token" in login:
+                raise RuntimeError("browser login response exposed the HttpOnly session token")
             expect_status(lambda: request(opener, "/api/v1/plugins"), 403)
+            with request(opener, "/api/v1/auth/session") as response:
+                restored = json.load(response)
+            if restored.get("csrf_token") != csrf or "token" in restored:
+                raise RuntimeError("browser session restore did not safely recover the CSRF token")
+            with request(opener, "/api/v1/plugins", csrf=restored["csrf_token"]) as response:
+                if not json.load(response):
+                    raise RuntimeError("authenticated browser session cannot discover plugins")
+            with request(
+                opener,
+                "/api/v1/plugins/apps.core/operations/list",
+                {},
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response) != []:
+                    raise RuntimeError("new isolated app registry was not empty")
+            with request(
+                opener,
+                "/api/v1/plugins/apps.core/operations/upsert",
+                {
+                    "id": "e2e-app",
+                    "name": "E2E app",
+                    "url": "https://example.invalid",
+                    "embed_url": None,
+                    "icon": None,
+                    "enabled": True,
+                },
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response)["id"] != "e2e-app":
+                    raise RuntimeError("app operation did not persist its safe launcher")
             expect_status(
                 lambda: request(
                     opener,
@@ -159,7 +191,10 @@ def main() -> int:
                 ),
                 429,
             )
-            print("API E2E passed: auth, CSRF, user safety, throttle, and audit log")
+            print(
+                "API E2E passed: auth, browser CSRF restore, generic plugin operations, "
+                "user safety, throttle, and audit log"
+            )
             return 0
         finally:
             if process.poll() is None:
