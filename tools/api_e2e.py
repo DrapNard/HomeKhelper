@@ -80,6 +80,11 @@ def main() -> int:
             wait_for_health()
             cookies = http.cookiejar.CookieJar()
             opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+            with request(opener, "/") as response:
+                if response.headers.get("Content-Security-Policy") is None:
+                    raise RuntimeError("missing Content-Security-Policy header")
+                if response.headers.get("X-Content-Type-Options") != "nosniff":
+                    raise RuntimeError("missing X-Content-Type-Options: nosniff header")
             expect_status(
                 lambda: request(
                     opener,

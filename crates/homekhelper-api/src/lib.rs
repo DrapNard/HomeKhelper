@@ -89,6 +89,39 @@ impl IntoResponse for ApiErrorResponse {
     }
 }
 
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        "content-security-policy",
+        ("default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'self'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'")
+            .parse()
+            .expect("static CSP header is valid"),
+    );
+    headers.insert(
+        "permissions-policy",
+        "camera=(), geolocation=(), microphone=()"
+            .parse()
+            .expect("static permissions policy header is valid"),
+    );
+    headers.insert(
+        "referrer-policy",
+        "same-origin"
+            .parse()
+            .expect("static referrer policy header is valid"),
+    );
+    headers.insert(
+        "x-content-type-options",
+        "nosniff".parse().expect("static nosniff header is valid"),
+    );
+    headers.insert(
+        "x-frame-options",
+        "SAMEORIGIN"
+            .parse()
+            .expect("static frame options header is valid"),
+    );
+    response
+}
+
 fn subject_from_headers(
     headers: &HeaderMap,
     dev_bootstrap_auth: bool,
@@ -696,5 +729,6 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/policy/check", post(policy_check))
         .route("/api/v1/audit", get(audit_records))
         .route("/api/v1/events", get(events_ws))
+        .layer(axum::middleware::map_response(security_headers))
         .with_state(state)
 }
