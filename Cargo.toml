@@ -10,6 +10,7 @@ members = [
   "crates/homekhelper-state",
   "crates/homekhelper-capabilities",
   "crates/homekhelper-plugin-api",
+  "crates/homekhelper-oidc",
   "crates/homekhelper-platform",
   "crates/homekhelper-privileged",
   "crates/homekhelper-sdk",
