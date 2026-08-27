@@ -6,9 +6,9 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
-use homekhelper_auth::{AuthService, Session, Subject};
+use homekhelper_auth::{AuthService, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -44,6 +44,11 @@ struct CreateUserRequest {
     password: String,
     #[serde(default)]
     administrator: bool,
+}
+#[derive(Deserialize)]
+struct UpdateUserRequest {
+    enabled: Option<bool>,
+    password: Option<String>,
 }
 #[derive(Deserialize)]
 struct CreateGroupRequest {
@@ -337,6 +342,59 @@ async fn create_user(
     }
 }
 
+async fn update_user(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(request): Json<UpdateUserRequest>,
+) -> Response {
+    if let Err(error) = authorize(
+        &state,
+        &headers,
+        &format!("user:{username}"),
+        "users.manage",
+    )
+    .await
+    {
+        return error.into_response();
+    }
+    match state.core.auth.update_user(
+        &username,
+        UserUpdate {
+            enabled: request.enabled,
+            password: request.password,
+        },
+    ) {
+        Ok(user) => Json(user).into_response(),
+        Err(_) => {
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update user").into_response()
+        }
+    }
+}
+
+async fn delete_user(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> Response {
+    if let Err(error) = authorize(
+        &state,
+        &headers,
+        &format!("user:{username}"),
+        "users.manage",
+    )
+    .await
+    {
+        return error.into_response();
+    }
+    match state.core.auth.delete_user(&username) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => {
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not delete user").into_response()
+        }
+    }
+}
+
 async fn groups(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if let Err(error) = authorize(&state, &headers, "groups", "groups.manage").await {
         return error.into_response();
@@ -616,6 +674,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/users", get(users).post(create_user))
+        .route(
+            "/api/v1/users/{username}",
+            patch(update_user).delete(delete_user),
+        )
         .route("/api/v1/groups", get(groups).post(create_group))
         .route("/api/v1/groups/{group}/members", post(set_membership))
         .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))

@@ -23,7 +23,13 @@ BINARY = ROOT / "target" / "debug" / "homekhelperd"
 BASE_URL = "http://127.0.0.1:9080"
 
 
-def request(opener: urllib.request.OpenerDirector, path: str, payload: dict | None = None, csrf: str | None = None):
+def request(
+    opener: urllib.request.OpenerDirector,
+    path: str,
+    payload: dict | None = None,
+    csrf: str | None = None,
+    method: str | None = None,
+):
     headers = {}
     data = None
     if payload is not None:
@@ -31,7 +37,10 @@ def request(opener: urllib.request.OpenerDirector, path: str, payload: dict | No
         data = json.dumps(payload).encode()
     if csrf:
         headers["X-CSRF-Token"] = csrf
-    return opener.open(urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=headers), timeout=2)
+    return opener.open(
+        urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=headers, method=method),
+        timeout=2,
+    )
 
 
 def wait_for_health() -> None:
@@ -91,11 +100,44 @@ def main() -> int:
                 login = json.load(response)
             csrf = login["csrf_token"]
             expect_status(lambda: request(opener, "/api/v1/plugins"), 403)
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/users",
+                    {
+                        "username": "e2euser",
+                        "display_name": "E2E User",
+                        "password": "e2e-user-password-is-long-enough",
+                    },
+                    csrf,
+                ),
+                201,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/users/e2euser",
+                    {"password": "e2e-user-new-password-is-long-enough"},
+                    csrf,
+                    "PATCH",
+                ),
+                200,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/users/e2eadmin",
+                    {"enabled": False},
+                    csrf,
+                    "PATCH",
+                ),
+                400,
+            )
             with request(opener, "/api/v1/audit", csrf=csrf) as response:
                 audit = json.load(response)
             if not any(record["action"] == "auth.login" and record["allowed"] for record in audit):
                 raise RuntimeError("audit log does not contain successful login")
-            print("API E2E passed: bootstrap, cookie/CSRF enforcement, and audit log")
+            print("API E2E passed: auth, CSRF, user safety, and audit log")
             return 0
         finally:
             if process.poll() is None:

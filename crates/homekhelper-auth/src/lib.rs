@@ -58,6 +58,12 @@ pub struct GroupRecord {
     pub display_name: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct UserUpdate {
+    pub enabled: Option<bool>,
+    pub password: Option<String>,
+}
+
 impl UserRecord {
     pub fn subject(&self) -> Subject {
         Subject {
@@ -226,6 +232,46 @@ impl AuthService {
         self.create_user(username, display_name, password, true)
     }
 
+    pub fn update_user(&self, username: &str, update: UserUpdate) -> Result<UserRecord> {
+        if update.enabled.is_none() && update.password.is_none() {
+            bail!("user update contains no changes")
+        }
+        let password_changed = update.password.is_some();
+        if let Some(password) = &update.password
+            && password.chars().count() < 12
+        {
+            bail!("password must contain at least 12 characters")
+        }
+        let username = normalize_username(username)?;
+        let mut stored = self.load_user_by_username(&username)?;
+        let will_be_enabled = update.enabled.unwrap_or(stored.user.enabled);
+        if stored.user.roles.contains("administrator") && stored.user.enabled && !will_be_enabled {
+            self.ensure_another_enabled_administrator(stored.user.id)?;
+        }
+        if let Some(enabled) = update.enabled {
+            stored.user.enabled = enabled;
+        }
+        if let Some(password) = update.password {
+            stored.password_hash = hash_password(&password)?;
+        }
+        self.state
+            .put(USERS_NAMESPACE, &username, &serde_json::to_string(&stored)?)?;
+        if update.enabled == Some(false) || password_changed {
+            self.revoke_sessions_for_user(stored.user.id)?;
+        }
+        Ok(stored.user)
+    }
+
+    pub fn delete_user(&self, username: &str) -> Result<()> {
+        let username = normalize_username(username)?;
+        let stored = self.load_user_by_username(&username)?;
+        if stored.user.roles.contains("administrator") && stored.user.enabled {
+            self.ensure_another_enabled_administrator(stored.user.id)?;
+        }
+        self.state.delete(USERS_NAMESPACE, &username)?;
+        self.revoke_sessions_for_user(stored.user.id)
+    }
+
     pub fn authenticate_password(&self, username: &str, password: &str) -> Result<Session> {
         let stored = self.load_user_by_username(username)?;
         if !stored.user.enabled {
@@ -267,6 +313,16 @@ impl AuthService {
             if session.user_id == user_id {
                 self.state.delete(SESSIONS_NAMESPACE, &key)?;
             }
+        }
+        Ok(())
+    }
+
+    fn ensure_another_enabled_administrator(&self, excluded_user_id: Uuid) -> Result<()> {
+        let has_another = self.list_users()?.into_iter().any(|user| {
+            user.id != excluded_user_id && user.enabled && user.roles.contains("administrator")
+        });
+        if !has_another {
+            bail!("cannot disable or delete the final enabled administrator")
         }
         Ok(())
     }
@@ -505,5 +561,74 @@ mod tests {
         );
         assert!(auth.create_group("family", "Family").is_ok());
         assert!(auth.create_group("family", "Family").is_err());
+    }
+
+    #[test]
+    fn password_changes_and_disabling_users_revoke_sessions() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let user = auth
+            .create_user("alice", "Alice", "correct horse battery staple", false)
+            .unwrap();
+        let session = auth
+            .authenticate_password("alice", "correct horse battery staple")
+            .unwrap();
+        auth.update_user(
+            "alice",
+            UserUpdate {
+                enabled: None,
+                password: Some("new correct horse battery staple".into()),
+            },
+        )
+        .unwrap();
+        assert!(auth.authenticate_session(&session.token).is_err());
+        assert!(
+            auth.authenticate_password("alice", "correct horse battery staple")
+                .is_err()
+        );
+        let fresh = auth
+            .authenticate_password("alice", "new correct horse battery staple")
+            .unwrap();
+        auth.update_user(
+            "alice",
+            UserUpdate {
+                enabled: Some(false),
+                password: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(user.id, fresh.subject.id);
+        assert!(auth.authenticate_session(&fresh.token).is_err());
+    }
+
+    #[test]
+    fn final_enabled_administrator_cannot_be_disabled_or_deleted() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        assert!(
+            auth.update_user(
+                "admin",
+                UserUpdate {
+                    enabled: Some(false),
+                    password: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(auth.delete_user("admin").is_err());
+        auth.create_user("second", "Second", "correct horse battery staple", true)
+            .unwrap();
+        assert!(
+            auth.update_user(
+                "admin",
+                UserUpdate {
+                    enabled: Some(false),
+                    password: None,
+                },
+            )
+            .is_ok()
+        );
     }
 }
