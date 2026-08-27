@@ -1,0 +1,12 @@
+[package]
+name = "homekhelper-plugin-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
+libloading.workspace = true
+sha2.workspace = true
