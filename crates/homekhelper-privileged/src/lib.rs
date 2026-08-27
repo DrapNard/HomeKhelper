@@ -2,8 +2,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Write,
     path::{Component, Path, PathBuf},
 };
+use uuid::Uuid;
 
 /// The only share transports understood by the privileged helper. It deliberately
 /// does not offer arbitrary command execution or arbitrary file writes.
@@ -113,7 +115,8 @@ pub fn plan(request: &PrivilegedRequest, paths: &HelperPaths) -> Result<ApplyPla
 }
 
 /// Apply one fully validated plan. Existing files are copied to the helper-owned backup
-/// directory before replacement. Any service action failure restores all written files.
+/// directory before replacement. Any service action failure restores both files and the live
+/// provider state from those restored files.
 pub fn apply(
     request: &PrivilegedRequest,
     paths: &HelperPaths,
@@ -125,7 +128,25 @@ pub fn apply(
         .iter()
         .find(|file| file.target == paths.samba_include)
         .context("missing Samba configuration")?;
-    if plan.reload_samba {
+    let mut changed_files = Vec::new();
+    for file in &plan.files {
+        if file_needs_update(file)? {
+            changed_files.push(file);
+        }
+    }
+    if changed_files.is_empty() {
+        return Ok(());
+    }
+    let samba_changed = changed_files
+        .iter()
+        .any(|file| file.target == paths.samba_include);
+    let nfs_changed = changed_files
+        .iter()
+        .any(|file| file.target == paths.nfs_exports);
+    let webdav_changed = changed_files
+        .iter()
+        .any(|file| file.target == paths.webdav_config);
+    if samba_changed {
         let temporary = temporary_path(&samba.target)?;
         write_file_atomic(&temporary, samba.content.as_bytes())?;
         let validation = actions.validate_samba(&temporary);
@@ -134,7 +155,7 @@ pub fn apply(
     }
 
     let mut backups = Vec::new();
-    for file in &plan.files {
+    for file in &changed_files {
         backups.push((
             file.target.clone(),
             backup_file(&file.target, &paths.backup_directory)?,
@@ -145,13 +166,13 @@ pub fn apply(
         }
     }
     let result = (|| {
-        if plan.reload_samba {
+        if samba_changed {
             actions.reload_samba()?;
         }
-        if plan.reload_nfs {
+        if nfs_changed {
             actions.reload_nfs()?;
         }
-        if plan.manage_webdav {
+        if webdav_changed {
             let webdav = plan
                 .files
                 .iter()
@@ -161,10 +182,35 @@ pub fn apply(
         }
         Ok(())
     })();
-    if result.is_err() {
-        restore_backups(&backups)?;
+    if let Err(error) = result {
+        restore_backups(&backups).context("restore share configuration after failed apply")?;
+        restore_live_provider_state(actions, paths, samba_changed, nfs_changed, webdav_changed)
+            .context("restore live share providers after failed apply")?;
+        return Err(error);
     }
-    result
+    Ok(())
+}
+
+fn restore_live_provider_state(
+    actions: &dyn SystemActions,
+    paths: &HelperPaths,
+    samba_changed: bool,
+    nfs_changed: bool,
+    webdav_changed: bool,
+) -> Result<()> {
+    if samba_changed {
+        actions.reload_samba()?;
+    }
+    if nfs_changed {
+        actions.reload_nfs()?;
+    }
+    if webdav_changed {
+        // The sidecar implementation must treat a missing/empty config as a stop request. This
+        // makes deleting the final WebDAV share fail closed instead of leaving it serving stale
+        // authorization settings.
+        actions.manage_webdav(&paths.webdav_config)?;
+    }
+    Ok(())
 }
 
 fn validate_share(share: &ShareDefinition) -> Result<()> {
@@ -252,32 +298,83 @@ fn temporary_path(target: &Path) -> Result<PathBuf> {
         .parent()
         .context("configuration path has no parent")?;
     Ok(parent.join(format!(
-        ".{}.validate",
+        ".{}.{}.validate",
         target
             .file_name()
             .context("configuration filename")?
-            .to_string_lossy()
+            .to_string_lossy(),
+        Uuid::new_v4(),
     )))
 }
 
 fn write_file_atomic(target: &Path, content: &[u8]) -> Result<()> {
+    reject_symlink(target)?;
     let parent = target
         .parent()
         .context("configuration path has no parent")?;
     fs::create_dir_all(parent)?;
     let temporary = parent.join(format!(
-        ".{}.tmp",
+        ".{}.{}.tmp",
         target
             .file_name()
             .context("configuration filename")?
-            .to_string_lossy()
+            .to_string_lossy(),
+        Uuid::new_v4(),
     ));
-    fs::write(&temporary, content)?;
-    fs::rename(temporary, target)?;
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        fs::rename(&temporary, target)?;
+        sync_directory(parent)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn file_needs_update(file: &RenderedFile) -> Result<bool> {
+    reject_symlink(&file.target)?;
+    match fs::read(&file.target) {
+        Ok(current) => Ok(current != file.content.as_bytes()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn reject_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("privileged configuration target must not be a symbolic link")
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            bail!("privileged configuration target must be a regular file")
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
     Ok(())
 }
 
 fn backup_file(target: &Path, backup_directory: &Path) -> Result<Option<PathBuf>> {
+    reject_symlink(target)?;
     if !target.exists() {
         return Ok(None);
     }
@@ -297,10 +394,17 @@ fn restore_backups(backups: &[(PathBuf, Option<PathBuf>)]) -> Result<()> {
     for (target, backup) in backups {
         match backup {
             Some(backup) => {
-                fs::copy(backup, target)?;
+                let content = fs::read(backup)?;
+                write_file_atomic(target, &content)?;
             }
-            None if target.exists() => fs::remove_file(target)?,
-            None => {}
+            None => match fs::symlink_metadata(target) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!("privileged configuration target must not be a symbolic link")
+                }
+                Ok(_) => fs::remove_file(target)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
         }
     }
     Ok(())
@@ -309,7 +413,10 @@ fn restore_backups(backups: &[(PathBuf, Option<PathBuf>)]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        cell::Cell,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn paths(label: &str) -> HelperPaths {
         let root = std::env::temp_dir().join(format!(
@@ -335,6 +442,48 @@ mod tests {
             provider,
             read_only: false,
             allowed_clients: vec!["192.168.1.0/24".into()],
+        }
+    }
+
+    struct TestActions {
+        samba_reloads: Cell<u8>,
+        nfs_reloads: Cell<u8>,
+        webdav_updates: Cell<u8>,
+        fail_first_nfs_reload: Cell<bool>,
+    }
+
+    impl TestActions {
+        fn stable() -> Self {
+            Self {
+                samba_reloads: Cell::new(0),
+                nfs_reloads: Cell::new(0),
+                webdav_updates: Cell::new(0),
+                fail_first_nfs_reload: Cell::new(false),
+            }
+        }
+    }
+
+    impl SystemActions for TestActions {
+        fn validate_samba(&self, _: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn reload_samba(&self) -> Result<()> {
+            self.samba_reloads.set(self.samba_reloads.get() + 1);
+            Ok(())
+        }
+
+        fn reload_nfs(&self) -> Result<()> {
+            self.nfs_reloads.set(self.nfs_reloads.get() + 1);
+            if self.fail_first_nfs_reload.replace(false) {
+                bail!("intentional NFS reload failure")
+            }
+            Ok(())
+        }
+
+        fn manage_webdav(&self, _: &Path) -> Result<()> {
+            self.webdav_updates.set(self.webdav_updates.get() + 1);
+            Ok(())
         }
     }
 
@@ -373,5 +522,78 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn apply_restores_files_and_live_providers_after_a_reload_failure() {
+        let paths = paths("rollback");
+        fs::create_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.nfs_exports.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.webdav_config.parent().unwrap()).unwrap();
+        fs::write(&paths.samba_include, "old samba").unwrap();
+        fs::write(&paths.nfs_exports, "old nfs").unwrap();
+        fs::write(&paths.webdav_config, "old webdav").unwrap();
+        let actions = TestActions {
+            fail_first_nfs_reload: Cell::new(true),
+            ..TestActions::stable()
+        };
+        let request = PrivilegedRequest::ApplyShares {
+            shares: vec![share(ShareProvider::Smb), share(ShareProvider::Nfs)],
+        };
+        assert!(apply(&request, &paths, &actions).is_err());
+        assert_eq!(
+            fs::read_to_string(&paths.samba_include).unwrap(),
+            "old samba"
+        );
+        assert_eq!(fs::read_to_string(&paths.nfs_exports).unwrap(), "old nfs");
+        assert_eq!(
+            fs::read_to_string(&paths.webdav_config).unwrap(),
+            "old webdav"
+        );
+        assert_eq!(actions.samba_reloads.get(), 2);
+        assert_eq!(actions.nfs_reloads.get(), 2);
+        assert_eq!(actions.webdav_updates.get(), 1);
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn apply_skips_service_actions_when_rendered_configuration_is_unchanged() {
+        let paths = paths("unchanged");
+        let actions = TestActions::stable();
+        let request = PrivilegedRequest::ApplyShares {
+            shares: vec![share(ShareProvider::Smb)],
+        };
+        apply(&request, &paths, &actions).unwrap();
+        let calls = (
+            actions.samba_reloads.get(),
+            actions.nfs_reloads.get(),
+            actions.webdav_updates.get(),
+        );
+        apply(&request, &paths, &actions).unwrap();
+        assert_eq!(
+            (
+                actions.samba_reloads.get(),
+                actions.nfs_reloads.get(),
+                actions.webdav_updates.get(),
+            ),
+            calls
+        );
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_refuses_symbolic_configuration_targets() {
+        use std::os::unix::fs::symlink;
+
+        let paths = paths("symlink");
+        fs::create_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+        symlink("/tmp/not-homekhelper", &paths.samba_include).unwrap();
+        let actions = TestActions::stable();
+        let request = PrivilegedRequest::ApplyShares {
+            shares: vec![share(ShareProvider::Smb)],
+        };
+        assert!(apply(&request, &paths, &actions).is_err());
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 }
