@@ -345,7 +345,19 @@ fn normalize_username(username: &str) -> Result<String> {
 }
 
 fn normalize_group(group: &str) -> Result<String> {
-    normalize_username(group)
+    let group = group.trim().to_ascii_lowercase();
+    if !(3..=96).contains(&group.len())
+        || !group.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'.' | b'_' | b'-' | b':')
+        })
+    {
+        bail!(
+            "group must be 3-96 lowercase ASCII characters using letters, digits, '.', '_', '-' or ':'"
+        )
+    }
+    Ok(group)
 }
 
 fn hash_password(password: &str) -> Result<String> {
@@ -444,6 +456,20 @@ mod tests {
             .authenticate_password("alice", "correct horse battery staple")
             .unwrap();
         assert!(session.subject.groups.contains("family"));
+    }
+
+    #[test]
+    fn external_group_namespaces_are_supported_without_relaxing_group_safety() {
+        assert_eq!(
+            normalize_group("oidc:authentik:family").unwrap(),
+            "oidc:authentik:family"
+        );
+        for value in ["oidc:../admin", "oidc:group with space", "a"] {
+            assert!(
+                normalize_group(value).is_err(),
+                "{value:?} must be rejected"
+            );
+        }
     }
 
     #[test]
