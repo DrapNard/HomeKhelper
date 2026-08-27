@@ -142,7 +142,24 @@ def main() -> int:
                 audit = json.load(response)
             if not any(record["action"] == "auth.login" and record["allowed"] for record in audit):
                 raise RuntimeError("audit log does not contain successful login")
-            print("API E2E passed: auth, CSRF, user safety, and audit log")
+            for _ in range(5):
+                expect_status(
+                    lambda: request(
+                        opener,
+                        "/api/v1/auth/login",
+                        {"username": "throttle-target", "password": "incorrect password"},
+                    ),
+                    401,
+                )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/auth/login",
+                    {"username": "throttle-target", "password": "incorrect password"},
+                ),
+                429,
+            )
+            print("API E2E passed: auth, CSRF, user safety, throttle, and audit log")
             return 0
         finally:
             if process.poll() is None:

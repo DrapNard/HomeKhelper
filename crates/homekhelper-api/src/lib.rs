@@ -11,12 +11,91 @@ use axum::{
 use homekhelper_auth::{AuthService, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 #[derive(Clone)]
 pub struct ApiState {
     pub core: Arc<Core>,
     pub dev_bootstrap_auth: bool,
+    login_throttle: Arc<LoginThrottle>,
+}
+
+impl ApiState {
+    pub fn new(core: Arc<Core>, dev_bootstrap_auth: bool) -> Self {
+        Self {
+            core,
+            dev_bootstrap_auth,
+            login_throttle: Arc::new(LoginThrottle::default()),
+        }
+    }
+}
+
+const LOGIN_FAILURE_LIMIT: u8 = 5;
+const LOGIN_THROTTLE_DELAY: Duration = Duration::from_secs(30);
+const MAX_LOGIN_THROTTLE_ENTRIES: usize = 1024;
+
+#[derive(Default)]
+struct LoginThrottle {
+    entries: Mutex<HashMap<String, LoginThrottleEntry>>,
+}
+
+struct LoginThrottleEntry {
+    failures: u8,
+    blocked_until: Option<Instant>,
+}
+
+impl LoginThrottle {
+    fn key(username: &str) -> String {
+        username
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .take(64)
+            .collect()
+    }
+
+    fn allows(&self, username: &str) -> bool {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().expect("login throttle lock poisoned");
+        entries.retain(|_, entry| entry.blocked_until.is_none_or(|until| until > now));
+        entries
+            .get(&Self::key(username))
+            .and_then(|entry| entry.blocked_until)
+            .is_none_or(|until| until <= now)
+    }
+
+    fn record_failure(&self, username: &str) {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().expect("login throttle lock poisoned");
+        if entries.len() >= MAX_LOGIN_THROTTLE_ENTRIES
+            && !entries.contains_key(&Self::key(username))
+            && let Some(key) = entries.keys().next().cloned()
+        {
+            entries.remove(&key);
+        }
+        let entry = entries
+            .entry(Self::key(username))
+            .or_insert(LoginThrottleEntry {
+                failures: 0,
+                blocked_until: None,
+            });
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= LOGIN_FAILURE_LIMIT {
+            entry.failures = 0;
+            entry.blocked_until = Some(now + LOGIN_THROTTLE_DELAY);
+        }
+    }
+
+    fn clear(&self, username: &str) {
+        self.entries
+            .lock()
+            .expect("login throttle lock poisoned")
+            .remove(&Self::key(username));
+    }
 }
 
 #[derive(Serialize)]
@@ -294,12 +373,28 @@ async fn bootstrap(
 }
 
 async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>) -> Response {
+    if !state.login_throttle.allows(&request.username) {
+        let _ =
+            state
+                .core
+                .audit
+                .record("anonymous", "auth", "auth.login", false, "login throttled");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", LOGIN_THROTTLE_DELAY.as_secs().to_string())],
+            Json(ApiError {
+                error: "too many failed login attempts; retry later".into(),
+            }),
+        )
+            .into_response();
+    }
     match state
         .core
         .auth
         .authenticate_password(&request.username, &request.password)
     {
         Ok(session) => {
+            state.login_throttle.clear(&request.username);
             if state
                 .core
                 .audit
@@ -330,6 +425,7 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
                 .into_response()
         }
         Err(_) => {
+            state.login_throttle.record_failure(&request.username);
             let _ = state.core.audit.record(
                 "anonymous",
                 "auth",
@@ -731,4 +827,37 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/events", get(events_ws))
         .layer(axum::middleware::map_response(security_headers))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_throttle_blocks_after_bounded_failures_and_success_clears_it() {
+        let throttle = LoginThrottle::default();
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            assert!(throttle.allows("Alice"));
+            throttle.record_failure("Alice");
+        }
+        assert!(!throttle.allows("alice"));
+        throttle.clear("alice");
+        assert!(throttle.allows("alice"));
+    }
+
+    #[test]
+    fn login_throttle_bounds_identifier_storage() {
+        let throttle = LoginThrottle::default();
+        for index in 0..(MAX_LOGIN_THROTTLE_ENTRIES + 50) {
+            throttle.record_failure(&format!("user-{index}"));
+        }
+        assert!(
+            throttle
+                .entries
+                .lock()
+                .expect("login throttle lock poisoned")
+                .len()
+                <= MAX_LOGIN_THROTTLE_ENTRIES
+        );
+    }
 }
