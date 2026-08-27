@@ -1,4 +1,4 @@
-.PHONY: check test run daemon ui generation perf format format-check
+.PHONY: check test api-e2e run daemon ui generation perf format format-check
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -15,11 +15,16 @@ check:
 test:
 	cargo test --workspace
 
+api-e2e:
+	cargo build -p homekhelperd
+	python3 tools/api_e2e.py
+
 run daemon:
 	cargo run -p homekhelperd
 
 generation:
-	cargo run -p corec -- build
+	test -n "$(SIGNING_KEY)"
+	cargo run -p corec -- build --signing-key "$(SIGNING_KEY)"
 
 perf:
 	cargo build --release -p homekhelperd

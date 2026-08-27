@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Authentication and API smoke test against an isolated HomeKhelper daemon.
+
+The daemon runs in a temporary directory and this script does not invoke any share,
+mount, privileged-helper, or managed-file operation.
+"""
+from __future__ import annotations
+
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = ROOT / "target" / "debug" / "homekhelperd"
+BASE_URL = "http://127.0.0.1:9080"
+
+
+def request(opener: urllib.request.OpenerDirector, path: str, payload: dict | None = None, csrf: str | None = None):
+    headers = {}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode()
+    if csrf:
+        headers["X-CSRF-Token"] = csrf
+    return opener.open(urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=headers), timeout=2)
+
+
+def wait_for_health() -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"{BASE_URL}/api/v1/health", timeout=0.2) as response:
+                if response.status == 200:
+                    return
+        except urllib.error.URLError:
+            time.sleep(0.02)
+    raise RuntimeError("daemon did not become healthy")
+
+
+def expect_status(callback, expected: int) -> None:
+    try:
+        with callback() as response:
+            actual = response.status
+    except urllib.error.HTTPError as error:
+        actual = error.code
+    if actual != expected:
+        raise RuntimeError(f"expected HTTP {expected}, received {actual}")
+
+
+def main() -> int:
+    if not BINARY.exists():
+        raise SystemExit(f"missing daemon binary: {BINARY}")
+    with tempfile.TemporaryDirectory(prefix="homekhelper-api-e2e-") as state_dir:
+        process = subprocess.Popen(
+            [str(BINARY)],
+            cwd=state_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "RUST_BACKTRACE": "0"},
+        )
+        try:
+            wait_for_health()
+            cookies = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/auth/bootstrap",
+                    {
+                        "username": "e2eadmin",
+                        "display_name": "E2E Administrator",
+                        "password": "e2e-password-is-long-enough",
+                    },
+                ),
+                201,
+            )
+            with request(
+                opener,
+                "/api/v1/auth/login",
+                {"username": "e2eadmin", "password": "e2e-password-is-long-enough"},
+            ) as response:
+                login = json.load(response)
+            csrf = login["csrf_token"]
+            expect_status(lambda: request(opener, "/api/v1/plugins"), 403)
+            with request(opener, "/api/v1/audit", csrf=csrf) as response:
+                audit = json.load(response)
+            if not any(record["action"] == "auth.login" and record["allowed"] for record in audit):
+                raise RuntimeError("audit log does not contain successful login")
+            print("API E2E passed: bootstrap, cookie/CSRF enforcement, and audit log")
+            return 0
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGTERM)
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
