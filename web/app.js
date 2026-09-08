@@ -261,40 +261,92 @@ applyTheme();
 renderNav();
 
 async function initialize() {
-  try {
-    const session = await json('/api/v1/auth/session');
+  const response = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
+  if (response.ok) {
+    const session = await response.json();
     sessionStorage.setItem(csrfKey, session.csrf_token);
     await refresh();
-  } catch {
-    showLogin();
+    return;
   }
+  try {
+    const status = await fetch('/api/v1/auth/status', { credentials: 'same-origin' });
+    if (!status.ok) throw new Error('Could not load authentication status');
+    if (!(await status.json()).has_users) {
+      showBootstrap();
+      return;
+    }
+  } catch (error) {
+    toast(errorMessage(error, 'Could not start authentication.'));
+  }
+  showLogin();
 }
 
-initialize();
+async function establishBrowserSession(username, password) {
+  const response = await fetch('/api/v1/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify({ username, password }),
+  });
+  if (!response.ok) throw new Error('Invalid username or password');
+  const session = await response.json();
+  sessionStorage.setItem(csrfKey, session.csrf_token);
+  await refresh();
+}
+
+function showBootstrap() {
+  const dialog = document.querySelector('#bootstrap-dialog');
+  if (!dialog.open) dialog.showModal();
+}
 
 function showLogin() {
   const dialog = document.querySelector('#login-dialog');
   if (!dialog.open) dialog.showModal();
 }
+
+initialize();
+
+document.querySelector('#bootstrap-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const error = document.querySelector('#bootstrap-error');
+  error.hidden = true;
+  const password = form.get('password');
+  if (password !== form.get('password_confirmation')) {
+    error.textContent = 'Passwords do not match.';
+    error.hidden = false;
+    return;
+  }
+  try {
+    const response = await fetch('/api/v1/auth/bootstrap', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        username: form.get('username'),
+        display_name: form.get('display_name'),
+        password,
+      }),
+    });
+    if (!response.ok) throw new Error('The administrator could not be created.');
+    await establishBrowserSession(form.get('username'), password);
+    document.querySelector('#bootstrap-dialog').close();
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'The administrator could not be created.');
+    error.hidden = false;
+  }
+};
+
 document.querySelector('#login-form').onsubmit = async (event) => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   const error = document.querySelector('#login-error');
   error.hidden = true;
   try {
-    const response = await fetch('/api/v1/auth/login', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      credentials: 'same-origin',
-      body: JSON.stringify({ username: form.get('username'), password: form.get('password') }),
-    });
-    if (!response.ok) throw new Error('Invalid username or password');
-    const session = await response.json();
-    sessionStorage.setItem(csrfKey, session.csrf_token);
+    await establishBrowserSession(form.get('username'), form.get('password'));
     document.querySelector('#login-dialog').close();
-    refresh();
   } catch (reason) {
-    error.textContent = reason.message;
+    error.textContent = errorMessage(reason, 'Invalid username or password.');
     error.hidden = false;
   }
 };

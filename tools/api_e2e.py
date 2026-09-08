@@ -80,6 +80,9 @@ def main() -> int:
             wait_for_health()
             cookies = http.cookiejar.CookieJar()
             opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+            with request(opener, "/api/v1/auth/status") as response:
+                if json.load(response).get("has_users") is not False:
+                    raise RuntimeError("new isolated daemon unexpectedly reports local users")
             with request(opener, "/") as response:
                 if response.headers.get("Content-Security-Policy") is None:
                     raise RuntimeError("missing Content-Security-Policy header")
@@ -97,6 +100,9 @@ def main() -> int:
                 ),
                 201,
             )
+            with request(opener, "/api/v1/auth/status") as response:
+                if json.load(response).get("has_users") is not True:
+                    raise RuntimeError("bootstrap did not make local authentication available")
             with request(
                 opener,
                 "/api/v1/auth/login",
@@ -275,7 +281,7 @@ def main() -> int:
             )
             print(
                 "API E2E passed: auth, browser CSRF restore, generic plugin operations, "
-                "ACL deny precedence, user safety, throttle, and audit log"
+                "ACL deny precedence, first-run bootstrap, user safety, throttle, and audit log"
             )
             return 0
         finally:

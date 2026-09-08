@@ -147,6 +147,11 @@ struct SessionResponse {
     subject: Subject,
 }
 
+#[derive(Serialize)]
+struct AuthenticationStatus {
+    has_users: bool,
+}
+
 struct ApiErrorResponse {
     status: StatusCode,
     error: String,
@@ -320,6 +325,19 @@ async fn audit_records(State(state): State<ApiState>, headers: HeaderMap) -> Res
 
 async fn health(State(state): State<ApiState>) -> impl IntoResponse {
     Json(serde_json::json!({"status":"ok","platform":state.core.platform.info()}))
+}
+
+/// First-run status is intentionally limited to whether a local account exists. It lets the web
+/// shell offer the one-time bootstrap flow without exposing usernames or authentication state.
+async fn authentication_status(State(state): State<ApiState>) -> Response {
+    match state.core.auth.has_users() {
+        Ok(has_users) => Json(AuthenticationStatus { has_users }).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not determine authentication status",
+        )
+        .into_response(),
+    }
 }
 
 async fn favicon() -> StatusCode {
@@ -822,6 +840,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/app.js", get(web_js))
         .route("/style.css", get(web_css))
         .route("/api/v1/health", get(health))
+        .route("/api/v1/auth/status", get(authentication_status))
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/session", get(browser_session))

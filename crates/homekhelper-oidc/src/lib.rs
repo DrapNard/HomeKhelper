@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use getrandom::fill as random_fill;
 use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
@@ -13,6 +14,7 @@ use std::{
 const OIDC_STATE_NAMESPACE: &str = "oidc.authorization-state";
 const OIDC_PENDING_SECRET_NAMESPACE: &str = "oidc.pending";
 const OIDC_STATE_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const OIDC_DISCOVERY_SUFFIX: &str = "/.well-known/openid-configuration";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OidcProviderConfig {
@@ -24,6 +26,116 @@ pub struct OidcProviderConfig {
     pub redirect_uri: String,
     /// A SecretStore key; the secret itself is intentionally not serializable here.
     pub client_secret_key: Option<String>,
+}
+
+/// The subset of OpenID Connect discovery metadata HomeKhelper needs. Metadata is validated
+/// before it becomes provider configuration; it is not trusted merely because an HTTPS request
+/// returned JSON.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct OidcDiscoveryDocument {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub jwks_uri: String,
+    pub userinfo_endpoint: Option<String>,
+}
+
+/// A token response deliberately has no `Serialize` implementation. Callers must validate the
+/// ID token before deriving an identity, and must never put token values into API responses/logs.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct OidcTokenResponse {
+    pub access_token: String,
+    pub id_token: String,
+    pub token_type: String,
+    pub expires_in: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizationCodeExchange {
+    pub code: String,
+    pub code_verifier: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub client_secret: Option<Vec<u8>>,
+}
+
+/// HTTP is abstracted so protocol validation is unit-tested without making network calls. The
+/// production client refuses redirects, preventing an issuer endpoint from redirecting an
+/// administrator-configured request to another host.
+#[async_trait]
+pub trait OidcHttpClient: Send + Sync {
+    async fn discover(&self, url: &str) -> Result<OidcDiscoveryDocument>;
+    async fn exchange_code(
+        &self,
+        endpoint: &str,
+        request: AuthorizationCodeExchange,
+    ) -> Result<OidcTokenResponse>;
+}
+
+#[derive(Clone)]
+pub struct ReqwestOidcHttpClient {
+    client: reqwest::Client,
+}
+
+impl ReqwestOidcHttpClient {
+    pub fn new() -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .build()
+            .context("create OIDC HTTP client")?;
+        Ok(Self { client })
+    }
+}
+
+#[async_trait]
+impl OidcHttpClient for ReqwestOidcHttpClient {
+    async fn discover(&self, url: &str) -> Result<OidcDiscoveryDocument> {
+        validate_https_url("discovery URL", url)?;
+        self.client
+            .get(url)
+            .send()
+            .await
+            .context("request OIDC discovery document")?
+            .error_for_status()
+            .context("OIDC discovery endpoint returned an error")?
+            .json()
+            .await
+            .context("decode OIDC discovery document")
+    }
+
+    async fn exchange_code(
+        &self,
+        endpoint: &str,
+        request: AuthorizationCodeExchange,
+    ) -> Result<OidcTokenResponse> {
+        validate_https_url("token endpoint", endpoint)?;
+        let mut form = vec![
+            ("grant_type", "authorization_code".to_owned()),
+            ("code", request.code),
+            ("code_verifier", request.code_verifier),
+            ("client_id", request.client_id),
+            ("redirect_uri", request.redirect_uri),
+        ];
+        if let Some(secret) = request.client_secret {
+            let secret = String::from_utf8(secret).context("OIDC client secret was not UTF-8")?;
+            form.push(("client_secret", secret));
+        }
+        let response: OidcTokenResponse = self
+            .client
+            .post(endpoint)
+            .form(&form)
+            .send()
+            .await
+            .context("exchange OIDC authorization code")?
+            .error_for_status()
+            .context("OIDC token endpoint returned an error")?
+            .json()
+            .await
+            .context("decode OIDC token response")?;
+        validate_token_response(&response)?;
+        Ok(response)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -158,6 +270,82 @@ impl OidcService {
         })
     }
 
+    /// Resolve an administrator-supplied issuer through its standard discovery document. The
+    /// returned endpoints are accepted only when the discovery issuer exactly matches the issuer
+    /// requested by the administrator (apart from a harmless trailing slash).
+    pub async fn discover_provider(
+        http: &dyn OidcHttpClient,
+        id: String,
+        issuer: String,
+        client_id: String,
+        redirect_uri: String,
+        client_secret_key: Option<String>,
+    ) -> Result<OidcProviderConfig> {
+        validate_https_url("issuer", &issuer)?;
+        let discovery_url = format!("{}{}", issuer.trim_end_matches('/'), OIDC_DISCOVERY_SUFFIX);
+        let discovery = http.discover(&discovery_url).await?;
+        if normalize_issuer(&discovery.issuer) != normalize_issuer(&issuer) {
+            bail!("OIDC discovery issuer does not match the configured issuer")
+        }
+        let provider = OidcProviderConfig {
+            id,
+            issuer: discovery.issuer,
+            client_id,
+            authorization_endpoint: discovery.authorization_endpoint,
+            token_endpoint: discovery.token_endpoint,
+            redirect_uri,
+            client_secret_key,
+        };
+        validate_provider(&provider)?;
+        validate_https_url("JWKS URI", &discovery.jwks_uri)?;
+        if let Some(userinfo_endpoint) = discovery.userinfo_endpoint {
+            validate_https_url("UserInfo endpoint", &userinfo_endpoint)?;
+        }
+        Ok(provider)
+    }
+
+    /// Consume a single-use authorization state and exchange its code with the configured
+    /// provider. The token response is intentionally not treated as an authenticated identity;
+    /// callers must validate its ID token signature, issuer, audience, nonce, and expiration.
+    pub async fn exchange_authorization_code(
+        &self,
+        http: &dyn OidcHttpClient,
+        provider: &OidcProviderConfig,
+        state: &str,
+        code: &str,
+    ) -> Result<OidcTokenResponse> {
+        validate_provider(provider)?;
+        validate_authorization_code(code)?;
+        let completion = self.consume_authorization_state(state).await?;
+        if completion.provider_id != provider.id {
+            bail!("OIDC authorization state belongs to another provider")
+        }
+        let client_secret = match &provider.client_secret_key {
+            Some(key) => Some(
+                self.secrets
+                    .get("oidc.client-secret", key)
+                    .await
+                    .context("load OIDC client secret")?
+                    .context("OIDC client secret is missing")?,
+            ),
+            None => None,
+        };
+        let response = http
+            .exchange_code(
+                &provider.token_endpoint,
+                AuthorizationCodeExchange {
+                    code: code.into(),
+                    code_verifier: completion.code_verifier,
+                    client_id: provider.client_id.clone(),
+                    redirect_uri: provider.redirect_uri.clone(),
+                    client_secret,
+                },
+            )
+            .await?;
+        validate_token_response(&response)?;
+        Ok(response)
+    }
+
     pub fn map_identity(
         provider: &OidcProviderConfig,
         claims: OidcClaims,
@@ -179,6 +367,34 @@ impl OidcService {
             groups,
         })
     }
+}
+
+fn normalize_issuer(value: &str) -> &str {
+    value.trim_end_matches('/')
+}
+
+fn validate_authorization_code(code: &str) -> Result<()> {
+    if code.is_empty()
+        || code.len() > 4096
+        || code
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        bail!("OIDC authorization code is invalid")
+    }
+    Ok(())
+}
+
+fn validate_token_response(response: &OidcTokenResponse) -> Result<()> {
+    if response.access_token.is_empty()
+        || response.access_token.len() > 16 * 1024
+        || response.id_token.is_empty()
+        || response.id_token.len() > 16 * 1024
+        || !response.token_type.eq_ignore_ascii_case("bearer")
+    {
+        bail!("OIDC token response is invalid")
+    }
+    Ok(())
 }
 
 pub fn validate_provider(provider: &OidcProviderConfig) -> Result<()> {
@@ -247,11 +463,15 @@ fn external_group(provider_id: &str, group: &str) -> Result<String> {
 }
 
 fn validate_https_url(label: &str, value: &str) -> Result<()> {
-    if !value.starts_with("https://")
-        || value.len() > 2048
-        || value.contains(char::is_whitespace)
-        || value.contains(['#'])
-        || value[8..].is_empty()
+    if value.len() > 2048 || value.contains(char::is_whitespace) {
+        bail!("OIDC {label} must be a safe HTTPS URL")
+    }
+    let parsed = url::Url::parse(value).context("OIDC URL is malformed")?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
     {
         bail!("OIDC {label} must be a safe HTTPS URL")
     }
@@ -387,6 +607,32 @@ mod tests {
         }
     }
 
+    struct TestHttp {
+        discovery: OidcDiscoveryDocument,
+        exchange: Mutex<Option<AuthorizationCodeExchange>>,
+    }
+
+    #[async_trait]
+    impl OidcHttpClient for TestHttp {
+        async fn discover(&self, _: &str) -> Result<OidcDiscoveryDocument> {
+            Ok(self.discovery.clone())
+        }
+
+        async fn exchange_code(
+            &self,
+            _: &str,
+            request: AuthorizationCodeExchange,
+        ) -> Result<OidcTokenResponse> {
+            *self.exchange.lock().unwrap() = Some(request);
+            Ok(OidcTokenResponse {
+                access_token: "access-token".into(),
+                id_token: "unvalidated-id-token".into(),
+                token_type: "Bearer".into(),
+                expires_in: Some(3600),
+            })
+        }
+    }
+
     fn provider() -> OidcProviderConfig {
         OidcProviderConfig {
             id: "authentik".into(),
@@ -396,6 +642,16 @@ mod tests {
             token_endpoint: "https://id.example/token".into(),
             redirect_uri: "https://home.example/api/v1/oidc/callback".into(),
             client_secret_key: Some("oidc.authentik".into()),
+        }
+    }
+
+    fn discovery() -> OidcDiscoveryDocument {
+        OidcDiscoveryDocument {
+            issuer: "https://id.example".into(),
+            authorization_endpoint: "https://id.example/authorize".into(),
+            token_endpoint: "https://id.example/token".into(),
+            jwks_uri: "https://id.example/jwks".into(),
+            userinfo_endpoint: Some("https://id.example/userinfo".into()),
         }
     }
 
@@ -428,10 +684,81 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn discovery_requires_matching_issuer_and_safe_endpoints() {
+        let http = TestHttp {
+            discovery: discovery(),
+            exchange: Mutex::new(None),
+        };
+        let discovered = OidcService::discover_provider(
+            &http,
+            "authentik".into(),
+            "https://id.example/".into(),
+            "homekhelper".into(),
+            "https://home.example/api/v1/oidc/callback".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(discovered.token_endpoint, "https://id.example/token");
+
+        let mismatched = TestHttp {
+            discovery: OidcDiscoveryDocument {
+                issuer: "https://other.example".into(),
+                ..discovery()
+            },
+            exchange: Mutex::new(None),
+        };
+        assert!(
+            OidcService::discover_provider(
+                &mismatched,
+                "authentik".into(),
+                "https://id.example".into(),
+                "homekhelper".into(),
+                "https://home.example/api/v1/oidc/callback".into(),
+                None,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn code_exchange_uses_secret_store_and_consumes_state_once() {
+        let state = StateStore::open(":memory:").unwrap();
+        let secrets = Arc::new(TestSecrets::default());
+        secrets
+            .put("oidc.client-secret", "oidc.authentik", b"client-secret")
+            .await
+            .unwrap();
+        let service = OidcService::new(state, secrets);
+        let start = service.begin_authorization(&provider()).await.unwrap();
+        let http = TestHttp {
+            discovery: discovery(),
+            exchange: Mutex::new(None),
+        };
+        let tokens = service
+            .exchange_authorization_code(&http, &provider(), &start.state, "opaque-code")
+            .await
+            .unwrap();
+        assert_eq!(tokens.token_type, "Bearer");
+        let exchange = http.exchange.lock().unwrap().clone().unwrap();
+        assert_eq!(exchange.client_secret, Some(b"client-secret".to_vec()));
+        assert!(valid_verifier(&exchange.code_verifier));
+        assert!(
+            service
+                .exchange_authorization_code(&http, &provider(), &start.state, "opaque-code")
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn invalid_state_and_pkce_or_provider_inputs_are_rejected() {
         let mut invalid = provider();
         invalid.authorization_endpoint = "http://id.example/authorize".into();
+        assert!(validate_provider(&invalid).is_err());
+        invalid.authorization_endpoint = "https://id.example@attacker.example/authorize".into();
         assert!(validate_provider(&invalid).is_err());
         assert_ne!(
             pkce_challenge("first-verifier-that-is-long-enough-to-be-valid-1234"),

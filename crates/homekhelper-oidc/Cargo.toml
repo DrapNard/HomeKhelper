@@ -11,9 +11,11 @@ async-trait.workspace = true
 getrandom.workspace = true
 homekhelper-secrets = { path = "../homekhelper-secrets" }
 homekhelper-state = { path = "../homekhelper-state" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

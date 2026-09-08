@@ -97,6 +97,50 @@
         <div class="dialog-actions"><button class="soft-button" type="submit">Sign in</button></div>
       </form>
     </dialog>
+    <dialog id="bootstrap-dialog">
+      <form id="bootstrap-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">First-run setup</div>
+            <h2>Create the administrator</h2>
+          </div>
+        </div>
+        <p>This account controls HomeKhelper. Use a unique password with at least 12 characters.</p>
+        <p id="bootstrap-error" class="login-error" hidden></p>
+        <label class="field-label"
+          >Username<input
+            name="username"
+            autocomplete="username"
+            pattern="[a-zA-Z0-9._-]{3,64}"
+            required
+          />
+        </label>
+        <label class="field-label"
+          >Display name<input name="display_name" autocomplete="name" maxlength="128" required />
+        </label>
+        <label class="field-label"
+          >Password<input
+            name="password"
+            type="password"
+            autocomplete="new-password"
+            minlength="12"
+            required
+          />
+        </label>
+        <label class="field-label"
+          >Confirm password<input
+            name="password_confirmation"
+            type="password"
+            autocomplete="new-password"
+            minlength="12"
+            required
+          />
+        </label>
+        <div class="dialog-actions">
+          <button class="soft-button" type="submit">Create administrator</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="add-app-dialog">
       <form id="add-app-form">
         <div class="dialog-head">
