@@ -388,6 +388,8 @@ def main() -> int:
                 raise RuntimeError("audit log does not contain completed policy mutation")
             if not any(record["action"] == "plugin.operation" and record["allowed"] for record in audit):
                 raise RuntimeError("audit log does not contain completed plugin operation")
+            if not any(record["action"] == "users.create" and record["allowed"] for record in audit):
+                raise RuntimeError("audit log does not contain completed user creation")
             if any(
                 record["action"] == "plugin.operation" and record["resource"] == "plugin:apps.core"
                 for record in audit

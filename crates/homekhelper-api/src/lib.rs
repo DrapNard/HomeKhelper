@@ -717,17 +717,28 @@ async fn create_user(
     headers: HeaderMap,
     Json(request): Json<CreateUserRequest>,
 ) -> Response {
-    if let Err(error) = authorize(&state, &headers, "users", "users.manage").await {
-        return error.into_response();
-    }
+    let subject = match authorize(&state, &headers, "users", "users.manage").await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
     match state.core.auth.create_user(
         &request.username,
         &request.display_name,
         &request.password,
         request.administrator,
     ) {
-        Ok(user) => (StatusCode::CREATED, Json(user)).into_response(),
+        Ok(user) => match record_operation_outcome(
+            &state,
+            &subject,
+            &format!("user:{}", user.username),
+            "users.create",
+            true,
+        ) {
+            Ok(()) => (StatusCode::CREATED, Json(user)).into_response(),
+            Err(error) => error.into_response(),
+        },
         Err(_) => {
+            let _ = record_operation_outcome(&state, &subject, "users", "users.create", false);
             ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not create user").into_response()
         }
     }
@@ -739,7 +750,7 @@ async fn update_user(
     Path(username): Path<String>,
     Json(request): Json<UpdateUserRequest>,
 ) -> Response {
-    if let Err(error) = authorize(
+    let subject = match authorize(
         &state,
         &headers,
         &format!("user:{username}"),
@@ -747,8 +758,9 @@ async fn update_user(
     )
     .await
     {
-        return error.into_response();
-    }
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
     match state.core.auth.update_user(
         &username,
         UserUpdate {
@@ -756,8 +768,24 @@ async fn update_user(
             password: request.password,
         },
     ) {
-        Ok(user) => Json(user).into_response(),
+        Ok(user) => match record_operation_outcome(
+            &state,
+            &subject,
+            &format!("user:{}", user.username),
+            "users.update",
+            true,
+        ) {
+            Ok(()) => Json(user).into_response(),
+            Err(error) => error.into_response(),
+        },
         Err(_) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("user:{username}"),
+                "users.update",
+                false,
+            );
             ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update user").into_response()
         }
     }
@@ -768,7 +796,7 @@ async fn delete_user(
     headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Response {
-    if let Err(error) = authorize(
+    let subject = match authorize(
         &state,
         &headers,
         &format!("user:{username}"),
@@ -776,11 +804,28 @@ async fn delete_user(
     )
     .await
     {
-        return error.into_response();
-    }
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
     match state.core.auth.delete_user(&username) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => match record_operation_outcome(
+            &state,
+            &subject,
+            &format!("user:{username}"),
+            "users.delete",
+            true,
+        ) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => error.into_response(),
+        },
         Err(_) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("user:{username}"),
+                "users.delete",
+                false,
+            );
             ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not delete user").into_response()
         }
     }
@@ -802,16 +847,27 @@ async fn create_group(
     headers: HeaderMap,
     Json(request): Json<CreateGroupRequest>,
 ) -> Response {
-    if let Err(error) = authorize(&state, &headers, "groups", "groups.manage").await {
-        return error.into_response();
-    }
+    let subject = match authorize(&state, &headers, "groups", "groups.manage").await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
     match state
         .core
         .auth
         .create_group(&request.name, &request.display_name)
     {
-        Ok(group) => (StatusCode::CREATED, Json(group)).into_response(),
+        Ok(group) => match record_operation_outcome(
+            &state,
+            &subject,
+            &format!("group:{}", group.name),
+            "groups.create",
+            true,
+        ) {
+            Ok(()) => (StatusCode::CREATED, Json(group)).into_response(),
+            Err(error) => error.into_response(),
+        },
         Err(_) => {
+            let _ = record_operation_outcome(&state, &subject, "groups", "groups.create", false);
             ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not create group").into_response()
         }
     }
@@ -823,18 +879,34 @@ async fn set_membership(
     Path(group): Path<String>,
     Json(request): Json<MembershipRequest>,
 ) -> Response {
-    if let Err(error) =
-        authorize(&state, &headers, &format!("group:{group}"), "groups.manage").await
-    {
-        return error.into_response();
-    }
+    let subject =
+        match authorize(&state, &headers, &format!("group:{group}"), "groups.manage").await {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
     match state
         .core
         .auth
         .set_group_membership(&request.username, &group, request.member)
     {
-        Ok(user) => Json(user).into_response(),
+        Ok(user) => match record_operation_outcome(
+            &state,
+            &subject,
+            &format!("group:{group}"),
+            "groups.membership.update",
+            true,
+        ) {
+            Ok(()) => Json(user).into_response(),
+            Err(error) => error.into_response(),
+        },
         Err(_) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("group:{group}"),
+                "groups.membership.update",
+                false,
+            );
             ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update group membership")
                 .into_response()
         }
@@ -847,13 +919,32 @@ async fn set_user_groups(
     Path(username): Path<String>,
     Json(request): Json<GroupsRequest>,
 ) -> Response {
-    if let Err(error) = authorize(&state, &headers, "groups", "groups.manage").await {
-        return error.into_response();
-    }
+    let subject = match authorize(&state, &headers, "groups", "groups.manage").await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
     match state.core.auth.set_user_groups(&username, request.groups) {
-        Ok(user) => Json(user).into_response(),
-        Err(_) => ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update user groups")
-            .into_response(),
+        Ok(user) => match record_operation_outcome(
+            &state,
+            &subject,
+            &format!("user:{}", user.username),
+            "groups.membership.replace",
+            true,
+        ) {
+            Ok(()) => Json(user).into_response(),
+            Err(error) => error.into_response(),
+        },
+        Err(_) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("user:{username}"),
+                "groups.membership.replace",
+                false,
+            );
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update user groups")
+                .into_response()
+        }
     }
 }
 
