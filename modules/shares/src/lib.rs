@@ -204,6 +204,21 @@ impl Plugin for SharesPlugin {
         ]
     }
 
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        match operation {
+            "list" => Ok("shares".into()),
+            "upsert" | "remove" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("share id is required"))?;
+                Ok(format!("share:{id}"))
+            }
+            _ => bail!("unknown operation {operation}"),
+        }
+    }
+
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
             "list" => Ok(serde_json::to_value(self.list()?)?),
@@ -265,6 +280,22 @@ mod tests {
         for client in ["*", "0.0.0.0/0", "::/0"] {
             assert!(validate_client(&ShareProtocol::Nfs, client).is_err());
         }
+    }
+
+    #[test]
+    fn mutations_target_the_individual_share_resource() {
+        let plugin = SharesPlugin::default();
+        assert_eq!(
+            plugin
+                .operation_resource("upsert", &serde_json::json!({"id":"family-media"}))
+                .unwrap(),
+            "share:family-media"
+        );
+        assert!(
+            plugin
+                .operation_resource("remove", &serde_json::json!({"id":"../unsafe"}))
+                .is_err()
+        );
     }
 
     #[test]

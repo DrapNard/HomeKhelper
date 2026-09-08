@@ -52,6 +52,33 @@ impl FilesPlugin {
             Err(anyhow!("path does not exist"))
         }
     }
+
+    fn resource_path(value: &str) -> Result<String> {
+        let relative = Path::new(value);
+        if relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(anyhow!("path escapes managed data root"));
+        }
+        let parts: Vec<_> = relative
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => part.to_str(),
+                Component::CurDir => None,
+                _ => None,
+            })
+            .collect();
+        Ok(if parts.is_empty() {
+            "file:/".into()
+        } else {
+            format!("file:/{}", parts.join("/"))
+        })
+    }
 }
 #[async_trait]
 impl Plugin for FilesPlugin {
@@ -114,6 +141,21 @@ impl Plugin for FilesPlugin {
                 input_example: serde_json::json!({"path":"notes/hello.txt"}),
             },
         ]
+    }
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        if !self
+            .operations()
+            .iter()
+            .any(|candidate| candidate.id == operation)
+        {
+            return Err(anyhow!("unknown operation {operation}"));
+        }
+        Self::resource_path(
+            input
+                .get("path")
+                .and_then(|value| value.as_str())
+                .unwrap_or(""),
+        )
     }
     async fn invoke(&self, op: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         let rel = input.get("path").and_then(|x| x.as_str()).unwrap_or("");
@@ -236,5 +278,15 @@ mod tests {
                 .is_err()
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn authorization_resource_cannot_escape_the_managed_root() {
+        assert_eq!(
+            FilesPlugin::resource_path("notes/./hello.txt").unwrap(),
+            "file:/notes/hello.txt"
+        );
+        assert!(FilesPlugin::resource_path("../outside").is_err());
+        assert!(FilesPlugin::resource_path("/etc/passwd").is_err());
     }
 }

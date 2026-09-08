@@ -42,13 +42,7 @@ impl AppsPlugin {
         Ok(apps)
     }
     fn validate(app: &App) -> Result<()> {
-        if app.id.is_empty()
-            || app.id.len() > 96
-            || !app
-                .id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
+        if !portable_identifier(&app.id) {
             return Err(anyhow!("app id must be a portable identifier"));
         }
         if app.name.trim().is_empty() || app.name.len() > 128 {
@@ -62,6 +56,14 @@ impl AppsPlugin {
         }
         Ok(())
     }
+}
+
+fn portable_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn validate_url(value: &str) -> Result<()> {
@@ -136,6 +138,20 @@ impl Plugin for AppsPlugin {
             },
         ]
     }
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        match operation {
+            "list" => Ok("apps".into()),
+            "upsert" | "remove" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("app id is required"))?;
+                Ok(format!("app:{id}"))
+            }
+            _ => Err(anyhow!("unknown operation {operation}")),
+        }
+    }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
             "list" => Ok(serde_json::to_value(self.list()?)?),
@@ -195,5 +211,21 @@ mod tests {
         let mut invalid = app("https://media.example");
         invalid.id = "../jellyfin".into();
         assert!(AppsPlugin::validate(&invalid).is_err());
+    }
+
+    #[test]
+    fn mutations_target_the_individual_application_resource() {
+        let plugin = AppsPlugin::default();
+        assert_eq!(
+            plugin
+                .operation_resource("upsert", &serde_json::json!({"id":"jellyfin"}))
+                .unwrap(),
+            "app:jellyfin"
+        );
+        assert!(
+            plugin
+                .operation_resource("remove", &serde_json::json!({"id":"../unsafe"}))
+                .is_err()
+        );
     }
 }

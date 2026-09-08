@@ -976,14 +976,14 @@ async fn plugin_invoke(
         )
             .into_response();
     };
-    if let Err(r) = authorize(
-        &state,
-        &headers,
-        &format!("plugin:{plugin_id}"),
-        &operation.capability,
-    )
-    .await
-    {
+    let resource = match plugin.operation_resource(&operation_id, &input) {
+        Ok(resource) => resource,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid operation resource")
+                .into_response();
+        }
+    };
+    if let Err(r) = authorize(&state, &headers, &resource, &operation.capability).await {
         return r.into_response();
     }
     match plugin.invoke(&operation_id, input).await {

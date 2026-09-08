@@ -180,6 +180,19 @@ pub trait Plugin: Send + Sync {
     fn operations(&self) -> Vec<PluginOperation> {
         Vec::new()
     }
+    /// Resolve the concrete resource an operation is about to access. The API uses this before
+    /// invocation so policy is evaluated against an app, share, or managed file rather than only
+    /// the plugin container. Implementations must validate untrusted input without side effects.
+    fn operation_resource(&self, operation: &str, _input: &serde_json::Value) -> Result<String> {
+        if !self
+            .operations()
+            .iter()
+            .any(|candidate| candidate.id == operation)
+        {
+            return Err(anyhow!("unknown operation {operation}"));
+        }
+        Ok(format!("plugin:{}", self.metadata().id))
+    }
     async fn invoke(
         &self,
         operation: &str,

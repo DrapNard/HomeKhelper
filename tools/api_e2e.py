@@ -245,7 +245,7 @@ def main() -> int:
                 "id": "e2e-allow-limited-apps",
                 "priority": 100,
                 "subject": {"user": "limiteduser"},
-                "resource": "plugin:apps.core",
+                "resource": "app:limited-app",
                 "action": "app.manage",
                 "effect": "allow",
             }
@@ -267,6 +267,22 @@ def main() -> int:
                     limited_csrf,
                 ),
                 200,
+            )
+            expect_status(
+                lambda: request(
+                    limited_opener,
+                    "/api/v1/plugins/apps.core/operations/upsert",
+                    {
+                        "id": "other-app",
+                        "name": "Other app",
+                        "url": "https://example.invalid",
+                        "embed_url": None,
+                        "icon": None,
+                        "enabled": True,
+                    },
+                    limited_csrf,
+                ),
+                403,
             )
             deny_rule = {**allow_rule, "id": "e2e-deny-limited-apps", "effect": "deny"}
             expect_status(lambda: request(opener, "/api/v1/policy/rules", deny_rule, csrf), 200)
