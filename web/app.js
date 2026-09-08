@@ -4,6 +4,7 @@ const navDefaults = [
   ['apps', '◫', 'Apps'],
 ];
 let pluginUi = [];
+let serverGroups = [];
 const key = 'homekhelper.bootstrap.layout';
 const prefs = JSON.parse(localStorage.getItem(key) || '{}');
 const csrfKey = 'homekhelper.csrf';
@@ -261,8 +262,10 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     root.textContent = error.message;
   }
   try {
-    renderServerUsers(await json('/api/v1/users'));
-    renderServerGroups(await json('/api/v1/groups'));
+    const [users, groups] = await Promise.all([json('/api/v1/users'), json('/api/v1/groups')]);
+    serverGroups = groups;
+    renderServerUsers(users);
+    renderServerGroups(groups);
   } catch {
     // A regular user may inspect server status, but account management remains admin-only.
   }
@@ -293,9 +296,36 @@ function renderServerUsers(users) {
     name.textContent = user.display_name;
     const status = document.createElement('strong');
     status.textContent = `${user.username}${user.enabled ? '' : ' · disabled'}${user.roles.includes('administrator') ? ' · admin' : ''}`;
-    row.append(name, status);
+    const membership = document.createElement('button');
+    membership.className = 'link-button';
+    membership.type = 'button';
+    membership.textContent = 'Groups';
+    membership.onclick = () => openMembershipEditor(user);
+    row.append(name, status, membership);
     root.append(row);
   }
+}
+
+function openMembershipEditor(user) {
+  const dialog = document.querySelector('#group-membership-dialog');
+  const options = document.querySelector('#group-membership-options');
+  document.querySelector('#group-membership-title').textContent = `Groups · ${user.username}`;
+  document.querySelector('#group-membership-error').hidden = true;
+  options.replaceChildren();
+  for (const group of serverGroups) {
+    const row = document.createElement('label');
+    row.className = 'setting-row';
+    const name = document.createElement('span');
+    name.textContent = group.display_name;
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.name = group.name;
+    input.checked = user.groups.includes(group.name);
+    row.append(name, input);
+    options.append(row);
+  }
+  dialog.dataset.username = user.username;
+  dialog.showModal();
 }
 
 function renderServerGroups(groups) {
@@ -378,6 +408,39 @@ document.querySelector('#create-group-form').onsubmit = async (event) => {
     toast('Group created');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The group could not be created.');
+    error.hidden = false;
+  }
+};
+
+document.querySelectorAll('[data-action="close-membership"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#group-membership-dialog').close();
+});
+document.querySelector('#group-membership-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const dialog = document.querySelector('#group-membership-dialog');
+  const error = document.querySelector('#group-membership-error');
+  error.hidden = true;
+  try {
+    await Promise.all(
+      serverGroups.map((group) =>
+        json(`/api/v1/groups/${encodeURIComponent(group.name)}/members`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            username: dialog.dataset.username,
+            member: document.querySelector(
+              `#group-membership-options input[name="${CSS.escape(group.name)}"]`,
+            ).checked,
+          }),
+        }),
+      ),
+    );
+    dialog.close();
+    const users = await json('/api/v1/users');
+    renderServerUsers(users);
+    toast('Group membership saved');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'Group membership could not be saved.');
     error.hidden = false;
   }
 };
