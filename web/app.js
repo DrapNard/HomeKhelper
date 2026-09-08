@@ -248,13 +248,78 @@ document.querySelector('#add-app-form').onsubmit = async (event) => {
 };
 document.querySelector('[data-action="settings"]').onclick = async () => {
   const root = document.querySelector('#server-settings');
+  const usersRoot = document.querySelector('#server-users');
   root.textContent = 'Loading server information…';
+  usersRoot.replaceChildren();
   document.querySelector('#server-settings-dialog').showModal();
   try {
     const health = await json('/api/v1/health');
     root.innerHTML = `<div class="setting-row"><span>Platform</span><strong>${health.platform.os} · ${health.platform.architecture}</strong></div><div class="setting-row"><span>Secret store</span><strong>${health.platform.secret_store}</strong></div><div class="setting-row"><span>Snapshot filesystem</span><strong>${health.platform.snapshot_fs}</strong></div>`;
   } catch (error) {
     root.textContent = error.message;
+  }
+  try {
+    renderServerUsers(await json('/api/v1/users'));
+  } catch {
+    // A regular user may inspect server status, but account management remains admin-only.
+  }
+};
+
+function renderServerUsers(users) {
+  const root = document.querySelector('#server-users');
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Local accounts';
+  const create = document.createElement('button');
+  create.className = 'link-button';
+  create.type = 'button';
+  create.textContent = '+ Create user';
+  create.onclick = () => {
+    document.querySelector('#create-user-error').hidden = true;
+    document.querySelector('#create-user-form').reset();
+    document.querySelector('#create-user-dialog').showModal();
+  };
+  heading.append(title, create);
+  root.append(heading);
+  for (const user of users) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const name = document.createElement('span');
+    name.textContent = user.display_name;
+    const status = document.createElement('strong');
+    status.textContent = `${user.username}${user.enabled ? '' : ' · disabled'}${user.roles.includes('administrator') ? ' · admin' : ''}`;
+    row.append(name, status);
+    root.append(row);
+  }
+}
+
+document.querySelectorAll('[data-action="close-create-user"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#create-user-dialog').close();
+});
+document.querySelector('#create-user-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const error = document.querySelector('#create-user-error');
+  error.hidden = true;
+  try {
+    await json('/api/v1/users', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        username: form.get('username').trim(),
+        display_name: form.get('display_name').trim(),
+        password: form.get('password'),
+        administrator: form.get('administrator') === 'on',
+      }),
+    });
+    document.querySelector('#create-user-dialog').close();
+    renderServerUsers(await json('/api/v1/users'));
+    toast('User created');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'The user could not be created.');
+    error.hidden = false;
   }
 };
 function selectView(id, label) {

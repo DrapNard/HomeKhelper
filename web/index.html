@@ -189,6 +189,39 @@
         </div>
       </form>
     </dialog>
+    <dialog id="create-user-dialog">
+      <form id="create-user-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Accounts</div>
+            <h2>Create user</h2>
+          </div>
+          <button class="icon-button" type="button" data-action="close-create-user">×</button>
+        </div>
+        <p id="create-user-error" class="login-error" hidden></p>
+        <label class="field-label"
+          >Username<input name="username" pattern="[a-zA-Z0-9._-]{3,64}" required
+        /></label>
+        <label class="field-label"
+          >Display name<input name="display_name" maxlength="128" required
+        /></label>
+        <label class="field-label"
+          >Password<input
+            name="password"
+            type="password"
+            minlength="12"
+            autocomplete="new-password"
+            required
+        /></label>
+        <label class="checkbox-label"
+          ><input name="administrator" type="checkbox" /> Administrator</label
+        >
+        <div class="dialog-actions">
+          <button class="link-button" type="button" data-action="close-create-user">Cancel</button>
+          <button class="soft-button" type="submit">Create user</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="server-settings-dialog">
       <form method="dialog">
         <div class="dialog-head">
@@ -203,6 +236,7 @@
           under Customize.
         </p>
         <div id="server-settings" class="settings-list"></div>
+        <div id="server-users" class="settings-list"></div>
         <div class="dialog-actions"><button class="soft-button">Done</button></div>
       </form>
     </dialog>
