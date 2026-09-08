@@ -11,5 +11,6 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 homekhelper-events = { path = "../homekhelper-events" }
+homekhelper-auth = { path = "../homekhelper-auth" }
 
 homekhelper-state = { path = "../homekhelper-state" }

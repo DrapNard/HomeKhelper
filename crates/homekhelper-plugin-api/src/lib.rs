@@ -1,8 +1,10 @@
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use homekhelper_auth::Subject;
 use homekhelper_events::EventBus;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// The version of the stable C ABI used by trusted native plugins.
 pub const NATIVE_PLUGIN_ABI_V1: u32 = 1;
@@ -159,6 +161,32 @@ pub struct PluginContext {
     pub state: StateStore,
 }
 
+/// A narrow view of the core policy engine made available during an operation. Plugins can ask
+/// about a target resource but cannot mutate ACL state or bypass the API's enforcement point.
+#[async_trait]
+pub trait InvocationAuthorizer: Send + Sync {
+    async fn can(&self, resource: &str, action: &str) -> Result<bool>;
+}
+
+#[derive(Clone)]
+pub struct InvocationContext {
+    pub subject: Subject,
+    authorizer: Arc<dyn InvocationAuthorizer>,
+}
+
+impl InvocationContext {
+    pub fn new(subject: Subject, authorizer: Arc<dyn InvocationAuthorizer>) -> Self {
+        Self {
+            subject,
+            authorizer,
+        }
+    }
+
+    pub async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+        self.authorizer.can(resource, action).await
+    }
+}
+
 #[async_trait]
 pub trait Plugin: Send + Sync {
     fn metadata(&self) -> PluginMetadata;
@@ -192,6 +220,16 @@ pub trait Plugin: Send + Sync {
             return Err(anyhow!("unknown operation {operation}"));
         }
         Ok(format!("plugin:{}", self.metadata().id))
+    }
+    /// Invocation with a read-only policy context. Existing plugins retain the compact
+    /// `invoke` implementation until they need result filtering by resource.
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        _context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        self.invoke(operation, input).await
     }
     async fn invoke(
         &self,

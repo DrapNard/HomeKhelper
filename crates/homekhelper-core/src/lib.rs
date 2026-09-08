@@ -260,7 +260,7 @@ impl PolicyEngine {
         // their explicit capabilities or ACL rules.
         if matches!(
             request.action.as_str(),
-            "plugin.view" | "system.performance.view" | "app.view" | "ui.preferences.manage"
+            "plugin.view" | "system.performance.view" | "ui.preferences.manage"
         ) {
             return PolicyDecision {
                 allowed: true,
@@ -720,6 +720,44 @@ mod tests {
                         action: "app.open".into(),
                         context: Default::default()
                     }
+                )
+                .await
+                .allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_shell_access_does_not_grant_every_app() {
+        let policy = PolicyEngine::new(StateStore::open(":memory:").unwrap());
+        let subject = Subject {
+            id: uuid::Uuid::nil(),
+            username: "guest".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        };
+        assert!(
+            policy
+                .evaluate(
+                    &subject,
+                    &PolicyRequest {
+                        resource: "plugin:apps.core".into(),
+                        action: "plugin.view".into(),
+                        context: Default::default(),
+                    },
+                )
+                .await
+                .allowed
+        );
+        assert!(
+            !policy
+                .evaluate(
+                    &subject,
+                    &PolicyRequest {
+                        resource: "app:jellyfin".into(),
+                        action: "app.view".into(),
+                        context: Default::default(),
+                    },
                 )
                 .await
                 .allowed

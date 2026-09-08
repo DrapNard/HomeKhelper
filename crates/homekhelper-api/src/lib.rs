@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use axum::{
     Json, Router,
     extract::{
@@ -11,6 +12,7 @@ use axum::{
 };
 use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
+use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -53,6 +55,31 @@ struct LoginThrottle {
 struct LoginThrottleEntry {
     failures: u8,
     blocked_until: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct ApiInvocationAuthorizer {
+    core: Arc<Core>,
+    subject: Subject,
+}
+
+#[async_trait]
+impl InvocationAuthorizer for ApiInvocationAuthorizer {
+    async fn can(&self, resource: &str, action: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .core
+            .policy
+            .evaluate(
+                &self.subject,
+                &PolicyRequest {
+                    resource: resource.into(),
+                    action: action.into(),
+                    context: Default::default(),
+                },
+            )
+            .await
+            .allowed)
+    }
 }
 
 impl LoginThrottle {
@@ -983,10 +1010,21 @@ async fn plugin_invoke(
                 .into_response();
         }
     };
-    if let Err(r) = authorize(&state, &headers, &resource, &operation.capability).await {
-        return r.into_response();
-    }
-    match plugin.invoke(&operation_id, input).await {
+    let subject = match authorize(&state, &headers, &resource, &operation.capability).await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let context = InvocationContext::new(
+        subject.clone(),
+        Arc::new(ApiInvocationAuthorizer {
+            core: state.core.clone(),
+            subject,
+        }),
+    );
+    match plugin
+        .invoke_with_context(&operation_id, input, context)
+        .await
+    {
         Ok(value) => Json(value).into_response(),
         Err(error) => (
             StatusCode::BAD_REQUEST,

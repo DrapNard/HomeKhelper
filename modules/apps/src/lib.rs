@@ -1,8 +1,8 @@
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
-    UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
@@ -140,7 +140,7 @@ impl Plugin for AppsPlugin {
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" => Ok("apps".into()),
+            "list" => Ok("plugin:apps.core".into()),
             "upsert" | "remove" => {
                 let id = input
                     .get("id")
@@ -151,6 +151,23 @@ impl Plugin for AppsPlugin {
             }
             _ => Err(anyhow!("unknown operation {operation}")),
         }
+    }
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if operation != "list" {
+            return self.invoke(operation, input).await;
+        }
+        let mut visible = Vec::new();
+        for app in self.list()? {
+            if context.can(&format!("app:{}", app.id), "app.view").await? {
+                visible.push(app);
+            }
+        }
+        Ok(serde_json::to_value(visible)?)
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {

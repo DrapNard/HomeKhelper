@@ -284,6 +284,33 @@ def main() -> int:
                 ),
                 403,
             )
+            list_rule = {
+                "id": "e2e-view-apps-shell",
+                "priority": 100,
+                "subject": {"user": "limiteduser"},
+                "resource": "plugin:apps.core",
+                "action": "app.view",
+                "effect": "allow",
+            }
+            view_rule = {
+                "id": "e2e-view-limited-app",
+                "priority": 100,
+                "subject": {"user": "limiteduser"},
+                "resource": "app:limited-app",
+                "action": "app.view",
+                "effect": "allow",
+            }
+            expect_status(lambda: request(opener, "/api/v1/policy/rules", list_rule, csrf), 200)
+            expect_status(lambda: request(opener, "/api/v1/policy/rules", view_rule, csrf), 200)
+            with request(
+                limited_opener,
+                "/api/v1/plugins/apps.core/operations/list",
+                {},
+                limited_csrf,
+            ) as response:
+                visible_apps = json.load(response)
+            if [app["id"] for app in visible_apps] != ["limited-app"]:
+                raise RuntimeError(f"app list was not filtered by per-app policy: {visible_apps}")
             deny_rule = {**allow_rule, "id": "e2e-deny-limited-apps", "effect": "deny"}
             expect_status(lambda: request(opener, "/api/v1/policy/rules", deny_rule, csrf), 200)
             expect_status(
