@@ -10,6 +10,9 @@ pub struct Config {
     pub listen: SocketAddr,
     pub state_path: PathBuf,
     pub dev_bootstrap_auth: bool,
+    /// Set only when an HTTPS reverse proxy is the public endpoint. The daemon itself remains
+    /// plain HTTP, but browser session cookies are marked Secure.
+    pub external_tls: bool,
 }
 
 impl Default for Config {
@@ -18,6 +21,7 @@ impl Default for Config {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9080),
             state_path: PathBuf::from("./homekhelper.db"),
             dev_bootstrap_auth: false,
+            external_tls: false,
         }
     }
 }
@@ -40,6 +44,9 @@ impl Config {
         if let Ok(enabled) = std::env::var("HOMEKHELPER_DEV_BOOTSTRAP_AUTH") {
             config.dev_bootstrap_auth = parse_bool("HOMEKHELPER_DEV_BOOTSTRAP_AUTH", &enabled)?;
         }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_EXTERNAL_TLS") {
+            config.external_tls = parse_bool("HOMEKHELPER_EXTERNAL_TLS", &enabled)?;
+        }
         validate_security(&config)?;
         Ok(config)
     }
@@ -49,6 +56,11 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.dev_bootstrap_auth && !config.listen.ip().is_loopback() {
         bail!(
             "HOMEKHELPER_DEV_BOOTSTRAP_AUTH may only be enabled while listening on a loopback address"
+        )
+    }
+    if !config.listen.ip().is_loopback() && !config.external_tls {
+        bail!(
+            "a non-loopback listener requires HOMEKHELPER_EXTERNAL_TLS=true behind an HTTPS reverse proxy"
         )
     }
     Ok(())
@@ -88,6 +100,7 @@ mod tests {
             listen: "0.0.0.0:9080".parse().unwrap(),
             state_path: PathBuf::from("state.db"),
             dev_bootstrap_auth: true,
+            external_tls: false,
         };
         assert!(validate_security(&exposed).is_err());
         let loopback = Config {
@@ -95,5 +108,18 @@ mod tests {
             ..exposed
         };
         assert!(validate_security(&loopback).is_ok());
+    }
+
+    #[test]
+    fn exposed_listener_requires_explicit_tls_termination() {
+        let mut config = Config {
+            listen: "192.168.1.10:9080".parse().unwrap(),
+            state_path: PathBuf::from("state.db"),
+            dev_bootstrap_auth: false,
+            external_tls: false,
+        };
+        assert!(validate_security(&config).is_err());
+        config.external_tls = true;
+        assert!(validate_security(&config).is_ok());
     }
 }

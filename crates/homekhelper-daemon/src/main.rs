@@ -42,7 +42,11 @@ async fn main() -> Result<()> {
     core.policy.register(tailnet.clone());
     core.plugins.register(tailnet).await?;
 
-    let app = router(ApiState::new(core, config.dev_bootstrap_auth));
+    let app = router(ApiState::new(
+        core,
+        config.dev_bootstrap_auth,
+        config.external_tls,
+    ));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     info!(address=%config.listen, "HomeKhelper daemon started");
     axum::serve(listener, app).await?;

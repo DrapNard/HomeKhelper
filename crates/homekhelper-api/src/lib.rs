@@ -21,14 +21,16 @@ use std::{
 pub struct ApiState {
     pub core: Arc<Core>,
     pub dev_bootstrap_auth: bool,
+    pub secure_cookies: bool,
     login_throttle: Arc<LoginThrottle>,
 }
 
 impl ApiState {
-    pub fn new(core: Arc<Core>, dev_bootstrap_auth: bool) -> Self {
+    pub fn new(core: Arc<Core>, dev_bootstrap_auth: bool, secure_cookies: bool) -> Self {
         Self {
             core,
             dev_bootstrap_auth,
+            secure_cookies,
             login_throttle: Arc::new(LoginThrottle::default()),
         }
     }
@@ -559,10 +561,7 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
                 .into_response();
             }
             let max_age = session.expires_at_unix.saturating_sub(current_unix());
-            let cookie = format!(
-                "homekhelper_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}",
-                session.token
-            );
+            let cookie = session_cookie(&session.token, max_age, state.secure_cookies);
             (
                 [(axum::http::header::SET_COOKIE, cookie)],
                 Json(session_response(session)),
@@ -773,6 +772,13 @@ fn session_response(session: Session) -> SessionResponse {
         expires_at_unix: session.expires_at_unix,
         subject: session.subject,
     }
+}
+
+fn session_cookie(token: &str, max_age: u64, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "homekhelper_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"
+    )
 }
 
 fn browser_session_response(session: BrowserSession) -> SessionResponse {
@@ -1031,5 +1037,11 @@ mod tests {
                 .len()
                 <= MAX_LOGIN_THROTTLE_ENTRIES
         );
+    }
+
+    #[test]
+    fn externally_terminated_tls_marks_browser_sessions_secure() {
+        assert!(session_cookie("token", 60, true).contains("; Secure"));
+        assert!(!session_cookie("token", 60, false).contains("; Secure"));
     }
 }
