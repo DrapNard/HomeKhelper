@@ -384,6 +384,15 @@ def main() -> int:
                 audit = json.load(response)
             if not any(record["action"] == "auth.login" and record["allowed"] for record in audit):
                 raise RuntimeError("audit log does not contain successful login")
+            if not any(record["action"] == "policy.rule.upsert" and record["allowed"] for record in audit):
+                raise RuntimeError("audit log does not contain completed policy mutation")
+            if not any(record["action"] == "plugin.operation" and record["allowed"] for record in audit):
+                raise RuntimeError("audit log does not contain completed plugin operation")
+            if any(
+                record["action"] == "plugin.operation" and record["resource"] == "plugin:apps.core"
+                for record in audit
+            ):
+                raise RuntimeError("read-only plugin query unexpectedly created an audit write")
             expect_status(
                 lambda: request(opener, "/api/v1/auth/logout", {}, csrf, "POST"),
                 200,

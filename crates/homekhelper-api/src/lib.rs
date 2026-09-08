@@ -12,7 +12,7 @@ use axum::{
 };
 use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
-use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext};
+use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, OperationKind};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -385,6 +385,31 @@ async fn authorize(
             decision.reason,
         ))
     }
+}
+
+fn record_operation_outcome(
+    state: &ApiState,
+    subject: &Subject,
+    resource: &str,
+    action: &str,
+    completed: bool,
+) -> Result<(), ApiErrorResponse> {
+    state
+        .core
+        .audit
+        .record(
+            &subject.username,
+            resource,
+            action,
+            completed,
+            if completed { "completed" } else { "failed" },
+        )
+        .map_err(|_| {
+            ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not record audit event",
+            )
+        })
 }
 
 async fn audit_records(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -851,13 +876,25 @@ async fn upsert_acl_rule(
     headers: HeaderMap,
     Json(rule): Json<AclRule>,
 ) -> Response {
-    if let Err(error) = authorize(&state, &headers, "policy", "policy.manage").await {
-        return error.into_response();
-    }
+    let subject = match authorize(&state, &headers, "policy", "policy.manage").await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let resource = format!("policy:{}", rule.id);
     match state.core.policy.upsert_rule(&rule) {
-        Ok(()) => Json(rule).into_response(),
-        Err(_) => ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not save ACL rule")
-            .into_response(),
+        Ok(()) => {
+            match record_operation_outcome(&state, &subject, &resource, "policy.rule.upsert", true)
+            {
+                Ok(()) => Json(rule).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+        Err(_) => {
+            let _ =
+                record_operation_outcome(&state, &subject, &resource, "policy.rule.upsert", false);
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not save ACL rule")
+                .into_response()
+        }
     }
 }
 
@@ -870,11 +907,19 @@ async fn delete_acl_rule(
         return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid ACL rule id")
             .into_response();
     }
-    if let Err(error) = authorize(&state, &headers, "policy", "policy.manage").await {
-        return error.into_response();
-    }
+    let subject = match authorize(&state, &headers, "policy", "policy.manage").await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let resource = format!("policy:{id}");
     match state.core.policy.remove_rule(&id) {
-        Ok(()) => Json(serde_json::json!({"removed": id})).into_response(),
+        Ok(()) => {
+            match record_operation_outcome(&state, &subject, &resource, "policy.rule.delete", true)
+            {
+                Ok(()) => Json(serde_json::json!({"removed": id})).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
         Err(_) => ApiErrorResponse::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not remove ACL rule",
@@ -1018,21 +1063,39 @@ async fn plugin_invoke(
         subject.clone(),
         Arc::new(ApiInvocationAuthorizer {
             core: state.core.clone(),
-            subject,
+            subject: subject.clone(),
         }),
     );
+    let audit_plugin_operation = matches!(operation.kind, OperationKind::Command);
     match plugin
         .invoke_with_context(&operation_id, input, context)
         .await
     {
+        Ok(value) if audit_plugin_operation => {
+            match record_operation_outcome(&state, &subject, &resource, "plugin.operation", true) {
+                Ok(()) => Json(value).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
         Ok(value) => Json(value).into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: error.to_string(),
-            }),
-        )
-            .into_response(),
+        Err(error) => {
+            if audit_plugin_operation {
+                let _ = record_operation_outcome(
+                    &state,
+                    &subject,
+                    &resource,
+                    "plugin.operation",
+                    false,
+                );
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    error: error.to_string(),
+                }),
+            )
+                .into_response()
+        }
     }
 }
 

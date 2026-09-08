@@ -388,8 +388,9 @@ function renderServerGroups(groups) {
 }
 
 function subjectLabel(subject) {
+  if (subject === 'everyone') return 'everyone';
   const [[kind, value]] = Object.entries(subject);
-  return kind === 'everyone' ? 'everyone' : `${kind}:${value}`;
+  return `${kind}:${value}`;
 }
 
 function renderAclRules(rules) {
