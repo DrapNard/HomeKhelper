@@ -187,6 +187,24 @@ impl AuthService {
         Ok(stored.user)
     }
 
+    pub fn set_user_groups(&self, username: &str, groups: BTreeSet<String>) -> Result<UserRecord> {
+        let username = normalize_username(username)?;
+        let groups = groups
+            .into_iter()
+            .map(|group| normalize_group(&group))
+            .collect::<Result<BTreeSet<_>>>()?;
+        for group in &groups {
+            if self.state.get(GROUPS_NAMESPACE, group)?.is_none() {
+                bail!("group does not exist")
+            }
+        }
+        let mut stored = self.load_user_by_username(&username)?;
+        stored.user.groups = groups;
+        self.state
+            .put(USERS_NAMESPACE, &username, &serde_json::to_string(&stored)?)?;
+        Ok(stored.user)
+    }
+
     pub fn create_user(
         &self,
         username: &str,

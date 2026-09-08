@@ -6,7 +6,7 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
@@ -141,6 +141,10 @@ struct CreateGroupRequest {
 struct MembershipRequest {
     username: String,
     member: bool,
+}
+#[derive(Deserialize)]
+struct GroupsRequest {
+    groups: std::collections::BTreeSet<String>,
 }
 
 #[derive(Serialize)]
@@ -768,6 +772,22 @@ async fn set_membership(
     }
 }
 
+async fn set_user_groups(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(request): Json<GroupsRequest>,
+) -> Response {
+    if let Err(error) = authorize(&state, &headers, "groups", "groups.manage").await {
+        return error.into_response();
+    }
+    match state.core.auth.set_user_groups(&username, request.groups) {
+        Ok(user) => Json(user).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update user groups")
+            .into_response(),
+    }
+}
+
 async fn acl_rules(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if let Err(error) = authorize(&state, &headers, "policy", "policy.manage").await {
         return error.into_response();
@@ -1017,6 +1037,7 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/users/{username}",
             patch(update_user).delete(delete_user),
         )
+        .route("/api/v1/users/{username}/groups", put(set_user_groups))
         .route("/api/v1/groups", get(groups).post(create_group))
         .route("/api/v1/groups/{group}/members", post(set_membership))
         .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))

@@ -421,20 +421,19 @@ document.querySelector('#group-membership-form').onsubmit = async (event) => {
   const error = document.querySelector('#group-membership-error');
   error.hidden = true;
   try {
-    await Promise.all(
-      serverGroups.map((group) =>
-        json(`/api/v1/groups/${encodeURIComponent(group.name)}/members`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            username: dialog.dataset.username,
-            member: document.querySelector(
-              `#group-membership-options input[name="${CSS.escape(group.name)}"]`,
-            ).checked,
-          }),
-        }),
-      ),
-    );
+    const groups = serverGroups
+      .filter(
+        (group) =>
+          document.querySelector(
+            `#group-membership-options input[name="${CSS.escape(group.name)}"]`,
+          ).checked,
+      )
+      .map((group) => group.name);
+    await json(`/api/v1/users/${encodeURIComponent(dialog.dataset.username)}/groups`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ groups }),
+    });
     dialog.close();
     const users = await json('/api/v1/users');
     renderServerUsers(users);
