@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     extract::{
-        Path, State, WebSocketUpgrade,
+        DefaultBodyLimit, Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, StatusCode},
@@ -39,6 +39,9 @@ impl ApiState {
 const LOGIN_FAILURE_LIMIT: u8 = 5;
 const LOGIN_THROTTLE_DELAY: Duration = Duration::from_secs(30);
 const MAX_LOGIN_THROTTLE_ENTRIES: usize = 1024;
+/// JSON APIs are intentionally small. Larger transfer protocols belong in dedicated,
+/// capability-scoped plugin endpoints rather than the always-on control-plane router.
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
 
 #[derive(Default)]
@@ -1080,6 +1083,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/audit", get(audit_records))
         .route("/api/v1/events", get(events_ws))
         .layer(axum::middleware::map_response(security_headers))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 

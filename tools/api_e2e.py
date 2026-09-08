@@ -83,11 +83,20 @@ def main() -> int:
             with request(opener, "/api/v1/auth/status") as response:
                 if json.load(response).get("has_users") is not False:
                     raise RuntimeError("new isolated daemon unexpectedly reports local users")
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/auth/login",
+                    {"username": "oversized", "password": "x" * (1536 * 1024)},
+                ),
+                413,
+            )
             with request(opener, "/") as response:
                 if response.headers.get("Content-Security-Policy") is None:
                     raise RuntimeError("missing Content-Security-Policy header")
                 if response.headers.get("X-Content-Type-Options") != "nosniff":
                     raise RuntimeError("missing X-Content-Type-Options: nosniff header")
+            expect_status(lambda: request(opener, "/favicon.ico"), 204)
             expect_status(
                 lambda: request(
                     opener,
