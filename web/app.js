@@ -383,6 +383,17 @@ document.querySelector('#login-form').onsubmit = async (event) => {
   }
 };
 
+document.querySelector('#logout').onclick = async () => {
+  try {
+    await json('/api/v1/auth/logout', { method: 'POST' });
+    sessionStorage.removeItem(csrfKey);
+    preferencesLoaded = false;
+    showLogin();
+  } catch (error) {
+    toast(errorMessage(error, 'Could not sign out.'));
+  }
+};
+
 function renderPluginNav() {
   const root = document.querySelector('#nav');
   for (const [plugin, item] of pluginUi) {

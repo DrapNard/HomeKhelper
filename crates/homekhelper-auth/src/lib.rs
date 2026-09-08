@@ -335,6 +335,14 @@ impl AuthService {
         Ok(())
     }
 
+    pub fn revoke_session(&self, token: &str) -> Result<()> {
+        let key = token_hash(token)?;
+        if self.state.get(SESSIONS_NAMESPACE, &key)?.is_none() {
+            bail!("invalid or expired session")
+        }
+        self.state.delete(SESSIONS_NAMESPACE, &key)
+    }
+
     fn ensure_another_enabled_administrator(&self, excluded_user_id: Uuid) -> Result<()> {
         let has_another = self.list_users()?.into_iter().any(|user| {
             user.id != excluded_user_id && user.enabled && user.roles.contains("administrator")

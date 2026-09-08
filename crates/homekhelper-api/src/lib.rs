@@ -597,6 +597,37 @@ async fn browser_session(State(state): State<ApiState>, headers: HeaderMap) -> R
     }
 }
 
+async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let subject = match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth) {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let token = match browser_session_cookie(&headers) {
+        Ok(token) => token,
+        Err(error) => return error.into_response(),
+    };
+    if state.core.auth.revoke_session(token).is_err() {
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+            .into_response();
+    }
+    let _ = state.core.audit.record(
+        &subject.username,
+        "auth",
+        "auth.logout",
+        true,
+        "browser logout",
+    );
+    let secure = if state.secure_cookies { "; Secure" } else { "" };
+    (
+        [(
+            axum::http::header::SET_COOKIE,
+            format!("homekhelper_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure}"),
+        )],
+        Json(serde_json::json!({"logged_out":true})),
+    )
+        .into_response()
+}
+
 async fn users(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if let Err(error) = authorize(&state, &headers, "users", "users.manage").await {
         return error.into_response();
@@ -975,6 +1006,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/status", get(authentication_status))
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/logout", post(logout))
         .route(
             "/api/v1/ui/preferences",
             get(get_ui_preferences).put(put_ui_preferences),

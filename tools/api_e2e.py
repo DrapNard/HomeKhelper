@@ -295,6 +295,11 @@ def main() -> int:
                 audit = json.load(response)
             if not any(record["action"] == "auth.login" and record["allowed"] for record in audit):
                 raise RuntimeError("audit log does not contain successful login")
+            expect_status(
+                lambda: request(opener, "/api/v1/auth/logout", {}, csrf, "POST"),
+                200,
+            )
+            expect_status(lambda: request(opener, "/api/v1/plugins", csrf=csrf), 401)
             for _ in range(5):
                 expect_status(
                     lambda: request(
@@ -314,7 +319,7 @@ def main() -> int:
             )
             print(
                 "API E2E passed: auth, browser CSRF restore, generic plugin operations, "
-                "ACL deny precedence, preferences, first-run bootstrap, user safety, throttle, and audit log"
+                "ACL deny precedence, preferences, first-run bootstrap, logout, user safety, throttle, and audit log"
             )
             return 0
         finally:
