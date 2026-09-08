@@ -237,6 +237,8 @@ def main() -> int:
                 "effect": "allow",
             }
             expect_status(lambda: request(opener, "/api/v1/policy/rules", allow_rule, csrf), 200)
+            invalid_rule = {**allow_rule, "id": "invalid-rule", "resource": "plugin:*:apps*"}
+            expect_status(lambda: request(opener, "/api/v1/policy/rules", invalid_rule, csrf), 400)
             expect_status(
                 lambda: request(
                     limited_opener,
