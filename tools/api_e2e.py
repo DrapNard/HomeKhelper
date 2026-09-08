@@ -272,6 +272,23 @@ def main() -> int:
                 403,
             )
             expect_status(
+                lambda: request(opener, "/api/v1/policy/rules/e2e-deny-limited-apps", csrf=csrf, method="DELETE"),
+                200,
+            )
+            expect_status(
+                lambda: request(
+                    limited_opener,
+                    "/api/v1/plugins/apps.core/operations/upsert",
+                    {"id": "limited-app", "name": "Limited app", "url": "https://example.invalid", "embed_url": None, "icon": None, "enabled": True},
+                    limited_csrf,
+                ),
+                200,
+            )
+            expect_status(
+                lambda: request(opener, "/api/v1/policy/rules/e2e-allow-limited-apps", csrf=csrf, method="DELETE"),
+                200,
+            )
+            expect_status(
                 lambda: request(
                     opener,
                     "/api/v1/users/e2euser",

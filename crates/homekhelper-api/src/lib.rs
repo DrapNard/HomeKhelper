@@ -6,7 +6,7 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{get, patch, post, put},
+    routing::{delete, get, patch, post, put},
 };
 use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
@@ -817,6 +817,28 @@ async fn upsert_acl_rule(
     }
 }
 
+async fn delete_acl_rule(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_whitespace) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid ACL rule id")
+            .into_response();
+    }
+    if let Err(error) = authorize(&state, &headers, "policy", "policy.manage").await {
+        return error.into_response();
+    }
+    match state.core.policy.remove_rule(&id) {
+        Ok(()) => Json(serde_json::json!({"removed": id})).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not remove ACL rule",
+        )
+        .into_response(),
+    }
+}
+
 fn session_response(session: Session) -> SessionResponse {
     SessionResponse {
         csrf_token: session.csrf_token,
@@ -1041,6 +1063,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/groups", get(groups).post(create_group))
         .route("/api/v1/groups/{group}/members", post(set_membership))
         .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))
+        .route("/api/v1/policy/rules/{id}", delete(delete_acl_rule))
         .route("/api/v1/plugins", get(plugins))
         .route("/api/v1/plugins/status", get(plugin_statuses))
         .route(
