@@ -290,6 +290,15 @@ def main() -> int:
             )
             expect_status(
                 lambda: request(
+                    limited_opener,
+                    "/api/v1/plugins/apps.core/operations/upsert",
+                    {"id": "limited-app", "name": "Limited app", "url": "https://example.invalid", "embed_url": None, "icon": None, "enabled": True},
+                    limited_csrf,
+                ),
+                403,
+            )
+            expect_status(
+                lambda: request(
                     opener,
                     "/api/v1/users/e2euser",
                     {"password": "e2e-user-new-password-is-long-enough"},
