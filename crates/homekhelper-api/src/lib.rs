@@ -12,7 +12,7 @@ use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate
 use homekhelper_core::{AclRule, Core, PolicyRequest};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -37,6 +37,7 @@ impl ApiState {
 const LOGIN_FAILURE_LIMIT: u8 = 5;
 const LOGIN_THROTTLE_DELAY: Duration = Duration::from_secs(30);
 const MAX_LOGIN_THROTTLE_ENTRIES: usize = 1024;
+const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
 
 #[derive(Default)]
 struct LoginThrottle {
@@ -150,6 +151,33 @@ struct SessionResponse {
 #[derive(Serialize)]
 struct AuthenticationStatus {
     has_users: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct UiPreferences {
+    nav: BTreeMap<String, bool>,
+    widget_order: Vec<String>,
+    theme: String,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            nav: BTreeMap::from([
+                ("home".into(), true),
+                ("files".into(), true),
+                ("apps".into(), true),
+            ]),
+            widget_order: vec![
+                "platform".into(),
+                "plugins".into(),
+                "performance".into(),
+                "security".into(),
+                "filesystem".into(),
+            ],
+            theme: "light".into(),
+        }
+    }
 }
 
 struct ApiErrorResponse {
@@ -325,6 +353,104 @@ async fn audit_records(State(state): State<ApiState>, headers: HeaderMap) -> Res
 
 async fn health(State(state): State<ApiState>) -> impl IntoResponse {
     Json(serde_json::json!({"status":"ok","platform":state.core.platform.info()}))
+}
+
+fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static str> {
+    let expected_nav = ["home", "files", "apps"];
+    if preferences.nav.len() != expected_nav.len()
+        || expected_nav
+            .iter()
+            .any(|key| !preferences.nav.contains_key(*key))
+    {
+        return Err("navigation preferences are invalid");
+    }
+    let expected_widgets = [
+        "platform",
+        "plugins",
+        "performance",
+        "security",
+        "filesystem",
+    ];
+    if preferences.widget_order.len() != expected_widgets.len()
+        || preferences
+            .widget_order
+            .iter()
+            .any(|widget| !expected_widgets.contains(&widget.as_str()))
+        || preferences
+            .widget_order
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != expected_widgets.len()
+    {
+        return Err("widget preferences are invalid");
+    }
+    if !matches!(preferences.theme.as_str(), "light" | "dark") {
+        return Err("theme preference is invalid");
+    }
+    Ok(())
+}
+
+async fn get_ui_preferences(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let subject = match authorize(&state, &headers, "ui.preferences", "ui.preferences.manage").await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    match state
+        .core
+        .state
+        .get(UI_PREFERENCES_NAMESPACE, &subject.id.to_string())
+    {
+        Ok(Some(value)) => match serde_json::from_str::<UiPreferences>(&value) {
+            Ok(preferences) if validate_ui_preferences(&preferences).is_ok() => {
+                Json(preferences).into_response()
+            }
+            Err(_) => ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stored UI preferences are invalid",
+            )
+            .into_response(),
+            Ok(_) => ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stored UI preferences are invalid",
+            )
+            .into_response(),
+        },
+        Ok(None) => Json(UiPreferences::default()).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not load UI preferences",
+        )
+        .into_response(),
+    }
+}
+
+async fn put_ui_preferences(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(preferences): Json<UiPreferences>,
+) -> Response {
+    let subject = match authorize(&state, &headers, "ui.preferences", "ui.preferences.manage").await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    if let Err(error) = validate_ui_preferences(&preferences) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, error).into_response();
+    }
+    match state.core.state.put(
+        UI_PREFERENCES_NAMESPACE,
+        &subject.id.to_string(),
+        &serde_json::to_string(&preferences).expect("UI preferences serialize"),
+    ) {
+        Ok(()) => Json(preferences).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not save UI preferences",
+        )
+        .into_response(),
+    }
 }
 
 /// First-run status is intentionally limited to whether a local account exists. It lets the web
@@ -843,6 +969,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/status", get(authentication_status))
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
+        .route(
+            "/api/v1/ui/preferences",
+            get(get_ui_preferences).put(put_ui_preferences),
+        )
         .route("/api/v1/auth/session", get(browser_session))
         .route("/api/v1/users", get(users).post(create_user))
         .route(

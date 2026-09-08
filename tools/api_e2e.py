@@ -117,6 +117,39 @@ def main() -> int:
                 restored = json.load(response)
             if restored.get("csrf_token") != csrf or "token" in restored:
                 raise RuntimeError("browser session restore did not safely recover the CSRF token")
+            with request(opener, "/api/v1/ui/preferences", csrf=restored["csrf_token"]) as response:
+                preferences = json.load(response)
+            if preferences.get("theme") != "light":
+                raise RuntimeError("new user did not receive default server-side UI preferences")
+            saved_preferences = {
+                "nav": {"home": True, "files": False, "apps": True},
+                "widget_order": ["security", "platform", "plugins", "performance", "filesystem"],
+                "theme": "dark",
+            }
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/ui/preferences",
+                    saved_preferences,
+                    restored["csrf_token"],
+                    "PUT",
+                ),
+                200,
+            )
+            with request(opener, "/api/v1/ui/preferences", csrf=restored["csrf_token"]) as response:
+                if json.load(response) != saved_preferences:
+                    raise RuntimeError("server-side UI preferences did not persist")
+            invalid_preferences = {**saved_preferences, "theme": "unexpected"}
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/ui/preferences",
+                    invalid_preferences,
+                    restored["csrf_token"],
+                    "PUT",
+                ),
+                400,
+            )
             with request(opener, "/api/v1/plugins", csrf=restored["csrf_token"]) as response:
                 if not json.load(response):
                     raise RuntimeError("authenticated browser session cannot discover plugins")
@@ -281,7 +314,7 @@ def main() -> int:
             )
             print(
                 "API E2E passed: auth, browser CSRF restore, generic plugin operations, "
-                "ACL deny precedence, first-run bootstrap, user safety, throttle, and audit log"
+                "ACL deny precedence, preferences, first-run bootstrap, user safety, throttle, and audit log"
             )
             return 0
         finally:

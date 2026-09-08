@@ -7,12 +7,42 @@ let pluginUi = [];
 const key = 'homekhelper.bootstrap.layout';
 const prefs = JSON.parse(localStorage.getItem(key) || '{}');
 const csrfKey = 'homekhelper.csrf';
+let preferencesLoaded = false;
+let preferenceSaveTimer;
 prefs.nav ??= Object.fromEntries(navDefaults.map(([id]) => [id, true]));
 prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesystem'];
 prefs.theme ??= 'light';
 let activeView = 'home';
 function save() {
   localStorage.setItem(key, JSON.stringify(prefs));
+  if (!preferencesLoaded) return;
+  clearTimeout(preferenceSaveTimer);
+  preferenceSaveTimer = setTimeout(() => {
+    persistPreferences().catch((error) =>
+      toast(errorMessage(error, 'Could not save preferences.')),
+    );
+  }, 250);
+}
+async function loadPreferences() {
+  const stored = await json('/api/v1/ui/preferences');
+  prefs.nav = stored.nav;
+  prefs.widgetOrder = stored.widget_order;
+  prefs.theme = stored.theme;
+  localStorage.setItem(key, JSON.stringify(prefs));
+  preferencesLoaded = true;
+  applyTheme();
+  renderNav();
+}
+async function persistPreferences() {
+  await json('/api/v1/ui/preferences', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      nav: prefs.nav,
+      widget_order: prefs.widgetOrder,
+      theme: prefs.theme,
+    }),
+  });
 }
 function applyTheme() {
   document.documentElement.dataset.theme = prefs.theme;
@@ -265,6 +295,7 @@ async function initialize() {
   if (response.ok) {
     const session = await response.json();
     sessionStorage.setItem(csrfKey, session.csrf_token);
+    await loadPreferences();
     await refresh();
     return;
   }
@@ -291,6 +322,7 @@ async function establishBrowserSession(username, password) {
   if (!response.ok) throw new Error('Invalid username or password');
   const session = await response.json();
   sessionStorage.setItem(csrfKey, session.csrf_token);
+  await loadPreferences();
   await refresh();
 }
 

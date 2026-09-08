@@ -262,7 +262,7 @@ impl PolicyEngine {
         // their explicit capabilities or ACL rules.
         if matches!(
             request.action.as_str(),
-            "plugin.view" | "system.performance.view" | "app.view"
+            "plugin.view" | "system.performance.view" | "app.view" | "ui.preferences.manage"
         ) {
             return PolicyDecision {
                 allowed: true,
