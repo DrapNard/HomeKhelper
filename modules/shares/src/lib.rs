@@ -1,8 +1,8 @@
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
-    UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
@@ -206,7 +206,7 @@ impl Plugin for SharesPlugin {
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" => Ok("shares".into()),
+            "list" => Ok("plugin:shares.core".into()),
             "upsert" | "remove" => {
                 let id = input
                     .get("id")
@@ -217,6 +217,27 @@ impl Plugin for SharesPlugin {
             }
             _ => bail!("unknown operation {operation}"),
         }
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if operation != "list" {
+            return self.invoke(operation, input).await;
+        }
+        let mut visible = Vec::new();
+        for share in self.list()? {
+            if context
+                .can(&format!("share:{}", share.id), "share.view")
+                .await?
+            {
+                visible.push(share);
+            }
+        }
+        Ok(serde_json::to_value(visible)?)
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
@@ -242,7 +263,22 @@ impl Plugin for SharesPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use homekhelper_auth::Subject;
+    use homekhelper_events::EventBus;
+    use homekhelper_plugin_api::InvocationAuthorizer;
+    use std::{
+        sync::Arc,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct FamilyOnly;
+
+    #[async_trait]
+    impl InvocationAuthorizer for FamilyOnly {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(resource == "share:family-media" && action == "share.view")
+        }
+    }
 
     fn root() -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -306,5 +342,57 @@ mod tests {
             assert!(plugin.managed_path(path).is_err());
         }
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn list_filters_share_definitions_through_central_policy() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = SharesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let family = share(ShareProtocol::Smb);
+        let other = Share {
+            id: "private-documents".into(),
+            name: "Private Documents".into(),
+            path: "documents".into(),
+            protocol: ShareProtocol::Smb,
+            read_only: true,
+            allowed_clients: vec![],
+        };
+        state
+            .put(
+                SHARES_NAMESPACE,
+                &family.id,
+                &serde_json::to_string(&family).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                SHARES_NAMESPACE,
+                &other.id,
+                &serde_json::to_string(&other).unwrap(),
+            )
+            .unwrap();
+        let subject = Subject {
+            id: uuid::Uuid::nil(),
+            username: "family-user".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        };
+        let visible = plugin
+            .invoke_with_context(
+                "list",
+                serde_json::json!({}),
+                InvocationContext::new(subject, Arc::new(FamilyOnly)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(visible, serde_json::json!([family]));
     }
 }
