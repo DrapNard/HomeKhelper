@@ -559,6 +559,22 @@ mod tests {
     }
 
     #[test]
+    fn replacing_groups_rejects_unknown_groups_without_partial_changes() {
+        let state = StateStore::open(":memory:").unwrap();
+        let auth = AuthService::new(state);
+        auth.create_group("family", "Family").unwrap();
+        auth.create_user("alice", "Alice", "correct horse battery staple", false)
+            .unwrap();
+        auth.set_group_membership("alice", "family", true).unwrap();
+        let groups = BTreeSet::from(["family".into(), "missing".into()]);
+        assert!(auth.set_user_groups("alice", groups).is_err());
+        let session = auth
+            .authenticate_password("alice", "correct horse battery staple")
+            .unwrap();
+        assert_eq!(session.subject.groups, BTreeSet::from(["family".into()]));
+    }
+
+    #[test]
     fn external_group_namespaces_are_supported_without_relaxing_group_safety() {
         assert_eq!(
             normalize_group("oidc:authentik:family").unwrap(),
