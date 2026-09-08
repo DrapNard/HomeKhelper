@@ -249,8 +249,10 @@ document.querySelector('#add-app-form').onsubmit = async (event) => {
 document.querySelector('[data-action="settings"]').onclick = async () => {
   const root = document.querySelector('#server-settings');
   const usersRoot = document.querySelector('#server-users');
+  const groupsRoot = document.querySelector('#server-groups');
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
+  groupsRoot.replaceChildren();
   document.querySelector('#server-settings-dialog').showModal();
   try {
     const health = await json('/api/v1/health');
@@ -260,6 +262,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   }
   try {
     renderServerUsers(await json('/api/v1/users'));
+    renderServerGroups(await json('/api/v1/groups'));
   } catch {
     // A regular user may inspect server status, but account management remains admin-only.
   }
@@ -295,6 +298,36 @@ function renderServerUsers(users) {
   }
 }
 
+function renderServerGroups(groups) {
+  const root = document.querySelector('#server-groups');
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Groups';
+  const create = document.createElement('button');
+  create.className = 'link-button';
+  create.type = 'button';
+  create.textContent = '+ Create group';
+  create.onclick = () => {
+    document.querySelector('#create-group-error').hidden = true;
+    document.querySelector('#create-group-form').reset();
+    document.querySelector('#create-group-dialog').showModal();
+  };
+  heading.append(title, create);
+  root.append(heading);
+  for (const group of groups) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const name = document.createElement('span');
+    name.textContent = group.display_name;
+    const id = document.createElement('strong');
+    id.textContent = group.name;
+    row.append(name, id);
+    root.append(row);
+  }
+}
+
 document.querySelectorAll('[data-action="close-create-user"]').forEach((button) => {
   button.onclick = () => document.querySelector('#create-user-dialog').close();
 });
@@ -319,6 +352,32 @@ document.querySelector('#create-user-form').onsubmit = async (event) => {
     toast('User created');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The user could not be created.');
+    error.hidden = false;
+  }
+};
+
+document.querySelectorAll('[data-action="close-create-group"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#create-group-dialog').close();
+});
+document.querySelector('#create-group-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const error = document.querySelector('#create-group-error');
+  error.hidden = true;
+  try {
+    await json('/api/v1/groups', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: form.get('name').trim(),
+        display_name: form.get('display_name').trim(),
+      }),
+    });
+    document.querySelector('#create-group-dialog').close();
+    renderServerGroups(await json('/api/v1/groups'));
+    toast('Group created');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'The group could not be created.');
     error.hidden = false;
   }
 };
