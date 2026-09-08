@@ -187,9 +187,7 @@ impl PolicyEngine {
     }
 
     pub fn upsert_rule(&self, rule: &AclRule) -> Result<()> {
-        if rule.id.is_empty() || rule.resource.is_empty() || rule.action.is_empty() {
-            return Err(anyhow!("ACL rules require id, resource, and action"));
-        }
+        validate_acl_rule(rule)?;
         self.state
             .put(ACL_NAMESPACE, &rule.id, &serde_json::to_string(rule)?)
     }
@@ -299,6 +297,30 @@ impl PolicyEngine {
             obligations: vec![],
         }
     }
+}
+
+fn validate_acl_rule(rule: &AclRule) -> Result<()> {
+    if rule.id.is_empty()
+        || rule.id.len() > 128
+        || !rule
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(anyhow!("ACL rule id must be a portable identifier"));
+    }
+    for (label, pattern) in [("resource", &rule.resource), ("action", &rule.action)] {
+        if pattern.is_empty()
+            || pattern.len() > 256
+            || pattern
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+            || pattern.matches('*').count() > 1
+        {
+            return Err(anyhow!("ACL {label} pattern is invalid"));
+        }
+    }
+    Ok(())
 }
 
 fn rule_matches(rule: &AclRule, subject: &Subject, request: &PolicyRequest) -> bool {
@@ -602,6 +624,24 @@ mod tests {
                 .await
                 .allowed
         );
+    }
+
+    #[test]
+    fn acl_patterns_reject_ambiguous_wildcards_and_unsafe_ids() {
+        let mut rule = AclRule {
+            id: "valid-rule".into(),
+            priority: 1,
+            subject: AclSubject::Everyone,
+            resource: "app:*".into(),
+            action: "app.view".into(),
+            effect: AclEffect::Allow,
+        };
+        assert!(validate_acl_rule(&rule).is_ok());
+        rule.resource = "app:*:more*".into();
+        assert!(validate_acl_rule(&rule).is_err());
+        rule.resource = "app:*".into();
+        rule.id = "unsafe id".into();
+        assert!(validate_acl_rule(&rule).is_err());
     }
 
     #[tokio::test]
