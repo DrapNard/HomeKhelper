@@ -100,6 +100,11 @@ def main() -> int:
                     raise RuntimeError("missing X-Content-Type-Options: nosniff header")
                 if response.headers.get("Cache-Control") == "no-store":
                     raise RuntimeError("static web shell unexpectedly disables caching")
+                if 'id="create-acl-rule-dialog"' not in response.read().decode():
+                    raise RuntimeError("web shell is missing the ACL management dialog")
+            with request(opener, "/app.js") as response:
+                if "function renderAclRules" not in response.read().decode():
+                    raise RuntimeError("web shell is missing ACL management behavior")
             expect_status(lambda: request(opener, "/favicon.ico"), 204)
             expect_status(
                 lambda: request(

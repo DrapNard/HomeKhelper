@@ -251,10 +251,12 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const root = document.querySelector('#server-settings');
   const usersRoot = document.querySelector('#server-users');
   const groupsRoot = document.querySelector('#server-groups');
+  const aclRoot = document.querySelector('#server-acl');
   const auditRoot = document.querySelector('#server-audit');
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
   groupsRoot.replaceChildren();
+  aclRoot.replaceChildren();
   auditRoot.replaceChildren();
   document.querySelector('#server-settings-dialog').showModal();
   try {
@@ -264,14 +266,16 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     root.textContent = error.message;
   }
   try {
-    const [users, groups, audit] = await Promise.all([
+    const [users, groups, rules, audit] = await Promise.all([
       json('/api/v1/users'),
       json('/api/v1/groups'),
+      json('/api/v1/policy/rules'),
       json('/api/v1/audit'),
     ]);
     serverGroups = groups;
     renderServerUsers(users);
     renderServerGroups(groups);
+    renderAclRules(rules);
     renderAuditLog(audit);
   } catch {
     // A regular user may inspect server status, but account management remains admin-only.
@@ -383,6 +387,52 @@ function renderServerGroups(groups) {
   }
 }
 
+function subjectLabel(subject) {
+  const [[kind, value]] = Object.entries(subject);
+  return kind === 'everyone' ? 'everyone' : `${kind}:${value}`;
+}
+
+function renderAclRules(rules) {
+  const root = document.querySelector('#server-acl');
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Access rules';
+  const create = document.createElement('button');
+  create.className = 'link-button';
+  create.type = 'button';
+  create.textContent = '+ Create rule';
+  create.onclick = () => {
+    document.querySelector('#create-acl-rule-error').hidden = true;
+    document.querySelector('#create-acl-rule-form').reset();
+    document.querySelector('#create-acl-rule-dialog').showModal();
+  };
+  heading.append(title, create);
+  root.append(heading);
+  for (const rule of rules) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const description = document.createElement('span');
+    description.textContent = `${rule.effect} · ${subjectLabel(rule.subject)} · ${rule.resource} · ${rule.action}`;
+    const remove = document.createElement('button');
+    remove.className = 'link-button';
+    remove.type = 'button';
+    remove.textContent = 'Remove';
+    remove.onclick = async () => {
+      try {
+        await json(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' });
+        renderAclRules(await json('/api/v1/policy/rules'));
+        toast('Access rule removed');
+      } catch (error) {
+        toast(errorMessage(error, 'The access rule could not be removed.'));
+      }
+    };
+    row.append(description, remove);
+    root.append(row);
+  }
+}
+
 document.querySelectorAll('[data-action="close-create-user"]').forEach((button) => {
   button.onclick = () => document.querySelector('#create-user-dialog').close();
 });
@@ -465,6 +515,42 @@ document.querySelector('#group-membership-form').onsubmit = async (event) => {
     toast('Group membership saved');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'Group membership could not be saved.');
+    error.hidden = false;
+  }
+};
+document.querySelectorAll('[data-action="close-acl-rule"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#create-acl-rule-dialog').close();
+});
+document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const error = document.querySelector('#create-acl-rule-error');
+  error.hidden = true;
+  const subjectKind = form.get('subject_kind');
+  const subjectValue = form.get('subject_value').trim();
+  if (subjectKind !== 'everyone' && !subjectValue) {
+    error.textContent = 'A subject value is required for this rule.';
+    error.hidden = false;
+    return;
+  }
+  try {
+    await json('/api/v1/policy/rules', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: form.get('id').trim(),
+        priority: Number(form.get('priority')),
+        subject: subjectKind === 'everyone' ? 'everyone' : { [subjectKind]: subjectValue },
+        resource: form.get('resource').trim(),
+        action: form.get('action').trim(),
+        effect: form.get('effect'),
+      }),
+    });
+    document.querySelector('#create-acl-rule-dialog').close();
+    renderAclRules(await json('/api/v1/policy/rules'));
+    toast('Access rule saved');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'The access rule could not be saved.');
     error.hidden = false;
   }
 };
