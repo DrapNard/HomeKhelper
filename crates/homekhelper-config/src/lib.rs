@@ -40,8 +40,18 @@ impl Config {
         if let Ok(enabled) = std::env::var("HOMEKHELPER_DEV_BOOTSTRAP_AUTH") {
             config.dev_bootstrap_auth = parse_bool("HOMEKHELPER_DEV_BOOTSTRAP_AUTH", &enabled)?;
         }
+        validate_security(&config)?;
         Ok(config)
     }
+}
+
+fn validate_security(config: &Config) -> Result<()> {
+    if config.dev_bootstrap_auth && !config.listen.ip().is_loopback() {
+        bail!(
+            "HOMEKHELPER_DEV_BOOTSTRAP_AUTH may only be enabled while listening on a loopback address"
+        )
+    }
+    Ok(())
 }
 
 fn parse_listen(value: &str) -> Result<SocketAddr> {
@@ -70,5 +80,20 @@ mod tests {
         assert!(parse_bool("test", "yes").is_err());
         assert!(parse_bool("test", "1").unwrap());
         assert!(!parse_bool("test", "false").unwrap());
+    }
+
+    #[test]
+    fn development_bootstrap_is_refused_on_an_exposed_listener() {
+        let exposed = Config {
+            listen: "0.0.0.0:9080".parse().unwrap(),
+            state_path: PathBuf::from("state.db"),
+            dev_bootstrap_auth: true,
+        };
+        assert!(validate_security(&exposed).is_err());
+        let loopback = Config {
+            listen: "[::1]:9080".parse().unwrap(),
+            ..exposed
+        };
+        assert!(validate_security(&loopback).is_ok());
     }
 }
