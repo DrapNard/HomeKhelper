@@ -16,7 +16,28 @@ cargo run -p homekhelperd
 
 Open `http://127.0.0.1:9080/`.
 
-The initial development build uses bootstrap administrator authentication. This mode is deliberately marked as development-only and must be removed before a production release.
+This listener is intentionally loopback-only by default. The normal first-run flow creates the
+first administrator from the browser; it is not a development bypass.
+
+## Exposing an installation
+
+`homekhelperd` does not terminate TLS itself. To expose it beyond the local machine, put a
+correctly configured HTTPS reverse proxy in front of the daemon and explicitly opt in:
+
+```bash
+HOMEKHELPER_LISTEN=127.0.0.1:9080 \
+HOMEKHELPER_EXTERNAL_TLS=true \
+cargo run -p homekhelperd
+```
+
+Keep the daemon listener private to the reverse proxy whenever possible. If a non-loopback
+listener is required, `HOMEKHELPER_EXTERNAL_TLS=true` is mandatory; otherwise startup fails.
+The proxy must terminate HTTPS and must not permit unencrypted public access to the daemon.
+This setting enables `Secure` browser-session cookies, so use it only when browsers reach
+HomeKhelper through HTTPS.
+
+`HOMEKHELPER_DEV_BOOTSTRAP_AUTH=true` is a test-only identity bypass. It is rejected for
+non-loopback listeners and must never be used in a deployed installation.
 
 ## CLI
 
