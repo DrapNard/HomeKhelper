@@ -251,9 +251,11 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const root = document.querySelector('#server-settings');
   const usersRoot = document.querySelector('#server-users');
   const groupsRoot = document.querySelector('#server-groups');
+  const auditRoot = document.querySelector('#server-audit');
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
   groupsRoot.replaceChildren();
+  auditRoot.replaceChildren();
   document.querySelector('#server-settings-dialog').showModal();
   try {
     const health = await json('/api/v1/health');
@@ -262,10 +264,15 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     root.textContent = error.message;
   }
   try {
-    const [users, groups] = await Promise.all([json('/api/v1/users'), json('/api/v1/groups')]);
+    const [users, groups, audit] = await Promise.all([
+      json('/api/v1/users'),
+      json('/api/v1/groups'),
+      json('/api/v1/audit'),
+    ]);
     serverGroups = groups;
     renderServerUsers(users);
     renderServerGroups(groups);
+    renderAuditLog(audit);
   } catch {
     // A regular user may inspect server status, but account management remains admin-only.
   }
@@ -302,6 +309,24 @@ function renderServerUsers(users) {
     membership.textContent = 'Groups';
     membership.onclick = () => openMembershipEditor(user);
     row.append(name, status, membership);
+    root.append(row);
+  }
+}
+
+function renderAuditLog(records) {
+  const root = document.querySelector('#server-audit');
+  root.replaceChildren();
+  const title = document.createElement('h2');
+  title.textContent = 'Recent audit events';
+  root.append(title);
+  for (const record of records.slice(0, 20)) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const action = document.createElement('span');
+    action.textContent = `${record.subject} · ${record.action}`;
+    const result = document.createElement('strong');
+    result.textContent = record.allowed ? 'allowed' : 'denied';
+    row.append(action, result);
     root.append(row);
   }
 }
