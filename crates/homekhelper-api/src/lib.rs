@@ -1,10 +1,11 @@
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Path, State, WebSocketUpgrade,
+        DefaultBodyLimit, Path, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
+    middleware::Next,
     response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post, put},
 };
@@ -239,6 +240,19 @@ async fn security_headers(mut response: Response) -> Response {
             .parse()
             .expect("static frame options header is valid"),
     );
+    response
+}
+
+/// Authenticated JSON must never be stored by a browser cache or an intermediary. Static shell
+/// assets intentionally retain normal cache behavior so this does not increase idle work.
+async fn api_cache_control(request: Request, next: Next) -> Response {
+    let is_api = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    if is_api {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
 }
 
@@ -1083,6 +1097,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/audit", get(audit_records))
         .route("/api/v1/events", get(events_ws))
         .layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::from_fn(api_cache_control))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }

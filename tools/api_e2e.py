@@ -81,6 +81,8 @@ def main() -> int:
             cookies = http.cookiejar.CookieJar()
             opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
             with request(opener, "/api/v1/auth/status") as response:
+                if response.headers.get("Cache-Control") != "no-store":
+                    raise RuntimeError("API response is cacheable")
                 if json.load(response).get("has_users") is not False:
                     raise RuntimeError("new isolated daemon unexpectedly reports local users")
             expect_status(
@@ -96,6 +98,8 @@ def main() -> int:
                     raise RuntimeError("missing Content-Security-Policy header")
                 if response.headers.get("X-Content-Type-Options") != "nosniff":
                     raise RuntimeError("missing X-Content-Type-Options: nosniff header")
+                if response.headers.get("Cache-Control") == "no-store":
+                    raise RuntimeError("static web shell unexpectedly disables caching")
             expect_status(lambda: request(opener, "/favicon.ico"), 204)
             expect_status(
                 lambda: request(
