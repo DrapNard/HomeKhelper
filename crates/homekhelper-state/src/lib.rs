@@ -13,11 +13,15 @@ pub struct StateStore {
 impl StateStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path)?;
+        // State includes credentials/session hashes, ACLs, and generation metadata. FULL
+        // synchronous mode makes a successful commit durable across normal power loss; the
+        // small single-connection store keeps this cost out of idle runtime behavior.
         conn.execute_batch(
             r#"
             PRAGMA journal_mode=WAL;
             PRAGMA cache_size=-1024;
-            PRAGMA synchronous=NORMAL;
+            PRAGMA synchronous=FULL;
+            PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS kv (
                 namespace TEXT NOT NULL,
                 key TEXT NOT NULL,
