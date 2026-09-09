@@ -194,6 +194,43 @@ impl AuthService {
         Ok(groups)
     }
 
+    /// Delete a local group and atomically remove it from every local account. The group record
+    /// and memberships share one SQLite transaction so authorization never observes a dangling
+    /// group reference after a successful deletion.
+    pub fn delete_group(&self, name: &str) -> Result<()> {
+        let name = normalize_group(name)?;
+        self.state.transaction(|transaction| {
+            let deleted = transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (GROUPS_NAMESPACE, &name),
+            )?;
+            if deleted != 1 {
+                bail!("group does not exist")
+            }
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+            let rows = statement.query_map([USERS_NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut users = Vec::new();
+            for user in rows {
+                users.push(user?);
+            }
+            drop(statement);
+            for (username, value) in users {
+                let mut stored: StoredUser =
+                    serde_json::from_str(&value).context("stored user is invalid")?;
+                if stored.user.groups.remove(&name) {
+                    transaction.execute(
+                        "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                        (USERS_NAMESPACE, username, serde_json::to_string(&stored)?),
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_group_membership(
         &self,
         username: &str,
@@ -939,6 +976,22 @@ mod tests {
             .authenticate_password("alice", "correct horse battery staple")
             .unwrap();
         assert!(session.subject.groups.contains("family"));
+    }
+
+    #[test]
+    fn deleting_a_group_atomically_removes_membership_from_users() {
+        let auth = service();
+        auth.create_group("family", "Family").unwrap();
+        auth.create_user("alice", "Alice", "correct horse battery staple", false)
+            .unwrap();
+        auth.set_group_membership("alice", "family", true).unwrap();
+        auth.delete_group("family").unwrap();
+        assert!(auth.list_groups().unwrap().is_empty());
+        let session = auth
+            .authenticate_password("alice", "correct horse battery staple")
+            .unwrap();
+        assert!(!session.subject.groups.contains("family"));
+        assert!(auth.delete_group("family").is_err());
     }
 
     #[test]

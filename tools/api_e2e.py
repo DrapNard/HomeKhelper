@@ -369,6 +369,46 @@ def main() -> int:
             expect_status(
                 lambda: request(
                     opener,
+                    "/api/v1/groups",
+                    {"name": "e2e-group", "display_name": "E2E group"},
+                    csrf,
+                ),
+                201,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/groups/e2e-group/members",
+                    {"username": "e2euser", "member": True},
+                    csrf,
+                ),
+                200,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/groups/e2e-group",
+                    csrf=csrf,
+                    method="DELETE",
+                ),
+                204,
+            )
+            with request(opener, "/api/v1/users", csrf=csrf) as response:
+                e2e_user = next(user for user in json.load(response) if user["username"] == "e2euser")
+                if "e2e-group" in e2e_user["groups"]:
+                    raise RuntimeError("deleted group membership remained on a user")
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/groups/e2e-group",
+                    csrf=csrf,
+                    method="DELETE",
+                ),
+                400,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
                     "/api/v1/users",
                     {
                         "username": "limiteduser",

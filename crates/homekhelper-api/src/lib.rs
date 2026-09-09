@@ -1228,6 +1228,46 @@ async fn create_group(
     }
 }
 
+async fn delete_group(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(group): Path<String>,
+) -> Response {
+    let subject = match authorize_mutating(
+        &state,
+        &headers,
+        &format!("group:{group}"),
+        "groups.manage",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    match state.core.auth.delete_group(&group) {
+        Ok(()) => match record_operation_outcome(
+            &state,
+            &subject,
+            &format!("group:{group}"),
+            "groups.delete",
+            true,
+        ) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => error.into_response(),
+        },
+        Err(_) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("group:{group}"),
+                "groups.delete",
+                false,
+            );
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not delete group").into_response()
+        }
+    }
+}
+
 async fn set_membership(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -1644,6 +1684,7 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/users/{username}/groups", put(set_user_groups))
         .route("/api/v1/groups", get(groups).post(create_group))
+        .route("/api/v1/groups/{group}", delete(delete_group))
         .route("/api/v1/groups/{group}/members", post(set_membership))
         .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))
         .route("/api/v1/policy/rules/{id}", delete(delete_acl_rule))

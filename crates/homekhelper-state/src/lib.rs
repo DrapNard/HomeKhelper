@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -76,6 +76,24 @@ impl StateStore {
         drop(conn);
         self.harden_file_permissions()?;
         Ok(())
+    }
+
+    /// Execute a small state transition atomically on the single SQLite connection. This is for
+    /// related security records such as group deletion and membership cleanup; callers must keep
+    /// the closure bounded and must not perform I/O while the state lock is held.
+    pub fn transaction<T>(
+        &self,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let output = {
+            let mut conn = self.inner.lock().expect("state mutex poisoned");
+            let transaction = conn.transaction()?;
+            let output = operation(&transaction)?;
+            transaction.commit()?;
+            output
+        };
+        self.harden_file_permissions()?;
+        Ok(output)
     }
 
     pub fn list(&self, namespace: &str) -> Result<Vec<(String, String)>> {
@@ -175,6 +193,34 @@ mod tests {
         assert!(s.insert_if_absent("x", "a", "first").unwrap());
         assert!(!s.insert_if_absent("x", "a", "second").unwrap());
         assert_eq!(s.get("x", "a").unwrap().as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn transaction_commits_related_changes_or_rolls_them_back() {
+        let store = StateStore::open(":memory:").unwrap();
+        store
+            .transaction(|transaction| {
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES('x','one','1')",
+                    [],
+                )?;
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES('x','two','2')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.list("x").unwrap().len(), 2);
+        assert!(
+            store
+                .transaction(|transaction| -> Result<()> {
+                    transaction.execute("DELETE FROM kv WHERE namespace='x'", [])?;
+                    bail!("test rollback")
+                })
+                .is_err()
+        );
+        assert_eq!(store.list("x").unwrap().len(), 2);
     }
 
     #[cfg(unix)]
