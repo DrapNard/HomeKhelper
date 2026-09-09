@@ -36,6 +36,10 @@ The proxy must terminate HTTPS and must not permit unencrypted public access to 
 This setting enables `Secure` browser-session cookies, so use it only when browsers reach
 HomeKhelper through HTTPS.
 
+For a normal service installation, start from the checked-in [systemd and launchd templates](../../packaging/README.md).
+They create no privileged daemon: both templates require a dedicated unprivileged `homekhelper`
+account and a private state directory.
+
 `HOMEKHELPER_DEV_BOOTSTRAP_AUTH=true` is a test-only identity bypass. It is rejected for
 non-loopback listeners and must never be used in a deployed installation.
 
