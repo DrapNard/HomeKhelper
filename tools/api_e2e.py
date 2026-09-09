@@ -122,10 +122,17 @@ def main() -> int:
                 413,
             )
             with request(opener, "/") as response:
-                if response.headers.get("Content-Security-Policy") is None:
+                csp = response.headers.get("Content-Security-Policy", "")
+                if "default-src 'self'" not in csp or "frame-ancestors 'self'" not in csp:
                     raise RuntimeError("missing Content-Security-Policy header")
                 if response.headers.get("X-Content-Type-Options") != "nosniff":
                     raise RuntimeError("missing X-Content-Type-Options: nosniff header")
+                if response.headers.get("X-Frame-Options") != "SAMEORIGIN":
+                    raise RuntimeError("missing X-Frame-Options: SAMEORIGIN header")
+                if response.headers.get("Referrer-Policy") != "same-origin":
+                    raise RuntimeError("missing Referrer-Policy: same-origin header")
+                if response.headers.get("Permissions-Policy") != "camera=(), geolocation=(), microphone=()":
+                    raise RuntimeError("missing restrictive Permissions-Policy header")
                 if response.headers.get("Cache-Control") == "no-store":
                     raise RuntimeError("static web shell unexpectedly disables caching")
                 if 'id="create-acl-rule-dialog"' not in response.read().decode():
