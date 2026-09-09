@@ -8,6 +8,7 @@ use std::{
     io::Write,
     os::unix::{
         fs::{FileTypeExt, PermissionsExt},
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -35,6 +36,9 @@ enum CommandName {
     Serve {
         #[arg(long, default_value = "/run/homekhelper/privileged.sock")]
         socket: PathBuf,
+        /// Only this unprivileged daemon account may submit typed requests over the socket.
+        #[arg(long, default_value = "homekhelper")]
+        allowed_user: String,
     },
 }
 
@@ -109,12 +113,84 @@ fn bind_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-fn serve_connection(stream: &mut UnixStream, paths: &HelperPaths, actions: &dyn SystemActions) {
+#[cfg(target_os = "linux")]
+fn uid_for_user(name: &str) -> Result<libc::uid_t> {
+    if name.is_empty() || name.len() > 256 || name.as_bytes().contains(&0) {
+        bail!("allowed daemon account name is invalid")
+    }
+    let name = std::ffi::CString::new(name).context("allowed daemon account name contains NUL")?;
+    // Safety: `name` is a NUL-terminated CString; getpwnam reads it during this call. The helper
+    // resolves the account once at startup and never retains the returned libc-owned pointer.
+    let entry = unsafe { libc::getpwnam(name.as_ptr()) };
+    if entry.is_null() {
+        bail!("allowed daemon account does not exist")
+    }
+    // Safety: getpwnam returned a non-null passwd structure valid until the next libc lookup.
+    Ok(unsafe { (*entry).pw_uid })
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> Result<libc::uid_t> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // Safety: all pointers refer to writable local values of the supplied sizes; `stream` owns a
+    // valid Unix socket file descriptor for the duration of this call.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut credentials as *mut libc::ucred as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    if status != 0 || length != std::mem::size_of::<libc::ucred>() as libc::socklen_t {
+        let error = std::io::Error::last_os_error();
+        bail!(
+            "could not read Unix socket peer credentials (status {status}, length {length}, error {error})"
+        )
+    }
+    Ok(credentials.uid)
+}
+
+fn authorize_peer_uid(peer_uid: libc::uid_t, allowed_uid: libc::uid_t) -> Result<()> {
+    if peer_uid != allowed_uid {
+        bail!("privileged helper caller is not the daemon account")
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn uid_for_user(_: &str) -> Result<u32> {
+    bail!("peer credential checks require Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_uid(_: &UnixStream) -> Result<u32> {
+    bail!("peer credential checks require Linux")
+}
+
+fn serve_connection(
+    stream: &mut UnixStream,
+    allowed_uid: libc::uid_t,
+    paths: &HelperPaths,
+    actions: &dyn SystemActions,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let response = match request_from_reader(stream) {
-        Ok(request) => handle_request(&request, paths, actions),
-        Err(error) => PrivilegedResponse::Rejected {
-            message: error.to_string(),
+    let response = match peer_uid(stream) {
+        Ok(uid) => match authorize_peer_uid(uid, allowed_uid) {
+            Ok(()) => match request_from_reader(stream) {
+                Ok(request) => handle_request(&request, paths, actions),
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: error.to_string(),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: error.to_string(),
+            },
+        },
+        Err(_) => PrivilegedResponse::Rejected {
+            message: "could not verify privileged helper caller".into(),
         },
     };
     if let Ok(response) = serde_json::to_vec(&response) {
@@ -122,7 +198,8 @@ fn serve_connection(stream: &mut UnixStream, paths: &HelperPaths, actions: &dyn 
     }
 }
 
-fn serve(socket: &Path) -> Result<()> {
+fn serve(socket: &Path, allowed_user: &str) -> Result<()> {
+    let allowed_uid = uid_for_user(allowed_user)?;
     let listener = bind_socket(socket)?;
     let paths = HelperPaths::default();
     let actions = LinuxActions;
@@ -130,7 +207,7 @@ fn serve(socket: &Path) -> Result<()> {
         let (mut stream, _) = listener
             .accept()
             .context("accept privileged socket request")?;
-        serve_connection(&mut stream, &paths, &actions);
+        serve_connection(&mut stream, allowed_uid, &paths, &actions);
     }
 }
 
@@ -154,7 +231,10 @@ fn main() -> Result<()> {
                 PrivilegedResponse::Rejected { message } => bail!(message),
             }
         }
-        CommandName::Serve { socket } => serve(&socket)?,
+        CommandName::Serve {
+            socket,
+            allowed_user,
+        } => serve(&socket, &allowed_user)?,
     }
     Ok(())
 }
@@ -197,5 +277,32 @@ mod tests {
         fs::write(&path, "not a socket").unwrap();
         assert!(bind_socket(&path).is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_configured_daemon_uid_is_authorized() {
+        assert!(authorize_peer_uid(1000, 1000).is_ok());
+        assert!(authorize_peer_uid(1001, 1000).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_account_names_reject_nul_bytes() {
+        assert!(uid_for_user("homekhelper\0other").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_daemon_account_does_not_create_a_listening_socket() {
+        let path = std::env::temp_dir().join(format!(
+            "homekhelper-privileged-invalid-account-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(serve(&path, "homekhelper-account-that-must-not-exist").is_err());
+        assert!(!path.exists());
     }
 }

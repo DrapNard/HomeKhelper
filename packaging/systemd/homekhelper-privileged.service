@@ -11,7 +11,7 @@ Group=homekhelper
 UMask=0007
 RuntimeDirectory=homekhelper
 RuntimeDirectoryMode=0750
-ExecStart=/usr/bin/homekhelper-privileged serve --socket /run/homekhelper/privileged.sock
+ExecStart=/usr/bin/homekhelper-privileged serve --socket /run/homekhelper/privileged.sock --allowed-user homekhelper
 Restart=on-failure
 RestartSec=2s
 

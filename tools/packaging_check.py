@@ -54,8 +54,13 @@ def check_privileged_systemd() -> None:
         if service.get(key) != value:
             raise RuntimeError(f"privileged systemd unit must set {key}={value}")
     command = service.get("ExecStart", "")
-    if command != "/usr/bin/homekhelper-privileged serve --socket /run/homekhelper/privileged.sock":
-        raise RuntimeError("privileged systemd unit must start only the fixed helper socket")
+    if command != (
+        "/usr/bin/homekhelper-privileged serve --socket /run/homekhelper/privileged.sock "
+        "--allowed-user homekhelper"
+    ):
+        raise RuntimeError(
+            "privileged systemd unit must start only the fixed helper socket for the daemon account"
+        )
     if "ReadWritePaths" not in service:
         raise RuntimeError("privileged systemd unit must explicitly restrict writable paths")
 
