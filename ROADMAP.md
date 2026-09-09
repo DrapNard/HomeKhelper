@@ -92,8 +92,9 @@ layer: disabling it must add no persistent network control plane or background w
     built into the core daemon
 -   peer health based on event-driven tunnel/link state, not continuous polling
 -   client endpoint selection that prefers the closest healthy node using explicit policy and
-    measured/advertised reachability; it must fail over rather than silently proxy arbitrary
-    traffic through a distant node
+    measured/advertised reachability; endpoint advertisements must be signed, expire quickly,
+    and be authorized for the requested resource. It must fail over rather than silently proxy
+    arbitrary traffic through a distant node
 
 ### Mesh mode
 
@@ -112,7 +113,8 @@ layer: disabling it must add no persistent network control plane or background w
 -   slaves fail closed for master-governed actions when the master policy cannot be verified;
     their independently configured local recovery access remains available
 -   clients use the nearest healthy slave or master endpoint, while authorization is evaluated
-    against the master-governed policy for replicated resources
+    against the master-governed policy for replicated resources; node proximity is routing
+    preference only and never grants access or bypasses the master policy
 
 ## Later possibilities
 
