@@ -955,6 +955,7 @@ name = "homekhelper-plugin-runtime"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "homekhelper-plugin-api",
  "libloading",
  "sha2",

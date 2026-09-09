@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 libloading.workspace = true
 sha2.workspace = true

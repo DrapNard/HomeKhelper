@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use homekhelper_plugin_api::{
     NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL, NativePluginDescriptorV1Fn, NativePluginLifecycleV1Fn,
-    ValidatedNativePluginDescriptor, validate_native_plugin_descriptor_v1,
+    Plugin, PluginMetadata, PluginTier, ValidatedNativePluginDescriptor,
+    validate_native_plugin_descriptor_v1,
 };
 use libloading::Library;
 use sha2::{Digest, Sha256};
@@ -87,6 +89,34 @@ impl LoadedNativePlugin {
         callback: Option<NativePluginLifecycleV1Fn>,
     ) -> Result<()> {
         call_lifecycle_callback(phase, callback)
+    }
+}
+
+/// A verified native library participates in the same lifecycle manager as built-in plugins.
+/// It remains privileged code: construction is possible only through `NativePluginLoader`, which
+/// requires a trusted generation verifier before `Library::new` is called.
+#[async_trait]
+impl Plugin for LoadedNativePlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: self.descriptor.id.clone(),
+            name: self.descriptor.name.clone(),
+            version: self.descriptor.version.clone(),
+            tier: PluginTier::Native,
+            platforms: vec![std::env::consts::OS.into()],
+        }
+    }
+
+    async fn init(&self, _: homekhelper_plugin_api::PluginContext) -> Result<()> {
+        LoadedNativePlugin::init(self)
+    }
+
+    async fn start(&self) -> Result<()> {
+        LoadedNativePlugin::start(self)
+    }
+
+    async fn stop(&self) -> Result<()> {
+        LoadedNativePlugin::stop(self)
     }
 }
 
