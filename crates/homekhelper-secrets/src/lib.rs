@@ -337,8 +337,11 @@ impl SecretStore for SystemdCredentialsStore {
     }
     async fn put(&self, ns: &str, key: &str, secret: &[u8]) -> Result<()> {
         let path = self.path(ns, key)?;
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("tmp");
+        create_private_directory(&self.root)?;
+        let parent = path.parent().context("credential has no parent")?;
+        create_private_directory(parent)?;
+        reject_symlink(&path)?;
+        let tmp = private_temporary_path(&path, "cred.tmp")?;
         let mut child = self
             .command()
             .args([
@@ -356,6 +359,9 @@ impl SecretStore for SystemdCredentialsStore {
             let _ = std::fs::remove_file(&tmp);
             bail!("systemd-creds encrypt failed")
         };
+        reject_symlink(&tmp)?;
+        restrict_file_permissions(&tmp)?;
+        require_private_file(&tmp)?;
         std::fs::rename(tmp, path)?;
         Ok(())
     }
@@ -364,6 +370,8 @@ impl SecretStore for SystemdCredentialsStore {
         if !path.exists() {
             return Ok(None);
         };
+        reject_symlink(&path)?;
+        require_private_file(&path)?;
         let out = self
             .command()
             .args(["decrypt", path.to_str().context("path")?, "-"])
@@ -375,6 +383,10 @@ impl SecretStore for SystemdCredentialsStore {
     }
     async fn delete(&self, ns: &str, key: &str) -> Result<()> {
         let path = self.path(ns, key)?;
+        if path.exists() {
+            reject_symlink(&path)?;
+            require_private_file(&path)?;
+        }
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -416,8 +428,7 @@ impl EncryptedVaultStore {
 
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        std::fs::create_dir_all(&root).context("create encrypted vault directory")?;
-        reject_symlink(&root)?;
+        create_private_directory(&root)?;
         let master_key = load_or_create_master_key(&root.join(Self::MASTER_KEY_FILE))?;
         Ok(Self { root, master_key })
     }
@@ -449,8 +460,7 @@ impl SecretStore for EncryptedVaultStore {
         let parent = path
             .parent()
             .context("encrypted vault secret has no parent")?;
-        std::fs::create_dir_all(parent).context("create encrypted vault namespace")?;
-        reject_symlink(parent)?;
+        create_private_directory(parent)?;
         let mut nonce = [0_u8; Self::NONCE_LENGTH];
         random_fill(&mut nonce).map_err(|_| anyhow::anyhow!("generate encrypted vault nonce"))?;
         let ciphertext = self
@@ -508,9 +518,41 @@ impl SecretStore for EncryptedVaultStore {
 }
 
 fn reject_symlink(path: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path).with_context(|| format!("inspect {path:?}"))?;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("inspect {path:?}")),
+    };
     if metadata.file_type().is_symlink() {
         bail!("encrypted vault path must not be a symbolic link")
+    }
+    Ok(())
+}
+
+fn create_private_directory(path: &Path) -> Result<()> {
+    if !path.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(path)
+            .with_context(|| format!("create private secret directory {}", path.display()))?;
+    }
+    reject_symlink(path)?;
+    let metadata = std::fs::metadata(path).with_context(|| format!("inspect {path:?}"))?;
+    if !metadata.is_dir() {
+        bail!("encrypted vault path must be a directory")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            bail!("encrypted vault directory permissions are too broad")
+        }
     }
     Ok(())
 }
@@ -526,6 +568,20 @@ fn require_private_file(path: &Path) -> Result<()> {
         if metadata.permissions().mode() & 0o077 != 0 {
             bail!("encrypted vault secret permissions are too broad")
         }
+    }
+    Ok(())
+}
+
+fn restrict_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restrict secret file permissions for {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
     Ok(())
 }
@@ -568,20 +624,23 @@ fn private_create_new(path: &Path, value: &[u8]) -> std::io::Result<()> {
 }
 
 fn atomic_private_write(path: &Path, value: &[u8]) -> Result<()> {
-    let mut random = [0_u8; 16];
-    random_fill(&mut random)
-        .map_err(|_| anyhow::anyhow!("generate encrypted vault temporary name"))?;
-    let suffix = random
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let temporary = path.with_extension(format!("secret.tmp-{suffix}"));
+    let temporary = private_temporary_path(path, "secret.tmp")?;
     private_create_new(&temporary, value).context("write encrypted vault temporary secret")?;
     if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error).context("activate encrypted vault secret");
     }
     Ok(())
+}
+
+fn private_temporary_path(path: &Path, extension: &str) -> Result<PathBuf> {
+    let mut random = [0_u8; 16];
+    random_fill(&mut random).map_err(|_| anyhow::anyhow!("generate secret temporary name"))?;
+    let suffix = random
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(path.with_extension(format!("{extension}-{suffix}")))
 }
 
 pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
@@ -698,6 +757,18 @@ mod tests {
         let path = root.join("oidc/client.secret");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(store.get("oidc", "client").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encrypted_vault_refuses_broad_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temporary_vault_root();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(EncryptedVaultStore::new(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
