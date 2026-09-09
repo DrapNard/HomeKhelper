@@ -586,9 +586,13 @@ def main() -> int:
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)
                 try:
-                    process.wait(timeout=2)
+                    exit_code = process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     process.kill()
+                    process.wait(timeout=2)
+                    raise RuntimeError("daemon did not stop cleanly after SIGTERM")
+                if exit_code != 0:
+                    raise RuntimeError(f"daemon did not exit cleanly after SIGTERM: {exit_code}")
 
 
 if __name__ == "__main__":
