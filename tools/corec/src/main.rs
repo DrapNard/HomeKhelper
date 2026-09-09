@@ -398,9 +398,12 @@ pub fn activate_transactionally<H: ActivationHooks>(
     let old_current = read_pointer(root, "current")?;
     let old_previous = read_pointer(root, "previous")?;
     let snapshot = hooks.snapshot(old_current)?;
-    hooks.run_migrations(id)?;
 
     let result = (|| -> Result<()> {
+        // A migration mutates the managed state, so it belongs inside the transaction. Keeping
+        // it here ensures a failed migration takes the same snapshot-restoration path as a
+        // failed restart or health check.
+        hooks.run_migrations(id)?;
         if let Some(current) = old_current {
             write_pointer(root, "previous", current)?;
         } else {
@@ -909,7 +912,12 @@ mod tests {
         assert_eq!(read_pointer(&install_root, "previous").unwrap(), None);
         assert_eq!(
             hooks.events,
-            vec!["snapshot:None".into(), format!("migrate:{id}")]
+            vec![
+                "snapshot:None".into(),
+                format!("migrate:{id}"),
+                "restore:managed-state".into(),
+                "restart:None".into(),
+            ]
         );
         fs::remove_dir_all(source).unwrap();
         fs::remove_dir_all(install_root).unwrap();
