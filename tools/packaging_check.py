@@ -62,8 +62,11 @@ def check_privileged_systemd() -> None:
         raise RuntimeError(
             "privileged systemd unit must start only the fixed helper socket for the daemon account"
         )
-    if "ReadWritePaths" not in service:
-        raise RuntimeError("privileged systemd unit must explicitly restrict writable paths")
+    if service.get("ReadWritePaths") != (
+        "/etc/samba/smb.conf.d /etc/exports.d /etc/homekhelper /var/lib/homekhelper "
+        "/srv/homekhelper/shares"
+    ):
+        raise RuntimeError("privileged systemd unit writable paths must remain explicitly bounded")
 
 
 def check_launchd() -> None:
