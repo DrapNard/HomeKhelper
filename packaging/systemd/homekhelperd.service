@@ -1,0 +1,35 @@
+[Unit]
+Description=HomeKhelper home-server daemon
+Documentation=https://github.com/HomeKhelper/HomeKhelper
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=homekhelper
+Group=homekhelper
+UMask=0077
+Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db
+ExecStart=/usr/bin/homekhelperd
+Restart=on-failure
+RestartSec=2s
+
+# homekhelperd is deliberately not a privileged daemon. Its state directory is the only
+# writable path granted by this unit; privileged host changes use homekhelper-privileged.
+StateDirectory=homekhelper
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

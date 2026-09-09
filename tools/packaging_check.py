@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Validate security invariants in checked-in service installation templates."""
+
+from __future__ import annotations
+
+import configparser
+from pathlib import Path
+import plistlib
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check_systemd() -> None:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.read(ROOT / "packaging/systemd/homekhelperd.service")
+    service = parser["Service"]
+    expected = {
+        "User": "homekhelper",
+        "Group": "homekhelper",
+        "UMask": "0077",
+        "NoNewPrivileges": "yes",
+        "ProtectSystem": "strict",
+        "ProtectHome": "yes",
+        "StateDirectory": "homekhelper",
+    }
+    for key, value in expected.items():
+        if service.get(key) != value:
+            raise RuntimeError(f"systemd unit must set {key}={value}")
+    if "root" in service.get("User", "").lower() or "root" in service.get("Group", "").lower():
+        raise RuntimeError("systemd daemon must not run as root")
+    if "HOMEKHELPER_DEV_BOOTSTRAP_AUTH" in service.get("Environment", ""):
+        raise RuntimeError("systemd unit must not enable development bootstrap authentication")
+
+
+def check_launchd() -> None:
+    with (ROOT / "packaging/launchd/org.homekhelper.daemon.plist").open("rb") as source:
+        service = plistlib.load(source)
+    if service.get("UserName") != "homekhelper":
+        raise RuntimeError("launchd daemon must run as the homekhelper account")
+    if service.get("RunAtLoad") is not True:
+        raise RuntimeError("launchd daemon must start on load")
+    arguments = service.get("ProgramArguments")
+    if arguments != ["/usr/local/libexec/homekhelperd"]:
+        raise RuntimeError("launchd daemon executable is unexpected")
+    environment = service.get("EnvironmentVariables")
+    if not isinstance(environment, dict) or environment.get("HOMEKHELPER_STATE_PATH") != (
+        "/Library/Application Support/HomeKhelper/homekhelper.db"
+    ):
+        raise RuntimeError("launchd daemon must use its dedicated state path")
+    if "HOMEKHELPER_DEV_BOOTSTRAP_AUTH" in environment:
+        raise RuntimeError("launchd unit must not enable development bootstrap authentication")
+
+
+def main() -> None:
+    check_systemd()
+    check_launchd()
+    print("packaging templates passed security checks")
+
+
+if __name__ == "__main__":
+    main()

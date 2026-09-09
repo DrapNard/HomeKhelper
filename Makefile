@@ -1,4 +1,4 @@
-.PHONY: check test api-e2e run daemon ui generation perf format format-check
+.PHONY: check test api-e2e run daemon ui generation perf format format-check packaging-check
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -9,8 +9,12 @@ format-check:
 
 check:
 	$(MAKE) format-check
+	$(MAKE) packaging-check
 	cargo clippy --workspace --all-targets -- -D warnings
 	node --check web/app.js
+
+packaging-check:
+	python3 tools/packaging_check.py
 
 test:
 	cargo test --workspace
