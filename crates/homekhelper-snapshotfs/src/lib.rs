@@ -107,8 +107,10 @@ impl SnapshotFs for BtrfsSnapshotFs {
         SnapshotCapabilities {
             create: true,
             delete: true,
-            clone: true,
-            rollback: true,
+            // The shared trait currently exposes only creation and deletion. Do not advertise
+            // clone/rollback until their Btrfs semantics and recovery guarantees are implemented.
+            clone: false,
+            rollback: false,
         }
     }
     async fn verify_managed_path(&self, path: &Path) -> Result<()> {
@@ -285,6 +287,18 @@ mod tests {
         let backend = ApfsSnapshotFs::new(&managed).unwrap();
         assert!(backend.canonical_managed_path(&managed).is_ok());
         assert!(backend.canonical_managed_path(&outside).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn btrfs_does_not_advertise_unimplemented_clone_or_rollback() {
+        let root = std::env::temp_dir().join(format!("homekhelper-btrfs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let capabilities = BtrfsSnapshotFs::new(&root, "snapshots")
+            .unwrap()
+            .capabilities();
+        assert!(capabilities.create && capabilities.delete);
+        assert!(!capabilities.clone && !capabilities.rollback);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
