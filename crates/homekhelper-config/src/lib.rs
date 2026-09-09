@@ -19,6 +19,9 @@ pub struct Config {
     /// Optional restricted Unix socket served by `homekhelper-privileged` on Linux. Leaving it
     /// unset keeps share definitions configuration-only rather than pretending they are live.
     pub privileged_socket: Option<PathBuf>,
+    /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
+    /// web UI until a real identity source is configured by an administrator.
+    pub tailnet_policy: bool,
     /// Optional generic OIDC relying-party configuration. The client secret itself is referenced
     /// by key and belongs in SecretStore, never in this environment configuration or SQLite.
     pub oidc: Option<OidcSettings>,
@@ -42,6 +45,7 @@ impl Default for Config {
             external_tls: false,
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
+            tailnet_policy: false,
             oidc: None,
         }
     }
@@ -79,6 +83,9 @@ impl Config {
                 bail!("HOMEKHELPER_PRIVILEGED_SOCKET cannot be empty")
             }
             config.privileged_socket = Some(PathBuf::from(path));
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_TAILNET_POLICY") {
+            config.tailnet_policy = parse_bool("HOMEKHELPER_TAILNET_POLICY", &enabled)?;
         }
         config.oidc = oidc_from_environment()?;
         validate_security(&config)?;
@@ -165,6 +172,7 @@ mod tests {
             external_tls: false,
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
+            tailnet_policy: false,
             oidc: None,
         };
         assert!(validate_security(&exposed).is_err());
@@ -184,6 +192,7 @@ mod tests {
             external_tls: false,
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
+            tailnet_policy: false,
             oidc: None,
         };
         assert!(validate_security(&config).is_err());
@@ -200,5 +209,11 @@ mod tests {
         assert!(validate_security(&config).is_err());
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/helper.sock"));
         assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn optional_tailnet_policy_defaults_to_off() {
+        assert!(!Config::default().tailnet_policy);
+        assert!(parse_bool("HOMEKHELPER_TAILNET_POLICY", "true").unwrap());
     }
 }

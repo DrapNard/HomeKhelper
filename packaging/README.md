@@ -24,6 +24,10 @@ software deliberately. The helper validates, renders, validates again, applies a
 provider configuration, but it never accepts arbitrary shell commands. Do not enable this unit
 on a machine whose Samba/NFS/WebDAV installation has not been reviewed.
 
+The optional Tailnet policy bridge is off by default and does not appear in the web UI. Enable
+`HOMEKHELPER_TAILNET_POLICY=true` only alongside a reviewed Tailscale/Headscale identity source;
+the bridge is policy context, never a replacement for HomeKhelper ACLs.
+
 ## macOS / launchd
 
 Install the daemon at `/usr/local/libexec/homekhelperd`, create an unprivileged

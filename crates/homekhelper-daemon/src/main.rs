@@ -45,9 +45,11 @@ async fn main() -> Result<()> {
         None => Arc::new(SharesPlugin::new(config.managed_share_root.clone())),
     };
     core.plugins.register(shares).await?;
-    let tailnet = Arc::new(TailnetPolicyPlugin);
-    core.policy.register(tailnet.clone());
-    core.plugins.register(tailnet).await?;
+    if config.tailnet_policy {
+        let tailnet = Arc::new(TailnetPolicyPlugin);
+        core.policy.register(tailnet.clone());
+        core.plugins.register(tailnet).await?;
+    }
 
     let mut api_state = ApiState::new(core, config.dev_bootstrap_auth, config.external_tls);
     if let Some(oidc) = config.oidc {

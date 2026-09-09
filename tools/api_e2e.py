@@ -233,8 +233,15 @@ def main() -> int:
                 400,
             )
             with request(opener, "/api/v1/plugins", csrf=restored["csrf_token"]) as response:
-                if not json.load(response):
+                plugins = json.load(response)
+                if not plugins:
                     raise RuntimeError("authenticated browser session cannot discover plugins")
+                if any(plugin["id"] == "network.tailnet-policy" for plugin in plugins):
+                    raise RuntimeError("disabled Tailnet policy bridge appeared as an installed plugin")
+            with request(opener, "/api/v1/ui/contributions", csrf=restored["csrf_token"]) as response:
+                contributions = json.load(response)
+                if any(plugin_id == "network.tailnet-policy" for plugin_id, _ in contributions):
+                    raise RuntimeError("disabled Tailnet policy bridge appeared in the web UI")
             with request(
                 opener,
                 "/api/v1/plugins/apps.core/operations/list",
