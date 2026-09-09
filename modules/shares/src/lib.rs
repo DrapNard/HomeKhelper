@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
@@ -17,6 +17,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SHARES_NAMESPACE: &str = "shares";
+const HELPER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -99,27 +100,31 @@ impl ShareApplier for UnixSocketShareApplier {
         if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
             bail!("share transport request exceeds the privileged helper limit")
         }
-        let mut stream = tokio::net::UnixStream::connect(&self.socket)
-            .await
-            .map_err(|error| anyhow!("connect to privileged share helper: {error}"))?;
-        stream.write_all(&request).await?;
-        stream.shutdown().await?;
-        let mut response = Vec::new();
-        stream
-            .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
-            .read_to_end(&mut response)
-            .await?;
-        if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
-            bail!("privileged helper response exceeds 1 MiB")
-        }
-        match serde_json::from_slice(&response)
-            .map_err(|error| anyhow!("invalid privileged helper response: {error}"))?
-        {
-            PrivilegedResponse::Applied => Ok(()),
-            PrivilegedResponse::Rejected { message } => {
-                bail!("privileged share apply rejected: {message}")
+        tokio::time::timeout(HELPER_REQUEST_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|error| anyhow!("connect to privileged share helper: {error}"))?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                bail!("privileged helper response exceeds 1 MiB")
             }
-        }
+            match serde_json::from_slice(&response)
+                .map_err(|error| anyhow!("invalid privileged helper response: {error}"))?
+            {
+                PrivilegedResponse::Applied => Ok(()),
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged share apply rejected: {message}")
+                }
+            }
+        })
+        .await
+        .context("privileged share helper did not respond within five seconds")?
     }
 }
 
@@ -615,6 +620,20 @@ mod tests {
                     allowed_clients: vec!["192.168.1.0/24".into()],
                 }],
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_applier_fails_closed_when_the_helper_is_not_running() {
+        let socket = root().with_extension("missing.sock");
+        let error = UnixSocketShareApplier::new(socket)
+            .apply(Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("connect to privileged share helper")
         );
     }
 
