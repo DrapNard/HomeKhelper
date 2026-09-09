@@ -228,7 +228,7 @@ pub fn apply(
         if nfs_changed {
             actions.reload_nfs()?;
         }
-        if webdav_changed {
+        if webdav_changed && plan.manage_webdav {
             let webdav = plan
                 .files
                 .iter()
@@ -240,8 +240,14 @@ pub fn apply(
     })();
     if let Err(error) = result {
         restore_backups(&backups).context("restore share configuration after failed apply")?;
-        restore_live_provider_state(actions, paths, samba_changed, nfs_changed, webdav_changed)
-            .context("restore live share providers after failed apply")?;
+        restore_live_provider_state(
+            actions,
+            paths,
+            samba_changed,
+            nfs_changed,
+            webdav_changed && plan.manage_webdav,
+        )
+        .context("restore live share providers after failed apply")?;
         return Err(error);
     }
     Ok(())
@@ -252,7 +258,7 @@ fn restore_live_provider_state(
     paths: &HelperPaths,
     samba_changed: bool,
     nfs_changed: bool,
-    webdav_changed: bool,
+    webdav_managed: bool,
 ) -> Result<()> {
     if samba_changed {
         actions.reload_samba()?;
@@ -260,7 +266,7 @@ fn restore_live_provider_state(
     if nfs_changed {
         actions.reload_nfs()?;
     }
-    if webdav_changed {
+    if webdav_managed {
         // The sidecar implementation must treat a missing/empty config as a stop request. This
         // makes deleting the final WebDAV share fail closed instead of leaving it serving stale
         // authorization settings.
@@ -693,7 +699,7 @@ mod tests {
         );
         assert_eq!(actions.samba_reloads.get(), 2);
         assert_eq!(actions.nfs_reloads.get(), 2);
-        assert_eq!(actions.webdav_updates.get(), 1);
+        assert_eq!(actions.webdav_updates.get(), 0);
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
@@ -719,6 +725,38 @@ mod tests {
             ),
             calls
         );
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn smb_apply_does_not_require_an_uninstalled_webdav_sidecar() {
+        struct NoWebdav(TestActions);
+        impl SystemActions for NoWebdav {
+            fn validate_samba(&self, configuration: &Path) -> Result<()> {
+                self.0.validate_samba(configuration)
+            }
+            fn reload_samba(&self) -> Result<()> {
+                self.0.reload_samba()
+            }
+            fn reload_nfs(&self) -> Result<()> {
+                self.0.reload_nfs()
+            }
+            fn manage_webdav(&self, _: &Path) -> Result<()> {
+                bail!("WebDAV sidecar is unavailable")
+            }
+        }
+
+        let paths = paths("smb-without-webdav");
+        let actions = NoWebdav(TestActions::stable());
+        apply(
+            &PrivilegedRequest::ApplyShares {
+                shares: vec![share(ShareProvider::Smb)],
+            },
+            &paths,
+            &actions,
+        )
+        .unwrap();
+        assert_eq!(actions.0.samba_reloads.get(), 1);
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
