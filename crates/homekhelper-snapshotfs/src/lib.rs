@@ -164,7 +164,26 @@ impl SnapshotFs for BtrfsSnapshotFs {
 /// APFS backend uses `tmutil localsnapshot` for safe creation on the system volume.
 /// Arbitrary APFS snapshot deletion/rollback is deliberately not claimed because public
 /// command-line semantics differ from Btrfs and must not be faked by the common API.
-pub struct ApfsSnapshotFs;
+pub struct ApfsSnapshotFs {
+    managed_root: PathBuf,
+}
+
+impl ApfsSnapshotFs {
+    pub fn new(managed_root: impl Into<PathBuf>) -> Result<Self> {
+        Ok(Self {
+            managed_root: std::fs::canonicalize(managed_root.into())?,
+        })
+    }
+
+    fn canonical_managed_path(&self, path: &Path) -> Result<PathBuf> {
+        let path = std::fs::canonicalize(path)?;
+        if !path.starts_with(&self.managed_root) {
+            bail!("snapshot path is outside HomeKhelper's managed root")
+        }
+        Ok(path)
+    }
+}
+
 #[async_trait]
 impl SnapshotFs for ApfsSnapshotFs {
     fn name(&self) -> &'static str {
@@ -179,6 +198,7 @@ impl SnapshotFs for ApfsSnapshotFs {
         }
     }
     async fn verify_managed_path(&self, path: &Path) -> Result<()> {
+        let path = self.canonical_managed_path(path)?;
         let p = path.to_str().context("path")?;
         let out = run("diskutil", &["info", p])?;
         if !out.to_ascii_lowercase().contains("apfs") {
@@ -194,7 +214,7 @@ impl SnapshotFs for ApfsSnapshotFs {
             id: Uuid::new_v4(),
             name: if out.is_empty() { name.into() } else { out },
             readonly: true,
-            native_path: path.to_owned(),
+            native_path: self.canonical_managed_path(path)?,
         })
     }
     async fn delete(&self, _: &Path, _: &Snapshot) -> Result<()> {
@@ -214,9 +234,10 @@ pub fn platform_default(
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = managed_root;
         let _ = snapshot_dir;
-        Some(Box::new(ApfsSnapshotFs))
+        ApfsSnapshotFs::new(managed_root)
+            .ok()
+            .map(|snapshot_fs| Box::new(snapshot_fs) as Box<dyn SnapshotFs>)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -246,8 +267,24 @@ mod tests {
 
     #[test]
     fn apfs_does_not_advertise_unsupported_mutation_capabilities() {
-        let capabilities = ApfsSnapshotFs.capabilities();
+        let root = std::env::temp_dir().join(format!("homekhelper-apfs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let capabilities = ApfsSnapshotFs::new(&root).unwrap().capabilities();
         assert!(capabilities.create);
         assert!(!capabilities.delete && !capabilities.clone && !capabilities.rollback);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn apfs_backend_confines_snapshot_paths_to_its_managed_root() {
+        let root = std::env::temp_dir().join(format!("homekhelper-apfs-root-{}", Uuid::new_v4()));
+        let managed = root.join("managed");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let backend = ApfsSnapshotFs::new(&managed).unwrap();
+        assert!(backend.canonical_managed_path(&managed).is_ok());
+        assert!(backend.canonical_managed_path(&outside).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
