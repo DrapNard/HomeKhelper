@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use homekhelper_plugin_api::{OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 /// Capability identifiers exposed to a WASM guest. These are grants, not ambient access: a
@@ -61,6 +64,88 @@ struct HostState {
 #[derive(Clone, Copy, Debug)]
 pub struct WasmRuntime {
     limits: WasmLimits,
+}
+
+/// A lazy tier-2 plugin adapter. The module is retained as bytes and is compiled only when its
+/// sole generic operation is invoked; registering or enabling it adds no guest runtime state.
+pub struct WasmPlugin {
+    metadata: PluginMetadata,
+    module: Arc<[u8]>,
+    export: String,
+    capabilities: WasmCapabilities,
+    runtime: WasmRuntime,
+}
+
+impl WasmPlugin {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        version: impl Into<String>,
+        module: impl Into<Arc<[u8]>>,
+        export: impl Into<String>,
+        capabilities: WasmCapabilities,
+        limits: WasmLimits,
+    ) -> Result<Self> {
+        let id = id.into();
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            bail!("WASM plugin id is not portable")
+        }
+        let export = export.into();
+        if export.is_empty() || export.len() > 128 {
+            bail!("WASM plugin export is invalid")
+        }
+        let module = module.into();
+        if module.len() > limits.max_module_bytes {
+            bail!("WASM plugin module exceeds its configured size limit")
+        }
+        Ok(Self {
+            metadata: PluginMetadata {
+                id,
+                name: name.into(),
+                version: version.into(),
+                tier: PluginTier::Wasm,
+                platforms: vec!["linux".into(), "macos".into()],
+            },
+            module,
+            export,
+            capabilities,
+            runtime: WasmRuntime::new(limits)?,
+        })
+    }
+}
+
+#[async_trait]
+impl Plugin for WasmPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        self.metadata.clone()
+    }
+
+    fn operations(&self) -> Vec<PluginOperation> {
+        vec![PluginOperation {
+            id: "run".into(),
+            title: "Run".into(),
+            description: "Run this capability-limited WASM plugin on demand.".into(),
+            kind: OperationKind::Command,
+            capability: "plugin.run".into(),
+            input_example: serde_json::Value::Null,
+        }]
+    }
+
+    async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        if operation != "run" {
+            bail!("unknown WASM plugin operation {operation}")
+        }
+        if !input.is_null() && input != serde_json::json!({}) {
+            bail!("WASM run does not accept input")
+        }
+        self.runtime
+            .invoke_with_capabilities(&self.module, &self.export, &self.capabilities)?;
+        Ok(serde_json::json!({"status":"completed"}))
+    }
 }
 
 impl WasmRuntime {
@@ -260,5 +345,31 @@ mod tests {
         })
         .unwrap();
         assert!(runtime.invoke(&[0; 9], "run").is_err());
+    }
+
+    #[tokio::test]
+    async fn plugin_adapter_is_lazy_and_runs_only_its_declared_operation() {
+        let plugin = WasmPlugin::new(
+            "example.wasm",
+            "Example WASM",
+            "1.0.0",
+            wasm("(module (func (export \"run\")))"),
+            "run",
+            WasmCapabilities::default(),
+            WasmLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(plugin.metadata().tier, PluginTier::Wasm));
+        assert_eq!(plugin.operations()[0].id, "run");
+        assert_eq!(
+            plugin.invoke("run", serde_json::Value::Null).await.unwrap(),
+            serde_json::json!({"status":"completed"})
+        );
+        assert!(
+            plugin
+                .invoke("other", serde_json::Value::Null)
+                .await
+                .is_err()
+        );
     }
 }

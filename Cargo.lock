@@ -1016,6 +1016,10 @@ name = "homekhelper-wasm-runtime"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "serde_json",
+ "tokio",
  "wasmi",
  "wat",
 ]
