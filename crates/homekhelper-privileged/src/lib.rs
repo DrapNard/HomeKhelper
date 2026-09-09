@@ -50,6 +50,8 @@ pub struct ApplyPlan {
 
 #[derive(Clone, Debug)]
 pub struct HelperPaths {
+    /// The only directory tree from which the helper may publish shares.
+    pub managed_share_root: PathBuf,
     pub samba_include: PathBuf,
     pub nfs_exports: PathBuf,
     pub webdav_config: PathBuf,
@@ -59,6 +61,7 @@ pub struct HelperPaths {
 impl Default for HelperPaths {
     fn default() -> Self {
         Self {
+            managed_share_root: PathBuf::from("/srv/homekhelper/shares"),
             samba_include: PathBuf::from("/etc/samba/smb.conf.d/homekhelper.conf"),
             nfs_exports: PathBuf::from("/etc/exports.d/homekhelper.exports"),
             webdav_config: PathBuf::from("/etc/homekhelper/webdav.json"),
@@ -78,9 +81,10 @@ pub trait SystemActions {
 
 pub fn plan(request: &PrivilegedRequest, paths: &HelperPaths) -> Result<ApplyPlan> {
     let PrivilegedRequest::ApplyShares { shares } = request;
-    for share in shares {
-        validate_share(share)?;
-    }
+    let shares: Vec<_> = shares
+        .iter()
+        .map(|share| normalize_share(share, paths))
+        .collect::<Result<_>>()?;
     let smb: Vec<_> = shares
         .iter()
         .filter(|share| share.provider == ShareProvider::Smb)
@@ -213,7 +217,7 @@ fn restore_live_provider_state(
     Ok(())
 }
 
-fn validate_share(share: &ShareDefinition) -> Result<()> {
+fn normalize_share(share: &ShareDefinition, paths: &HelperPaths) -> Result<ShareDefinition> {
     if !portable_identifier(&share.id) {
         bail!("share id must be a portable identifier")
     }
@@ -237,7 +241,15 @@ fn validate_share(share: &ShareDefinition) -> Result<()> {
     if matches!(share.provider, ShareProvider::Nfs) && share.allowed_clients.is_empty() {
         bail!("NFS shares require at least one explicit client")
     }
-    Ok(())
+    let root =
+        fs::canonicalize(&paths.managed_share_root).context("canonicalize managed share root")?;
+    let path = fs::canonicalize(&share.path).context("canonicalize share path")?;
+    if !path.starts_with(&root) || !path.is_dir() {
+        bail!("share path must be a directory inside the managed share root")
+    }
+    let mut normalized = share.clone();
+    normalized.path = path;
+    Ok(normalized)
 }
 
 fn portable_identifier(value: &str) -> bool {
@@ -435,6 +447,9 @@ mod tests {
                 .as_nanos()
         ));
         HelperPaths {
+            // The fixtures only render/apply temporary configuration files; `/tmp` is an
+            // existing managed-root stand-in and no share service is started by these tests.
+            managed_share_root: PathBuf::from("/tmp"),
             samba_include: root.join("samba.conf"),
             nfs_exports: root.join("exports"),
             webdav_config: root.join("webdav.json"),
@@ -446,7 +461,7 @@ mod tests {
         ShareDefinition {
             id: "family-media".into(),
             name: "Family Media".into(),
-            path: PathBuf::from("/srv/homekhelper/family-media"),
+            path: PathBuf::from("/tmp"),
             provider,
             read_only: false,
             allowed_clients: vec!["192.168.1.0/24".into()],
@@ -545,6 +560,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn helper_refuses_paths_outside_the_managed_share_root() {
+        let paths = paths("outside-root");
+        let mut definition = share(ShareProvider::Smb);
+        definition.path = PathBuf::from("/");
+        assert!(
+            plan(
+                &PrivilegedRequest::ApplyShares {
+                    shares: vec![definition],
+                },
+                &paths,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_refuses_a_symlink_that_escapes_the_managed_share_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("homekhelper-share-root-{}", Uuid::new_v4()));
+        let managed = root.join("managed");
+        let outside = root.join("outside");
+        fs::create_dir_all(&managed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, managed.join("escape")).unwrap();
+        let mut paths = paths("symlink-escape");
+        paths.managed_share_root = managed.clone();
+        let mut definition = share(ShareProvider::Smb);
+        definition.path = managed.join("escape");
+        assert!(
+            plan(
+                &PrivilegedRequest::ApplyShares {
+                    shares: vec![definition],
+                },
+                &paths,
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
