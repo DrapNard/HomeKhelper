@@ -8,6 +8,10 @@ use std::{io::Read, path::PathBuf};
 struct Cli {
     #[arg(long, default_value = "http://127.0.0.1:9080")]
     server: String,
+    /// Opaque API token created in the HomeKhelper web UI. Prefer HOMEKHELPER_API_TOKEN in
+    /// non-interactive environments so it does not appear in a process list.
+    #[arg(long, env = "HOMEKHELPER_API_TOKEN")]
+    token: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -43,7 +47,14 @@ enum SecretCommand {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let client = reqwest::Client::new();
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = cli.token.as_deref() {
+        let value: reqwest::header::HeaderValue = format!("Bearer {token}").parse()?;
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+    }
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()?;
     match cli.command {
         Command::Status => {
             let value: serde_json::Value = client

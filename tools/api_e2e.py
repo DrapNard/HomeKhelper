@@ -242,6 +242,17 @@ def main() -> int:
                 contributions = json.load(response)
                 if any(plugin_id == "network.tailnet-policy" for plugin_id, _ in contributions):
                     raise RuntimeError("disabled Tailnet policy bridge appeared in the web UI")
+            with request(opener, "/api/v1/auth/tokens", {}, restored["csrf_token"], "POST") as response:
+                api_token = json.load(response).get("token")
+            if not isinstance(api_token, str) or len(api_token) != 64:
+                raise RuntimeError("API token was not returned exactly once as an opaque credential")
+            bearer_request = urllib.request.Request(
+                f"{BASE_URL}/api/v1/plugins",
+                headers={"Authorization": f"Bearer {api_token}"},
+            )
+            with urllib.request.urlopen(bearer_request, timeout=2) as response:
+                if not json.load(response):
+                    raise RuntimeError("opaque API token cannot authenticate an API client")
             with request(
                 opener,
                 "/api/v1/plugins/apps.core/operations/list",

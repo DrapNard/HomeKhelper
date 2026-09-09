@@ -380,6 +380,17 @@ impl AuthService {
         Ok(user.subject())
     }
 
+    /// Issue an opaque bearer credential for a non-browser client. It uses the same hashed,
+    /// bounded and revocable session store as local logins, but callers must never place it in a
+    /// browser cookie or expose it to JavaScript.
+    pub fn issue_api_token(&self, user_id: Uuid) -> Result<Session> {
+        let user = self.load_user_by_id(user_id)?;
+        if !user.enabled {
+            bail!("user is disabled")
+        }
+        self.issue_session(&user)
+    }
+
     pub fn authenticate_browser_session(&self, token: &str, csrf_token: &str) -> Result<Subject> {
         let session = self.browser_session(token)?;
         if csrf_token != session.csrf_token {

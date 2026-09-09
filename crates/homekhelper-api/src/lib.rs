@@ -201,6 +201,12 @@ struct SessionResponse {
 }
 
 #[derive(Serialize)]
+struct ApiTokenResponse {
+    token: String,
+    expires_at_unix: u64,
+}
+
+#[derive(Serialize)]
 struct AuthenticationStatus {
     has_users: bool,
 }
@@ -982,6 +988,34 @@ async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
         .into_response()
 }
 
+/// Return a raw opaque credential exactly once for CLI/automation use. Browser authentication and
+/// CSRF are mandatory to mint it; afterwards the bearer credential has no CSRF requirement.
+async fn create_api_token(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let subject =
+        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, true) {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    match state.core.auth.issue_api_token(subject.id) {
+        Ok(session) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                "auth:api-token",
+                "auth.api_token.create",
+                true,
+                "opaque API token issued",
+            );
+            Json(ApiTokenResponse {
+                token: session.token,
+                expires_at_unix: session.expires_at_unix,
+            })
+            .into_response()
+        }
+        Err(_) => ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not create API token")
+            .into_response(),
+    }
+}
+
 async fn users(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if let Err(error) = authorize(&state, &headers, "users", "users.manage").await {
         return error.into_response();
@@ -1553,6 +1587,7 @@ pub fn router(state: ApiState) -> Router {
             get(oidc_callback),
         )
         .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/tokens", post(create_api_token))
         .route(
             "/api/v1/ui/preferences",
             get(get_ui_preferences).put(put_ui_preferences),
