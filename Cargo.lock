@@ -867,6 +867,7 @@ dependencies = [
  "homekhelper-auth",
  "homekhelper-events",
  "homekhelper-plugin-api",
+ "homekhelper-privileged",
  "homekhelper-state",
  "serde",
  "serde_json",

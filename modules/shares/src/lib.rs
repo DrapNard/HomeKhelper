@@ -4,6 +4,9 @@ use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
     PluginTier, UiContribution,
 };
+use homekhelper_privileged::{
+    PrivilegedRequest, PrivilegedResponse, ShareDefinition, ShareProvider,
+};
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{Arc, RwLock},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SHARES_NAMESPACE: &str = "shares";
 
@@ -51,6 +55,72 @@ pub struct AppliedShare {
 #[async_trait]
 pub trait ShareApplier: Send + Sync {
     async fn apply(&self, shares: Vec<AppliedShare>) -> Result<()>;
+}
+
+/// Typed client for the separately deployed privileged helper. The daemon never executes a
+/// privileged command itself; it can only send a complete, bounded share configuration over the
+/// administrator-protected local socket.
+pub struct UnixSocketShareApplier {
+    socket: PathBuf,
+}
+
+impl UnixSocketShareApplier {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    fn request(shares: Vec<AppliedShare>) -> PrivilegedRequest {
+        PrivilegedRequest::ApplyShares {
+            shares: shares
+                .into_iter()
+                .map(|share| ShareDefinition {
+                    id: share.id,
+                    name: share.name,
+                    path: share.path,
+                    provider: match share.protocol {
+                        ShareProtocol::Smb => ShareProvider::Smb,
+                        ShareProtocol::Nfs => ShareProvider::Nfs,
+                        ShareProtocol::Webdav => ShareProvider::Webdav,
+                    },
+                    read_only: share.read_only,
+                    allowed_clients: share.allowed_clients,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[async_trait]
+impl ShareApplier for UnixSocketShareApplier {
+    async fn apply(&self, shares: Vec<AppliedShare>) -> Result<()> {
+        let request = serde_json::to_vec(&Self::request(shares))?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("share transport request exceeds the privileged helper limit")
+        }
+        let mut stream = tokio::net::UnixStream::connect(&self.socket)
+            .await
+            .map_err(|error| anyhow!("connect to privileged share helper: {error}"))?;
+        stream.write_all(&request).await?;
+        stream.shutdown().await?;
+        let mut response = Vec::new();
+        stream
+            .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+            .read_to_end(&mut response)
+            .await?;
+        if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("privileged helper response exceeds 1 MiB")
+        }
+        match serde_json::from_slice(&response)
+            .map_err(|error| anyhow!("invalid privileged helper response: {error}"))?
+        {
+            PrivilegedResponse::Applied => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged share apply rejected: {message}")
+            }
+        }
+    }
 }
 
 pub struct SharesPlugin {
@@ -522,6 +592,30 @@ mod tests {
         assert!(plugin.remove(&existing.id).await.is_err());
         assert_eq!(plugin.list().unwrap()[0].id, existing.id);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn socket_applier_constructs_only_a_typed_full_share_set() {
+        assert_eq!(
+            UnixSocketShareApplier::request(vec![AppliedShare {
+                id: "family-media".into(),
+                name: "Family Media".into(),
+                path: PathBuf::from("/managed/media"),
+                protocol: ShareProtocol::Webdav,
+                read_only: true,
+                allowed_clients: vec!["192.168.1.0/24".into()],
+            }]),
+            PrivilegedRequest::ApplyShares {
+                shares: vec![ShareDefinition {
+                    id: "family-media".into(),
+                    name: "Family Media".into(),
+                    path: PathBuf::from("/managed/media"),
+                    provider: ShareProvider::Webdav,
+                    read_only: true,
+                    allowed_clients: vec!["192.168.1.0/24".into()],
+                }],
+            }
+        );
     }
 
     #[test]

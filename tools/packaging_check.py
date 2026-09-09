@@ -34,6 +34,32 @@ def check_systemd() -> None:
         raise RuntimeError("systemd unit must not enable development bootstrap authentication")
 
 
+def check_privileged_systemd() -> None:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.read(ROOT / "packaging/systemd/homekhelper-privileged.service")
+    service = parser["Service"]
+    expected = {
+        "User": "root",
+        "Group": "homekhelper",
+        "UMask": "0007",
+        "RuntimeDirectory": "homekhelper",
+        "RuntimeDirectoryMode": "0750",
+        "NoNewPrivileges": "yes",
+        "PrivateTmp": "yes",
+        "ProtectHome": "yes",
+        "RestrictAddressFamilies": "AF_UNIX",
+    }
+    for key, value in expected.items():
+        if service.get(key) != value:
+            raise RuntimeError(f"privileged systemd unit must set {key}={value}")
+    command = service.get("ExecStart", "")
+    if command != "/usr/bin/homekhelper-privileged serve --socket /run/homekhelper/privileged.sock":
+        raise RuntimeError("privileged systemd unit must start only the fixed helper socket")
+    if "ReadWritePaths" not in service:
+        raise RuntimeError("privileged systemd unit must explicitly restrict writable paths")
+
+
 def check_launchd() -> None:
     with (ROOT / "packaging/launchd/org.homekhelper.daemon.plist").open("rb") as source:
         service = plistlib.load(source)
@@ -55,6 +81,7 @@ def check_launchd() -> None:
 
 def main() -> None:
     check_systemd()
+    check_privileged_systemd()
     check_launchd()
     print("packaging templates passed security checks")
 

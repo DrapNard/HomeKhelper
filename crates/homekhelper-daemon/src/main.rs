@@ -6,7 +6,7 @@ use homekhelper_module_apps::AppsPlugin;
 use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
-use homekhelper_module_shares::SharesPlugin;
+use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
@@ -37,9 +37,14 @@ async fn main() -> Result<()> {
         .register(Arc::new(NotificationsPlugin::default()))
         .await?;
     core.plugins.register(Arc::new(AuditPlugin)).await?;
-    core.plugins
-        .register(Arc::new(SharesPlugin::default()))
-        .await?;
+    let shares: Arc<SharesPlugin> = match config.privileged_socket.as_ref() {
+        Some(socket) => Arc::new(SharesPlugin::with_applier(
+            config.managed_share_root.clone(),
+            Arc::new(UnixSocketShareApplier::new(socket)),
+        )),
+        None => Arc::new(SharesPlugin::new(config.managed_share_root.clone())),
+    };
+    core.plugins.register(shares).await?;
     let tailnet = Arc::new(TailnetPolicyPlugin);
     core.policy.register(tailnet.clone());
     core.plugins.register(tailnet).await?;

@@ -1,15 +1,15 @@
 [Unit]
 Description=HomeKhelper home-server daemon
 Documentation=https://github.com/HomeKhelper/HomeKhelper
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target homekhelper-privileged.service
+After=network-online.target homekhelper-privileged.service
 
 [Service]
 Type=simple
 User=homekhelper
 Group=homekhelper
 UMask=0077
-Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db
+Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db HOMEKHELPER_MANAGED_SHARE_ROOT=/srv/homekhelper/shares HOMEKHELPER_PRIVILEGED_SOCKET=/run/homekhelper/privileged.sock
 ExecStart=/usr/bin/homekhelperd
 Restart=on-failure
 RestartSec=2s

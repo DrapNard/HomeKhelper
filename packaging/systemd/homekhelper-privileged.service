@@ -1,0 +1,36 @@
+[Unit]
+Description=HomeKhelper restricted share helper
+Documentation=https://github.com/HomeKhelper/HomeKhelper
+After=local-fs.target
+Before=homekhelperd.service
+
+[Service]
+Type=simple
+User=root
+Group=homekhelper
+UMask=0007
+RuntimeDirectory=homekhelper
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/homekhelper-privileged serve --socket /run/homekhelper/privileged.sock
+Restart=on-failure
+RestartSec=2s
+
+# The helper deliberately has a small typed protocol, rather than an administrator-controlled
+# command line. It still needs to write only its three provider configuration files and its
+# backups; deployments must install the managed share root before enabling this unit.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/etc/samba/smb.conf.d /etc/exports.d /etc/homekhelper /var/lib/homekhelper /srv/homekhelper/shares
+
+[Install]
+WantedBy=multi-user.target

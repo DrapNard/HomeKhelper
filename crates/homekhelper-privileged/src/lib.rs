@@ -2,10 +2,14 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
+
+/// One helper request is intentionally small: it contains typed share definitions, never file
+/// contents or arbitrary commands.
+pub const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 
 /// The only share transports understood by the privileged helper. It deliberately
 /// does not offer arbitrary command execution or arbitrary file writes.
@@ -32,6 +36,15 @@ pub struct ShareDefinition {
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedRequest {
     ApplyShares { shares: Vec<ShareDefinition> },
+}
+
+/// The only response accepted by the daemon-side transport. Errors are descriptive but do not
+/// expose rendered provider configuration or secrets.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivilegedResponse {
+    Applied,
+    Rejected { message: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +90,33 @@ pub trait SystemActions {
     fn reload_samba(&self) -> Result<()>;
     fn reload_nfs(&self) -> Result<()>;
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
+}
+
+/// Decode exactly one bounded JSON request. Both stdin mode and the Unix-socket service use this
+/// function so their input limits cannot drift apart.
+pub fn request_from_reader(reader: &mut impl Read) -> Result<PrivilegedRequest> {
+    let mut input = String::new();
+    reader
+        .take(MAX_REQUEST_BYTES + 1)
+        .read_to_string(&mut input)?;
+    if input.len() as u64 > MAX_REQUEST_BYTES {
+        bail!("privileged helper request exceeds 1 MiB")
+    }
+    serde_json::from_str(&input).context("invalid privileged helper request")
+}
+
+/// Apply a request and produce the deliberately small transport response.
+pub fn handle_request(
+    request: &PrivilegedRequest,
+    paths: &HelperPaths,
+    actions: &dyn SystemActions,
+) -> PrivilegedResponse {
+    match apply(request, paths, actions) {
+        Ok(()) => PrivilegedResponse::Applied,
+        Err(error) => PrivilegedResponse::Rejected {
+            message: error.to_string(),
+        },
+    }
 }
 
 pub fn plan(request: &PrivilegedRequest, paths: &HelperPaths) -> Result<ApplyPlan> {

@@ -1,7 +1,19 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use homekhelper_privileged::{HelperPaths, PrivilegedRequest, SystemActions, apply, plan};
-use std::{io::Read, path::Path, process::Command};
+use homekhelper_privileged::{
+    HelperPaths, PrivilegedResponse, SystemActions, handle_request, plan, request_from_reader,
+};
+use std::{
+    fs,
+    io::Write,
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 #[derive(Parser)]
 #[command(
@@ -19,6 +31,11 @@ enum CommandName {
     Apply,
     /// Read a typed JSON request and print its safe rendered plan without changing the system.
     Plan,
+    /// Serve one typed request per connection on a restricted local Unix socket.
+    Serve {
+        #[arg(long, default_value = "/run/homekhelper/privileged.sock")]
+        socket: PathBuf,
+    },
 }
 
 struct LinuxActions;
@@ -72,16 +89,49 @@ impl SystemActions for LinuxActions {
     }
 }
 
-fn request_from_stdin() -> Result<PrivilegedRequest> {
-    let mut input = String::new();
-    const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
-    std::io::stdin()
-        .take(MAX_REQUEST_BYTES + 1)
-        .read_to_string(&mut input)?;
-    if input.len() as u64 > MAX_REQUEST_BYTES {
-        bail!("privileged helper request exceeds 1 MiB")
+fn bind_socket(path: &Path) -> Result<UnixListener> {
+    let parent = path
+        .parent()
+        .context("privileged socket must have a parent directory")?;
+    let metadata = fs::symlink_metadata(parent).context("inspect privileged socket directory")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("privileged socket parent must be a real directory")
     }
-    serde_json::from_str(&input).context("invalid privileged helper request")
+    match fs::symlink_metadata(path) {
+        Ok(existing) if existing.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(_) => bail!("refusing to replace a non-socket privileged socket path"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let listener = UnixListener::bind(path).context("bind privileged Unix socket")?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660))
+        .context("restrict privileged Unix socket permissions")?;
+    Ok(listener)
+}
+
+fn serve_connection(stream: &mut UnixStream, paths: &HelperPaths, actions: &dyn SystemActions) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let response = match request_from_reader(stream) {
+        Ok(request) => handle_request(&request, paths, actions),
+        Err(error) => PrivilegedResponse::Rejected {
+            message: error.to_string(),
+        },
+    };
+    if let Ok(response) = serde_json::to_vec(&response) {
+        let _ = stream.write_all(&response);
+    }
+}
+
+fn serve(socket: &Path) -> Result<()> {
+    let listener = bind_socket(socket)?;
+    let paths = HelperPaths::default();
+    let actions = LinuxActions;
+    loop {
+        let (mut stream, _) = listener
+            .accept()
+            .context("accept privileged socket request")?;
+        serve_connection(&mut stream, &paths, &actions);
+    }
 }
 
 fn main() -> Result<()> {
@@ -91,16 +141,20 @@ fn main() -> Result<()> {
     let command = Cli::parse().command;
     match command {
         CommandName::Plan => {
-            let request = request_from_stdin()?;
+            let request = request_from_reader(&mut std::io::stdin())?;
             let plan = plan(&request, &HelperPaths::default())?;
             for file in plan.files {
                 println!("{}", file.target.display());
             }
         }
         CommandName::Apply => {
-            let request = request_from_stdin()?;
-            apply(&request, &HelperPaths::default(), &LinuxActions)?
+            let request = request_from_reader(&mut std::io::stdin())?;
+            match handle_request(&request, &HelperPaths::default(), &LinuxActions) {
+                PrivilegedResponse::Applied => {}
+                PrivilegedResponse::Rejected { message } => bail!(message),
+            }
         }
+        CommandName::Serve { socket } => serve(&socket)?,
     }
     Ok(())
 }
@@ -108,6 +162,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn system_commands_use_a_fixed_minimal_environment() {
@@ -128,5 +183,19 @@ mod tests {
                 ("PATH".into(), Some("/usr/sbin:/usr/bin:/sbin:/bin".into())),
             ]
         );
+    }
+
+    #[test]
+    fn binding_refuses_to_replace_a_regular_file() {
+        let path = std::env::temp_dir().join(format!(
+            "homekhelper-privileged-socket-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, "not a socket").unwrap();
+        assert!(bind_socket(&path).is_err());
+        fs::remove_file(path).unwrap();
     }
 }

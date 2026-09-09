@@ -16,6 +16,14 @@ The daemon remains loopback-only unless an administrator explicitly sets a liste
 that TLS is terminated by a reverse proxy. The unit does not grant root access or access to
 arbitrary host paths.
 
+To enable actual SMB/NFS/WebDAV share application on Linux, also install
+`systemd/homekhelper-privileged.service`. It is a separate root helper with a single typed Unix
+socket protocol; the socket is readable only by the `homekhelper` group. Before enabling either
+unit, create `/srv/homekhelper/shares` as the managed share root and install the provider
+software deliberately. The helper validates, renders, validates again, applies and rolls back
+provider configuration, but it never accepts arbitrary shell commands. Do not enable this unit
+on a machine whose Samba/NFS/WebDAV installation has not been reviewed.
+
 ## macOS / launchd
 
 Install the daemon at `/usr/local/libexec/homekhelperd`, create an unprivileged

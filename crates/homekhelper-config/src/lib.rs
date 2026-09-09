@@ -13,6 +13,12 @@ pub struct Config {
     /// Set only when an HTTPS reverse proxy is the public endpoint. The daemon itself remains
     /// plain HTTP, but browser session cookies are marked Secure.
     pub external_tls: bool,
+    /// Directory tree the daemon is allowed to expose through share providers. Development uses
+    /// a local relative directory; installed systems must configure an administrator-owned root.
+    pub managed_share_root: PathBuf,
+    /// Optional restricted Unix socket served by `homekhelper-privileged` on Linux. Leaving it
+    /// unset keeps share definitions configuration-only rather than pretending they are live.
+    pub privileged_socket: Option<PathBuf>,
     /// Optional generic OIDC relying-party configuration. The client secret itself is referenced
     /// by key and belongs in SecretStore, never in this environment configuration or SQLite.
     pub oidc: Option<OidcSettings>,
@@ -34,6 +40,8 @@ impl Default for Config {
             state_path: PathBuf::from("./homekhelper.db"),
             dev_bootstrap_auth: false,
             external_tls: false,
+            managed_share_root: PathBuf::from("data/shares"),
+            privileged_socket: None,
             oidc: None,
         }
     }
@@ -59,6 +67,18 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_EXTERNAL_TLS") {
             config.external_tls = parse_bool("HOMEKHELPER_EXTERNAL_TLS", &enabled)?;
+        }
+        if let Ok(path) = std::env::var("HOMEKHELPER_MANAGED_SHARE_ROOT") {
+            if path.trim().is_empty() {
+                bail!("HOMEKHELPER_MANAGED_SHARE_ROOT cannot be empty")
+            }
+            config.managed_share_root = PathBuf::from(path);
+        }
+        if let Ok(path) = std::env::var("HOMEKHELPER_PRIVILEGED_SOCKET") {
+            if path.trim().is_empty() {
+                bail!("HOMEKHELPER_PRIVILEGED_SOCKET cannot be empty")
+            }
+            config.privileged_socket = Some(PathBuf::from(path));
         }
         config.oidc = oidc_from_environment()?;
         validate_security(&config)?;
@@ -100,6 +120,11 @@ fn validate_security(config: &Config) -> Result<()> {
             "a non-loopback listener requires HOMEKHELPER_EXTERNAL_TLS=true behind an HTTPS reverse proxy"
         )
     }
+    if let Some(socket) = &config.privileged_socket
+        && !socket.is_absolute()
+    {
+        bail!("HOMEKHELPER_PRIVILEGED_SOCKET must be an absolute Unix socket path")
+    }
     Ok(())
 }
 
@@ -138,6 +163,8 @@ mod tests {
             state_path: PathBuf::from("state.db"),
             dev_bootstrap_auth: true,
             external_tls: false,
+            managed_share_root: PathBuf::from("data/shares"),
+            privileged_socket: None,
             oidc: None,
         };
         assert!(validate_security(&exposed).is_err());
@@ -155,10 +182,23 @@ mod tests {
             state_path: PathBuf::from("state.db"),
             dev_bootstrap_auth: false,
             external_tls: false,
+            managed_share_root: PathBuf::from("data/shares"),
+            privileged_socket: None,
             oidc: None,
         };
         assert!(validate_security(&config).is_err());
         config.external_tls = true;
+        assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn privileged_socket_must_be_an_absolute_path() {
+        let mut config = Config {
+            privileged_socket: Some(PathBuf::from("run/helper.sock")),
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/helper.sock"));
         assert!(validate_security(&config).is_ok());
     }
 }
