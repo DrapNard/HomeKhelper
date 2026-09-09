@@ -234,6 +234,9 @@ fn validate_share(share: &ShareDefinition) -> Result<()> {
     for client in &share.allowed_clients {
         validate_client(&share.provider, client)?;
     }
+    if matches!(share.provider, ShareProvider::Nfs) && share.allowed_clients.is_empty() {
+        bail!("NFS shares require at least one explicit client")
+    }
     Ok(())
 }
 
@@ -264,8 +267,13 @@ fn render_samba(shares: &[&ShareDefinition]) -> String {
     shares
         .iter()
         .map(|share| {
+            let allowed_clients = if share.allowed_clients.is_empty() {
+                String::new()
+            } else {
+                format!("  hosts allow = {}\n", share.allowed_clients.join(" "))
+            };
             format!(
-                "[{}]\n  path = {}\n  read only = {}\n  browseable = yes\n",
+                "[{}]\n  path = {}\n  read only = {}\n  browseable = yes\n{allowed_clients}",
                 share.name,
                 share.path.display(),
                 if share.read_only { "yes" } else { "no" }
@@ -497,6 +505,11 @@ mod tests {
         )
         .unwrap();
         assert!(plan.files[0].content.contains("[Family Media]"));
+        assert!(
+            plan.files[0]
+                .content
+                .contains("hosts allow = 192.168.1.0/24")
+        );
         assert!(plan.files[1].content.contains("192.168.1.0/24(rw,sync)"));
     }
 
@@ -517,8 +530,18 @@ mod tests {
         nfs.allowed_clients = vec!["0.0.0.0/0".into()];
         assert!(
             plan(
-                &PrivilegedRequest::ApplyShares { shares: vec![nfs] },
+                &PrivilegedRequest::ApplyShares {
+                    shares: vec![nfs.clone()],
+                },
                 &paths("nfs")
+            )
+            .is_err()
+        );
+        nfs.allowed_clients = vec![];
+        assert!(
+            plan(
+                &PrivilegedRequest::ApplyShares { shares: vec![nfs] },
+                &paths("nfs-without-client")
             )
             .is_err()
         );

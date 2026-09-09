@@ -111,6 +111,9 @@ impl SharesPlugin {
         for client in &share.allowed_clients {
             validate_client(&share.protocol, client)?;
         }
+        if matches!(share.protocol, ShareProtocol::Nfs) && share.allowed_clients.is_empty() {
+            bail!("NFS shares require at least one explicit client")
+        }
         Ok(())
     }
 
@@ -323,6 +326,7 @@ mod tests {
         for client in ["*", "0.0.0.0/0", "::/0"] {
             assert!(validate_client(&ShareProtocol::Nfs, client).is_err());
         }
+        assert!(SharesPlugin::validate(&share(ShareProtocol::Nfs)).is_err());
     }
 
     #[test]
