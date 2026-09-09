@@ -388,7 +388,14 @@ impl PluginManager {
                 state: self.state.clone(),
             })
             .await?;
-        plugin.start().await?;
+        if let Err(start_error) = plugin.start().await {
+            return match plugin.stop().await {
+                Ok(()) => Err(start_error.context("plugin start failed; cleanup completed")),
+                Err(cleanup_error) => Err(start_error.context(format!(
+                    "plugin start failed; cleanup also failed: {cleanup_error:#}"
+                ))),
+            };
+        }
 
         self.plugins
             .write()
@@ -533,6 +540,7 @@ mod tests {
         start_calls: Arc<AtomicUsize>,
         stop_calls: Arc<AtomicUsize>,
         fail_init: bool,
+        fail_start: AtomicBool,
         fail_stop: AtomicBool,
     }
 
@@ -559,6 +567,9 @@ mod tests {
 
         async fn start(&self) -> Result<()> {
             self.start_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_start.load(Ordering::SeqCst) {
+                return Err(anyhow!("test start failure"));
+            }
             Ok(())
         }
 
@@ -589,6 +600,7 @@ mod tests {
             start_calls: Arc::clone(&start_calls),
             stop_calls: Arc::clone(&stop_calls),
             fail_init,
+            fail_start: AtomicBool::new(false),
             fail_stop: AtomicBool::new(false),
         });
         (plugin, init_calls, start_calls, stop_calls)
@@ -665,6 +677,19 @@ mod tests {
         assert!(manager.unregister("test.stop-failure").await.is_err());
         assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
         assert!(manager.get("test.stop-failure").is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_plugin_start_is_compensated_with_stop_and_never_registered() {
+        let state = StateStore::open(":memory:").unwrap();
+        let manager = PluginManager::new(EventBus::new(4), state);
+        let (plugin, _, start_calls, stop_calls) = test_plugin("test.start-failure", false);
+        plugin.fail_start.store(true, Ordering::SeqCst);
+
+        assert!(manager.register(plugin).await.is_err());
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert!(manager.get("test.start-failure").is_none());
     }
 
     #[tokio::test]
