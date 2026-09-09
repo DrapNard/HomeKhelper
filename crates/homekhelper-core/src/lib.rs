@@ -15,6 +15,10 @@ use uuid::Uuid;
 const ACL_NAMESPACE: &str = "policy.acl";
 const AUDIT_NAMESPACE: &str = "audit.records";
 const AUDIT_RETENTION: usize = 10_000;
+const MAX_AUDIT_SUBJECT_CHARS: usize = 128;
+const MAX_AUDIT_RESOURCE_CHARS: usize = 512;
+const MAX_AUDIT_ACTION_CHARS: usize = 128;
+const MAX_AUDIT_REASON_CHARS: usize = 1_024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -115,11 +119,11 @@ impl AuditLog {
         let record = AuditRecord {
             id: Uuid::new_v4().to_string(),
             timestamp_unix: current_unix(),
-            subject: subject.into(),
-            resource: resource.into(),
-            action: action.into(),
+            subject: bounded_audit_text(subject.into(), MAX_AUDIT_SUBJECT_CHARS),
+            resource: bounded_audit_text(resource.into(), MAX_AUDIT_RESOURCE_CHARS),
+            action: bounded_audit_text(action.into(), MAX_AUDIT_ACTION_CHARS),
             allowed,
-            reason: reason.into(),
+            reason: bounded_audit_text(reason.into(), MAX_AUDIT_REASON_CHARS),
         };
         self.state.put(
             AUDIT_NAMESPACE,
@@ -151,6 +155,16 @@ impl AuditLog {
         });
         records.truncate(limit.min(AUDIT_RETENTION));
         Ok(records)
+    }
+}
+
+fn bounded_audit_text(value: String, maximum_chars: usize) -> String {
+    let mut characters = value.chars();
+    let bounded: String = characters.by_ref().take(maximum_chars).collect();
+    if characters.next().is_some() {
+        format!("{bounded}…")
+    } else {
+        bounded
     }
 }
 
@@ -780,5 +794,28 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].subject, "alice");
         assert!(!records[0].allowed);
+    }
+
+    #[test]
+    fn audit_records_bound_untrusted_field_lengths() {
+        let audit = AuditLog::new(StateStore::open(":memory:").unwrap());
+        audit
+            .record(
+                "s".repeat(MAX_AUDIT_SUBJECT_CHARS + 1),
+                "r".repeat(MAX_AUDIT_RESOURCE_CHARS + 1),
+                "a".repeat(MAX_AUDIT_ACTION_CHARS + 1),
+                false,
+                "x".repeat(MAX_AUDIT_REASON_CHARS + 1),
+            )
+            .unwrap();
+        let record = audit.list(1).unwrap().pop().unwrap();
+        assert_eq!(record.subject.chars().count(), MAX_AUDIT_SUBJECT_CHARS + 1);
+        assert_eq!(
+            record.resource.chars().count(),
+            MAX_AUDIT_RESOURCE_CHARS + 1
+        );
+        assert_eq!(record.action.chars().count(), MAX_AUDIT_ACTION_CHARS + 1);
+        assert_eq!(record.reason.chars().count(), MAX_AUDIT_REASON_CHARS + 1);
+        assert!(record.reason.ends_with('…'));
     }
 }
