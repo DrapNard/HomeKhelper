@@ -151,6 +151,8 @@ def main() -> int:
                     or "/api/v1/users/${encodeURIComponent(user.username)}" not in source
                 ):
                     raise RuntimeError("web shell is missing user deletion behavior")
+                if "User disabled" not in source or 'method: \'PATCH\'' not in source:
+                    raise RuntimeError("web shell is missing user enablement behavior")
                 if "function loadOidcProvider" not in source:
                     raise RuntimeError("web shell is missing optional OIDC login behavior")
                 if "function renderApiToken" not in source:
@@ -569,6 +571,17 @@ def main() -> int:
                 ),
                 403,
             )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/users/limiteduser",
+                    {"enabled": False},
+                    csrf,
+                    "PATCH",
+                ),
+                200,
+            )
+            expect_status(lambda: request(limited_opener, "/api/v1/plugins"), 401)
             expect_status(
                 lambda: request(
                     opener,

@@ -345,6 +345,29 @@ function renderServerUsers(users) {
     membership.type = 'button';
     membership.textContent = 'Groups';
     membership.onclick = () => openMembershipEditor(user);
+    const enabled = document.createElement('button');
+    enabled.className = 'link-button';
+    enabled.type = 'button';
+    enabled.textContent = user.enabled ? 'Disable' : 'Enable';
+    enabled.onclick = async () => {
+      if (
+        user.enabled &&
+        !window.confirm(`Disable ${user.username}? This immediately revokes that user's access.`)
+      ) {
+        return;
+      }
+      try {
+        await json(`/api/v1/users/${encodeURIComponent(user.username)}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: !user.enabled }),
+        });
+        renderServerUsers(await json('/api/v1/users'));
+        toast(user.enabled ? 'User disabled' : 'User enabled');
+      } catch (error) {
+        toast(errorMessage(error, 'The user could not be updated.'));
+      }
+    };
     const remove = document.createElement('button');
     remove.className = 'link-button';
     remove.type = 'button';
@@ -362,7 +385,7 @@ function renderServerUsers(users) {
         toast(errorMessage(error, 'The user could not be deleted.'));
       }
     };
-    row.append(name, status, membership, remove);
+    row.append(name, status, membership, enabled, remove);
     root.append(row);
   }
 }
