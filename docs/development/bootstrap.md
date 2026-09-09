@@ -88,6 +88,13 @@ make generation SIGNING_KEY=/path/to/ed25519-private-key
 builder assembles a fresh generation directory from the release daemon and web assets before it is
 signed; an existing non-empty output directory is rejected. The resulting artifact is signed and
 can be installed only with the matching trusted public key.
+
+An artifact received from a CI or remote builder can be checked without installation:
+
+```bash
+cargo run -p corec -- verify dist --trusted-public-key /path/to/ed25519-public-key
+```
+
 Compilation, migration planning, SnapshotFS activation, and health-gated rollback remain staged
 work.
 

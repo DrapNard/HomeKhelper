@@ -32,6 +32,12 @@ enum Command {
     Inspect {
         generation: PathBuf,
     },
+    /// Verify signatures, payload digests, and target compatibility without installing anything.
+    Verify {
+        generation: PathBuf,
+        #[arg(long)]
+        trusted_public_key: PathBuf,
+    },
     Install {
         generation: PathBuf,
         #[arg(long, default_value = "/var/lib/homekhelper/generations")]
@@ -300,6 +306,14 @@ fn verify_platform_compatibility(manifest: &GenerationManifest) -> Result<()> {
     Ok(())
 }
 
+/// Validate a received artifact before it reaches the generation root. This has no filesystem
+/// mutation beyond reads, so CI and remote builders can use the same acceptance rule as install.
+fn verify_artifact(generation: &Path, trusted: &VerifyingKey) -> Result<Uuid> {
+    let manifest = verify_generation(generation, trusted)?;
+    verify_platform_compatibility(&manifest)?;
+    Ok(manifest.unsigned.id)
+}
+
 fn trusted_key_path(root: &Path) -> PathBuf {
     root.join(TRUSTED_PUBLIC_KEY_FILE)
 }
@@ -454,6 +468,13 @@ fn main() -> Result<()> {
             println!("created signed generation {id}")
         }
         Command::Inspect { generation } => println!("{}", fs::read_to_string(generation)?),
+        Command::Verify {
+            generation,
+            trusted_public_key,
+        } => {
+            let id = verify_artifact(&generation, &verifying_key(&trusted_public_key)?)?;
+            println!("verified {id}");
+        }
         Command::Install {
             generation,
             root,
@@ -583,6 +604,18 @@ mod tests {
         build(&root, &key()).unwrap();
         let other = SigningKey::from_bytes(&[8; 32]);
         assert!(verify_generation(&root, &other.verifying_key()).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn artifact_verification_is_read_only_and_detects_tampering() {
+        let root = temp_dir("verify-artifact");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("payload"), b"payload").unwrap();
+        let id = build(&root, &key()).unwrap();
+        assert_eq!(verify_artifact(&root, &key().verifying_key()).unwrap(), id);
+        fs::write(root.join("payload"), b"tampered").unwrap();
+        assert!(verify_artifact(&root, &key().verifying_key()).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
