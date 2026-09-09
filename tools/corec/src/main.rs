@@ -252,6 +252,13 @@ fn payload_hashes(root: &Path) -> Result<BTreeMap<String, String>> {
     Ok(entries)
 }
 
+fn require_payloads(payloads: &BTreeMap<String, String>) -> Result<()> {
+    if payloads.is_empty() {
+        bail!("a generation must contain at least one payload file")
+    }
+    Ok(())
+}
+
 fn signed_bytes(unsigned: &UnsignedGenerationManifest) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(unsigned)?)
 }
@@ -271,6 +278,7 @@ fn verify_generation(dir: &Path, trusted: &VerifyingKey) -> Result<GenerationMan
         .verify(&signed_bytes(&manifest.unsigned)?, &signature)
         .context("generation signature verification failed")?;
     let actual = payload_hashes(dir)?;
+    require_payloads(&actual)?;
     if actual != manifest.unsigned.payload_sha256 {
         bail!("generation payload hashes do not match the signed manifest")
     }
@@ -376,6 +384,8 @@ fn install_generation(root: &Path, generation: &Path, trusted: &VerifyingKey) ->
 
 fn build(output: &Path, key: &SigningKey) -> Result<Uuid> {
     fs::create_dir_all(output)?;
+    let payload_sha256 = payload_hashes(output)?;
+    require_payloads(&payload_sha256)?;
     let unsigned = UnsignedGenerationManifest {
         id: Uuid::new_v4(),
         format_version: GENERATION_FORMAT_VERSION,
@@ -383,7 +393,7 @@ fn build(output: &Path, key: &SigningKey) -> Result<Uuid> {
         target_os: std::env::consts::OS.into(),
         target_arch: std::env::consts::ARCH.into(),
         source_digest: source_digest()?,
-        payload_sha256: payload_hashes(output)?,
+        payload_sha256,
         signing_public_key: hex(key.verifying_key().as_bytes()),
     };
     let signature = key.sign(&signed_bytes(&unsigned)?);
@@ -489,9 +499,26 @@ mod tests {
     }
 
     #[test]
+    fn empty_generation_cannot_be_built_or_verified() {
+        let root = temp_dir("empty");
+        fs::create_dir_all(&root).unwrap();
+        assert!(build(&root, &key()).is_err());
+
+        fs::write(root.join("payload"), b"payload").unwrap();
+        build(&root, &key()).unwrap();
+        rewrite_manifest(&root, &key(), |generation| {
+            generation.unsigned.payload_sha256.clear();
+        });
+        fs::remove_file(root.join("payload")).unwrap();
+        assert!(verify_generation(&root, &key().verifying_key()).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn signed_generation_rejects_an_untrusted_signer() {
         let root = temp_dir("untrusted");
         fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("payload"), b"payload").unwrap();
         build(&root, &key()).unwrap();
         let other = SigningKey::from_bytes(&[8; 32]);
         assert!(verify_generation(&root, &other.verifying_key()).is_err());

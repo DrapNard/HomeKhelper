@@ -81,11 +81,12 @@ cargo run -p homectl -- policy plugins plugin.view
 ## Build a generation manifest
 
 ```bash
-cargo run -p corec -- build --signing-key /path/to/ed25519-private-key
+cargo run -p corec -- build --output /path/to/staged-generation --signing-key /path/to/ed25519-private-key
 ```
 
 `corec` requires an explicit 32-byte raw or 64-character hexadecimal Ed25519 private key. The
-resulting artifact is signed and can be installed only with the matching trusted public key.
+staged directory must contain the generation payload before it is signed; empty artifacts are
+rejected. The resulting artifact is signed and can be installed only with the matching trusted public key.
 Compilation, migration planning, SnapshotFS activation, and health-gated rollback remain staged
 work.
 
