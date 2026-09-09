@@ -10,7 +10,7 @@ use jsonwebtoken::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,6 +22,7 @@ const MAX_PENDING_AUTHORIZATIONS: usize = 1024;
 const OIDC_DISCOVERY_SUFFIX: &str = "/.well-known/openid-configuration";
 const OIDC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OIDC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OIDC_GROUPS: usize = 128;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OidcProviderConfig {
@@ -488,11 +489,16 @@ impl OidcService {
         if claims.subject.trim().is_empty() || claims.subject.len() > 255 {
             bail!("OIDC subject is invalid")
         }
+        if claims.groups.len() > MAX_OIDC_GROUPS {
+            bail!("OIDC token has too many groups")
+        }
         let groups = claims
             .groups
             .into_iter()
             .map(|group| external_group(&provider.id, &group))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<BTreeSet<_>>>()?
+            .into_iter()
+            .collect();
         Ok(ExternalIdentity {
             issuer: provider.issuer.clone(),
             subject: claims.subject,
@@ -1120,6 +1126,39 @@ mod tests {
         .unwrap();
         assert_eq!(identity.groups, vec!["oidc:authentik:family"]);
         assert!(!identity.groups.iter().any(|group| group.contains("admin")));
+    }
+
+    #[test]
+    fn identity_mapping_bounds_and_deduplicates_provider_groups() {
+        let duplicate_groups = vec!["family".into(), "family".into(), "media".into()];
+        let identity = OidcService::map_identity(
+            &provider(),
+            OidcClaims {
+                subject: "user-123".into(),
+                display_name: None,
+                email: None,
+                groups: duplicate_groups,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            identity.groups,
+            vec!["oidc:authentik:family", "oidc:authentik:media"]
+        );
+        assert!(
+            OidcService::map_identity(
+                &provider(),
+                OidcClaims {
+                    subject: "user-123".into(),
+                    display_name: None,
+                    email: None,
+                    groups: (0..=MAX_OIDC_GROUPS)
+                        .map(|index| format!("group-{index}"))
+                        .collect(),
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]
