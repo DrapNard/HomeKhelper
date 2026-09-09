@@ -141,6 +141,11 @@ def main() -> int:
                 source = response.read().decode()
                 if "function renderAclRules" not in source:
                     raise RuntimeError("web shell is missing ACL management behavior")
+                if (
+                    "Group deleted" not in source
+                    or "/api/v1/groups/${encodeURIComponent(group.name)}" not in source
+                ):
+                    raise RuntimeError("web shell is missing group deletion behavior")
                 if "function loadOidcProvider" not in source:
                     raise RuntimeError("web shell is missing optional OIDC login behavior")
                 if "function renderApiToken" not in source:

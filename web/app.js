@@ -415,7 +415,25 @@ function renderServerGroups(groups) {
     name.textContent = group.display_name;
     const id = document.createElement('strong');
     id.textContent = group.name;
-    row.append(name, id);
+    const remove = document.createElement('button');
+    remove.className = 'link-button';
+    remove.type = 'button';
+    remove.textContent = 'Delete';
+    remove.onclick = async () => {
+      const confirmed = window.confirm(
+        `Delete ${group.display_name}? This also removes the group from every user.`,
+      );
+      if (!confirmed) return;
+      try {
+        await json(`/api/v1/groups/${encodeURIComponent(group.name)}`, { method: 'DELETE' });
+        renderServerGroups(await json('/api/v1/groups'));
+        renderServerUsers(await json('/api/v1/users'));
+        toast('Group deleted');
+      } catch (error) {
+        toast(errorMessage(error, 'The group could not be deleted.'));
+      }
+    };
+    row.append(name, id, remove);
     root.append(row);
   }
 }
