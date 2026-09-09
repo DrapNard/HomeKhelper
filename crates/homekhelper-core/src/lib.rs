@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use homekhelper_auth::{AuthService, Subject};
 use homekhelper_events::{Event, EventBus};
@@ -404,6 +404,31 @@ impl PluginManager {
         Ok(())
     }
 
+    /// Stop and remove a plugin. A failed stop leaves it registered so callers never believe a
+    /// still-running plugin has been disabled. Plugin code is called outside the registry lock.
+    pub async fn unregister(&self, id: &str) -> Result<()> {
+        let plugin = self
+            .get(id)
+            .with_context(|| format!("plugin {id} is not registered"))?;
+        let metadata = plugin.metadata();
+        plugin.stop().await?;
+        let removed = self
+            .plugins
+            .write()
+            .expect("plugin lock poisoned")
+            .remove(id)
+            .context("plugin disappeared while it was stopping")?;
+        if !Arc::ptr_eq(&plugin, &removed) {
+            return Err(anyhow!("plugin {id} changed while it was stopping"));
+        }
+        self.events.publish(Event::new(
+            "plugin.stopped",
+            "core",
+            serde_json::to_value(metadata)?,
+        ));
+        Ok(())
+    }
+
     pub fn get(&self, id: &str) -> Option<Arc<dyn Plugin>> {
         self.plugins
             .read()
@@ -499,14 +524,16 @@ mod tests {
     use super::*;
     use std::sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     struct TestPlugin {
         id: String,
         init_calls: Arc<AtomicUsize>,
         start_calls: Arc<AtomicUsize>,
+        stop_calls: Arc<AtomicUsize>,
         fail_init: bool,
+        fail_stop: AtomicBool,
     }
 
     #[async_trait]
@@ -534,21 +561,37 @@ mod tests {
             self.start_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+
+        async fn stop(&self) -> Result<()> {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_stop.load(Ordering::SeqCst) {
+                return Err(anyhow!("test stop failure"));
+            }
+            Ok(())
+        }
     }
 
     fn test_plugin(
         id: &str,
         fail_init: bool,
-    ) -> (Arc<TestPlugin>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    ) -> (
+        Arc<TestPlugin>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
         let init_calls = Arc::new(AtomicUsize::new(0));
         let start_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
         let plugin = Arc::new(TestPlugin {
             id: id.into(),
             init_calls: Arc::clone(&init_calls),
             start_calls: Arc::clone(&start_calls),
+            stop_calls: Arc::clone(&stop_calls),
             fail_init,
+            fail_stop: AtomicBool::new(false),
         });
-        (plugin, init_calls, start_calls)
+        (plugin, init_calls, start_calls, stop_calls)
     }
 
     #[tokio::test]
@@ -557,7 +600,7 @@ mod tests {
         let events = EventBus::new(4);
         let mut receiver = events.subscribe();
         let manager = PluginManager::new(events, state.clone());
-        let (plugin, init_calls, start_calls) = test_plugin("test.lifecycle", false);
+        let (plugin, init_calls, start_calls, _) = test_plugin("test.lifecycle", false);
 
         manager.register(plugin).await.unwrap();
 
@@ -580,18 +623,48 @@ mod tests {
     async fn duplicate_and_failed_plugins_are_not_registered() {
         let state = StateStore::open(":memory:").unwrap();
         let manager = PluginManager::new(EventBus::new(4), state);
-        let (first, _, _) = test_plugin("test.duplicate", false);
+        let (first, _, _, _) = test_plugin("test.duplicate", false);
         manager.register(first).await.unwrap();
-        let (duplicate, duplicate_init, duplicate_start) = test_plugin("test.duplicate", false);
+        let (duplicate, duplicate_init, duplicate_start, _) = test_plugin("test.duplicate", false);
         assert!(manager.register(duplicate).await.is_err());
         assert_eq!(duplicate_init.load(Ordering::SeqCst), 0);
         assert_eq!(duplicate_start.load(Ordering::SeqCst), 0);
 
-        let (failed, failed_init, failed_start) = test_plugin("test.failed", true);
+        let (failed, failed_init, failed_start, _) = test_plugin("test.failed", true);
         assert!(manager.register(failed).await.is_err());
         assert_eq!(failed_init.load(Ordering::SeqCst), 1);
         assert_eq!(failed_start.load(Ordering::SeqCst), 0);
         assert!(manager.get("test.failed").is_none());
+    }
+
+    #[tokio::test]
+    async fn plugin_unregistration_stops_before_removing_and_publishes_an_event() {
+        let state = StateStore::open(":memory:").unwrap();
+        let events = EventBus::new(4);
+        let mut receiver = events.subscribe();
+        let manager = PluginManager::new(events, state);
+        let (plugin, _, _, stop_calls) = test_plugin("test.stop", false);
+        manager.register(plugin).await.unwrap();
+        let _ = receiver.recv().await.unwrap();
+
+        manager.unregister("test.stop").await.unwrap();
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert!(manager.get("test.stop").is_none());
+        let event = receiver.recv().await.unwrap();
+        assert_eq!(event.topic, "plugin.stopped");
+        assert_eq!(event.payload["id"], "test.stop");
+    }
+
+    #[tokio::test]
+    async fn failed_plugin_stop_keeps_the_plugin_registered() {
+        let state = StateStore::open(":memory:").unwrap();
+        let manager = PluginManager::new(EventBus::new(4), state);
+        let (plugin, _, _, stop_calls) = test_plugin("test.stop-failure", false);
+        plugin.fail_stop.store(true, Ordering::SeqCst);
+        manager.register(plugin).await.unwrap();
+        assert!(manager.unregister("test.stop-failure").await.is_err());
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert!(manager.get("test.stop-failure").is_some());
     }
 
     #[tokio::test]
