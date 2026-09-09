@@ -105,10 +105,11 @@ HomeKhelper is in **early bootstrap / pre-alpha**. The repository already contai
 The current build is **not production-ready**. It has persistent local users/groups/sessions,
 central ACL evaluation, cookie/CSRF browser sessions, optional OIDC authorization-code login with
 PKCE and signed ID-token verification, direct macOS Keychain access, signed generation
-verification, basic native/WASM runtime foundations, and managed share definitions. It still lacks
-production integration validation against real OIDC providers, an integrated native/WASM plugin
-lifecycle, a deployed privileged share-application helper, real SMB/NFS/WebDAV providers, and
-generation snapshot/restart health gates. Development bootstrap authentication is disabled by
-default and must not be enabled on an exposed server.
+verification, basic native/WASM runtime foundations, managed share definitions, and a restricted
+daemon-to-helper Unix-socket transport for Linux share application. It still lacks production
+integration validation against real OIDC providers, an integrated native/WASM plugin lifecycle,
+real SMB/NFS/WebDAV provider deployments, and generation snapshot/restart health gates.
+Development bootstrap authentication is disabled by default and must not be enabled on an exposed
+server.
 
 APIs and package formats may change before the first stable release.

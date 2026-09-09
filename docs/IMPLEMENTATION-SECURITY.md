@@ -11,6 +11,10 @@ The current backends are pre-alpha foundations.
   coverage against real providers before production use.
 - Btrfs snapshots are real read-only subvolume snapshots under a managed snapshot directory.
 - APFS currently supports safe local snapshot creation only. Delete/rollback are intentionally not claimed yet.
+- Linux share application has a separate root helper with a bounded typed Unix-socket protocol,
+  managed-root confinement, provider configuration validation, and rollback. Its systemd template
+  is not enabled by default, and real Samba/NFS/WebDAV deployments still require dedicated
+  integration coverage; WebDAV sidecar management is intentionally unavailable until installed.
 - `corec` generations verify a trusted Ed25519 signer, every payload hash, and the target OS/architecture before staged installation. Activation and rollback use durable atomic pointer files. Health-gated activation and SnapshotFS integration are still required before production use.
 
 These implementations must not be described as production hardened until integration tests run on real Linux/Btrfs/TPM2 and macOS/APFS/Keychain hosts.
