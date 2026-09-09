@@ -40,15 +40,31 @@ pub struct NativePluginDescriptorV1 {
     pub id: NativeAbiString,
     pub name: NativeAbiString,
     pub version: NativeAbiString,
+    pub lifecycle: NativePluginLifecycleV1,
 }
 
 pub type NativePluginDescriptorV1Fn = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
+/// Lifecycle callbacks return zero on success and a plugin-defined nonzero status on failure.
+/// They take no Rust values across the ABI; richer versioned request/response tables are added
+/// separately rather than smuggling ownership through a lifecycle callback.
+pub type NativePluginLifecycleV1Fn = unsafe extern "C" fn() -> i32;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Version-one lifecycle table for a trusted native plugin. All callbacks are mandatory so a
+/// loaded plugin can always be initialized, started, and stopped in a known order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginLifecycleV1 {
+    pub init: Option<NativePluginLifecycleV1Fn>,
+    pub start: Option<NativePluginLifecycleV1Fn>,
+    pub stop: Option<NativePluginLifecycleV1Fn>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ValidatedNativePluginDescriptor {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub lifecycle: NativePluginLifecycleV1,
 }
 
 /// Validate a descriptor returned by a trusted native plugin.
@@ -75,6 +91,14 @@ pub unsafe fn validate_native_plugin_descriptor_v1(
     if descriptor.struct_size != std::mem::size_of::<NativePluginDescriptorV1>() as u32 {
         return Err(anyhow!("native plugin descriptor has an incompatible size"));
     }
+    if descriptor.lifecycle.init.is_none()
+        || descriptor.lifecycle.start.is_none()
+        || descriptor.lifecycle.stop.is_none()
+    {
+        return Err(anyhow!(
+            "native plugin descriptor has an incomplete lifecycle table"
+        ));
+    }
     let id = unsafe { decode_native_abi_string(descriptor.id) }?;
     if !id
         .bytes()
@@ -87,6 +111,7 @@ pub unsafe fn validate_native_plugin_descriptor_v1(
         id,
         name: unsafe { decode_native_abi_string(descriptor.name) }?,
         version: unsafe { decode_native_abi_string(descriptor.version) }?,
+        lifecycle: descriptor.lifecycle,
     })
 }
 
@@ -244,6 +269,10 @@ pub trait Plugin: Send + Sync {
 mod tests {
     use super::*;
 
+    unsafe extern "C" fn lifecycle_success() -> i32 {
+        0
+    }
+
     fn descriptor() -> NativePluginDescriptorV1 {
         NativePluginDescriptorV1 {
             abi_version: NATIVE_PLUGIN_ABI_V1,
@@ -251,6 +280,11 @@ mod tests {
             id: NativeAbiString::from_static("storage.zfs"),
             name: NativeAbiString::from_static("ZFS Storage"),
             version: NativeAbiString::from_static("1.0.0"),
+            lifecycle: NativePluginLifecycleV1 {
+                init: Some(lifecycle_success),
+                start: Some(lifecycle_success),
+                stop: Some(lifecycle_success),
+            },
         }
     }
 
@@ -282,5 +316,12 @@ mod tests {
             len: MAX_NATIVE_ABI_STRING_BYTES + 1,
         };
         assert!(unsafe { validate_native_plugin_descriptor_v1(&oversized) }.is_err());
+    }
+
+    #[test]
+    fn native_descriptor_requires_a_complete_lifecycle_table() {
+        let mut descriptor = descriptor();
+        descriptor.lifecycle.stop = None;
+        assert!(unsafe { validate_native_plugin_descriptor_v1(&descriptor) }.is_err());
     }
 }
