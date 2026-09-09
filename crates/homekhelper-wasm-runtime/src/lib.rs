@@ -94,6 +94,11 @@ impl WasmPlugin {
         {
             bail!("WASM plugin id is not portable")
         }
+        let name = name.into();
+        let version = version.into();
+        if name.is_empty() || name.len() > 128 || version.is_empty() || version.len() > 64 {
+            bail!("WASM plugin name or version is invalid")
+        }
         let export = export.into();
         if export.is_empty() || export.len() > 128 {
             bail!("WASM plugin export is invalid")
@@ -105,8 +110,8 @@ impl WasmPlugin {
         Ok(Self {
             metadata: PluginMetadata {
                 id,
-                name: name.into(),
-                version: version.into(),
+                name,
+                version,
                 tier: PluginTier::Wasm,
                 platforms: vec!["linux".into(), "macos".into()],
             },
@@ -370,6 +375,35 @@ mod tests {
                 .invoke("other", serde_json::Value::Null)
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn plugin_adapter_rejects_unbounded_display_metadata() {
+        let module = wasm("(module (func (export \"run\")))");
+        assert!(
+            WasmPlugin::new(
+                "example.wasm",
+                "n".repeat(129),
+                "1.0.0",
+                module.clone(),
+                "run",
+                WasmCapabilities::default(),
+                WasmLimits::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            WasmPlugin::new(
+                "example.wasm",
+                "Example",
+                "v".repeat(65),
+                module,
+                "run",
+                WasmCapabilities::default(),
+                WasmLimits::default(),
+            )
+            .is_err()
         );
     }
 }
