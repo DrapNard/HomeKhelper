@@ -16,6 +16,9 @@ const GROUPS_NAMESPACE: &str = "auth.groups";
 const SESSIONS_NAMESPACE: &str = "auth.sessions";
 const EXTERNAL_IDENTITIES_NAMESPACE: &str = "auth.external-identities";
 const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// A home server should never accumulate an unbounded session table. This remains generous for
+/// browser and API clients while keeping a password/OIDC login from growing SQLite indefinitely.
+const MAX_ACTIVE_SESSIONS: usize = 4_096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Subject {
@@ -428,6 +431,7 @@ impl AuthService {
     }
 
     fn issue_session(&self, user: &UserRecord) -> Result<Session> {
+        self.prune_sessions(now_unix()?)?;
         let mut bytes = [0u8; 32];
         random_fill(&mut bytes)
             .map_err(|error| anyhow::anyhow!("could not generate session token: {error}"))?;
@@ -449,6 +453,29 @@ impl AuthService {
             subject: user.subject(),
             expires_at_unix,
         })
+    }
+
+    /// Remove expired sessions and, only when needed, evict the oldest active sessions before
+    /// issuing a new one. This is deliberately login-driven rather than a permanent timer.
+    fn prune_sessions(&self, now: u64) -> Result<()> {
+        let mut active = Vec::new();
+        for (key, value) in self.state.list(SESSIONS_NAMESPACE)? {
+            let session: StoredSession =
+                serde_json::from_str(&value).context("stored session is invalid")?;
+            if session.expires_at_unix <= now {
+                self.state.delete(SESSIONS_NAMESPACE, &key)?;
+            } else {
+                active.push((session.expires_at_unix, key));
+            }
+        }
+        let evictions = active.len().saturating_sub(MAX_ACTIVE_SESSIONS - 1);
+        if evictions > 0 {
+            active.sort_unstable();
+            for (_, key) in active.into_iter().take(evictions) {
+                self.state.delete(SESSIONS_NAMESPACE, &key)?;
+            }
+        }
+        Ok(())
     }
 
     fn load_session(&self, token: &str) -> Result<StoredSession> {
@@ -700,6 +727,47 @@ mod tests {
                 .iter()
                 .any(|(_, value)| value.contains(&session.token))
         );
+    }
+
+    #[test]
+    fn issuing_a_session_purges_expired_records_and_bounds_active_sessions() {
+        let state = StateStore::open(":memory:").unwrap();
+        let auth = AuthService::new(state.clone());
+        let administrator = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        state
+            .put(
+                SESSIONS_NAMESPACE,
+                "expired",
+                &serde_json::to_string(&StoredSession {
+                    user_id: administrator.id,
+                    expires_at_unix: now_unix().unwrap().saturating_sub(1),
+                    csrf_token: "expired".into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        for index in 0..MAX_ACTIVE_SESSIONS {
+            state
+                .put(
+                    SESSIONS_NAMESPACE,
+                    &format!("active-{index:05}"),
+                    &serde_json::to_string(&StoredSession {
+                        user_id: administrator.id,
+                        expires_at_unix: now_unix().unwrap()
+                            + SESSION_LIFETIME.as_secs()
+                            + index as u64,
+                        csrf_token: format!("csrf-{index}"),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        auth.issue_session(&administrator).unwrap();
+        let sessions = state.list(SESSIONS_NAMESPACE).unwrap();
+        assert_eq!(sessions.len(), MAX_ACTIVE_SESSIONS);
+        assert!(!sessions.iter().any(|(key, _)| key == "expired"));
     }
 
     #[test]
