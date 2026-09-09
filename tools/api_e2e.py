@@ -18,11 +18,25 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "homekhelperd"
-BASE_URL = "http://127.0.0.1:9080"
+BASE_URL = ""
+SERVER_PORT = 0
+
+
+def reserve_loopback_port() -> int:
+    """Return a currently free loopback port for this short-lived test daemon.
+
+    The socket cannot remain bound while the daemon starts, so this does not eliminate the
+    operating-system-level allocation race. It does prevent the suite from competing with a
+    developer's normal HomeKhelper instance on the production default port, however.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
 
 
 def request(
@@ -45,9 +59,15 @@ def request(
     )
 
 
-def wait_for_health() -> None:
+def wait_for_health(process: subprocess.Popen[bytes], stderr) -> None:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
+        exit_code = process.poll()
+        if exit_code is not None:
+            stderr.seek(0)
+            details = stderr.read().decode("utf-8", errors="replace").strip()
+            suffix = f": {details}" if details else ""
+            raise RuntimeError(f"daemon exited during startup with status {exit_code}{suffix}")
         try:
             with urllib.request.urlopen(f"{BASE_URL}/api/v1/health", timeout=0.2) as response:
                 if response.status == 200:
@@ -55,6 +75,36 @@ def wait_for_health() -> None:
         except urllib.error.URLError:
             time.sleep(0.02)
     raise RuntimeError("daemon did not become healthy")
+
+
+@contextmanager
+def isolated_daemon(state_dir: str):
+    """Start the daemon and always require a clean SIGTERM shutdown."""
+    with tempfile.TemporaryFile() as stderr:
+        process = subprocess.Popen(
+            [str(BINARY)],
+            cwd=state_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+            env={
+                **os.environ,
+                "HOMEKHELPER_LISTEN": f"127.0.0.1:{SERVER_PORT}",
+                "RUST_BACKTRACE": "0",
+            },
+        )
+        try:
+            yield process, stderr
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGTERM)
+                try:
+                    exit_code = process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+                    raise RuntimeError("daemon did not stop cleanly after SIGTERM")
+                if exit_code != 0:
+                    raise RuntimeError(f"daemon did not exit cleanly after SIGTERM: {exit_code}")
 
 
 def expect_status(callback, expected: int) -> None:
@@ -73,7 +123,7 @@ def expect_authenticated_websocket(cookies: http.cookiejar.CookieJar) -> None:
         raise RuntimeError("browser login did not store a session cookie")
     request_bytes = (
         "GET /api/v1/events HTTP/1.1\r\n"
-        "Host: 127.0.0.1:9080\r\n"
+        f"Host: 127.0.0.1:{SERVER_PORT}\r\n"
         "Connection: Upgrade\r\n"
         "Upgrade: websocket\r\n"
         "Sec-WebSocket-Version: 13\r\n"
@@ -81,7 +131,7 @@ def expect_authenticated_websocket(cookies: http.cookiejar.CookieJar) -> None:
         f"Cookie: {cookie}\r\n"
         "\r\n"
     ).encode()
-    with socket.create_connection(("127.0.0.1", 9080), timeout=2) as connection:
+    with socket.create_connection(("127.0.0.1", SERVER_PORT), timeout=2) as connection:
         connection.sendall(request_bytes)
         response = connection.recv(4096).decode("iso-8859-1")
     if not response.startswith("HTTP/1.1 101 "):
@@ -89,18 +139,14 @@ def expect_authenticated_websocket(cookies: http.cookiejar.CookieJar) -> None:
 
 
 def main() -> int:
+    global BASE_URL, SERVER_PORT
     if not BINARY.exists():
         raise SystemExit(f"missing daemon binary: {BINARY}")
+    SERVER_PORT = reserve_loopback_port()
+    BASE_URL = f"http://127.0.0.1:{SERVER_PORT}"
     with tempfile.TemporaryDirectory(prefix="homekhelper-api-e2e-") as state_dir:
-        process = subprocess.Popen(
-            [str(BINARY)],
-            cwd=state_dir,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env={**os.environ, "RUST_BACKTRACE": "0"},
-        )
-        try:
-            wait_for_health()
+        with isolated_daemon(state_dir) as (process, stderr):
+            wait_for_health(process, stderr)
             if os.name == "posix":
                 database_path = Path(state_dir) / "homekhelper.db"
                 database_mode = stat.S_IMODE(database_path.stat().st_mode)
@@ -645,17 +691,6 @@ def main() -> int:
                 "logout, user safety, throttle, and audit log"
             )
             return 0
-        finally:
-            if process.poll() is None:
-                process.send_signal(signal.SIGTERM)
-                try:
-                    exit_code = process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=2)
-                    raise RuntimeError("daemon did not stop cleanly after SIGTERM")
-                if exit_code != 0:
-                    raise RuntimeError(f"daemon did not exit cleanly after SIGTERM: {exit_code}")
 
 
 if __name__ == "__main__":
