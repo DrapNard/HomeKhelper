@@ -15,6 +15,13 @@ The built-in identity layer should support:
 -   WebAuthn/passkeys when implemented;
 -   recovery mechanisms.
 
+### Current API token behavior
+
+Automation tokens are opaque 256-bit values, returned only once at creation. Their SHA-256 digests
+are stored in a bounded token namespace separate from browser sessions; a browser cookie is never
+accepted as a `Bearer` credential. Disabling an account, deleting it, or changing its password
+revokes both its browser sessions and API tokens.
+
 ## External SSO
 
 HomeKhelper should support standards-based identity providers, with OIDC

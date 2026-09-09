@@ -335,8 +335,8 @@ fn subject_from_headers(
             .ok_or_else(|| {
                 ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "Bearer authentication required")
             })?;
-        return auth.authenticate_session(token).map_err(|_| {
-            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+        return auth.authenticate_api_token(token).map_err(|_| {
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired API token")
         });
     }
     let cookie = browser_session_cookie(headers)?;
@@ -1033,14 +1033,14 @@ async fn revoke_current_api_token(State(state): State<ApiState>, headers: Header
         return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "Bearer authentication required")
             .into_response();
     };
-    let subject = match state.core.auth.authenticate_session(token) {
+    let subject = match state.core.auth.authenticate_api_token(token) {
         Ok(subject) => subject,
         Err(_) => {
             return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
                 .into_response();
         }
     };
-    match state.core.auth.revoke_session(token) {
+    match state.core.auth.revoke_api_token(token) {
         Ok(()) => {
             let _ = state.core.audit.record(
                 &subject.username,

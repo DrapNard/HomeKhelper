@@ -14,11 +14,16 @@ use uuid::Uuid;
 const USERS_NAMESPACE: &str = "auth.users";
 const GROUPS_NAMESPACE: &str = "auth.groups";
 const SESSIONS_NAMESPACE: &str = "auth.sessions";
+const API_TOKENS_NAMESPACE: &str = "auth.api-tokens";
 const EXTERNAL_IDENTITIES_NAMESPACE: &str = "auth.external-identities";
 const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A home server should never accumulate an unbounded session table. This remains generous for
 /// browser and API clients while keeping a password/OIDC login from growing SQLite indefinitely.
 const MAX_ACTIVE_SESSIONS: usize = 4_096;
+/// Automation credentials are separate from browser sessions so an HttpOnly browser cookie
+/// cannot accidentally become a bearer credential. Issuance, rather than a timer, bounds this
+/// namespace to keep the embedded state store small at idle.
+const MAX_ACTIVE_API_TOKENS: usize = 1_024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Subject {
@@ -94,6 +99,12 @@ struct StoredSession {
     csrf_token: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredApiToken {
+    user_id: Uuid,
+    expires_at_unix: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct StoredExternalIdentity {
     user_id: Uuid,
@@ -103,6 +114,15 @@ struct StoredExternalIdentity {
 pub struct Session {
     pub token: String,
     pub csrf_token: String,
+    pub subject: Subject,
+    pub expires_at_unix: u64,
+}
+
+/// An opaque automation credential. The raw value is available only to the issuer; SQLite holds
+/// its SHA-256 digest and never the bearer value itself.
+#[derive(Clone, Debug)]
+pub struct ApiToken {
+    pub token: String,
     pub subject: Subject,
     pub expires_at_unix: u64,
 }
@@ -380,15 +400,45 @@ impl AuthService {
         Ok(user.subject())
     }
 
-    /// Issue an opaque bearer credential for a non-browser client. It uses the same hashed,
-    /// bounded and revocable session store as local logins, but callers must never place it in a
-    /// browser cookie or expose it to JavaScript.
-    pub fn issue_api_token(&self, user_id: Uuid) -> Result<Session> {
+    /// Issue an opaque bearer credential for a non-browser client. It intentionally has a
+    /// distinct store from browser sessions, so presenting a browser cookie as a Bearer token is
+    /// never accepted.
+    pub fn issue_api_token(&self, user_id: Uuid) -> Result<ApiToken> {
         let user = self.load_user_by_id(user_id)?;
         if !user.enabled {
             bail!("user is disabled")
         }
-        self.issue_session(&user)
+        self.prune_api_tokens(now_unix()?)?;
+        let token = random_token()?;
+        let expires_at_unix = now_unix()? + SESSION_LIFETIME.as_secs();
+        let encoded = serde_json::to_string(&StoredApiToken {
+            user_id: user.id,
+            expires_at_unix,
+        })?;
+        self.state
+            .put(API_TOKENS_NAMESPACE, &token_hash(&token)?, &encoded)?;
+        Ok(ApiToken {
+            token,
+            subject: user.subject(),
+            expires_at_unix,
+        })
+    }
+
+    pub fn authenticate_api_token(&self, token: &str) -> Result<Subject> {
+        let token = self.load_api_token(token)?;
+        let user = self.load_user_by_id(token.user_id)?;
+        if !user.enabled {
+            bail!("user is disabled")
+        }
+        Ok(user.subject())
+    }
+
+    pub fn revoke_api_token(&self, token: &str) -> Result<()> {
+        let key = token_hash(token)?;
+        if self.state.get(API_TOKENS_NAMESPACE, &key)?.is_none() {
+            bail!("invalid or expired API token")
+        }
+        self.state.delete(API_TOKENS_NAMESPACE, &key)
     }
 
     pub fn authenticate_browser_session(&self, token: &str, csrf_token: &str) -> Result<Subject> {
@@ -420,6 +470,13 @@ impl AuthService {
                 self.state.delete(SESSIONS_NAMESPACE, &key)?;
             }
         }
+        for (key, value) in self.state.list(API_TOKENS_NAMESPACE)? {
+            let token: StoredApiToken =
+                serde_json::from_str(&value).context("stored API token is invalid")?;
+            if token.user_id == user_id {
+                self.state.delete(API_TOKENS_NAMESPACE, &key)?;
+            }
+        }
         Ok(())
     }
 
@@ -443,10 +500,8 @@ impl AuthService {
 
     fn issue_session(&self, user: &UserRecord) -> Result<Session> {
         self.prune_sessions(now_unix()?)?;
+        let token = random_token()?;
         let mut bytes = [0u8; 32];
-        random_fill(&mut bytes)
-            .map_err(|error| anyhow::anyhow!("could not generate session token: {error}"))?;
-        let token = hex(&bytes);
         random_fill(&mut bytes)
             .map_err(|error| anyhow::anyhow!("could not generate CSRF token: {error}"))?;
         let csrf_token = hex(&bytes);
@@ -501,6 +556,41 @@ impl AuthService {
             bail!("invalid or expired session")
         }
         Ok(session)
+    }
+
+    fn prune_api_tokens(&self, now: u64) -> Result<()> {
+        let mut active = Vec::new();
+        for (key, value) in self.state.list(API_TOKENS_NAMESPACE)? {
+            let token: StoredApiToken =
+                serde_json::from_str(&value).context("stored API token is invalid")?;
+            if token.expires_at_unix <= now {
+                self.state.delete(API_TOKENS_NAMESPACE, &key)?;
+            } else {
+                active.push((token.expires_at_unix, key));
+            }
+        }
+        let evictions = active.len().saturating_sub(MAX_ACTIVE_API_TOKENS - 1);
+        if evictions > 0 {
+            active.sort_unstable();
+            for (_, key) in active.into_iter().take(evictions) {
+                self.state.delete(API_TOKENS_NAMESPACE, &key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_api_token(&self, token: &str) -> Result<StoredApiToken> {
+        let token_hash = token_hash(token)?;
+        let Some(encoded) = self.state.get(API_TOKENS_NAMESPACE, &token_hash)? else {
+            bail!("invalid or expired API token")
+        };
+        let token: StoredApiToken =
+            serde_json::from_str(&encoded).context("stored API token is invalid")?;
+        if token.expires_at_unix <= now_unix()? {
+            self.state.delete(API_TOKENS_NAMESPACE, &token_hash)?;
+            bail!("invalid or expired API token")
+        }
+        Ok(token)
     }
 
     fn load_user_by_username(&self, username: &str) -> Result<StoredUser> {
@@ -676,6 +766,13 @@ fn token_hash(token: &str) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(token.as_bytes())))
 }
 
+fn random_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    random_fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("could not generate opaque token: {error}"))?;
+    Ok(hex(&bytes))
+}
+
 fn now_unix() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
@@ -738,6 +835,54 @@ mod tests {
                 .iter()
                 .any(|(_, value)| value.contains(&session.token))
         );
+    }
+
+    #[test]
+    fn api_tokens_are_hashed_separate_from_browser_sessions_and_revocable() {
+        let auth = service();
+        let user = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let browser = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let token = auth.issue_api_token(user.id).unwrap();
+
+        assert_eq!(
+            auth.authenticate_api_token(&token.token).unwrap().id,
+            user.id
+        );
+        assert!(auth.authenticate_api_token(&browser.token).is_err());
+        assert!(auth.authenticate_session(&token.token).is_err());
+        assert!(
+            !auth
+                .state
+                .list(API_TOKENS_NAMESPACE)
+                .unwrap()
+                .iter()
+                .any(|(_, value)| value.contains(&token.token))
+        );
+
+        auth.revoke_api_token(&token.token).unwrap();
+        assert!(auth.authenticate_api_token(&token.token).is_err());
+    }
+
+    #[test]
+    fn password_changes_revoke_api_tokens_as_well_as_browser_sessions() {
+        let auth = service();
+        let user = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let token = auth.issue_api_token(user.id).unwrap();
+        auth.update_user(
+            "admin",
+            UserUpdate {
+                enabled: None,
+                password: Some("new correct horse battery staple".into()),
+            },
+        )
+        .unwrap();
+        assert!(auth.authenticate_api_token(&token.token).is_err());
     }
 
     #[test]

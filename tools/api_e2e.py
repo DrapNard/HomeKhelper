@@ -244,6 +244,22 @@ def main() -> int:
                 contributions = json.load(response)
                 if any(plugin_id == "network.tailnet-policy" for plugin_id, _ in contributions):
                     raise RuntimeError("disabled Tailnet policy bridge appeared in the web UI")
+            browser_cookie = next(
+                (item.value for item in cookies if item.name == "homekhelper_session"),
+                None,
+            )
+            if not browser_cookie:
+                raise RuntimeError("browser session cookie was unavailable for bearer isolation test")
+            expect_status(
+                lambda: urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{BASE_URL}/api/v1/plugins",
+                        headers={"Authorization": f"Bearer {browser_cookie}"},
+                    ),
+                    timeout=2,
+                ),
+                401,
+            )
             with request(opener, "/api/v1/auth/tokens", {}, restored["csrf_token"], "POST") as response:
                 api_token = json.load(response).get("token")
             if not isinstance(api_token, str) or len(api_token) != 64:
@@ -561,7 +577,7 @@ def main() -> int:
                 429,
             )
             print(
-                "API E2E passed: auth, browser CSRF and WebSocket restore, generic app/share plugin "
+                "API E2E passed: auth, browser CSRF and WebSocket restore, bearer/browser isolation, "
                 "operations, safe NFS rejection, ACL deny precedence, preferences, first-run bootstrap, "
                 "logout, user safety, throttle, and audit log"
             )
