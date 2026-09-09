@@ -1,5 +1,37 @@
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeSet;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+
+/// Capability identifiers exposed to a WASM guest. These are grants, not ambient access: a
+/// guest must still use a future, separately authorized host operation for any privileged work.
+/// Unknown numeric identifiers are denied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(i32)]
+pub enum WasmCapability {
+    PluginState = 1,
+    Notifications = 2,
+}
+
+/// Per-invocation capability grants. Constructing this value does not grant filesystem, network,
+/// subprocess, or secret access; those ambient interfaces are intentionally absent.
+#[derive(Clone, Debug, Default)]
+pub struct WasmCapabilities {
+    grants: BTreeSet<WasmCapability>,
+}
+
+impl WasmCapabilities {
+    pub fn new(grants: impl IntoIterator<Item = WasmCapability>) -> Self {
+        Self {
+            grants: grants.into_iter().collect(),
+        }
+    }
+
+    fn contains_code(&self, code: i32) -> bool {
+        self.grants
+            .iter()
+            .any(|capability| *capability as i32 == code)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct WasmLimits {
@@ -18,6 +50,7 @@ impl Default for WasmLimits {
 
 struct HostState {
     limits: StoreLimits,
+    capabilities: WasmCapabilities,
 }
 
 /// A deliberately small WASM executor. It creates an engine only while a plugin is
@@ -38,6 +71,18 @@ impl WasmRuntime {
     /// Instantiate a WASM module and invoke an exported no-argument function. No imports
     /// are linked, which rejects WASI and prevents ambient filesystem/network/process access.
     pub fn invoke(&self, bytes: &[u8], export: &str) -> Result<()> {
+        self.invoke_with_capabilities(bytes, export, &WasmCapabilities::default())
+    }
+
+    /// Invoke a guest with only the provided capability grants. The sole built-in host import is
+    /// `homekhelper.capability_granted(i32) -> i32`, which lets a guest adapt its declarative UI
+    /// or operation flow without discovering any host resource.
+    pub fn invoke_with_capabilities(
+        &self,
+        bytes: &[u8],
+        export: &str,
+        capabilities: &WasmCapabilities,
+    ) -> Result<()> {
         let mut config = Config::default();
         config.consume_fuel(true);
         let engine = Engine::new(&config);
@@ -45,12 +90,27 @@ impl WasmRuntime {
         let limits = StoreLimitsBuilder::new()
             .memory_size(self.limits.max_memory_bytes)
             .build();
-        let mut store = Store::new(&engine, HostState { limits });
+        let mut store = Store::new(
+            &engine,
+            HostState {
+                limits,
+                capabilities: capabilities.clone(),
+            },
+        );
         store.limiter(|state| &mut state.limits);
         store
             .add_fuel(self.limits.fuel)
             .map_err(|error| anyhow::anyhow!("configure WASM fuel limit: {error:?}"))?;
-        let linker = Linker::new(&engine);
+        let mut linker = Linker::new(&engine);
+        linker
+            .func_wrap(
+                "homekhelper",
+                "capability_granted",
+                |caller: wasmi::Caller<'_, HostState>, capability: i32| -> i32 {
+                    i32::from(caller.data().capabilities.contains_code(capability))
+                },
+            )
+            .context("define WASM capability host API")?;
         let instance = linker
             .instantiate(&mut store, &module)
             .context("link WASM module; host imports are not permitted")?
@@ -89,6 +149,59 @@ mod tests {
             "(module (import \"wasi_snapshot_preview1\" \"fd_write\" (func)) (func (export \"run\")))",
         );
         assert!(runtime.invoke(&module, "run").is_err());
+    }
+
+    #[test]
+    fn guest_sees_only_explicitly_granted_capabilities() {
+        let runtime = WasmRuntime::new(WasmLimits {
+            fuel: 1_000,
+            max_memory_bytes: 64 * 1024,
+        })
+        .unwrap();
+        let module = wasm(
+            "(module
+                (import \"homekhelper\" \"capability_granted\" (func $granted (param i32) (result i32)))
+                (func (export \"run\")
+                    i32.const 1
+                    call $granted
+                    i32.eqz
+                    if (loop br 0 end)))",
+        );
+        runtime
+            .invoke_with_capabilities(
+                &module,
+                "run",
+                &WasmCapabilities::new([WasmCapability::PluginState]),
+            )
+            .unwrap();
+        assert!(runtime.invoke(&module, "run").is_err());
+    }
+
+    #[test]
+    fn unknown_capability_codes_are_denied() {
+        let runtime = WasmRuntime::new(WasmLimits {
+            fuel: 1_000,
+            max_memory_bytes: 64 * 1024,
+        })
+        .unwrap();
+        let module = wasm(
+            "(module
+                (import \"homekhelper\" \"capability_granted\" (func $granted (param i32) (result i32)))
+                (func (export \"run\")
+                    i32.const 999
+                    call $granted
+                    i32.eqz
+                    if (loop br 0 end)))",
+        );
+        assert!(
+            runtime
+                .invoke_with_capabilities(
+                    &module,
+                    "run",
+                    &WasmCapabilities::new([WasmCapability::Notifications]),
+                )
+                .is_err()
+        );
     }
 
     #[test]
