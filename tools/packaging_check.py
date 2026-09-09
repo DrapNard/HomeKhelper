@@ -56,6 +56,10 @@ def check_privileged_systemd() -> None:
         "PrivateDevices": "yes",
         "ProtectSystem": "full",
         "ProtectHome": "yes",
+        "ProtectClock": "yes",
+        "RestrictNamespaces": "yes",
+        "RestrictRealtime": "yes",
+        "SystemCallArchitectures": "native",
         "RestrictAddressFamilies": "AF_UNIX",
     }
     for key, value in expected.items():
