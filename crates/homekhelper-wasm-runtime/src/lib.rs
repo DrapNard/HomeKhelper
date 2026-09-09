@@ -37,6 +37,8 @@ impl WasmCapabilities {
 pub struct WasmLimits {
     pub fuel: u64,
     pub max_memory_bytes: usize,
+    /// Bound untrusted input before handing it to the WASM parser/compiler.
+    pub max_module_bytes: usize,
 }
 
 impl Default for WasmLimits {
@@ -44,6 +46,7 @@ impl Default for WasmLimits {
         Self {
             fuel: 1_000_000,
             max_memory_bytes: 16 * 1024 * 1024,
+            max_module_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -62,8 +65,8 @@ pub struct WasmRuntime {
 
 impl WasmRuntime {
     pub fn new(limits: WasmLimits) -> Result<Self> {
-        if limits.fuel == 0 || limits.max_memory_bytes < 64 * 1024 {
-            bail!("WASM limits must allow fuel and at least one memory page")
+        if limits.fuel == 0 || limits.max_memory_bytes < 64 * 1024 || limits.max_module_bytes < 8 {
+            bail!("WASM limits must allow fuel, a memory page, and a module header")
         }
         Ok(Self { limits })
     }
@@ -83,6 +86,13 @@ impl WasmRuntime {
         export: &str,
         capabilities: &WasmCapabilities,
     ) -> Result<()> {
+        if bytes.len() > self.limits.max_module_bytes {
+            bail!(
+                "WASM module is {} bytes, exceeding the {} byte limit",
+                bytes.len(),
+                self.limits.max_module_bytes
+            )
+        }
         let mut config = Config::default();
         config.consume_fuel(true);
         let engine = Engine::new(&config);
@@ -156,6 +166,7 @@ mod tests {
         let runtime = WasmRuntime::new(WasmLimits {
             fuel: 1_000,
             max_memory_bytes: 64 * 1024,
+            ..WasmLimits::default()
         })
         .unwrap();
         let module = wasm(
@@ -182,6 +193,7 @@ mod tests {
         let runtime = WasmRuntime::new(WasmLimits {
             fuel: 1_000,
             max_memory_bytes: 64 * 1024,
+            ..WasmLimits::default()
         })
         .unwrap();
         let module = wasm(
@@ -209,6 +221,7 @@ mod tests {
         let runtime = WasmRuntime::new(WasmLimits {
             fuel: 1_000,
             max_memory_bytes: 64 * 1024,
+            ..WasmLimits::default()
         })
         .unwrap();
         let module = wasm("(module (func (export \"run\") (loop br 0)))");
@@ -220,7 +233,8 @@ mod tests {
         assert!(
             WasmRuntime::new(WasmLimits {
                 fuel: 1,
-                max_memory_bytes: 1024
+                max_memory_bytes: 1024,
+                ..WasmLimits::default()
             })
             .is_err()
         );
@@ -231,9 +245,20 @@ mod tests {
         let runtime = WasmRuntime::new(WasmLimits {
             fuel: 1_000,
             max_memory_bytes: 64 * 1024,
+            ..WasmLimits::default()
         })
         .unwrap();
         let module = wasm("(module (memory 2) (func (export \"run\")))");
         assert!(runtime.invoke(&module, "run").is_err());
+    }
+
+    #[test]
+    fn oversized_modules_are_rejected_before_parsing() {
+        let runtime = WasmRuntime::new(WasmLimits {
+            max_module_bytes: 8,
+            ..WasmLimits::default()
+        })
+        .unwrap();
+        assert!(runtime.invoke(&[0; 9], "run").is_err());
     }
 }
