@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import signal
 import socket
@@ -18,7 +19,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from contextlib import contextmanager
 
 
 ROOT = Path(__file__).resolve().parents[1]
