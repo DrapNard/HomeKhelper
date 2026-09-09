@@ -11,7 +11,15 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 - `audit.core` — audit UI/service extension point.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
 
-Native ABI loading, WASM execution, production authentication, TPM2/Keychain persistence, and destructive SnapshotFS backends remain intentionally gated behind their security/RFC work.
+The current implementation includes local authentication with browser-session CSRF protection,
+optional OIDC login, native C-ABI descriptor validation, and a capability-limited WASM runtime.
+The encrypted-vault fallback and direct macOS Keychain backend are available, while Linux
+`systemd-creds`/TPM behavior remains deliberately fail-closed. Btrfs and APFS backends expose
+only the snapshot operations they can actually provide.
+
+These foundations are not a production-support claim: end-to-end provider deployment, native and
+WASM plugin installation/lifecycle integration, and real Linux/macOS integration coverage remain
+required before a stable release.
 
 ## Continued implementation
 
