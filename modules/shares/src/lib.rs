@@ -172,7 +172,14 @@ impl Plugin for SharesPlugin {
     }
 
     fn status(&self) -> serde_json::Value {
-        serde_json::json!({"state":"healthy","shares":self.list().map(|shares| shares.len()).unwrap_or(0)})
+        // Definitions are deliberately separate from transport providers. Until the privileged
+        // deployment path and SMB/NFS/WebDAV providers are installed, reporting this module as
+        // healthy would falsely imply that a configured share is actually being served.
+        serde_json::json!({
+            "state":"configuration_only",
+            "shares":self.list().map(|shares| shares.len()).unwrap_or(0),
+            "reason":"no share transport provider is deployed",
+        })
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
@@ -394,5 +401,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(visible, serde_json::json!([family]));
+    }
+
+    #[test]
+    fn status_does_not_claim_uninstalled_transport_providers_are_healthy() {
+        let status = SharesPlugin::default().status();
+        assert_eq!(status["state"], "configuration_only");
+        assert_eq!(status["reason"], "no share transport provider is deployed");
     }
 }
