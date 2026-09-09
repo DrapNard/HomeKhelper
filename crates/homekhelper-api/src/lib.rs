@@ -717,9 +717,9 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
     }
 }
 
-/// Begin an authorization-code-with-PKCE flow for the explicitly configured provider. This route
-/// does not authenticate a local user: the OIDC state/nonce pair is the browser-bound CSRF
-/// protection for the external redirect.
+/// Begin an authorization-code-with-PKCE flow for the explicitly configured provider. The state
+/// is additionally bound to the initiating browser in a short-lived HttpOnly cookie, preventing
+/// an attacker from pre-creating a valid state and forcing a victim to complete their login.
 async fn oidc_start(State(state): State<ApiState>, Path(provider_id): Path<String>) -> Response {
     let Some(oidc) = &state.oidc else {
         return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC is not configured")
@@ -747,7 +747,24 @@ async fn oidc_start(State(state): State<ApiState>, Path(provider_id): Path<Strin
         }
     }
     match oidc.service.begin_authorization(&oidc.provider).await {
-        Ok(start) => Json(start).into_response(),
+        Ok(start) => {
+            let mut response = Redirect::temporary(&start.authorization_url).into_response();
+            let cookie =
+                oidc_state_cookie(&start.state, start.expires_at_unix, state.secure_cookies);
+            match HeaderValue::from_str(&cookie) {
+                Ok(value) => {
+                    response
+                        .headers_mut()
+                        .insert(axum::http::header::SET_COOKIE, value);
+                    response
+                }
+                Err(_) => ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not create OIDC authorization state",
+                )
+                .into_response(),
+            }
+        }
         Err(_) => ApiErrorResponse::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "could not start OIDC authorization",
@@ -786,6 +803,7 @@ async fn oidc_providers(State(state): State<ApiState>) -> Response {
 async fn oidc_callback(
     State(state): State<ApiState>,
     Path(provider_id): Path<String>,
+    headers: HeaderMap,
     Query(query): Query<OidcCallbackQuery>,
 ) -> Response {
     let Some(oidc) = &state.oidc else {
@@ -797,12 +815,25 @@ async fn oidc_callback(
             .into_response();
     }
     if query.error.is_some() {
-        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "OIDC authorization was rejected")
-            .into_response();
+        return clear_oidc_state_cookie(
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "OIDC authorization was rejected")
+                .into_response(),
+            state.secure_cookies,
+        );
     }
     let (Some(state_token), Some(code)) = (query.state, query.code) else {
-        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "OIDC callback is incomplete")
-            .into_response();
+        return clear_oidc_state_cookie(
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "OIDC callback is incomplete")
+                .into_response(),
+            state.secure_cookies,
+        );
+    };
+    if cookie_value(&headers, "homekhelper_oidc_state") != Some(state_token.as_str()) {
+        return clear_oidc_state_cookie(
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "OIDC callback state is invalid")
+                .into_response(),
+            state.secure_cookies,
+        );
     };
     let identity = match oidc
         .service
@@ -811,8 +842,11 @@ async fn oidc_callback(
     {
         Ok(identity) => identity,
         Err(_) => {
-            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "OIDC authentication failed")
-                .into_response();
+            return clear_oidc_state_cookie(
+                ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "OIDC authentication failed")
+                    .into_response(),
+                state.secure_cookies,
+            );
         }
     };
     let groups = identity.groups.into_iter().collect();
@@ -824,8 +858,11 @@ async fn oidc_callback(
     ) {
         Ok(session) => session,
         Err(_) => {
-            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "OIDC account is unavailable")
-                .into_response();
+            return clear_oidc_state_cookie(
+                ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "OIDC account is unavailable")
+                    .into_response(),
+                state.secure_cookies,
+            );
         }
     };
     if state
@@ -840,11 +877,14 @@ async fn oidc_callback(
         )
         .is_err()
     {
-        return ApiErrorResponse::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "could not record OIDC login",
-        )
-        .into_response();
+        return clear_oidc_state_cookie(
+            ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not record OIDC login",
+            )
+            .into_response(),
+            state.secure_cookies,
+        );
     }
     let max_age = session.expires_at_unix.saturating_sub(current_unix());
     let cookie = session_cookie(&session.token, max_age, state.secure_cookies);
@@ -854,7 +894,7 @@ async fn oidc_callback(
             response
                 .headers_mut()
                 .insert(axum::http::header::SET_COOKIE, value);
-            response
+            clear_oidc_state_cookie(response, state.secure_cookies)
         }
         Err(_) => ApiErrorResponse::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -862,6 +902,38 @@ async fn oidc_callback(
         )
         .into_response(),
     }
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get("cookie")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .split(';')
+                .map(str::trim)
+                .find_map(|part| part.strip_prefix(&format!("{name}=")))
+        })
+}
+
+fn oidc_state_cookie(state: &str, expires_at_unix: u64, secure: bool) -> String {
+    let max_age = expires_at_unix.saturating_sub(current_unix());
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "homekhelper_oidc_state={state}; HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc/; Max-Age={max_age}{secure}"
+    )
+}
+
+fn clear_oidc_state_cookie(mut response: Response, secure: bool) -> Response {
+    let secure = if secure { "; Secure" } else { "" };
+    let value = format!(
+        "homekhelper_oidc_state=; HttpOnly; SameSite=Lax; Path=/api/v1/auth/oidc/; Max-Age=0{secure}"
+    );
+    response.headers_mut().append(
+        axum::http::header::SET_COOKIE,
+        HeaderValue::from_str(&value).expect("static OIDC state cookie is valid"),
+    );
+    response
 }
 
 /// Restore the session-bound CSRF token after a browser reload. This endpoint only accepts the
@@ -1553,5 +1625,18 @@ mod tests {
     fn externally_terminated_tls_marks_browser_sessions_secure() {
         assert!(session_cookie("token", 60, true).contains("; Secure"));
         assert!(!session_cookie("token", 60, false).contains("; Secure"));
+    }
+
+    #[test]
+    fn oidc_transaction_cookie_is_lax_http_only_and_is_cleared_after_callback() {
+        let cookie = oidc_state_cookie("state", current_unix() + 60, true);
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Lax"));
+        assert!(cookie.contains("Path=/api/v1/auth/oidc/"));
+        assert!(cookie.contains("; Secure"));
+        let response = clear_oidc_state_cookie(StatusCode::OK.into_response(), true);
+        let cookies: Vec<_> = response.headers().get_all("set-cookie").iter().collect();
+        assert_eq!(cookies.len(), 1);
+        assert!(cookies[0].to_str().unwrap().contains("Max-Age=0"));
     }
 }
