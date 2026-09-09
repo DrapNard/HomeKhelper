@@ -746,8 +746,12 @@ dependencies = [
  "homekhelper-events",
  "homekhelper-oidc",
  "homekhelper-plugin-api",
+ "homekhelper-secrets",
+ "homekhelper-state",
  "serde",
  "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]

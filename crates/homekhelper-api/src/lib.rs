@@ -1592,6 +1592,44 @@ pub fn router(state: ApiState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homekhelper_secrets::{SecretBackendKind, SecretStore};
+    use homekhelper_state::StateStore;
+    use std::{collections::HashMap, sync::Mutex};
+
+    #[derive(Default)]
+    struct TestSecrets(Mutex<HashMap<(String, String), Vec<u8>>>);
+
+    #[async_trait]
+    impl SecretStore for TestSecrets {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::EncryptedVault
+        }
+
+        async fn put(&self, namespace: &str, key: &str, secret: &[u8]) -> anyhow::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert((namespace.into(), key.into()), secret.into());
+            Ok(())
+        }
+
+        async fn get(&self, namespace: &str, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(namespace.into(), key.into()))
+                .cloned())
+        }
+
+        async fn delete(&self, namespace: &str, key: &str) -> anyhow::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(namespace.into(), key.into()));
+            Ok(())
+        }
+    }
 
     #[test]
     fn login_throttle_blocks_after_bounded_failures_and_success_clears_it() {
@@ -1638,5 +1676,53 @@ mod tests {
         let cookies: Vec<_> = response.headers().get_all("set-cookie").iter().collect();
         assert_eq!(cookies.len(), 1);
         assert!(cookies[0].to_str().unwrap().contains("Max-Age=0"));
+    }
+
+    #[tokio::test]
+    async fn configured_oidc_start_redirects_and_binds_state_to_the_browser() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store.clone()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let provider = OidcProviderConfig {
+            id: "provider".into(),
+            issuer: "https://id.example".into(),
+            client_id: "homekhelper".into(),
+            authorization_endpoint: "https://id.example/authorize".into(),
+            token_endpoint: "https://id.example/token".into(),
+            jwks_uri: "https://id.example/jwks".into(),
+            redirect_uri: "https://home.example/api/v1/auth/oidc/provider/callback".into(),
+            client_secret_key: None,
+        };
+        let oidc = OidcApiConfiguration {
+            service: Arc::new(OidcService::new(store, Arc::new(TestSecrets::default()))),
+            provider,
+            http: Arc::new(ReqwestOidcHttpClient::new().unwrap()),
+        };
+        let state = ApiState::new(core, false, true).with_oidc(oidc);
+        let response = oidc_start(State(state), Path("provider".into())).await;
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        let location = response
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let state = url::Url::parse(location)
+            .unwrap()
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cookie.contains(&format!("homekhelper_oidc_state={state}")));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Lax"));
     }
 }
