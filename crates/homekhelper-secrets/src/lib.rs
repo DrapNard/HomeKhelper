@@ -326,7 +326,12 @@ impl SystemdCredentialsStore {
     }
     fn command(&self) -> Command {
         let mut c = Command::new("systemd-creds");
-        c.env("SYSTEMD_CREDENTIAL_SECRET", "auto");
+        // `systemd-creds` is a fixed helper, never a caller-supplied command. Avoid inheriting
+        // PATH, loader settings, credential variables, or locale from the daemon environment.
+        c.env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LANG", "C")
+            .env("SYSTEMD_CREDENTIAL_SECRET", "auto");
         c
     }
 }
@@ -710,6 +715,29 @@ mod tests {
         for value in ["oidc", "plugin.api_key", "backup-1", "UPPER_case"] {
             assert!(safe_component(value).is_ok(), "{value:?} must be accepted");
         }
+    }
+
+    #[test]
+    fn systemd_credentials_commands_use_a_fixed_minimal_environment() {
+        let command =
+            SystemdCredentialsStore::host_encrypted("/tmp/homekhelper-secrets-test").command();
+        let environment: Vec<_> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            environment,
+            vec![
+                ("LANG".into(), Some("C".into())),
+                ("PATH".into(), Some("/usr/sbin:/usr/bin:/sbin:/bin".into())),
+                ("SYSTEMD_CREDENTIAL_SECRET".into(), Some("auto".into())),
+            ]
+        );
     }
 
     #[tokio::test]
