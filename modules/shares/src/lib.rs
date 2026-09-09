@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Component, Path, PathBuf},
-    sync::RwLock,
+    sync::{Arc, RwLock},
 };
 
 const SHARES_NAMESPACE: &str = "shares";
@@ -34,9 +34,29 @@ pub struct Share {
     pub allowed_clients: Vec<String>,
 }
 
+/// A normalized definition passed across the share-core/transport boundary. The transport never
+/// receives an untrusted relative path; it gets the canonical managed directory selected by core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedShare {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub protocol: ShareProtocol,
+    pub read_only: bool,
+    pub allowed_clients: Vec<String>,
+}
+
+/// Implemented by the narrow privileged transport client. It applies the complete desired share
+/// set atomically; individual plugins never edit provider configuration files directly.
+#[async_trait]
+pub trait ShareApplier: Send + Sync {
+    async fn apply(&self, shares: Vec<AppliedShare>) -> Result<()>;
+}
+
 pub struct SharesPlugin {
     root: PathBuf,
     state: RwLock<Option<StateStore>>,
+    applier: Option<Arc<dyn ShareApplier>>,
 }
 
 impl Default for SharesPlugin {
@@ -50,6 +70,15 @@ impl SharesPlugin {
         Self {
             root: root.into(),
             state: RwLock::new(None),
+            applier: None,
+        }
+    }
+
+    pub fn with_applier(root: impl Into<PathBuf>, applier: Arc<dyn ShareApplier>) -> Self {
+        Self {
+            root: root.into(),
+            state: RwLock::new(None),
+            applier: Some(applier),
         }
     }
 
@@ -117,12 +146,59 @@ impl SharesPlugin {
         Ok(())
     }
 
-    fn upsert(&self, share: Share) -> Result<Share> {
+    fn applied_shares(&self) -> Result<Vec<AppliedShare>> {
+        self.list()?
+            .into_iter()
+            .map(|share| {
+                Ok(AppliedShare {
+                    path: self.managed_path(&share.path)?,
+                    id: share.id,
+                    name: share.name,
+                    protocol: share.protocol,
+                    read_only: share.read_only,
+                    allowed_clients: share.allowed_clients,
+                })
+            })
+            .collect()
+    }
+
+    async fn synchronize(&self) -> Result<()> {
+        let Some(applier) = &self.applier else {
+            return Ok(());
+        };
+        applier.apply(self.applied_shares()?).await
+    }
+
+    fn restore(&self, id: &str, previous: Option<String>) -> Result<()> {
+        let store = self.store()?;
+        match previous {
+            Some(previous) => store.put(SHARES_NAMESPACE, id, &previous),
+            None => store.delete(SHARES_NAMESPACE, id),
+        }
+    }
+
+    async fn upsert(&self, share: Share) -> Result<Share> {
         Self::validate(&share)?;
         self.managed_path(&share.path)?;
-        self.store()?
-            .put(SHARES_NAMESPACE, &share.id, &serde_json::to_string(&share)?)?;
+        let store = self.store()?;
+        let previous = store.get(SHARES_NAMESPACE, &share.id)?;
+        store.put(SHARES_NAMESPACE, &share.id, &serde_json::to_string(&share)?)?;
+        if let Err(error) = self.synchronize().await {
+            self.restore(&share.id, previous)?;
+            return Err(error);
+        }
         Ok(share)
+    }
+
+    async fn remove(&self, id: &str) -> Result<()> {
+        let store = self.store()?;
+        let previous = store.get(SHARES_NAMESPACE, id)?;
+        store.delete(SHARES_NAMESPACE, id)?;
+        if let Err(error) = self.synchronize().await {
+            self.restore(id, previous)?;
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -179,9 +255,9 @@ impl Plugin for SharesPlugin {
         // deployment path and SMB/NFS/WebDAV providers are installed, reporting this module as
         // healthy would falsely imply that a configured share is actually being served.
         serde_json::json!({
-            "state":"configuration_only",
+            "state": if self.applier.is_some() { "applying" } else { "configuration_only" },
             "shares":self.list().map(|shares| shares.len()).unwrap_or(0),
-            "reason":"no share transport provider is deployed",
+            "reason": if self.applier.is_some() { "share transport application is configured" } else { "no share transport provider is deployed" },
         })
     }
 
@@ -254,7 +330,7 @@ impl Plugin for SharesPlugin {
         match operation {
             "list" => Ok(serde_json::to_value(self.list()?)?),
             "upsert" => Ok(serde_json::to_value(
-                self.upsert(serde_json::from_value(input)?)?,
+                self.upsert(serde_json::from_value(input)?).await?,
             )?),
             "remove" => {
                 let id = input
@@ -262,7 +338,7 @@ impl Plugin for SharesPlugin {
                     .and_then(serde_json::Value::as_str)
                     .filter(|id| portable_identifier(id))
                     .ok_or_else(|| anyhow!("share id is required"))?;
-                self.store()?.delete(SHARES_NAMESPACE, id)?;
+                self.remove(id).await?;
                 Ok(serde_json::json!({"removed": id}))
             }
             _ => bail!("unknown operation {operation}"),
@@ -282,6 +358,15 @@ mod tests {
     };
 
     struct FamilyOnly;
+
+    struct RejectingApplier;
+
+    #[async_trait]
+    impl ShareApplier for RejectingApplier {
+        async fn apply(&self, _: Vec<AppliedShare>) -> Result<()> {
+            bail!("intentional transport apply failure")
+        }
+    }
 
     #[async_trait]
     impl InvocationAuthorizer for FamilyOnly {
@@ -405,6 +490,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(visible, serde_json::json!([family]));
+    }
+
+    #[tokio::test]
+    async fn failed_transport_apply_restores_the_previous_definition() {
+        let root = root();
+        fs::create_dir_all(root.join("media")).unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = SharesPlugin::with_applier(&root, Arc::new(RejectingApplier));
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let existing = share(ShareProtocol::Smb);
+        state
+            .put(
+                SHARES_NAMESPACE,
+                &existing.id,
+                &serde_json::to_string(&existing).unwrap(),
+            )
+            .unwrap();
+        let replacement = Share {
+            read_only: true,
+            ..existing.clone()
+        };
+        assert!(plugin.upsert(replacement).await.is_err());
+        assert_eq!(plugin.list().unwrap()[0].read_only, existing.read_only);
+        assert!(plugin.remove(&existing.id).await.is_err());
+        assert_eq!(plugin.list().unwrap()[0].id, existing.id);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
