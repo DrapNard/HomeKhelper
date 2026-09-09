@@ -251,6 +251,56 @@ def main() -> int:
             ) as response:
                 if json.load(response)["id"] != "e2e-app":
                     raise RuntimeError("app operation did not persist its safe launcher")
+            share_directory = Path(state_dir) / "data" / "shares" / "e2e-share"
+            share_directory.mkdir(parents=True)
+            with request(
+                opener,
+                "/api/v1/plugins/shares.core/operations/upsert",
+                {
+                    "id": "e2e-share",
+                    "name": "E2E Share",
+                    "path": "e2e-share",
+                    "protocol": "webdav",
+                    "read_only": True,
+                    "allowed_clients": ["192.168.1.0/24"],
+                },
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response)["id"] != "e2e-share":
+                    raise RuntimeError("share operation did not persist its managed definition")
+            with request(
+                opener,
+                "/api/v1/plugins/shares.core/operations/list",
+                {},
+                restored["csrf_token"],
+            ) as response:
+                if [share["id"] for share in json.load(response)] != ["e2e-share"]:
+                    raise RuntimeError("share operation did not return its persisted definition")
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/plugins/shares.core/operations/upsert",
+                    {
+                        "id": "unsafe-nfs",
+                        "name": "Unsafe NFS",
+                        "path": "e2e-share",
+                        "protocol": "nfs",
+                        "read_only": True,
+                        "allowed_clients": ["0.0.0.0/0"],
+                    },
+                    restored["csrf_token"],
+                ),
+                400,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/plugins/shares.core/operations/remove",
+                    {"id": "e2e-share"},
+                    restored["csrf_token"],
+                ),
+                200,
+            )
             expect_status(
                 lambda: request(
                     opener,
@@ -475,8 +525,9 @@ def main() -> int:
                 429,
             )
             print(
-                "API E2E passed: auth, browser CSRF and WebSocket restore, generic plugin operations, "
-                "ACL deny precedence, preferences, first-run bootstrap, logout, user safety, throttle, and audit log"
+                "API E2E passed: auth, browser CSRF and WebSocket restore, generic app/share plugin "
+                "operations, safe NFS rejection, ACL deny precedence, preferences, first-run bootstrap, "
+                "logout, user safety, throttle, and audit log"
             )
             return 0
         finally:
