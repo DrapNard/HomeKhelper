@@ -339,6 +339,97 @@ fn activate(root: &Path, id: Uuid) -> Result<()> {
     write_pointer(root, "current", id)
 }
 
+/// Platform integration point for a complete generation switch. Implementations own the actual
+/// managed-state snapshot, migration runner, and service manager; corec owns only the verified,
+/// durable generation pointer transaction. Keeping this boundary explicit prevents the builder
+/// from pretending that a pointer-only switch is a healthy deployment.
+pub trait ActivationHooks {
+    type Snapshot;
+
+    fn snapshot(&mut self, current: Option<Uuid>) -> Result<Option<Self::Snapshot>>;
+    fn run_migrations(&mut self, generation: Uuid) -> Result<()>;
+    fn restart(&mut self, generation: Option<Uuid>) -> Result<()>;
+    fn health_check(&mut self, generation: Uuid) -> Result<()>;
+    fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()>;
+}
+
+fn remove_pointer(root: &Path, name: &str) -> Result<()> {
+    let path = pointer(root, name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("generation pointer {name} must not be a symbolic link")
+        }
+        Ok(_) => {
+            fs::remove_file(path)?;
+            sync_directory(root)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn restore_pointers(root: &Path, current: Option<Uuid>, previous: Option<Uuid>) -> Result<()> {
+    match current {
+        Some(id) => write_pointer(root, "current", id)?,
+        None => remove_pointer(root, "current")?,
+    }
+    match previous {
+        Some(id) => write_pointer(root, "previous", id)?,
+        None => remove_pointer(root, "previous")?,
+    }
+    Ok(())
+}
+
+/// Activate only after the generation has been verified, migrations have succeeded, and the
+/// replacement service answers its health check. Any post-snapshot failure restores pointers,
+/// restores managed state where supported, and restarts the previous generation.
+pub fn activate_transactionally<H: ActivationHooks>(
+    root: &Path,
+    id: Uuid,
+    hooks: &mut H,
+) -> Result<()> {
+    let dir = root.join(id.to_string());
+    if !dir.is_dir() {
+        bail!("generation {id} is not installed")
+    }
+    let manifest = verify_generation(&dir, &stored_trusted_key(root)?)?;
+    verify_platform_compatibility(&manifest)?;
+
+    let old_current = read_pointer(root, "current")?;
+    let old_previous = read_pointer(root, "previous")?;
+    let snapshot = hooks.snapshot(old_current)?;
+    hooks.run_migrations(id)?;
+
+    let result = (|| -> Result<()> {
+        if let Some(current) = old_current {
+            write_pointer(root, "previous", current)?;
+        } else {
+            remove_pointer(root, "previous")?;
+        }
+        write_pointer(root, "current", id)?;
+        hooks.restart(Some(id))?;
+        hooks.health_check(id)
+    })();
+    if result.is_ok() {
+        return Ok(());
+    }
+
+    let activation_error = result.expect_err("success returned early");
+    let rollback = (|| -> Result<()> {
+        restore_pointers(root, old_current, old_previous)?;
+        if let Some(snapshot) = snapshot {
+            hooks.restore_snapshot(snapshot)?;
+        }
+        hooks.restart(old_current)
+    })();
+    match rollback {
+        Ok(()) => Err(activation_error.context("generation activation failed and was rolled back")),
+        Err(rollback_error) => Err(activation_error.context(format!(
+            "generation activation failed; rollback also failed: {rollback_error:#}"
+        ))),
+    }
+}
+
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir(dst)?;
     for entry in fs::read_dir(src)? {
@@ -514,6 +605,48 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[derive(Default)]
+    struct TestActivationHooks {
+        events: Vec<String>,
+        fail_migrations: bool,
+        fail_health: bool,
+    }
+
+    impl ActivationHooks for TestActivationHooks {
+        type Snapshot = &'static str;
+
+        fn snapshot(&mut self, current: Option<Uuid>) -> Result<Option<Self::Snapshot>> {
+            self.events.push(format!("snapshot:{current:?}"));
+            Ok(Some("managed-state"))
+        }
+
+        fn run_migrations(&mut self, generation: Uuid) -> Result<()> {
+            self.events.push(format!("migrate:{generation}"));
+            if self.fail_migrations {
+                bail!("migration failed")
+            }
+            Ok(())
+        }
+
+        fn restart(&mut self, generation: Option<Uuid>) -> Result<()> {
+            self.events.push(format!("restart:{generation:?}"));
+            Ok(())
+        }
+
+        fn health_check(&mut self, generation: Uuid) -> Result<()> {
+            self.events.push(format!("health:{generation}"));
+            if self.fail_health {
+                bail!("health check failed")
+            }
+            Ok(())
+        }
+
+        fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+            self.events.push(format!("restore:{snapshot}"));
+            Ok(())
+        }
+    }
+
     fn temp_dir(label: &str) -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -675,6 +808,110 @@ mod tests {
         );
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
+        fs::remove_dir_all(install_root).unwrap();
+    }
+
+    #[test]
+    fn transactional_activation_rolls_back_pointers_state_and_service_on_failed_health() {
+        let first = temp_dir("transactional-first");
+        let second = temp_dir("transactional-second");
+        let install_root = temp_dir("transactional-root");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("daemon"), b"first").unwrap();
+        fs::write(second.join("daemon"), b"second").unwrap();
+        let first_id = build(&first, &key()).unwrap();
+        let second_id = build(&second, &key()).unwrap();
+        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        activate(&install_root, first_id).unwrap();
+
+        let mut hooks = TestActivationHooks {
+            fail_health: true,
+            ..Default::default()
+        };
+        assert!(activate_transactionally(&install_root, second_id, &mut hooks).is_err());
+        assert_eq!(
+            read_pointer(&install_root, "current").unwrap(),
+            Some(first_id)
+        );
+        assert_eq!(read_pointer(&install_root, "previous").unwrap(), None);
+        assert_eq!(
+            hooks.events,
+            vec![
+                format!("snapshot:Some({first_id})"),
+                format!("migrate:{second_id}"),
+                format!("restart:Some({second_id})"),
+                format!("health:{second_id}"),
+                "restore:managed-state".into(),
+                format!("restart:Some({first_id})"),
+            ]
+        );
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
+        fs::remove_dir_all(install_root).unwrap();
+    }
+
+    #[test]
+    fn transactional_activation_commits_only_after_a_healthy_restart() {
+        let first = temp_dir("transactional-success-first");
+        let second = temp_dir("transactional-success-second");
+        let install_root = temp_dir("transactional-success-root");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("daemon"), b"first").unwrap();
+        fs::write(second.join("daemon"), b"second").unwrap();
+        let first_id = build(&first, &key()).unwrap();
+        let second_id = build(&second, &key()).unwrap();
+        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        activate(&install_root, first_id).unwrap();
+
+        let mut hooks = TestActivationHooks::default();
+        activate_transactionally(&install_root, second_id, &mut hooks).unwrap();
+        assert_eq!(
+            read_pointer(&install_root, "current").unwrap(),
+            Some(second_id)
+        );
+        assert_eq!(
+            read_pointer(&install_root, "previous").unwrap(),
+            Some(first_id)
+        );
+        assert_eq!(
+            hooks.events,
+            vec![
+                format!("snapshot:Some({first_id})"),
+                format!("migrate:{second_id}"),
+                format!("restart:Some({second_id})"),
+                format!("health:{second_id}"),
+            ]
+        );
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
+        fs::remove_dir_all(install_root).unwrap();
+    }
+
+    #[test]
+    fn transactional_activation_does_not_switch_pointers_when_migration_fails() {
+        let source = temp_dir("transactional-migration-source");
+        let install_root = temp_dir("transactional-migration-root");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("daemon"), b"payload").unwrap();
+        let id = build(&source, &key()).unwrap();
+        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
+
+        let mut hooks = TestActivationHooks {
+            fail_migrations: true,
+            ..Default::default()
+        };
+        assert!(activate_transactionally(&install_root, id, &mut hooks).is_err());
+        assert_eq!(read_pointer(&install_root, "current").unwrap(), None);
+        assert_eq!(read_pointer(&install_root, "previous").unwrap(), None);
+        assert_eq!(
+            hooks.events,
+            vec!["snapshot:None".into(), format!("migrate:{id}")]
+        );
+        fs::remove_dir_all(source).unwrap();
         fs::remove_dir_all(install_root).unwrap();
     }
 
