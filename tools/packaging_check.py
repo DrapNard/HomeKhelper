@@ -21,8 +21,14 @@ def check_systemd() -> None:
         "Group": "homekhelper",
         "UMask": "0077",
         "NoNewPrivileges": "yes",
+        "CapabilityBoundingSet": "",
+        "PrivateDevices": "yes",
         "ProtectSystem": "strict",
         "ProtectHome": "yes",
+        "ProtectClock": "yes",
+        "RestrictNamespaces": "yes",
+        "RestrictRealtime": "yes",
+        "SystemCallArchitectures": "native",
         "StateDirectory": "homekhelper",
     }
     for key, value in expected.items():
