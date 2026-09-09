@@ -10,6 +10,7 @@ use uuid::Uuid;
 /// One helper request is intentionally small: it contains typed share definitions, never file
 /// contents or arbitrary commands.
 pub const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+const MAX_RESPONSE_MESSAGE_BYTES: usize = 4 * 1024;
 
 /// The only share transports understood by the privileged helper. It deliberately
 /// does not offer arbitrary command execution or arbitrary file writes.
@@ -114,9 +115,20 @@ pub fn handle_request(
     match apply(request, paths, actions) {
         Ok(()) => PrivilegedResponse::Applied,
         Err(error) => PrivilegedResponse::Rejected {
-            message: error.to_string(),
+            message: bounded_response_message(error.to_string()),
         },
     }
+}
+
+fn bounded_response_message(value: String) -> String {
+    if value.len() <= MAX_RESPONSE_MESSAGE_BYTES {
+        return value;
+    }
+    let mut end = MAX_RESPONSE_MESSAGE_BYTES.saturating_sub('…'.len_utf8());
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
 }
 
 pub fn plan(request: &PrivilegedRequest, paths: &HelperPaths) -> Result<ApplyPlan> {
@@ -566,6 +578,14 @@ mod tests {
                 .contains("hosts allow = 192.168.1.0/24")
         );
         assert!(plan.files[1].content.contains("192.168.1.0/24(rw,sync)"));
+    }
+
+    #[test]
+    fn helper_response_messages_are_bounded_on_utf8_boundaries() {
+        let message = bounded_response_message("é".repeat(MAX_RESPONSE_MESSAGE_BYTES));
+        assert!(message.ends_with('…'));
+        assert!(message.len() <= MAX_RESPONSE_MESSAGE_BYTES);
+        assert_eq!(message.chars().last(), Some('…'));
     }
 
     #[test]
