@@ -345,7 +345,24 @@ function renderServerUsers(users) {
     membership.type = 'button';
     membership.textContent = 'Groups';
     membership.onclick = () => openMembershipEditor(user);
-    row.append(name, status, membership);
+    const remove = document.createElement('button');
+    remove.className = 'link-button';
+    remove.type = 'button';
+    remove.textContent = 'Delete';
+    remove.onclick = async () => {
+      const confirmed = window.confirm(
+        `Delete ${user.username}? This immediately revokes that user's access.`,
+      );
+      if (!confirmed) return;
+      try {
+        await json(`/api/v1/users/${encodeURIComponent(user.username)}`, { method: 'DELETE' });
+        renderServerUsers(await json('/api/v1/users'));
+        toast('User deleted');
+      } catch (error) {
+        toast(errorMessage(error, 'The user could not be deleted.'));
+      }
+    };
+    row.append(name, status, membership, remove);
     root.append(row);
   }
 }

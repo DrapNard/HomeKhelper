@@ -146,6 +146,11 @@ def main() -> int:
                     or "/api/v1/groups/${encodeURIComponent(group.name)}" not in source
                 ):
                     raise RuntimeError("web shell is missing group deletion behavior")
+                if (
+                    "User deleted" not in source
+                    or "/api/v1/users/${encodeURIComponent(user.username)}" not in source
+                ):
+                    raise RuntimeError("web shell is missing user deletion behavior")
                 if "function loadOidcProvider" not in source:
                     raise RuntimeError("web shell is missing optional OIDC login behavior")
                 if "function renderApiToken" not in source:
