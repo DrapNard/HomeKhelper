@@ -581,6 +581,28 @@ mod tests {
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
+    #[test]
+    fn removing_the_final_provider_share_reloads_the_provider_with_an_empty_config() {
+        let paths = paths("remove-final-share");
+        let actions = TestActions::stable();
+        let smb = PrivilegedRequest::ApplyShares {
+            shares: vec![share(ShareProvider::Smb)],
+        };
+        apply(&smb, &paths, &actions).unwrap();
+        assert_eq!(actions.samba_reloads.get(), 1);
+
+        apply(
+            &PrivilegedRequest::ApplyShares { shares: vec![] },
+            &paths,
+            &actions,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&paths.samba_include).unwrap(), "");
+        assert_eq!(actions.samba_reloads.get(), 2);
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn apply_refuses_symbolic_configuration_targets() {
