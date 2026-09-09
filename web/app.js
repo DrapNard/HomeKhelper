@@ -253,11 +253,13 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const groupsRoot = document.querySelector('#server-groups');
   const aclRoot = document.querySelector('#server-acl');
   const auditRoot = document.querySelector('#server-audit');
+  const tokenRoot = document.querySelector('#server-api-token');
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
   groupsRoot.replaceChildren();
   aclRoot.replaceChildren();
   auditRoot.replaceChildren();
+  renderApiToken(tokenRoot);
   document.querySelector('#server-settings-dialog').showModal();
   try {
     const health = await json('/api/v1/health');
@@ -281,6 +283,37 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     // A regular user may inspect server status, but account management remains admin-only.
   }
 };
+
+function renderApiToken(root) {
+  root.replaceChildren();
+  const label = document.createElement('strong');
+  label.textContent = 'API token';
+  const description = document.createElement('span');
+  description.textContent = 'Create an opaque token for homectl or automation. It is shown once.';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'soft-button';
+  button.textContent = 'Create API token';
+  const output = document.createElement('code');
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const token = await json('/api/v1/auth/tokens', { method: 'POST', body: '{}' });
+      output.textContent = token.token;
+      toast('Copy the API token now; it will not be shown again.');
+    } catch (error) {
+      output.textContent = errorMessage(error, 'Could not create API token.');
+    } finally {
+      button.disabled = false;
+    }
+  };
+  const row = document.createElement('div');
+  row.className = 'setting-row';
+  const text = document.createElement('div');
+  text.append(label, description);
+  row.append(text, button);
+  root.append(row, output);
+}
 
 function renderServerUsers(users) {
   const root = document.querySelector('#server-users');

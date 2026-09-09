@@ -143,6 +143,8 @@ def main() -> int:
                     raise RuntimeError("web shell is missing ACL management behavior")
                 if "function loadOidcProvider" not in source:
                     raise RuntimeError("web shell is missing optional OIDC login behavior")
+                if "function renderApiToken" not in source:
+                    raise RuntimeError("web shell is missing API token management behavior")
             expect_status(lambda: request(opener, "/favicon.ico"), 204)
             expect_status(lambda: request(opener, "/api/v1/auth/oidc/unconfigured/start"), 404)
             with request(opener, "/api/v1/auth/oidc/providers") as response:
