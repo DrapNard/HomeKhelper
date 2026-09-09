@@ -28,6 +28,7 @@ run daemon:
 
 generation:
 	test -n "$(SIGNING_KEY)"
+	cargo build --release -p homekhelperd
 	cargo run -p corec -- build --signing-key "$(SIGNING_KEY)"
 
 perf:

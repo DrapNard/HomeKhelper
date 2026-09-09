@@ -351,6 +351,41 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Assemble the minimum coherent payload needed by the current daemon. Additional compile-time,
+/// native, and WASM payloads will be added here as their installation lifecycle becomes real; a
+/// signed manifest must never represent an arbitrary caller-prepared directory by accident.
+fn assemble_generation(output: &Path) -> Result<()> {
+    assemble_generation_from(
+        Path::new("target/release/homekhelperd"),
+        Path::new("web"),
+        output,
+    )
+}
+
+fn assemble_generation_from(daemon: &Path, web_assets: &Path, output: &Path) -> Result<()> {
+    if output.exists() && fs::read_dir(output)?.next().transpose()?.is_some() {
+        bail!(
+            "generation output {} must be empty to prevent stale payloads",
+            output.display()
+        )
+    }
+    let daemon_metadata = fs::symlink_metadata(daemon)
+        .with_context(|| format!("inspect release daemon {}", daemon.display()))?;
+    if !daemon_metadata.is_file() || daemon_metadata.file_type().is_symlink() {
+        bail!("release daemon must be a regular file; run cargo build --release -p homekhelperd")
+    }
+    let web_metadata = fs::symlink_metadata(web_assets)
+        .with_context(|| format!("inspect web assets {}", web_assets.display()))?;
+    if !web_metadata.is_dir() || web_metadata.file_type().is_symlink() {
+        bail!("web assets must be a regular directory")
+    }
+    fs::create_dir_all(output)?;
+    let bin = output.join("bin");
+    fs::create_dir(&bin)?;
+    fs::copy(daemon, bin.join("homekhelperd"))?;
+    copy_dir(web_assets, &output.join("web"))
+}
+
 fn install_generation(root: &Path, generation: &Path, trusted: &VerifyingKey) -> Result<Uuid> {
     let manifest = verify_generation(generation, trusted)?;
     verify_platform_compatibility(&manifest)?;
@@ -414,6 +449,7 @@ fn main() -> Result<()> {
             output,
             signing_key: key_path,
         } => {
+            assemble_generation(&output)?;
             let id = build(&output, &signing_key(&key_path)?)?;
             println!("created signed generation {id}")
         }
@@ -511,6 +547,31 @@ mod tests {
         });
         fs::remove_file(root.join("payload")).unwrap();
         assert!(verify_generation(&root, &key().verifying_key()).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn assembly_bundles_release_daemon_and_web_assets_without_stale_files() {
+        let root = temp_dir("assembly");
+        fs::create_dir_all(&root).unwrap();
+        let daemon = root.join("daemon-source");
+        let web = root.join("web-source");
+        let output = root.join("output");
+        fs::write(&daemon, b"daemon").unwrap();
+        fs::create_dir_all(web.join("nested")).unwrap();
+        fs::write(web.join("app.js"), b"web app").unwrap();
+        fs::write(web.join("nested/style.css"), b"web css").unwrap();
+        assemble_generation_from(&daemon, &web, &output).unwrap();
+        assert_eq!(
+            fs::read(output.join("bin/homekhelperd")).unwrap(),
+            b"daemon"
+        );
+        assert_eq!(fs::read(output.join("web/app.js")).unwrap(), b"web app");
+        assert_eq!(
+            fs::read(output.join("web/nested/style.css")).unwrap(),
+            b"web css"
+        );
+        assert!(assemble_generation_from(&daemon, &web, &output).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
