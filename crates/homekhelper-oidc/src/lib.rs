@@ -20,6 +20,8 @@ const OIDC_PENDING_SECRET_NAMESPACE: &str = "oidc.pending";
 const OIDC_STATE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const MAX_PENDING_AUTHORIZATIONS: usize = 1024;
 const OIDC_DISCOVERY_SUFFIX: &str = "/.well-known/openid-configuration";
+const OIDC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const OIDC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OidcProviderConfig {
@@ -89,6 +91,8 @@ impl ReqwestOidcHttpClient {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
+            .connect_timeout(OIDC_CONNECT_TIMEOUT)
+            .timeout(OIDC_REQUEST_TIMEOUT)
             .build()
             .context("create OIDC HTTP client")?;
         Ok(Self { client })
