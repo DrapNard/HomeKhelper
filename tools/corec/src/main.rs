@@ -318,6 +318,45 @@ fn trusted_key_path(root: &Path) -> PathBuf {
     root.join(TRUSTED_PUBLIC_KEY_FILE)
 }
 
+/// The generation root owns the trust anchor and all pointer files. It must not be writable by
+/// another local account: signatures protect execution integrity, but a writable root would still
+/// permit pointer replacement, staged-install denial of service, or races during activation.
+fn ensure_private_generation_root(root: &Path) -> Result<()> {
+    if root.as_os_str().is_empty() {
+        bail!("generation root cannot be empty")
+    }
+    let created = match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("generation root must not be a symbolic link")
+        }
+        Ok(metadata) if !metadata.is_dir() => bail!("generation root must be a directory"),
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(root)?;
+            true
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = fs::symlink_metadata(root)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("generation root changed while being prepared")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if created {
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        } else if metadata.permissions().mode() & 0o022 != 0 {
+            bail!("generation root must not be writable by group or others")
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = created;
+    }
+    Ok(())
+}
+
 fn stored_trusted_key(root: &Path) -> Result<VerifyingKey> {
     verifying_key(&trusted_key_path(root))
 }
@@ -327,6 +366,7 @@ fn persist_trusted_key(root: &Path, key: &VerifyingKey) -> Result<()> {
 }
 
 fn activate(root: &Path, id: Uuid) -> Result<()> {
+    ensure_private_generation_root(root)?;
     let dir = root.join(id.to_string());
     if !dir.is_dir() {
         bail!("generation {id} is not installed")
@@ -497,7 +537,7 @@ fn assemble_generation_from(daemon: &Path, web_assets: &Path, output: &Path) -> 
 fn install_generation(root: &Path, generation: &Path, trusted: &VerifyingKey) -> Result<Uuid> {
     let manifest = verify_generation(generation, trusted)?;
     verify_platform_compatibility(&manifest)?;
-    fs::create_dir_all(root)?;
+    ensure_private_generation_root(root)?;
     let trust_path = trusted_key_path(root);
     if trust_path.exists() && stored_trusted_key(root)?.as_bytes() != trusted.as_bytes() {
         bail!("generation root already has a different trusted public key")
@@ -784,6 +824,26 @@ mod tests {
         assert!(!install_root.join(format!(".{id}.installing")).exists());
         fs::remove_dir_all(source).unwrap();
         let _ = fs::remove_dir_all(install_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installation_refuses_a_generation_root_writable_by_group_or_others() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = temp_dir("unsafe-root-source");
+        let install_root = temp_dir("unsafe-root-install");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&install_root).unwrap();
+        fs::write(source.join("daemon"), b"payload").unwrap();
+        build(&source, &key()).unwrap();
+        fs::set_permissions(&install_root, fs::Permissions::from_mode(0o777)).unwrap();
+
+        assert!(install_generation(&install_root, &source, &key().verifying_key()).is_err());
+
+        fs::set_permissions(&install_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(source).unwrap();
+        fs::remove_dir_all(install_root).unwrap();
     }
 
     #[test]
