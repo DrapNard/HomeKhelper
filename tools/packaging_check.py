@@ -47,6 +47,7 @@ def check_privileged_systemd() -> None:
         "RuntimeDirectoryMode": "0750",
         "NoNewPrivileges": "yes",
         "PrivateTmp": "yes",
+        "PrivateDevices": "yes",
         "ProtectSystem": "full",
         "ProtectHome": "yes",
         "RestrictAddressFamilies": "AF_UNIX",
