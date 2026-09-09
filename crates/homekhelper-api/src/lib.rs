@@ -12,7 +12,7 @@ use axum::{
 };
 use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
-use homekhelper_oidc::{OidcProviderConfig, OidcService, ReqwestOidcHttpClient};
+use homekhelper_oidc::{OidcHttpClient, OidcProviderConfig, OidcService};
 use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, OperationKind};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,7 +34,7 @@ pub struct ApiState {
 pub struct OidcApiConfiguration {
     pub service: Arc<OidcService>,
     pub provider: OidcProviderConfig,
-    pub http: Arc<ReqwestOidcHttpClient>,
+    pub http: Arc<dyn OidcHttpClient>,
 }
 
 impl ApiState {
@@ -1592,8 +1592,12 @@ pub fn router(state: ApiState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::SigningKey;
+    use homekhelper_oidc::ReqwestOidcHttpClient;
     use homekhelper_secrets::{SecretBackendKind, SecretStore};
     use homekhelper_state::StateStore;
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::JwkSet};
     use std::{collections::HashMap, sync::Mutex};
 
     #[derive(Default)]
@@ -1629,6 +1633,81 @@ mod tests {
                 .remove(&(namespace.into(), key.into()));
             Ok(())
         }
+    }
+
+    struct CompletionHttp {
+        response: Mutex<Option<homekhelper_oidc::OidcTokenResponse>>,
+        jwks: JwkSet,
+    }
+
+    impl CompletionHttp {
+        fn set_response(&self, response: homekhelper_oidc::OidcTokenResponse) {
+            *self.response.lock().unwrap() = Some(response);
+        }
+    }
+
+    #[async_trait]
+    impl OidcHttpClient for CompletionHttp {
+        async fn discover(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<homekhelper_oidc::OidcDiscoveryDocument> {
+            anyhow::bail!("discovery is not expected during callback")
+        }
+
+        async fn jwks(&self, _: &str) -> anyhow::Result<JwkSet> {
+            Ok(self.jwks.clone())
+        }
+
+        async fn exchange_code(
+            &self,
+            _: &str,
+            _: homekhelper_oidc::AuthorizationCodeExchange,
+        ) -> anyhow::Result<homekhelper_oidc::OidcTokenResponse> {
+            self.response
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("OIDC token response was not configured"))
+        }
+    }
+
+    fn signed_id_token(nonce: &str) -> (String, JwkSet) {
+        let secret = [19_u8; 32];
+        let signing = SigningKey::from_bytes(&secret);
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(&secret);
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("api-oidc-test-key".into());
+        let token = encode(
+            &header,
+            &serde_json::json!({
+                "iss": "https://id.example",
+                "sub": "external-user-123",
+                "aud": "homekhelper",
+                "exp": current_unix() + 60,
+                "nonce": nonce,
+                "name": "OIDC User",
+                "groups": ["family"],
+            }),
+            &EncodingKey::from_ed_der(&der),
+        )
+        .unwrap();
+        let jwks = serde_json::from_value(serde_json::json!({
+            "keys": [{
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": URL_SAFE_NO_PAD.encode(signing.verifying_key().to_bytes()),
+                "kid": "api-oidc-test-key",
+                "use": "sig",
+                "alg": "EdDSA",
+            }]
+        }))
+        .unwrap();
+        (token, jwks)
     }
 
     #[test]
@@ -1724,5 +1803,114 @@ mod tests {
         assert!(cookie.contains(&format!("homekhelper_oidc_state={state}")));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Lax"));
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_creates_a_non_administrator_browser_session() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store.clone()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let provider = OidcProviderConfig {
+            id: "provider".into(),
+            issuer: "https://id.example".into(),
+            client_id: "homekhelper".into(),
+            authorization_endpoint: "https://id.example/authorize".into(),
+            token_endpoint: "https://id.example/token".into(),
+            jwks_uri: "https://id.example/jwks".into(),
+            redirect_uri: "https://home.example/api/v1/auth/oidc/provider/callback".into(),
+            client_secret_key: None,
+        };
+        let (placeholder_token, jwks) = signed_id_token("placeholder");
+        let http = Arc::new(CompletionHttp {
+            response: Mutex::new(Some(homekhelper_oidc::OidcTokenResponse {
+                access_token: "access-token".into(),
+                id_token: placeholder_token,
+                token_type: "Bearer".into(),
+                expires_in: Some(60),
+            })),
+            jwks,
+        });
+        let oidc = OidcApiConfiguration {
+            service: Arc::new(OidcService::new(store, Arc::new(TestSecrets::default()))),
+            provider,
+            http: http.clone(),
+        };
+        let state = ApiState::new(core.clone(), false, true).with_oidc(oidc);
+        let start = oidc_start(State(state.clone()), Path("provider".into())).await;
+        let location =
+            url::Url::parse(start.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+        let parameter = |name| {
+            location
+                .query_pairs()
+                .find(|(candidate, _)| candidate == name)
+                .map(|(_, value)| value.into_owned())
+                .unwrap()
+        };
+        let transaction_state = parameter("state");
+        let nonce = parameter("nonce");
+        let (id_token, _) = signed_id_token(&nonce);
+        http.set_response(homekhelper_oidc::OidcTokenResponse {
+            access_token: "access-token".into(),
+            id_token,
+            token_type: "Bearer".into(),
+            expires_in: Some(60),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_oidc_state={transaction_state}")).unwrap(),
+        );
+        let response = oidc_callback(
+            State(state.clone()),
+            Path("provider".into()),
+            headers,
+            Query(OidcCallbackQuery {
+                state: Some(transaction_state),
+                code: Some("authorization-code".into()),
+                error: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        let session = cookies
+            .iter()
+            .find(|cookie| cookie.starts_with("homekhelper_session="))
+            .unwrap();
+        assert!(session.contains("HttpOnly"));
+        assert!(cookies.iter().any(|cookie| {
+            cookie.starts_with("homekhelper_oidc_state=") && cookie.contains("Max-Age=0")
+        }));
+        let users = core.auth.list_users().unwrap();
+        let external_user = users
+            .iter()
+            .find(|user| user.username.starts_with("oidc-"))
+            .unwrap();
+        assert!(!external_user.roles.contains("administrator"));
+        assert!(external_user.groups.contains("oidc:provider:family"));
+        let token = session
+            .strip_prefix("homekhelper_session=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let mut session_headers = HeaderMap::new();
+        session_headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={token}")).unwrap(),
+        );
+        assert_eq!(
+            browser_session(State(state), session_headers)
+                .await
+                .status(),
+            StatusCode::OK
+        );
     }
 }
