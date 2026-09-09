@@ -3,6 +3,10 @@ use async_trait::async_trait;
 use getrandom::fill as random_fill;
 use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
+use jsonwebtoken::{
+    Algorithm, DecodingKey, Validation, decode, decode_header,
+    jwk::{JwkSet, KeyOperations, PublicKeyUse},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,6 +27,7 @@ pub struct OidcProviderConfig {
     pub client_id: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    pub jwks_uri: String,
     pub redirect_uri: String,
     /// A SecretStore key; the secret itself is intentionally not serializable here.
     pub client_secret_key: Option<String>,
@@ -65,6 +70,7 @@ pub struct AuthorizationCodeExchange {
 #[async_trait]
 pub trait OidcHttpClient: Send + Sync {
     async fn discover(&self, url: &str) -> Result<OidcDiscoveryDocument>;
+    async fn jwks(&self, url: &str) -> Result<JwkSet>;
     async fn exchange_code(
         &self,
         endpoint: &str,
@@ -102,6 +108,20 @@ impl OidcHttpClient for ReqwestOidcHttpClient {
             .json()
             .await
             .context("decode OIDC discovery document")
+    }
+
+    async fn jwks(&self, url: &str) -> Result<JwkSet> {
+        validate_https_url("JWKS URI", url)?;
+        self.client
+            .get(url)
+            .send()
+            .await
+            .context("request OIDC JWKS")?
+            .error_for_status()
+            .context("OIDC JWKS endpoint returned an error")?
+            .json()
+            .await
+            .context("decode OIDC JWKS")
     }
 
     async fn exchange_code(
@@ -149,12 +169,14 @@ pub struct AuthorizationStart {
 struct PendingAuthorization {
     provider_id: String,
     expires_at_unix: u64,
+    nonce: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationCompletion {
     pub provider_id: String,
     pub code_verifier: String,
+    pub nonce: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -164,6 +186,39 @@ pub struct OidcClaims {
     pub email: Option<String>,
     #[serde(default)]
     pub groups: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SignedIdTokenClaims {
+    iss: String,
+    sub: String,
+    aud: Audience,
+    #[serde(default)]
+    azp: Option<String>,
+    exp: u64,
+    nonce: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Audience {
+    fn contains(&self, expected: &str) -> bool {
+        match self {
+            Self::One(value) => value == expected,
+            Self::Many(values) => values.iter().any(|value| value == expected),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +247,7 @@ impl OidcService {
         validate_provider(provider)?;
         let state = random_token()?;
         let verifier = random_verifier()?;
+        let nonce = random_token()?;
         let state_key = token_hash(&state);
         let expires_at_unix = now_unix()? + OIDC_STATE_LIFETIME.as_secs();
         self.secrets
@@ -205,6 +261,7 @@ impl OidcService {
         let pending = PendingAuthorization {
             provider_id: provider.id.clone(),
             expires_at_unix,
+            nonce: nonce.clone(),
         };
         let inserted = match self.state.insert_if_absent(
             OIDC_STATE_NAMESPACE,
@@ -228,7 +285,12 @@ impl OidcService {
             bail!("OIDC authorization state collision")
         }
         Ok(AuthorizationStart {
-            authorization_url: authorization_url(provider, &state, &pkce_challenge(&verifier))?,
+            authorization_url: authorization_url(
+                provider,
+                &state,
+                &pkce_challenge(&verifier),
+                &nonce,
+            )?,
             state,
             expires_at_unix,
         })
@@ -267,6 +329,7 @@ impl OidcService {
         Ok(AuthorizationCompletion {
             provider_id: pending.provider_id,
             code_verifier: verifier,
+            nonce: pending.nonce,
         })
     }
 
@@ -293,11 +356,11 @@ impl OidcService {
             client_id,
             authorization_endpoint: discovery.authorization_endpoint,
             token_endpoint: discovery.token_endpoint,
+            jwks_uri: discovery.jwks_uri,
             redirect_uri,
             client_secret_key,
         };
         validate_provider(&provider)?;
-        validate_https_url("JWKS URI", &discovery.jwks_uri)?;
         if let Some(userinfo_endpoint) = discovery.userinfo_endpoint {
             validate_https_url("UserInfo endpoint", &userinfo_endpoint)?;
         }
@@ -344,6 +407,50 @@ impl OidcService {
             .await?;
         validate_token_response(&response)?;
         Ok(response)
+    }
+
+    /// Complete an OIDC code flow only after the returned ID token has been verified against the
+    /// provider's JWKS. This is the production entry point; `exchange_authorization_code` is kept
+    /// for protocol-level callers that provide their own verifier.
+    pub async fn complete_authorization(
+        &self,
+        http: &dyn OidcHttpClient,
+        provider: &OidcProviderConfig,
+        state: &str,
+        code: &str,
+    ) -> Result<ExternalIdentity> {
+        validate_provider(provider)?;
+        validate_authorization_code(code)?;
+        let completion = self.consume_authorization_state(state).await?;
+        if completion.provider_id != provider.id {
+            bail!("OIDC authorization state belongs to another provider")
+        }
+        let client_secret = match &provider.client_secret_key {
+            Some(key) => Some(
+                self.secrets
+                    .get("oidc.client-secret", key)
+                    .await
+                    .context("load OIDC client secret")?
+                    .context("OIDC client secret is missing")?,
+            ),
+            None => None,
+        };
+        let response = http
+            .exchange_code(
+                &provider.token_endpoint,
+                AuthorizationCodeExchange {
+                    code: code.into(),
+                    code_verifier: completion.code_verifier,
+                    client_id: provider.client_id.clone(),
+                    redirect_uri: provider.redirect_uri.clone(),
+                    client_secret,
+                },
+            )
+            .await?;
+        validate_token_response(&response)?;
+        let jwks = http.jwks(&provider.jwks_uri).await?;
+        let claims = validate_id_token(provider, &jwks, &response.id_token, &completion.nonce)?;
+        Self::map_identity(provider, claims)
     }
 
     pub fn map_identity(
@@ -405,6 +512,7 @@ pub fn validate_provider(provider: &OidcProviderConfig) -> Result<()> {
         ("issuer", &provider.issuer),
         ("authorization endpoint", &provider.authorization_endpoint),
         ("token endpoint", &provider.token_endpoint),
+        ("JWKS URI", &provider.jwks_uri),
     ] {
         validate_https_url(label, url)?;
     }
@@ -420,16 +528,111 @@ pub fn validate_provider(provider: &OidcProviderConfig) -> Result<()> {
     Ok(())
 }
 
+/// Validate a signed OpenID Connect ID token using a provider's HTTPS-discovered JWKS.
+///
+/// Symmetric JWT algorithms are never accepted here: a public JWK must only verify a signature,
+/// never become an HMAC secret. The issuer, audience, expiry, subject, nonce, key usage, and key
+/// algorithm are all checked before claims are returned to identity mapping.
+pub fn validate_id_token(
+    provider: &OidcProviderConfig,
+    jwks: &JwkSet,
+    id_token: &str,
+    expected_nonce: &str,
+) -> Result<OidcClaims> {
+    validate_provider(provider)?;
+    if id_token.is_empty()
+        || id_token.len() > 16 * 1024
+        || id_token.bytes().any(|byte| byte.is_ascii_whitespace())
+        || expected_nonce.is_empty()
+        || expected_nonce.len() > 256
+    {
+        bail!("OIDC ID token or nonce is invalid")
+    }
+    let header = decode_header(id_token).context("decode OIDC ID token header")?;
+    if !allowed_id_token_algorithm(header.alg) {
+        bail!("OIDC ID token uses a disallowed signature algorithm")
+    }
+    let key_id = header.kid.context("OIDC ID token has no key id")?;
+    let jwk = jwks
+        .find(&key_id)
+        .context("OIDC ID token key id is not present in JWKS")?;
+    if !matches!(
+        jwk.common.public_key_use,
+        None | Some(PublicKeyUse::Signature)
+    ) {
+        bail!("OIDC JWK is not intended for signature verification")
+    }
+    if let Some(operations) = &jwk.common.key_operations
+        && !operations.contains(&KeyOperations::Verify)
+    {
+        bail!("OIDC JWK does not permit signature verification")
+    }
+    if let Some(algorithm) = jwk.common.key_algorithm {
+        let algorithm =
+            Algorithm::try_from(algorithm).context("OIDC JWK algorithm is unsupported")?;
+        if algorithm != header.alg {
+            bail!("OIDC JWK algorithm does not match ID token")
+        }
+    }
+    let key = DecodingKey::from_jwk(jwk).context("create OIDC verification key from JWKS")?;
+    let mut validation = Validation::new(header.alg);
+    validation.set_issuer(&[provider.issuer.as_str()]);
+    validation.set_audience(&[provider.client_id.as_str()]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    let claims = decode::<SignedIdTokenClaims>(id_token, &key, &validation)
+        .context("OIDC ID token signature or claims are invalid")?
+        .claims;
+    if claims.iss != provider.issuer || !claims.aud.contains(&provider.client_id) {
+        bail!("OIDC ID token issuer or audience does not match provider")
+    }
+    if matches!(claims.aud, Audience::Many(_))
+        && claims.azp.as_deref() != Some(provider.client_id.as_str())
+    {
+        bail!("OIDC ID token with multiple audiences has no matching authorized party")
+    }
+    if claims.nonce != expected_nonce {
+        bail!("OIDC ID token nonce does not match authorization request")
+    }
+    // `jsonwebtoken` has already applied this check. Keep it explicit here as well so this
+    // security-critical claim remains part of the local contract if the verifier changes.
+    if claims.exp <= now_unix()? {
+        bail!("OIDC ID token has expired")
+    }
+    Ok(OidcClaims {
+        subject: claims.sub,
+        display_name: claims.name,
+        email: claims.email,
+        groups: claims.groups,
+    })
+}
+
+fn allowed_id_token_algorithm(algorithm: Algorithm) -> bool {
+    matches!(
+        algorithm,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+            | Algorithm::EdDSA
+    )
+}
+
 fn authorization_url(
     provider: &OidcProviderConfig,
     state: &str,
     challenge: &str,
+    nonce: &str,
 ) -> Result<String> {
     let query = BTreeMap::from([
         ("client_id", provider.client_id.as_str()),
         ("code_challenge", challenge),
         ("code_challenge_method", "S256"),
         ("redirect_uri", provider.redirect_uri.as_str()),
+        ("nonce", nonce),
         ("response_type", "code"),
         ("scope", "openid profile email"),
         ("state", state),
@@ -572,7 +775,9 @@ fn percent_encode(value: &str) -> String {
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use ed25519_dalek::SigningKey;
     use homekhelper_secrets::SecretBackendKind;
+    use jsonwebtoken::{EncodingKey, Header, encode};
     use std::{collections::HashMap, sync::Mutex};
 
     #[derive(Default)]
@@ -612,10 +817,19 @@ mod tests {
         exchange: Mutex<Option<AuthorizationCodeExchange>>,
     }
 
+    struct ValidatingHttp {
+        token_response: OidcTokenResponse,
+        jwks: JwkSet,
+    }
+
     #[async_trait]
     impl OidcHttpClient for TestHttp {
         async fn discover(&self, _: &str) -> Result<OidcDiscoveryDocument> {
             Ok(self.discovery.clone())
+        }
+
+        async fn jwks(&self, _: &str) -> Result<JwkSet> {
+            Ok(JwkSet::default())
         }
 
         async fn exchange_code(
@@ -633,6 +847,25 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl OidcHttpClient for ValidatingHttp {
+        async fn discover(&self, _: &str) -> Result<OidcDiscoveryDocument> {
+            bail!("discovery is not expected during authorization completion")
+        }
+
+        async fn jwks(&self, _: &str) -> Result<JwkSet> {
+            Ok(self.jwks.clone())
+        }
+
+        async fn exchange_code(
+            &self,
+            _: &str,
+            _: AuthorizationCodeExchange,
+        ) -> Result<OidcTokenResponse> {
+            Ok(self.token_response.clone())
+        }
+    }
+
     fn provider() -> OidcProviderConfig {
         OidcProviderConfig {
             id: "authentik".into(),
@@ -640,6 +873,7 @@ mod tests {
             client_id: "homekhelper".into(),
             authorization_endpoint: "https://id.example/authorize".into(),
             token_endpoint: "https://id.example/token".into(),
+            jwks_uri: "https://id.example/jwks".into(),
             redirect_uri: "https://home.example/api/v1/oidc/callback".into(),
             client_secret_key: Some("oidc.authentik".into()),
         }
@@ -653,6 +887,45 @@ mod tests {
             jwks_uri: "https://id.example/jwks".into(),
             userinfo_endpoint: Some("https://id.example/userinfo".into()),
         }
+    }
+
+    fn signed_id_token(nonce: &str, audience: serde_json::Value) -> (String, JwkSet) {
+        let secret = [11_u8; 32];
+        let signing = SigningKey::from_bytes(&secret);
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(&secret);
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("oidc-test-key".into());
+        let token = encode(
+            &header,
+            &serde_json::json!({
+                "iss": "https://id.example",
+                "sub": "user-123",
+                "aud": audience,
+                "exp": now_unix().unwrap() + 60,
+                "nonce": nonce,
+                "name": "Alice",
+                "email": "alice@example.invalid",
+                "groups": ["family"],
+            }),
+            &EncodingKey::from_ed_der(&der),
+        )
+        .unwrap();
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({
+            "keys": [{
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": base64_url(&signing.verifying_key().to_bytes()),
+                "kid": "oidc-test-key",
+                "use": "sig",
+                "alg": "EdDSA",
+            }]
+        }))
+        .unwrap();
+        (token, jwks)
     }
 
     #[tokio::test]
@@ -753,6 +1026,46 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn authorization_completion_verifies_the_signed_id_token_before_identity_mapping() {
+        let state = StateStore::open(":memory:").unwrap();
+        let secrets = Arc::new(TestSecrets::default());
+        secrets
+            .put("oidc.client-secret", "oidc.authentik", b"client-secret")
+            .await
+            .unwrap();
+        let service = OidcService::new(state, secrets);
+        let start = service.begin_authorization(&provider()).await.unwrap();
+        let nonce = url::Url::parse(&start.authorization_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "nonce")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let (id_token, jwks) = signed_id_token(&nonce, serde_json::json!("homekhelper"));
+        let http = ValidatingHttp {
+            token_response: OidcTokenResponse {
+                access_token: "access-token".into(),
+                id_token,
+                token_type: "Bearer".into(),
+                expires_in: Some(60),
+            },
+            jwks,
+        };
+        let identity = service
+            .complete_authorization(&http, &provider(), &start.state, "opaque-code")
+            .await
+            .unwrap();
+        assert_eq!(identity.subject, "user-123");
+        assert_eq!(identity.groups, vec!["oidc:authentik:family"]);
+        assert!(
+            service
+                .complete_authorization(&http, &provider(), &start.state, "opaque-code")
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn invalid_state_and_pkce_or_provider_inputs_are_rejected() {
         let mut invalid = provider();
@@ -780,5 +1093,28 @@ mod tests {
         .unwrap();
         assert_eq!(identity.groups, vec!["oidc:authentik:family"]);
         assert!(!identity.groups.iter().any(|group| group.contains("admin")));
+    }
+
+    #[test]
+    fn signed_id_token_requires_matching_key_claims_and_nonce() {
+        let (token, jwks) = signed_id_token("expected-nonce", serde_json::json!("homekhelper"));
+        let claims = validate_id_token(&provider(), &jwks, &token, "expected-nonce").unwrap();
+        assert_eq!(claims.subject, "user-123");
+        assert_eq!(claims.groups, vec!["family"]);
+        assert!(validate_id_token(&provider(), &jwks, &token, "other-nonce").is_err());
+        assert!(
+            validate_id_token(&provider(), &JwkSet::default(), &token, "expected-nonce").is_err()
+        );
+        let tampered = format!("{token}x");
+        assert!(validate_id_token(&provider(), &jwks, &tampered, "expected-nonce").is_err());
+    }
+
+    #[test]
+    fn multiple_id_token_audiences_require_matching_authorized_party() {
+        let (token, jwks) = signed_id_token(
+            "expected-nonce",
+            serde_json::json!(["homekhelper", "another-client"]),
+        );
+        assert!(validate_id_token(&provider(), &jwks, &token, "expected-nonce").is_err());
     }
 }
