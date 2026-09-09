@@ -80,9 +80,42 @@ ecosystem before the architecture is proven.
 -   UPS integration
 -   richer device management
 
+## Phase 6 --- Optional multi-node networking
+
+HomeKhelper nodes remain independently useful. Multi-node support must be an optional module
+layer: disabling it must add no persistent network control plane or background work to
+`homekhelperd`.
+
+-   stable node identities and mutually authenticated enrollment
+-   explicit node membership, revocation, and audit records
+-   optional `network.wireguard` and `network.openvpn` provider plugins; neither protocol is
+    built into the core daemon
+-   peer health based on event-driven tunnel/link state, not continuous polling
+-   client endpoint selection that prefers the closest healthy node using explicit policy and
+    measured/advertised reachability; it must fail over rather than silently proxy arbitrary
+    traffic through a distant node
+
+### Mesh mode
+
+-   no master and no slave nodes
+-   all enrolled nodes are peers and may form direct encrypted links
+-   each node keeps its own local policy and administrative authority
+-   a node never treats a peer's local ACL as its own without an explicit shared-policy rule
+-   shared resources and policy replication, if enabled later, require conflict handling,
+    signatures, and revocation semantics rather than last-writer-wins configuration
+
+### Master/slave mode
+
+-   one explicitly elected/configured master and enrolled slave nodes
+-   all enrolled nodes are interconnected through the configured encrypted network provider
+-   the master is the authority for enrollment, shared policy, and replicated node configuration
+-   slaves fail closed for master-governed actions when the master policy cannot be verified;
+    their independently configured local recovery access remains available
+-   clients use the nearest healthy slave or master endpoint, while authorization is evaluated
+    against the master-governed policy for replicated resources
+
 ## Later possibilities
 
--   cluster support
 -   distributed storage integrations
 -   GPU resource management
 -   local AI integrations
