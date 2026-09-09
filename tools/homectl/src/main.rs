@@ -21,6 +21,8 @@ enum Command {
     Status,
     Plugins,
     Performance,
+    /// Revoke the bearer token currently supplied to homectl.
+    Logout,
     Policy {
         resource: String,
         action: String,
@@ -79,6 +81,16 @@ async fn main() -> Result<()> {
         Command::Performance => {
             let value: serde_json::Value = client
                 .get(format!("{}/api/v1/performance", cli.server))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Command::Logout => {
+            let value: serde_json::Value = client
+                .delete(format!("{}/api/v1/auth/tokens/current", cli.server))
                 .send()
                 .await?
                 .error_for_status()?

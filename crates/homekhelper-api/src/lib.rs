@@ -1016,6 +1016,46 @@ async fn create_api_token(State(state): State<ApiState>, headers: HeaderMap) -> 
     }
 }
 
+/// Revoke the bearer credential currently presented by a CLI or automation client. This route
+/// intentionally accepts only a bearer token: browser logout remains CSRF-protected separately.
+async fn revoke_current_api_token(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let Some(value) = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "Bearer authentication required")
+            .into_response();
+    };
+    let Some(token) = value
+        .strip_prefix("Bearer ")
+        .filter(|token| !token.is_empty())
+    else {
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "Bearer authentication required")
+            .into_response();
+    };
+    let subject = match state.core.auth.authenticate_session(token) {
+        Ok(subject) => subject,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+                .into_response();
+        }
+    };
+    match state.core.auth.revoke_session(token) {
+        Ok(()) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                "auth:api-token",
+                "auth.api_token.revoke",
+                true,
+                "opaque API token revoked",
+            );
+            Json(serde_json::json!({"revoked": true})).into_response()
+        }
+        Err(_) => ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+            .into_response(),
+    }
+}
+
 async fn users(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if let Err(error) = authorize(&state, &headers, "users", "users.manage").await {
         return error.into_response();
@@ -1588,6 +1628,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/tokens", post(create_api_token))
+        .route(
+            "/api/v1/auth/tokens/current",
+            delete(revoke_current_api_token),
+        )
         .route(
             "/api/v1/ui/preferences",
             get(get_ui_preferences).put(put_ui_preferences),

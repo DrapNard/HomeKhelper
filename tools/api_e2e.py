@@ -255,6 +255,15 @@ def main() -> int:
             with urllib.request.urlopen(bearer_request, timeout=2) as response:
                 if not json.load(response):
                     raise RuntimeError("opaque API token cannot authenticate an API client")
+            revoke_request = urllib.request.Request(
+                f"{BASE_URL}/api/v1/auth/tokens/current",
+                method="DELETE",
+                headers={"Authorization": f"Bearer {api_token}"},
+            )
+            with urllib.request.urlopen(revoke_request, timeout=2) as response:
+                if json.load(response) != {"revoked": True}:
+                    raise RuntimeError("API token revocation did not report success")
+            expect_status(lambda: urllib.request.urlopen(bearer_request, timeout=2), 401)
             with request(
                 opener,
                 "/api/v1/plugins/apps.core/operations/list",
