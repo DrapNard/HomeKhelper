@@ -1,17 +1,24 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use std::{
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 #[derive(Clone)]
 pub struct StateStore {
     inner: Arc<Mutex<Connection>>,
+    path: Option<Arc<PathBuf>>,
 }
 
 impl StateStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let on_disk_path = (path != Path::new(":memory:")).then(|| path.to_owned());
+        if let Some(path) = &on_disk_path {
+            reject_unsafe_state_path(path)?;
+        }
         let conn = Connection::open(path)?;
         // State includes credentials/session hashes, ACLs, and generation metadata. FULL
         // synchronous mode makes a successful commit durable across normal power loss; the
@@ -30,14 +37,19 @@ impl StateStore {
             );
         "#,
         )?;
-        Ok(Self {
+        let store = Self {
             inner: Arc::new(Mutex::new(conn)),
-        })
+            path: on_disk_path.map(Arc::new),
+        };
+        store.harden_file_permissions()?;
+        Ok(store)
     }
 
     pub fn put(&self, namespace: &str, key: &str, value: &str) -> Result<()> {
         let conn = self.inner.lock().expect("state mutex poisoned");
         conn.execute("INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value", (namespace,key,value))?;
+        drop(conn);
+        self.harden_file_permissions()?;
         Ok(())
     }
 
@@ -50,6 +62,8 @@ impl StateStore {
             "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO NOTHING",
             (namespace, key, value),
         )?;
+        drop(conn);
+        self.harden_file_permissions()?;
         Ok(changed == 1)
     }
 
@@ -59,6 +73,8 @@ impl StateStore {
             "DELETE FROM kv WHERE namespace=?1 AND key=?2",
             (namespace, key),
         )?;
+        drop(conn);
+        self.harden_file_permissions()?;
         Ok(())
     }
 
@@ -75,11 +91,74 @@ impl StateStore {
         let mut rows = stmt.query((namespace, key))?;
         Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
     }
+
+    fn harden_file_permissions(&self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        harden_file_permissions(path)
+    }
+}
+
+fn reject_unsafe_state_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("state database path must not be a symbolic link")
+        }
+        Ok(metadata) if !metadata.is_file() => bail!("state database path must be a regular file"),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("inspect state database {}", path.display()))
+        }
+    }
+}
+
+fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    sidecar.into()
+}
+
+#[cfg(unix)]
+fn harden_file_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for path in [
+        path.to_owned(),
+        sqlite_sidecar(path, "-wal"),
+        sqlite_sidecar(path, "-shm"),
+    ] {
+        match fs::metadata(&path) {
+            Ok(_) => fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).with_context(
+                || format!("restrict state file permissions for {}", path.display()),
+            )?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn harden_file_permissions(_: &Path) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temporary_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "homekhelper-state-{name}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
     #[test]
     fn kv_roundtrip() {
         let s = StateStore::open(":memory:").unwrap();
@@ -96,5 +175,42 @@ mod tests {
         assert!(s.insert_if_absent("x", "a", "first").unwrap());
         assert!(!s.insert_if_absent("x", "a", "second").unwrap());
         assert_eq!(s.get("x", "a").unwrap().as_deref(), Some("first"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_state_and_sidecars_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temporary_path("permissions.db");
+        let state = StateStore::open(&path).unwrap();
+        state.put("x", "a", "1").unwrap();
+        for file in [
+            path.clone(),
+            sqlite_sidecar(&path, "-wal"),
+            sqlite_sidecar(&path, "-shm"),
+        ] {
+            if file.exists() {
+                assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
+        drop(state);
+        let _ = fs::remove_file(sqlite_sidecar(&path, "-wal"));
+        let _ = fs::remove_file(sqlite_sidecar(&path, "-shm"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_state_path_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let target = temporary_path("target.db");
+        let link = temporary_path("link.db");
+        fs::write(&target, b"not a database").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(StateStore::open(&link).is_err());
+        let _ = fs::remove_file(link);
+        let _ = fs::remove_file(target);
     }
 }

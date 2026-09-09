@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -78,6 +79,11 @@ def main() -> int:
         )
         try:
             wait_for_health()
+            if os.name == "posix":
+                database_path = Path(state_dir) / "homekhelper.db"
+                database_mode = stat.S_IMODE(database_path.stat().st_mode)
+                if database_mode & 0o077:
+                    raise RuntimeError(f"state database has unsafe permissions: {database_mode:o}")
             cookies = http.cookiejar.CookieJar()
             opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
             with request(opener, "/api/v1/auth/status") as response:
