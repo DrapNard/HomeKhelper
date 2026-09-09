@@ -88,15 +88,19 @@ fn main() -> Result<()> {
     if !cfg!(target_os = "linux") {
         bail!("the share privileged helper is currently supported only on Linux")
     }
-    let request = request_from_stdin()?;
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    match command {
         CommandName::Plan => {
+            let request = request_from_stdin()?;
             let plan = plan(&request, &HelperPaths::default())?;
             for file in plan.files {
                 println!("{}", file.target.display());
             }
         }
-        CommandName::Apply => apply(&request, &HelperPaths::default(), &LinuxActions)?,
+        CommandName::Apply => {
+            let request = request_from_stdin()?;
+            apply(&request, &HelperPaths::default(), &LinuxActions)?
+        }
     }
     Ok(())
 }
