@@ -133,9 +133,13 @@ def main() -> int:
                 {"username": "e2eadmin", "password": "e2e-password-is-long-enough"},
             ) as response:
                 login = json.load(response)
+                session_cookie = response.headers.get("Set-Cookie", "")
             csrf = login["csrf_token"]
             if "token" in login:
                 raise RuntimeError("browser login response exposed the HttpOnly session token")
+            for attribute in ["HttpOnly", "SameSite=Strict", "Path=/"]:
+                if attribute not in session_cookie:
+                    raise RuntimeError(f"browser session cookie is missing {attribute}")
             expect_status(lambda: request(opener, "/api/v1/plugins"), 403)
             with request(opener, "/api/v1/auth/session") as response:
                 restored = json.load(response)
