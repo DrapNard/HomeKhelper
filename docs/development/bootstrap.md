@@ -78,6 +78,15 @@ cargo run -p homectl -- plugins
 cargo run -p homectl -- policy plugins plugin.view
 ```
 
+Create an opaque API token from the authenticated web session when automation is needed. It is
+shown once; supply it to `homectl` through the environment rather than a command-line argument:
+
+```bash
+HOMEKHELPER_API_TOKEN='…' cargo run -p homectl -- plugins
+```
+
+Changing the account password or disabling the account revokes its tokens along with its sessions.
+
 ## Build a generation manifest
 
 ```bash
