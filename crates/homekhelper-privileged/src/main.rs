@@ -23,9 +23,21 @@ enum CommandName {
 
 struct LinuxActions;
 
+/// Named provider commands must not inherit a caller-controlled execution environment. The
+/// helper intentionally has no generic command API, and its fixed PATH prevents binary shadowing
+/// when it is launched by a service manager or a future local transport.
+fn system_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LANG", "C");
+    command
+}
+
 impl SystemActions for LinuxActions {
     fn validate_samba(&self, configuration: &Path) -> Result<()> {
-        let status = Command::new("testparm")
+        let status = system_command("testparm")
             .args([
                 "--suppress-prompt",
                 configuration.to_str().context("Samba path")?,
@@ -38,7 +50,9 @@ impl SystemActions for LinuxActions {
     }
 
     fn reload_samba(&self) -> Result<()> {
-        let status = Command::new("systemctl").args(["reload", "smb"]).status()?;
+        let status = system_command("systemctl")
+            .args(["reload", "smb"])
+            .status()?;
         if !status.success() {
             bail!("Samba reload failed")
         }
@@ -46,7 +60,7 @@ impl SystemActions for LinuxActions {
     }
 
     fn reload_nfs(&self) -> Result<()> {
-        let status = Command::new("exportfs").arg("-ra").status()?;
+        let status = system_command("exportfs").arg("-ra").status()?;
         if !status.success() {
             bail!("NFS export reload failed")
         }
@@ -85,4 +99,30 @@ fn main() -> Result<()> {
         CommandName::Apply => apply(&request, &HelperPaths::default(), &LinuxActions)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_commands_use_a_fixed_minimal_environment() {
+        let command = system_command("testparm");
+        let environment: Vec<_> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            environment,
+            vec![
+                ("LANG".into(), Some("C".into())),
+                ("PATH".into(), Some("/usr/sbin:/usr/bin:/sbin:/bin".into())),
+            ]
+        );
+    }
 }
