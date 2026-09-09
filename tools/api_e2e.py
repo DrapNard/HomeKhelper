@@ -140,7 +140,24 @@ def main() -> int:
             for attribute in ["HttpOnly", "SameSite=Strict", "Path=/"]:
                 if attribute not in session_cookie:
                     raise RuntimeError(f"browser session cookie is missing {attribute}")
-            expect_status(lambda: request(opener, "/api/v1/plugins"), 403)
+            with request(opener, "/api/v1/plugins") as response:
+                if not json.load(response):
+                    raise RuntimeError("authenticated browser session cannot read plugins without CSRF")
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/plugins/apps.core/operations/upsert",
+                    {
+                        "id": "csrf-rejected-app",
+                        "name": "CSRF rejected app",
+                        "url": "https://example.invalid",
+                        "embed_url": None,
+                        "icon": None,
+                        "enabled": True,
+                    },
+                ),
+                403,
+            )
             with request(opener, "/api/v1/auth/session") as response:
                 restored = json.load(response)
             if restored.get("csrf_token") != csrf or "token" in restored:

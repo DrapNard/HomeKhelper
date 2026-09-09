@@ -287,6 +287,7 @@ fn subject_from_headers(
     headers: &HeaderMap,
     dev_bootstrap_auth: bool,
     auth: &AuthService,
+    require_csrf: bool,
 ) -> Result<Subject, ApiErrorResponse> {
     if dev_bootstrap_auth {
         return Ok(Subject::bootstrap_admin());
@@ -306,6 +307,11 @@ fn subject_from_headers(
         });
     }
     let cookie = browser_session_cookie(headers)?;
+    if !require_csrf {
+        return auth.authenticate_session(cookie).map_err(|_| {
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+        });
+    }
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok())
@@ -333,7 +339,34 @@ async fn authorize(
     resource: &str,
     action: &str,
 ) -> Result<Subject, ApiErrorResponse> {
-    let subject = match subject_from_headers(headers, state.dev_bootstrap_auth, &state.core.auth) {
+    authorize_with_csrf(state, headers, resource, action, false).await
+}
+
+async fn authorize_mutating(
+    state: &ApiState,
+    headers: &HeaderMap,
+    resource: &str,
+    action: &str,
+) -> Result<Subject, ApiErrorResponse> {
+    // Cookies are sent automatically by browsers. Require the session-bound CSRF value for
+    // every state-changing route, while safe reads and the WebSocket handshake need only the
+    // authenticated session (browser WebSocket APIs cannot add an arbitrary CSRF header).
+    authorize_with_csrf(state, headers, resource, action, true).await
+}
+
+async fn authorize_with_csrf(
+    state: &ApiState,
+    headers: &HeaderMap,
+    resource: &str,
+    action: &str,
+    require_csrf: bool,
+) -> Result<Subject, ApiErrorResponse> {
+    let subject = match subject_from_headers(
+        headers,
+        state.dev_bootstrap_auth,
+        &state.core.auth,
+        require_csrf,
+    ) {
         Ok(subject) => subject,
         Err(error) => {
             state
@@ -506,11 +539,12 @@ async fn put_ui_preferences(
     headers: HeaderMap,
     Json(preferences): Json<UiPreferences>,
 ) -> Response {
-    let subject = match authorize(&state, &headers, "ui.preferences", "ui.preferences.manage").await
-    {
-        Ok(subject) => subject,
-        Err(error) => return error.into_response(),
-    };
+    let subject =
+        match authorize_mutating(&state, &headers, "ui.preferences", "ui.preferences.manage").await
+        {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
     if let Err(error) = validate_ui_preferences(&preferences) {
         return ApiErrorResponse::new(StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -671,10 +705,11 @@ async fn browser_session(State(state): State<ApiState>, headers: HeaderMap) -> R
 }
 
 async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    let subject = match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth) {
-        Ok(subject) => subject,
-        Err(error) => return error.into_response(),
-    };
+    let subject =
+        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, true) {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
     let token = match browser_session_cookie(&headers) {
         Ok(token) => token,
         Err(error) => return error.into_response(),
@@ -717,7 +752,7 @@ async fn create_user(
     headers: HeaderMap,
     Json(request): Json<CreateUserRequest>,
 ) -> Response {
-    let subject = match authorize(&state, &headers, "users", "users.manage").await {
+    let subject = match authorize_mutating(&state, &headers, "users", "users.manage").await {
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
@@ -750,7 +785,7 @@ async fn update_user(
     Path(username): Path<String>,
     Json(request): Json<UpdateUserRequest>,
 ) -> Response {
-    let subject = match authorize(
+    let subject = match authorize_mutating(
         &state,
         &headers,
         &format!("user:{username}"),
@@ -796,7 +831,7 @@ async fn delete_user(
     headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Response {
-    let subject = match authorize(
+    let subject = match authorize_mutating(
         &state,
         &headers,
         &format!("user:{username}"),
@@ -847,7 +882,7 @@ async fn create_group(
     headers: HeaderMap,
     Json(request): Json<CreateGroupRequest>,
 ) -> Response {
-    let subject = match authorize(&state, &headers, "groups", "groups.manage").await {
+    let subject = match authorize_mutating(&state, &headers, "groups", "groups.manage").await {
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
@@ -879,11 +914,17 @@ async fn set_membership(
     Path(group): Path<String>,
     Json(request): Json<MembershipRequest>,
 ) -> Response {
-    let subject =
-        match authorize(&state, &headers, &format!("group:{group}"), "groups.manage").await {
-            Ok(subject) => subject,
-            Err(error) => return error.into_response(),
-        };
+    let subject = match authorize_mutating(
+        &state,
+        &headers,
+        &format!("group:{group}"),
+        "groups.manage",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
     match state
         .core
         .auth
@@ -919,7 +960,7 @@ async fn set_user_groups(
     Path(username): Path<String>,
     Json(request): Json<GroupsRequest>,
 ) -> Response {
-    let subject = match authorize(&state, &headers, "groups", "groups.manage").await {
+    let subject = match authorize_mutating(&state, &headers, "groups", "groups.manage").await {
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
@@ -967,7 +1008,7 @@ async fn upsert_acl_rule(
     headers: HeaderMap,
     Json(rule): Json<AclRule>,
 ) -> Response {
-    let subject = match authorize(&state, &headers, "policy", "policy.manage").await {
+    let subject = match authorize_mutating(&state, &headers, "policy", "policy.manage").await {
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
@@ -998,7 +1039,7 @@ async fn delete_acl_rule(
         return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid ACL rule id")
             .into_response();
     }
-    let subject = match authorize(&state, &headers, "policy", "policy.manage").await {
+    let subject = match authorize_mutating(&state, &headers, "policy", "policy.manage").await {
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
@@ -1146,7 +1187,8 @@ async fn plugin_invoke(
                 .into_response();
         }
     };
-    let subject = match authorize(&state, &headers, &resource, &operation.capability).await {
+    let subject = match authorize_mutating(&state, &headers, &resource, &operation.capability).await
+    {
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
@@ -1195,10 +1237,11 @@ async fn policy_check(
     headers: HeaderMap,
     Json(request): Json<PolicyRequest>,
 ) -> Response {
-    let subject = match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth) {
-        Ok(s) => s,
-        Err(r) => return r.into_response(),
-    };
+    let subject =
+        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, true) {
+            Ok(s) => s,
+            Err(r) => return r.into_response(),
+        };
     Json(state.core.policy.evaluate(&subject, &request).await).into_response()
 }
 
