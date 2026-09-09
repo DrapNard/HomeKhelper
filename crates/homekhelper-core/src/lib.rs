@@ -436,6 +436,29 @@ impl PluginManager {
         Ok(())
     }
 
+    /// Stop every registered plugin during daemon shutdown. All plugins receive a stop request
+    /// even when one fails; the caller receives a concise aggregate error after cleanup.
+    pub async fn shutdown(&self) -> Result<()> {
+        let ids: Vec<_> = self
+            .plugins
+            .read()
+            .expect("plugin lock poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        let mut failures = Vec::new();
+        for id in ids {
+            if let Err(error) = self.unregister(&id).await {
+                failures.push(format!("{id}: {error:#}"));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!("plugin shutdown failures: {}", failures.join("; ")))
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<Arc<dyn Plugin>> {
         self.plugins
             .read()
@@ -690,6 +713,23 @@ mod tests {
         assert_eq!(start_calls.load(Ordering::SeqCst), 1);
         assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
         assert!(manager.get("test.start-failure").is_none());
+    }
+
+    #[tokio::test]
+    async fn plugin_shutdown_stops_every_plugin_before_reporting_failures() {
+        let state = StateStore::open(":memory:").unwrap();
+        let manager = PluginManager::new(EventBus::new(8), state);
+        let (healthy, _, _, healthy_stops) = test_plugin("test.shutdown-healthy", false);
+        let (failing, _, _, failing_stops) = test_plugin("test.shutdown-failing", false);
+        failing.fail_stop.store(true, Ordering::SeqCst);
+        manager.register(healthy).await.unwrap();
+        manager.register(failing).await.unwrap();
+
+        assert!(manager.shutdown().await.is_err());
+        assert_eq!(healthy_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(failing_stops.load(Ordering::SeqCst), 1);
+        assert!(manager.get("test.shutdown-healthy").is_none());
+        assert!(manager.get("test.shutdown-failing").is_some());
     }
 
     #[tokio::test]

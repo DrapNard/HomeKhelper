@@ -13,7 +13,24 @@ use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{error, info};
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -51,7 +68,11 @@ async fn main() -> Result<()> {
         core.plugins.register(tailnet).await?;
     }
 
-    let mut api_state = ApiState::new(core, config.dev_bootstrap_auth, config.external_tls);
+    let mut api_state = ApiState::new(
+        Arc::clone(&core),
+        config.dev_bootstrap_auth,
+        config.external_tls,
+    );
     if let Some(oidc) = config.oidc {
         let secrets_root = config
             .state_path
@@ -79,6 +100,11 @@ async fn main() -> Result<()> {
     let app = router(api_state);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     info!(address=%config.listen, "HomeKhelper daemon started");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    if let Err(error) = core.plugins.shutdown().await {
+        error!(error = %error, "one or more plugins did not stop cleanly");
+    }
     Ok(())
 }
