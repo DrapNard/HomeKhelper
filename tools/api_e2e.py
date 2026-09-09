@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
@@ -64,6 +65,27 @@ def expect_status(callback, expected: int) -> None:
         actual = error.code
     if actual != expected:
         raise RuntimeError(f"expected HTTP {expected}, received {actual}")
+
+
+def expect_authenticated_websocket(cookies: http.cookiejar.CookieJar) -> None:
+    cookie = "; ".join(f"{item.name}={item.value}" for item in cookies)
+    if not cookie:
+        raise RuntimeError("browser login did not store a session cookie")
+    request_bytes = (
+        "GET /api/v1/events HTTP/1.1\r\n"
+        "Host: 127.0.0.1:9080\r\n"
+        "Connection: Upgrade\r\n"
+        "Upgrade: websocket\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        f"Cookie: {cookie}\r\n"
+        "\r\n"
+    ).encode()
+    with socket.create_connection(("127.0.0.1", 9080), timeout=2) as connection:
+        connection.sendall(request_bytes)
+        response = connection.recv(4096).decode("iso-8859-1")
+    if not response.startswith("HTTP/1.1 101 "):
+        raise RuntimeError(f"authenticated WebSocket handshake failed: {response.splitlines()[0]}")
 
 
 def main() -> int:
@@ -162,6 +184,7 @@ def main() -> int:
                 restored = json.load(response)
             if restored.get("csrf_token") != csrf or "token" in restored:
                 raise RuntimeError("browser session restore did not safely recover the CSRF token")
+            expect_authenticated_websocket(cookies)
             with request(opener, "/api/v1/ui/preferences", csrf=restored["csrf_token"]) as response:
                 preferences = json.load(response)
             if preferences.get("theme") != "light":
@@ -445,7 +468,7 @@ def main() -> int:
                 429,
             )
             print(
-                "API E2E passed: auth, browser CSRF restore, generic plugin operations, "
+                "API E2E passed: auth, browser CSRF and WebSocket restore, generic plugin operations, "
                 "ACL deny precedence, preferences, first-run bootstrap, logout, user safety, throttle, and audit log"
             )
             return 0
