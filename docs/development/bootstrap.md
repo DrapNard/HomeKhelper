@@ -86,6 +86,11 @@ HOMEKHELPER_API_TOKEN='…' cargo run -p homectl -- plugins
 ```
 
 Changing the account password or disabling the account revokes its tokens along with its sessions.
+To revoke the supplied automation token immediately:
+
+```bash
+HOMEKHELPER_API_TOKEN='…' cargo run -p homectl -- logout
+```
 
 ## Build a generation manifest
 
