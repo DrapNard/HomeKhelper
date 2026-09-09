@@ -14,6 +14,7 @@ use uuid::Uuid;
 const USERS_NAMESPACE: &str = "auth.users";
 const GROUPS_NAMESPACE: &str = "auth.groups";
 const SESSIONS_NAMESPACE: &str = "auth.sessions";
+const EXTERNAL_IDENTITIES_NAMESPACE: &str = "auth.external-identities";
 const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,6 +89,11 @@ struct StoredSession {
     user_id: Uuid,
     expires_at_unix: u64,
     csrf_token: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct StoredExternalIdentity {
+    user_id: Uuid,
 }
 
 #[derive(Clone, Debug)]
@@ -312,6 +318,56 @@ impl AuthService {
         self.issue_session(&stored.user)
     }
 
+    /// Resolve a verified external identity to a stable local account and issue a normal HomeKhelper
+    /// session. Automatic external provisioning never grants administrative roles or capabilities.
+    /// External groups are refreshed on each sign-in while locally assigned groups remain intact.
+    pub fn authenticate_external_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+        display_name: Option<&str>,
+        groups: BTreeSet<String>,
+    ) -> Result<Session> {
+        validate_external_identity_component("issuer", issuer, 2048)?;
+        validate_external_identity_component("subject", subject, 255)?;
+        let external_groups = groups
+            .into_iter()
+            .map(|group| normalize_group(&group))
+            .collect::<Result<BTreeSet<_>>>()?;
+        if external_groups
+            .iter()
+            .any(|group| !group.starts_with("oidc:"))
+        {
+            bail!("external identity groups must use a namespaced OIDC group")
+        }
+        let identity_key = external_identity_key(issuer, subject);
+        let user = match self
+            .state
+            .get(EXTERNAL_IDENTITIES_NAMESPACE, &identity_key)?
+        {
+            Some(value) => {
+                let identity: StoredExternalIdentity =
+                    serde_json::from_str(&value).context("stored external identity is invalid")?;
+                let mut stored = self.load_user_by_id_stored(identity.user_id)?;
+                if !stored.user.enabled {
+                    bail!("user is disabled")
+                }
+                refresh_external_user(&mut stored.user, display_name, external_groups)?;
+                self.state.put(
+                    USERS_NAMESPACE,
+                    &stored.user.username,
+                    &serde_json::to_string(&stored)?,
+                )?;
+                stored.user
+            }
+            None => self.provision_external_user(&identity_key, display_name, external_groups)?,
+        };
+        if !user.enabled {
+            bail!("user is disabled")
+        }
+        self.issue_session(&user)
+    }
+
     pub fn authenticate_session(&self, token: &str) -> Result<Subject> {
         let session = self.load_session(token)?;
         let user = self.load_user_by_id(session.user_id)?;
@@ -419,15 +475,118 @@ impl AuthService {
     }
 
     fn load_user_by_id(&self, id: Uuid) -> Result<UserRecord> {
+        Ok(self.load_user_by_id_stored(id)?.user)
+    }
+
+    fn load_user_by_id_stored(&self, id: Uuid) -> Result<StoredUser> {
         for (_, value) in self.state.list(USERS_NAMESPACE)? {
             let stored: StoredUser =
                 serde_json::from_str(&value).context("stored user is invalid")?;
             if stored.user.id == id {
-                return Ok(stored.user);
+                return Ok(stored);
             }
         }
         bail!("session user no longer exists")
     }
+
+    fn provision_external_user(
+        &self,
+        identity_key: &str,
+        display_name: Option<&str>,
+        groups: BTreeSet<String>,
+    ) -> Result<UserRecord> {
+        let username = format!("oidc-{}", &identity_key[..24]);
+        let mut password_material = [0_u8; 32];
+        random_fill(&mut password_material)
+            .map_err(|error| anyhow::anyhow!("generate external account credential: {error}"))?;
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            username: username.clone(),
+            display_name: normalized_external_display_name(display_name)?,
+            enabled: true,
+            groups,
+            roles: BTreeSet::new(),
+            capabilities: CapabilitySet::default(),
+        };
+        let stored = StoredUser {
+            user: user.clone(),
+            // No caller receives this random material. Its only purpose is to retain the same
+            // storage shape as local accounts while preventing password login for auto-provisioned
+            // external users until an administrator explicitly sets a local password.
+            password_hash: hash_password(&hex(&password_material))?,
+        };
+        let encoded = serde_json::to_string(&stored)?;
+        if !self
+            .state
+            .insert_if_absent(USERS_NAMESPACE, &username, &encoded)?
+        {
+            bail!("external identity username is already in use")
+        }
+        let inserted = self.state.insert_if_absent(
+            EXTERNAL_IDENTITIES_NAMESPACE,
+            identity_key,
+            &serde_json::to_string(&StoredExternalIdentity { user_id: user.id })?,
+        )?;
+        if inserted {
+            return Ok(user);
+        }
+        let mapping = self
+            .state
+            .get(EXTERNAL_IDENTITIES_NAMESPACE, identity_key)?
+            .context("external identity mapping disappeared")?;
+        let mapping: StoredExternalIdentity = serde_json::from_str(&mapping)?;
+        let mut existing = self.load_user_by_id_stored(mapping.user_id)?;
+        refresh_external_user(&mut existing.user, display_name, stored.user.groups)?;
+        self.state.put(
+            USERS_NAMESPACE,
+            &existing.user.username,
+            &serde_json::to_string(&existing)?,
+        )?;
+        Ok(existing.user)
+    }
+}
+
+fn validate_external_identity_component(label: &str, value: &str, maximum: usize) -> Result<()> {
+    if value.is_empty()
+        || value.len() > maximum
+        || value.bytes().any(|byte| byte.is_ascii_control())
+    {
+        bail!("external identity {label} is invalid")
+    }
+    Ok(())
+}
+
+fn external_identity_key(issuer: &str, subject: &str) -> String {
+    let mut identity = Vec::with_capacity(issuer.len() + subject.len() + 1);
+    identity.extend_from_slice(issuer.as_bytes());
+    identity.push(0);
+    identity.extend_from_slice(subject.as_bytes());
+    format!("{:x}", Sha256::digest(identity))
+}
+
+fn normalized_external_display_name(display_name: Option<&str>) -> Result<String> {
+    let display_name = display_name.unwrap_or("OIDC user").trim();
+    if display_name.is_empty()
+        || display_name.len() > 128
+        || display_name.contains(char::is_control)
+    {
+        bail!("external identity display name is invalid")
+    }
+    Ok(display_name.into())
+}
+
+fn refresh_external_user(
+    user: &mut UserRecord,
+    display_name: Option<&str>,
+    external_groups: BTreeSet<String>,
+) -> Result<()> {
+    if user.roles.contains("administrator") {
+        bail!("external identity maps to an administrator account")
+    }
+    user.groups.retain(|group| !group.starts_with("oidc:"));
+    user.groups.extend(external_groups);
+    user.display_name = normalized_external_display_name(display_name)?;
+    Ok(())
 }
 
 fn normalize_username(username: &str) -> Result<String> {
@@ -586,6 +745,59 @@ mod tests {
                 "{value:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn verified_external_identity_is_stable_non_admin_and_refreshes_only_external_groups() {
+        let auth = service();
+        let first = auth
+            .authenticate_external_identity(
+                "https://id.example",
+                "user-123",
+                Some("Alice"),
+                BTreeSet::from(["oidc:authentik:family".into()]),
+            )
+            .unwrap();
+        assert!(!first.subject.roles.contains("administrator"));
+        assert!(first.subject.groups.contains("oidc:authentik:family"));
+        assert!(
+            auth.authenticate_password(&first.subject.username, "correct horse battery staple")
+                .is_err()
+        );
+        auth.create_group("local", "Local").unwrap();
+        auth.set_group_membership(&first.subject.username, "local", true)
+            .unwrap();
+
+        let refreshed = auth
+            .authenticate_external_identity(
+                "https://id.example",
+                "user-123",
+                Some("Alice Updated"),
+                BTreeSet::from(["oidc:authentik:guests".into()]),
+            )
+            .unwrap();
+        assert_eq!(refreshed.subject.id, first.subject.id);
+        assert!(refreshed.subject.groups.contains("local"));
+        assert!(refreshed.subject.groups.contains("oidc:authentik:guests"));
+        assert!(!refreshed.subject.groups.contains("oidc:authentik:family"));
+
+        auth.update_user(
+            &first.subject.username,
+            UserUpdate {
+                enabled: Some(false),
+                password: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            auth.authenticate_external_identity(
+                "https://id.example",
+                "user-123",
+                Some("Alice"),
+                BTreeSet::new(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
