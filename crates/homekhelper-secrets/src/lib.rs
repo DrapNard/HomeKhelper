@@ -220,6 +220,11 @@ pub trait SecretStore: Send + Sync {
     async fn put(&self, namespace: &str, key: &str, secret: &[u8]) -> Result<()>;
     async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>>;
     async fn delete(&self, namespace: &str, key: &str) -> Result<()>;
+    /// Replace a secret atomically. Backends may later use this hook for hardware-backed key
+    /// rotation; callers never need to read a previous plaintext value to rotate it.
+    async fn rotate(&self, namespace: &str, key: &str, secret: &[u8]) -> Result<()> {
+        self.put(namespace, key, secret).await
+    }
 }
 fn safe_component(v: &str) -> Result<()> {
     if v.is_empty()
@@ -429,7 +434,9 @@ pub struct EncryptedVaultStore {
 
 impl EncryptedVaultStore {
     const MASTER_KEY_FILE: &'static str = ".homekhelper-vault-key";
+    const RECOVERY_FILE: &'static str = ".homekhelper-vault-recovery";
     const NONCE_LENGTH: usize = 24;
+    const RECOVERY_AAD: &'static [u8] = b"homekhelper-vault-recovery-v1";
 
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
@@ -451,6 +458,66 @@ impl EncryptedVaultStore {
     fn cipher(&self) -> Result<XChaCha20Poly1305> {
         XChaCha20Poly1305::new_from_slice(&self.master_key)
             .map_err(|_| anyhow::anyhow!("initialize encrypted vault"))
+    }
+
+    /// Store an encrypted recovery copy of this vault's master key. `recovery_key` must be a
+    /// high-entropy 32-byte value stored independently of this host (for example in an offline
+    /// password manager). It is never persisted by HomeKhelper.
+    pub fn configure_recovery_key(&self, recovery_key: &[u8; 32]) -> Result<()> {
+        let recovery_path = self.root.join(Self::RECOVERY_FILE);
+        let cipher = XChaCha20Poly1305::new_from_slice(recovery_key)
+            .map_err(|_| anyhow::anyhow!("initialize recovery vault cipher"))?;
+        let mut nonce = [0_u8; Self::NONCE_LENGTH];
+        random_fill(&mut nonce).map_err(|_| anyhow::anyhow!("generate vault recovery nonce"))?;
+        let ciphertext = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &self.master_key,
+                    aad: Self::RECOVERY_AAD,
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("encrypt vault recovery material"))?;
+        let mut stored = nonce.to_vec();
+        stored.extend(ciphertext);
+        atomic_private_write(&recovery_path, &stored)
+    }
+
+    /// Recreate a missing local vault master key from independently held recovery material.
+    /// This deliberately refuses to overwrite an existing key, preventing a recovery operation
+    /// from silently replacing a still-valid vault on a live host.
+    pub fn recover(root: impl Into<PathBuf>, recovery_key: &[u8; 32]) -> Result<Self> {
+        let root = root.into();
+        create_private_directory(&root)?;
+        let master_path = root.join(Self::MASTER_KEY_FILE);
+        if master_path.exists() {
+            bail!("encrypted vault master key already exists; refusing recovery overwrite")
+        }
+        let recovery_path = root.join(Self::RECOVERY_FILE);
+        reject_symlink(&recovery_path)?;
+        require_private_file(&recovery_path)?;
+        let stored = std::fs::read(&recovery_path).context("read vault recovery material")?;
+        if stored.len() <= Self::NONCE_LENGTH {
+            bail!("vault recovery material is malformed")
+        }
+        let (nonce, ciphertext) = stored.split_at(Self::NONCE_LENGTH);
+        let cipher = XChaCha20Poly1305::new_from_slice(recovery_key)
+            .map_err(|_| anyhow::anyhow!("initialize recovery vault cipher"))?;
+        let master_key = cipher
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: Self::RECOVERY_AAD,
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("vault recovery material authentication failed"))?;
+        let master_key: [u8; 32] = master_key
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("vault recovery material has an invalid key length"))?;
+        private_create_new(&master_path, &master_key)
+            .context("restore encrypted vault master key")?;
+        Ok(Self { root, master_key })
     }
 }
 
@@ -762,6 +829,61 @@ mod tests {
         *ciphertext.last_mut().unwrap() ^= 1;
         std::fs::write(path, ciphertext).unwrap();
         assert!(store.get("oidc", "client").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_vault_rotates_a_secret_without_exposing_its_previous_value() {
+        let root = temporary_vault_root();
+        let store = EncryptedVaultStore::new(&root).unwrap();
+        store.put("oidc", "client", b"old secret").await.unwrap();
+        store.rotate("oidc", "client", b"new secret").await.unwrap();
+        assert_eq!(
+            store.get("oidc", "client").await.unwrap(),
+            Some(b"new secret".to_vec())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_vault_recovers_a_missing_master_key_from_external_material() {
+        let root = temporary_vault_root();
+        let recovery_key = [9_u8; 32];
+        let store = EncryptedVaultStore::new(&root).unwrap();
+        store
+            .put("oidc", "client", b"recoverable secret")
+            .await
+            .unwrap();
+        store.configure_recovery_key(&recovery_key).unwrap();
+        let recovery = std::fs::read(root.join(EncryptedVaultStore::RECOVERY_FILE)).unwrap();
+        assert!(
+            !recovery
+                .windows(store.master_key.len())
+                .any(|candidate| candidate == store.master_key)
+        );
+        std::fs::remove_file(root.join(EncryptedVaultStore::MASTER_KEY_FILE)).unwrap();
+
+        let recovered = EncryptedVaultStore::recover(&root, &recovery_key).unwrap();
+        assert_eq!(
+            recovered.get("oidc", "client").await.unwrap(),
+            Some(b"recoverable secret".to_vec())
+        );
+        assert!(EncryptedVaultStore::recover(&root, &recovery_key).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn encrypted_vault_recovery_rejects_tampered_material() {
+        let root = temporary_vault_root();
+        let recovery_key = [9_u8; 32];
+        let store = EncryptedVaultStore::new(&root).unwrap();
+        store.configure_recovery_key(&recovery_key).unwrap();
+        let recovery = root.join(EncryptedVaultStore::RECOVERY_FILE);
+        let mut ciphertext = std::fs::read(&recovery).unwrap();
+        *ciphertext.last_mut().unwrap() ^= 1;
+        std::fs::write(recovery, ciphertext).unwrap();
+        std::fs::remove_file(root.join(EncryptedVaultStore::MASTER_KEY_FILE)).unwrap();
+        assert!(EncryptedVaultStore::recover(&root, &recovery_key).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

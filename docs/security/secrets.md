@@ -86,3 +86,12 @@ production-ready.
 Losing a TPM or motherboard must not unexpectedly make all server
 configuration permanently unrecoverable when the user has configured
 recovery material.
+
+### Current encrypted-vault recovery
+
+The encrypted-vault fallback can create a separate, authenticated recovery envelope for its
+32-byte master key. The envelope is encrypted with a caller-provided 256-bit recovery key and is
+not useful without that key. The recovery key must be stored independently of the server; it is
+never written by HomeKhelper. Recovery only recreates a *missing* local master-key file and
+refuses to overwrite an existing vault. This provides an explicit path for a failed host while
+avoiding a silent replacement of a live vault.
