@@ -67,6 +67,9 @@ pub struct HelperPaths {
     /// The only directory tree from which the helper may publish shares.
     pub managed_share_root: PathBuf,
     pub samba_include: PathBuf,
+    /// The administrator-owned Samba configuration that must explicitly include
+    /// `samba_include`. The helper never rewrites this file.
+    pub samba_main: PathBuf,
     pub nfs_exports: PathBuf,
     pub webdav_config: PathBuf,
     pub backup_directory: PathBuf,
@@ -77,6 +80,7 @@ impl Default for HelperPaths {
         Self {
             managed_share_root: PathBuf::from("/srv/homekhelper/shares"),
             samba_include: PathBuf::from("/etc/samba/smb.conf.d/homekhelper.conf"),
+            samba_main: PathBuf::from("/etc/samba/smb.conf"),
             nfs_exports: PathBuf::from("/etc/exports.d/homekhelper.exports"),
             webdav_config: PathBuf::from("/etc/homekhelper/webdav.json"),
             backup_directory: PathBuf::from("/var/lib/homekhelper/privileged-backups"),
@@ -203,6 +207,7 @@ pub fn apply(
         .iter()
         .any(|file| file.target == paths.webdav_config);
     if samba_changed {
+        verify_samba_include(paths)?;
         let temporary = temporary_path(&samba.target)?;
         write_file_atomic(&temporary, samba.content.as_bytes())?;
         let validation = actions.validate_samba(&temporary);
@@ -249,6 +254,29 @@ pub fn apply(
         )
         .context("restore live share providers after failed apply")?;
         return Err(error);
+    }
+    Ok(())
+}
+
+fn verify_samba_include(paths: &HelperPaths) -> Result<()> {
+    let main = fs::read_to_string(&paths.samba_main).with_context(|| {
+        format!(
+            "read administrator-owned Samba configuration {}",
+            paths.samba_main.display()
+        )
+    })?;
+    let included = main.lines().any(|line| {
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        key.trim().eq_ignore_ascii_case("include") && Path::new(value.trim()) == paths.samba_include
+    });
+    if !included {
+        bail!(
+            "Samba configuration {} must explicitly include {} before HomeKhelper can apply shares",
+            paths.samba_main.display(),
+            paths.samba_include.display()
+        )
     }
     Ok(())
 }
@@ -504,11 +532,20 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        fs::create_dir_all(&root).unwrap();
+        let samba_include = root.join("samba.conf");
+        let samba_main = root.join("smb.conf");
+        fs::write(
+            &samba_main,
+            format!("[global]\ninclude = {}\n", samba_include.display()),
+        )
+        .unwrap();
         HelperPaths {
             // The fixtures only render/apply temporary configuration files; `/tmp` is an
             // existing managed-root stand-in and no share service is started by these tests.
             managed_share_root: PathBuf::from("/tmp"),
-            samba_include: root.join("samba.conf"),
+            samba_include,
+            samba_main,
             nfs_exports: root.join("exports"),
             webdav_config: root.join("webdav.json"),
             backup_directory: root.join("backups"),
@@ -757,6 +794,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(actions.0.samba_reloads.get(), 1);
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn smb_apply_requires_an_administrator_configured_include() {
+        let paths = paths("missing-samba-include");
+        fs::write(&paths.samba_main, "[global]\n").unwrap();
+        let actions = TestActions::stable();
+        assert!(
+            apply(
+                &PrivilegedRequest::ApplyShares {
+                    shares: vec![share(ShareProvider::Smb)],
+                },
+                &paths,
+                &actions,
+            )
+            .is_err()
+        );
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 

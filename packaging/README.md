@@ -24,6 +24,16 @@ software deliberately. The helper validates, renders, validates again, applies a
 provider configuration, but it never accepts arbitrary shell commands. Do not enable this unit
 on a machine whose Samba/NFS/WebDAV installation has not been reviewed.
 
+For Samba, an administrator must add the following explicit include to the `[global]` section of
+the reviewed `/etc/samba/smb.conf` before enabling HomeKhelper share application:
+
+```text
+include = /etc/samba/smb.conf.d/homekhelper.conf
+```
+
+The helper refuses to edit the administrator-owned main Samba configuration or apply SMB shares
+until this include is present.
+
 The optional Tailnet policy bridge is off by default and does not appear in the web UI. Enable
 `HOMEKHELPER_TAILNET_POLICY=true` only alongside a reviewed Tailscale/Headscale identity source;
 the bridge is policy context, never a replacement for HomeKhelper ACLs.
