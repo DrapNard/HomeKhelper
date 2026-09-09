@@ -13,6 +13,18 @@ pub struct Config {
     /// Set only when an HTTPS reverse proxy is the public endpoint. The daemon itself remains
     /// plain HTTP, but browser session cookies are marked Secure.
     pub external_tls: bool,
+    /// Optional generic OIDC relying-party configuration. The client secret itself is referenced
+    /// by key and belongs in SecretStore, never in this environment configuration or SQLite.
+    pub oidc: Option<OidcSettings>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OidcSettings {
+    pub provider_id: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub client_secret_key: Option<String>,
 }
 
 impl Default for Config {
@@ -22,6 +34,7 @@ impl Default for Config {
             state_path: PathBuf::from("./homekhelper.db"),
             dev_bootstrap_auth: false,
             external_tls: false,
+            oidc: None,
         }
     }
 }
@@ -47,9 +60,33 @@ impl Config {
         if let Ok(enabled) = std::env::var("HOMEKHELPER_EXTERNAL_TLS") {
             config.external_tls = parse_bool("HOMEKHELPER_EXTERNAL_TLS", &enabled)?;
         }
+        config.oidc = oidc_from_environment()?;
         validate_security(&config)?;
         Ok(config)
     }
+}
+
+fn oidc_from_environment() -> Result<Option<OidcSettings>> {
+    let Ok(issuer) = std::env::var("HOMEKHELPER_OIDC_ISSUER") else {
+        return Ok(None);
+    };
+    let required = |name: &str| -> Result<String> {
+        let value = std::env::var(name)
+            .with_context(|| format!("{name} is required with HOMEKHELPER_OIDC_ISSUER"))?;
+        if value.trim().is_empty() {
+            bail!("{name} cannot be empty")
+        }
+        Ok(value)
+    };
+    Ok(Some(OidcSettings {
+        provider_id: required("HOMEKHELPER_OIDC_PROVIDER_ID")?,
+        issuer,
+        client_id: required("HOMEKHELPER_OIDC_CLIENT_ID")?,
+        redirect_uri: required("HOMEKHELPER_OIDC_REDIRECT_URI")?,
+        client_secret_key: std::env::var("HOMEKHELPER_OIDC_CLIENT_SECRET_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+    }))
 }
 
 fn validate_security(config: &Config) -> Result<()> {
@@ -101,6 +138,7 @@ mod tests {
             state_path: PathBuf::from("state.db"),
             dev_bootstrap_auth: true,
             external_tls: false,
+            oidc: None,
         };
         assert!(validate_security(&exposed).is_err());
         let loopback = Config {
@@ -117,6 +155,7 @@ mod tests {
             state_path: PathBuf::from("state.db"),
             dev_bootstrap_auth: false,
             external_tls: false,
+            oidc: None,
         };
         assert!(validate_security(&config).is_err());
         config.external_tls = true;

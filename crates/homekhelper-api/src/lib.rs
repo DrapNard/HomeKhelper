@@ -2,16 +2,17 @@ use async_trait::async_trait;
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Path, Request, State, WebSocketUpgrade,
+        DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
     middleware::Next,
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, patch, post, put},
 };
 use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
+use homekhelper_oidc::{OidcProviderConfig, OidcService, ReqwestOidcHttpClient};
 use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, OperationKind};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,6 +27,14 @@ pub struct ApiState {
     pub dev_bootstrap_auth: bool,
     pub secure_cookies: bool,
     login_throttle: Arc<LoginThrottle>,
+    oidc: Option<Arc<OidcApiConfiguration>>,
+}
+
+#[derive(Clone)]
+pub struct OidcApiConfiguration {
+    pub service: Arc<OidcService>,
+    pub provider: OidcProviderConfig,
+    pub http: Arc<ReqwestOidcHttpClient>,
 }
 
 impl ApiState {
@@ -35,7 +44,13 @@ impl ApiState {
             dev_bootstrap_auth,
             secure_cookies,
             login_throttle: Arc::new(LoginThrottle::default()),
+            oidc: None,
         }
+    }
+
+    pub fn with_oidc(mut self, oidc: OidcApiConfiguration) -> Self {
+        self.oidc = Some(Arc::new(oidc));
+        self
     }
 }
 
@@ -188,6 +203,18 @@ struct SessionResponse {
 #[derive(Serialize)]
 struct AuthenticationStatus {
     has_users: bool,
+}
+
+#[derive(Deserialize)]
+struct OidcCallbackQuery {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OidcProviderSummary {
+    id: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -687,6 +714,153 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
             ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid username or password")
                 .into_response()
         }
+    }
+}
+
+/// Begin an authorization-code-with-PKCE flow for the explicitly configured provider. This route
+/// does not authenticate a local user: the OIDC state/nonce pair is the browser-bound CSRF
+/// protection for the external redirect.
+async fn oidc_start(State(state): State<ApiState>, Path(provider_id): Path<String>) -> Response {
+    let Some(oidc) = &state.oidc else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC is not configured")
+            .into_response();
+    };
+    if provider_id != oidc.provider.id {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider not found")
+            .into_response();
+    }
+    match state.core.auth.has_users() {
+        Ok(true) => {}
+        Ok(false) => {
+            return ApiErrorResponse::new(
+                StatusCode::CONFLICT,
+                "create a local administrator before enabling OIDC login",
+            )
+            .into_response();
+        }
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not determine local authentication status",
+            )
+            .into_response();
+        }
+    }
+    match oidc.service.begin_authorization(&oidc.provider).await {
+        Ok(start) => Json(start).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "could not start OIDC authorization",
+        )
+        .into_response(),
+    }
+}
+
+async fn oidc_providers(State(state): State<ApiState>) -> Response {
+    let has_users = match state.core.auth.has_users() {
+        Ok(has_users) => has_users,
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not determine local authentication status",
+            )
+            .into_response();
+        }
+    };
+    let providers = state
+        .oidc
+        .as_ref()
+        .filter(|_| has_users)
+        .map(|oidc| {
+            vec![OidcProviderSummary {
+                id: oidc.provider.id.clone(),
+            }]
+        })
+        .unwrap_or_default();
+    Json(providers).into_response()
+}
+
+/// Complete the provider redirect only through a signed ID token and the single-use state stored
+/// by `oidc_start`. The resulting local browser session is the same opaque HttpOnly cookie used
+/// for password login.
+async fn oidc_callback(
+    State(state): State<ApiState>,
+    Path(provider_id): Path<String>,
+    Query(query): Query<OidcCallbackQuery>,
+) -> Response {
+    let Some(oidc) = &state.oidc else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC is not configured")
+            .into_response();
+    };
+    if provider_id != oidc.provider.id {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider not found")
+            .into_response();
+    }
+    if query.error.is_some() {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "OIDC authorization was rejected")
+            .into_response();
+    }
+    let (Some(state_token), Some(code)) = (query.state, query.code) else {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "OIDC callback is incomplete")
+            .into_response();
+    };
+    let identity = match oidc
+        .service
+        .complete_authorization(oidc.http.as_ref(), &oidc.provider, &state_token, &code)
+        .await
+    {
+        Ok(identity) => identity,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "OIDC authentication failed")
+                .into_response();
+        }
+    };
+    let groups = identity.groups.into_iter().collect();
+    let session = match state.core.auth.authenticate_external_identity(
+        &identity.issuer,
+        &identity.subject,
+        identity.display_name.as_deref(),
+        groups,
+    ) {
+        Ok(session) => session,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "OIDC account is unavailable")
+                .into_response();
+        }
+    };
+    if state
+        .core
+        .audit
+        .record(
+            &session.subject.username,
+            "auth",
+            "auth.oidc.login",
+            true,
+            "verified OIDC login",
+        )
+        .is_err()
+    {
+        return ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not record OIDC login",
+        )
+        .into_response();
+    }
+    let max_age = session.expires_at_unix.saturating_sub(current_unix());
+    let cookie = session_cookie(&session.token, max_age, state.secure_cookies);
+    let mut response = Redirect::to("/").into_response();
+    match axum::http::HeaderValue::from_str(&cookie) {
+        Ok(value) => {
+            response
+                .headers_mut()
+                .insert(axum::http::header::SET_COOKIE, value);
+            response
+        }
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create OIDC session",
+        )
+        .into_response(),
     }
 }
 
@@ -1300,6 +1474,12 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/status", get(authentication_status))
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/oidc/providers", get(oidc_providers))
+        .route("/api/v1/auth/oidc/{provider_id}/start", get(oidc_start))
+        .route(
+            "/api/v1/auth/oidc/{provider_id}/callback",
+            get(oidc_callback),
+        )
         .route("/api/v1/auth/logout", post(logout))
         .route(
             "/api/v1/ui/preferences",

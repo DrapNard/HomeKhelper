@@ -14,4 +14,5 @@ serde_json.workspace = true
 homekhelper-auth = { path = "../homekhelper-auth" }
 homekhelper-core = { path = "../homekhelper-core" }
 homekhelper-events = { path = "../homekhelper-events" }
+homekhelper-oidc = { path = "../homekhelper-oidc" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }

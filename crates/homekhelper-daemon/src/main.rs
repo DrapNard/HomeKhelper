@@ -1,5 +1,5 @@
 use anyhow::Result;
-use homekhelper_api::{ApiState, router};
+use homekhelper_api::{ApiState, OidcApiConfiguration, router};
 use homekhelper_config::Config;
 use homekhelper_core::Core;
 use homekhelper_module_apps::AppsPlugin;
@@ -9,6 +9,8 @@ use homekhelper_module_notifications::NotificationsPlugin;
 use homekhelper_module_shares::SharesPlugin;
 use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
+use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
+use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
 use std::sync::Arc;
 use tracing::info;
@@ -21,7 +23,7 @@ async fn main() -> Result<()> {
         .init();
     let config = Config::from_environment()?;
     let state_store = StateStore::open(&config.state_path)?;
-    let core = Arc::new(Core::new(state_store));
+    let core = Arc::new(Core::new(state_store.clone()));
     core.plugins
         .register(Arc::new(SystemPlugin::new(core.platform.clone())))
         .await?;
@@ -42,11 +44,32 @@ async fn main() -> Result<()> {
     core.policy.register(tailnet.clone());
     core.plugins.register(tailnet).await?;
 
-    let app = router(ApiState::new(
-        core,
-        config.dev_bootstrap_auth,
-        config.external_tls,
-    ));
+    let mut api_state = ApiState::new(core, config.dev_bootstrap_auth, config.external_tls);
+    if let Some(oidc) = config.oidc {
+        let secrets_root = config
+            .state_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("secrets");
+        let secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
+        let service = Arc::new(OidcService::new(state_store.clone(), secrets));
+        let http = Arc::new(ReqwestOidcHttpClient::new()?);
+        let provider = OidcService::discover_provider(
+            http.as_ref(),
+            oidc.provider_id,
+            oidc.issuer,
+            oidc.client_id,
+            oidc.redirect_uri,
+            oidc.client_secret_key,
+        )
+        .await?;
+        api_state = api_state.with_oidc(OidcApiConfiguration {
+            service,
+            provider,
+            http,
+        });
+    }
+    let app = router(api_state);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     info!(address=%config.listen, "HomeKhelper daemon started");
     axum::serve(listener, app).await?;

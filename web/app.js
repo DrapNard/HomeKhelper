@@ -604,6 +604,7 @@ async function initialize() {
       showBootstrap();
       return;
     }
+    await loadOidcProvider();
   } catch (error) {
     toast(errorMessage(error, 'Could not start authentication.'));
   }
@@ -632,6 +633,21 @@ function showBootstrap() {
 function showLogin() {
   const dialog = document.querySelector('#login-dialog');
   if (!dialog.open) dialog.showModal();
+}
+
+async function loadOidcProvider() {
+  const link = document.querySelector('#oidc-login');
+  link.hidden = true;
+  try {
+    const response = await fetch('/api/v1/auth/oidc/providers', { credentials: 'same-origin' });
+    if (!response.ok) return;
+    const providers = await response.json();
+    if (providers.length !== 1) return;
+    link.href = `/api/v1/auth/oidc/${encodeURIComponent(providers[0].id)}/start`;
+    link.hidden = false;
+  } catch {
+    // Local password login remains available if the optional OIDC provider cannot be discovered.
+  }
 }
 
 initialize();

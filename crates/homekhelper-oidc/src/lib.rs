@@ -18,6 +18,7 @@ use std::{
 const OIDC_STATE_NAMESPACE: &str = "oidc.authorization-state";
 const OIDC_PENDING_SECRET_NAMESPACE: &str = "oidc.pending";
 const OIDC_STATE_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const MAX_PENDING_AUTHORIZATIONS: usize = 1024;
 const OIDC_DISCOVERY_SUFFIX: &str = "/.well-known/openid-configuration";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -245,6 +246,9 @@ impl OidcService {
         provider: &OidcProviderConfig,
     ) -> Result<AuthorizationStart> {
         validate_provider(provider)?;
+        if self.discard_expired_authorizations().await? >= MAX_PENDING_AUTHORIZATIONS {
+            bail!("too many pending OIDC authorizations")
+        }
         let state = random_token()?;
         let verifier = random_verifier()?;
         let nonce = random_token()?;
@@ -294,6 +298,25 @@ impl OidcService {
             state,
             expires_at_unix,
         })
+    }
+
+    async fn discard_expired_authorizations(&self) -> Result<usize> {
+        let now = now_unix()?;
+        let mut active = 0;
+        for (key, value) in self.state.list(OIDC_STATE_NAMESPACE)? {
+            let pending: PendingAuthorization = serde_json::from_str(&value)
+                .context("stored OIDC authorization state is invalid")?;
+            if pending.expires_at_unix <= now {
+                self.state.delete(OIDC_STATE_NAMESPACE, &key)?;
+                let _ = self
+                    .secrets
+                    .delete(OIDC_PENDING_SECRET_NAMESPACE, &key)
+                    .await;
+            } else {
+                active += 1;
+            }
+        }
+        Ok(active)
     }
 
     /// Consume an authorization state once. The associated PKCE verifier is stored in

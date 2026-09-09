@@ -43,6 +43,33 @@ account and a private state directory.
 `HOMEKHELPER_DEV_BOOTSTRAP_AUTH=true` is a test-only identity bypass. It is rejected for
 non-loopback listeners and must never be used in a deployed installation.
 
+## Optional OIDC login
+
+OIDC is disabled unless all of these non-secret settings are present:
+
+```bash
+HOMEKHELPER_OIDC_PROVIDER_ID=authentik
+HOMEKHELPER_OIDC_ISSUER=https://id.example
+HOMEKHELPER_OIDC_CLIENT_ID=homekhelper
+HOMEKHELPER_OIDC_REDIRECT_URI=https://home.example/api/v1/auth/oidc/authentik/callback
+```
+
+For a confidential client, set `HOMEKHELPER_OIDC_CLIENT_SECRET_KEY` to the identifier of a value
+already stored in the platform SecretStore under the `oidc.client-secret` namespace. Never put a
+client secret in an environment variable, TOML file, or SQLite database. The configured issuer is
+discovered once at startup; HomeKhelper verifies the signed ID token, issuer, audience, expiry,
+nonce, and JWKS key before issuing a normal local browser session.
+
+On a service installation, write the value as the daemon account from standard input only:
+
+```bash
+sudo -u homekhelper homectl secret put oidc.client-secret authentik \
+  --state-path /var/lib/homekhelper/homekhelper.db < /secure/path/oidc-client-secret
+```
+
+The `authentik` key above must match `HOMEKHELPER_OIDC_CLIENT_SECRET_KEY`. `homectl` never accepts
+the secret as a command argument and does not print its contents.
+
 ## CLI
 
 ```bash

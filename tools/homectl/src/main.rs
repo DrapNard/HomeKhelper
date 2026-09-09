@@ -1,5 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use homekhelper_secrets::platform_default;
+use std::{io::Read, path::PathBuf};
 
 #[derive(Parser)]
 #[command(name = "homectl", about = "HomeKhelper administration CLI")]
@@ -15,7 +17,27 @@ enum Command {
     Status,
     Plugins,
     Performance,
-    Policy { resource: String, action: String },
+    Policy {
+        resource: String,
+        action: String,
+    },
+    /// Manage local encrypted secrets. Values are accepted only on stdin.
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCommand {
+    /// Store one secret read from standard input without logging it.
+    Put {
+        namespace: String,
+        key: String,
+        /// Database path used by the daemon; its parent contains the SecretStore directory.
+        #[arg(long, default_value = "./homekhelper.db")]
+        state_path: PathBuf,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -63,6 +85,27 @@ async fn main() -> Result<()> {
                 .json()
                 .await?;
             println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Command::Secret {
+            command:
+                SecretCommand::Put {
+                    namespace,
+                    key,
+                    state_path,
+                },
+        } => {
+            let mut value = Vec::new();
+            std::io::stdin().read_to_end(&mut value)?;
+            if value.is_empty() {
+                anyhow::bail!("secret standard input is empty")
+            }
+            let root = state_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("secrets");
+            let store = platform_default(root);
+            store.put(&namespace, &key, &value).await?;
+            eprintln!("stored secret {namespace}/{key}");
         }
     }
     Ok(())

@@ -437,6 +437,11 @@ dialog form {
   padding: 10px;
   border-radius: 10px;
 }
+.oidc-login {
+  display: block;
+  margin-top: 0.8rem;
+  text-align: center;
+}
 [data-theme='dark'] {
   color-scheme: dark;
   --surface: rgba(32, 34, 45, 0.86);
