@@ -30,6 +30,19 @@ The architecture should permit support for:
 
 HomeKhelper must not require one specific SSO product.
 
+### Current OIDC implementation
+
+When configured, the daemon discovers exactly one generic OIDC provider at startup. Browser login
+uses Authorization Code with PKCE S256. A short-lived, single-use transaction is bound to an
+HttpOnly, SameSite=Lax cookie; the callback rejects a missing or mismatched cookie state. ID tokens
+must have a permitted asymmetric signature algorithm, a matching JWKS key, issuer, audience,
+authorized party where required, expiry, subject, and nonce. The provider client secret is resolved
+only through SecretStore.
+
+Verified external identities are mapped persistently and receive deterministic non-administrator
+local accounts. Provider groups are namespaced (for example `oidc:authentik:family`); they cannot
+grant administrator status. Local accounts always remain available as recovery access.
+
 ## Authentik
 
 Authentik is a recommended optional integration, not part of the

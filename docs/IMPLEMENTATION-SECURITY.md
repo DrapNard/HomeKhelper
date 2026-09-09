@@ -5,6 +5,10 @@ The current backends are pre-alpha foundations.
 - SQLite remains the core state database because its SQL/index/transaction capabilities outweigh the small memory savings of replacing it with a KV store.
 - Linux secrets use `systemd-creds`: TPM2 when detected, otherwise host-encrypted credentials. When `systemd-creds` is unavailable, the daemon uses a local XChaCha20-Poly1305 encrypted vault with private file permissions; failure to initialize any backend fails closed. Recovery/export policy still needs its dedicated RFC.
 - macOS secrets use Security.framework directly. Secret values are not passed through a command-line process argument.
+- Optional OIDC uses discovery, Authorization Code with PKCE S256, a single-use browser-bound
+  transaction state, nonce-bound signed ID-token validation against the provider JWKS, and
+  non-administrative external identity provisioning. Its interoperability still needs integration
+  coverage against real providers before production use.
 - Btrfs snapshots are real read-only subvolume snapshots under a managed snapshot directory.
 - APFS currently supports safe local snapshot creation only. Delete/rollback are intentionally not claimed yet.
 - `corec` generations verify a trusted Ed25519 signer, every payload hash, and the target OS/architecture before staged installation. Activation and rollback use durable atomic pointer files. Health-gated activation and SnapshotFS integration are still required before production use.

@@ -103,10 +103,12 @@ automation use cases without turning the core daemon into a monolith.
 HomeKhelper is in **early bootstrap / pre-alpha**. The repository already contains a working vertical-slice design for the Rust daemon, central policy engine, compile-time plugin registration, HTTP/WebSocket API, CLI tooling, generation manifest builder, platform abstraction, and an app-first customizable web shell.
 
 The current build is **not production-ready**. It has persistent local users/groups/sessions,
-central ACL evaluation, direct macOS Keychain access, signed generation verification, basic
-native/WASM runtime foundations, and managed share definitions. It does not yet provide a complete
-OIDC login flow, integrated native/WASM plugin lifecycle, a deployed privileged share-application
-helper, real SMB/NFS/WebDAV providers, or generation snapshot/restart health gates. Development
-bootstrap authentication is disabled by default and must not be enabled on an exposed server.
+central ACL evaluation, cookie/CSRF browser sessions, optional OIDC authorization-code login with
+PKCE and signed ID-token verification, direct macOS Keychain access, signed generation
+verification, basic native/WASM runtime foundations, and managed share definitions. It still lacks
+production integration validation against real OIDC providers, an integrated native/WASM plugin
+lifecycle, a deployed privileged share-application helper, real SMB/NFS/WebDAV providers, and
+generation snapshot/restart health gates. Development bootstrap authentication is disabled by
+default and must not be enabled on an exposed server.
 
 APIs and package formats may change before the first stable release.
