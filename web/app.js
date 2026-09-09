@@ -807,7 +807,11 @@ function renderPluginNav() {
     const b = document.createElement('button');
     b.className = 'nav-item' + (activeView === `plugin:${plugin}` ? ' active' : '');
     b.dataset.plugin = plugin;
-    b.innerHTML = `<span>◇</span><span>${item.title}</span>`;
+    const icon = document.createElement('span');
+    icon.textContent = '◇';
+    const title = document.createElement('span');
+    title.textContent = item.title;
+    b.append(icon, title);
     b.title = item.route;
     b.onclick = () => selectPluginPage(plugin, item.title);
     root.append(b);
