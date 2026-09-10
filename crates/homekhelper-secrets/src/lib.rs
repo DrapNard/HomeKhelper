@@ -422,6 +422,46 @@ impl SecretStore for UnavailableSecretStore {
     }
 }
 
+/// Prefer a platform credential backend, but retain an encrypted local vault when the platform
+/// helper exists yet is unusable for the daemon account. This occurs in minimal environments
+/// where the systemd credential executable is present but host-key access is denied. The
+/// fallback never writes plaintext and is kept outside the SQLite state database.
+struct FallbackSecretStore {
+    primary: Box<dyn SecretStore>,
+    fallback: EncryptedVaultStore,
+    kind: SecretBackendKind,
+}
+
+#[async_trait]
+impl SecretStore for FallbackSecretStore {
+    fn kind(&self) -> SecretBackendKind {
+        self.kind.clone()
+    }
+
+    async fn put(&self, namespace: &str, key: &str, secret: &[u8]) -> Result<()> {
+        match self.primary.put(namespace, key, secret).await {
+            Ok(()) => Ok(()),
+            Err(_) => self.fallback.put(namespace, key, secret).await,
+        }
+    }
+
+    async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        match self.primary.get(namespace, key).await {
+            Ok(Some(value)) => Ok(Some(value)),
+            Ok(None) | Err(_) => self.fallback.get(namespace, key).await,
+        }
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
+        let primary = self.primary.delete(namespace, key).await;
+        let fallback = self.fallback.delete(namespace, key).await;
+        match (primary, fallback) {
+            (Ok(()), _) | (_, Ok(())) => Ok(()),
+            (Err(error), Err(_)) => Err(error),
+        }
+    }
+}
+
 /// Encrypted local vault used only when platform facilities cannot protect a secret. Its master
 /// key is generated once with the operating system RNG and restricted to the local account that
 /// runs HomeKhelper. Each secret is independently XChaCha20-Poly1305 authenticated and encrypted.
@@ -730,9 +770,25 @@ pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
             .map(|x| x.status.success())
             .unwrap_or(false);
         if systemd_creds && Path::new("/sys/class/tpm/tpm0").exists() {
-            Box::new(SystemdCredentialsStore::tpm2(root))
+            let primary = SystemdCredentialsStore::tpm2(root.clone());
+            match EncryptedVaultStore::new(root) {
+                Ok(fallback) => Box::new(FallbackSecretStore {
+                    kind: primary.kind(),
+                    primary: Box::new(primary),
+                    fallback,
+                }),
+                Err(_) => Box::new(primary),
+            }
         } else if systemd_creds {
-            Box::new(SystemdCredentialsStore::host_encrypted(root))
+            let primary = SystemdCredentialsStore::host_encrypted(root.clone());
+            match EncryptedVaultStore::new(root) {
+                Ok(fallback) => Box::new(FallbackSecretStore {
+                    kind: primary.kind(),
+                    primary: Box::new(primary),
+                    fallback,
+                }),
+                Err(_) => Box::new(primary),
+            }
         } else {
             match EncryptedVaultStore::new(root) {
                 Ok(store) => Box::new(store),
@@ -761,6 +817,54 @@ mod tests {
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         ))
+    }
+
+    struct FailingSecretStore;
+
+    #[async_trait]
+    impl SecretStore for FailingSecretStore {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::Unavailable
+        }
+
+        async fn put(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+            bail!("intentional primary-store failure")
+        }
+
+        async fn get(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>> {
+            bail!("intentional primary-store failure")
+        }
+
+        async fn delete(&self, _: &str, _: &str) -> Result<()> {
+            bail!("intentional primary-store failure")
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_platform_backend_uses_the_encrypted_vault_fallback() {
+        let root = temporary_vault_root();
+        let fallback = EncryptedVaultStore::new(&root).unwrap();
+        let store = FallbackSecretStore {
+            primary: Box::new(FailingSecretStore),
+            fallback,
+            kind: SecretBackendKind::EncryptedVault,
+        };
+        store
+            .put("integration", "credential", b"not plaintext")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get("integration", "credential").await.unwrap(),
+            Some(b"not plaintext".to_vec())
+        );
+        let stored = std::fs::read(root.join("integration/credential.secret")).unwrap();
+        assert!(
+            !stored
+                .windows(b"not plaintext".len())
+                .any(|part| part == b"not plaintext")
+        );
+        store.delete("integration", "credential").await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
