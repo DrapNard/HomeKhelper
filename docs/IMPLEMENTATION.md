@@ -17,10 +17,10 @@ The encrypted-vault fallback and direct macOS Keychain backend are available, wh
 `systemd-creds`/TPM behavior remains deliberately fail-closed. Btrfs and APFS backends expose
 only the snapshot operations they can actually provide.
 
-These foundations are not a production-support claim: the Debian 13 installer and WebDAV
-provider have isolated VM coverage, but native/WASM package installation and lifecycle coverage,
-Samba/NFS deployment coverage, and real supported Linux/macOS integration coverage remain
-required before a stable release.
+These foundations are not a production-support claim: the Debian 13 installer and all three
+share providers have isolated VM coverage, but native/WASM package installation and lifecycle
+coverage, broader provider failure-mode coverage, and real supported Linux/macOS integration
+coverage remain required before a stable release.
 
 ## Continued implementation
 

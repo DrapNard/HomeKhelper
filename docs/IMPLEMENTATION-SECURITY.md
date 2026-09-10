@@ -16,8 +16,9 @@ The current backends are pre-alpha foundations.
 - Linux share application has a separate root helper with a bounded typed Unix-socket protocol,
   managed-root confinement, provider configuration validation, and rollback. The Debian 13
   installer validates systemd units and keeps the WebDAV sidecar disabled until a share needs it.
-  Its authenticated, CSRF-protected WebDAV path is covered in an isolated Debian VM; Samba/NFS
-  still require dedicated provider integration coverage.
+  Its authenticated, CSRF-protected WebDAV path and basic Samba/NFS provider flows are covered
+  in an isolated Debian VM. Broader protocol, identity-provider, and failure-mode coverage is
+  still required before a production support claim.
 - `corec` generations verify a trusted Ed25519 signer, every payload hash, and the target OS/architecture before staged installation. Activation and rollback use durable atomic pointer files. Health-gated activation and SnapshotFS integration are still required before production use.
 
 These implementations must not be described as production hardened until integration tests run on real Linux/Btrfs/TPM2 and macOS/APFS/Keychain hosts.

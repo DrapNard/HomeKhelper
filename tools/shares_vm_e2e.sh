@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Exercise SMB and NFS in an already provisioned disposable VM only.
+set -euo pipefail
+
+readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-/tmp/homekhelper-debian13/id_ed25519}"
+readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
+readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
+: "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
+
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<REMOTE
+set -euo pipefail
+jar="\$(mktemp)"
+csrf=''
+smb_user='hkh-e2e'
+smb_id='integration-smb-e2e'
+nfs_id='integration-nfs-e2e'
+shares='/srv/homekhelper/shares'
+nfs_mount='/mnt/homekhelper-nfs-e2e'
+cleanup() {
+  umount "\$nfs_mount" 2>/dev/null || true
+  rmdir "\$nfs_mount" 2>/dev/null || true
+  smbpasswd -x "\$smb_user" >/dev/null 2>&1 || true
+  userdel "\$smb_user" >/dev/null 2>&1 || true
+  if [ -n "\$csrf" ]; then
+    for id in "\$smb_id" "\$nfs_id"; do
+      curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove || true
+    done
+  fi
+  rm -f -- "\$jar"
+  rmdir "\$shares/\$smb_id" 2>/dev/null || true
+  rmdir "\$shares/\$nfs_id" 2>/dev/null || true
+}
+trap cleanup EXIT
+test ! -e "\$shares/\$smb_id"
+test ! -e "\$shares/\$nfs_id"
+! id --user "\$smb_user" >/dev/null 2>&1
+login=\$(curl -q --fail --silent --show-error --cookie-jar "\$jar" --header 'content-type: application/json' --data '{"username":"integration-admin","password":"${HOMEKHELPER_VM_ADMIN_PASSWORD}"}' http://127.0.0.1:9080/api/v1/auth/login)
+csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
+test -n "\$csrf"
+useradd --system --groups homekhelper --home-dir /nonexistent --shell /usr/sbin/nologin "\$smb_user"
+install --directory --owner "\$smb_user" --group "\$smb_user" --mode 0700 "\$shares/\$smb_id"
+install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$nfs_id"
+smb_password=\$(openssl rand -base64 24 | tr -d '\n' | tr '/+' 'AZ')
+printf '%s\n%s\n' "\$smb_password" "\$smb_password" | smbpasswd -s -a "\$smb_user" >/dev/null
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\",\"name\":\"Integration SMB E2E\",\"path\":\"\$smb_id\",\"protocol\":\"smb\",\"read_only\":false,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
+testparm --suppress-prompt >/dev/null
+printf '%s\n' 'SMB configuration passed.'
+smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -U "\$smb_user%\$smb_password" -c 'ls' >/dev/null
+printf '%s\n' 'SMB provider passed.'
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$nfs_id\",\"name\":\"Integration NFS E2E\",\"path\":\"\$nfs_id\",\"protocol\":\"nfs\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
+exportfs -v | grep --fixed-strings --quiet "\$shares/\$nfs_id"
+printf '%s\n' 'NFS export passed.'
+install --directory --mode 0700 "\$nfs_mount"
+mount -t nfs -o vers=3,ro 127.0.0.1:"\$shares/\$nfs_id" "\$nfs_mount"
+findmnt --noheadings --output FSTYPE --target "\$nfs_mount" | grep --fixed-strings --quiet nfs
+REMOTE
+printf '%s\n' 'SMB/NFS VM integration test passed.'
