@@ -19,6 +19,7 @@ members = [
   "crates/homekhelper-sdk",
   "crates/homekhelper-secrets",
   "crates/homekhelper-snapshotfs",
+  "crates/homekhelper-webauthn",
   "modules/system",
   "modules/apps",
   "modules/files",
@@ -63,6 +64,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 wasmi = "0.31"
 wat = "1"
+webauthn-rs = { version = "0.5.5", default-features = false, features = ["danger-allow-state-serialisation"] }
 
 [profile.release]
 opt-level = 3

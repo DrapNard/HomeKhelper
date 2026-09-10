@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -76,6 +76,29 @@ impl StateStore {
         drop(conn);
         self.harden_file_permissions()?;
         Ok(())
+    }
+
+    /// Atomically consume a state value. Authentication ceremonies use this for their
+    /// server-held challenge state so a captured browser response cannot be replayed in a second
+    /// completion request.
+    pub fn take(&self, namespace: &str, key: &str) -> Result<Option<String>> {
+        let value = self.transaction(|transaction| {
+            let value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (namespace, key),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if value.is_some() {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (namespace, key),
+                )?;
+            }
+            Ok(value)
+        })?;
+        Ok(value)
     }
 
     /// Execute a small state transition atomically on the single SQLite connection. This is for
@@ -203,6 +226,17 @@ mod tests {
         assert!(s.insert_if_absent("x", "a", "first").unwrap());
         assert!(!s.insert_if_absent("x", "a", "second").unwrap());
         assert_eq!(s.get("x", "a").unwrap().as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn take_is_single_use() {
+        let store = StateStore::open(":memory:").unwrap();
+        store.put("ceremony", "state", "value").unwrap();
+        assert_eq!(
+            store.take("ceremony", "state").unwrap().as_deref(),
+            Some("value")
+        );
+        assert!(store.take("ceremony", "state").unwrap().is_none());
     }
 
     #[test]

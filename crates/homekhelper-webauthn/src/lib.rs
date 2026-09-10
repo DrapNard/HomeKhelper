@@ -1,0 +1,178 @@
+//! Server-side passkey ceremony state. Browser/API routes deliberately live elsewhere; this
+//! crate owns the replay-sensitive storage boundary and uses the maintained WebAuthn verifier.
+
+use anyhow::{Context, Result, bail};
+use homekhelper_state::StateStore;
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
+use uuid::Uuid;
+use webauthn_rs::prelude::{
+    CreationChallengeResponse, Passkey, PasskeyRegistration, RegisterPublicKeyCredential, Webauthn,
+    WebauthnBuilder,
+};
+
+const REGISTRATION_NAMESPACE: &str = "webauthn.registration";
+const PASSKEY_NAMESPACE: &str = "webauthn.passkeys";
+const CEREMONY_LIFETIME_SECONDS: u64 = 10 * 60;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingRegistration {
+    user_id: Uuid,
+    expires_at_unix: u64,
+    state: PasskeyRegistration,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredPasskey {
+    user_id: Uuid,
+    passkey: Passkey,
+}
+
+pub struct PasskeyService {
+    state: StateStore,
+    webauthn: Webauthn,
+}
+
+impl PasskeyService {
+    pub fn new(state: StateStore, rp_id: &str, origin: &str, rp_name: &str) -> Result<Self> {
+        if rp_name.trim().is_empty() || rp_name.len() > 128 {
+            bail!("WebAuthn relying-party name is invalid")
+        }
+        let origin = Url::parse(origin).context("WebAuthn origin is malformed")?;
+        if origin.scheme() != "https"
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+        {
+            bail!("WebAuthn origin must be an HTTPS origin without a path, query, or fragment")
+        }
+        let webauthn = WebauthnBuilder::new(rp_id, &origin)
+            .context("WebAuthn relying-party configuration is invalid")?
+            .rp_name(rp_name)
+            .build()
+            .context("build WebAuthn relying party")?;
+        Ok(Self { state, webauthn })
+    }
+
+    pub fn begin_registration(
+        &self,
+        user_id: Uuid,
+        username: &str,
+        display_name: &str,
+    ) -> Result<(String, CreationChallengeResponse)> {
+        let credentials = self.credentials_for_user(user_id)?;
+        let excluded = credentials
+            .iter()
+            .map(|credential| credential.cred_id().clone())
+            .collect();
+        let (challenge, registration) = self
+            .webauthn
+            .start_passkey_registration(user_id, username, display_name, Some(excluded))
+            .context("start passkey registration")?;
+        let id = Uuid::new_v4().to_string();
+        let pending = PendingRegistration {
+            user_id,
+            expires_at_unix: now_unix()? + CEREMONY_LIFETIME_SECONDS,
+            state: registration,
+        };
+        self.state
+            .insert_if_absent(
+                REGISTRATION_NAMESPACE,
+                &id,
+                &serde_json::to_string(&pending)?,
+            )?
+            .then_some(())
+            .context("WebAuthn ceremony identifier collision")?;
+        Ok((id, challenge))
+    }
+
+    /// Completes a registration exactly once. The pending state is consumed before credential
+    /// validation, so even a malformed response cannot be replayed against the same challenge.
+    pub fn finish_registration(
+        &self,
+        ceremony_id: &str,
+        user_id: Uuid,
+        response: &RegisterPublicKeyCredential,
+    ) -> Result<()> {
+        let pending = self
+            .state
+            .take(REGISTRATION_NAMESPACE, ceremony_id)?
+            .context("unknown or already consumed WebAuthn registration ceremony")?;
+        let pending: PendingRegistration = serde_json::from_str(&pending)
+            .context("stored WebAuthn registration state is invalid")?;
+        if pending.user_id != user_id {
+            bail!("WebAuthn registration ceremony belongs to another user")
+        }
+        if pending.expires_at_unix < now_unix()? {
+            bail!("WebAuthn registration ceremony has expired")
+        }
+        let passkey = self
+            .webauthn
+            .finish_passkey_registration(response, &pending.state)
+            .context("complete passkey registration")?;
+        if self
+            .state
+            .list(PASSKEY_NAMESPACE)?
+            .into_iter()
+            .map(|(_, stored)| serde_json::from_str::<StoredPasskey>(&stored))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .any(|stored| stored.passkey.cred_id() == passkey.cred_id())
+        {
+            bail!("WebAuthn credential is already registered")
+        }
+        self.state.put(
+            PASSKEY_NAMESPACE,
+            &Uuid::new_v4().to_string(),
+            &serde_json::to_string(&StoredPasskey { user_id, passkey })?,
+        )
+    }
+
+    fn credentials_for_user(&self, user_id: Uuid) -> Result<Vec<Passkey>> {
+        let mut credentials = Vec::new();
+        for (_, stored) in self.state.list(PASSKEY_NAMESPACE)? {
+            let stored: StoredPasskey =
+                serde_json::from_str(&stored).context("stored WebAuthn credential is invalid")?;
+            if stored.user_id == user_id {
+                credentials.push(stored.passkey);
+            }
+        }
+        Ok(credentials)
+    }
+}
+
+fn now_unix() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_state_is_persisted_server_side_with_a_unique_id() {
+        let state = StateStore::open(":memory:").unwrap();
+        let service = PasskeyService::new(
+            state.clone(),
+            "home.example",
+            "https://home.example",
+            "HomeKhelper",
+        )
+        .unwrap();
+        let user = Uuid::new_v4();
+        let (first, _) = service.begin_registration(user, "alice", "Alice").unwrap();
+        let (second, _) = service.begin_registration(user, "alice", "Alice").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(state.list(REGISTRATION_NAMESPACE).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn relying_party_requires_an_https_origin() {
+        let state = StateStore::open(":memory:").unwrap();
+        assert!(
+            PasskeyService::new(state, "home.example", "http://home.example", "HomeKhelper")
+                .is_err()
+        );
+    }
+}
