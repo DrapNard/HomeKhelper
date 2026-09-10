@@ -34,6 +34,9 @@ pub struct OidcSettings {
     pub client_id: String,
     pub redirect_uri: String,
     pub client_secret_key: Option<String>,
+    /// Optional PEM-encoded private certificate authority used solely for the OIDC provider.
+    /// This permits securely connecting to an internal IdP without disabling HTTPS validation.
+    pub ca_certificate: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -113,6 +116,10 @@ fn oidc_from_environment() -> Result<Option<OidcSettings>> {
         client_secret_key: std::env::var("HOMEKHELPER_OIDC_CLIENT_SECRET_KEY")
             .ok()
             .filter(|value| !value.trim().is_empty()),
+        ca_certificate: std::env::var("HOMEKHELPER_OIDC_CA_CERTIFICATE")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from),
     }))
 }
 
@@ -131,6 +138,12 @@ fn validate_security(config: &Config) -> Result<()> {
         && !socket.is_absolute()
     {
         bail!("HOMEKHELPER_PRIVILEGED_SOCKET must be an absolute Unix socket path")
+    }
+    if let Some(oidc) = &config.oidc
+        && let Some(certificate) = &oidc.ca_certificate
+        && !certificate.is_absolute()
+    {
+        bail!("HOMEKHELPER_OIDC_CA_CERTIFICATE must be an absolute path")
     }
     Ok(())
 }
@@ -215,5 +228,22 @@ mod tests {
     fn optional_tailnet_policy_defaults_to_off() {
         assert!(!Config::default().tailnet_policy);
         assert!(parse_bool("HOMEKHELPER_TAILNET_POLICY", "true").unwrap());
+    }
+
+    #[test]
+    fn oidc_private_ca_must_use_an_absolute_path() {
+        let mut config = Config::default();
+        config.oidc = Some(OidcSettings {
+            provider_id: "keycloak".into(),
+            issuer: "https://id.example".into(),
+            client_id: "homekhelper".into(),
+            redirect_uri: "https://home.example/callback".into(),
+            client_secret_key: None,
+            ca_certificate: Some(PathBuf::from("ca.pem")),
+        });
+        assert!(validate_security(&config).is_err());
+        config.oidc.as_mut().unwrap().ca_certificate =
+            Some(PathBuf::from("/etc/homekhelper/oidc-ca.pem"));
+        assert!(validate_security(&config).is_ok());
     }
 }

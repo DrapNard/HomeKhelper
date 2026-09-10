@@ -19,7 +19,6 @@ import urllib.request
 
 BASE_URL = os.environ.get("HOMEKHELPER_UI_BASE_URL", "http://127.0.0.1:9080")
 USERNAME = os.environ.get("HOMEKHELPER_UI_USERNAME", "integration-admin")
-PASSWORD = os.environ["HOMEKHELPER_UI_PASSWORD"]
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
 DEBUG_PORT = int(os.environ.get("HOMEKHELPER_UI_DEBUG_PORT", "0"))
 
@@ -111,6 +110,7 @@ def evaluate(devtools: DevTools, expression: str) -> str:
 
 
 def main() -> None:
+    password = os.environ["HOMEKHELPER_UI_PASSWORD"]
     profile = Path(f"/tmp/homekhelper-ui-browser-{secrets.token_hex(12)}")
     reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     reservation.bind(("127.0.0.1", DEBUG_PORT))
@@ -150,7 +150,7 @@ def main() -> None:
                     const login = await fetch('/api/v1/auth/login', {{
                       method: 'POST',
                       headers: {{'content-type': 'application/json'}},
-                      body: JSON.stringify({{username: {json.dumps(USERNAME)}, password: {json.dumps(PASSWORD)}}})
+                      body: JSON.stringify({{username: {json.dumps(USERNAME)}, password: {json.dumps(password)}}})
                     }});
                     const session = await login.json();
                     const urls = ['/api/v1/performance', '/api/v1/plugins', '/api/v1/ui/contributions'];

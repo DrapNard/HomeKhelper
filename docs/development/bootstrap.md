@@ -54,6 +54,12 @@ HOMEKHELPER_OIDC_CLIENT_ID=homekhelper
 HOMEKHELPER_OIDC_REDIRECT_URI=https://home.example/api/v1/auth/oidc/authentik/callback
 ```
 
+For an internal Authentik, Keycloak, or Kanidm deployment using a private PKI, set
+`HOMEKHELPER_OIDC_CA_CERTIFICATE` to the absolute path of its PEM-encoded CA certificate. This
+adds that CA only to the OIDC client trust store; OIDC endpoints still require HTTPS and every
+certificate is still verified. Do not use this setting for a leaf certificate or as a way to
+accept invalid certificates.
+
 For a confidential client, set `HOMEKHELPER_OIDC_CLIENT_SECRET_KEY` to the identifier of a value
 already stored in the platform SecretStore under the `oidc.client-secret` namespace. Never put a
 client secret in an environment variable, TOML file, or SQLite database. The configured issuer is

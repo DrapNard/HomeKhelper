@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -89,13 +90,25 @@ pub struct ReqwestOidcHttpClient {
 
 impl ReqwestOidcHttpClient {
     pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
+        Self::new_with_custom_ca(None)
+    }
+
+    /// Builds the HTTPS-only client with an optional PEM-encoded private CA. This is intended
+    /// for an administrator-operated IdP; it adds trust and never disables certificate checks.
+    pub fn new_with_custom_ca(certificate_path: Option<&Path>) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
             .connect_timeout(OIDC_CONNECT_TIMEOUT)
-            .timeout(OIDC_REQUEST_TIMEOUT)
-            .build()
-            .context("create OIDC HTTP client")?;
+            .timeout(OIDC_REQUEST_TIMEOUT);
+        if let Some(path) = certificate_path {
+            let pem = std::fs::read(path)
+                .with_context(|| format!("read OIDC CA certificate at {}", path.display()))?;
+            let certificate = reqwest::Certificate::from_pem(&pem)
+                .context("OIDC CA certificate must be PEM-encoded")?;
+            builder = builder.add_root_certificate(certificate);
+        }
+        let client = builder.build().context("create OIDC HTTP client")?;
         Ok(Self { client })
     }
 }
@@ -715,10 +728,22 @@ fn validate_https_url(label: &str, value: &str) -> Result<()> {
 }
 
 fn validate_redirect_uri(value: &str) -> Result<()> {
-    if value.starts_with("https://") {
+    let parsed = url::Url::parse(value).context("OIDC redirect URI is malformed")?;
+    if parsed.scheme() == "https" {
         return validate_https_url("redirect URI", value);
     }
-    if value.starts_with("http://127.0.0.1/") || value.starts_with("http://localhost/") {
+    let local_host = match parsed.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    };
+    if parsed.scheme() == "http"
+        && local_host
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.fragment().is_none()
+    {
         return Ok(());
     }
     bail!("OIDC redirect URI must use HTTPS or a local loopback callback")
@@ -812,6 +837,16 @@ mod tests {
     use homekhelper_secrets::SecretBackendKind;
     use jsonwebtoken::{EncodingKey, Header, encode};
     use std::{collections::HashMap, sync::Mutex};
+
+    #[test]
+    fn private_ca_path_must_be_readable() {
+        assert!(
+            ReqwestOidcHttpClient::new_with_custom_ca(Some(Path::new(
+                "/definitely/not/a/homekhelper-ca.pem",
+            )))
+            .is_err()
+        );
+    }
 
     #[derive(Default)]
     struct TestSecrets(Mutex<HashMap<(String, String), Vec<u8>>>);
@@ -1110,6 +1145,10 @@ mod tests {
             pkce_challenge("first-verifier-that-is-long-enough-to-be-valid-1234"),
             pkce_challenge("second-verifier-that-is-long-enough-to-be-valid-123")
         );
+        assert!(validate_redirect_uri("http://127.0.0.1:9081/callback").is_ok());
+        assert!(validate_redirect_uri("http://[::1]:9081/callback").is_ok());
+        assert!(validate_redirect_uri("http://localhost:9081/callback").is_ok());
+        assert!(validate_redirect_uri("http://192.168.1.10:9081/callback").is_err());
     }
 
     #[test]

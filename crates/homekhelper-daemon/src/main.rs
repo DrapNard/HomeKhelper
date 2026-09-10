@@ -81,7 +81,9 @@ async fn main() -> Result<()> {
             .join("secrets");
         let secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
         let service = Arc::new(OidcService::new(state_store.clone(), secrets));
-        let http = Arc::new(ReqwestOidcHttpClient::new()?);
+        let http = Arc::new(ReqwestOidcHttpClient::new_with_custom_ca(
+            oidc.ca_certificate.as_deref(),
+        )?);
         let provider = OidcService::discover_provider(
             http.as_ref(),
             oidc.provider_id,
