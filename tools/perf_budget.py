@@ -8,6 +8,7 @@ answers successfully.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
@@ -20,10 +21,7 @@ import urllib.request
 
 TARGET_RSS_MIB = 50.0
 TARGET_STARTUP_MS = 500.0
-# Hard CI limits leave headroom for noisy shared runners while still catching
-# serious regressions. Targets are reported independently and stay stricter.
-HARD_RSS_MIB = 64.0
-HARD_STARTUP_MS = 1500.0
+TARGET_WEB_SHELL_GZIP_BYTES = 500 * 1024
 
 
 def current_rss_mib(pid: int) -> float | None:
@@ -42,6 +40,13 @@ def reserve_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         return listener.getsockname()[1]
+
+
+def compressed_web_shell_bytes() -> int:
+    """Measure exactly the three assets embedded into the daemon's initial shell."""
+    root = Path(__file__).resolve().parents[1] / "web"
+    payload = b"".join((root / name).read_bytes() for name in ("index.html", "app.js", "style.css"))
+    return len(gzip.compress(payload, compresslevel=9, mtime=0))
 
 
 def wait_for_health(
@@ -103,17 +108,23 @@ def main() -> int:
                     "startup_target_ms": TARGET_STARTUP_MS,
                     "rss_mib": round(rss_mib, 2) if rss_mib is not None else None,
                     "rss_target_mib": TARGET_RSS_MIB,
-                    "hard_startup_limit_ms": HARD_STARTUP_MS,
-                    "hard_rss_limit_mib": HARD_RSS_MIB,
+                    "web_shell_gzip_bytes": compressed_web_shell_bytes(),
+                    "web_shell_gzip_target_bytes": TARGET_WEB_SHELL_GZIP_BYTES,
                 }
                 print(json.dumps(result, indent=2))
 
                 if args.enforce:
-                    if startup_ms > HARD_STARTUP_MS:
-                        print(f"startup hard limit exceeded: {startup_ms:.2f} ms")
+                    if startup_ms > TARGET_STARTUP_MS:
+                        print(f"startup target exceeded: {startup_ms:.2f} ms")
                         return 1
-                    if rss_mib is not None and rss_mib > HARD_RSS_MIB:
-                        print(f"RSS hard limit exceeded: {rss_mib:.2f} MiB")
+                    if rss_mib is not None and rss_mib > TARGET_RSS_MIB:
+                        print(f"RSS target exceeded: {rss_mib:.2f} MiB")
+                        return 1
+                    if result["web_shell_gzip_bytes"] > TARGET_WEB_SHELL_GZIP_BYTES:
+                        print(
+                            "web shell gzip target exceeded: "
+                            f"{result['web_shell_gzip_bytes']} bytes"
+                        )
                         return 1
                 return 0
             finally:

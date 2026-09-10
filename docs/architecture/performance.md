@@ -14,7 +14,8 @@ Initial targets for the core daemon are:
 | Initial web shell payload | < 500 KiB compressed |
 | Disabled plugin runtime cost | effectively zero |
 
-These are targets rather than stable-release guarantees during pre-alpha. CI also uses slightly wider hard limits on shared runners to detect major regressions without becoming unnecessarily flaky.
+These are release gates. CI enforces them against the release daemon; changes that exceed a
+budget must be redesigned or receive an explicit, documented architecture decision before merge.
 
 ## Zero-work idle rule
 
@@ -119,9 +120,8 @@ cargo build --release -p homekhelperd
 python3 tools/perf_budget.py --enforce
 ```
 
-CI reports the strict architectural targets and fails only when the wider pre-alpha hard limits are exceeded.
-
-The hard limits should converge toward the targets as measurements become stable across supported hardware and runners.
+CI also compresses the exact HTML, JavaScript, and CSS embedded in the initial daemon shell and
+enforces the 500 KiB payload budget.
 
 ## Regression rule
 
