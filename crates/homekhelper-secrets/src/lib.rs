@@ -878,6 +878,33 @@ mod tests {
         }
     }
 
+    struct RecoveringPrimaryStore(std::sync::Mutex<Option<Vec<u8>>>);
+
+    #[async_trait]
+    impl SecretStore for RecoveringPrimaryStore {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::EncryptedVault
+        }
+
+        async fn put(&self, _: &str, _: &str, secret: &[u8]) -> Result<()> {
+            *self.0.lock().expect("recovering primary lock poisoned") = Some(secret.to_vec());
+            Ok(())
+        }
+
+        async fn get(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self
+                .0
+                .lock()
+                .expect("recovering primary lock poisoned")
+                .clone())
+        }
+
+        async fn delete(&self, _: &str, _: &str) -> Result<()> {
+            *self.0.lock().expect("recovering primary lock poisoned") = None;
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn unavailable_platform_backend_uses_the_encrypted_vault_fallback() {
         let root = temporary_vault_root();
@@ -924,6 +951,30 @@ mod tests {
             store.get("oidc", "client").await.unwrap(),
             Some(b"new fallback secret".to_vec())
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn primary_recovery_removes_an_obsolete_fallback_shadow() {
+        let root = temporary_vault_root();
+        let fallback = EncryptedVaultStore::new(&root).unwrap();
+        fallback
+            .put("oidc", "client", b"old fallback")
+            .await
+            .unwrap();
+        let store = FallbackSecretStore {
+            primary: Box::new(RecoveringPrimaryStore(std::sync::Mutex::new(Some(
+                b"stale primary".to_vec(),
+            )))),
+            fallback,
+            kind: SecretBackendKind::EncryptedVault,
+        };
+        store.put("oidc", "client", b"new primary").await.unwrap();
+        assert_eq!(
+            store.get("oidc", "client").await.unwrap(),
+            Some(b"new primary".to_vec())
+        );
+        assert!(!root.join("oidc/client.secret").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
