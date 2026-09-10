@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Run an authenticated browser XHR smoke test inside a disposable VM."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import time
+import urllib.request
+
+
+BASE_URL = os.environ.get("HOMEKHELPER_UI_BASE_URL", "http://127.0.0.1:9080")
+USERNAME = os.environ.get("HOMEKHELPER_UI_USERNAME", "integration-admin")
+PASSWORD = os.environ["HOMEKHELPER_UI_PASSWORD"]
+CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
+DEBUG_PORT = 9223
+
+
+class DevTools:
+    def __init__(self, websocket_url: str) -> None:
+        _, _, authority_and_path = websocket_url.partition("ws://")
+        authority, _, path = authority_and_path.partition("/")
+        host, port = authority.rsplit(":", 1)
+        self.socket = socket.create_connection((host, int(port)), timeout=5)
+        nonce = base64.b64encode(secrets.token_bytes(16)).decode()
+        request = (
+            f"GET /{path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {nonce}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode()
+        self.socket.sendall(request)
+        response = self.socket.recv(4096)
+        expected = base64.b64encode(
+            hashlib.sha1((nonce + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        ).decode()
+        if b" 101 " not in response or f"Sec-WebSocket-Accept: {expected}".encode() not in response:
+            raise RuntimeError("DevTools WebSocket handshake failed")
+        self.sequence = 0
+
+    def _receive(self) -> dict:
+        header = self.socket.recv(2)
+        if len(header) != 2:
+            raise RuntimeError("DevTools closed the WebSocket")
+        _, length = struct.unpack("!BB", header)
+        length &= 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self.socket.recv(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self.socket.recv(8))[0]
+        chunks = bytearray()
+        while len(chunks) < length:
+            chunk = self.socket.recv(length - len(chunks))
+            if not chunk:
+                raise RuntimeError("DevTools closed the WebSocket")
+            chunks.extend(chunk)
+        return json.loads(chunks)
+
+    def command(self, method: str, **params: object) -> dict:
+        self.sequence += 1
+        identifier = self.sequence
+        message = json.dumps({"id": identifier, "method": method, "params": params}).encode()
+        mask = secrets.token_bytes(4)
+        length = len(message)
+        if length < 126:
+            frame = bytes([0x81, 0x80 | length])
+        elif length <= 0xFFFF:
+            frame = bytes([0x81, 0x80 | 126]) + struct.pack("!H", length)
+        else:
+            frame = bytes([0x81, 0x80 | 127]) + struct.pack("!Q", length)
+        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(message))
+        self.socket.sendall(frame + mask + masked)
+        while True:
+            response = self._receive()
+            if response.get("id") == identifier:
+                if "error" in response:
+                    raise RuntimeError(f"DevTools {method} failed: {response['error']}")
+                return response["result"]
+
+    def close(self) -> None:
+        self.socket.close()
+
+
+def page_websocket_url() -> str:
+    with urllib.request.urlopen(f"http://127.0.0.1:{DEBUG_PORT}/json", timeout=1) as response:
+        pages = json.load(response)
+    for page in pages:
+        if page.get("type") == "page":
+            return page["webSocketDebuggerUrl"]
+    raise RuntimeError("Chromium did not expose a page target")
+
+
+def evaluate(devtools: DevTools, expression: str) -> str:
+    result = devtools.command(
+        "Runtime.evaluate",
+        expression=expression,
+        awaitPromise=True,
+        returnByValue=True,
+    )
+    detail = result["result"]
+    if detail.get("subtype") == "error":
+        raise RuntimeError(detail.get("description", "browser JavaScript failed"))
+    return detail.get("value", "")
+
+
+def main() -> None:
+    profile = Path(f"/tmp/homekhelper-ui-browser-{secrets.token_hex(12)}")
+    process = subprocess.Popen(
+        [
+            CHROMIUM,
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            f"--user-data-dir={profile}",
+            "--remote-debugging-address=127.0.0.1",
+            f"--remote-debugging-port={DEBUG_PORT}",
+            BASE_URL,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    devtools: DevTools | None = None
+    try:
+        for _ in range(50):
+            try:
+                devtools = DevTools(page_websocket_url())
+                break
+            except (OSError, urllib.error.URLError):
+                time.sleep(0.1)
+        if devtools is None:
+            raise RuntimeError("Chromium DevTools endpoint did not start")
+        devtools.command("Page.enable")
+        time.sleep(0.5)
+        result = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                    const login = await fetch('/api/v1/auth/login', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json'}},
+                      body: JSON.stringify({{username: {json.dumps(USERNAME)}, password: {json.dumps(PASSWORD)}}})
+                    }});
+                    const session = await login.json();
+                    const urls = ['/api/v1/performance', '/api/v1/plugins', '/api/v1/ui/contributions'];
+                    const statuses = await Promise.all(urls.map(async url => [url, (await fetch(url)).status]));
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                    return JSON.stringify({{login: login.status, csrf: Boolean(session.csrf_token), statuses, body: document.body.innerText}});
+                }})()""",
+            )
+        )
+        if result["login"] != 200 or not result["csrf"]:
+            raise RuntimeError("browser login did not establish a CSRF-bound session")
+        failures = [item for item in result["statuses"] if item[1] != 200]
+        if failures:
+            raise RuntimeError(f"authenticated browser XHR failed: {failures}")
+        if not result["body"].strip():
+            raise RuntimeError("browser rendered an empty HomeKhelper page")
+        print("Browser UI VM integration test passed.")
+    finally:
+        if devtools is not None:
+            devtools.close()
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
