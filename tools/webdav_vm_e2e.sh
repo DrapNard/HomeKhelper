@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Exercise the WebDAV provider on an already provisioned disposable Debian VM.
+# This only uses the VM loopback API; it never touches a host disk.
+set -euo pipefail
+
+readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-/tmp/homekhelper-debian13/id_ed25519}"
+readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
+readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
+readonly admin_password="${HOMEKHELPER_VM_ADMIN_PASSWORD:-integration-only-strong-password}"
+
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -i "${ssh_key}" -p "${ssh_port}" "${ssh_target}" 'bash -s' <<REMOTE
+set -euo pipefail
+cookie_jar="\$(mktemp)"
+cleanup() {
+  if [ -n "\${csrf:-}" ]; then
+    curl --silent --show-error --output /dev/null --cookie "\$cookie_jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"id":"integration-webdav"}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove || true
+  fi
+  rm -f -- "\$cookie_jar"
+}
+trap cleanup EXIT
+login=\$(curl --fail --silent --show-error --cookie-jar "\$cookie_jar" --header 'content-type: application/json' --data '{"username":"integration-admin","password":"${admin_password}"}' http://127.0.0.1:9080/api/v1/auth/login)
+csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
+test -n "\$csrf"
+token_response=\$(curl --fail --silent --show-error --cookie "\$cookie_jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/auth/tokens)
+api_token=\$(printf '%s' "\$token_response" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+test -n "\$api_token"
+curl --fail --silent --show-error --cookie "\$cookie_jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"id":"integration-webdav","name":"Integration WebDAV","path":"integration-webdav","protocol":"webdav","read_only":false,"allowed_clients":[]}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert >/dev/null
+for attempt in 1 2 3 4 5; do
+  systemctl is-active --quiet homekhelper-webdav && break
+  sleep 1
+done
+systemctl is-active --quiet homekhelper-webdav
+for attempt in 1 2 3 4 5; do
+  if (exec 3<>/dev/tcp/127.0.0.1/9844) 2>/dev/null; then
+    exec 3>&-
+    break
+  fi
+  sleep 1
+done
+(exec 3<>/dev/tcp/127.0.0.1/9844) 2>/dev/null
+exec 3>&-
+curl --fail --silent --show-error --request PUT --header "authorization: Bearer \$api_token" --data-binary 'webdav integration payload' http://127.0.0.1:9844/dav/integration-webdav/probe.txt >/dev/null
+body=\$(curl --fail --silent --show-error --header "authorization: Bearer \$api_token" http://127.0.0.1:9844/dav/integration-webdav/probe.txt)
+test "\$body" = 'webdav integration payload'
+curl --fail --silent --show-error --request PROPFIND --header "authorization: Bearer \$api_token" http://127.0.0.1:9844/dav/integration-webdav/ | grep --quiet 'probe.txt'
+curl --fail --silent --show-error --cookie "\$cookie_jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"id":"integration-webdav"}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove >/dev/null
+csrf=''
+for attempt in 1 2 3 4 5; do
+  ! systemctl is-active --quiet homekhelper-webdav && break
+  sleep 1
+done
+! systemctl is-active --quiet homekhelper-webdav
+REMOTE
+printf '%s\n' 'WebDAV VM integration test passed.'

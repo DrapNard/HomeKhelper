@@ -61,12 +61,31 @@ async fn main() -> Result<()> {
         authorizer: WebdavAuthorizer::new(core),
     };
     let app = Router::new()
+        .route("/dav/{share_id}", any(dav_share_root_request))
+        .route("/dav/{share_id}/", any(dav_share_root_request))
         .route("/dav/{share_id}/{*path}", any(dav_request))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn dav_share_root_request(
+    State(state): State<ServerState>,
+    Path(share_id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    dav_request(
+        State(state),
+        Path((share_id, String::new())),
+        method,
+        headers,
+        body,
+    )
+    .await
 }
 
 async fn dav_request(
@@ -92,7 +111,12 @@ async fn dav_request(
         let _ = error;
         return StatusCode::FORBIDDEN.into_response();
     }
-    let target = match resolve_share_path(share, FsPath::new(&path)) {
+    // Axum includes a leading slash in a wildcard capture.  That slash is a
+    // routing artifact, not a filesystem path component.  Remove exactly one
+    // such prefix before the confined resolver runs; a second slash remains
+    // absolute and is rejected there.
+    let relative_path = path.strip_prefix('/').unwrap_or(&path);
+    let target = match resolve_share_path(share, FsPath::new(relative_path)) {
         Ok(target) => target,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
@@ -109,7 +133,7 @@ async fn dav_request(
         "PUT" => write_file(target, body).await,
         "DELETE" => delete_path(target).await,
         "MKCOL" => create_collection(target).await,
-        "PROPFIND" => propfind(share, target, &path).await,
+        "PROPFIND" => propfind(share, target, relative_path).await,
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
 }
@@ -367,7 +391,8 @@ mod tests {
 
         let created = dav_request(
             State(state.clone()),
-            Path(("family".into(), "allowed.txt".into())),
+            // Axum gives wildcard route captures their routing slash.
+            Path(("family".into(), "/allowed.txt".into())),
             Method::PUT,
             browser_headers(&session, true),
             Bytes::from_static(b"HomeKhelper WebDAV"),
@@ -380,7 +405,7 @@ mod tests {
         );
 
         let read = dav_request(
-            State(state),
+            State(state.clone()),
             Path(("family".into(), "allowed.txt".into())),
             Method::GET,
             browser_headers(&session, false),
@@ -388,6 +413,16 @@ mod tests {
         )
         .await;
         assert_eq!(read.status(), StatusCode::OK);
+
+        let listed = dav_request(
+            State(state),
+            Path(("family".into(), "/".into())),
+            Method::from_bytes(b"PROPFIND").unwrap(),
+            browser_headers(&session, false),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::MULTI_STATUS);
         fs::remove_dir_all(root).unwrap();
     }
 }
