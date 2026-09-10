@@ -991,6 +991,41 @@ mod tests {
     }
 
     #[test]
+    fn existing_sessions_resolve_current_group_membership() {
+        let auth = service();
+        auth.create_user("alice", "Alice", "correct horse battery staple", false)
+            .unwrap();
+        auth.create_group("family", "Family").unwrap();
+        let session = auth
+            .authenticate_password("alice", "correct horse battery staple")
+            .unwrap();
+        assert!(
+            !auth
+                .authenticate_session(&session.token)
+                .unwrap()
+                .groups
+                .contains("family")
+        );
+
+        auth.set_group_membership("alice", "family", true).unwrap();
+        assert!(
+            auth.authenticate_session(&session.token)
+                .unwrap()
+                .groups
+                .contains("family")
+        );
+
+        auth.delete_group("family").unwrap();
+        assert!(
+            !auth
+                .authenticate_session(&session.token)
+                .unwrap()
+                .groups
+                .contains("family")
+        );
+    }
+
+    #[test]
     fn deleting_a_group_atomically_removes_membership_from_users() {
         let auth = service();
         auth.create_group("family", "Family").unwrap();
