@@ -7,7 +7,8 @@ readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-/tmp/homekhelper-debian13/id_ed25519
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
-readonly admin_password="${HOMEKHELPER_VM_ADMIN_PASSWORD:-integration-only-strong-password}"
+: "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
+readonly admin_password="${HOMEKHELPER_VM_ADMIN_PASSWORD}"
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -i "${ssh_key}" -p "${ssh_port}" "${ssh_target}" 'bash -s' <<REMOTE
 set -euo pipefail
