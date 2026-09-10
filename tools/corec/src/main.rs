@@ -50,10 +50,18 @@ enum Command {
         id: Uuid,
         #[arg(long, default_value = "/var/lib/homekhelper/generations")]
         root: PathBuf,
+        /// Acknowledge that this command switches pointers only. Production activation must use
+        /// the transactional deployment supervisor with SnapshotFS and a health gate.
+        #[arg(long)]
+        unsafe_pointer_switch: bool,
     },
     Rollback {
         #[arg(long, default_value = "/var/lib/homekhelper/generations")]
         root: PathBuf,
+        /// Acknowledge that this command switches pointers only. Production rollback must use
+        /// the transactional deployment supervisor.
+        #[arg(long)]
+        unsafe_pointer_switch: bool,
     },
     List {
         #[arg(long, default_value = "/var/lib/homekhelper/generations")]
@@ -379,6 +387,15 @@ fn activate(root: &Path, id: Uuid) -> Result<()> {
     write_pointer(root, "current", id)
 }
 
+fn require_unsafe_pointer_switch(acknowledged: bool) -> Result<()> {
+    if !acknowledged {
+        bail!(
+            "pointer-only generation switching has no snapshot, migration, restart, or health gate; use the transactional deployment supervisor"
+        )
+    }
+    Ok(())
+}
+
 /// Platform integration point for a complete generation switch. Implementations own the actual
 /// managed-state snapshot, migration runner, and service manager; corec owns only the verified,
 /// durable generation pointer transaction. Keeping this boundary explicit prevents the builder
@@ -618,14 +635,23 @@ fn main() -> Result<()> {
             let id = install_generation(&root, &generation, &trusted)?;
             println!("installed {id}")
         }
-        Command::Activate { id, root } => {
+        Command::Activate {
+            id,
+            root,
+            unsafe_pointer_switch,
+        } => {
+            require_unsafe_pointer_switch(unsafe_pointer_switch)?;
             activate(&root, id)?;
-            println!("activated {id}")
+            println!("pointer-switched to {id}")
         }
-        Command::Rollback { root } => {
+        Command::Rollback {
+            root,
+            unsafe_pointer_switch,
+        } => {
+            require_unsafe_pointer_switch(unsafe_pointer_switch)?;
             let previous = read_pointer(&root, "previous")?.context("no previous generation")?;
             activate(&root, previous)?;
-            println!("rolled back to {previous}")
+            println!("pointer-switched back to {previous}")
         }
         Command::List { root } => {
             println!("current: {:?}", read_pointer(&root, "current")?);
@@ -647,6 +673,12 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn pointer_only_activation_requires_an_explicit_acknowledgement() {
+        assert!(require_unsafe_pointer_switch(false).is_err());
+        assert!(require_unsafe_pointer_switch(true).is_ok());
+    }
 
     #[derive(Default)]
     struct TestActivationHooks {

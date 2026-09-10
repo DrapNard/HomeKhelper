@@ -35,6 +35,12 @@ health checks
 
 ## Rollback limitations
 
+The checked-in `corec activate` and `corec rollback` pointer tools are deliberately gated behind
+`--unsafe-pointer-switch`. They are for recovery/development inspection only: they do not run
+migrations, create a state snapshot, restart services, or perform a health check. A normal
+HomeKhelper deployment must use the transactional supervisor represented by the update flow
+above.
+
 Filesystem snapshots are not magic transaction systems. External
 services, remote APIs, databases, and storage devices may have side
 effects that cannot be undone by rolling back a local snapshot.
