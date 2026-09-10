@@ -178,9 +178,10 @@ def main() -> None:
                 """(async () => {
                     const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
                     const theme = document.querySelector('[data-action="theme"]');
+                    const previousTheme = document.documentElement.dataset.theme;
                     theme.click();
                     await delay(350);
-                    const dark = document.documentElement.dataset.theme === 'dark';
+                    const themeToggled = document.documentElement.dataset.theme !== previousTheme;
                     document.querySelector('[data-action="customize"]').click();
                     const customize = document.querySelector('#customize-dialog');
                     const files = [...document.querySelectorAll('#nav-settings label')]
@@ -195,6 +196,50 @@ def main() -> None:
                     await delay(350);
                     const settings = document.querySelector('#server-settings-dialog');
                     const settingsLoaded = settings.open && document.querySelector('#server-settings').textContent.includes('Platform');
+                    const button = (root, text) => [...root.querySelectorAll('button')]
+                      .find(candidate => candidate.textContent.trim() === text);
+                    button(document.querySelector('#server-groups'), '+ Create group').click();
+                    const groupForm = document.querySelector('#create-group-form');
+                    groupForm.elements.name.value = 'browser-e2e-group';
+                    groupForm.elements.display_name.value = 'Browser E2E Group';
+                    groupForm.requestSubmit();
+                    await delay(350);
+                    button(document.querySelector('#server-users'), '+ Create user').click();
+                    const userForm = document.querySelector('#create-user-form');
+                    userForm.elements.username.value = 'browser-e2e-user';
+                    userForm.elements.display_name.value = 'Browser E2E User';
+                    userForm.elements.password.value = 'browser e2e secure password';
+                    userForm.requestSubmit();
+                    await delay(350);
+                    button(document.querySelector('#server-acl'), '+ Create rule').click();
+                    const ruleForm = document.querySelector('#create-acl-rule-form');
+                    ruleForm.elements.id.value = 'browser-e2e-rule';
+                    ruleForm.elements.priority.value = '100';
+                    ruleForm.elements.subject_kind.value = 'user';
+                    ruleForm.elements.subject_value.value = 'browser-e2e-user';
+                    ruleForm.elements.resource.value = 'app:browser-e2e';
+                    ruleForm.elements.action.value = 'app.view';
+                    ruleForm.elements.effect.value = 'allow';
+                    ruleForm.requestSubmit();
+                    await delay(350);
+                    const [users, groups, rules] = await Promise.all([
+                      fetch('/api/v1/users').then(response => response.json()),
+                      fetch('/api/v1/groups').then(response => response.json()),
+                      fetch('/api/v1/policy/rules').then(response => response.json()),
+                    ]);
+                    const adminFlow = users.some(user => user.username === 'browser-e2e-user')
+                      && groups.some(group => group.name === 'browser-e2e-group')
+                      && rules.some(rule => rule.id === 'browser-e2e-rule');
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const request = (url, options = {}) => fetch(url, {
+                      ...options, credentials: 'same-origin',
+                      headers: {'x-csrf-token': csrf, ...(options.headers || {})}
+                    });
+                    const cleanup = await Promise.all([
+                      request('/api/v1/policy/rules/browser-e2e-rule', {method: 'DELETE'}),
+                      request('/api/v1/users/browser-e2e-user', {method: 'DELETE'}),
+                      request('/api/v1/groups/browser-e2e-group', {method: 'DELETE'}),
+                    ]);
                     settings.close();
                     document.querySelector('[data-action="add-app"]').click();
                     const form = document.querySelector('#add-app-form');
@@ -205,21 +250,22 @@ def main() -> None:
                     await delay(600);
                     const appVisible = [...document.querySelectorAll('#apps .app-name')]
                       .some(element => element.textContent === 'Browser E2E');
-                    const csrf = sessionStorage.getItem('homekhelper.csrf');
                     const removed = await fetch('/api/v1/plugins/apps.core/operations/remove', {
                       method: 'POST', credentials: 'same-origin',
                       headers: {'content-type': 'application/json', 'x-csrf-token': csrf},
                       body: JSON.stringify({id: 'browser-e2e'})
                     });
-                    return JSON.stringify({dark, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, appVisible, removed: removed.status});
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, removed: removed.status});
                 })()""",
             )
         )
         expected = {
-            "dark": True,
+            "themeToggled": True,
             "customizeOpen": True,
             "filesHidden": True,
             "settingsLoaded": True,
+            "adminFlow": True,
+            "cleanup": [200, 204, 204],
             "appVisible": True,
             "removed": 200,
         }
