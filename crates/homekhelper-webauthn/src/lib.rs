@@ -8,10 +8,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
-    CreationChallengeResponse, Passkey, PasskeyRegistration, RegisterPublicKeyCredential, Webauthn,
+    CreationChallengeResponse, Passkey, PasskeyAuthentication, PasskeyRegistration,
+    PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Webauthn,
     WebauthnBuilder,
 };
 
+const AUTHENTICATION_NAMESPACE: &str = "webauthn.authentication";
 const REGISTRATION_NAMESPACE: &str = "webauthn.registration";
 const PASSKEY_NAMESPACE: &str = "webauthn.passkeys";
 const CEREMONY_LIFETIME_SECONDS: u64 = 10 * 60;
@@ -27,6 +29,13 @@ struct PendingRegistration {
 struct StoredPasskey {
     user_id: Uuid,
     passkey: Passkey,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingAuthentication {
+    user_id: Uuid,
+    expires_at_unix: u64,
+    state: PasskeyAuthentication,
 }
 
 pub struct PasskeyService {
@@ -127,6 +136,70 @@ impl PasskeyService {
             &Uuid::new_v4().to_string(),
             &serde_json::to_string(&StoredPasskey { user_id, passkey })?,
         )
+    }
+
+    pub fn begin_authentication(
+        &self,
+        user_id: Uuid,
+    ) -> Result<(String, RequestChallengeResponse)> {
+        let credentials = self.credentials_for_user(user_id)?;
+        if credentials.is_empty() {
+            bail!("user has no registered passkeys")
+        }
+        let (challenge, authentication) = self
+            .webauthn
+            .start_passkey_authentication(&credentials)
+            .context("start passkey authentication")?;
+        let id = Uuid::new_v4().to_string();
+        let pending = PendingAuthentication {
+            user_id,
+            expires_at_unix: now_unix()? + CEREMONY_LIFETIME_SECONDS,
+            state: authentication,
+        };
+        self.state
+            .insert_if_absent(
+                AUTHENTICATION_NAMESPACE,
+                &id,
+                &serde_json::to_string(&pending)?,
+            )?
+            .then_some(())
+            .context("WebAuthn ceremony identifier collision")?;
+        Ok((id, challenge))
+    }
+
+    pub fn finish_authentication(
+        &self,
+        ceremony_id: &str,
+        response: &PublicKeyCredential,
+    ) -> Result<Uuid> {
+        let pending = self
+            .state
+            .take(AUTHENTICATION_NAMESPACE, ceremony_id)?
+            .context("unknown or already consumed WebAuthn authentication ceremony")?;
+        let pending: PendingAuthentication = serde_json::from_str(&pending)
+            .context("stored WebAuthn authentication state is invalid")?;
+        if pending.expires_at_unix < now_unix()? {
+            bail!("WebAuthn authentication ceremony has expired")
+        }
+        let result = self
+            .webauthn
+            .finish_passkey_authentication(response, &pending.state)
+            .context("complete passkey authentication")?;
+        for (key, value) in self.state.list(PASSKEY_NAMESPACE)? {
+            let mut stored: StoredPasskey =
+                serde_json::from_str(&value).context("stored WebAuthn credential is invalid")?;
+            if stored.user_id != pending.user_id {
+                continue;
+            }
+            if let Some(changed) = stored.passkey.update_credential(&result) {
+                if changed {
+                    self.state
+                        .put(PASSKEY_NAMESPACE, &key, &serde_json::to_string(&stored)?)?;
+                }
+                return Ok(pending.user_id);
+            }
+        }
+        bail!("WebAuthn credential is not associated with this user")
     }
 
     fn credentials_for_user(&self, user_id: Uuid) -> Result<Vec<Passkey>> {
