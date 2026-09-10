@@ -373,15 +373,24 @@ fn persist_trusted_key(root: &Path, key: &VerifyingKey) -> Result<()> {
     write_atomic(&trusted_key_path(root), hex(key.as_bytes()).as_bytes())
 }
 
-fn activate(root: &Path, id: Uuid) -> Result<()> {
-    ensure_private_generation_root(root)?;
+/// A pointer is executable state, not merely history. Re-verify every generation it references
+/// before retaining or restoring it so a corrupted previous pointer cannot become a rollback
+/// target after an otherwise valid update.
+fn verify_installed_generation(root: &Path, id: Uuid, trusted: &VerifyingKey) -> Result<()> {
     let dir = root.join(id.to_string());
     if !dir.is_dir() {
         bail!("generation {id} is not installed")
     }
-    let manifest = verify_generation(&dir, &stored_trusted_key(root)?)?;
-    verify_platform_compatibility(&manifest)?;
+    let manifest = verify_generation(&dir, trusted)?;
+    verify_platform_compatibility(&manifest)
+}
+
+fn activate(root: &Path, id: Uuid) -> Result<()> {
+    ensure_private_generation_root(root)?;
+    let trusted = stored_trusted_key(root)?;
+    verify_installed_generation(root, id, &trusted)?;
     if let Some(current) = read_pointer(root, "current")? {
+        verify_installed_generation(root, current, &trusted)?;
         write_pointer(root, "previous", current)?;
     }
     write_pointer(root, "current", id)
@@ -445,15 +454,15 @@ pub fn activate_transactionally<H: ActivationHooks>(
     id: Uuid,
     hooks: &mut H,
 ) -> Result<()> {
-    let dir = root.join(id.to_string());
-    if !dir.is_dir() {
-        bail!("generation {id} is not installed")
-    }
-    let manifest = verify_generation(&dir, &stored_trusted_key(root)?)?;
-    verify_platform_compatibility(&manifest)?;
+    ensure_private_generation_root(root)?;
+    let trusted = stored_trusted_key(root)?;
+    verify_installed_generation(root, id, &trusted)?;
 
     let old_current = read_pointer(root, "current")?;
     let old_previous = read_pointer(root, "previous")?;
+    for pointed_generation in old_current.into_iter().chain(old_previous) {
+        verify_installed_generation(root, pointed_generation, &trusted)?;
+    }
     let snapshot = hooks.snapshot(old_current)?;
 
     let result = (|| -> Result<()> {
@@ -901,6 +910,38 @@ mod tests {
             read_pointer(&install_root, "previous").unwrap(),
             Some(first_id)
         );
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
+        fs::remove_dir_all(install_root).unwrap();
+    }
+
+    #[test]
+    fn activation_refuses_to_retain_a_tampered_current_generation() {
+        let first = temp_dir("tampered-current-first");
+        let second = temp_dir("tampered-current-second");
+        let install_root = temp_dir("tampered-current-root");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("daemon"), b"first").unwrap();
+        fs::write(second.join("daemon"), b"second").unwrap();
+        let first_id = build(&first, &key()).unwrap();
+        let second_id = build(&second, &key()).unwrap();
+        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        activate(&install_root, first_id).unwrap();
+
+        fs::write(
+            install_root.join(first_id.to_string()).join("daemon"),
+            b"tampered",
+        )
+        .unwrap();
+        assert!(activate(&install_root, second_id).is_err());
+        assert_eq!(
+            read_pointer(&install_root, "current").unwrap(),
+            Some(first_id)
+        );
+        assert_eq!(read_pointer(&install_root, "previous").unwrap(), None);
+
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
         fs::remove_dir_all(install_root).unwrap();
