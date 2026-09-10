@@ -1,16 +1,24 @@
 # Service installation templates
 
-These templates are deployment inputs, not an installer. A package or administrator must create
-the dedicated `homekhelper` service account and private state directory before loading either
-service definition. `homekhelperd` must never run as root.
+For Debian 13, use `install-debian.sh` with a directory of verified, pre-built artifacts. It
+creates the dedicated `homekhelper` service account, private state directory, and service units;
+`homekhelperd` never runs as root. The installer refuses non-Btrfs managed state by default. Its
+`--allow-unsupported-filesystem` exception is for isolated development/testing only and does not
+provide SnapshotFS guarantees.
 
 ## Linux / systemd
 
-Install the daemon at `/usr/bin/homekhelperd`, install
-`systemd/homekhelperd.service` as `/etc/systemd/system/homekhelperd.service`, and create the
-`homekhelper` user/group. `StateDirectory=homekhelper` gives that account the private
-`/var/lib/homekhelper` state directory. Enable only after checking the installed unit with
-`systemd-analyze verify`.
+On Debian 13, install a verified artifact directory and validate the units before starting them:
+
+```bash
+sudo packaging/install-debian.sh --artifacts /path/to/release-artifacts
+sudo packaging/install-debian.sh --artifacts /path/to/release-artifacts --enable
+```
+
+The second invocation is intentionally explicit: it starts `homekhelperd` and the restricted
+helper only after `systemd-analyze verify` succeeds. It does not start WebDAV until a WebDAV
+share exists. `StateDirectory=homekhelper` gives the daemon its private `/var/lib/homekhelper`
+directory.
 
 The daemon remains loopback-only unless an administrator explicitly sets a listener and confirms
 that TLS is terminated by a reverse proxy. The unit does not grant root access or access to

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Install pre-built HomeKhelper artifacts on Debian 13. It never builds software,
+# formats disks, installs providers, or exposes a network listener.
+set -euo pipefail
+umask 022
+
+readonly service_user='homekhelper'
+readonly service_group='homekhelper'
+readonly state_directory='/var/lib/homekhelper'
+readonly share_directory='/srv/homekhelper/shares'
+readonly unit_directory='/etc/systemd/system'
+readonly binary_directory='/usr/bin'
+artifacts=''
+enable_services=false
+allow_unsupported_filesystem=false
+
+usage() {
+    cat <<'USAGE'
+Usage: sudo packaging/install-debian.sh --artifacts DIRECTORY [--enable] [--allow-unsupported-filesystem]
+
+DIRECTORY must contain executable homekhelperd, homekhelper-privileged,
+homekhelper-webdav, and homectl binaries built for this host.
+USAGE
+}
+
+fail() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+while (($#)); do
+    case "$1" in
+        --artifacts) (($# >= 2)) || fail '--artifacts requires a directory'; artifacts=$2; shift 2 ;;
+        --enable) enable_services=true; shift ;;
+        --allow-unsupported-filesystem) allow_unsupported_filesystem=true; shift ;;
+        --help) usage; exit 0 ;;
+        *) fail "unknown argument: $1" ;;
+    esac
+done
+
+[[ $EUID -eq 0 ]] || fail 'run this installer as root'
+[[ -n $artifacts && -d $artifacts && ! -L $artifacts ]] || fail '--artifacts must be a non-symbolic-link directory'
+if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    [[ ${ID:-} == debian && ${VERSION_ID:-} == 13* ]] || fail 'this installer supports Debian 13 only'
+fi
+command -v systemctl >/dev/null || fail 'systemd is required'
+command -v systemd-analyze >/dev/null || fail 'systemd-analyze is required'
+command -v findmnt >/dev/null || fail 'findmnt is required'
+
+filesystem=$(findmnt --noheadings --output FSTYPE --target "$(dirname "$state_directory")" | tr -d '[:space:]')
+if [[ $filesystem != btrfs && $allow_unsupported_filesystem != true ]]; then
+    fail "HomeKhelper managed state requires Btrfs; found ${filesystem:-unknown}. Use --allow-unsupported-filesystem only for development/testing."
+fi
+for binary in homekhelperd homekhelper-privileged homekhelper-webdav homectl; do
+    candidate="$artifacts/$binary"
+    [[ -f $candidate && ! -L $candidate && -x $candidate ]] || fail "missing executable artifact: $candidate"
+done
+
+template_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service; do
+    [[ -f "$template_directory/systemd/$unit" && ! -L "$template_directory/systemd/$unit" ]] || fail "missing service template: $unit"
+done
+
+if ! getent group "$service_group" >/dev/null; then groupadd --system "$service_group"; fi
+if ! id --user "$service_user" >/dev/null 2>&1; then
+    useradd --system --gid "$service_group" --home-dir /nonexistent --shell /usr/sbin/nologin "$service_user"
+fi
+id --groups --name "$service_user" | tr ' ' '\n' | grep --fixed-strings --quiet "$service_group" || usermod --append --groups "$service_group" "$service_user"
+
+install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory"
+install --directory --owner "$service_user" --group "$service_group" --mode 0750 "$share_directory"
+install --directory --owner root --group "$service_group" --mode 0750 /etc/homekhelper
+for binary in homekhelperd homekhelper-privileged homekhelper-webdav homectl; do
+    install --owner root --group root --mode 0755 "$artifacts/$binary" "$binary_directory/$binary"
+done
+for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service; do
+    install --owner root --group root --mode 0644 "$template_directory/systemd/$unit" "$unit_directory/$unit"
+done
+
+systemd-analyze verify "$unit_directory/homekhelperd.service" "$unit_directory/homekhelper-privileged.service" "$unit_directory/homekhelper-webdav.service"
+systemctl daemon-reload
+if [[ $enable_services == true ]]; then
+    systemctl enable --now homekhelper-privileged.service homekhelperd.service
+    systemctl is-active --quiet homekhelper-privileged.service
+    systemctl is-active --quiet homekhelperd.service
+fi
+if [[ $filesystem != btrfs ]]; then
+    printf '%s\n' "warning: installed on ${filesystem:-unknown}; SnapshotFS guarantees are unavailable." >&2
+fi
+printf '%s\n' 'HomeKhelper installation completed.'

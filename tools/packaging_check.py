@@ -114,6 +114,28 @@ def check_webdav_systemd() -> None:
         raise RuntimeError("WebDAV systemd unit must use the fixed loopback sidecar command")
 
 
+def check_debian_installer() -> None:
+    installer = (ROOT / "packaging/install-debian.sh").read_text()
+    required = (
+        "set -euo pipefail",
+        "--allow-unsupported-filesystem",
+        "HomeKhelper managed state requires Btrfs",
+        "--artifacts must be a non-symbolic-link directory",
+        "missing executable artifact",
+        "systemd-analyze verify",
+        "systemctl daemon-reload",
+        "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0700 \"$state_directory\"",
+        "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0750 \"$share_directory\"",
+    )
+    for expected in required:
+        if expected not in installer:
+            raise RuntimeError(f"Debian installer is missing required safety invariant: {expected}")
+    forbidden = ("rm -rf", "mkfs", "parted", "fdisk", "curl |", "wget |")
+    for unsafe in forbidden:
+        if unsafe in installer:
+            raise RuntimeError(f"Debian installer must not contain destructive command: {unsafe}")
+
+
 def check_launchd() -> None:
     with (ROOT / "packaging/launchd/org.homekhelper.daemon.plist").open("rb") as source:
         service = plistlib.load(source)
@@ -137,6 +159,7 @@ def main() -> None:
     check_systemd()
     check_privileged_systemd()
     check_webdav_systemd()
+    check_debian_installer()
     check_launchd()
     print("packaging templates passed security checks")
 
