@@ -80,6 +80,40 @@ def check_privileged_systemd() -> None:
         raise RuntimeError("privileged systemd unit writable paths must remain explicitly bounded")
 
 
+def check_webdav_systemd() -> None:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.read(ROOT / "packaging/systemd/homekhelper-webdav.service")
+    service = parser["Service"]
+    expected = {
+        "User": "homekhelper",
+        "Group": "homekhelper",
+        "UMask": "0077",
+        "NoNewPrivileges": "yes",
+        "PrivateTmp": "yes",
+        "PrivateDevices": "yes",
+        "ProtectSystem": "full",
+        "ProtectHome": "yes",
+        "ProtectClock": "yes",
+        "RestrictNamespaces": "yes",
+        "RestrictRealtime": "yes",
+        "SystemCallArchitectures": "native",
+        "RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6",
+        "ReadWritePaths": "/var/lib/homekhelper /srv/homekhelper/shares",
+    }
+    for key, value in expected.items():
+        if service.get(key) != value:
+            raise RuntimeError(f"WebDAV systemd unit must set {key}={value}")
+    if "root" in service.get("User", "").lower() or "root" in service.get("Group", "").lower():
+        raise RuntimeError("WebDAV sidecar must not run as root")
+    if service.get("ExecStart") != (
+        "/usr/bin/homekhelper-webdav --config /etc/homekhelper/webdav.json "
+        "--managed-share-root /srv/homekhelper/shares "
+        "--state-path /var/lib/homekhelper/homekhelper.db --listen 127.0.0.1:9844"
+    ):
+        raise RuntimeError("WebDAV systemd unit must use the fixed loopback sidecar command")
+
+
 def check_launchd() -> None:
     with (ROOT / "packaging/launchd/org.homekhelper.daemon.plist").open("rb") as source:
         service = plistlib.load(source)
@@ -102,6 +136,7 @@ def check_launchd() -> None:
 def main() -> None:
     check_systemd()
     check_privileged_systemd()
+    check_webdav_systemd()
     check_launchd()
     print("packaging templates passed security checks")
 

@@ -1,0 +1,39 @@
+[Unit]
+Description=HomeKhelper optional WebDAV sidecar
+Documentation=https://github.com/HomeKhelper/HomeKhelper
+After=homekhelperd.service
+Requires=homekhelperd.service
+
+[Service]
+Type=simple
+User=homekhelper
+Group=homekhelper
+UMask=0077
+ExecStart=/usr/bin/homekhelper-webdav --config /etc/homekhelper/webdav.json --managed-share-root /srv/homekhelper/shares --state-path /var/lib/homekhelper/homekhelper.db --listen 127.0.0.1:9844
+Restart=on-failure
+RestartSec=2s
+
+# This service is optional and never obtains root. It can read HomeKhelper state for centralized
+# session/token and ACL evaluation, and write only the managed share tree.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/homekhelper /srv/homekhelper/shares
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
-    HelperPaths, PrivilegedResponse, SystemActions, handle_request, plan, request_from_reader,
+    HelperPaths, PrivilegedResponse, ShareDefinition, ShareProvider, SystemActions, handle_request,
+    plan, request_from_reader,
 };
 use std::{
     fs,
@@ -88,9 +89,40 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
-    fn manage_webdav(&self, _: &Path) -> Result<()> {
-        bail!("WebDAV sidecar management is not installed")
+    fn manage_webdav(&self, configuration: &Path) -> Result<()> {
+        let action = if webdav_sidecar_should_run(configuration)? {
+            "restart"
+        } else {
+            "stop"
+        };
+        let status = system_command("systemctl")
+            .args([action, "homekhelper-webdav"])
+            .status()?;
+        if !status.success() {
+            bail!("WebDAV sidecar {action} failed")
+        }
+        Ok(())
     }
+}
+
+/// The privileged helper, not the daemon, decides whether the optional service should run. This
+/// revalidates the typed file written by the helper and makes an empty configuration a stop
+/// request, so a removed final share cannot leave a stale listener behind.
+fn webdav_sidecar_should_run(configuration: &Path) -> Result<bool> {
+    let metadata = fs::symlink_metadata(configuration)
+        .with_context(|| format!("inspect WebDAV configuration {}", configuration.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!("WebDAV configuration must be a regular file")
+    }
+    let shares: Vec<ShareDefinition> = serde_json::from_slice(&fs::read(configuration)?)
+        .context("WebDAV configuration is not typed share JSON")?;
+    if shares
+        .iter()
+        .any(|share| share.provider != ShareProvider::Webdav)
+    {
+        bail!("WebDAV configuration contains a non-WebDAV share")
+    }
+    Ok(!shares.is_empty())
 }
 
 fn bind_socket(path: &Path) -> Result<UnixListener> {
@@ -263,6 +295,34 @@ mod tests {
                 ("PATH".into(), Some("/usr/sbin:/usr/bin:/sbin:/bin".into())),
             ]
         );
+    }
+
+    #[test]
+    fn webdav_sidecar_runs_only_for_typed_webdav_shares() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-webdav-config-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let config = root.join("webdav.json");
+        fs::write(&config, "[]").unwrap();
+        assert!(!webdav_sidecar_should_run(&config).unwrap());
+        let share = ShareDefinition {
+            id: "family".into(),
+            name: "Family".into(),
+            path: PathBuf::from("/srv/homekhelper/shares/family"),
+            provider: ShareProvider::Webdav,
+            read_only: true,
+            allowed_clients: vec![],
+        };
+        fs::write(&config, serde_json::to_vec(&vec![share]).unwrap()).unwrap();
+        assert!(webdav_sidecar_should_run(&config).unwrap());
+        fs::write(&config, "not JSON").unwrap();
+        assert!(webdav_sidecar_should_run(&config).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
