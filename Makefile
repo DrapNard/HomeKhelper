@@ -1,4 +1,4 @@
-.PHONY: check test api-e2e ui-vm-e2e run daemon ui generation perf format format-check packaging-check
+.PHONY: check test api-e2e webdav-vm-e2e shares-vm-e2e ui-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -21,6 +21,14 @@ test:
 
 ui-vm-e2e:
 	tools/ui_vm_e2e.sh
+
+webdav-vm-e2e:
+	tools/webdav_vm_e2e.sh
+
+shares-vm-e2e:
+	tools/shares_vm_e2e.sh
+
+vm-e2e: webdav-vm-e2e shares-vm-e2e ui-vm-e2e
 
 api-e2e:
 	cargo build -p homekhelperd
