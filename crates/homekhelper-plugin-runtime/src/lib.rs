@@ -11,6 +11,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// Verifies a native plugin before it is loaded. The core supplies a verifier backed by
@@ -58,6 +59,7 @@ impl NativePluginVerifier for TrustedDigestVerifier {
 pub struct LoadedNativePlugin {
     pub descriptor: ValidatedNativePluginDescriptor,
     path: PathBuf,
+    started: AtomicBool,
     // The library must remain alive for every function pointer or ABI string obtained from it.
     _library: Library,
 }
@@ -74,12 +76,26 @@ impl LoadedNativePlugin {
 
     /// Start the trusted plugin after successful initialization.
     pub fn start(&self) -> Result<()> {
-        self.call_lifecycle("start", self.descriptor.lifecycle.start)
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        if let Err(error) = self.call_lifecycle("start", self.descriptor.lifecycle.start) {
+            self.started.store(false, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Stop the trusted plugin before unloading its library. Dropping a loaded library while a
     /// plugin has active work is prohibited by the lifecycle contract.
     pub fn stop(&self) -> Result<()> {
+        if !self.started.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
         self.call_lifecycle("stop", self.descriptor.lifecycle.stop)
     }
 
@@ -89,6 +105,15 @@ impl LoadedNativePlugin {
         callback: Option<NativePluginLifecycleV1Fn>,
     ) -> Result<()> {
         call_lifecycle_callback(phase, callback)
+    }
+}
+
+impl Drop for LoadedNativePlugin {
+    fn drop(&mut self) {
+        // The library is about to unload. A best-effort idempotent stop prevents a plugin that
+        // was loaded outside the core registry from leaving code or callbacks active. Drop
+        // cannot return an error; the normal lifecycle path still reports stop failures.
+        let _ = self.stop();
     }
 }
 
@@ -164,6 +189,7 @@ impl NativePluginLoader {
         Ok(LoadedNativePlugin {
             descriptor,
             path,
+            started: AtomicBool::new(false),
             _library: library,
         })
     }
