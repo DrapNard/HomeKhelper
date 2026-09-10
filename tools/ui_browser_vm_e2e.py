@@ -170,6 +170,61 @@ def main() -> None:
             raise RuntimeError(f"authenticated browser XHR failed: {failures}")
         if not result["body"].strip():
             raise RuntimeError("browser rendered an empty HomeKhelper page")
+        devtools.command("Page.navigate", url=BASE_URL)
+        time.sleep(1)
+        interaction = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    const theme = document.querySelector('[data-action="theme"]');
+                    theme.click();
+                    await delay(350);
+                    const dark = document.documentElement.dataset.theme === 'dark';
+                    document.querySelector('[data-action="customize"]').click();
+                    const customize = document.querySelector('#customize-dialog');
+                    const files = [...document.querySelectorAll('#nav-settings label')]
+                      .find(label => label.textContent.includes('Files'))?.querySelector('input');
+                    if (!files) throw new Error('Customize dialog did not render the Files preference');
+                    files.checked = false;
+                    files.dispatchEvent(new Event('change', {bubbles: true}));
+                    await delay(350);
+                    const preferences = await (await fetch('/api/v1/ui/preferences')).json();
+                    customize.close();
+                    document.querySelector('[data-action="settings"]').click();
+                    await delay(350);
+                    const settings = document.querySelector('#server-settings-dialog');
+                    const settingsLoaded = settings.open && document.querySelector('#server-settings').textContent.includes('Platform');
+                    settings.close();
+                    document.querySelector('[data-action="add-app"]').click();
+                    const form = document.querySelector('#add-app-form');
+                    form.elements.id.value = 'browser-e2e';
+                    form.elements.name.value = 'Browser E2E';
+                    form.elements.url.value = 'https://example.invalid';
+                    form.requestSubmit();
+                    await delay(600);
+                    const appVisible = [...document.querySelectorAll('#apps .app-name')]
+                      .some(element => element.textContent === 'Browser E2E');
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const removed = await fetch('/api/v1/plugins/apps.core/operations/remove', {
+                      method: 'POST', credentials: 'same-origin',
+                      headers: {'content-type': 'application/json', 'x-csrf-token': csrf},
+                      body: JSON.stringify({id: 'browser-e2e'})
+                    });
+                    return JSON.stringify({dark, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, appVisible, removed: removed.status});
+                })()""",
+            )
+        )
+        expected = {
+            "dark": True,
+            "customizeOpen": True,
+            "filesHidden": True,
+            "settingsLoaded": True,
+            "appVisible": True,
+            "removed": 200,
+        }
+        if interaction != expected:
+            raise RuntimeError(f"browser interaction flow failed: {interaction}")
         print("Browser UI VM integration test passed.")
     finally:
         if devtools is not None:
