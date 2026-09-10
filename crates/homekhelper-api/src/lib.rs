@@ -612,6 +612,16 @@ async fn favicon() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+async fn favicon_svg() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "image/svg+xml; charset=utf-8",
+        )],
+        include_str!("../../../web/favicon.svg"),
+    )
+}
+
 async fn bootstrap(
     State(state): State<ApiState>,
     Json(request): Json<BootstrapRequest>,
@@ -1654,6 +1664,7 @@ pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/", get(web_index))
         .route("/favicon.ico", get(favicon))
+        .route("/favicon.svg", get(favicon_svg))
         .route("/app.js", get(web_js))
         .route("/style.css", get(web_css))
         .route("/api/v1/health", get(health))

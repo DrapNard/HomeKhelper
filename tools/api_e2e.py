@@ -208,6 +208,9 @@ def main() -> int:
                 if "title.textContent = item.title" not in source:
                     raise RuntimeError("web shell does not safely render plugin navigation titles")
             expect_status(lambda: request(opener, "/favicon.ico"), 204)
+            with request(opener, "/favicon.svg") as response:
+                if response.headers.get_content_type() != "image/svg+xml" or b"<svg" not in response.read():
+                    raise RuntimeError("web shell favicon SVG is missing or has an unsafe content type")
             expect_status(lambda: request(opener, "/api/v1/auth/oidc/unconfigured/start"), 404)
             with request(opener, "/api/v1/auth/oidc/providers") as response:
                 if json.load(response) != []:
