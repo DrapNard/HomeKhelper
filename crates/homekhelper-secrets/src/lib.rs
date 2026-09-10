@@ -448,7 +448,11 @@ impl SecretStore for FallbackSecretStore {
     async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
         match self.primary.get(namespace, key).await {
             Ok(Some(value)) => Ok(Some(value)),
-            Ok(None) | Err(_) => self.fallback.get(namespace, key).await,
+            Ok(None) => self.fallback.get(namespace, key).await,
+            Err(primary_error) => match self.fallback.get(namespace, key).await? {
+                Some(value) => Ok(Some(value)),
+                None => Err(primary_error),
+            },
         }
     }
 
@@ -864,6 +868,7 @@ mod tests {
                 .any(|part| part == b"not plaintext")
         );
         store.delete("integration", "credential").await.unwrap();
+        assert!(store.get("integration", "credential").await.is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
