@@ -110,6 +110,15 @@ impl StateStore {
         Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
     }
 
+    /// Readiness check used by the daemon health endpoint. It deliberately performs a real
+    /// SQLite round trip rather than reporting readiness merely because the process accepted a
+    /// TCP connection.
+    pub fn check_ready(&self) -> Result<()> {
+        let conn = self.inner.lock().expect("state mutex poisoned");
+        conn.query_row("SELECT 1", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     fn harden_file_permissions(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -180,6 +189,7 @@ mod tests {
     #[test]
     fn kv_roundtrip() {
         let s = StateStore::open(":memory:").unwrap();
+        s.check_ready().unwrap();
         s.put("x", "a", "1").unwrap();
         assert_eq!(s.get("x", "a").unwrap().as_deref(), Some("1"));
         assert_eq!(s.list("x").unwrap().len(), 1);

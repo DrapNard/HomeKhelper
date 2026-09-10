@@ -492,8 +492,15 @@ async fn audit_records(State(state): State<ApiState>, headers: HeaderMap) -> Res
     }
 }
 
-async fn health(State(state): State<ApiState>) -> impl IntoResponse {
-    Json(serde_json::json!({"status":"ok","platform":state.core.platform.info()}))
+async fn health(State(state): State<ApiState>) -> Response {
+    if state.core.state.check_ready().is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status":"unavailable"})),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({"status":"ok","platform":state.core.platform.info()})).into_response()
 }
 
 fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static str> {
@@ -1730,6 +1737,13 @@ mod tests {
     use homekhelper_state::StateStore;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::JwkSet};
     use std::{collections::HashMap, sync::Mutex};
+
+    #[tokio::test]
+    async fn health_requires_a_ready_state_store() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let response = health(State(ApiState::new(core, false, false))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 
     #[derive(Default)]
     struct TestSecrets(Mutex<HashMap<(String, String), Vec<u8>>>);
