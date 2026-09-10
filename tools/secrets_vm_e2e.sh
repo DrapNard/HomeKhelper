@@ -17,6 +17,7 @@ cleanup() {
 trap cleanup EXIT
 chown homekhelper:homekhelper "$root"
 secret=$(openssl rand -hex 24)
+rotated_secret=$(openssl rand -hex 24)
 printf '%s' "$secret" |
   runuser -u homekhelper -- /usr/bin/homectl secret put integration e2e \
     --state-path "$root/homekhelper.db" >/dev/null 2>"$root/stderr"
@@ -25,5 +26,10 @@ test "$(stat -c '%a' "$root/secrets/integration/e2e.secret")" = 600
 test "$(stat -c '%U:%G' "$root/secrets/integration/e2e.secret")" = homekhelper:homekhelper
 ! grep -R -F -- "$secret" "$root"
 grep --fixed-strings --quiet 'stored secret integration/e2e' "$root/stderr"
+printf '%s' "$rotated_secret" |
+  runuser -u homekhelper -- /usr/bin/homectl secret rotate integration e2e \
+    --state-path "$root/homekhelper.db" >/dev/null 2>>"$root/stderr"
+! grep -R -F -- "$rotated_secret" "$root"
+grep --fixed-strings --quiet 'rotated secret integration/e2e' "$root/stderr"
 REMOTE
 printf '%s\n' 'SecretStore VM integration test passed.'

@@ -1,7 +1,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use homekhelper_secrets::platform_default;
-use std::{io::Read, path::PathBuf};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 #[derive(Parser)]
 #[command(name = "homectl", about = "HomeKhelper administration CLI")]
@@ -44,6 +47,30 @@ enum SecretCommand {
         #[arg(long, default_value = "./homekhelper.db")]
         state_path: PathBuf,
     },
+    /// Replace one secret from standard input without reading or printing its previous value.
+    Rotate {
+        namespace: String,
+        key: String,
+        /// Database path used by the daemon; its parent contains the SecretStore directory.
+        #[arg(long, default_value = "./homekhelper.db")]
+        state_path: PathBuf,
+    },
+}
+
+fn read_secret_stdin() -> Result<Vec<u8>> {
+    let mut value = Vec::new();
+    std::io::stdin().read_to_end(&mut value)?;
+    if value.is_empty() {
+        anyhow::bail!("secret standard input is empty")
+    }
+    Ok(value)
+}
+
+fn secret_store_root(state_path: &Path) -> PathBuf {
+    state_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("secrets")
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -117,18 +144,23 @@ async fn main() -> Result<()> {
                     state_path,
                 },
         } => {
-            let mut value = Vec::new();
-            std::io::stdin().read_to_end(&mut value)?;
-            if value.is_empty() {
-                anyhow::bail!("secret standard input is empty")
-            }
-            let root = state_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("secrets");
-            let store = platform_default(root);
+            let value = read_secret_stdin()?;
+            let store = platform_default(secret_store_root(&state_path));
             store.put(&namespace, &key, &value).await?;
             eprintln!("stored secret {namespace}/{key}");
+        }
+        Command::Secret {
+            command:
+                SecretCommand::Rotate {
+                    namespace,
+                    key,
+                    state_path,
+                },
+        } => {
+            let value = read_secret_stdin()?;
+            let store = platform_default(secret_store_root(&state_path));
+            store.rotate(&namespace, &key, &value).await?;
+            eprintln!("rotated secret {namespace}/{key}");
         }
     }
     Ok(())
