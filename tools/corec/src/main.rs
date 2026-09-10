@@ -458,6 +458,9 @@ pub trait ActivationHooks {
     fn restart(&mut self, generation: Option<Uuid>) -> Result<()>;
     fn health_check(&mut self, generation: Uuid) -> Result<()>;
     fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()>;
+    /// Release a snapshot that is no longer required after a healthy activation. Implementations
+    /// may retain it when cleanup fails, but must never discard it before the health gate.
+    fn commit_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()>;
 }
 
 fn remove_pointer(root: &Path, name: &str) -> Result<()> {
@@ -535,6 +538,13 @@ pub fn activate_transactionally<H: ActivationHooks>(
         hooks.health_check(id)
     })();
     if result.is_ok() {
+        if let Some(snapshot) = snapshot
+            && let Err(error) = hooks.commit_snapshot(snapshot)
+        {
+            eprintln!(
+                "warning: generation activated but its completed snapshot could not be pruned: {error:#}"
+            );
+        }
         return Ok(());
     }
 
@@ -704,7 +714,15 @@ impl ActivationHooks for SystemdActivationHooks {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(self.snapshots.restore(&self.state_subvolume, &snapshot))
+        runtime.block_on(self.snapshots.restore(&self.state_subvolume, &snapshot))?;
+        runtime.block_on(self.snapshots.delete(&self.state_subvolume, &snapshot))
+    }
+
+    fn commit_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(self.snapshots.delete(&self.state_subvolume, &snapshot))
     }
 }
 
@@ -1011,6 +1029,11 @@ mod tests {
 
         fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
             self.events.push(format!("restore:{snapshot}"));
+            Ok(())
+        }
+
+        fn commit_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+            self.events.push(format!("commit:{snapshot}"));
             Ok(())
         }
     }
@@ -1373,6 +1396,7 @@ mod tests {
                 format!("migrate:{second_id}"),
                 format!("restart:Some({second_id})"),
                 format!("health:{second_id}"),
+                "commit:managed-state".into(),
             ]
         );
         fs::remove_dir_all(first).unwrap();
