@@ -16,6 +16,7 @@ from ui_browser_vm_e2e import DevTools, evaluate, page_websocket_url
 
 
 BASE_URL = os.environ.get("HOMEKHELPER_OIDC_BASE_URL", "http://127.0.0.1:9081")
+ISSUER_PREFIX = os.environ.get("HOMEKHELPER_OIDC_ISSUER_PREFIX", "https://localhost:8443/")
 PASSWORD = os.environ["HOMEKHELPER_OIDC_TEST_PASSWORD"]
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
 CA_CERTIFICATE = Path(os.environ["HOMEKHELPER_OIDC_CA_CERTIFICATE"])
@@ -91,7 +92,7 @@ def main() -> None:
         devtools.command(
             "Page.navigate", url=f"{BASE_URL}/api/v1/auth/oidc/keycloak/start"
         )
-        wait_for_location(devtools, "https://localhost:8443/", 20)
+        wait_for_location(devtools, ISSUER_PREFIX, 20)
         form_present = False
         for _ in range(50):
             form_present = evaluate(

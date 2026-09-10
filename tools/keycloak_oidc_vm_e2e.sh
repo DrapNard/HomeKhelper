@@ -140,6 +140,7 @@ bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
 test "$bootstrap_status" = 201
 
 HOMEKHELPER_OIDC_BASE_URL="http://127.0.0.1:${daemon_port}" \
+HOMEKHELPER_OIDC_ISSUER_PREFIX="https://localhost:${issuer_port}/" \
 HOMEKHELPER_OIDC_CA_CERTIFICATE="$test_root/ca.crt" \
 HOMEKHELPER_OIDC_TEST_PASSWORD="$(cat "$test_root/user-password")" \
 python3 /tmp/oidc_keycloak_vm_e2e.py
