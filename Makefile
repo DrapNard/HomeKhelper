@@ -1,4 +1,4 @@
-.PHONY: check test api-e2e run daemon ui generation perf format format-check packaging-check
+.PHONY: check test api-e2e ui-vm-e2e run daemon ui generation perf format format-check packaging-check
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -18,6 +18,9 @@ packaging-check:
 
 test:
 	cargo test --workspace
+
+ui-vm-e2e:
+	tools/ui_vm_e2e.sh
 
 api-e2e:
 	cargo build -p homekhelperd
