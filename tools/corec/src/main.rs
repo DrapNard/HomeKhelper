@@ -40,7 +40,7 @@ enum Command {
     },
     Install {
         generation: PathBuf,
-        #[arg(long, default_value = "/var/lib/homekhelper/generations")]
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
         root: PathBuf,
         /// A 32-byte raw or 64-character hexadecimal Ed25519 public key trusted for generations.
         #[arg(long)]
@@ -48,7 +48,7 @@ enum Command {
     },
     Activate {
         id: Uuid,
-        #[arg(long, default_value = "/var/lib/homekhelper/generations")]
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
         root: PathBuf,
         /// Acknowledge that this command switches pointers only. Production activation must use
         /// the transactional deployment supervisor with SnapshotFS and a health gate.
@@ -56,7 +56,7 @@ enum Command {
         unsafe_pointer_switch: bool,
     },
     Rollback {
-        #[arg(long, default_value = "/var/lib/homekhelper/generations")]
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
         root: PathBuf,
         /// Acknowledge that this command switches pointers only. Production rollback must use
         /// the transactional deployment supervisor.
@@ -64,7 +64,7 @@ enum Command {
         unsafe_pointer_switch: bool,
     },
     List {
-        #[arg(long, default_value = "/var/lib/homekhelper/generations")]
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
         root: PathBuf,
     },
 }
@@ -339,6 +339,8 @@ fn trusted_key_path(root: &Path) -> PathBuf {
 /// The generation root owns the trust anchor and all pointer files. It must not be writable by
 /// another local account: signatures protect execution integrity, but a writable root would still
 /// permit pointer replacement, staged-install denial of service, or races during activation.
+/// Payloads contain executables and public UI assets, never secrets, so the daemon account needs
+/// read/search access in order for systemd to execute a selected immutable generation.
 fn ensure_private_generation_root(root: &Path) -> Result<()> {
     if root.as_os_str().is_empty() {
         bail!("generation root cannot be empty")
@@ -363,9 +365,15 @@ fn ensure_private_generation_root(root: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         if created {
-            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
-        } else if metadata.permissions().mode() & 0o022 != 0 {
-            bail!("generation root must not be writable by group or others")
+            fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+        } else {
+            let mode = metadata.permissions().mode();
+            if mode & 0o022 != 0 {
+                bail!("generation root must not be writable by group or others")
+            }
+            if mode & 0o055 != 0o055 {
+                bail!("generation root must be readable and searchable by the daemon account")
+            }
         }
     }
     #[cfg(not(unix))]
@@ -963,7 +971,7 @@ mod tests {
 
         assert!(install_generation(&install_root, &source, &key().verifying_key()).is_err());
 
-        fs::set_permissions(&install_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&install_root, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(source).unwrap();
         remove_install_root(&install_root);
     }

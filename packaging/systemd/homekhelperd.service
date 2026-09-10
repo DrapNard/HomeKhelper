@@ -10,7 +10,11 @@ User=homekhelper
 Group=homekhelper
 UMask=0077
 Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db HOMEKHELPER_MANAGED_SHARE_ROOT=/srv/homekhelper/shares HOMEKHELPER_PRIVILEGED_SOCKET=/run/homekhelper/privileged.sock
-ExecStart=/usr/bin/homekhelperd
+# The resolver runs with systemd's full service-manager privileges before the daemon is dropped
+# to `homekhelper`. It atomically points this runtime path at the signed current generation.
+# Before the first signed update, it selects the package-provided daemon as a bootstrap fallback.
+ExecStartPre=+/usr/bin/homekhelper-generation-resolver
+ExecStart=/run/homekhelper/current-daemon
 Restart=on-failure
 RestartSec=2s
 

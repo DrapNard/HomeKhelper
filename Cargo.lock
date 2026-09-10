@@ -942,6 +942,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-generation-resolver"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "uuid",
+]
+
+[[package]]
 name = "homekhelper-module-apps"
 version = "0.0.1"
 dependencies = [

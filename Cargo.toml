@@ -29,6 +29,7 @@ members = [
   "modules/tailnet-policy",
   "tools/homectl",
   "tools/corec",
+  "tools/homekhelper-generation-resolver",
 ]
 
 [workspace.package]

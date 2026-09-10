@@ -42,6 +42,12 @@ migrations, create a state snapshot, restart services, or perform a health check
 HomeKhelper deployment must use the transactional supervisor represented by the update flow
 above.
 
+On systemd systems, `homekhelper-generation-resolver` runs as a root-only `ExecStartPre` step.
+It rejects symlinked roots/pointers and atomically resolves the root-owned
+`/var/lib/homekhelper-generations/current` file to `/run/homekhelper/current-daemon` before the
+unprivileged daemon starts. The package daemon is used only until the first signed generation is
+installed; thereafter the systemd service executes the selected immutable generation.
+
 Filesystem snapshots are not magic transaction systems. External
 services, remote APIs, databases, and storage devices may have side
 effects that cannot be undone by rolling back a local snapshot.

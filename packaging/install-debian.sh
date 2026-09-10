@@ -7,6 +7,7 @@ umask 022
 readonly service_user='homekhelper'
 readonly service_group='homekhelper'
 readonly state_directory='/var/lib/homekhelper'
+readonly generation_directory='/var/lib/homekhelper-generations'
 readonly share_directory='/srv/homekhelper/shares'
 readonly unit_directory='/etc/systemd/system'
 readonly binary_directory='/usr/bin'
@@ -19,7 +20,7 @@ usage() {
 Usage: sudo packaging/install-debian.sh --artifacts DIRECTORY [--enable] [--allow-unsupported-filesystem]
 
 DIRECTORY must contain executable homekhelperd, homekhelper-privileged,
-homekhelper-webdav, and homectl binaries built for this host.
+homekhelper-webdav, homekhelper-generation-resolver, and homectl binaries built for this host.
 USAGE
 }
 
@@ -59,7 +60,7 @@ if [[ $filesystem == btrfs ]]; then
         fail "$state_directory exists but is not a Btrfs subvolume; migrate it deliberately before installation"
     fi
 fi
-for binary in homekhelperd homekhelper-privileged homekhelper-webdav homectl; do
+for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl; do
     candidate="$artifacts/$binary"
     [[ -f $candidate && ! -L $candidate && -x $candidate ]] || fail "missing executable artifact: $candidate"
 done
@@ -81,9 +82,10 @@ if [[ $filesystem == btrfs ]]; then
     fi
 fi
 install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory"
+install --directory --owner root --group root --mode 0755 "$generation_directory"
 install --directory --owner "$service_user" --group "$service_group" --mode 0750 "$share_directory"
 install --directory --owner root --group "$service_group" --mode 0750 /etc/homekhelper
-for binary in homekhelperd homekhelper-privileged homekhelper-webdav homectl; do
+for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl; do
     install --owner root --group root --mode 0755 "$artifacts/$binary" "$binary_directory/$binary"
 done
 for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service; do
