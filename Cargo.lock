@@ -1191,6 +1191,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "axum",
+ "ed25519-dalek",
  "homekhelper-api",
  "homekhelper-config",
  "homekhelper-core",
@@ -1205,9 +1206,13 @@ dependencies = [
  "homekhelper-secrets",
  "homekhelper-state",
  "homekhelper-webauthn",
+ "serde",
+ "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
