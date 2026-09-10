@@ -1,7 +1,7 @@
 # Service installation templates
 
 For Debian 13, use `install-debian.sh` with a directory of verified, pre-built artifacts. It
-creates the dedicated `homekhelper` service account, private state directory, and service units;
+creates the dedicated `homekhelper` service account, private Btrfs state subvolume, and service units;
 `homekhelperd` never runs as root. The installer refuses non-Btrfs managed state by default. Its
 `--allow-unsupported-filesystem` exception is for isolated development/testing only and does not
 provide SnapshotFS guarantees.

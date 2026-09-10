@@ -53,6 +53,12 @@ filesystem=$(findmnt --noheadings --output FSTYPE --target "$(dirname "$state_di
 if [[ $filesystem != btrfs && $allow_unsupported_filesystem != true ]]; then
     fail "HomeKhelper managed state requires Btrfs; found ${filesystem:-unknown}. Use --allow-unsupported-filesystem only for development/testing."
 fi
+if [[ $filesystem == btrfs ]]; then
+    command -v btrfs >/dev/null || fail 'btrfs-progs is required for a Btrfs installation'
+    if [[ -e $state_directory ]] && ! btrfs subvolume show "$state_directory" >/dev/null 2>&1; then
+        fail "$state_directory exists but is not a Btrfs subvolume; migrate it deliberately before installation"
+    fi
+fi
 for binary in homekhelperd homekhelper-privileged homekhelper-webdav homectl; do
     candidate="$artifacts/$binary"
     [[ -f $candidate && ! -L $candidate && -x $candidate ]] || fail "missing executable artifact: $candidate"
@@ -69,6 +75,11 @@ if ! id --user "$service_user" >/dev/null 2>&1; then
 fi
 id --groups --name "$service_user" | tr ' ' '\n' | grep --fixed-strings --quiet "$service_group" || usermod --append --groups "$service_group" "$service_user"
 
+if [[ $filesystem == btrfs ]]; then
+    if [[ ! -e $state_directory ]]; then
+        btrfs subvolume create "$state_directory"
+    fi
+fi
 install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory"
 install --directory --owner "$service_user" --group "$service_group" --mode 0750 "$share_directory"
 install --directory --owner root --group "$service_group" --mode 0750 /etc/homekhelper
