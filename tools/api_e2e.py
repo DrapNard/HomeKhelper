@@ -157,8 +157,11 @@ def main() -> int:
             with request(opener, "/api/v1/auth/status") as response:
                 if response.headers.get("Cache-Control") != "no-store":
                     raise RuntimeError("API response is cacheable")
-                if json.load(response).get("has_users") is not False:
+                authentication = json.load(response)
+                if authentication.get("has_users") is not False:
                     raise RuntimeError("new isolated daemon unexpectedly reports local users")
+                if authentication.get("passkeys_configured") is not False:
+                    raise RuntimeError("passkeys are unexpectedly enabled without relying-party configuration")
             expect_status(
                 lambda: request(
                     opener,
@@ -203,6 +206,8 @@ def main() -> int:
                     raise RuntimeError("web shell is missing optional OIDC login behavior")
                 if "function renderApiToken" not in source:
                     raise RuntimeError("web shell is missing API token management behavior")
+                if "function establishPasskeySession" not in source or "function registerPasskey" not in source:
+                    raise RuntimeError("web shell is missing optional passkey behavior")
                 if 'b.innerHTML = `<span>◇</span><span>${item.title}</span>`' in source:
                     raise RuntimeError("web shell interpolates an untrusted plugin title as HTML")
                 if "title.textContent = item.title" not in source:
@@ -212,6 +217,7 @@ def main() -> int:
                 if response.headers.get_content_type() != "image/svg+xml" or b"<svg" not in response.read():
                     raise RuntimeError("web shell favicon SVG is missing or has an unsafe content type")
             expect_status(lambda: request(opener, "/api/v1/auth/oidc/unconfigured/start"), 404)
+            expect_status(lambda: request(opener, "/api/v1/auth/passkeys"), 404)
             with request(opener, "/api/v1/auth/oidc/providers") as response:
                 if json.load(response) != []:
                     raise RuntimeError("unconfigured OIDC provider was unexpectedly exposed")
