@@ -8,6 +8,7 @@ use clap::Parser;
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 use uuid::Uuid;
 
@@ -23,6 +24,10 @@ struct Cli {
     /// OS-package daemon used only before the first signed generation is installed.
     #[arg(long, default_value = "/usr/bin/homekhelperd")]
     fallback_daemon: PathBuf,
+    /// Execute the already root-resolved runtime daemon link. This is used by the unprivileged
+    /// systemd `ExecStart` after the privileged default resolver invocation has succeeded.
+    #[arg(long)]
+    execute: bool,
 }
 
 fn regular_file(path: &Path, description: &str) -> Result<()> {
@@ -114,13 +119,39 @@ fn resolve(root: &Path, runtime_link: &Path, fallback: &Path) -> Result<()> {
     replace_link(runtime_link, &target)
 }
 
+fn execute_runtime_daemon(runtime_link: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(runtime_link)
+        .with_context(|| format!("inspect runtime daemon link {}", runtime_link.display()))?;
+    if !metadata.file_type().is_symlink() {
+        bail!("runtime daemon path must be the root-resolved symbolic link")
+    }
+    let target = fs::metadata(runtime_link).context("inspect runtime daemon target")?;
+    if !target.is_file() {
+        bail!("runtime daemon target must be a regular file")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(anyhow::Error::from(Command::new(runtime_link).exec())
+            .context("execute resolved generation daemon"))
+    }
+    #[cfg(not(unix))]
+    {
+        bail!("generation resolver is only implemented on Unix")
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    resolve(
-        &cli.generation_root,
-        &cli.runtime_link,
-        &cli.fallback_daemon,
-    )
+    if cli.execute {
+        execute_runtime_daemon(&cli.runtime_link)
+    } else {
+        resolve(
+            &cli.generation_root,
+            &cli.runtime_link,
+            &cli.fallback_daemon,
+        )
+    }
 }
 
 #[cfg(test)]
