@@ -41,6 +41,10 @@ for attempt in 1 2 3 4 5; do
 done
 (exec 3<>/dev/tcp/127.0.0.1/9844) 2>/dev/null
 exec 3>&-
+anonymous_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:9844/dav/integration-webdav/probe.txt)
+test "\$anonymous_status" = 403
+csrf_denied_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --request PUT --cookie "\$cookie_jar" --data-binary 'must not be written' http://127.0.0.1:9844/dav/integration-webdav/csrf-denied.txt)
+test "\$csrf_denied_status" = 403
 curl --fail --silent --show-error --request PUT --header "authorization: Bearer \$api_token" --data-binary 'webdav integration payload' http://127.0.0.1:9844/dav/integration-webdav/probe.txt >/dev/null
 body=\$(curl --fail --silent --show-error --header "authorization: Bearer \$api_token" http://127.0.0.1:9844/dav/integration-webdav/probe.txt)
 test "\$body" = 'webdav integration payload'
