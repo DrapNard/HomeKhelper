@@ -1026,6 +1026,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-webdav"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "homekhelper-auth",
+ "homekhelper-core",
+ "homekhelper-privileged",
+ "homekhelper-state",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "homekhelperd"
 version = "0.0.1"
 dependencies = [

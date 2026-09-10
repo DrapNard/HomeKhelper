@@ -1,0 +1,17 @@
+[package]
+name = "homekhelper-webdav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+homekhelper-auth = { path = "../homekhelper-auth" }
+homekhelper-core = { path = "../homekhelper-core" }
+homekhelper-privileged = { path = "../homekhelper-privileged" }
+serde_json.workspace = true
+
+[dev-dependencies]
+homekhelper-state = { path = "../homekhelper-state" }
+tokio.workspace = true

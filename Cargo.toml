@@ -12,6 +12,7 @@ members = [
   "crates/homekhelper-plugin-api",
   "crates/homekhelper-plugin-runtime",
   "crates/homekhelper-wasm-runtime",
+  "crates/homekhelper-webdav",
   "crates/homekhelper-oidc",
   "crates/homekhelper-platform",
   "crates/homekhelper-privileged",
