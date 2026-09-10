@@ -172,6 +172,11 @@ impl NativePluginLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use std::{
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     unsafe extern "C" fn lifecycle_success() -> i32 {
         0
@@ -201,5 +206,83 @@ mod tests {
         assert!(call_lifecycle_callback("start", Some(lifecycle_success)).is_ok());
         assert!(call_lifecycle_callback("start", Some(lifecycle_failure)).is_err());
         assert!(call_lifecycle_callback("start", None).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn loads_a_digest_verified_c_abi_plugin_and_runs_its_lifecycle() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("homekhelper-native-plugin-{nonce}"));
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("plugin.c");
+        let library = directory.join("plugin.so");
+        fs::write(
+            &source,
+            r#"
+                #include <stddef.h>
+                #include <stdint.h>
+
+                typedef struct { const uint8_t *ptr; size_t len; } AbiString;
+                typedef int32_t (*LifecycleFn)(void);
+                typedef struct { LifecycleFn init; LifecycleFn start; LifecycleFn stop; } Lifecycle;
+                typedef struct {
+                    uint32_t abi_version;
+                    uint32_t struct_size;
+                    AbiString id;
+                    AbiString name;
+                    AbiString version;
+                    Lifecycle lifecycle;
+                } Descriptor;
+
+                static int32_t init(void) { return 0; }
+                static int32_t start(void) { return 0; }
+                static int32_t stop(void) { return 0; }
+                static const uint8_t id[] = "integration.native";
+                static const uint8_t name[] = "Integration Native";
+                static const uint8_t version[] = "1.0.0";
+                static Descriptor descriptor = {
+                    1, sizeof(Descriptor),
+                    { id, sizeof(id) - 1 },
+                    { name, sizeof(name) - 1 },
+                    { version, sizeof(version) - 1 },
+                    { init, start, stop }
+                };
+
+                __attribute__((visibility("default")))
+                const Descriptor *homekhelper_plugin_descriptor_v1(void) {
+                    return &descriptor;
+                }
+            "#,
+        )
+        .unwrap();
+        let output = Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&library)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "compile native plugin fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let library = fs::canonicalize(library).unwrap();
+        let mut trusted = BTreeMap::new();
+        trusted.insert(
+            library.clone(),
+            format!("{:x}", Sha256::digest(fs::read(&library).unwrap())),
+        );
+        let plugin = NativePluginLoader::load(&library, &TrustedDigestVerifier::new(trusted))
+            .expect("load a verified C ABI plugin");
+        assert_eq!(plugin.metadata().id, "integration.native");
+        plugin.init().unwrap();
+        plugin.start().unwrap();
+        plugin.stop().unwrap();
+        drop(plugin);
+        fs::remove_dir_all(directory).unwrap();
     }
 }
