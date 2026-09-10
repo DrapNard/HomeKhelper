@@ -232,15 +232,17 @@ mod tests {
 
     #[test]
     fn oidc_private_ca_must_use_an_absolute_path() {
-        let mut config = Config::default();
-        config.oidc = Some(OidcSettings {
-            provider_id: "keycloak".into(),
-            issuer: "https://id.example".into(),
-            client_id: "homekhelper".into(),
-            redirect_uri: "https://home.example/callback".into(),
-            client_secret_key: None,
-            ca_certificate: Some(PathBuf::from("ca.pem")),
-        });
+        let mut config = Config {
+            oidc: Some(OidcSettings {
+                provider_id: "keycloak".into(),
+                issuer: "https://id.example".into(),
+                client_id: "homekhelper".into(),
+                redirect_uri: "https://home.example/callback".into(),
+                client_secret_key: None,
+                ca_certificate: Some(PathBuf::from("ca.pem")),
+            }),
+            ..Default::default()
+        };
         assert!(validate_security(&config).is_err());
         config.oidc.as_mut().unwrap().ca_certificate =
             Some(PathBuf::from("/etc/homekhelper/oidc-ca.pem"));
