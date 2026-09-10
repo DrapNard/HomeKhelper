@@ -156,7 +156,17 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 fn write_pointer(root: &Path, name: &str, id: Uuid) -> Result<()> {
-    write_atomic(&pointer(root, name), id.to_string().as_bytes())
+    write_private_atomic(&pointer(root, name), id.to_string().as_bytes())
+}
+
+fn write_private_atomic(path: &Path, value: &[u8]) -> Result<()> {
+    write_atomic(path, value)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -370,7 +380,7 @@ fn stored_trusted_key(root: &Path) -> Result<VerifyingKey> {
 }
 
 fn persist_trusted_key(root: &Path, key: &VerifyingKey) -> Result<()> {
-    write_atomic(&trusted_key_path(root), hex(key.as_bytes()).as_bytes())
+    write_private_atomic(&trusted_key_path(root), hex(key.as_bytes()).as_bytes())
 }
 
 /// A pointer is executable state, not merely history. Re-verify every generation it references
@@ -525,6 +535,43 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Generation payloads are installed read-only. The generation root is separately private, but
+/// clearing write bits prevents a daemon account from silently mutating a selected artifact when
+/// the installation command was run under a more permissive umask.
+fn harden_generation_payload(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        bail!(
+            "generation payloads cannot contain symlinks: {}",
+            path.display()
+        )
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            harden_generation_payload(&entry?.path())?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o555))?;
+        }
+    } else if metadata.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = metadata.permissions().mode() & 0o111 != 0;
+            let mode = if executable { 0o555 } else { 0o444 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+    } else {
+        bail!(
+            "generation payload is not a regular file: {}",
+            path.display()
+        )
+    }
+    Ok(())
+}
+
 /// Assemble the minimum coherent payload needed by the current daemon. Additional compile-time,
 /// native, and WASM payloads will be added here as their installation lifecycle becomes real; a
 /// signed manifest must never represent an arbitrary caller-prepared directory by accident.
@@ -578,6 +625,8 @@ fn install_generation(root: &Path, generation: &Path, trusted: &VerifyingKey) ->
     }
     let result = (|| -> Result<()> {
         copy_dir(generation, &staging)?;
+        verify_generation(&staging, trusted)?;
+        harden_generation_payload(&staging)?;
         verify_generation(&staging, trusted)?;
         fs::rename(&staging, &destination)?;
         sync_directory(root)?;
@@ -739,6 +788,31 @@ mod tests {
         std::env::temp_dir().join(format!("homekhelper-corec-{label}-{nonce}"))
     }
 
+    #[cfg(unix)]
+    fn remove_generation_tree(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            if metadata.is_dir() {
+                for entry in fs::read_dir(path).unwrap() {
+                    remove_generation_tree(&entry.unwrap().path());
+                }
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            } else {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+    }
+
+    fn remove_install_root(path: &Path) {
+        if !path.exists() {
+            return;
+        }
+        #[cfg(unix)]
+        remove_generation_tree(path);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[7; 32])
     }
@@ -864,7 +938,7 @@ mod tests {
         assert!(!install_root.join(id.to_string()).exists());
         assert!(!install_root.join(format!(".{id}.installing")).exists());
         fs::remove_dir_all(source).unwrap();
-        let _ = fs::remove_dir_all(install_root);
+        remove_install_root(&install_root);
     }
 
     #[cfg(unix)]
@@ -884,7 +958,49 @@ mod tests {
 
         fs::set_permissions(&install_root, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(source).unwrap();
-        fs::remove_dir_all(install_root).unwrap();
+        remove_install_root(&install_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installation_makes_payloads_and_generation_pointers_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = temp_dir("readonly-source");
+        let install_root = temp_dir("readonly-install");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("payload"), b"payload").unwrap();
+        fs::write(source.join("nested/asset"), b"asset").unwrap();
+        fs::set_permissions(source.join("payload"), fs::Permissions::from_mode(0o755)).unwrap();
+        let id = build(&source, &key()).unwrap();
+        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
+
+        let installed = install_root.join(id.to_string());
+        for path in [
+            installed.join("payload"),
+            installed.join("nested/asset"),
+            installed.join("generation.json"),
+        ] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o222, 0);
+        }
+        assert_eq!(
+            fs::metadata(installed.join("payload"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0o111
+        );
+        activate(&install_root, id).unwrap();
+        for path in [
+            install_root.join("current"),
+            install_root.join("trusted-generation-public-key"),
+        ] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+
+        fs::remove_dir_all(source).unwrap();
+        remove_install_root(&install_root);
     }
 
     #[test]
@@ -912,7 +1028,7 @@ mod tests {
         );
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
-        fs::remove_dir_all(install_root).unwrap();
+        remove_install_root(&install_root);
     }
 
     #[test]
@@ -930,11 +1046,13 @@ mod tests {
         install_generation(&install_root, &second, &key().verifying_key()).unwrap();
         activate(&install_root, first_id).unwrap();
 
-        fs::write(
-            install_root.join(first_id.to_string()).join("daemon"),
-            b"tampered",
-        )
-        .unwrap();
+        let installed_payload = install_root.join(first_id.to_string()).join("daemon");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&installed_payload, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::write(installed_payload, b"tampered").unwrap();
         assert!(activate(&install_root, second_id).is_err());
         assert_eq!(
             read_pointer(&install_root, "current").unwrap(),
@@ -944,7 +1062,7 @@ mod tests {
 
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
-        fs::remove_dir_all(install_root).unwrap();
+        remove_install_root(&install_root);
     }
 
     #[test]
@@ -985,7 +1103,7 @@ mod tests {
         );
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
-        fs::remove_dir_all(install_root).unwrap();
+        remove_install_root(&install_root);
     }
 
     #[test]
@@ -1024,7 +1142,7 @@ mod tests {
         );
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
-        fs::remove_dir_all(install_root).unwrap();
+        remove_install_root(&install_root);
     }
 
     #[test]
@@ -1053,7 +1171,7 @@ mod tests {
             ]
         );
         fs::remove_dir_all(source).unwrap();
-        fs::remove_dir_all(install_root).unwrap();
+        remove_install_root(&install_root);
     }
 
     #[cfg(unix)]
