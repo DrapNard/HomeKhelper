@@ -1,4 +1,5 @@
 use anyhow::Result;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use homekhelper_api::{ApiState, OidcApiConfiguration, PasskeyApiConfiguration, router};
 use homekhelper_config::Config;
 use homekhelper_core::Core;
@@ -13,8 +14,107 @@ use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
 use homekhelper_webauthn::PasskeyService;
-use std::sync::Arc;
+use sha2::Digest;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tracing::{error, info};
+
+const GENERATION_ROOT: &str = "/var/lib/homekhelper-generations";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UnsignedGenerationManifest {
+    id: uuid::Uuid,
+    format_version: u32,
+    homekhelper_version: String,
+    target_os: String,
+    target_arch: String,
+    source_digest: String,
+    payload_sha256: BTreeMap<String, String>,
+    signing_public_key: String,
+}
+
+#[derive(serde::Deserialize)]
+struct GenerationManifest {
+    #[serde(flatten)]
+    unsigned: UnsignedGenerationManifest,
+    signature: String,
+}
+
+fn decode_hex(value: &str) -> Result<Vec<u8>> {
+    if !value.len().is_multiple_of(2) {
+        anyhow::bail!("invalid hexadecimal generation value")
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+        .collect()
+}
+
+/// Revalidate a selected immutable generation in the daemon as defense in depth. Absence of a
+/// current pointer is the supported OS-package bootstrap state; a present pointer is never
+/// trusted merely because systemd resolved it earlier.
+fn verify_current_generation(root: &Path) -> Result<()> {
+    let current = root.join("current");
+    if !current.exists() {
+        return Ok(());
+    }
+    if fs::symlink_metadata(&current)?.file_type().is_symlink() {
+        anyhow::bail!("generation current pointer is a symlink")
+    }
+    let id: uuid::Uuid = fs::read_to_string(&current)?.trim().parse()?;
+    let directory = root.join(id.to_string());
+    if fs::symlink_metadata(&directory)?.file_type().is_symlink() {
+        anyhow::bail!("selected generation is a symlink")
+    }
+    let manifest: GenerationManifest =
+        serde_json::from_slice(&fs::read(directory.join("generation.json"))?)?;
+    if manifest.unsigned.id != id
+        || manifest.unsigned.format_version != 2
+        || manifest.unsigned.target_os != std::env::consts::OS
+        || manifest.unsigned.target_arch != std::env::consts::ARCH
+    {
+        anyhow::bail!("generation manifest is incompatible")
+    }
+    let trusted =
+        decode_hex(fs::read_to_string(root.join("trusted-generation-public-key"))?.trim())?;
+    let declared = decode_hex(&manifest.unsigned.signing_public_key)?;
+    let trusted: [u8; 32] = trusted
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid trusted generation key"))?;
+    if declared.as_slice() != trusted {
+        anyhow::bail!("generation signer is not trusted")
+    }
+    let key = VerifyingKey::from_bytes(&trusted)?;
+    let signature = Signature::from_slice(&decode_hex(&manifest.signature)?)?;
+    key.verify(&serde_json::to_vec(&manifest.unsigned)?, &signature)?;
+    for (relative, expected) in manifest.unsigned.payload_sha256 {
+        let path = Path::new(&relative);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            anyhow::bail!("unsafe generation payload path")
+        }
+        let metadata = fs::symlink_metadata(directory.join(path))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            anyhow::bail!("generation payload is not a regular file")
+        }
+        let actual = format!(
+            "{:x}",
+            sha2::Sha256::digest(fs::read(directory.join(path))?)
+        );
+        if actual != expected {
+            anyhow::bail!("generation payload hash mismatch")
+        }
+    }
+    Ok(())
+}
 
 async fn shutdown_signal() {
     #[cfg(unix)]
@@ -40,6 +140,11 @@ async fn main() -> Result<()> {
         .with_max_level(tracing::Level::INFO)
         .init();
     let config = Config::from_environment()?;
+    verify_current_generation(
+        &std::env::var_os("HOMEKHELPER_GENERATION_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(GENERATION_ROOT)),
+    )?;
     let state_store = StateStore::open(&config.state_path)?;
     let core = Arc::new(Core::new(state_store.clone()));
     core.plugins
