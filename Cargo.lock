@@ -395,9 +395,13 @@ dependencies = [
  "anyhow",
  "clap",
  "ed25519-dalek",
+ "homekhelper-snapshotfs",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
+ "url",
  "uuid",
 ]
 

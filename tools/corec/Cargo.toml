@@ -9,7 +9,11 @@ rust-version.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
+homekhelper-snapshotfs = { path = "../../crates/homekhelper-snapshotfs" }
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
+url.workspace = true
 uuid.workspace = true

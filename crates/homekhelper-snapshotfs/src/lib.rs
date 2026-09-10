@@ -29,6 +29,9 @@ pub trait SnapshotFs: Send + Sync {
     async fn verify_managed_path(&self, path: &Path) -> Result<()>;
     async fn create(&self, path: &Path, name: &str) -> Result<Snapshot>;
     async fn delete(&self, path: &Path, snapshot: &Snapshot) -> Result<()>;
+    /// Restore a managed subvolume from a snapshot. Backends must return an error rather than
+    /// claim this operation when their public platform API cannot provide safe semantics.
+    async fn restore(&self, path: &Path, snapshot: &Snapshot) -> Result<()>;
 }
 
 fn safe_name(name: &str) -> Result<()> {
@@ -97,6 +100,15 @@ impl BtrfsSnapshotFs {
         }
         Ok(snapshots)
     }
+
+    fn snapshot_path(&self, snapshot: &Snapshot) -> Result<PathBuf> {
+        let root = self.managed_snapshot_dir()?;
+        let target = std::fs::canonicalize(&snapshot.native_path)?;
+        if !target.starts_with(root) || !target.is_dir() {
+            bail!("snapshot is outside managed snapshot directory")
+        }
+        Ok(target)
+    }
 }
 #[async_trait]
 impl SnapshotFs for BtrfsSnapshotFs {
@@ -107,10 +119,10 @@ impl SnapshotFs for BtrfsSnapshotFs {
         SnapshotCapabilities {
             create: true,
             delete: true,
-            // The shared trait currently exposes only creation and deletion. Do not advertise
-            // clone/rollback until their Btrfs semantics and recovery guarantees are implemented.
+            // A writable clone is staged beside the managed subvolume and atomically renamed
+            // into place. APFS intentionally does not advertise this capability yet.
             clone: false,
-            rollback: false,
+            rollback: true,
         }
     }
     async fn verify_managed_path(&self, path: &Path) -> Result<()> {
@@ -150,16 +162,63 @@ impl SnapshotFs for BtrfsSnapshotFs {
         })
     }
     async fn delete(&self, _: &Path, snapshot: &Snapshot) -> Result<()> {
-        let root = self.managed_snapshot_dir()?;
-        let target = std::fs::canonicalize(&snapshot.native_path)?;
-        if !target.starts_with(root) {
-            bail!("snapshot is outside managed snapshot directory")
-        }
+        let target = self.snapshot_path(snapshot)?;
         run(
             "btrfs",
             &["subvolume", "delete", target.to_str().context("target")?],
         )?;
         Ok(())
+    }
+
+    async fn restore(&self, path: &Path, snapshot: &Snapshot) -> Result<()> {
+        self.verify_managed_path(path).await?;
+        let source = std::fs::canonicalize(path)?;
+        let snapshot_path = self.snapshot_path(snapshot)?;
+        let parent = source.parent().context("managed subvolume has no parent")?;
+        let source_name = source
+            .file_name()
+            .context("managed subvolume has no name")?;
+        let snapshot_root = self.managed_snapshot_dir()?;
+        if source.starts_with(&snapshot_root) {
+            bail!("cannot restore a snapshot storage subvolume")
+        }
+        let nonce = Uuid::new_v4();
+        let staged = parent.join(format!(".homekhelper-restore-{nonce}"));
+        let previous = parent.join(format!(".homekhelper-previous-{nonce}"));
+        if staged.exists() || previous.exists() {
+            bail!("generation restore staging collision")
+        }
+        let result = (|| -> Result<()> {
+            run(
+                "btrfs",
+                &[
+                    "subvolume",
+                    "snapshot",
+                    snapshot_path.to_str().context("snapshot path")?,
+                    staged.to_str().context("restore staging path")?,
+                ],
+            )?;
+            // Both renames are within the same Btrfs parent. If replacing the target fails,
+            // restore the old name before returning so the active state remains usable.
+            std::fs::rename(&source, &previous).context("stage previous managed subvolume")?;
+            if let Err(error) = std::fs::rename(&staged, parent.join(source_name)) {
+                let _ = std::fs::rename(&previous, &source);
+                return Err(error).context("install restored managed subvolume");
+            }
+            run(
+                "btrfs",
+                &[
+                    "subvolume",
+                    "delete",
+                    previous.to_str().context("previous subvolume path")?,
+                ],
+            )?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&staged);
+        }
+        result
     }
 }
 
@@ -221,6 +280,10 @@ impl SnapshotFs for ApfsSnapshotFs {
     }
     async fn delete(&self, _: &Path, _: &Snapshot) -> Result<()> {
         bail!("APFS deletion is not exposed by this backend yet")
+    }
+
+    async fn restore(&self, _: &Path, _: &Snapshot) -> Result<()> {
+        bail!("APFS rollback is not exposed by this backend yet")
     }
 }
 
@@ -291,14 +354,14 @@ mod tests {
     }
 
     #[test]
-    fn btrfs_does_not_advertise_unimplemented_clone_or_rollback() {
+    fn btrfs_advertises_only_its_implemented_restore_capability() {
         let root = std::env::temp_dir().join(format!("homekhelper-btrfs-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let capabilities = BtrfsSnapshotFs::new(&root, "snapshots")
             .unwrap()
             .capabilities();
         assert!(capabilities.create && capabilities.delete);
-        assert!(!capabilities.clone && !capabilities.rollback);
+        assert!(!capabilities.clone && capabilities.rollback);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

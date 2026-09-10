@@ -18,7 +18,7 @@ fn btrfs(arguments: &[&str]) {
 }
 
 #[tokio::test]
-async fn creates_read_only_and_deletes_a_real_btrfs_subvolume_snapshot() {
+async fn creates_restores_and_deletes_a_real_btrfs_subvolume_snapshot() {
     if env::var("HOMEKHELPER_RUN_BTRFS_INTEGRATION").as_deref() != Ok("1") {
         return;
     }
@@ -56,6 +56,15 @@ async fn creates_read_only_and_deletes_a_real_btrfs_subvolume_snapshot() {
         .unwrap();
     assert!(property.status.success());
     assert!(String::from_utf8_lossy(&property.stdout).contains("ro=true"));
+
+    fs::write(source.join("before-snapshot.txt"), "mutated data").unwrap();
+    fs::write(source.join("after-snapshot.txt"), "must disappear").unwrap();
+    backend.restore(&source, &snapshot).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(source.join("before-snapshot.txt")).unwrap(),
+        "preserved data"
+    );
+    assert!(!source.join("after-snapshot.txt").exists());
 
     backend.delete(&source, &snapshot).await.unwrap();
     assert!(!snapshot.native_path.exists());

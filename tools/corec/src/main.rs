@@ -1,13 +1,19 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use homekhelper_snapshotfs::{BtrfsSnapshotFs, Snapshot, SnapshotFs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
+    io::{Read, Write},
+    net::{TcpStream, ToSocketAddrs},
     path::{Component, Path, PathBuf},
+    process::Command as ProcessCommand,
+    time::Duration,
 };
+use url::Url;
 use uuid::Uuid;
 
 const GENERATION_FORMAT_VERSION: u32 = 2;
@@ -54,6 +60,23 @@ enum Command {
         /// the transactional deployment supervisor with SnapshotFS and a health gate.
         #[arg(long)]
         unsafe_pointer_switch: bool,
+    },
+    /// Activate a signed generation through the Linux systemd supervisor with a Btrfs state
+    /// snapshot, offline migration guard, restart, health gate, and automatic rollback.
+    ActivateSystemd {
+        id: Uuid,
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
+        root: PathBuf,
+        #[arg(long, default_value = "/var/lib/homekhelper")]
+        state_subvolume: PathBuf,
+        #[arg(long, default_value = "/var/lib")]
+        managed_parent: PathBuf,
+        #[arg(long, default_value = "homekhelper-snapshots")]
+        snapshot_dir: PathBuf,
+        #[arg(long, default_value = "homekhelperd.service")]
+        unit: String,
+        #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
+        health_url: String,
     },
     Rollback {
         #[arg(long, default_value = "/var/lib/homekhelper-generations")]
@@ -481,7 +504,21 @@ pub fn activate_transactionally<H: ActivationHooks>(
     for pointed_generation in old_current.into_iter().chain(old_previous) {
         verify_installed_generation(root, pointed_generation, &trusted)?;
     }
-    let snapshot = hooks.snapshot(old_current)?;
+    let snapshot = match hooks.snapshot(old_current) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            // Snapshot hooks are allowed to stop the service first so SQLite/WAL state is
+            // coherent. A failure at that point must not leave the existing generation down.
+            match hooks.restart(old_current) {
+                Ok(()) => return Err(error.context("could not create activation snapshot")),
+                Err(restart_error) => {
+                    return Err(error.context(format!(
+                        "could not create activation snapshot; could not restart existing generation: {restart_error:#}"
+                    )));
+                }
+            }
+        }
+    };
 
     let result = (|| -> Result<()> {
         // A migration mutates the managed state, so it belongs inside the transaction. Keeping
@@ -514,6 +551,160 @@ pub fn activate_transactionally<H: ActivationHooks>(
         Err(rollback_error) => Err(activation_error.context(format!(
             "generation activation failed; rollback also failed: {rollback_error:#}"
         ))),
+    }
+}
+
+/// Linux deployment hooks. The command deliberately has no arbitrary command or URL execution
+/// surface: only HomeKhelper's service unit and a loopback health endpoint are accepted.
+struct SystemdActivationHooks {
+    generation_root: PathBuf,
+    state_subvolume: PathBuf,
+    snapshots: BtrfsSnapshotFs,
+    unit: String,
+    health_url: Url,
+}
+
+impl SystemdActivationHooks {
+    fn new(
+        generation_root: PathBuf,
+        state_subvolume: PathBuf,
+        managed_parent: PathBuf,
+        snapshot_dir: PathBuf,
+        unit: String,
+        health_url: String,
+    ) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        bail!("systemd generation activation is only available on Linux");
+        if unit != "homekhelperd.service" {
+            bail!("only homekhelperd.service may be controlled by corec")
+        }
+        let health_url = Url::parse(&health_url).context("invalid health URL")?;
+        if health_url.scheme() != "http"
+            || !matches!(health_url.host_str(), Some("127.0.0.1") | Some("::1"))
+            || health_url.path() != "/api/v1/health"
+            || health_url.query().is_some()
+            || health_url.fragment().is_some()
+            || health_url.username() != ""
+            || health_url.password().is_some()
+        {
+            bail!("generation health URL must be a plain loopback /api/v1/health HTTP URL")
+        }
+        Ok(Self {
+            generation_root,
+            state_subvolume,
+            snapshots: BtrfsSnapshotFs::new(managed_parent, snapshot_dir)?,
+            unit,
+            health_url,
+        })
+    }
+
+    fn systemctl(&self, action: &str) -> Result<()> {
+        if !matches!(action, "start" | "stop" | "restart") {
+            bail!("invalid fixed systemd action")
+        }
+        let output = ProcessCommand::new("systemctl")
+            .args([action, self.unit.as_str()])
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .output()
+            .context("execute systemctl")?;
+        if !output.status.success() {
+            bail!(
+                "systemctl {action} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        }
+        Ok(())
+    }
+
+    fn snapshot_name(generation: Option<Uuid>) -> String {
+        let prefix = generation
+            .map(|id| format!("before-generation-{id}"))
+            .unwrap_or_else(|| "before-first-generation".into());
+        format!("{prefix}-{}", Uuid::new_v4())
+    }
+
+    fn health_once(&self) -> Result<()> {
+        let host = self.health_url.host_str().context("health URL host")?;
+        let port = self
+            .health_url
+            .port_or_known_default()
+            .context("health URL port")?;
+        let address = (host, port)
+            .to_socket_addrs()?
+            .find(|address| address.ip().is_loopback())
+            .context("health URL did not resolve to loopback")?;
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        stream.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                self.health_url.path(),
+                host
+            )
+            .as_bytes(),
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        if !response.starts_with("HTTP/1.1 200 ") && !response.starts_with("HTTP/1.0 200 ") {
+            bail!("generation health endpoint did not return HTTP 200")
+        }
+        Ok(())
+    }
+}
+
+impl ActivationHooks for SystemdActivationHooks {
+    type Snapshot = Snapshot;
+
+    fn snapshot(&mut self, current: Option<Uuid>) -> Result<Option<Self::Snapshot>> {
+        self.systemctl("stop")?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime
+            .block_on(
+                self.snapshots
+                    .create(&self.state_subvolume, &Self::snapshot_name(current)),
+            )
+            .map(Some)
+    }
+
+    fn run_migrations(&mut self, generation: Uuid) -> Result<()> {
+        // A generation cannot silently introduce executable migrations. The current state schema
+        // is backwards compatible; a future declarative migration engine must replace this guard.
+        let migrations = self
+            .generation_root
+            .join(generation.to_string())
+            .join("migrations");
+        if migrations.exists() && fs::read_dir(&migrations)?.next().transpose()?.is_some() {
+            bail!("generation declares migrations but no safe migration engine is installed")
+        }
+        Ok(())
+    }
+
+    fn restart(&mut self, _: Option<Uuid>) -> Result<()> {
+        self.systemctl("start")
+    }
+
+    fn health_check(&mut self, _: Uuid) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut last_error = None;
+        while std::time::Instant::now() < deadline {
+            match self.health_once() {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = Some(error),
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("health check timed out")))
+    }
+
+    fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(self.snapshots.restore(&self.state_subvolume, &snapshot))
     }
 }
 
@@ -713,6 +904,31 @@ fn main() -> Result<()> {
             activate(&root, id)?;
             println!("pointer-switched to {id}")
         }
+        Command::ActivateSystemd {
+            id,
+            root,
+            state_subvolume,
+            managed_parent,
+            snapshot_dir,
+            unit,
+            health_url,
+        } => {
+            #[cfg(unix)]
+            // SAFETY: `geteuid` has no pointer arguments or memory safety preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                bail!("systemd generation activation must run as root")
+            }
+            let mut hooks = SystemdActivationHooks::new(
+                root.clone(),
+                state_subvolume,
+                managed_parent,
+                snapshot_dir,
+                unit,
+                health_url,
+            )?;
+            activate_transactionally(&root, id, &mut hooks)?;
+            println!("activated {id} through the systemd generation supervisor")
+        }
         Command::Rollback {
             root,
             unsafe_pointer_switch,
@@ -756,6 +972,7 @@ mod tests {
     #[derive(Default)]
     struct TestActivationHooks {
         events: Vec<String>,
+        fail_snapshot: bool,
         fail_migrations: bool,
         fail_health: bool,
     }
@@ -765,6 +982,9 @@ mod tests {
 
         fn snapshot(&mut self, current: Option<Uuid>) -> Result<Option<Self::Snapshot>> {
             self.events.push(format!("snapshot:{current:?}"));
+            if self.fail_snapshot {
+                bail!("snapshot failed")
+            }
             Ok(Some("managed-state"))
         }
 
@@ -1185,6 +1405,34 @@ mod tests {
                 "restart:None".into(),
             ]
         );
+        fs::remove_dir_all(source).unwrap();
+        remove_install_root(&install_root);
+    }
+
+    #[test]
+    fn transactional_activation_restarts_the_existing_generation_when_snapshot_fails() {
+        let source = temp_dir("transactional-snapshot-source");
+        let install_root = temp_dir("transactional-snapshot-root");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("daemon"), b"payload").unwrap();
+        let id = build(&source, &key()).unwrap();
+        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
+        activate(&install_root, id).unwrap();
+
+        let mut hooks = TestActivationHooks {
+            fail_snapshot: true,
+            ..Default::default()
+        };
+        assert!(activate_transactionally(&install_root, id, &mut hooks).is_err());
+        assert_eq!(
+            hooks.events,
+            vec![
+                format!("snapshot:Some({id})"),
+                format!("restart:Some({id})")
+            ]
+        );
+        assert_eq!(read_pointer(&install_root, "current").unwrap(), Some(id));
+
         fs::remove_dir_all(source).unwrap();
         remove_install_root(&install_root);
     }
