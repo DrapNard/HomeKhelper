@@ -406,10 +406,10 @@ fn activate(root: &Path, id: Uuid) -> Result<()> {
     write_pointer(root, "current", id)
 }
 
-fn require_unsafe_pointer_switch(acknowledged: bool) -> Result<()> {
-    if !acknowledged {
+fn require_unsafe_pointer_switch(acknowledged: bool, environment_enabled: bool) -> Result<()> {
+    if !acknowledged || !environment_enabled {
         bail!(
-            "pointer-only generation switching has no snapshot, migration, restart, or health gate; use the transactional deployment supervisor"
+            "pointer-only generation switching has no snapshot, migration, restart, or health gate; use the transactional deployment supervisor (recovery only requires --unsafe-pointer-switch and HOMEKHELPER_ALLOW_UNSAFE_POINTER_SWITCH=1)"
         )
     }
     Ok(())
@@ -698,7 +698,10 @@ fn main() -> Result<()> {
             root,
             unsafe_pointer_switch,
         } => {
-            require_unsafe_pointer_switch(unsafe_pointer_switch)?;
+            require_unsafe_pointer_switch(
+                unsafe_pointer_switch,
+                std::env::var("HOMEKHELPER_ALLOW_UNSAFE_POINTER_SWITCH").as_deref() == Ok("1"),
+            )?;
             activate(&root, id)?;
             println!("pointer-switched to {id}")
         }
@@ -706,7 +709,10 @@ fn main() -> Result<()> {
             root,
             unsafe_pointer_switch,
         } => {
-            require_unsafe_pointer_switch(unsafe_pointer_switch)?;
+            require_unsafe_pointer_switch(
+                unsafe_pointer_switch,
+                std::env::var("HOMEKHELPER_ALLOW_UNSAFE_POINTER_SWITCH").as_deref() == Ok("1"),
+            )?;
             let previous = read_pointer(&root, "previous")?.context("no previous generation")?;
             activate(&root, previous)?;
             println!("pointer-switched back to {previous}")
@@ -734,8 +740,9 @@ mod tests {
 
     #[test]
     fn pointer_only_activation_requires_an_explicit_acknowledgement() {
-        assert!(require_unsafe_pointer_switch(false).is_err());
-        assert!(require_unsafe_pointer_switch(true).is_ok());
+        assert!(require_unsafe_pointer_switch(false, true).is_err());
+        assert!(require_unsafe_pointer_switch(true, false).is_err());
+        assert!(require_unsafe_pointer_switch(true, true).is_ok());
     }
 
     #[derive(Default)]
