@@ -128,3 +128,16 @@ make perf
 ```
 
 This builds the release daemon and checks startup/RSS against the current pre-alpha hard limits while reporting the stricter architecture targets.
+
+## Btrfs SnapshotFS integration test
+
+The Btrfs integration test is deliberately opt-in because it creates and deletes subvolumes
+below the supplied path. Provide only a dedicated disposable Btrfs subvolume:
+
+```bash
+HOMEKHELPER_RUN_BTRFS_INTEGRATION=1 \
+HOMEKHELPER_BTRFS_TEST_ROOT=/mnt/disposable-btrfs/managed \
+cargo test -p homekhelper-snapshotfs --test btrfs_integration
+```
+
+It verifies a real read-only snapshot and deletion. It does not test or claim rollback semantics.

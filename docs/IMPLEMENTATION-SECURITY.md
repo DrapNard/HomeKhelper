@@ -10,6 +10,8 @@ The current backends are pre-alpha foundations.
   non-administrative external identity provisioning. Its interoperability still needs integration
   coverage against real providers before production use.
 - Btrfs snapshots are real read-only subvolume snapshots under a managed snapshot directory.
+  An opt-in integration test exercises creation, immutable content, and deletion against a
+  disposable real Btrfs filesystem; it cannot run against an arbitrary host path.
 - APFS currently supports safe local snapshot creation only. Delete/rollback are intentionally not claimed yet.
 - Linux share application has a separate root helper with a bounded typed Unix-socket protocol,
   managed-root confinement, provider configuration validation, and rollback. The Debian 13
