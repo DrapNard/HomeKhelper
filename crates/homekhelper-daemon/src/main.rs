@@ -60,10 +60,12 @@ fn decode_hex(value: &str) -> Result<Vec<u8>> {
 /// trusted merely because systemd resolved it earlier.
 fn verify_current_generation(root: &Path) -> Result<()> {
     let current = root.join("current");
-    if !current.exists() {
-        return Ok(());
-    }
-    if fs::symlink_metadata(&current)?.file_type().is_symlink() {
+    let current_metadata = match fs::symlink_metadata(&current) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if current_metadata.file_type().is_symlink() || !current_metadata.is_file() {
         anyhow::bail!("generation current pointer is a symlink")
     }
     let id: uuid::Uuid = fs::read_to_string(&current)?.trim().parse()?;
@@ -225,4 +227,24 @@ async fn main() -> Result<()> {
         error!(error = %error, "one or more plugins did not stop cleanly");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_refuses_a_symbolic_generation_pointer() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-daemon-generation-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink("elsewhere", root.join("current")).unwrap();
+        assert!(verify_current_generation(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
