@@ -380,6 +380,20 @@ impl AuthService {
         self.issue_session(&stored.user)
     }
 
+    /// Issue the normal opaque browser session after an independently verified authentication
+    /// ceremony such as WebAuthn. Disabled accounts remain unavailable to every credential type.
+    pub fn authenticate_user_id(&self, user_id: Uuid) -> Result<Session> {
+        let user = self.load_user_by_id(user_id)?;
+        if !user.enabled {
+            bail!("user is disabled")
+        }
+        self.issue_session(&user)
+    }
+
+    pub fn user_by_username(&self, username: &str) -> Result<UserRecord> {
+        Ok(self.load_user_by_username(username)?.user)
+    }
+
     /// Resolve a verified external identity to a stable local account and issue a normal HomeKhelper
     /// session. Automatic external provisioning never grants administrative roles or capabilities.
     /// External groups are refreshed on each sign-in while locally assigned groups remain intact.
