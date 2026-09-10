@@ -206,6 +206,10 @@ pub fn apply(
     let webdav_changed = changed_files
         .iter()
         .any(|file| file.target == paths.webdav_config);
+    // A fresh SMB/NFS-only deployment also renders an empty WebDAV configuration, but it must
+    // not require an optional sidecar that was never installed. Conversely, removing the final
+    // WebDAV share must notify an already configured sidecar so it stops serving stale routes.
+    let webdav_managed = webdav_changed && (plan.manage_webdav || paths.webdav_config.exists());
     if samba_changed {
         verify_samba_include(paths)?;
         let temporary = temporary_path(&samba.target)?;
@@ -233,7 +237,7 @@ pub fn apply(
         if nfs_changed {
             actions.reload_nfs()?;
         }
-        if webdav_changed && plan.manage_webdav {
+        if webdav_managed {
             let webdav = plan
                 .files
                 .iter()
@@ -245,14 +249,8 @@ pub fn apply(
     })();
     if let Err(error) = result {
         restore_backups(&backups).context("restore share configuration after failed apply")?;
-        restore_live_provider_state(
-            actions,
-            paths,
-            samba_changed,
-            nfs_changed,
-            webdav_changed && plan.manage_webdav,
-        )
-        .context("restore live share providers after failed apply")?;
+        restore_live_provider_state(actions, paths, samba_changed, nfs_changed, webdav_managed)
+            .context("restore live share providers after failed apply")?;
         return Err(error);
     }
     Ok(())
@@ -736,7 +734,9 @@ mod tests {
         );
         assert_eq!(actions.samba_reloads.get(), 2);
         assert_eq!(actions.nfs_reloads.get(), 2);
-        assert_eq!(actions.webdav_updates.get(), 0);
+        // The previous WebDAV configuration existed, so a failed provider apply must reconcile
+        // the sidecar with that restored file as well as restoring SMB/NFS.
+        assert_eq!(actions.webdav_updates.get(), 1);
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
@@ -834,6 +834,28 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&paths.samba_include).unwrap(), "");
         assert_eq!(actions.samba_reloads.get(), 2);
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn removing_the_final_webdav_share_notifies_an_existing_sidecar() {
+        let paths = paths("remove-final-webdav");
+        let actions = TestActions::stable();
+        let webdav = PrivilegedRequest::ApplyShares {
+            shares: vec![share(ShareProvider::Webdav)],
+        };
+        apply(&webdav, &paths, &actions).unwrap();
+        assert_eq!(actions.webdav_updates.get(), 1);
+
+        apply(
+            &PrivilegedRequest::ApplyShares { shares: vec![] },
+            &paths,
+            &actions,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&paths.webdav_config).unwrap(), "[]");
+        assert_eq!(actions.webdav_updates.get(), 2);
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
