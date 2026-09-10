@@ -7,8 +7,10 @@ The current backends are pre-alpha foundations.
 - macOS secrets use Security.framework directly. Secret values are not passed through a command-line process argument.
 - Optional OIDC uses discovery, Authorization Code with PKCE S256, a single-use browser-bound
   transaction state, nonce-bound signed ID-token validation against the provider JWKS, and
-  non-administrative external identity provisioning. Its interoperability still needs integration
-  coverage against real providers before production use.
+  non-administrative external identity provisioning. A disposable Debian VM now exercises the
+  complete browser flow against a real TLS-protected Keycloak realm and private CA. Authentik and
+  Kanidm interoperability still need equivalent integration coverage before a broad provider
+  support claim.
 - Btrfs snapshots are real read-only subvolume snapshots under a managed snapshot directory.
   An opt-in integration test exercises creation, immutable content, and deletion against a
   disposable real Btrfs filesystem; it cannot run against an arbitrary host path.
