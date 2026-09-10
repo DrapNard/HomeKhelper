@@ -38,6 +38,10 @@ def check_systemd() -> None:
         raise RuntimeError("systemd daemon must not run as root")
     if "HOMEKHELPER_DEV_BOOTSTRAP_AUTH" in service.get("Environment", ""):
         raise RuntimeError("systemd unit must not enable development bootstrap authentication")
+    if service.get("ExecStartPre") != "+/usr/bin/homekhelper-generation-resolver":
+        raise RuntimeError("systemd unit must resolve the generation only in its privileged pre-start")
+    if service.get("ExecStart") != "/usr/bin/homekhelper-generation-resolver --execute":
+        raise RuntimeError("systemd unit must use the fixed generation resolver executable")
 
 
 def check_privileged_systemd() -> None:
@@ -127,6 +131,9 @@ def check_debian_installer() -> None:
         "missing executable artifact",
         "systemd-analyze verify",
         "systemctl daemon-reload",
+        "homekhelper-generation-resolver",
+        "readonly generation_directory='/var/lib/homekhelper-generations'",
+        "install --directory --owner root --group root --mode 0755 \"$generation_directory\"",
         "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0700 \"$state_directory\"",
         "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0750 \"$share_directory\"",
     )
