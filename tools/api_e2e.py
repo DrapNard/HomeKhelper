@@ -227,6 +227,14 @@ def main() -> int:
             with request(opener, "/api/v1/auth/status") as response:
                 if json.load(response).get("has_users") is not True:
                     raise RuntimeError("bootstrap did not make local authentication available")
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/auth/login",
+                    {"username": "e2eadmin", "password": "p" * 1025},
+                ),
+                401,
+            )
             with request(
                 opener,
                 "/api/v1/auth/login",
