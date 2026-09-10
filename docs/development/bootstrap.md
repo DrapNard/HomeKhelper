@@ -76,6 +76,24 @@ sudo -u homekhelper homectl secret put oidc.client-secret authentik \
 The `authentik` key above must match `HOMEKHELPER_OIDC_CLIENT_SECRET_KEY`. `homectl` never accepts
 the secret as a command argument and does not print its contents.
 
+## Optional passkeys
+
+Passkeys are disabled unless all relying-party settings are configured together. The public browser
+origin must be the exact HTTPS origin served by the reverse proxy; do not point it at the daemon's
+loopback HTTP listener.
+
+```bash
+HOMEKHELPER_WEBAUTHN_RP_ID=home.example
+HOMEKHELPER_WEBAUTHN_ORIGIN=https://home.example
+HOMEKHELPER_WEBAUTHN_RP_NAME=HomeKhelper
+```
+
+After password or SSO login, open Server settings and choose **Add passkey**. Registration and
+removal require the browser's session-bound CSRF token; both registration and login ceremonies
+are stored server-side, expire after ten minutes, and are consumed exactly once. A passkey login
+issues the same opaque HttpOnly session cookie as password login. Keep at least one local password
+account as recovery access.
+
 ## CLI
 
 ```bash

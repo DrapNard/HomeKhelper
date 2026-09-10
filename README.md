@@ -104,11 +104,12 @@ HomeKhelper is in **early bootstrap / pre-alpha**. The repository already contai
 
 The current build is **not production-ready**. It has persistent local users/groups/sessions,
 central ACL evaluation, cookie/CSRF browser sessions, optional OIDC authorization-code login with
-PKCE and signed ID-token verification, direct macOS Keychain access, signed generation
+PKCE and signed ID-token verification, optional WebAuthn/passkey ceremonies, direct macOS Keychain access, signed generation
 verification, native/WASM runtime foundations, managed share definitions, a restricted
 daemon-to-helper Unix-socket transport for Linux share application, and a Debian 13 installer
 that requires Btrfs by default. The optional WebDAV sidecar has an isolated Debian integration
-test. It still lacks production integration validation against real OIDC providers, broad
+test. A Keycloak HTTPS browser-login integration test exists; it still lacks equivalent Authentik
+and Kanidm coverage, broad
 Samba/NFS deployment coverage, and generation snapshot/restart health gates on supported
 filesystems.
 Development bootstrap authentication is disabled by default and must not be enabled on an exposed

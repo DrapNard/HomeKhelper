@@ -11,11 +11,13 @@ async-trait.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+webauthn-rs.workspace = true
 homekhelper-auth = { path = "../homekhelper-auth" }
 homekhelper-core = { path = "../homekhelper-core" }
 homekhelper-events = { path = "../homekhelper-events" }
 homekhelper-oidc = { path = "../homekhelper-oidc" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
+homekhelper-webauthn = { path = "../homekhelper-webauthn" }
 
 [dev-dependencies]
 base64.workspace = true

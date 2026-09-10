@@ -8,3 +8,4 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
+url.workspace = true

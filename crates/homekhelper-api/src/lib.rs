@@ -14,6 +14,7 @@ use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate
 use homekhelper_core::{AclRule, Core, PolicyRequest};
 use homekhelper_oidc::{OidcHttpClient, OidcProviderConfig, OidcService};
 use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, OperationKind};
+use homekhelper_webauthn::PasskeyService;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -28,6 +29,7 @@ pub struct ApiState {
     pub secure_cookies: bool,
     login_throttle: Arc<LoginThrottle>,
     oidc: Option<Arc<OidcApiConfiguration>>,
+    passkeys: Option<Arc<PasskeyApiConfiguration>>,
 }
 
 #[derive(Clone)]
@@ -35,6 +37,11 @@ pub struct OidcApiConfiguration {
     pub service: Arc<OidcService>,
     pub provider: OidcProviderConfig,
     pub http: Arc<dyn OidcHttpClient>,
+}
+
+#[derive(Clone)]
+pub struct PasskeyApiConfiguration {
+    pub service: Arc<PasskeyService>,
 }
 
 impl ApiState {
@@ -45,11 +52,17 @@ impl ApiState {
             secure_cookies,
             login_throttle: Arc::new(LoginThrottle::default()),
             oidc: None,
+            passkeys: None,
         }
     }
 
     pub fn with_oidc(mut self, oidc: OidcApiConfiguration) -> Self {
         self.oidc = Some(Arc::new(oidc));
+        self
+    }
+
+    pub fn with_passkeys(mut self, passkeys: PasskeyApiConfiguration) -> Self {
+        self.passkeys = Some(Arc::new(passkeys));
         self
     }
 }
@@ -166,6 +179,29 @@ struct LoginRequest {
 }
 
 #[derive(Deserialize)]
+struct PasskeyLoginStartRequest {
+    username: String,
+}
+
+#[derive(Deserialize)]
+struct PasskeyRegistrationFinishRequest {
+    ceremony_id: String,
+    credential: webauthn_rs::prelude::RegisterPublicKeyCredential,
+}
+
+#[derive(Deserialize)]
+struct PasskeyLoginFinishRequest {
+    ceremony_id: String,
+    credential: webauthn_rs::prelude::PublicKeyCredential,
+}
+
+#[derive(Serialize)]
+struct PasskeyCeremonyResponse<T> {
+    ceremony_id: String,
+    public_key: T,
+}
+
+#[derive(Deserialize)]
 struct CreateUserRequest {
     username: String,
     display_name: String,
@@ -209,6 +245,7 @@ struct ApiTokenResponse {
 #[derive(Serialize)]
 struct AuthenticationStatus {
     has_users: bool,
+    passkeys_configured: bool,
 }
 
 #[derive(Deserialize)]
@@ -606,7 +643,11 @@ async fn put_ui_preferences(
 /// shell offer the one-time bootstrap flow without exposing usernames or authentication state.
 async fn authentication_status(State(state): State<ApiState>) -> Response {
     match state.core.auth.has_users() {
-        Ok(has_users) => Json(AuthenticationStatus { has_users }).into_response(),
+        Ok(has_users) => Json(AuthenticationStatus {
+            has_users,
+            passkeys_configured: state.passkeys.is_some(),
+        })
+        .into_response(),
         Err(_) => ApiErrorResponse::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not determine authentication status",
@@ -736,6 +777,232 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
             );
             ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid username or password")
                 .into_response()
+        }
+    }
+}
+
+/// Starts an authenticated registration ceremony. This uses the ordinary browser-session CSRF
+/// boundary so another origin cannot attach a credential to a user's HomeKhelper account.
+async fn passkey_registration_start(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let Some(passkeys) = &state.passkeys else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "passkeys are not configured")
+            .into_response();
+    };
+    let subject =
+        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, true) {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    let response = state
+        .core
+        .auth
+        .user_by_username(&subject.username)
+        .and_then(|user| {
+            passkeys
+                .service
+                .begin_registration(subject.id, &subject.username, &user.display_name)
+        });
+    match response {
+        Ok((ceremony_id, public_key)) => Json(PasskeyCeremonyResponse {
+            ceremony_id,
+            public_key,
+        })
+        .into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not start passkey registration",
+        )
+        .into_response(),
+    }
+}
+
+async fn passkey_registration_finish(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<PasskeyRegistrationFinishRequest>,
+) -> Response {
+    let Some(passkeys) = &state.passkeys else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "passkeys are not configured")
+            .into_response();
+    };
+    let subject =
+        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, true) {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    match passkeys.service.finish_registration(
+        &request.ceremony_id,
+        subject.id,
+        &request.credential,
+    ) {
+        Ok(()) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                "auth",
+                "auth.passkey.register",
+                true,
+                "passkey registered",
+            );
+            Json(serde_json::json!({"registered": true})).into_response()
+        }
+        Err(_) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                "auth",
+                "auth.passkey.register",
+                false,
+                "passkey registration rejected",
+            );
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "passkey registration was rejected")
+                .into_response()
+        }
+    }
+}
+
+/// Uses a username-bound ceremony rather than discoverable credentials, so the server can keep
+/// its local account mapping explicit. Start failures intentionally use one generic response to
+/// avoid exposing whether an account has registered a passkey.
+async fn passkey_login_start(
+    State(state): State<ApiState>,
+    Json(request): Json<PasskeyLoginStartRequest>,
+) -> Response {
+    let Some(passkeys) = &state.passkeys else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "passkeys are not configured")
+            .into_response();
+    };
+    if !state.login_throttle.allows(&request.username) {
+        return ApiErrorResponse::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed login attempts; retry later",
+        )
+        .into_response();
+    }
+    let response = state
+        .core
+        .auth
+        .user_by_username(&request.username)
+        .and_then(|user| {
+            if !user.enabled {
+                anyhow::bail!("disabled user")
+            }
+            passkeys.service.begin_authentication(user.id)
+        })
+        .map(|(ceremony_id, public_key)| PasskeyCeremonyResponse {
+            ceremony_id,
+            public_key,
+        });
+    match response {
+        Ok(response) => Json(response).into_response(),
+        Err(_) => {
+            state.login_throttle.record_failure(&request.username);
+            let _ = state.core.audit.record(
+                "anonymous",
+                "auth",
+                "auth.passkey.login",
+                false,
+                "passkey login start rejected",
+            );
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid passkey login").into_response()
+        }
+    }
+}
+
+async fn passkey_login_finish(
+    State(state): State<ApiState>,
+    Json(request): Json<PasskeyLoginFinishRequest>,
+) -> Response {
+    let Some(passkeys) = &state.passkeys else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "passkeys are not configured")
+            .into_response();
+    };
+    let session = passkeys
+        .service
+        .finish_authentication(&request.ceremony_id, &request.credential)
+        .and_then(|user_id| state.core.auth.authenticate_user_id(user_id));
+    match session {
+        Ok(session) => {
+            state.login_throttle.clear(&session.subject.username);
+            let _ = state.core.audit.record(
+                &session.subject.username,
+                "auth",
+                "auth.passkey.login",
+                true,
+                "passkey login",
+            );
+            let max_age = session.expires_at_unix.saturating_sub(current_unix());
+            let cookie = session_cookie(&session.token, max_age, state.secure_cookies);
+            (
+                [(axum::http::header::SET_COOKIE, cookie)],
+                Json(session_response(session)),
+            )
+                .into_response()
+        }
+        Err(_) => {
+            let _ = state.core.audit.record(
+                "anonymous",
+                "auth",
+                "auth.passkey.login",
+                false,
+                "invalid passkey login",
+            );
+            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid passkey login").into_response()
+        }
+    }
+}
+
+async fn passkeys(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let Some(passkeys) = &state.passkeys else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "passkeys are not configured")
+            .into_response();
+    };
+    let subject =
+        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, false) {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    match passkeys.service.list_passkeys(subject.id) {
+        Ok(passkeys) => Json(passkeys).into_response(),
+        Err(_) => {
+            ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "could not list passkeys")
+                .into_response()
+        }
+    }
+}
+
+async fn delete_passkey(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(passkeys) = &state.passkeys else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "passkeys are not configured")
+            .into_response();
+    };
+    let subject =
+        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, true) {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    match passkeys.service.delete_passkey(subject.id, &id) {
+        Ok(()) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                "auth",
+                "auth.passkey.delete",
+                true,
+                "passkey removed",
+            );
+            Json(serde_json::json!({"removed": id})).into_response()
+        }
+        Err(_) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                "auth",
+                "auth.passkey.delete",
+                false,
+                "passkey removal rejected",
+            );
+            ApiErrorResponse::new(StatusCode::NOT_FOUND, "passkey not found").into_response()
         }
     }
 }
@@ -1678,6 +1945,24 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/status", get(authentication_status))
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
+        .route(
+            "/api/v1/auth/passkeys/register/start",
+            post(passkey_registration_start),
+        )
+        .route(
+            "/api/v1/auth/passkeys/register/finish",
+            post(passkey_registration_finish),
+        )
+        .route(
+            "/api/v1/auth/passkeys/login/start",
+            post(passkey_login_start),
+        )
+        .route(
+            "/api/v1/auth/passkeys/login/finish",
+            post(passkey_login_finish),
+        )
+        .route("/api/v1/auth/passkeys", get(passkeys))
+        .route("/api/v1/auth/passkeys/{id}", delete(delete_passkey))
         .route("/api/v1/auth/oidc/providers", get(oidc_providers))
         .route("/api/v1/auth/oidc/{provider_id}/start", get(oidc_start))
         .route(
@@ -1887,6 +2172,53 @@ mod tests {
     fn externally_terminated_tls_marks_browser_sessions_secure() {
         assert!(session_cookie("token", 60, true).contains("; Secure"));
         assert!(!session_cookie("token", 60, false).contains("; Secure"));
+    }
+
+    #[tokio::test]
+    async fn passkey_registration_requires_an_authenticated_csrf_protected_browser() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store.clone()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let state = ApiState::new(core, false, true).with_passkeys(PasskeyApiConfiguration {
+            service: Arc::new(
+                PasskeyService::new(store, "home.example", "https://home.example", "HomeKhelper")
+                    .unwrap(),
+            ),
+        });
+        let response = passkey_registration_start(State(state), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn passkey_registration_start_accepts_a_valid_browser_csrf_session() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store.clone()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let state = ApiState::new(core, false, true).with_passkeys(PasskeyApiConfiguration {
+            service: Arc::new(
+                PasskeyService::new(store, "home.example", "https://home.example", "HomeKhelper")
+                    .unwrap(),
+            ),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let response = passkey_registration_start(State(state), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]

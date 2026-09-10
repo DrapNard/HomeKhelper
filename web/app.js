@@ -10,6 +10,7 @@ const prefs = JSON.parse(localStorage.getItem(key) || '{}');
 const csrfKey = 'homekhelper.csrf';
 let preferencesLoaded = false;
 let preferenceSaveTimer;
+let passkeysConfigured = false;
 prefs.nav ??= Object.fromEntries(navDefaults.map(([id]) => [id, true]));
 prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesystem'];
 prefs.theme ??= 'light';
@@ -264,6 +265,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   try {
     const health = await json('/api/v1/health');
     root.innerHTML = `<div class="setting-row"><span>Platform</span><strong>${health.platform.os} · ${health.platform.architecture}</strong></div><div class="setting-row"><span>Secret store</span><strong>${health.platform.secret_store}</strong></div><div class="setting-row"><span>Snapshot filesystem</span><strong>${health.platform.snapshot_fs}</strong></div>`;
+    await renderPasskeyRegistration(root);
   } catch (error) {
     root.textContent = error.message;
   }
@@ -283,6 +285,66 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     // A regular user may inspect server status, but account management remains admin-only.
   }
 };
+
+async function renderPasskeyRegistration(root) {
+  if (!passkeysConfigured || !window.PublicKeyCredential) return;
+  const row = document.createElement('div');
+  row.className = 'setting-row';
+  const text = document.createElement('div');
+  const label = document.createElement('strong');
+  label.textContent = 'Passkeys';
+  const description = document.createElement('span');
+  description.textContent = 'Add a passkey to this signed-in account.';
+  text.append(label, description);
+  const button = document.createElement('button');
+  button.className = 'soft-button';
+  button.type = 'button';
+  button.textContent = 'Add passkey';
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      await registerPasskey();
+      toast('Passkey registered.');
+      await renderPasskeyRegistration(root);
+    } catch (error) {
+      toast(errorMessage(error, 'Passkey registration was rejected.'));
+    } finally {
+      button.disabled = false;
+    }
+  };
+  row.append(text, button);
+  root.append(row);
+  try {
+    const registered = await json('/api/v1/auth/passkeys');
+    for (const passkey of registered) {
+      const item = document.createElement('div');
+      item.className = 'setting-row';
+      const title = document.createElement('span');
+      title.textContent = 'Registered passkey';
+      const remove = document.createElement('button');
+      remove.className = 'link-button';
+      remove.type = 'button';
+      remove.textContent = 'Remove';
+      remove.onclick = async () => {
+        remove.disabled = true;
+        try {
+          await json(`/api/v1/auth/passkeys/${encodeURIComponent(passkey.id)}`, {
+            method: 'DELETE',
+          });
+          await renderPasskeyRegistration(root);
+          toast('Passkey removed.');
+        } catch (error) {
+          toast(errorMessage(error, 'Could not remove passkey.'));
+          remove.disabled = false;
+        }
+      };
+      item.append(title, remove);
+      root.append(item);
+    }
+  } catch (error) {
+    toast(errorMessage(error, 'Could not load passkeys.'));
+  }
+}
 
 function renderApiToken(root) {
   root.replaceChildren();
@@ -684,6 +746,7 @@ async function initialize() {
   if (response.ok) {
     const session = await response.json();
     sessionStorage.setItem(csrfKey, session.csrf_token);
+    await loadPasskeyAvailability();
     await loadPreferences();
     await refresh();
     return;
@@ -691,15 +754,124 @@ async function initialize() {
   try {
     const status = await fetch('/api/v1/auth/status', { credentials: 'same-origin' });
     if (!status.ok) throw new Error('Could not load authentication status');
-    if (!(await status.json()).has_users) {
+    const authentication = await status.json();
+    passkeysConfigured = authentication.passkeys_configured === true;
+    if (!authentication.has_users) {
       showBootstrap();
       return;
     }
+    setPasskeyLoginVisibility();
     await loadOidcProvider();
   } catch (error) {
     toast(errorMessage(error, 'Could not start authentication.'));
   }
   showLogin();
+}
+
+async function loadPasskeyAvailability() {
+  const response = await fetch('/api/v1/auth/status', { credentials: 'same-origin' });
+  if (!response.ok) return;
+  passkeysConfigured = (await response.json()).passkeys_configured === true;
+}
+
+function setPasskeyLoginVisibility() {
+  const button = document.querySelector('#passkey-login');
+  button.hidden = !passkeysConfigured || !window.PublicKeyCredential;
+}
+
+function base64UrlToBytes(value) {
+  const padded = value
+    .replace(/-/g, '+')
+    .replace(/_/g, '/')
+    .padEnd(Math.ceil(value.length / 4) * 4, '=');
+  const decoded = atob(padded);
+  return Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+}
+
+function bytesToBase64Url(bytes) {
+  let binary = '';
+  new Uint8Array(bytes).forEach((value) => {
+    binary += String.fromCharCode(value);
+  });
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+}
+
+function publicKeyOptionsFromJson(options) {
+  const publicKey = structuredClone(options);
+  publicKey.challenge = base64UrlToBytes(publicKey.challenge);
+  if (publicKey.user?.id) publicKey.user.id = base64UrlToBytes(publicKey.user.id);
+  for (const collection of ['allowCredentials', 'excludeCredentials']) {
+    for (const credential of publicKey[collection] || []) {
+      credential.id = base64UrlToBytes(credential.id);
+    }
+  }
+  return publicKey;
+}
+
+function credentialToJson(credential) {
+  if (typeof credential.toJSON === 'function') return credential.toJSON();
+  const response = credential.response;
+  const serialized = {
+    id: credential.id,
+    rawId: bytesToBase64Url(credential.rawId),
+    type: credential.type,
+    response: {
+      clientDataJSON: bytesToBase64Url(response.clientDataJSON),
+    },
+  };
+  if (response.attestationObject) {
+    serialized.response.attestationObject = bytesToBase64Url(response.attestationObject);
+  } else {
+    serialized.response.authenticatorData = bytesToBase64Url(response.authenticatorData);
+    serialized.response.signature = bytesToBase64Url(response.signature);
+    if (response.userHandle) serialized.response.userHandle = bytesToBase64Url(response.userHandle);
+  }
+  return serialized;
+}
+
+async function establishPasskeySession(username) {
+  const start = await fetch('/api/v1/auth/passkeys/login/start', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify({ username }),
+  });
+  if (!start.ok) throw new Error('Passkey sign-in could not be started.');
+  const ceremony = await start.json();
+  const credential = await navigator.credentials.get({
+    publicKey: publicKeyOptionsFromJson(ceremony.public_key),
+  });
+  if (!credential) throw new Error('No passkey was selected.');
+  const finish = await fetch('/api/v1/auth/passkeys/login/finish', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify({
+      ceremony_id: ceremony.ceremony_id,
+      credential: credentialToJson(credential),
+    }),
+  });
+  if (!finish.ok) throw new Error('Passkey sign-in was rejected.');
+  const session = await finish.json();
+  sessionStorage.setItem(csrfKey, session.csrf_token);
+  await loadPreferences();
+  await refresh();
+}
+
+async function registerPasskey() {
+  const ceremony = await json('/api/v1/auth/passkeys/register/start', { method: 'POST' });
+  const credential = await navigator.credentials.create({
+    publicKey: publicKeyOptionsFromJson(ceremony.public_key),
+  });
+  if (!credential) throw new Error('No passkey was created.');
+  await json('/api/v1/auth/passkeys/register/finish', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      ceremony_id: ceremony.ceremony_id,
+      credential: credentialToJson(credential),
+    }),
+  });
 }
 
 async function establishBrowserSession(username, password) {
@@ -784,6 +956,24 @@ document.querySelector('#login-form').onsubmit = async (event) => {
     document.querySelector('#login-dialog').close();
   } catch (reason) {
     error.textContent = errorMessage(reason, 'Invalid username or password.');
+    error.hidden = false;
+  }
+};
+
+document.querySelector('#passkey-login').onclick = async () => {
+  const error = document.querySelector('#login-error');
+  error.hidden = true;
+  const username = document.querySelector('#login-username').value.trim();
+  if (!username) {
+    error.textContent = 'Enter your username before using a passkey.';
+    error.hidden = false;
+    return;
+  }
+  try {
+    await establishPasskeySession(username);
+    document.querySelector('#login-dialog').close();
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'Passkey sign-in was rejected.');
     error.hidden = false;
   }
 };

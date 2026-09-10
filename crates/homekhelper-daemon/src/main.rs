@@ -1,5 +1,5 @@
 use anyhow::Result;
-use homekhelper_api::{ApiState, OidcApiConfiguration, router};
+use homekhelper_api::{ApiState, OidcApiConfiguration, PasskeyApiConfiguration, router};
 use homekhelper_config::Config;
 use homekhelper_core::Core;
 use homekhelper_module_apps::AppsPlugin;
@@ -12,6 +12,7 @@ use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
+use homekhelper_webauthn::PasskeyService;
 use std::sync::Arc;
 use tracing::{error, info};
 
@@ -97,6 +98,16 @@ async fn main() -> Result<()> {
             service,
             provider,
             http,
+        });
+    }
+    if let Some(webauthn) = config.webauthn {
+        api_state = api_state.with_passkeys(PasskeyApiConfiguration {
+            service: Arc::new(PasskeyService::new(
+                state_store,
+                &webauthn.rp_id,
+                &webauthn.origin,
+                &webauthn.rp_name,
+            )?),
         });
     }
     let app = router(api_state);

@@ -12,7 +12,7 @@ The built-in identity layer should support:
 -   sessions;
 -   API tokens;
 -   role-based authorization;
--   WebAuthn/passkeys when implemented;
+-   WebAuthn/passkeys;
 -   recovery mechanisms.
 
 ### Current API token behavior
@@ -21,6 +21,15 @@ Automation tokens are opaque 256-bit values, returned only once at creation. The
 are stored in a bounded token namespace separate from browser sessions; a browser cookie is never
 accepted as a `Bearer` credential. Disabling an account, deleting it, or changing its password
 revokes both its browser sessions and API tokens.
+
+### Current passkey implementation
+
+Passkeys are optional and require an exact HTTPS relying-party origin. Registration is bound to an
+existing HomeKhelper browser session and CSRF token. Registration and authentication ceremony state
+is persisted only on the server, expires after ten minutes, and is atomically consumed before
+credential validation, preventing replay. Successful passkey authentication checks the credential's
+stored local account and then issues the ordinary opaque browser session; disabled accounts are
+rejected. Users can revoke only their own passkey records from Server settings.
 
 ## External SSO
 

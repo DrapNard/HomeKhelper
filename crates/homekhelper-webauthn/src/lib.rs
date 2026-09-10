@@ -43,6 +43,11 @@ pub struct PasskeyService {
     webauthn: Webauthn,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct PasskeySummary {
+    pub id: String,
+}
+
 impl PasskeyService {
     pub fn new(state: StateStore, rp_id: &str, origin: &str, rp_name: &str) -> Result<Self> {
         if rp_name.trim().is_empty() || rp_name.len() > 128 {
@@ -200,6 +205,39 @@ impl PasskeyService {
             }
         }
         bail!("WebAuthn credential is not associated with this user")
+    }
+
+    /// Lists only server-generated record identifiers, never credential material or public-key
+    /// data. The identifiers are scoped again by `delete_passkey` before a mutation is allowed.
+    pub fn list_passkeys(&self, user_id: Uuid) -> Result<Vec<PasskeySummary>> {
+        self.state
+            .list(PASSKEY_NAMESPACE)?
+            .into_iter()
+            .map(|(id, value)| {
+                let stored: StoredPasskey = serde_json::from_str(&value)
+                    .context("stored WebAuthn credential is invalid")?;
+                Ok((id, stored))
+            })
+            .filter_map(|result: Result<(String, StoredPasskey)>| match result {
+                Ok((id, stored)) if stored.user_id == user_id => Some(Ok(PasskeySummary { id })),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
+    }
+
+    pub fn delete_passkey(&self, user_id: Uuid, id: &str) -> Result<()> {
+        Uuid::parse_str(id).context("WebAuthn credential identifier is invalid")?;
+        let stored = self
+            .state
+            .get(PASSKEY_NAMESPACE, id)?
+            .context("WebAuthn credential was not found")?;
+        let stored: StoredPasskey =
+            serde_json::from_str(&stored).context("stored WebAuthn credential is invalid")?;
+        if stored.user_id != user_id {
+            bail!("WebAuthn credential belongs to another user")
+        }
+        self.state.delete(PASSKEY_NAMESPACE, id)
     }
 
     fn credentials_for_user(&self, user_id: Uuid) -> Result<Vec<Passkey>> {

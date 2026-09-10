@@ -874,11 +874,13 @@ dependencies = [
  "homekhelper-plugin-api",
  "homekhelper-secrets",
  "homekhelper-state",
+ "homekhelper-webauthn",
  "jsonwebtoken",
  "serde",
  "serde_json",
  "tokio",
  "url",
+ "webauthn-rs",
 ]
 
 [[package]]
@@ -909,6 +911,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "serde",
+ "url",
 ]
 
 [[package]]
@@ -1188,6 +1191,7 @@ dependencies = [
  "homekhelper-oidc",
  "homekhelper-secrets",
  "homekhelper-state",
+ "homekhelper-webauthn",
  "tokio",
  "tracing",
  "tracing-subscriber",

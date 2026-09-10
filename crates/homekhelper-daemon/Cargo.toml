@@ -16,6 +16,7 @@ homekhelper-config = { path = "../homekhelper-config" }
 homekhelper-core = { path = "../homekhelper-core" }
 homekhelper-oidc = { path = "../homekhelper-oidc" }
 homekhelper-secrets = { path = "../homekhelper-secrets" }
+homekhelper-webauthn = { path = "../homekhelper-webauthn" }
 homekhelper-state = { path = "../homekhelper-state" }
 homekhelper-module-system = { path = "../../modules/system" }
 homekhelper-module-apps = { path = "../../modules/apps" }

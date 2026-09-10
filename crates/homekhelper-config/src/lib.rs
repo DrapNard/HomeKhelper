@@ -25,6 +25,9 @@ pub struct Config {
     /// Optional generic OIDC relying-party configuration. The client secret itself is referenced
     /// by key and belongs in SecretStore, never in this environment configuration or SQLite.
     pub oidc: Option<OidcSettings>,
+    /// Optional WebAuthn relying-party configuration. Passkeys are unavailable unless all three
+    /// values are configured, keeping the dependency and ceremony state dormant by default.
+    pub webauthn: Option<WebauthnSettings>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,6 +42,13 @@ pub struct OidcSettings {
     pub ca_certificate: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebauthnSettings {
+    pub rp_id: String,
+    pub origin: String,
+    pub rp_name: String,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -50,6 +60,7 @@ impl Default for Config {
             privileged_socket: None,
             tailnet_policy: false,
             oidc: None,
+            webauthn: None,
         }
     }
 }
@@ -91,9 +102,41 @@ impl Config {
             config.tailnet_policy = parse_bool("HOMEKHELPER_TAILNET_POLICY", &enabled)?;
         }
         config.oidc = oidc_from_environment()?;
+        config.webauthn = webauthn_from_environment()?;
         validate_security(&config)?;
         Ok(config)
     }
+}
+
+fn webauthn_from_environment() -> Result<Option<WebauthnSettings>> {
+    let present = [
+        "HOMEKHELPER_WEBAUTHN_RP_ID",
+        "HOMEKHELPER_WEBAUTHN_ORIGIN",
+        "HOMEKHELPER_WEBAUTHN_RP_NAME",
+    ]
+    .into_iter()
+    .filter(|name| std::env::var(name).is_ok())
+    .count();
+    if present == 0 {
+        return Ok(None);
+    }
+    if present != 3 {
+        bail!(
+            "HOMEKHELPER_WEBAUTHN_RP_ID, HOMEKHELPER_WEBAUTHN_ORIGIN, and HOMEKHELPER_WEBAUTHN_RP_NAME must be configured together"
+        )
+    }
+    let required = |name: &str| -> Result<String> {
+        let value = std::env::var(name).expect("WebAuthn environment variable was checked");
+        if value.trim().is_empty() {
+            bail!("{name} cannot be empty")
+        }
+        Ok(value)
+    };
+    Ok(Some(WebauthnSettings {
+        rp_id: required("HOMEKHELPER_WEBAUTHN_RP_ID")?,
+        origin: required("HOMEKHELPER_WEBAUTHN_ORIGIN")?,
+        rp_name: required("HOMEKHELPER_WEBAUTHN_RP_NAME")?,
+    }))
 }
 
 fn oidc_from_environment() -> Result<Option<OidcSettings>> {
@@ -145,6 +188,22 @@ fn validate_security(config: &Config) -> Result<()> {
     {
         bail!("HOMEKHELPER_OIDC_CA_CERTIFICATE must be an absolute path")
     }
+    if let Some(webauthn) = &config.webauthn {
+        let origin = url::Url::parse(&webauthn.origin)
+            .context("HOMEKHELPER_WEBAUTHN_ORIGIN must be a valid URL")?;
+        if origin.scheme() != "https"
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+        {
+            bail!(
+                "HOMEKHELPER_WEBAUTHN_ORIGIN must be an HTTPS origin without a path, query, or fragment"
+            )
+        }
+        if webauthn.rp_id.trim().is_empty() || webauthn.rp_name.trim().is_empty() {
+            bail!("WebAuthn relying-party values cannot be empty")
+        }
+    }
     Ok(())
 }
 
@@ -187,6 +246,7 @@ mod tests {
             privileged_socket: None,
             tailnet_policy: false,
             oidc: None,
+            webauthn: None,
         };
         assert!(validate_security(&exposed).is_err());
         let loopback = Config {
@@ -207,6 +267,7 @@ mod tests {
             privileged_socket: None,
             tailnet_policy: false,
             oidc: None,
+            webauthn: None,
         };
         assert!(validate_security(&config).is_err());
         config.external_tls = true;
@@ -246,6 +307,23 @@ mod tests {
         assert!(validate_security(&config).is_err());
         config.oidc.as_mut().unwrap().ca_certificate =
             Some(PathBuf::from("/etc/homekhelper/oidc-ca.pem"));
+        assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn passkey_origin_requires_a_clean_https_origin() {
+        let mut config = Config {
+            webauthn: Some(WebauthnSettings {
+                rp_id: "home.example".into(),
+                origin: "http://home.example".into(),
+                rp_name: "HomeKhelper".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.webauthn.as_mut().unwrap().origin = "https://home.example/app".into();
+        assert!(validate_security(&config).is_err());
+        config.webauthn.as_mut().unwrap().origin = "https://home.example".into();
         assert!(validate_security(&config).is_ok());
     }
 }
