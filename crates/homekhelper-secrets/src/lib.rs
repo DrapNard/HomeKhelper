@@ -460,8 +460,18 @@ impl SecretStore for FallbackSecretStore {
         let primary = self.primary.delete(namespace, key).await;
         let fallback = self.fallback.delete(namespace, key).await;
         match (primary, fallback) {
-            (Ok(()), _) | (_, Ok(())) => Ok(()),
-            (Err(error), Err(_)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+            // Reporting success after a partial deletion would be unsafe: if the unavailable
+            // backend later recovers, its stale copy could silently resurrect a revoked secret.
+            (Err(primary_error), Err(fallback_error)) => Err(primary_error.context(format!(
+                "fallback secret deletion also failed: {fallback_error:#}"
+            ))),
+            (Err(error), Ok(())) => Err(error.context(
+                "fallback secret was deleted, but primary deletion failed; retry before treating the secret as revoked",
+            )),
+            (Ok(()), Err(error)) => Err(error.context(
+                "primary secret was deleted, but fallback deletion failed; retry before treating the secret as revoked",
+            )),
         }
     }
 }
@@ -867,7 +877,8 @@ mod tests {
                 .windows(b"not plaintext".len())
                 .any(|part| part == b"not plaintext")
         );
-        store.delete("integration", "credential").await.unwrap();
+        assert!(store.delete("integration", "credential").await.is_err());
+        assert!(!root.join("integration/credential.secret").exists());
         assert!(store.get("integration", "credential").await.is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
