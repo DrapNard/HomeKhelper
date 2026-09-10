@@ -17,6 +17,9 @@ const AUTHENTICATION_NAMESPACE: &str = "webauthn.authentication";
 const REGISTRATION_NAMESPACE: &str = "webauthn.registration";
 const PASSKEY_NAMESPACE: &str = "webauthn.passkeys";
 const CEREMONY_LIFETIME_SECONDS: u64 = 10 * 60;
+/// Ceremony state is short-lived but attacker-controlled login attempts must not turn it into an
+/// unbounded SQLite namespace. Expired records are reclaimed lazily when a new ceremony starts.
+const MAX_PENDING_CEREMONIES: usize = 4_096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PendingRegistration {
@@ -75,6 +78,7 @@ impl PasskeyService {
         username: &str,
         display_name: &str,
     ) -> Result<(String, CreationChallengeResponse)> {
+        self.prepare_new_ceremony()?;
         let credentials = self.credentials_for_user(user_id)?;
         let excluded = credentials
             .iter()
@@ -147,6 +151,7 @@ impl PasskeyService {
         &self,
         user_id: Uuid,
     ) -> Result<(String, RequestChallengeResponse)> {
+        self.prepare_new_ceremony()?;
         let credentials = self.credentials_for_user(user_id)?;
         if credentials.is_empty() {
             bail!("user has no registered passkeys")
@@ -251,6 +256,35 @@ impl PasskeyService {
         }
         Ok(credentials)
     }
+
+    fn prepare_new_ceremony(&self) -> Result<()> {
+        let now = now_unix()?;
+        let registration = self.state.list(REGISTRATION_NAMESPACE)?;
+        let mut pending_count = 0_usize;
+        for (id, value) in &registration {
+            let pending: PendingRegistration = serde_json::from_str(value)
+                .context("stored WebAuthn registration state is invalid")?;
+            if pending.expires_at_unix < now {
+                self.state.delete(REGISTRATION_NAMESPACE, id)?;
+            } else {
+                pending_count = pending_count.saturating_add(1);
+            }
+        }
+        let authentication = self.state.list(AUTHENTICATION_NAMESPACE)?;
+        for (id, value) in &authentication {
+            let pending: PendingAuthentication = serde_json::from_str(value)
+                .context("stored WebAuthn authentication state is invalid")?;
+            if pending.expires_at_unix < now {
+                self.state.delete(AUTHENTICATION_NAMESPACE, id)?;
+            } else {
+                pending_count = pending_count.saturating_add(1);
+            }
+        }
+        if pending_count >= MAX_PENDING_CEREMONIES {
+            bail!("too many pending WebAuthn ceremonies")
+        }
+        Ok(())
+    }
 }
 
 fn now_unix() -> Result<u64> {
@@ -285,5 +319,16 @@ mod tests {
             PasskeyService::new(state, "home.example", "http://home.example", "HomeKhelper")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn passkey_listing_is_empty_and_deletion_rejects_an_invalid_identifier() {
+        let state = StateStore::open(":memory:").unwrap();
+        let service =
+            PasskeyService::new(state, "home.example", "https://home.example", "HomeKhelper")
+                .unwrap();
+        let user = Uuid::new_v4();
+        assert!(service.list_passkeys(user).unwrap().is_empty());
+        assert!(service.delete_passkey(user, "not-a-uuid").is_err());
     }
 }
