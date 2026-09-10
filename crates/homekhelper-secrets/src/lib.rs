@@ -440,20 +440,23 @@ impl SecretStore for FallbackSecretStore {
 
     async fn put(&self, namespace: &str, key: &str, secret: &[u8]) -> Result<()> {
         match self.primary.put(namespace, key, secret).await {
-            Ok(()) => Ok(()),
+            // A previous fallback write shadows the primary on reads. Remove that shadow only
+            // after the primary accepted this exact replacement, otherwise a recovered primary
+            // could resurrect an older value.
+            Ok(()) => self.fallback.delete(namespace, key).await.context(
+                "primary secret was updated, but an older fallback copy could not be removed",
+            ),
             Err(_) => self.fallback.put(namespace, key, secret).await,
         }
     }
 
     async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
-        match self.primary.get(namespace, key).await {
-            Ok(Some(value)) => Ok(Some(value)),
-            Ok(None) => self.fallback.get(namespace, key).await,
-            Err(primary_error) => match self.fallback.get(namespace, key).await? {
-                Some(value) => Ok(Some(value)),
-                None => Err(primary_error),
-            },
+        // A fallback value is necessarily newer than any primary value: successful primary
+        // writes remove it above. Prefer it even after the primary comes back online.
+        if let Some(value) = self.fallback.get(namespace, key).await? {
+            return Ok(Some(value));
         }
+        self.primary.get(namespace, key).await
     }
 
     async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
@@ -854,6 +857,27 @@ mod tests {
         }
     }
 
+    struct StalePrimaryStore;
+
+    #[async_trait]
+    impl SecretStore for StalePrimaryStore {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::Unavailable
+        }
+
+        async fn put(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+            bail!("primary write is unavailable")
+        }
+
+        async fn get(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>> {
+            Ok(Some(b"stale primary secret".to_vec()))
+        }
+
+        async fn delete(&self, _: &str, _: &str) -> Result<()> {
+            bail!("primary deletion is unavailable")
+        }
+    }
+
     #[tokio::test]
     async fn unavailable_platform_backend_uses_the_encrypted_vault_fallback() {
         let root = temporary_vault_root();
@@ -880,6 +904,26 @@ mod tests {
         assert!(store.delete("integration", "credential").await.is_err());
         assert!(!root.join("integration/credential.secret").exists());
         assert!(store.get("integration", "credential").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_copy_shadows_a_recovered_stale_primary_secret() {
+        let root = temporary_vault_root();
+        let fallback = EncryptedVaultStore::new(&root).unwrap();
+        fallback
+            .put("oidc", "client", b"new fallback secret")
+            .await
+            .unwrap();
+        let store = FallbackSecretStore {
+            primary: Box::new(StalePrimaryStore),
+            fallback,
+            kind: SecretBackendKind::EncryptedVault,
+        };
+        assert_eq!(
+            store.get("oidc", "client").await.unwrap(),
+            Some(b"new fallback secret".to_vec())
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
