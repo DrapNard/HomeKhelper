@@ -16,8 +16,10 @@ The current backends are pre-alpha foundations.
   expire, are single-use, and are bounded. A disposable Debian VM exercises a real HTTPS proxy,
   Chromium's virtual authenticator, registration, logout, and a subsequent passkey login.
 - Btrfs snapshots are real read-only subvolume snapshots under a managed snapshot directory.
-  An opt-in integration test exercises creation, immutable content, and deletion against a
-  disposable real Btrfs filesystem; it cannot run against an arbitrary host path.
+  A restore creates a writable clone beside the managed state, atomically swaps it into place,
+  and removes the old subvolume only after the swap succeeds. An opt-in integration test
+  exercises creation, immutable content, restore, and deletion against a disposable real Btrfs
+  filesystem; it cannot run against an arbitrary host path.
 - APFS currently supports safe local snapshot creation only. Delete/rollback are intentionally not claimed yet.
 - Linux share application has a separate root helper with a bounded typed Unix-socket protocol,
   managed-root confinement, provider configuration validation, and rollback. The Debian 13
@@ -25,6 +27,6 @@ The current backends are pre-alpha foundations.
   Its authenticated, CSRF-protected WebDAV path and basic Samba/NFS provider flows are covered
   in an isolated Debian VM. Broader protocol, identity-provider, and failure-mode coverage is
   still required before a production support claim.
-- `corec` generations verify a trusted Ed25519 signer, every payload hash, and the target OS/architecture before staged installation. Activation and rollback use durable atomic pointer files. Health-gated activation and SnapshotFS integration are still required before production use.
+- `corec` generations verify a trusted Ed25519 signer, every payload hash, and the target OS/architecture before staged installation. Linux `activate-systemd` stops the service for a consistent Btrfs state snapshot, rejects unimplemented migrations, atomically switches the root-owned pointer, restarts the service, checks its loopback health API, and restores both state and pointers on failure. systemd resolves the selected immutable daemon before dropping to the service account.
 
 These implementations must not be described as production hardened until integration tests run on real Linux/Btrfs/TPM2 and macOS/APFS/Keychain hosts.
