@@ -797,7 +797,7 @@ function bytesToBase64Url(bytes) {
 }
 
 function publicKeyOptionsFromJson(options) {
-  const publicKey = structuredClone(options);
+  const publicKey = structuredClone(options.publicKey || options);
   publicKey.challenge = base64UrlToBytes(publicKey.challenge);
   if (publicKey.user?.id) publicKey.user.id = base64UrlToBytes(publicKey.user.id);
   for (const collection of ['allowCredentials', 'excludeCredentials']) {

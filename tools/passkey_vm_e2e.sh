@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Run a complete HTTPS WebAuthn test only in the disposable Debian VM.
+set -euo pipefail
+
+: "${HOMEKHELPER_RUN_PASSKEY_VM_E2E:?set to 1 to run the disposable VM passkey test}"
+[[ $HOMEKHELPER_RUN_PASSKEY_VM_E2E == 1 ]] || { printf '%s\n' 'HOMEKHELPER_RUN_PASSKEY_VM_E2E must be 1' >&2; exit 2; }
+
+readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-/tmp/homekhelper-debian13/id_ed25519}"
+readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
+readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
+
+cargo build -p homekhelperd
+scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$ssh_key" -P "$ssh_port" \
+  target/debug/homekhelperd tools/ui_browser_vm_e2e.py tools/passkey_browser_vm_e2e.py "$ssh_target:/tmp/"
+
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<'REMOTE'
+set -euo pipefail
+readonly test_root=$(mktemp -d /tmp/homekhelper-passkey-e2e.XXXXXX)
+readonly app_root=$(mktemp -d /var/lib/homekhelper-passkey-e2e.XXXXXX)
+readonly port_offset=$(( $$ % 10000 ))
+readonly daemon_port=$(( 20000 + port_offset ))
+readonly https_port=$(( 30000 + port_offset ))
+cleanup() {
+  nginx -c "$test_root/nginx.conf" -p "$test_root" -s quit >/dev/null 2>&1 || true
+  [[ -f $app_root/daemon.pid ]] && kill "$(cat "$app_root/daemon.pid")" 2>/dev/null || true
+  rm -rf -- "$test_root" "$app_root"
+}
+trap cleanup EXIT
+command -v certutil >/dev/null || { apt-get update >/dev/null; apt-get install --yes libnss3-tools >/dev/null; }
+openssl req -x509 -new -nodes -newkey rsa:2048 -keyout "$test_root/key.pem" -out "$test_root/cert.pem" \
+  -days 1 -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1
+cat > "$test_root/nginx.conf" <<EOF
+pid $test_root/nginx.pid;
+events { worker_connections 32; }
+http { server { listen 127.0.0.1:$https_port ssl; ssl_certificate $test_root/cert.pem; ssl_certificate_key $test_root/key.pem; location / { proxy_pass http://127.0.0.1:$daemon_port; proxy_set_header Host \$host; } } }
+EOF
+chown homekhelper:homekhelper "$app_root"
+install -o homekhelper -g homekhelper -m 0755 /tmp/homekhelperd "$app_root/homekhelperd"
+runuser -u homekhelper -- env HOMEKHELPER_LISTEN="127.0.0.1:$daemon_port" HOMEKHELPER_STATE_PATH="$app_root/homekhelper.db" HOMEKHELPER_MANAGED_SHARE_ROOT="$app_root/shares" HOMEKHELPER_EXTERNAL_TLS=true HOMEKHELPER_WEBAUTHN_RP_ID=localhost HOMEKHELPER_WEBAUTHN_ORIGIN="https://localhost:$https_port" HOMEKHELPER_WEBAUTHN_RP_NAME=HomeKhelper nohup "$app_root/homekhelperd" > "$app_root/daemon.log" 2>&1 &
+echo $! > "$app_root/daemon.pid"
+for _ in $(seq 1 30); do curl --fail --silent "http://127.0.0.1:$daemon_port/api/v1/health" >/dev/null && break; sleep 1; done
+nginx -c "$test_root/nginx.conf" -p "$test_root"
+password=$(openssl rand -base64 30)
+HOMEKHELPER_PASSKEY_BASE_URL="https://localhost:$https_port" HOMEKHELPER_PASSKEY_CA_CERTIFICATE="$test_root/cert.pem" HOMEKHELPER_PASSKEY_TEST_PASSWORD="$password" python3 /tmp/passkey_browser_vm_e2e.py
+REMOTE
+printf '%s\n' 'Reproducible HTTPS passkey VM integration test passed.'
