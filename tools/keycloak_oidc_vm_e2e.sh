@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Run a complete HTTPS Keycloak OIDC test only in an explicitly approved disposable VM.
+set -euo pipefail
+
+: "${HOMEKHELPER_RUN_KEYCLOAK_VM_E2E:?set to 1 to provision Keycloak in the disposable VM}"
+[[ $HOMEKHELPER_RUN_KEYCLOAK_VM_E2E == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_RUN_KEYCLOAK_VM_E2E must be 1' >&2
+    exit 2
+}
+
+readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-/tmp/homekhelper-debian13/id_ed25519}"
+readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
+readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
+
+cargo build -p homekhelperd -p homectl
+scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -i "$ssh_key" -P "$ssh_port" \
+    target/debug/homekhelperd target/debug/homectl \
+    tools/ui_browser_vm_e2e.py tools/oidc_keycloak_vm_e2e.py \
+    "$ssh_target:/tmp/"
+
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<'REMOTE'
+set -euo pipefail
+
+readonly test_root=$(mktemp -d /tmp/homekhelper-keycloak-e2e.XXXXXX)
+readonly app_root=$(mktemp -d /var/lib/homekhelper-keycloak-e2e.XXXXXX)
+readonly container_name="homekhelper-keycloak-e2e-$$"
+# Avoid colliding with another developer's loopback test service. The container and daemon are
+# both bound to loopback only, and their names are unique to this remote shell.
+readonly port_offset=$(( $$ % 10000 ))
+readonly issuer_port=$(( 20000 + port_offset ))
+readonly daemon_port=$(( 30000 + port_offset ))
+
+cleanup() {
+  if [[ -f $app_root/daemon.pid ]]; then
+    kill "$(cat "$app_root/daemon.pid")" 2>/dev/null || true
+  fi
+  docker rm -f "$container_name" >/dev/null 2>&1 || true
+  rm -rf -- "$test_root" "$app_root"
+}
+finish() {
+  status=$?
+  if (( status != 0 )) && [[ -f $app_root/daemon.log ]]; then
+    printf '%s\n' 'HomeKhelper OIDC test daemon log:' >&2
+    tail -n 80 "$app_root/daemon.log" >&2 || true
+  fi
+  cleanup
+  exit "$status"
+}
+trap finish EXIT
+
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v docker >/dev/null; then
+  apt-get update >/dev/null
+  apt-get install --yes docker.io >/dev/null
+  systemctl enable --now docker
+fi
+if ! command -v certutil >/dev/null; then
+  apt-get update >/dev/null
+  apt-get install --yes libnss3-tools >/dev/null
+fi
+
+openssl req -x509 -new -nodes -newkey rsa:2048 \
+  -keyout "$test_root/ca.key" -out "$test_root/ca.crt" -days 1 \
+  -subj '/CN=HomeKhelper Keycloak E2E CA' >/dev/null 2>&1
+openssl req -new -nodes -newkey rsa:2048 \
+  -keyout "$test_root/keycloak.key" -out "$test_root/keycloak.csr" \
+  -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1
+openssl x509 -req -in "$test_root/keycloak.csr" -CA "$test_root/ca.crt" \
+  -CAkey "$test_root/ca.key" -CAcreateserial -out "$test_root/keycloak.crt" \
+  -days 1 -copy_extensions copy >/dev/null 2>&1
+chmod 0644 "$test_root/keycloak.key"
+
+keycloak_admin_password=$(openssl rand -base64 32)
+client_secret=$(openssl rand -base64 36)
+user_password=$(openssl rand -base64 30)
+printf '%s' "$user_password" > "$test_root/user-password"
+chmod 0600 "$test_root/user-password"
+
+docker run -d --name "$container_name" --restart=no -p "127.0.0.1:${issuer_port}:8443" \
+  -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD="$keycloak_admin_password" \
+  -v "$test_root/keycloak.crt:/opt/keycloak/conf/tls.crt:ro" \
+  -v "$test_root/keycloak.key:/opt/keycloak/conf/tls.key:ro" \
+  quay.io/keycloak/keycloak:26.4.1 start-dev \
+  --https-certificate-file=/opt/keycloak/conf/tls.crt \
+  --https-certificate-key-file=/opt/keycloak/conf/tls.key \
+  --hostname="https://localhost:${issuer_port}" >/dev/null
+for _ in $(seq 1 45); do
+  curl --fail --silent --cacert "$test_root/ca.crt" \
+    "https://localhost:${issuer_port}/realms/master/.well-known/openid-configuration" >/dev/null && break
+  sleep 1
+done
+curl --fail --silent --cacert "$test_root/ca.crt" \
+  "https://localhost:${issuer_port}/realms/master/.well-known/openid-configuration" >/dev/null
+
+docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+  /opt/keycloak/bin/kcadm.sh config credentials --server http://localhost:8080 \
+  --realm master --user admin --password "$keycloak_admin_password" >/dev/null
+docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+  /opt/keycloak/bin/kcadm.sh create realms -s realm=hkh -s enabled=true >/dev/null
+docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+  /opt/keycloak/bin/kcadm.sh create clients -r hkh -s clientId=homekhelper \
+  -s enabled=true -s publicClient=false -s standardFlowEnabled=true -s secret="$client_secret" \
+  -s "redirectUris=[\"http://127.0.0.1:${daemon_port}/api/v1/auth/oidc/keycloak/callback\"]" \
+  -s "webOrigins=[\"http://127.0.0.1:${daemon_port}\"]" >/dev/null
+docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+  /opt/keycloak/bin/kcadm.sh create users -r hkh -s username=oidc-test-user -s enabled=true >/dev/null
+docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+  /opt/keycloak/bin/kcadm.sh set-password -r hkh --username oidc-test-user --new-password "$user_password" >/dev/null
+
+chown homekhelper:homekhelper "$app_root"
+install -o homekhelper -g homekhelper -m 0755 /tmp/homekhelperd "$app_root/homekhelperd"
+install -o homekhelper -g homekhelper -m 0755 /tmp/homectl "$app_root/homectl"
+install -o homekhelper -g homekhelper -m 0644 "$test_root/ca.crt" "$app_root/oidc-ca.crt"
+printf '%s' "$client_secret" | runuser -u homekhelper -- "$app_root/homectl" secret put \
+  oidc.client-secret keycloak --state-path "$app_root/homekhelper.db" >/dev/null
+runuser -u homekhelper -- env \
+  HOMEKHELPER_LISTEN="127.0.0.1:${daemon_port}" \
+  HOMEKHELPER_STATE_PATH="$app_root/homekhelper.db" \
+  HOMEKHELPER_MANAGED_SHARE_ROOT="$app_root/shares" \
+  HOMEKHELPER_OIDC_PROVIDER_ID=keycloak \
+  HOMEKHELPER_OIDC_ISSUER="https://localhost:${issuer_port}/realms/hkh" \
+  HOMEKHELPER_OIDC_CLIENT_ID=homekhelper \
+  HOMEKHELPER_OIDC_REDIRECT_URI="http://127.0.0.1:${daemon_port}/api/v1/auth/oidc/keycloak/callback" \
+  HOMEKHELPER_OIDC_CLIENT_SECRET_KEY=keycloak \
+  HOMEKHELPER_OIDC_CA_CERTIFICATE="$app_root/oidc-ca.crt" \
+  nohup "$app_root/homekhelperd" > "$app_root/daemon.log" 2>&1 &
+echo $! > "$app_root/daemon.pid"
+for _ in $(seq 1 30); do
+  curl --fail --silent "http://127.0.0.1:${daemon_port}/api/v1/auth/status" >/dev/null && break
+  sleep 1
+done
+recovery_password=$(openssl rand -base64 32)
+bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --header 'content-type: application/json' \
+  --data "{\"username\":\"recovery-admin\",\"display_name\":\"Recovery Admin\",\"password\":\"$recovery_password\"}" \
+  "http://127.0.0.1:${daemon_port}/api/v1/auth/bootstrap")
+test "$bootstrap_status" = 201
+
+HOMEKHELPER_OIDC_BASE_URL="http://127.0.0.1:${daemon_port}" \
+HOMEKHELPER_OIDC_CA_CERTIFICATE="$test_root/ca.crt" \
+HOMEKHELPER_OIDC_TEST_PASSWORD="$(cat "$test_root/user-password")" \
+python3 /tmp/oidc_keycloak_vm_e2e.py
+REMOTE
+
+printf '%s\n' 'Reproducible Keycloak HTTPS OIDC VM integration test passed.'
