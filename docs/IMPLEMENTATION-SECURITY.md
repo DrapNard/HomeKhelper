@@ -11,6 +11,10 @@ The current backends are pre-alpha foundations.
   complete browser flow against a real TLS-protected Keycloak realm and private CA. Authentik and
   Kanidm interoperability still need equivalent integration coverage before a broad provider
   support claim.
+- Optional WebAuthn passkeys require an exact HTTPS relying-party origin. Registration is bound
+  to the authenticated browser CSRF token; registration and login state are persisted server-side,
+  expire, are single-use, and are bounded. A disposable Debian VM exercises a real HTTPS proxy,
+  Chromium's virtual authenticator, registration, logout, and a subsequent passkey login.
 - Btrfs snapshots are real read-only subvolume snapshots under a managed snapshot directory.
   An opt-in integration test exercises creation, immutable content, and deletion against a
   disposable real Btrfs filesystem; it cannot run against an arbitrary host path.
