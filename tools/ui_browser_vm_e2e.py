@@ -21,7 +21,7 @@ BASE_URL = os.environ.get("HOMEKHELPER_UI_BASE_URL", "http://127.0.0.1:9080")
 USERNAME = os.environ.get("HOMEKHELPER_UI_USERNAME", "integration-admin")
 PASSWORD = os.environ["HOMEKHELPER_UI_PASSWORD"]
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
-DEBUG_PORT = 9223
+DEBUG_PORT = int(os.environ.get("HOMEKHELPER_UI_DEBUG_PORT", "0"))
 
 
 class DevTools:
@@ -88,8 +88,8 @@ class DevTools:
         self.socket.close()
 
 
-def page_websocket_url() -> str:
-    with urllib.request.urlopen(f"http://127.0.0.1:{DEBUG_PORT}/json", timeout=1) as response:
+def page_websocket_url(port: int) -> str:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=1) as response:
         pages = json.load(response)
     for page in pages:
         if page.get("type") == "page":
@@ -112,6 +112,10 @@ def evaluate(devtools: DevTools, expression: str) -> str:
 
 def main() -> None:
     profile = Path(f"/tmp/homekhelper-ui-browser-{secrets.token_hex(12)}")
+    reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    reservation.bind(("127.0.0.1", DEBUG_PORT))
+    debug_port = reservation.getsockname()[1]
+    reservation.close()
     process = subprocess.Popen(
         [
             CHROMIUM,
@@ -121,7 +125,7 @@ def main() -> None:
             "--disable-dev-shm-usage",
             f"--user-data-dir={profile}",
             "--remote-debugging-address=127.0.0.1",
-            f"--remote-debugging-port={DEBUG_PORT}",
+            f"--remote-debugging-port={debug_port}",
             BASE_URL,
         ],
         stdout=subprocess.DEVNULL,
@@ -131,7 +135,7 @@ def main() -> None:
     try:
         for _ in range(50):
             try:
-                devtools = DevTools(page_websocket_url())
+                devtools = DevTools(page_websocket_url(debug_port))
                 break
             except (OSError, urllib.error.URLError):
                 time.sleep(0.1)
