@@ -772,6 +772,7 @@ async function loadPasskeyAvailability() {
   const response = await fetch('/api/v1/auth/status', { credentials: 'same-origin' });
   if (!response.ok) return;
   passkeysConfigured = (await response.json()).passkeys_configured === true;
+  setPasskeyLoginVisibility();
 }
 
 function setPasskeyLoginVisibility() {
