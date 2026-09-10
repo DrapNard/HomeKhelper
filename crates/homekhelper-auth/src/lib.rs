@@ -16,6 +16,11 @@ const GROUPS_NAMESPACE: &str = "auth.groups";
 const SESSIONS_NAMESPACE: &str = "auth.sessions";
 const API_TOKENS_NAMESPACE: &str = "auth.api-tokens";
 const EXTERNAL_IDENTITIES_NAMESPACE: &str = "auth.external-identities";
+const MIN_PASSWORD_CHARS: usize = 12;
+/// Hashing input is deliberately bounded even though the API body has its own limit. A password
+/// larger than this adds no meaningful protection for a local interactive account, while making
+/// a malicious account-creation or reset request needlessly expensive to retain and hash.
+const MAX_PASSWORD_CHARS: usize = 1024;
 const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A home server should never accumulate an unbounded session table. This remains generous for
 /// browser and API clients while keeping a password/OIDC login from growing SQLite indefinitely.
@@ -282,9 +287,7 @@ impl AuthService {
         if display_name.trim().is_empty() || display_name.len() > 128 {
             bail!("display name must contain between 1 and 128 characters")
         }
-        if password.chars().count() < 12 {
-            bail!("password must contain at least 12 characters")
-        }
+        validate_password(password)?;
 
         let password_hash = hash_password(password)?;
         let mut roles = BTreeSet::new();
@@ -330,10 +333,8 @@ impl AuthService {
             bail!("user update contains no changes")
         }
         let password_changed = update.password.is_some();
-        if let Some(password) = &update.password
-            && password.chars().count() < 12
-        {
-            bail!("password must contain at least 12 characters")
+        if let Some(password) = &update.password {
+            validate_password(password)?;
         }
         let username = normalize_username(username)?;
         let mut stored = self.load_user_by_username(&username)?;
@@ -366,6 +367,7 @@ impl AuthService {
     }
 
     pub fn authenticate_password(&self, username: &str, password: &str) -> Result<Session> {
+        validate_password(password)?;
         let stored = self.load_user_by_username(username)?;
         if !stored.user.enabled {
             bail!("user is disabled")
@@ -784,6 +786,16 @@ fn normalize_group(group: &str) -> Result<String> {
     Ok(group)
 }
 
+fn validate_password(password: &str) -> Result<()> {
+    let length = password.chars().count();
+    if !(MIN_PASSWORD_CHARS..=MAX_PASSWORD_CHARS).contains(&length) {
+        bail!(
+            "password must contain between {MIN_PASSWORD_CHARS} and {MAX_PASSWORD_CHARS} characters"
+        )
+    }
+    Ok(())
+}
+
 fn hash_password(password: &str) -> Result<String> {
     let mut salt_bytes = [0u8; 16];
     random_fill(&mut salt_bytes)
@@ -1102,8 +1114,20 @@ mod tests {
             auth.create_user("../admin", "Admin", "correct horse battery staple", false)
                 .is_err()
         );
+        assert!(
+            auth.create_user("shortpass", "Short password", "too short", false)
+                .is_err()
+        );
+        assert!(
+            auth.create_user("longpass", "Long password", &"p".repeat(1025), false)
+                .is_err()
+        );
         auth.create_user("admin", "Admin", "correct horse battery staple", false)
             .unwrap();
+        assert!(
+            auth.authenticate_password("admin", &"p".repeat(1025))
+                .is_err()
+        );
         assert!(
             auth.create_user("ADMIN", "Admin", "correct horse battery staple", false)
                 .is_err()
