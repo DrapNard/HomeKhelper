@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 from ui_browser_vm_e2e import DevTools, evaluate, page_websocket_url
 
@@ -30,7 +31,11 @@ def wait_for_location(devtools: DevTools, prefix: str, timeout: float) -> str:
         if location.startswith(prefix):
             return location
         time.sleep(0.2)
-    raise RuntimeError(f"browser did not navigate to {prefix}; current location: {location}")
+    parsed = urlsplit(location)
+    safe_location = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    raise RuntimeError(
+        f"browser did not navigate to {prefix}; current location: {safe_location}"
+    )
 
 
 def main() -> None:

@@ -108,7 +108,9 @@ docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
   -s "redirectUris=[\"http://127.0.0.1:${daemon_port}/api/v1/auth/oidc/keycloak/callback\"]" \
   -s "webOrigins=[\"http://127.0.0.1:${daemon_port}\"]" >/dev/null
 docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
-  /opt/keycloak/bin/kcadm.sh create users -r hkh -s username=oidc-test-user -s enabled=true >/dev/null
+  /opt/keycloak/bin/kcadm.sh create users -r hkh -s username=oidc-test-user -s enabled=true \
+  -s email=oidc-test-user@example.invalid -s emailVerified=true \
+  -s firstName=OIDC -s lastName='Test User' >/dev/null
 docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
   /opt/keycloak/bin/kcadm.sh set-password -r hkh --username oidc-test-user --new-password "$user_password" >/dev/null
 
