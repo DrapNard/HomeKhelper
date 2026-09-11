@@ -1,4 +1,4 @@
-.PHONY: check test api-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check
+.PHONY: check test api-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -33,6 +33,9 @@ secrets-vm-e2e:
 
 keycloak-oidc-vm-e2e:
 	tools/keycloak_oidc_vm_e2e.sh
+
+kanidm-oidc-vm-e2e:
+	tools/kanidm_oidc_vm_e2e.sh
 
 passkey-vm-e2e:
 	tools/passkey_vm_e2e.sh

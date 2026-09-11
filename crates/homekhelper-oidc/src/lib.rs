@@ -149,21 +149,29 @@ impl OidcHttpClient for ReqwestOidcHttpClient {
         request: AuthorizationCodeExchange,
     ) -> Result<OidcTokenResponse> {
         validate_https_url("token endpoint", endpoint)?;
-        let mut form = vec![
+        let AuthorizationCodeExchange {
+            code,
+            code_verifier,
+            client_id,
+            redirect_uri,
+            client_secret,
+        } = request;
+        let form = vec![
             ("grant_type", "authorization_code".to_owned()),
-            ("code", request.code),
-            ("code_verifier", request.code_verifier),
-            ("client_id", request.client_id),
-            ("redirect_uri", request.redirect_uri),
+            ("code", code),
+            ("code_verifier", code_verifier),
+            ("client_id", client_id.clone()),
+            ("redirect_uri", redirect_uri),
         ];
-        if let Some(secret) = request.client_secret {
+        let mut request = self.client.post(endpoint).form(&form);
+        if let Some(secret) = client_secret {
             let secret = String::from_utf8(secret).context("OIDC client secret was not UTF-8")?;
-            form.push(("client_secret", secret));
+            // Confidential OAuth clients authenticate at the token endpoint with HTTP Basic.
+            // This is the standard confidential-client mechanism and is required by providers
+            // such as Kanidm. The secret deliberately never enters the form body, URL, or logs.
+            request = request.basic_auth(client_id, Some(secret));
         }
-        let response: OidcTokenResponse = self
-            .client
-            .post(endpoint)
-            .form(&form)
+        let response: OidcTokenResponse = request
             .send()
             .await
             .context("exchange OIDC authorization code")?
