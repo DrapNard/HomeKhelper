@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use homekhelper_api::{ApiState, OidcApiConfiguration, PasskeyApiConfiguration, router};
+use homekhelper_api::{
+    ApiState, ExternalPluginController, OidcApiConfiguration, PasskeyApiConfiguration, router,
+};
 use homekhelper_config::Config;
 use homekhelper_core::Core;
 use homekhelper_module_apps::AppsPlugin;
@@ -77,6 +79,8 @@ struct ExternalPluginManifest {
     #[serde(default)]
     max_memory_bytes: Option<usize>,
 }
+
+const EXTERNAL_PLUGIN_STATE_NAMESPACE: &str = "external-plugin.enabled";
 
 fn decode_hex(value: &str) -> Result<Vec<u8>> {
     if !value.len().is_multiple_of(2) {
@@ -182,10 +186,36 @@ fn wasm_capabilities(names: &[String]) -> Result<WasmCapabilities> {
     Ok(WasmCapabilities::new(grants))
 }
 
-async fn register_generation_plugins(
+fn generation_plugin_manifest_paths(generation: &VerifiedGeneration) -> Vec<String> {
+    generation
+        .manifest
+        .unsigned
+        .payload_sha256
+        .keys()
+        .filter(|path| {
+            let path = Path::new(path);
+            path.parent() == Some(Path::new("plugins"))
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+        })
+        .cloned()
+        .collect()
+}
+
+fn external_plugin_is_enabled(core: &Core, id: &str) -> Result<bool> {
+    Ok(core
+        .state
+        .get(EXTERNAL_PLUGIN_STATE_NAMESPACE, id)?
+        .as_deref()
+        != Some("disabled"))
+}
+
+async fn register_generation_plugin(
     core: &Arc<Core>,
     generation: &VerifiedGeneration,
-) -> Result<()> {
+    manifest_path: &str,
+) -> Result<String> {
     let digests = generation
         .manifest
         .unsigned
@@ -199,91 +229,141 @@ async fn register_generation_plugins(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let plugin_manifests = generation
+    let manifest: ExternalPluginManifest =
+        serde_json::from_slice(&fs::read(generation.directory.join(manifest_path))?)?;
+    if manifest.format_version != 1
+        || manifest.id.is_empty()
+        || manifest.id.len() > 128
+        || !manifest
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || manifest.name.is_empty()
+        || manifest.name.len() > 128
+        || manifest.version.is_empty()
+        || manifest.version.len() > 64
+    {
+        anyhow::bail!("external plugin manifest metadata is invalid")
+    }
+    validate_external_plugin_path(&manifest.payload)?;
+    let payload = generation.directory.join(&manifest.payload);
+    if !generation
         .manifest
         .unsigned
         .payload_sha256
-        .keys()
-        .filter(|path| {
-            let path = Path::new(path);
-            path.parent() == Some(Path::new("plugins"))
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    for manifest_path in plugin_manifests {
+        .contains_key(manifest.payload.to_string_lossy().as_ref())
+    {
+        anyhow::bail!("external plugin payload is not signed by its generation")
+    }
+    let id = manifest.id.clone();
+    match manifest.kind {
+        ExternalPluginKind::Native => {
+            if manifest.export.is_some()
+                || !manifest.capabilities.is_empty()
+                || manifest.fuel.is_some()
+                || manifest.max_memory_bytes.is_some()
+            {
+                anyhow::bail!("native plugin manifest contains WASM-only fields")
+            }
+            let plugin =
+                NativePluginLoader::load(payload, &TrustedDigestVerifier::new(digests.clone()))?;
+            if plugin.metadata().id != manifest.id
+                || plugin.metadata().name != manifest.name
+                || plugin.metadata().version != manifest.version
+            {
+                anyhow::bail!("native plugin descriptor does not match its signed manifest")
+            }
+            core.plugins.register(Arc::new(plugin)).await?;
+        }
+        ExternalPluginKind::Wasm => {
+            let export = manifest.export.context("WASM plugin has no export")?;
+            let mut limits = WasmLimits::default();
+            if let Some(fuel) = manifest.fuel {
+                limits.fuel = fuel;
+            }
+            if let Some(memory) = manifest.max_memory_bytes {
+                limits.max_memory_bytes = memory;
+            }
+            let plugin = WasmPlugin::new(
+                manifest.id,
+                manifest.name,
+                manifest.version,
+                fs::read(payload)?,
+                export,
+                wasm_capabilities(&manifest.capabilities)?,
+                limits,
+            )?;
+            core.plugins.register(Arc::new(plugin)).await?;
+        }
+    }
+    Ok(id)
+}
+
+async fn register_generation_plugins(
+    core: &Arc<Core>,
+    generation: &VerifiedGeneration,
+) -> Result<()> {
+    for manifest_path in generation_plugin_manifest_paths(generation) {
         let manifest: ExternalPluginManifest =
             serde_json::from_slice(&fs::read(generation.directory.join(&manifest_path))?)?;
-        if manifest.format_version != 1
-            || manifest.id.is_empty()
-            || manifest.id.len() > 128
-            || !manifest
-                .id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-            || manifest.name.is_empty()
-            || manifest.name.len() > 128
-            || manifest.version.is_empty()
-            || manifest.version.len() > 64
-        {
-            anyhow::bail!("external plugin manifest metadata is invalid")
-        }
-        validate_external_plugin_path(&manifest.payload)?;
-        let payload = generation.directory.join(&manifest.payload);
-        if !generation
-            .manifest
-            .unsigned
-            .payload_sha256
-            .contains_key(manifest.payload.to_string_lossy().as_ref())
-        {
-            anyhow::bail!("external plugin payload is not signed by its generation")
-        }
-        match manifest.kind {
-            ExternalPluginKind::Native => {
-                if manifest.export.is_some()
-                    || !manifest.capabilities.is_empty()
-                    || manifest.fuel.is_some()
-                    || manifest.max_memory_bytes.is_some()
-                {
-                    anyhow::bail!("native plugin manifest contains WASM-only fields")
-                }
-                let plugin = NativePluginLoader::load(
-                    payload,
-                    &TrustedDigestVerifier::new(digests.clone()),
-                )?;
-                if plugin.metadata().id != manifest.id
-                    || plugin.metadata().name != manifest.name
-                    || plugin.metadata().version != manifest.version
-                {
-                    anyhow::bail!("native plugin descriptor does not match its signed manifest")
-                }
-                core.plugins.register(Arc::new(plugin)).await?;
-            }
-            ExternalPluginKind::Wasm => {
-                let export = manifest.export.context("WASM plugin has no export")?;
-                let mut limits = WasmLimits::default();
-                if let Some(fuel) = manifest.fuel {
-                    limits.fuel = fuel;
-                }
-                if let Some(memory) = manifest.max_memory_bytes {
-                    limits.max_memory_bytes = memory;
-                }
-                let plugin = WasmPlugin::new(
-                    manifest.id,
-                    manifest.name,
-                    manifest.version,
-                    fs::read(payload)?,
-                    export,
-                    wasm_capabilities(&manifest.capabilities)?,
-                    limits,
-                )?;
-                core.plugins.register(Arc::new(plugin)).await?;
-            }
+        if external_plugin_is_enabled(core, &manifest.id)? {
+            register_generation_plugin(core, generation, &manifest_path).await?;
         }
     }
     Ok(())
+}
+
+struct GenerationPluginController {
+    core: Arc<Core>,
+    generation: Arc<VerifiedGeneration>,
+    manifests: BTreeMap<String, String>,
+}
+
+impl GenerationPluginController {
+    fn new(core: Arc<Core>, generation: Arc<VerifiedGeneration>) -> Result<Self> {
+        let mut manifests = BTreeMap::new();
+        for path in generation_plugin_manifest_paths(&generation) {
+            let manifest: ExternalPluginManifest =
+                serde_json::from_slice(&fs::read(generation.directory.join(&path))?)?;
+            if manifests.insert(manifest.id.clone(), path).is_some() {
+                anyhow::bail!(
+                    "generation declares duplicate external plugin {}",
+                    manifest.id
+                )
+            }
+        }
+        Ok(Self {
+            core,
+            generation,
+            manifests,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ExternalPluginController for GenerationPluginController {
+    async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let manifest_path = self
+            .manifests
+            .get(id)
+            .context("not an external generation plugin")?;
+        if enabled {
+            if self.core.plugins.get(id).is_none() {
+                register_generation_plugin(&self.core, &self.generation, manifest_path).await?;
+            }
+            self.core
+                .state
+                .put(EXTERNAL_PLUGIN_STATE_NAMESPACE, id, "enabled")?;
+        } else {
+            if self.core.plugins.get(id).is_some() {
+                self.core.plugins.unregister(id).await?;
+            }
+            self.core
+                .state
+                .put(EXTERNAL_PLUGIN_STATE_NAMESPACE, id, "disabled")?;
+        }
+        Ok(())
+    }
 }
 
 async fn shutdown_signal() {
@@ -317,6 +397,13 @@ async fn main() -> Result<()> {
     )?;
     let state_store = StateStore::open(&config.state_path)?;
     let core = Arc::new(Core::new(state_store.clone()));
+    let external_plugins = match generation {
+        Some(generation) => Some(Arc::new(GenerationPluginController::new(
+            Arc::clone(&core),
+            Arc::new(generation),
+        )?)),
+        None => None,
+    };
     core.plugins
         .register(Arc::new(SystemPlugin::new(core.platform.clone())))
         .await?;
@@ -343,8 +430,8 @@ async fn main() -> Result<()> {
         core.policy.register(tailnet.clone());
         core.plugins.register(tailnet).await?;
     }
-    if let Some(generation) = generation.as_ref() {
-        register_generation_plugins(&core, generation).await?;
+    if let Some(controller) = external_plugins.as_ref() {
+        register_generation_plugins(&core, &controller.generation).await?;
     }
 
     let mut api_state = ApiState::new(
@@ -352,6 +439,9 @@ async fn main() -> Result<()> {
         config.dev_bootstrap_auth,
         config.external_tls,
     );
+    if let Some(controller) = external_plugins {
+        api_state = api_state.with_external_plugins(controller);
+    }
     if let Some(oidc) = config.oidc {
         let secrets_root = config
             .state_path
@@ -568,6 +658,23 @@ mod tests {
             plugin.invoke("run", serde_json::Value::Null).await.unwrap(),
             serde_json::json!({"status":"completed"})
         );
+        let controller =
+            GenerationPluginController::new(Arc::clone(&core), Arc::new(generation)).unwrap();
+        controller.set_enabled("example.wasm", false).await.unwrap();
+        assert!(core.plugins.get("example.wasm").is_none());
+        register_generation_plugins(&core, &controller.generation)
+            .await
+            .unwrap();
+        assert!(core.plugins.get("example.wasm").is_none());
+        assert_eq!(
+            core.state
+                .get(EXTERNAL_PLUGIN_STATE_NAMESPACE, "example.wasm")
+                .unwrap()
+                .as_deref(),
+            Some("disabled")
+        );
+        controller.set_enabled("example.wasm", true).await.unwrap();
+        assert!(core.plugins.get("example.wasm").is_some());
         core.plugins.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }

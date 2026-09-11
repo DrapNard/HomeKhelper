@@ -22,6 +22,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Controls the lifecycle of externally packaged plugins. The API owns authorization while the
+/// daemon supplies the generation-aware implementation, so no unsigned package path or loader
+/// is exposed through HTTP.
+#[async_trait]
+pub trait ExternalPluginController: Send + Sync {
+    async fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()>;
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     pub core: Arc<Core>,
@@ -30,6 +38,7 @@ pub struct ApiState {
     login_throttle: Arc<LoginThrottle>,
     oidc: Option<Arc<OidcApiConfiguration>>,
     passkeys: Option<Arc<PasskeyApiConfiguration>>,
+    external_plugins: Option<Arc<dyn ExternalPluginController>>,
 }
 
 #[derive(Clone)]
@@ -53,6 +62,7 @@ impl ApiState {
             login_throttle: Arc::new(LoginThrottle::default()),
             oidc: None,
             passkeys: None,
+            external_plugins: None,
         }
     }
 
@@ -63,6 +73,14 @@ impl ApiState {
 
     pub fn with_passkeys(mut self, passkeys: PasskeyApiConfiguration) -> Self {
         self.passkeys = Some(Arc::new(passkeys));
+        self
+    }
+
+    pub fn with_external_plugins(
+        mut self,
+        external_plugins: Arc<dyn ExternalPluginController>,
+    ) -> Self {
+        self.external_plugins = Some(external_plugins);
         self
     }
 }
@@ -1769,6 +1787,54 @@ async fn plugins(State(state): State<ApiState>, headers: HeaderMap) -> Response 
     Json(state.core.plugins.list()).into_response()
 }
 
+#[derive(Deserialize)]
+struct ExternalPluginEnabledRequest {
+    enabled: bool,
+}
+
+async fn set_external_plugin_enabled(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(plugin_id): Path<String>,
+    Json(request): Json<ExternalPluginEnabledRequest>,
+) -> Response {
+    if let Err(response) = authorize(
+        &state,
+        &headers,
+        &format!("plugin:{plugin_id}"),
+        "plugin.manage",
+    )
+    .await
+    {
+        return response.into_response();
+    }
+    let Some(controller) = state.external_plugins.as_ref() else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "external plugin not found")
+            .into_response();
+    };
+    match controller.set_enabled(&plugin_id, request.enabled).await {
+        Ok(()) => {
+            Json(serde_json::json!({"id": plugin_id, "enabled": request.enabled})).into_response()
+        }
+        Err(error)
+            if error
+                .to_string()
+                .contains("not an external generation plugin") =>
+        {
+            ApiErrorResponse::new(StatusCode::NOT_FOUND, "external plugin not found")
+                .into_response()
+        }
+        Err(error) => {
+            tracing::warn!(plugin = %plugin_id, enabled = request.enabled, error = %error, "external plugin lifecycle request failed");
+            ApiErrorResponse::new(
+                StatusCode::CONFLICT,
+                "external plugin lifecycle change failed",
+            )
+            .into_response()
+        }
+    }
+}
+
 async fn plugin_operations(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -1992,6 +2058,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))
         .route("/api/v1/policy/rules/{id}", delete(delete_acl_rule))
         .route("/api/v1/plugins", get(plugins))
+        .route(
+            "/api/v1/plugins/{plugin_id}/enabled",
+            put(set_external_plugin_enabled),
+        )
         .route("/api/v1/plugins/status", get(plugin_statuses))
         .route(
             "/api/v1/plugins/{plugin_id}/operations",

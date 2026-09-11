@@ -860,6 +860,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -883,6 +884,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "url",
  "webauthn-rs",
 ]
@@ -1190,6 +1192,7 @@ name = "homekhelperd"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "ed25519-dalek",
  "homekhelper-api",

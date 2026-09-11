@@ -75,6 +75,18 @@ manifest's id, name, and version. For `wasm`, `export` is required; only the exp
 `plugin.state` and `notifications` capability names are accepted. No WASI, raw filesystem,
 network, process, or secret capability is available.
 
+An administrator can unload or reload an extension already present in the active signed generation:
+
+```bash
+homectl --token "$HOMEKHELPER_API_TOKEN" plugin disable example.notify
+homectl --token "$HOMEKHELPER_API_TOKEN" plugin enable example.notify
+```
+
+This is a lifecycle operation, not a UI-only preference: disabling stops and removes the plugin
+from the daemon registry and records the choice in SQLite. Re-enabling repeats manifest and
+payload verification before registration. Built-in modules and plugins absent from the active
+generation are intentionally not controllable through this endpoint.
+
 ## Package contents
 
 A native plugin package may resemble:

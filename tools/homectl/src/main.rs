@@ -23,6 +23,11 @@ struct Cli {
 enum Command {
     Status,
     Plugins,
+    /// Enable or disable an externally packaged plugin from the active signed generation.
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommand,
+    },
     Performance,
     /// Revoke the bearer token currently supplied to homectl.
     Logout,
@@ -55,6 +60,12 @@ enum SecretCommand {
         #[arg(long, default_value = "./homekhelper.db")]
         state_path: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum PluginCommand {
+    Enable { id: String },
+    Disable { id: String },
 }
 
 fn read_secret_stdin() -> Result<Vec<u8>> {
@@ -98,6 +109,40 @@ async fn main() -> Result<()> {
         Command::Plugins => {
             let value: serde_json::Value = client
                 .get(format!("{}/api/v1/plugins", cli.server))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Command::Plugin {
+            command: PluginCommand::Enable { id },
+        } => {
+            let value: serde_json::Value = client
+                .put(format!(
+                    "{}/api/v1/plugins/{}/enabled",
+                    cli.server,
+                    url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+                ))
+                .json(&serde_json::json!({"enabled":true}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Command::Plugin {
+            command: PluginCommand::Disable { id },
+        } => {
+            let value: serde_json::Value = client
+                .put(format!(
+                    "{}/api/v1/plugins/{}/enabled",
+                    cli.server,
+                    url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+                ))
+                .json(&serde_json::json!({"enabled":false}))
                 .send()
                 .await?
                 .error_for_status()?

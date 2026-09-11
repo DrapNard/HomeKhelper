@@ -11,6 +11,7 @@ async-trait.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 webauthn-rs.workspace = true
 homekhelper-auth = { path = "../homekhelper-auth" }
 homekhelper-core = { path = "../homekhelper-core" }
