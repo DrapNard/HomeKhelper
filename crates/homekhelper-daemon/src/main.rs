@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use homekhelper_api::{
-    ApiState, ExternalPluginController, OidcApiConfiguration, PasskeyApiConfiguration, router,
+    ApiState, ExternalPluginController, ExternalPluginStatus, OidcApiConfiguration,
+    PasskeyApiConfiguration, router,
 };
 use homekhelper_config::Config;
 use homekhelper_core::Core;
@@ -351,7 +352,14 @@ async fn register_generation_plugins(
 struct GenerationPluginController {
     core: Arc<Core>,
     generation: Arc<VerifiedGeneration>,
-    manifests: BTreeMap<String, String>,
+    manifests: BTreeMap<String, ExternalPluginCatalogEntry>,
+}
+
+struct ExternalPluginCatalogEntry {
+    manifest_path: String,
+    name: String,
+    version: String,
+    kind: String,
 }
 
 impl GenerationPluginController {
@@ -361,7 +369,22 @@ impl GenerationPluginController {
             let manifest: ExternalPluginManifest =
                 serde_json::from_slice(&fs::read(generation.directory.join(&path))?)?;
             validate_generation_plugin_manifest(&generation, &manifest)?;
-            if manifests.insert(manifest.id.clone(), path).is_some() {
+            let kind = match manifest.kind {
+                ExternalPluginKind::Native => "native",
+                ExternalPluginKind::Wasm => "wasm",
+            };
+            if manifests
+                .insert(
+                    manifest.id.clone(),
+                    ExternalPluginCatalogEntry {
+                        manifest_path: path,
+                        name: manifest.name,
+                        version: manifest.version,
+                        kind: kind.into(),
+                    },
+                )
+                .is_some()
+            {
                 anyhow::bail!(
                     "generation declares duplicate external plugin {}",
                     manifest.id
@@ -378,6 +401,22 @@ impl GenerationPluginController {
 
 #[async_trait::async_trait]
 impl ExternalPluginController for GenerationPluginController {
+    fn list(&self) -> Result<Vec<ExternalPluginStatus>> {
+        self.manifests
+            .iter()
+            .map(|(id, entry)| {
+                Ok(ExternalPluginStatus {
+                    id: id.clone(),
+                    name: entry.name.clone(),
+                    version: entry.version.clone(),
+                    kind: entry.kind.clone(),
+                    enabled: external_plugin_is_enabled(&self.core, id)?,
+                    loaded: self.core.plugins.get(id).is_some(),
+                })
+            })
+            .collect()
+    }
+
     fn contains(&self, id: &str) -> bool {
         self.manifests.contains_key(id)
     }
@@ -386,6 +425,7 @@ impl ExternalPluginController for GenerationPluginController {
         let manifest_path = self
             .manifests
             .get(id)
+            .map(|entry| entry.manifest_path.as_str())
             .context("not an external generation plugin")?;
         if enabled {
             if self.core.plugins.get(id).is_none() {
@@ -706,6 +746,7 @@ mod tests {
             .await
             .unwrap();
         assert!(core.plugins.get("example.wasm").is_none());
+        assert!(!controller.list().unwrap()[0].loaded);
         assert_eq!(
             core.state
                 .get(EXTERNAL_PLUGIN_STATE_NAMESPACE, "example.wasm")
@@ -715,6 +756,7 @@ mod tests {
         );
         controller.set_enabled("example.wasm", true).await.unwrap();
         assert!(core.plugins.get("example.wasm").is_some());
+        assert!(controller.list().unwrap()[0].loaded);
         core.plugins.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }

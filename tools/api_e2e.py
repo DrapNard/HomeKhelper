@@ -329,6 +329,9 @@ def main() -> int:
                 ),
                 404,
             )
+            with request(opener, "/api/v1/plugins/external", csrf=restored["csrf_token"]) as response:
+                if json.load(response) != []:
+                    raise RuntimeError("daemon without a signed generation exposed external plugins")
             with request(opener, "/api/v1/ui/contributions", csrf=restored["csrf_token"]) as response:
                 contributions = json.load(response)
                 if any(plugin_id == "network.tailnet-policy" for plugin_id, _ in contributions):

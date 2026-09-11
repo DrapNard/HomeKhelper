@@ -255,11 +255,13 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const aclRoot = document.querySelector('#server-acl');
   const auditRoot = document.querySelector('#server-audit');
   const tokenRoot = document.querySelector('#server-api-token');
+  const pluginsRoot = document.querySelector('#server-plugins');
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
   groupsRoot.replaceChildren();
   aclRoot.replaceChildren();
   auditRoot.replaceChildren();
+  pluginsRoot.replaceChildren();
   renderApiToken(tokenRoot);
   document.querySelector('#server-settings-dialog').showModal();
   try {
@@ -270,21 +272,64 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     root.textContent = error.message;
   }
   try {
-    const [users, groups, rules, audit] = await Promise.all([
+    const [users, groups, rules, audit, externalPlugins] = await Promise.all([
       json('/api/v1/users'),
       json('/api/v1/groups'),
       json('/api/v1/policy/rules'),
       json('/api/v1/audit'),
+      json('/api/v1/plugins/external'),
     ]);
     serverGroups = groups;
     renderServerUsers(users);
     renderServerGroups(groups);
     renderAclRules(rules);
     renderAuditLog(audit);
+    renderExternalPlugins(pluginsRoot, externalPlugins);
   } catch {
     // A regular user may inspect server status, but account management remains admin-only.
   }
 };
+
+function renderExternalPlugins(root, plugins) {
+  if (!plugins.length) return;
+  const heading = document.createElement('h3');
+  heading.textContent = 'Generation plugins';
+  root.append(heading);
+  for (const plugin of plugins) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const details = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = plugin.name;
+    const description = document.createElement('span');
+    description.textContent = `${plugin.id} · ${plugin.kind} · v${plugin.version} · ${plugin.loaded ? 'loaded' : 'unloaded'}`;
+    details.append(name, description);
+    const button = document.createElement('button');
+    button.className = plugin.enabled ? 'link-button' : 'soft-button';
+    button.type = 'button';
+    button.textContent = plugin.enabled ? 'Disable' : 'Enable';
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        await json(`/api/v1/plugins/${encodeURIComponent(plugin.id)}/enabled`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: !plugin.enabled }),
+        });
+        toast(`${plugin.name} ${plugin.enabled ? 'disabled' : 'enabled'}.`);
+        const updated = await json('/api/v1/plugins/external');
+        root.replaceChildren();
+        renderExternalPlugins(root, updated);
+        await refresh();
+      } catch (error) {
+        toast(errorMessage(error, 'Plugin lifecycle change failed.'));
+        button.disabled = false;
+      }
+    };
+    row.append(details, button);
+    root.append(row);
+  }
+}
 
 async function renderPasskeyRegistration(root) {
   if (!passkeysConfigured || !window.PublicKeyCredential) return;

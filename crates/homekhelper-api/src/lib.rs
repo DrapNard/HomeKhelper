@@ -27,8 +27,19 @@ use std::{
 /// is exposed through HTTP.
 #[async_trait]
 pub trait ExternalPluginController: Send + Sync {
+    fn list(&self) -> anyhow::Result<Vec<ExternalPluginStatus>>;
     fn contains(&self, id: &str) -> bool;
     async fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()>;
+}
+
+#[derive(Clone, Serialize)]
+pub struct ExternalPluginStatus {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub loaded: bool,
 }
 
 #[derive(Clone)]
@@ -1788,6 +1799,26 @@ async fn plugins(State(state): State<ApiState>, headers: HeaderMap) -> Response 
     Json(state.core.plugins.list()).into_response()
 }
 
+async fn external_plugins(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authorize(&state, &headers, "plugins", "plugin.manage").await {
+        return response.into_response();
+    }
+    let Some(controller) = state.external_plugins.as_ref() else {
+        return Json(Vec::<ExternalPluginStatus>::new()).into_response();
+    };
+    match controller.list() {
+        Ok(plugins) => Json(plugins).into_response(),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not list external generation plugins");
+            ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "external plugin status unavailable",
+            )
+            .into_response()
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ExternalPluginEnabledRequest {
     enabled: bool,
@@ -2055,6 +2086,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))
         .route("/api/v1/policy/rules/{id}", delete(delete_acl_rule))
         .route("/api/v1/plugins", get(plugins))
+        .route("/api/v1/plugins/external", get(external_plugins))
         .route(
             "/api/v1/plugins/{plugin_id}/enabled",
             put(set_external_plugin_enabled),
