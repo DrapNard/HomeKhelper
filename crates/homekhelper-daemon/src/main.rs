@@ -232,18 +232,79 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[cfg(unix)]
-    #[test]
-    fn daemon_refuses_a_symbolic_generation_pointer() {
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn temporary_root() -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("homekhelper-daemon-generation-{nonce}"));
+        std::env::temp_dir().join(format!("homekhelper-daemon-generation-{nonce}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_refuses_a_symbolic_generation_pointer() {
+        let root = temporary_root();
         fs::create_dir_all(&root).unwrap();
         std::os::unix::fs::symlink("elsewhere", root.join("current")).unwrap();
+        assert!(verify_current_generation(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn daemon_accepts_a_signed_generation_then_rejects_a_tampered_payload() {
+        let root = temporary_root();
+        let id = uuid::Uuid::new_v4();
+        let directory = root.join(id.to_string());
+        let payload = directory.join("bin/homekhelperd");
+        fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        fs::write(&payload, b"known-good daemon payload").unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[42; 32]);
+        let public_key = signing_key.verifying_key().to_bytes();
+        let mut payload_sha256 = BTreeMap::new();
+        payload_sha256.insert(
+            "bin/homekhelperd".to_owned(),
+            format!("{:x}", sha2::Sha256::digest(fs::read(&payload).unwrap())),
+        );
+        let unsigned = UnsignedGenerationManifest {
+            id,
+            format_version: 2,
+            homekhelper_version: "test".to_owned(),
+            target_os: std::env::consts::OS.to_owned(),
+            target_arch: std::env::consts::ARCH.to_owned(),
+            source_digest: "test".to_owned(),
+            payload_sha256,
+            signing_public_key: hex(&public_key),
+        };
+        let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
+        let manifest = serde_json::json!({
+            "id": unsigned.id,
+            "format_version": unsigned.format_version,
+            "homekhelper_version": unsigned.homekhelper_version,
+            "target_os": unsigned.target_os,
+            "target_arch": unsigned.target_arch,
+            "source_digest": unsigned.source_digest,
+            "payload_sha256": unsigned.payload_sha256,
+            "signing_public_key": unsigned.signing_public_key,
+            "signature": hex(&signature.to_bytes()),
+        });
+        fs::write(
+            directory.join("generation.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("current"), id.to_string()).unwrap();
+        fs::write(root.join("trusted-generation-public-key"), hex(&public_key)).unwrap();
+
+        assert!(verify_current_generation(&root).is_ok());
+        fs::write(&payload, b"tampered daemon payload").unwrap();
         assert!(verify_current_generation(&root).is_err());
         fs::remove_dir_all(root).unwrap();
     }
