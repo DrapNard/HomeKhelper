@@ -1305,6 +1305,8 @@ mod tests {
         .unwrap();
 
         assemble_generation_from(&daemon, &web, &output, &[source_manifest]).unwrap();
+        build(&output, &key()).unwrap();
+        verify_generation(&output, &key().verifying_key()).unwrap();
         assert_eq!(
             fs::read(output.join("plugins/payloads/example.wasm.wasm")).unwrap(),
             b"\0asm\x01\0\0\0"
