@@ -561,6 +561,11 @@ mod tests {
             .unwrap();
         assert_eq!(core.plugins.list().len(), 1);
         assert_eq!(core.plugins.list()[0].id, "example.wasm");
+        let plugin = core.plugins.get("example.wasm").unwrap();
+        assert_eq!(
+            plugin.invoke("run", serde_json::Value::Null).await.unwrap(),
+            serde_json::json!({"status":"completed"})
+        );
         core.plugins.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }
