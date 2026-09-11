@@ -404,6 +404,8 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    #[cfg(target_os = "linux")]
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn hex(bytes: &[u8]) -> String {
@@ -566,6 +568,141 @@ mod tests {
             plugin.invoke("run", serde_json::Value::Null).await.unwrap(),
             serde_json::json!({"status":"completed"})
         );
+        core.plugins.shutdown().await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn daemon_registers_a_signed_native_c_abi_plugin() {
+        let root = temporary_root();
+        let id = uuid::Uuid::new_v4();
+        let directory = root.join(id.to_string());
+        let plugin_directory = directory.join("plugins");
+        let payload_directory = plugin_directory.join("payloads");
+        fs::create_dir_all(&payload_directory).unwrap();
+        let source_path = payload_directory.join("native.c");
+        let payload_path = payload_directory.join("example.native.so");
+        fs::write(
+            &source_path,
+            r#"
+                #include <stddef.h>
+                #include <stdint.h>
+
+                typedef struct { const uint8_t *ptr; size_t len; } AbiString;
+                typedef int32_t (*LifecycleFn)(void);
+                typedef struct { LifecycleFn init; LifecycleFn start; LifecycleFn stop; } Lifecycle;
+                typedef struct {
+                    uint32_t abi_version;
+                    uint32_t struct_size;
+                    AbiString id;
+                    AbiString name;
+                    AbiString version;
+                    Lifecycle lifecycle;
+                } Descriptor;
+
+                static int32_t init(void) { return 0; }
+                static int32_t start(void) { return 0; }
+                static int32_t stop(void) { return 0; }
+                static const uint8_t id[] = "example.native";
+                static const uint8_t name[] = "Example Native";
+                static const uint8_t version[] = "1.0.0";
+                static Descriptor descriptor = {
+                    1, sizeof(Descriptor),
+                    { id, sizeof(id) - 1 },
+                    { name, sizeof(name) - 1 },
+                    { version, sizeof(version) - 1 },
+                    { init, start, stop }
+                };
+
+                __attribute__((visibility("default")))
+                const Descriptor *homekhelper_plugin_descriptor_v1(void) {
+                    return &descriptor;
+                }
+            "#,
+        )
+        .unwrap();
+        let compiler = Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&payload_path)
+            .arg(&source_path)
+            .output()
+            .unwrap();
+        assert!(
+            compiler.status.success(),
+            "compile native plugin fixture: {}",
+            String::from_utf8_lossy(&compiler.stderr)
+        );
+        fs::remove_file(source_path).unwrap();
+        let plugin_manifest_path = plugin_directory.join("example.native.json");
+        fs::write(
+            &plugin_manifest_path,
+            serde_json::json!({
+                "format_version": 1,
+                "id": "example.native",
+                "name": "Example Native",
+                "version": "1.0.0",
+                "kind": "native",
+                "payload": "plugins/payloads/example.native.so",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[14; 32]);
+        let public_key = signing_key.verifying_key().to_bytes();
+        let mut payload_sha256 = BTreeMap::new();
+        for relative in [
+            "plugins/example.native.json",
+            "plugins/payloads/example.native.so",
+        ] {
+            payload_sha256.insert(
+                relative.to_owned(),
+                format!(
+                    "{:x}",
+                    sha2::Sha256::digest(fs::read(directory.join(relative)).unwrap())
+                ),
+            );
+        }
+        let unsigned = UnsignedGenerationManifest {
+            id,
+            format_version: 2,
+            homekhelper_version: "test".to_owned(),
+            target_os: std::env::consts::OS.to_owned(),
+            target_arch: std::env::consts::ARCH.to_owned(),
+            source_digest: "test".to_owned(),
+            payload_sha256,
+            signing_public_key: hex(&public_key),
+        };
+        let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
+        let manifest = serde_json::json!({
+            "id": unsigned.id,
+            "format_version": unsigned.format_version,
+            "homekhelper_version": unsigned.homekhelper_version,
+            "target_os": unsigned.target_os,
+            "target_arch": unsigned.target_arch,
+            "source_digest": unsigned.source_digest,
+            "payload_sha256": unsigned.payload_sha256,
+            "signing_public_key": unsigned.signing_public_key,
+            "signature": hex(&signature.to_bytes()),
+        });
+        fs::write(
+            directory.join("generation.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("current"), id.to_string()).unwrap();
+        fs::write(root.join("trusted-generation-public-key"), hex(&public_key)).unwrap();
+
+        let generation = verified_current_generation(&root).unwrap().unwrap();
+        let core = Arc::new(Core::new(
+            StateStore::open(root.join("homekhelper.db")).unwrap(),
+        ));
+        register_generation_plugins(&core, &generation)
+            .await
+            .unwrap();
+        assert_eq!(core.plugins.list().len(), 1);
+        assert_eq!(core.plugins.list()[0].id, "example.native");
         core.plugins.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }
