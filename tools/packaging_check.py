@@ -6,6 +6,7 @@ from __future__ import annotations
 import configparser
 from pathlib import Path
 import plistlib
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,12 +166,31 @@ def check_launchd() -> None:
         raise RuntimeError("launchd unit must not enable development bootstrap authentication")
 
 
+def check_shell_syntax() -> None:
+    """Keep checked-in operational scripts parseable before they reach a host."""
+    scripts = sorted((ROOT / "packaging").glob("*.sh")) + sorted(
+        (ROOT / "tools").glob("*.sh")
+    )
+    if not scripts:
+        raise RuntimeError("expected checked-in operational shell scripts")
+    for script in scripts:
+        result = subprocess.run(
+            ["bash", "-n", str(script)], capture_output=True, text=True, check=False
+        )
+        if result.returncode:
+            raise RuntimeError(
+                f"shell syntax validation failed for {script.relative_to(ROOT)}: "
+                f"{result.stderr.strip()}"
+            )
+
+
 def main() -> None:
     check_systemd()
     check_privileged_systemd()
     check_webdav_systemd()
     check_debian_installer()
     check_launchd()
+    check_shell_syntax()
     print("packaging templates passed security checks")
 
 
