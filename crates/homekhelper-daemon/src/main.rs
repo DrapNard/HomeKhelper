@@ -62,6 +62,7 @@ enum ExternalPluginKind {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExternalPluginManifest {
+    format_version: u32,
     id: String,
     name: String,
     version: String,
@@ -215,7 +216,8 @@ async fn register_generation_plugins(
     for manifest_path in plugin_manifests {
         let manifest: ExternalPluginManifest =
             serde_json::from_slice(&fs::read(generation.directory.join(&manifest_path))?)?;
-        if manifest.id.is_empty()
+        if manifest.format_version != 1
+            || manifest.id.is_empty()
             || manifest.id.len() > 128
             || !manifest
                 .id
@@ -496,6 +498,7 @@ mod tests {
         fs::write(
             &plugin_manifest_path,
             serde_json::json!({
+                "format_version": 1,
                 "id": "example.wasm",
                 "name": "Example WASM",
                 "version": "1.0.0",

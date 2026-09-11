@@ -125,6 +125,7 @@ enum ExternalPluginKind {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ExternalPluginSource {
+    format_version: u32,
     id: String,
     name: String,
     version: String,
@@ -850,9 +851,8 @@ fn harden_generation_payload(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Assemble the minimum coherent payload needed by the current daemon. Additional compile-time,
-/// native, and WASM payloads will be added here as their installation lifecycle becomes real; a
-/// signed manifest must never represent an arbitrary caller-prepared directory by accident.
+/// Assemble the daemon, web shell, and explicitly declared external plugin payloads. A signed
+/// generation must never represent an arbitrary caller-prepared directory by accident.
 fn assemble_generation(output: &Path, plugins: &[PathBuf]) -> Result<()> {
     assemble_generation_from(
         Path::new("target/release/homekhelperd"),
@@ -895,6 +895,9 @@ fn assemble_generation_from(
     let mut ids = std::collections::BTreeSet::new();
     for source_path in plugins {
         let source: ExternalPluginSource = serde_json::from_slice(&fs::read(source_path)?)?;
+        if source.format_version != 1 {
+            bail!("unsupported external plugin manifest format")
+        }
         validate_plugin_id(&source.id)?;
         if !ids.insert(source.id.clone()) {
             bail!("external plugin {} was provided more than once", source.id)
@@ -1286,6 +1289,7 @@ mod tests {
         fs::write(
             &source_manifest,
             serde_json::to_vec(&ExternalPluginSource {
+                format_version: 1,
                 id: "example.wasm".into(),
                 name: "Example WASM".into(),
                 version: "1.0.0".into(),

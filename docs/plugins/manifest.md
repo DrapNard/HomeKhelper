@@ -47,7 +47,33 @@ system = [
 ]
 ```
 
-The exact schema will be versioned before implementation.
+## Generation extension source manifest
+
+`corec build --plugin plugin.json` currently accepts a deliberately small JSON source manifest.
+`corec` copies only this manifest's explicitly selected regular-file payload into the generation,
+rewrites `payload` to its generation-relative location, and signs both files. The daemon refuses
+an extension unless its manifest and payload appear in that signed payload map.
+
+```json
+{
+  "format_version": 1,
+  "id": "example.notify",
+  "name": "Example notifier",
+  "version": "1.0.0",
+  "kind": "wasm",
+  "payload": "example.wasm",
+  "export": "run",
+  "capabilities": ["notifications"],
+  "fuel": 1000000,
+  "max_memory_bytes": 16777216
+}
+```
+
+For `native`, `export`, `capabilities`, `fuel`, and `max_memory_bytes` are forbidden. Native
+payloads additionally require the stable HomeKhelper C ABI descriptor and must match the signed
+manifest's id, name, and version. For `wasm`, `export` is required; only the explicit
+`plugin.state` and `notifications` capability names are accepted. No WASI, raw filesystem,
+network, process, or secret capability is available.
 
 ## Package contents
 
