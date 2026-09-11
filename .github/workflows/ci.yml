@@ -20,6 +20,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --workspace
+      - if: matrix.os == 'ubuntu-latest'
+        run: python3 tools/api_e2e.py
 
   web:
     runs-on: ubuntu-latest
@@ -28,6 +30,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: npm ci
+      - run: npm exec prettier -- --check "web/**/*.{js,css,html}"
       - run: node --check web/app.js
 
   performance:
