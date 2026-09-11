@@ -2122,6 +2122,86 @@ mod tests {
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::JwkSet};
     use std::{collections::HashMap, sync::Mutex};
 
+    #[derive(Default)]
+    struct TestExternalPlugins {
+        changes: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait]
+    impl ExternalPluginController for TestExternalPlugins {
+        fn list(&self) -> anyhow::Result<Vec<ExternalPluginStatus>> {
+            Ok(vec![ExternalPluginStatus {
+                id: "example.wasm".into(),
+                name: "Example WASM".into(),
+                version: "1.0.0".into(),
+                kind: "wasm".into(),
+                enabled: true,
+                loaded: true,
+            }])
+        }
+
+        fn contains(&self, id: &str) -> bool {
+            id == "example.wasm"
+        }
+
+        async fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()> {
+            self.changes
+                .lock()
+                .expect("test external plugin lock poisoned")
+                .push((id.into(), enabled));
+            Ok(())
+        }
+    }
+
+    fn administrator_headers(core: &Core) -> HeaderMap {
+        let administrator = core
+            .auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let token = core.auth.issue_api_token(administrator.id).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn external_plugin_lifecycle_requires_an_existing_admin_managed_extension() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let headers = administrator_headers(&core);
+        let controller = Arc::new(TestExternalPlugins::default());
+        let state = ApiState::new(Arc::clone(&core), false, false)
+            .with_external_plugins(controller.clone());
+
+        let changed = set_external_plugin_enabled(
+            State(state.clone()),
+            headers.clone(),
+            Path("example.wasm".into()),
+            Json(ExternalPluginEnabledRequest { enabled: false }),
+        )
+        .await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_eq!(
+            controller
+                .changes
+                .lock()
+                .expect("test external plugin lock poisoned")
+                .as_slice(),
+            &[("example.wasm".into(), false)]
+        );
+
+        let unknown = set_external_plugin_enabled(
+            State(state),
+            headers,
+            Path("unknown.wasm".into()),
+            Json(ExternalPluginEnabledRequest { enabled: true }),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn health_requires_a_ready_state_store() {
         let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
