@@ -32,6 +32,8 @@ readonly container_name="homekhelper-keycloak-e2e-$$"
 readonly port_offset=$(( $$ % 10000 ))
 readonly issuer_port=$(( 20000 + port_offset ))
 readonly daemon_port=$(( 30000 + port_offset ))
+# Pinned after a successful VM integration run. Do not replace with a moving image tag.
+readonly keycloak_image='quay.io/keycloak/keycloak@sha256:bbb299c7e58a2c61c683dc3439da3e2698e005ca88ba6fd249629311d70250ab'
 
 cleanup() {
   if [[ -f $app_root/daemon.pid ]]; then
@@ -83,7 +85,7 @@ docker run -d --name "$container_name" --restart=no -p "127.0.0.1:${issuer_port}
   -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD="$keycloak_admin_password" \
   -v "$test_root/keycloak.crt:/opt/keycloak/conf/tls.crt:ro" \
   -v "$test_root/keycloak.key:/opt/keycloak/conf/tls.key:ro" \
-  quay.io/keycloak/keycloak:26.4.1 start-dev \
+  "$keycloak_image" start-dev \
   --https-certificate-file=/opt/keycloak/conf/tls.crt \
   --https-certificate-key-file=/opt/keycloak/conf/tls.key \
   --hostname="https://localhost:${issuer_port}" >/dev/null
