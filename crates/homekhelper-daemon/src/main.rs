@@ -207,11 +207,15 @@ fn generation_plugin_manifest_paths(generation: &VerifiedGeneration) -> Vec<Stri
 }
 
 fn external_plugin_is_enabled(core: &Core, id: &str) -> Result<bool> {
-    Ok(core
+    match core
         .state
         .get(EXTERNAL_PLUGIN_STATE_NAMESPACE, id)?
         .as_deref()
-        != Some("disabled"))
+    {
+        None | Some("enabled") => Ok(true),
+        Some("disabled") => Ok(false),
+        Some(_) => anyhow::bail!("external plugin enabled state is invalid"),
+    }
 }
 
 fn validate_external_plugin_metadata(manifest: &ExternalPluginManifest) -> Result<()> {
@@ -757,6 +761,14 @@ mod tests {
         controller.set_enabled("example.wasm", true).await.unwrap();
         assert!(core.plugins.get("example.wasm").is_some());
         assert!(controller.list().unwrap()[0].loaded);
+        core.state
+            .put(
+                EXTERNAL_PLUGIN_STATE_NAMESPACE,
+                "example.wasm",
+                "unexpected",
+            )
+            .unwrap();
+        assert!(controller.list().is_err());
         core.plugins.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }
