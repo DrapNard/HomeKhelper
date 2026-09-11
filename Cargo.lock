@@ -1203,8 +1203,11 @@ dependencies = [
  "homekhelper-module-system",
  "homekhelper-module-tailnet-policy",
  "homekhelper-oidc",
+ "homekhelper-plugin-api",
+ "homekhelper-plugin-runtime",
  "homekhelper-secrets",
  "homekhelper-state",
+ "homekhelper-wasm-runtime",
  "homekhelper-webauthn",
  "serde",
  "serde_json",
@@ -1213,6 +1216,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wat",
 ]
 
 [[package]]

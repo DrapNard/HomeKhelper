@@ -34,6 +34,10 @@ enum Command {
         /// A 32-byte raw or 64-character hexadecimal Ed25519 private key.
         #[arg(long)]
         signing_key: PathBuf,
+        /// A declarative external-plugin source manifest. Each manifest and its selected payload
+        /// are copied into, and therefore authenticated by, the resulting generation.
+        #[arg(long = "plugin")]
+        plugins: Vec<PathBuf>,
     },
     Inspect {
         generation: PathBuf,
@@ -109,6 +113,63 @@ struct GenerationManifest {
     #[serde(flatten)]
     unsigned: UnsignedGenerationManifest,
     signature: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ExternalPluginKind {
+    Native,
+    Wasm,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ExternalPluginSource {
+    id: String,
+    name: String,
+    version: String,
+    kind: ExternalPluginKind,
+    /// Relative to this source manifest, never an arbitrary generation directory path.
+    payload: PathBuf,
+    #[serde(default)]
+    export: Option<String>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    fuel: Option<u64>,
+    #[serde(default)]
+    max_memory_bytes: Option<usize>,
+}
+
+fn validate_plugin_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("external plugin id is not portable")
+    }
+    Ok(())
+}
+
+fn safe_plugin_payload(source_manifest: &Path, relative: &Path) -> Result<PathBuf> {
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
+        bail!("external plugin payload must be a relative non-traversing path")
+    }
+    let path = source_manifest
+        .parent()
+        .context("external plugin manifest has no parent")?
+        .join(relative);
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        bail!("external plugin payload must be a regular file")
+    }
+    Ok(path)
 }
 
 fn source_digest() -> Result<String> {
@@ -792,15 +853,21 @@ fn harden_generation_payload(path: &Path) -> Result<()> {
 /// Assemble the minimum coherent payload needed by the current daemon. Additional compile-time,
 /// native, and WASM payloads will be added here as their installation lifecycle becomes real; a
 /// signed manifest must never represent an arbitrary caller-prepared directory by accident.
-fn assemble_generation(output: &Path) -> Result<()> {
+fn assemble_generation(output: &Path, plugins: &[PathBuf]) -> Result<()> {
     assemble_generation_from(
         Path::new("target/release/homekhelperd"),
         Path::new("web"),
         output,
+        plugins,
     )
 }
 
-fn assemble_generation_from(daemon: &Path, web_assets: &Path, output: &Path) -> Result<()> {
+fn assemble_generation_from(
+    daemon: &Path,
+    web_assets: &Path,
+    output: &Path,
+    plugins: &[PathBuf],
+) -> Result<()> {
     if output.exists() && fs::read_dir(output)?.next().transpose()?.is_some() {
         bail!(
             "generation output {} must be empty to prevent stale payloads",
@@ -821,7 +888,64 @@ fn assemble_generation_from(daemon: &Path, web_assets: &Path, output: &Path) -> 
     let bin = output.join("bin");
     fs::create_dir(&bin)?;
     fs::copy(daemon, bin.join("homekhelperd"))?;
-    copy_dir(web_assets, &output.join("web"))
+    copy_dir(web_assets, &output.join("web"))?;
+
+    let plugin_dir = output.join("plugins");
+    let payload_dir = plugin_dir.join("payloads");
+    let mut ids = std::collections::BTreeSet::new();
+    for source_path in plugins {
+        let source: ExternalPluginSource = serde_json::from_slice(&fs::read(source_path)?)?;
+        validate_plugin_id(&source.id)?;
+        if !ids.insert(source.id.clone()) {
+            bail!("external plugin {} was provided more than once", source.id)
+        }
+        if source.name.is_empty()
+            || source.name.len() > 128
+            || source.version.is_empty()
+            || source.version.len() > 64
+        {
+            bail!("external plugin name or version is invalid")
+        }
+        match source.kind {
+            ExternalPluginKind::Native => {
+                if source.export.is_some()
+                    || !source.capabilities.is_empty()
+                    || source.fuel.is_some()
+                    || source.max_memory_bytes.is_some()
+                {
+                    bail!("native plugin manifests cannot declare WASM fields")
+                }
+            }
+            ExternalPluginKind::Wasm => {
+                let export = source.export.as_deref().unwrap_or_default();
+                if export.is_empty() || export.len() > 128 {
+                    bail!("WASM plugin manifest requires a bounded export name")
+                }
+                if source.fuel == Some(0) || source.max_memory_bytes == Some(0) {
+                    bail!("WASM plugin limits must be positive")
+                }
+            }
+        }
+        let payload = safe_plugin_payload(source_path, &source.payload)?;
+        fs::create_dir_all(&payload_dir)?;
+        let extension = payload
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .filter(|extension| !extension.is_empty())
+            .unwrap_or("bin");
+        let payload_name = format!("{}.{}", source.id, extension);
+        let bundled_payload = payload_dir.join(&payload_name);
+        fs::copy(payload, &bundled_payload)?;
+        let bundled = ExternalPluginSource {
+            payload: PathBuf::from(format!("plugins/payloads/{payload_name}")),
+            ..source
+        };
+        write_atomic(
+            &plugin_dir.join(format!("{}.json", bundled.id)),
+            &serde_json::to_vec_pretty(&bundled)?,
+        )?;
+    }
+    Ok(())
 }
 
 fn install_generation(root: &Path, generation: &Path, trusted: &VerifyingKey) -> Result<Uuid> {
@@ -888,8 +1012,9 @@ fn main() -> Result<()> {
         Command::Build {
             output,
             signing_key: key_path,
+            plugins,
         } => {
-            assemble_generation(&output)?;
+            assemble_generation(&output, &plugins)?;
             let id = build(&output, &signing_key(&key_path)?)?;
             println!("created signed generation {id}")
         }
@@ -1131,7 +1256,7 @@ mod tests {
         fs::create_dir_all(web.join("nested")).unwrap();
         fs::write(web.join("app.js"), b"web app").unwrap();
         fs::write(web.join("nested/style.css"), b"web css").unwrap();
-        assemble_generation_from(&daemon, &web, &output).unwrap();
+        assemble_generation_from(&daemon, &web, &output, &[]).unwrap();
         assert_eq!(
             fs::read(output.join("bin/homekhelperd")).unwrap(),
             b"daemon"
@@ -1141,7 +1266,52 @@ mod tests {
             fs::read(output.join("web/nested/style.css")).unwrap(),
             b"web css"
         );
-        assert!(assemble_generation_from(&daemon, &web, &output).is_err());
+        assert!(assemble_generation_from(&daemon, &web, &output, &[]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn assembly_bundles_only_declared_regular_wasm_plugin_payloads() {
+        let root = temp_dir("wasm-plugin-assembly");
+        let daemon = root.join("daemon-source");
+        let web = root.join("web-source");
+        let output = root.join("output");
+        let plugin_source = root.join("plugin-source");
+        fs::create_dir_all(&web).unwrap();
+        fs::create_dir_all(&plugin_source).unwrap();
+        fs::write(&daemon, b"daemon").unwrap();
+        fs::write(web.join("app.js"), b"web app").unwrap();
+        fs::write(plugin_source.join("example.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let source_manifest = plugin_source.join("example.json");
+        fs::write(
+            &source_manifest,
+            serde_json::to_vec(&ExternalPluginSource {
+                id: "example.wasm".into(),
+                name: "Example WASM".into(),
+                version: "1.0.0".into(),
+                kind: ExternalPluginKind::Wasm,
+                payload: PathBuf::from("example.wasm"),
+                export: Some("run".into()),
+                capabilities: vec![],
+                fuel: Some(123),
+                max_memory_bytes: Some(65_536),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        assemble_generation_from(&daemon, &web, &output, &[source_manifest]).unwrap();
+        assert_eq!(
+            fs::read(output.join("plugins/payloads/example.wasm.wasm")).unwrap(),
+            b"\0asm\x01\0\0\0"
+        );
+        let bundled: ExternalPluginSource =
+            serde_json::from_slice(&fs::read(output.join("plugins/example.wasm.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            bundled.payload,
+            PathBuf::from("plugins/payloads/example.wasm.wasm")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
