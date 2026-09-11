@@ -17,7 +17,9 @@ use homekhelper_plugin_api::Plugin;
 use homekhelper_plugin_runtime::{NativePluginLoader, TrustedDigestVerifier};
 use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
-use homekhelper_wasm_runtime::{WasmCapabilities, WasmCapability, WasmLimits, WasmPlugin};
+use homekhelper_wasm_runtime::{
+    WasmCapabilities, WasmCapability, WasmLimits, WasmPlugin, WasmRuntime,
+};
 use homekhelper_webauthn::PasskeyService;
 use sha2::Digest;
 use std::{
@@ -211,6 +213,67 @@ fn external_plugin_is_enabled(core: &Core, id: &str) -> Result<bool> {
         != Some("disabled"))
 }
 
+fn validate_external_plugin_metadata(manifest: &ExternalPluginManifest) -> Result<()> {
+    if manifest.format_version != 1
+        || manifest.id.is_empty()
+        || manifest.id.len() > 128
+        || !manifest
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || manifest.name.is_empty()
+        || manifest.name.len() > 128
+        || manifest.version.is_empty()
+        || manifest.version.len() > 64
+    {
+        anyhow::bail!("external plugin manifest metadata is invalid")
+    }
+    Ok(())
+}
+
+fn validate_generation_plugin_manifest(
+    generation: &VerifiedGeneration,
+    manifest: &ExternalPluginManifest,
+) -> Result<()> {
+    validate_external_plugin_metadata(manifest)?;
+    validate_external_plugin_path(&manifest.payload)?;
+    if !generation
+        .manifest
+        .unsigned
+        .payload_sha256
+        .contains_key(manifest.payload.to_string_lossy().as_ref())
+    {
+        anyhow::bail!("external plugin payload is not signed by its generation")
+    }
+    match manifest.kind {
+        ExternalPluginKind::Native => {
+            if manifest.export.is_some()
+                || !manifest.capabilities.is_empty()
+                || manifest.fuel.is_some()
+                || manifest.max_memory_bytes.is_some()
+            {
+                anyhow::bail!("native plugin manifest contains WASM-only fields")
+            }
+        }
+        ExternalPluginKind::Wasm => {
+            let export = manifest.export.as_deref().unwrap_or_default();
+            if export.is_empty() || export.len() > 128 {
+                anyhow::bail!("WASM plugin has no valid export")
+            }
+            let mut limits = WasmLimits::default();
+            if let Some(fuel) = manifest.fuel {
+                limits.fuel = fuel;
+            }
+            if let Some(memory) = manifest.max_memory_bytes {
+                limits.max_memory_bytes = memory;
+            }
+            wasm_capabilities(&manifest.capabilities)?;
+            WasmRuntime::new(limits)?;
+        }
+    }
+    Ok(())
+}
+
 async fn register_generation_plugin(
     core: &Arc<Core>,
     generation: &VerifiedGeneration,
@@ -231,40 +294,11 @@ async fn register_generation_plugin(
         .collect::<Result<BTreeMap<_, _>>>()?;
     let manifest: ExternalPluginManifest =
         serde_json::from_slice(&fs::read(generation.directory.join(manifest_path))?)?;
-    if manifest.format_version != 1
-        || manifest.id.is_empty()
-        || manifest.id.len() > 128
-        || !manifest
-            .id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        || manifest.name.is_empty()
-        || manifest.name.len() > 128
-        || manifest.version.is_empty()
-        || manifest.version.len() > 64
-    {
-        anyhow::bail!("external plugin manifest metadata is invalid")
-    }
-    validate_external_plugin_path(&manifest.payload)?;
+    validate_generation_plugin_manifest(generation, &manifest)?;
     let payload = generation.directory.join(&manifest.payload);
-    if !generation
-        .manifest
-        .unsigned
-        .payload_sha256
-        .contains_key(manifest.payload.to_string_lossy().as_ref())
-    {
-        anyhow::bail!("external plugin payload is not signed by its generation")
-    }
     let id = manifest.id.clone();
     match manifest.kind {
         ExternalPluginKind::Native => {
-            if manifest.export.is_some()
-                || !manifest.capabilities.is_empty()
-                || manifest.fuel.is_some()
-                || manifest.max_memory_bytes.is_some()
-            {
-                anyhow::bail!("native plugin manifest contains WASM-only fields")
-            }
             let plugin =
                 NativePluginLoader::load(payload, &TrustedDigestVerifier::new(digests.clone()))?;
             if plugin.metadata().id != manifest.id
@@ -306,6 +340,7 @@ async fn register_generation_plugins(
     for manifest_path in generation_plugin_manifest_paths(generation) {
         let manifest: ExternalPluginManifest =
             serde_json::from_slice(&fs::read(generation.directory.join(&manifest_path))?)?;
+        validate_generation_plugin_manifest(generation, &manifest)?;
         if external_plugin_is_enabled(core, &manifest.id)? {
             register_generation_plugin(core, generation, &manifest_path).await?;
         }
@@ -325,6 +360,7 @@ impl GenerationPluginController {
         for path in generation_plugin_manifest_paths(&generation) {
             let manifest: ExternalPluginManifest =
                 serde_json::from_slice(&fs::read(generation.directory.join(&path))?)?;
+            validate_generation_plugin_manifest(&generation, &manifest)?;
             if manifests.insert(manifest.id.clone(), path).is_some() {
                 anyhow::bail!(
                     "generation declares duplicate external plugin {}",
