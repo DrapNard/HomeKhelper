@@ -27,6 +27,7 @@ use std::{
 /// is exposed through HTTP.
 #[async_trait]
 pub trait ExternalPluginController: Send + Sync {
+    fn contains(&self, id: &str) -> bool;
     async fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()>;
 }
 
@@ -1812,17 +1813,13 @@ async fn set_external_plugin_enabled(
         return ApiErrorResponse::new(StatusCode::NOT_FOUND, "external plugin not found")
             .into_response();
     };
+    if !controller.contains(&plugin_id) {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "external plugin not found")
+            .into_response();
+    }
     match controller.set_enabled(&plugin_id, request.enabled).await {
         Ok(()) => {
             Json(serde_json::json!({"id": plugin_id, "enabled": request.enabled})).into_response()
-        }
-        Err(error)
-            if error
-                .to_string()
-                .contains("not an external generation plugin") =>
-        {
-            ApiErrorResponse::new(StatusCode::NOT_FOUND, "external plugin not found")
-                .into_response()
         }
         Err(error) => {
             tracing::warn!(plugin = %plugin_id, enabled = request.enabled, error = %error, "external plugin lifecycle request failed");

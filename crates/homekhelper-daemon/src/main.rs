@@ -378,6 +378,10 @@ impl GenerationPluginController {
 
 #[async_trait::async_trait]
 impl ExternalPluginController for GenerationPluginController {
+    fn contains(&self, id: &str) -> bool {
+        self.manifests.contains_key(id)
+    }
+
     async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         let manifest_path = self
             .manifests
