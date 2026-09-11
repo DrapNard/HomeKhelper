@@ -580,18 +580,18 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     #[cfg(target_os = "linux")]
     use std::process::Command;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     fn temporary_root() -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("homekhelper-daemon-generation-{nonce}"))
+        // Tests run concurrently. A clock value can collide across worker threads, which lets
+        // one test remove another test's generation fixture while it is being assembled.
+        std::env::temp_dir().join(format!(
+            "homekhelper-daemon-generation-{}",
+            uuid::Uuid::new_v4()
+        ))
     }
 
     #[cfg(unix)]
