@@ -30,6 +30,9 @@ readonly container_name="homekhelper-kanidm-e2e-$$"
 readonly volume_name="homekhelper-kanidm-e2e-data-$$"
 readonly issuer_port=$(( 20000 + ($$ % 10000) ))
 readonly daemon_port=$(( 30000 + ($$ % 10000) ))
+# Deliberately pinned after a successful integration run; never make this test depend on `latest`.
+readonly kanidm_server_image='docker.io/kanidm/server@sha256:e45f00bd354c1fc1c06a4be484b4e87b094c431e78280f1d19e911815e63efb5'
+readonly kanidm_tools_image='docker.io/kanidm/tools@sha256:144783fc589ac9611f6149f54f95d0d9472c1bf6078e7ed5781be441bcca7d24'
 
 cleanup() {
   [[ -f $app_root/daemon.pid ]] && kill "$(cat "$app_root/daemon.pid")" 2>/dev/null || true
@@ -66,9 +69,9 @@ tls_key = "/data/key.pem"
 EOF
 docker volume create "$volume_name" >/dev/null
 docker create --name "$container_name" --restart=no -p "127.0.0.1:${issuer_port}:8443" \
-  -v "$volume_name:/data" docker.io/kanidm/server:latest >/dev/null
+  -v "$volume_name:/data" "$kanidm_server_image" >/dev/null
 docker cp "$test_root/server.toml" "$container_name:/data/server.toml"
-docker run --rm -v "$volume_name:/data" docker.io/kanidm/server:latest \
+docker run --rm -v "$volume_name:/data" "$kanidm_server_image" \
   kanidmd cert-generate >/dev/null
 docker start "$container_name" >/dev/null
 for _ in $(seq 1 45); do
@@ -85,6 +88,7 @@ test -n "$admin_password"
 export HOMEKHELPER_KANIDM_TEST_ROOT="$test_root"
 export HOMEKHELPER_KANIDM_ADMIN_PASSWORD="$admin_password"
 export HOMEKHELPER_KANIDM_ISSUER_PORT="$issuer_port"
+export HOMEKHELPER_KANIDM_TOOLS_IMAGE="$kanidm_tools_image"
 python3 - <<'PY'
 import os
 import pty
@@ -96,7 +100,7 @@ args = [
     "docker", "run", "--rm", "-it", "--network", "host",
     "-v", f"{root}/kanidm-config:/root/.config/kanidm",
     "-v", f"{root}/kanidm-cache:/root/.cache",
-    "docker.io/kanidm/tools:latest", "kanidm", "login",
+    os.environ["HOMEKHELPER_KANIDM_TOOLS_IMAGE"], "kanidm", "login",
     "-H", f"https://localhost:{os.environ['HOMEKHELPER_KANIDM_ISSUER_PORT']}",
     "-D", "idm_admin", "--accept-invalid-certs",
 ]
@@ -131,11 +135,12 @@ if status or not sent:
 PY
 unset HOMEKHELPER_KANIDM_ADMIN_PASSWORD
 unset HOMEKHELPER_KANIDM_ISSUER_PORT
+unset HOMEKHELPER_KANIDM_TOOLS_IMAGE
 
 cli=(docker run --rm --network host \
   -v "$test_root/kanidm-config:/root/.config/kanidm" \
   -v "$test_root/kanidm-cache:/root/.cache" \
-  docker.io/kanidm/tools:latest kanidm)
+  "$kanidm_tools_image" kanidm)
 "${cli[@]}" group create homekhelper_users -H "https://localhost:${issuer_port}" --accept-invalid-certs >/dev/null 2>&1
 "${cli[@]}" group add-members homekhelper_users idm_admin -H "https://localhost:${issuer_port}" --accept-invalid-certs >/dev/null 2>&1
 "${cli[@]}" system oauth2 create homekhelper 'HomeKhelper Test' "http://127.0.0.1:${daemon_port}" \
