@@ -1316,6 +1316,33 @@ mod tests {
             bundled.payload,
             PathBuf::from("plugins/payloads/example.wasm.wasm")
         );
+        let escaping_manifest = plugin_source.join("escaping.json");
+        fs::write(
+            &escaping_manifest,
+            serde_json::to_vec(&ExternalPluginSource {
+                format_version: 1,
+                id: "escaping.wasm".into(),
+                name: "Escaping WASM".into(),
+                version: "1.0.0".into(),
+                kind: ExternalPluginKind::Wasm,
+                payload: PathBuf::from("../daemon-source"),
+                export: Some("run".into()),
+                capabilities: vec![],
+                fuel: None,
+                max_memory_bytes: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            assemble_generation_from(
+                &daemon,
+                &web,
+                &root.join("escaping-output"),
+                &[escaping_manifest],
+            )
+            .is_err()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
