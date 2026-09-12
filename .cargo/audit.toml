@@ -1,0 +1,16 @@
+# RustSec exceptions are intentionally narrow and must be revisited whenever their direct
+# dependency changes. Vulnerabilities with an available compatible fix are never ignored.
+[advisories]
+ignore = [
+  # `jsonwebtoken` reaches rsa only to verify OIDC signatures against a public JWK. HomeKhelper
+  # never loads or performs an operation with an RSA private key, which is the material exposed
+  # by the Marvin timing attack. No upstream fix exists; retain RSA support for standard IdPs.
+  "RUSTSEC-2023-0071",
+  # `paste` is a compile-time proc macro transitively required by the pinned Wasmi runtime. It
+  # has no reported vulnerability and no compatible Wasmi replacement currently removes it.
+  "RUSTSEC-2024-0436",
+]
+
+[output]
+deny = ["warnings"]
+quiet = false
