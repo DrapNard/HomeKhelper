@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::any,
@@ -12,7 +12,7 @@ use homekhelper_core::Core;
 use homekhelper_state::StateStore;
 use homekhelper_webdav::{
     WebdavAuthorizer, WebdavConfiguration, WebdavCredentials, WebdavOperation, WebdavShare,
-    resolve_share_path,
+    resolve_share_path, source_is_allowed,
 };
 use std::{
     net::SocketAddr,
@@ -67,13 +67,18 @@ async fn main() -> Result<()> {
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
 async fn dav_share_root_request(
     State(state): State<ServerState>,
     Path(share_id): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
@@ -81,6 +86,7 @@ async fn dav_share_root_request(
     dav_request(
         State(state),
         Path((share_id, String::new())),
+        ConnectInfo(peer),
         method,
         headers,
         body,
@@ -91,6 +97,7 @@ async fn dav_share_root_request(
 async fn dav_request(
     State(state): State<ServerState>,
     Path((share_id, path)): Path<(String, String)>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
@@ -98,6 +105,9 @@ async fn dav_request(
     let Some(share) = state.configuration.share(&share_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !source_is_allowed(share, peer.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let operation = match method.as_str() {
         "OPTIONS" | "GET" | "HEAD" | "PROPFIND" => WebdavOperation::Read,
         "PUT" | "DELETE" | "MKCOL" => WebdavOperation::Write,
@@ -351,6 +361,7 @@ mod tests {
                         name: "Family".into(),
                         root,
                         read_only: false,
+                        allowed_clients: vec![],
                     }],
                 },
                 authorizer: WebdavAuthorizer::new(core),
@@ -381,6 +392,7 @@ mod tests {
         let denied = dav_request(
             State(state.clone()),
             Path(("family".into(), "denied.txt".into())),
+            ConnectInfo("127.0.0.1:40000".parse().unwrap()),
             Method::PUT,
             browser_headers(&session, false),
             Bytes::from_static(b"no"),
@@ -393,6 +405,7 @@ mod tests {
             State(state.clone()),
             // Axum gives wildcard route captures their routing slash.
             Path(("family".into(), "/allowed.txt".into())),
+            ConnectInfo("127.0.0.1:40000".parse().unwrap()),
             Method::PUT,
             browser_headers(&session, true),
             Bytes::from_static(b"HomeKhelper WebDAV"),
@@ -407,6 +420,7 @@ mod tests {
         let read = dav_request(
             State(state.clone()),
             Path(("family".into(), "allowed.txt".into())),
+            ConnectInfo("127.0.0.1:40000".parse().unwrap()),
             Method::GET,
             browser_headers(&session, false),
             Bytes::new(),
@@ -417,12 +431,31 @@ mod tests {
         let listed = dav_request(
             State(state),
             Path(("family".into(), "/".into())),
+            ConnectInfo("127.0.0.1:40000".parse().unwrap()),
             Method::from_bytes(b"PROPFIND").unwrap(),
             browser_headers(&session, false),
             Bytes::new(),
         )
         .await;
         assert_eq!(listed.status(), StatusCode::MULTI_STATUS);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_request_rejects_a_peer_outside_the_share_allowlist() {
+        let root = temporary_directory("network-allowlist");
+        let (mut state, session) = state(root.clone());
+        state.configuration.shares[0].allowed_clients = vec!["192.0.2.0/24".into()];
+        let response = dav_request(
+            State(state),
+            Path(("family".into(), String::new())),
+            ConnectInfo("127.0.0.1:40000".parse().unwrap()),
+            Method::GET,
+            browser_headers(&session, false),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         fs::remove_dir_all(root).unwrap();
     }
 }

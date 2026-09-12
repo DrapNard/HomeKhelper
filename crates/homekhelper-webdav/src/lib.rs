@@ -4,6 +4,7 @@ use homekhelper_core::{Core, PolicyRequest};
 use homekhelper_privileged::{ShareDefinition, ShareProvider};
 use std::{
     collections::BTreeSet,
+    net::IpAddr,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -22,6 +23,9 @@ pub struct WebdavShare {
     pub name: String,
     pub root: PathBuf,
     pub read_only: bool,
+    /// Empty means that the sidecar's loopback-only listener is the network boundary. Any
+    /// non-empty list is evaluated against the peer address for deployments behind a proxy.
+    pub allowed_clients: Vec<String>,
 }
 
 impl WebdavConfiguration {
@@ -46,11 +50,17 @@ impl WebdavConfiguration {
             if !root.starts_with(&managed_root) || !root.is_dir() {
                 bail!("WebDAV share root must be a directory inside the managed share root")
             }
+            for client in &share.allowed_clients {
+                if !is_ip_or_cidr(client) {
+                    bail!("WebDAV allowed clients must be IP addresses or CIDRs")
+                }
+            }
             webdav.push(WebdavShare {
                 id: share.id,
                 name: share.name,
                 root,
                 read_only: share.read_only,
+                allowed_clients: share.allowed_clients,
             });
         }
         Ok(Self { shares: webdav })
@@ -58,6 +68,61 @@ impl WebdavConfiguration {
 
     pub fn share(&self, id: &str) -> Option<&WebdavShare> {
         self.shares.iter().find(|share| share.id == id)
+    }
+}
+
+/// Match an address against an exact IP or a CIDR without DNS lookups. Resolving hostnames at
+/// request time would turn authorization into an availability and rebinding hazard.
+pub fn source_is_allowed(share: &WebdavShare, source: IpAddr) -> bool {
+    share.allowed_clients.is_empty()
+        || share
+            .allowed_clients
+            .iter()
+            .any(|client| ip_or_cidr_matches(client, source))
+}
+
+fn is_ip_or_cidr(value: &str) -> bool {
+    let (address, prefix) = value
+        .split_once('/')
+        .map_or((value, None), |(address, prefix)| (address, Some(prefix)));
+    let Ok(address) = address.parse::<IpAddr>() else {
+        return false;
+    };
+    match prefix {
+        None => true,
+        Some(prefix) => prefix
+            .parse::<u8>()
+            .is_ok_and(|prefix| prefix <= if address.is_ipv4() { 32 } else { 128 }),
+    }
+}
+
+fn ip_or_cidr_matches(value: &str, source: IpAddr) -> bool {
+    let (address, prefix) = value
+        .split_once('/')
+        .map_or((value, None), |(address, prefix)| (address, Some(prefix)));
+    let Ok(address) = address.parse::<IpAddr>() else {
+        return false;
+    };
+    if address.is_ipv4() != source.is_ipv4() {
+        return false;
+    }
+    let prefix = match prefix {
+        Some(prefix) => match prefix.parse::<u8>() {
+            Ok(prefix) => prefix,
+            Err(_) => return false,
+        },
+        None => return address == source,
+    };
+    match (address, source) {
+        (IpAddr::V4(address), IpAddr::V4(source)) if prefix <= 32 => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            u32::from(address) & mask == u32::from(source) & mask
+        }
+        (IpAddr::V6(address), IpAddr::V6(source)) if prefix <= 128 => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            u128::from(address) & mask == u128::from(source) & mask
+        }
+        _ => false,
     }
 }
 
@@ -215,6 +280,7 @@ mod tests {
             name: "Family".into(),
             root,
             read_only: false,
+            allowed_clients: vec![],
         }
     }
 
@@ -237,6 +303,16 @@ mod tests {
             assert!(resolve_share_path(&webdav, Path::new("escape/file")).is_err());
         }
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn network_allowlists_match_only_the_declared_ip_or_cidr() {
+        let mut webdav = share(PathBuf::from("/managed/family"));
+        webdav.allowed_clients = vec!["192.0.2.0/24".into(), "2001:db8::1".into()];
+        assert!(source_is_allowed(&webdav, "192.0.2.44".parse().unwrap()));
+        assert!(source_is_allowed(&webdav, "2001:db8::1".parse().unwrap()));
+        assert!(!source_is_allowed(&webdav, "192.0.3.44".parse().unwrap()));
+        assert!(!source_is_allowed(&webdav, "2001:db8::2".parse().unwrap()));
     }
 
     #[tokio::test]
