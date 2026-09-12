@@ -23,6 +23,7 @@ RestartSec=2s
 StateDirectory=homekhelper
 NoNewPrivileges=yes
 CapabilityBoundingSet=
+RemoveIPC=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
@@ -33,6 +34,7 @@ ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectHostname=yes
+ProtectProc=invisible
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
@@ -40,6 +42,7 @@ SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
 
 [Install]
 WantedBy=multi-user.target

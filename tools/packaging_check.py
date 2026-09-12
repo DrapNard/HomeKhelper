@@ -23,14 +23,17 @@ def check_systemd() -> None:
         "UMask": "0077",
         "NoNewPrivileges": "yes",
         "CapabilityBoundingSet": "",
+        "RemoveIPC": "yes",
         "PrivateDevices": "yes",
         "ProtectSystem": "strict",
         "ProtectHome": "yes",
         "ProtectClock": "yes",
+        "ProtectProc": "invisible",
         "RestrictNamespaces": "yes",
         "RestrictRealtime": "yes",
         "SystemCallArchitectures": "native",
         "StateDirectory": "homekhelper",
+        "SystemCallFilter": "~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap",
     }
     for key, value in expected.items():
         if service.get(key) != value:
@@ -57,15 +60,18 @@ def check_privileged_systemd() -> None:
         "RuntimeDirectory": "homekhelper",
         "RuntimeDirectoryMode": "0750",
         "NoNewPrivileges": "yes",
+        "RemoveIPC": "yes",
         "PrivateTmp": "yes",
         "PrivateDevices": "yes",
         "ProtectSystem": "full",
         "ProtectHome": "yes",
         "ProtectClock": "yes",
+        "ProtectProc": "invisible",
         "RestrictNamespaces": "yes",
         "RestrictRealtime": "yes",
         "SystemCallArchitectures": "native",
         "RestrictAddressFamilies": "AF_UNIX",
+        "SystemCallFilter": "~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap",
     }
     for key, value in expected.items():
         if service.get(key) != value:
@@ -95,16 +101,19 @@ def check_webdav_systemd() -> None:
         "Group": "homekhelper",
         "UMask": "0077",
         "NoNewPrivileges": "yes",
+        "RemoveIPC": "yes",
         "PrivateTmp": "yes",
         "PrivateDevices": "yes",
         "ProtectSystem": "full",
         "ProtectHome": "yes",
         "ProtectClock": "yes",
+        "ProtectProc": "invisible",
         "RestrictNamespaces": "yes",
         "RestrictRealtime": "yes",
         "SystemCallArchitectures": "native",
         "RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6",
         "ReadWritePaths": "/var/lib/homekhelper /srv/homekhelper/shares",
+        "SystemCallFilter": "~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap",
     }
     for key, value in expected.items():
         if service.get(key) != value:

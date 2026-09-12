@@ -16,6 +16,7 @@ RestartSec=2s
 # This service is optional and never obtains root. It can read HomeKhelper state for centralized
 # session/token and ACL evaluation, and write only the managed share tree.
 NoNewPrivileges=yes
+RemoveIPC=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=full
@@ -26,6 +27,7 @@ ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectHostname=yes
+ProtectProc=invisible
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
@@ -33,6 +35,7 @@ SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
 ReadWritePaths=/var/lib/homekhelper /srv/homekhelper/shares
 
 [Install]

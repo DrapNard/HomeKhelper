@@ -24,6 +24,9 @@ The current backends are pre-alpha foundations.
 - Linux share application has a separate root helper with a bounded typed Unix-socket protocol,
   managed-root confinement, provider configuration validation, and rollback. The Debian 13
   installer validates systemd units and keeps the WebDAV sidecar disabled until a share needs it.
+  The installed daemon, helper, and WebDAV sidecar additionally clear IPC on exit, hide unrelated
+  processes, and block unused syscall classes; the privileged helper remains root only because
+  Samba/NFS application requires it.
   Its authenticated, CSRF-protected WebDAV path and basic Samba/NFS provider flows are covered
   in an isolated Debian VM. Broader protocol, identity-provider, and failure-mode coverage is
   still required before a production support claim.
