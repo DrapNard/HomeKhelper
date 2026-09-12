@@ -51,6 +51,15 @@ fi
 login=\$(curl -q --fail --silent --show-error --cookie-jar "\$jar" --header 'content-type: application/json' --data '{"username":"integration-admin","password":"${HOMEKHELPER_VM_ADMIN_PASSWORD}"}' http://127.0.0.1:9080/api/v1/auth/login)
 csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "\$csrf"
+exports_file='/etc/exports.d/homekhelper.exports'
+exports_before=\$(sha256sum "\$exports_file")
+unsafe_nfs_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' \
+  --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' \
+  --data '{"id":"unsafe-nfs-e2e","name":"Unsafe NFS E2E","path":"unsafe-nfs-e2e","protocol":"nfs","read_only":true,"allowed_clients":["*"]}' \
+  http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
+test "\$unsafe_nfs_status" = 400
+test "\$exports_before" = "\$(sha256sum "\$exports_file")"
+test ! -e "\$shares/unsafe-nfs-e2e"
 useradd --system --groups homekhelper --home-dir /nonexistent --shell /usr/sbin/nologin "\$smb_user"
 install --directory --owner "\$smb_user" --group "\$smb_user" --mode 0700 "\$shares/\$smb_id"
 install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$nfs_id"
