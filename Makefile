@@ -1,4 +1,4 @@
-.PHONY: check test api-e2e vm-provision btrfs-vm-e2e policy-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check
+.PHONY: check test api-e2e vm-provision install-vm-e2e btrfs-vm-e2e policy-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -21,6 +21,9 @@ test:
 
 vm-provision:
 	HOMEKHELPER_PROVISION_VM=1 tools/provision_debian13_vm.sh
+
+install-vm-e2e:
+	tools/install_vm_e2e.sh
 
 btrfs-vm-e2e:
 	tools/btrfs_vm_e2e.sh
@@ -49,7 +52,7 @@ kanidm-oidc-vm-e2e:
 passkey-vm-e2e:
 	tools/passkey_vm_e2e.sh
 
-vm-e2e: policy-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e
+vm-e2e: install-vm-e2e policy-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e
 
 api-e2e:
 	cargo build -p homekhelperd

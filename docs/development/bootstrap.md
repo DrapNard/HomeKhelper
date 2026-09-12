@@ -145,6 +145,19 @@ make test
 
 CI runs the Rust workspace on both Linux and macOS.
 
+## Debian installer VM integration test
+
+The installer test is opt-in and targets only the disposable loopback-only Debian 13 VM created
+by `make vm-provision`. It first proves that ext4 is refused without the development override,
+then verifies the installed service accounts, restricted privileged socket, and loopback health
+endpoint. It does not format, repartition, mount, or otherwise operate on a host disk.
+
+```bash
+make install-vm-e2e
+```
+
+`make vm-e2e` includes this check before the policy, share, SecretStore, and browser checks.
+
 ## Performance budget
 
 ```bash
