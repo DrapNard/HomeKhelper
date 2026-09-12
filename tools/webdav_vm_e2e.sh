@@ -40,6 +40,8 @@ install --directory --owner homekhelper --group homekhelper --mode 0750 \
   /srv/homekhelper/shares/integration-webdav
 install --directory --owner homekhelper --group homekhelper --mode 0750 \
   /srv/homekhelper/shares/integration-webdav-denied
+invalid_client_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --cookie "\$cookie_jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"id":"integration-webdav-invalid","name":"Integration WebDAV Invalid","path":"integration-webdav-denied","protocol":"webdav","read_only":true,"allowed_clients":["files.example.test"]}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
+test "\$invalid_client_status" = 400
 curl --fail --silent --show-error --cookie "\$cookie_jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"id":"integration-webdav-denied","name":"Integration WebDAV Denied","path":"integration-webdav-denied","protocol":"webdav","read_only":true,"allowed_clients":["192.0.2.0/24"]}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert >/dev/null
 for attempt in 1 2 3 4 5; do
   test -f /etc/homekhelper/webdav.json && grep --fixed-strings --quiet 'integration-webdav-denied' /etc/homekhelper/webdav.json && break
