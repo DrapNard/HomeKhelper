@@ -51,6 +51,10 @@ grep --fixed-strings --quiet 'HomeKhelper managed state requires Btrfs' "$root/r
     --allow-unsupported-filesystem --enable
 systemctl is-active --quiet homekhelper-privileged.service
 systemctl is-active --quiet homekhelperd.service
+if systemctl is-active --quiet homekhelper-webdav.service; then
+    printf '%s\n' 'WebDAV sidecar started without an installed share configuration' >&2
+    exit 1
+fi
 test "$(systemctl show --property User --value homekhelperd.service)" = homekhelper
 test "$(systemctl show --property Group --value homekhelperd.service)" = homekhelper
 test "$(systemctl show --property User --value homekhelper-privileged.service)" = root

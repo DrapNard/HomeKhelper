@@ -95,7 +95,10 @@ def check_webdav_systemd() -> None:
     parser = configparser.ConfigParser(interpolation=None)
     parser.optionxform = str
     parser.read(ROOT / "packaging/systemd/homekhelper-webdav.service")
+    unit = parser["Unit"]
     service = parser["Service"]
+    if unit.get("ConditionPathExists") != "/etc/homekhelper/webdav.json":
+        raise RuntimeError("WebDAV sidecar must require its typed configuration file")
     expected = {
         "User": "homekhelper",
         "Group": "homekhelper",
