@@ -6,9 +6,10 @@ readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-/tmp/homekhelper-debian13/id_ed25519
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
+readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-/tmp/homekhelper-debian13/known_hosts}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
 
-ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<REMOTE
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<REMOTE
 set -euo pipefail
 jar="\$(mktemp)"
 csrf=''
@@ -17,6 +18,10 @@ smb_id='integration-smb-e2e'
 nfs_id='integration-nfs-e2e'
 shares='/srv/homekhelper/shares'
 nfs_mount='/mnt/homekhelper-nfs-e2e'
+samba_main='/etc/samba/smb.conf'
+samba_include='include = /etc/samba/smb.conf.d/homekhelper.conf'
+samba_marker='# HomeKhelper disposable E2E include'
+samba_include_added=false
 cleanup() {
   umount "\$nfs_mount" 2>/dev/null || true
   rmdir "\$nfs_mount" 2>/dev/null || true
@@ -27,6 +32,10 @@ cleanup() {
       curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove || true
     done
   fi
+  if [ "\$samba_include_added" = true ]; then
+    sed -i "\\|^\$samba_marker\\$|d;\\|^\$samba_include\\$|d" "\$samba_main"
+    systemctl reload smbd 2>/dev/null || true
+  fi
   rm -f -- "\$jar"
   rmdir "\$shares/\$smb_id" 2>/dev/null || true
   rmdir "\$shares/\$nfs_id" 2>/dev/null || true
@@ -35,6 +44,10 @@ trap cleanup EXIT
 test ! -e "\$shares/\$smb_id"
 test ! -e "\$shares/\$nfs_id"
 ! id --user "\$smb_user" >/dev/null 2>&1
+if ! grep --fixed-strings --quiet "\$samba_include" "\$samba_main"; then
+  printf '\n%s\n%s\n' "\$samba_marker" "\$samba_include" >> "\$samba_main"
+  samba_include_added=true
+fi
 login=\$(curl -q --fail --silent --show-error --cookie-jar "\$jar" --header 'content-type: application/json' --data '{"username":"integration-admin","password":"${HOMEKHELPER_VM_ADMIN_PASSWORD}"}' http://127.0.0.1:9080/api/v1/auth/login)
 csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "\$csrf"

@@ -12,15 +12,16 @@ readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-/tmp/homekhelper-debian13/id_ed25519
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
+readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-/tmp/homekhelper-debian13/known_hosts}"
 
 cargo build -p homekhelperd -p homectl
-scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \
     -i "$ssh_key" -P "$ssh_port" \
     target/debug/homekhelperd target/debug/homectl \
     tools/ui_browser_vm_e2e.py tools/oidc_kanidm_vm_e2e.py \
     "$ssh_target:/tmp/"
 
-ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \
     -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<'REMOTE'
 set -euo pipefail
 

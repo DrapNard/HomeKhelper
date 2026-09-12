@@ -7,10 +7,11 @@ readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-/tmp/homekhelper-debian13/id_ed25519
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
+readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-/tmp/homekhelper-debian13/known_hosts}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
 readonly admin_password="${HOMEKHELPER_VM_ADMIN_PASSWORD}"
 
-ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -i "${ssh_key}" -p "${ssh_port}" "${ssh_target}" 'bash -s' <<REMOTE
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" -i "${ssh_key}" -p "${ssh_port}" "${ssh_target}" 'bash -s' <<REMOTE
 set -euo pipefail
 cookie_jar="\$(mktemp)"
 cleanup() {
@@ -18,14 +19,21 @@ cleanup() {
     curl --silent --show-error --output /dev/null --cookie "\$cookie_jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"id":"integration-webdav"}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove || true
   fi
   rm -f -- "\$cookie_jar"
+  rm -f -- /srv/homekhelper/shares/integration-webdav/probe.txt
+  rmdir /srv/homekhelper/shares/integration-webdav 2>/dev/null || true
 }
 trap cleanup EXIT
+rm -f -- /srv/homekhelper/shares/integration-webdav/probe.txt
+rmdir /srv/homekhelper/shares/integration-webdav 2>/dev/null || true
+test ! -e /srv/homekhelper/shares/integration-webdav
 login=\$(curl --fail --silent --show-error --cookie-jar "\$cookie_jar" --header 'content-type: application/json' --data '{"username":"integration-admin","password":"${admin_password}"}' http://127.0.0.1:9080/api/v1/auth/login)
 csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "\$csrf"
 token_response=\$(curl --fail --silent --show-error --cookie "\$cookie_jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/auth/tokens)
 api_token=\$(printf '%s' "\$token_response" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 test -n "\$api_token"
+install --directory --owner homekhelper --group homekhelper --mode 0750 \
+  /srv/homekhelper/shares/integration-webdav
 curl --fail --silent --show-error --cookie "\$cookie_jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"id":"integration-webdav","name":"Integration WebDAV","path":"integration-webdav","protocol":"webdav","read_only":false,"allowed_clients":[]}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert >/dev/null
 for attempt in 1 2 3 4 5; do
   systemctl is-active --quiet homekhelper-webdav && break

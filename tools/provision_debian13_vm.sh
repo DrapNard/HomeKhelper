@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Provision a disposable, loopback-only Debian 13 VM for HomeKhelper integration tests.
+set -euo pipefail
+
+: "${HOMEKHELPER_PROVISION_VM:?set to 1 to provision the disposable VM}"
+[[ $HOMEKHELPER_PROVISION_VM == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_PROVISION_VM must be 1' >&2
+    exit 2
+}
+
+readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
+readonly image_name='debian-13-genericcloud-amd64.qcow2'
+readonly image_url="https://cloud.debian.org/images/cloud/trixie/latest/${image_name}"
+readonly checksums_url='https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS'
+readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+readonly ssh_key="$vm_root/id_ed25519"
+readonly known_hosts="$vm_root/known_hosts"
+readonly base_image="$vm_root/$image_name"
+readonly overlay_image="$vm_root/homekhelper-debian13.qcow2"
+readonly seed_image="$vm_root/seed.iso"
+readonly pid_file="$vm_root/qemu.pid"
+
+for command in curl qemu-img qemu-system-x86_64 ssh ssh-keygen ssh-keyscan xorriso; do
+    command -v "$command" >/dev/null || {
+        printf 'missing required command: %s\n' "$command" >&2
+        exit 1
+    }
+done
+
+if [[ -e $vm_root ]]; then
+    printf 'refusing to replace existing VM directory: %s\n' "$vm_root" >&2
+    printf '%s\n' 'Remove it deliberately or set HOMEKHELPER_VM_ROOT to a new temporary directory.' >&2
+    exit 1
+fi
+
+install --directory --mode 0700 "$vm_root"
+cleanup() {
+    status=$?
+    if (( status != 0 )); then
+        rm -rf -- "$vm_root"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+    --output "$base_image" "$image_url"
+curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+    --output "$vm_root/SHA512SUMS" "$checksums_url"
+grep --fixed-strings -- " ${image_name}" "$vm_root/SHA512SUMS" > "$vm_root/image.sha512"
+[[ $(wc -l < "$vm_root/image.sha512") == 1 ]] || {
+    printf '%s\n' 'Debian checksum manifest did not contain exactly one image entry' >&2
+    exit 1
+}
+(
+    cd "$vm_root"
+    sha512sum --check image.sha512
+)
+rm -- "$vm_root/SHA512SUMS" "$vm_root/image.sha512"
+
+qemu-img create -f qcow2 -F qcow2 -b "$base_image" "$overlay_image" >/dev/null
+ssh-keygen -q -t ed25519 -N '' -f "$ssh_key"
+chmod 0600 "$ssh_key"
+
+install --directory --mode 0700 "$vm_root/seed"
+printf '%s\n' '#cloud-config' 'users:' '  - name: root' '    lock_passwd: true' \
+    '    ssh_authorized_keys:' "      - $(<"$ssh_key.pub")" \
+    'ssh_pwauth: false' 'disable_root: false' > "$vm_root/seed/user-data"
+printf '%s\n' 'instance-id: homekhelper-debian13' 'local-hostname: homekhelper-debian13' \
+    > "$vm_root/seed/meta-data"
+xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed_image" \
+    "$vm_root/seed/user-data" "$vm_root/seed/meta-data"
+rm -rf -- "$vm_root/seed"
+
+start_vm() {
+    qemu-system-x86_64 \
+        -name homekhelper-debian13 \
+        -machine accel=kvm:tcg \
+        -cpu host \
+        -m 4096 \
+        -smp 2 \
+        -drive "file=$overlay_image,format=qcow2,if=virtio" \
+        -drive "file=$seed_image,media=cdrom,readonly=on" \
+        -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:${ssh_port}-:22" \
+        -display none \
+        -daemonize \
+        -pidfile "$pid_file"
+}
+
+wait_for_ssh() {
+    for _ in $(seq 1 60); do
+        ssh-keyscan -T 1 -p "$ssh_port" 127.0.0.1 > "$known_hosts" 2>/dev/null || true
+        if ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -p "$ssh_port" \
+            root@127.0.0.1 true 2>/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+start_vm
+wait_for_ssh || {
+    printf '%s\n' 'Debian 13 VM did not become reachable over loopback SSH' >&2
+    exit 1
+}
+
+# An offline QCOW2 snapshot cannot be created while QEMU holds the image lock. Shut down the
+# freshly booted guest cleanly, snapshot its cloud-init-complete state, then boot it again.
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -p "$ssh_port" \
+    root@127.0.0.1 'shutdown -h now' || true
+for _ in $(seq 1 60); do
+    [[ ! -s $pid_file ]] || ! kill -0 "$(<"$pid_file")" 2>/dev/null && break
+    sleep 1
+done
+[[ ! -s $pid_file ]] || ! kill -0 "$(<"$pid_file")" 2>/dev/null || {
+    printf '%s\n' 'Debian 13 VM did not shut down for its baseline snapshot' >&2
+    exit 1
+}
+qemu-img snapshot -c clean-installed "$overlay_image"
+start_vm
+wait_for_ssh || {
+    printf '%s\n' 'Debian 13 VM did not restart after baseline snapshot' >&2
+    exit 1
+}
+printf 'Debian 13 VM ready: ssh -i %s -p %s root@127.0.0.1\n' "$ssh_key" "$ssh_port"
+trap - EXIT
