@@ -85,6 +85,9 @@ install --directory --owner "$service_user" --group "$service_group" --mode 0700
 install --directory --owner root --group root --mode 0755 "$generation_directory"
 install --directory --owner "$service_user" --group "$service_group" --mode 0750 "$share_directory"
 install --directory --owner root --group "$service_group" --mode 0750 /etc/homekhelper
+# These typed provider include directories must exist before the privileged helper starts: its
+# systemd sandbox permits only these paths and rejects missing ReadWritePaths at namespace setup.
+install --directory --owner root --group root --mode 0755 /etc/samba/smb.conf.d /etc/exports.d
 for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl; do
     install --owner root --group root --mode 0755 "$artifacts/$binary" "$binary_directory/$binary"
 done
@@ -95,7 +98,12 @@ done
 systemd-analyze verify "$unit_directory/homekhelperd.service" "$unit_directory/homekhelper-privileged.service" "$unit_directory/homekhelper-webdav.service"
 systemctl daemon-reload
 if [[ $enable_services == true ]]; then
-    systemctl enable --now homekhelper-privileged.service homekhelperd.service
+    # `enable --now` starts an inactive unit but does not replace an already running process.
+    # Artifacts were installed in place above, so restart in dependency order to guarantee the
+    # active daemon and helper match this installation.
+    systemctl enable homekhelper-privileged.service homekhelperd.service
+    systemctl restart homekhelper-privileged.service
+    systemctl restart homekhelperd.service
     systemctl is-active --quiet homekhelper-privileged.service
     systemctl is-active --quiet homekhelperd.service
 fi

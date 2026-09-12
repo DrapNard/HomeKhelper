@@ -153,25 +153,51 @@ pub fn plan(request: &PrivilegedRequest, paths: &HelperPaths) -> Result<ApplyPla
         .iter()
         .filter(|share| share.provider == ShareProvider::Webdav)
         .collect();
+    let mut files = Vec::new();
+    // A provider's first configuration must not require another optional provider to be
+    // installed or pre-authorized. Existing files are still rendered empty on final-share
+    // removal so a previously active provider is reconciled and stopped safely.
+    if !smb.is_empty() || samba_include_is_active(paths) {
+        files.push(RenderedFile {
+            target: paths.samba_include.clone(),
+            content: render_samba(&smb),
+        });
+    }
+    if !nfs.is_empty() || paths.nfs_exports.exists() {
+        files.push(RenderedFile {
+            target: paths.nfs_exports.clone(),
+            content: render_nfs(&nfs),
+        });
+    }
+    if !webdav.is_empty() || paths.webdav_config.exists() {
+        files.push(RenderedFile {
+            target: paths.webdav_config.clone(),
+            content: serde_json::to_string_pretty(&webdav)?,
+        });
+    }
     Ok(ApplyPlan {
-        files: vec![
-            RenderedFile {
-                target: paths.samba_include.clone(),
-                content: render_samba(&smb),
-            },
-            RenderedFile {
-                target: paths.nfs_exports.clone(),
-                content: render_nfs(&nfs),
-            },
-            RenderedFile {
-                target: paths.webdav_config.clone(),
-                content: serde_json::to_string_pretty(&webdav)?,
-            },
-        ],
+        files,
         reload_samba: !smb.is_empty(),
         reload_nfs: !nfs.is_empty(),
         manage_webdav: !webdav.is_empty(),
     })
+}
+
+/// A stale generated include is not evidence that Samba itself was configured to use it. This
+/// lets an unrelated provider recover cleanly if an interrupted apply left an empty include
+/// behind, while retaining final-SMB-share reconciliation after Samba was actually activated.
+fn samba_include_is_active(paths: &HelperPaths) -> bool {
+    fs::read_to_string(&paths.samba_main)
+        .map(|content| {
+            content.lines().any(|line| {
+                let Some((key, value)) = line.split_once('=') else {
+                    return false;
+                };
+                key.trim().eq_ignore_ascii_case("include")
+                    && Path::new(value.trim()) == paths.samba_include
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Apply one fully validated plan. Existing files are copied to the helper-owned backup
@@ -183,11 +209,6 @@ pub fn apply(
     actions: &dyn SystemActions,
 ) -> Result<()> {
     let plan = plan(request, paths)?;
-    let samba = plan
-        .files
-        .iter()
-        .find(|file| file.target == paths.samba_include)
-        .context("missing Samba configuration")?;
     let mut changed_files = Vec::new();
     for file in &plan.files {
         if file_needs_update(file)? {
@@ -211,6 +232,11 @@ pub fn apply(
     // WebDAV share must notify an already configured sidecar so it stops serving stale routes.
     let webdav_managed = webdav_changed && (plan.manage_webdav || paths.webdav_config.exists());
     if samba_changed {
+        let samba = plan
+            .files
+            .iter()
+            .find(|file| file.target == paths.samba_include)
+            .context("missing Samba configuration")?;
         verify_samba_include(paths)?;
         let temporary = temporary_path(&samba.target)?;
         write_file_atomic(&temporary, samba.content.as_bytes())?;
@@ -811,6 +837,47 @@ mod tests {
                 &actions,
             )
             .is_err()
+        );
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn webdav_apply_does_not_require_a_samba_configuration() {
+        let paths = paths("webdav-without-samba");
+        fs::remove_file(&paths.samba_main).unwrap();
+        let actions = TestActions::stable();
+        apply(
+            &PrivilegedRequest::ApplyShares {
+                shares: vec![share(ShareProvider::Webdav)],
+            },
+            &paths,
+            &actions,
+        )
+        .unwrap();
+        assert_eq!(actions.webdav_updates.get(), 1);
+        assert!(!paths.samba_include.exists());
+        assert!(!paths.nfs_exports.exists());
+        fs::remove_dir_all(paths.webdav_config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stale_samba_include_does_not_block_an_unrelated_webdav_apply() {
+        let paths = paths("webdav-with-stale-samba-include");
+        fs::write(&paths.samba_main, "[global]\n").unwrap();
+        fs::write(&paths.samba_include, "# stale generated file\n").unwrap();
+        let actions = TestActions::stable();
+        apply(
+            &PrivilegedRequest::ApplyShares {
+                shares: vec![share(ShareProvider::Webdav)],
+            },
+            &paths,
+            &actions,
+        )
+        .unwrap();
+        assert_eq!(actions.webdav_updates.get(), 1);
+        assert_eq!(
+            fs::read_to_string(&paths.samba_include).unwrap(),
+            "# stale generated file\n"
         );
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
