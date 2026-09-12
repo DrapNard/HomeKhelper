@@ -255,7 +255,19 @@ def main() -> None:
                       headers: {'content-type': 'application/json', 'x-csrf-token': csrf},
                       body: JSON.stringify({id: 'browser-e2e'})
                     });
-                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, removed: removed.status});
+                    const appsPlugin = document.querySelector('[data-plugin="apps.core"]');
+                    if (!appsPlugin) throw new Error('Apps plugin navigation did not render');
+                    appsPlugin.click();
+                    await delay(350);
+                    const listCard = [...document.querySelectorAll('#plugin-page .operation')]
+                      .find(card => card.querySelector('h3')?.textContent === 'List applications');
+                    if (!listCard) throw new Error('Apps plugin list operation did not render');
+                    listCard.querySelector('button').click();
+                    await delay(350);
+                    const pluginListOutput = listCard.querySelector('pre').textContent;
+                    const pluginConsoleWorked = pluginListOutput.startsWith('[')
+                      && !pluginListOutput.includes('415');
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, removed: removed.status, pluginConsoleWorked});
                 })()""",
             )
         )
@@ -268,6 +280,7 @@ def main() -> None:
             "cleanup": [200, 204, 204],
             "appVisible": True,
             "removed": 200,
+            "pluginConsoleWorked": True,
         }
         if interaction != expected:
             raise RuntimeError(f"browser interaction flow failed: {interaction}")
