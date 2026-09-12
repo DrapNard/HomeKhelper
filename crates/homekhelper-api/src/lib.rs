@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade,
+        ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
@@ -18,6 +18,7 @@ use homekhelper_webauthn::PasskeyService;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -104,6 +105,9 @@ const MAX_LOGIN_THROTTLE_ENTRIES: usize = 1024;
 /// capability-scoped plugin endpoints rather than the always-on control-plane router.
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
+// This header is stripped and rebuilt by `trusted_request_context` for every routed request. It
+// is never accepted from the network as evidence of client identity.
+const TRUSTED_SOURCE_IP_HEADER: &str = "x-homekhelper-trusted-source-ip";
 
 #[derive(Default)]
 struct LoginThrottle {
@@ -383,6 +387,41 @@ async fn api_cache_control(request: Request, next: Next) -> Response {
     response
 }
 
+/// Preserve the transport peer address as a daemon-controlled policy attribute. A caller may
+/// send the same header, so remove it before deriving the replacement from Axum's `ConnectInfo`.
+/// An externally TLS-terminating proxy is the TCP peer in this process, not the user: source-IP
+/// context is intentionally absent until an explicit trusted-proxy resolver exists. When a router
+/// is embedded without a TCP listener (for example a unit test), contextual rules also fail closed.
+async fn trusted_request_context(
+    State(state): State<ApiState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    request.headers_mut().remove(TRUSTED_SOURCE_IP_HEADER);
+    if !state.secure_cookies
+        && let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>()
+        && let Ok(value) = HeaderValue::from_str(&peer.ip().to_string())
+    {
+        request
+            .headers_mut()
+            .insert(TRUSTED_SOURCE_IP_HEADER, value);
+    }
+    next.run(request).await
+}
+
+fn trusted_policy_context(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let Some(source_ip) = headers
+        .get(TRUSTED_SOURCE_IP_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<std::net::IpAddr>().ok())
+    else {
+        return BTreeMap::new();
+    };
+    [("source_ip".into(), source_ip.to_string())]
+        .into_iter()
+        .collect()
+}
+
 fn subject_from_headers(
     headers: &HeaderMap,
     dev_bootstrap_auth: bool,
@@ -490,7 +529,7 @@ async fn authorize_with_csrf(
             &PolicyRequest {
                 resource: resource.into(),
                 action: action.into(),
-                context: Default::default(),
+                context: trusted_policy_context(headers),
             },
         )
         .await;
@@ -2107,6 +2146,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/events", get(events_ws))
         .layer(axum::middleware::map_response(security_headers))
         .layer(axum::middleware::from_fn(api_cache_control))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trusted_request_context,
+        ))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
@@ -2165,6 +2208,20 @@ mod tests {
             format!("Bearer {}", token.token).parse().unwrap(),
         );
         headers
+    }
+
+    #[test]
+    fn trusted_policy_context_accepts_only_a_valid_daemon_derived_ip() {
+        let mut headers = HeaderMap::new();
+        headers.insert(TRUSTED_SOURCE_IP_HEADER, "100.64.0.12".parse().unwrap());
+        assert_eq!(
+            trusted_policy_context(&headers)
+                .get("source_ip")
+                .map(String::as_str),
+            Some("100.64.0.12")
+        );
+        headers.insert(TRUSTED_SOURCE_IP_HEADER, "not-an-ip".parse().unwrap());
+        assert!(trusted_policy_context(&headers).is_empty());
     }
 
     #[tokio::test]

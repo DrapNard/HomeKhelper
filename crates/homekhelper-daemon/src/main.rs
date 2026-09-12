@@ -26,6 +26,7 @@ use sha2::Digest;
 use std::{
     collections::BTreeMap,
     fs,
+    net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -565,9 +566,12 @@ async fn main() -> Result<()> {
     let app = router(api_state);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     info!(address=%config.listen, "HomeKhelper daemon started");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     if let Err(error) = core.plugins.shutdown().await {
         error!(error = %error, "one or more plugins did not stop cleanly");
     }
