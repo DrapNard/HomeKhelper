@@ -13,3 +13,5 @@ serde_json.workspace = true
 tokio.workspace = true
 url.workspace = true
 homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
+homekhelper-auth = { path = "../../crates/homekhelper-auth" }
+homekhelper-state = { path = "../../crates/homekhelper-state" }

@@ -856,7 +856,9 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "homekhelper-auth",
  "homekhelper-secrets",
+ "homekhelper-state",
  "reqwest",
  "serde_json",
  "tokio",

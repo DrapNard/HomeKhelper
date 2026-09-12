@@ -1,6 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use homekhelper_auth::{AuthService, UserUpdate};
 use homekhelper_secrets::platform_default;
+use homekhelper_state::StateStore;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -40,6 +42,12 @@ enum Command {
         #[command(subcommand)]
         command: SecretCommand,
     },
+    /// Recover a local account directly from the protected state store. This is for physical
+    /// administrator recovery when no browser or API credential remains.
+    Recovery {
+        #[command(subcommand)]
+        command: RecoveryCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -63,6 +71,20 @@ enum SecretCommand {
 }
 
 #[derive(Subcommand)]
+enum RecoveryCommand {
+    /// Reset a local password. The replacement password is read only from standard input.
+    ResetPassword {
+        username: String,
+        /// Database path used by the daemon.
+        #[arg(long, default_value = "/var/lib/homekhelper/homekhelper.db")]
+        state_path: PathBuf,
+        /// Required acknowledgement because this invalidates every existing session for the user.
+        #[arg(long)]
+        i_understand_this_resets_local_access: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum PluginCommand {
     Enable { id: String },
     Disable { id: String },
@@ -82,6 +104,23 @@ fn secret_store_root(state_path: &Path) -> PathBuf {
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("secrets")
+}
+
+#[cfg(unix)]
+fn require_root_recovery() -> Result<()> {
+    let output = std::process::Command::new("id")
+        .arg("--user")
+        .output()
+        .context("determine the current Unix user for local recovery")?;
+    if !output.status.success() || output.stdout != b"0\n" {
+        anyhow::bail!("local recovery must be run by root")
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn require_root_recovery() -> Result<()> {
+    anyhow::bail!("local recovery is currently supported only on Unix hosts")
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -207,6 +246,68 @@ async fn main() -> Result<()> {
             store.rotate(&namespace, &key, &value).await?;
             eprintln!("rotated secret {namespace}/{key}");
         }
+        Command::Recovery {
+            command:
+                RecoveryCommand::ResetPassword {
+                    username,
+                    state_path,
+                    i_understand_this_resets_local_access,
+                },
+        } => {
+            require_root_recovery()?;
+            if !i_understand_this_resets_local_access {
+                anyhow::bail!(
+                    "pass --i-understand-this-resets-local-access to reset a local password"
+                )
+            }
+            let password = String::from_utf8(read_secret_stdin()?)
+                .map_err(|_| anyhow::anyhow!("password standard input must be valid UTF-8"))?;
+            let auth = AuthService::new(StateStore::open(state_path)?);
+            auth.update_user(
+                &username,
+                UserUpdate {
+                    enabled: None,
+                    password: Some(password),
+                },
+            )?;
+            eprintln!(
+                "reset password for local account {username}; existing sessions were revoked"
+            );
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_reset_requires_an_explicit_acknowledgement_flag() {
+        let parsed = Cli::try_parse_from([
+            "homectl",
+            "recovery",
+            "reset-password",
+            "administrator",
+            "--i-understand-this-resets-local-access",
+        ])
+        .unwrap();
+        let Command::Recovery {
+            command:
+                RecoveryCommand::ResetPassword {
+                    username,
+                    state_path,
+                    i_understand_this_resets_local_access,
+                },
+        } = parsed.command
+        else {
+            panic!("expected recovery reset-password command")
+        };
+        assert_eq!(username, "administrator");
+        assert_eq!(
+            state_path,
+            PathBuf::from("/var/lib/homekhelper/homekhelper.db")
+        );
+        assert!(i_understand_this_resets_local_access);
+    }
 }
