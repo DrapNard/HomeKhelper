@@ -57,6 +57,30 @@ test "$(systemctl show --property User --value homekhelper-privileged.service)" 
 test -S /run/homekhelper/privileged.sock
 test "$(stat --format '%a %U %G' /run/homekhelper/privileged.sock)" = '660 root homekhelper'
 
+# Keep a real systemd evaluation around the checked-in settings. The helper necessarily carries
+# more exposure than the unprivileged daemon, but a future unit edit must not silently undo the
+# current sandbox baseline on the supported Debian release.
+python3 - <<'PY'
+import re
+import subprocess
+
+limits = {
+    'homekhelperd.service': 2.0,
+    'homekhelper-privileged.service': 4.0,
+    'homekhelper-webdav.service': 4.0,
+}
+for unit, maximum in limits.items():
+    output = subprocess.check_output(
+        ['systemd-analyze', 'security', '--no-pager', unit], text=True
+    )
+    match = re.search(r'Overall exposure level for .+: ([0-9.]+)', output)
+    if not match:
+        raise SystemExit(f'could not determine systemd exposure for {unit}')
+    actual = float(match.group(1))
+    if actual > maximum:
+        raise SystemExit(f'{unit} exposure {actual} exceeds {maximum}')
+PY
+
 # Root is intentionally not a valid helper client: the actual Linux peer-credential check must
 # accept only the unprivileged daemon account even when filesystem permissions would permit root.
 python3 - <<'PY'
