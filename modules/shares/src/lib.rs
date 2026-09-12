@@ -11,6 +11,7 @@ use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    net::IpAddr,
     path::{Component, Path, PathBuf},
     sync::{Arc, RwLock},
 };
@@ -301,7 +302,25 @@ fn validate_client(protocol: &ShareProtocol, value: &str) -> Result<()> {
     if matches!(protocol, ShareProtocol::Nfs) && matches!(value, "*" | "0.0.0.0/0" | "::/0") {
         bail!("broad NFS exports are refused by default")
     }
+    if matches!(protocol, ShareProtocol::Webdav) && !ip_or_cidr(value) {
+        bail!("WebDAV clients must be IP addresses or CIDRs")
+    }
     Ok(())
+}
+
+fn ip_or_cidr(value: &str) -> bool {
+    let (address, prefix) = value
+        .split_once('/')
+        .map_or((value, None), |(address, prefix)| (address, Some(prefix)));
+    let Ok(address) = address.parse::<IpAddr>() else {
+        return false;
+    };
+    match prefix {
+        None => true,
+        Some(prefix) => prefix
+            .parse::<u8>()
+            .is_ok_and(|prefix| prefix <= if address.is_ipv4() { 32 } else { 128 }),
+    }
 }
 
 #[async_trait]
@@ -494,6 +513,17 @@ mod tests {
             assert!(validate_client(&ShareProtocol::Nfs, client).is_err());
         }
         assert!(SharesPlugin::validate(&share(ShareProtocol::Nfs)).is_err());
+    }
+
+    #[test]
+    fn rejects_webdav_hostnames_and_invalid_cidrs_before_apply() {
+        let mut item = share(ShareProtocol::Webdav);
+        item.allowed_clients = vec!["files.example.test".into()];
+        assert!(SharesPlugin::validate(&item).is_err());
+        item.allowed_clients = vec!["192.0.2.0/33".into()];
+        assert!(SharesPlugin::validate(&item).is_err());
+        item.allowed_clients = vec!["2001:db8::/64".into()];
+        assert!(SharesPlugin::validate(&item).is_ok());
     }
 
     #[test]

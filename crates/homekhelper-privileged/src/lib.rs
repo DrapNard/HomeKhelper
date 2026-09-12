@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Write},
+    net::IpAddr,
     path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
@@ -386,7 +387,25 @@ fn validate_client(provider: &ShareProvider, value: &str) -> Result<()> {
     if matches!(provider, ShareProvider::Nfs) && matches!(value, "*" | "0.0.0.0/0" | "::/0") {
         bail!("broad NFS exports are refused by default")
     }
+    if matches!(provider, ShareProvider::Webdav) && !ip_or_cidr(value) {
+        bail!("WebDAV clients must be IP addresses or CIDRs")
+    }
     Ok(())
+}
+
+fn ip_or_cidr(value: &str) -> bool {
+    let (address, prefix) = value
+        .split_once('/')
+        .map_or((value, None), |(address, prefix)| (address, Some(prefix)));
+    let Ok(address) = address.parse::<IpAddr>() else {
+        return false;
+    };
+    match prefix {
+        None => true,
+        Some(prefix) => prefix
+            .parse::<u8>()
+            .is_ok_and(|prefix| prefix <= if address.is_ipv4() { 32 } else { 128 }),
+    }
 }
 
 fn render_samba(shares: &[&ShareDefinition]) -> String {
@@ -688,6 +707,17 @@ mod tests {
             plan(
                 &PrivilegedRequest::ApplyShares { shares: vec![nfs] },
                 &paths("nfs-without-client")
+            )
+            .is_err()
+        );
+        let mut webdav = share(ShareProvider::Webdav);
+        webdav.allowed_clients = vec!["files.example.test".into()];
+        assert!(
+            plan(
+                &PrivilegedRequest::ApplyShares {
+                    shares: vec![webdav]
+                },
+                &paths("webdav-hostname")
             )
             .is_err()
         );
