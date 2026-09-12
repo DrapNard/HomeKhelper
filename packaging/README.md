@@ -43,8 +43,10 @@ The helper refuses to edit the administrator-owned main Samba configuration or a
 until this include is present.
 
 The optional Tailnet policy bridge is off by default and does not appear in the web UI. Enable
-`HOMEKHELPER_TAILNET_POLICY=true` only alongside a reviewed Tailscale/Headscale identity source;
-the bridge is policy context, never a replacement for HomeKhelper ACLs.
+`HOMEKHELPER_TAILNET_POLICY=true` only alongside an absolute,
+administrator-reviewed `HOMEKHELPER_TAILNET_STATUS_COMMAND` path to the local Tailscale CLI. The
+same client interface works with Tailscale or Headscale; the bridge is policy context, never a
+replacement for HomeKhelper ACLs.
 
 ## macOS / launchd
 
