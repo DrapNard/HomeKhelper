@@ -1246,7 +1246,11 @@ async fn oidc_callback(
         );
     }
     let max_age = session.expires_at_unix.saturating_sub(current_unix());
-    let cookie = session_cookie(&session.token, max_age, state.secure_cookies);
+    // This response is reached from an external identity provider. `SameSite=Strict` would
+    // prevent Chromium from attaching the freshly issued session on the immediate top-level
+    // return navigation, leaving a successful OIDC login appearing anonymous. Lax remains
+    // protected by the session-bound CSRF token for unsafe requests.
+    let cookie = oidc_session_cookie(&session.token, max_age, state.secure_cookies);
     let mut response = Redirect::to("/").into_response();
     match axum::http::HeaderValue::from_str(&cookie) {
         Ok(value) => {
@@ -1785,6 +1789,13 @@ fn session_cookie(token: &str, max_age: u64, secure: bool) -> String {
     let secure = if secure { "; Secure" } else { "" };
     format!(
         "homekhelper_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"
+    )
+}
+
+fn oidc_session_cookie(token: &str, max_age: u64, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "homekhelper_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}"
     )
 }
 
@@ -2598,6 +2609,7 @@ mod tests {
             .find(|cookie| cookie.starts_with("homekhelper_session="))
             .unwrap();
         assert!(session.contains("HttpOnly"));
+        assert!(session.contains("SameSite=Lax"));
         assert!(cookies.iter().any(|cookie| {
             cookie.starts_with("homekhelper_oidc_state=") && cookie.contains("Max-Age=0")
         }));

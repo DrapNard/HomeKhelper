@@ -131,7 +131,10 @@ def main() -> None:
             )
         )
         if session["status"] != 200:
-            raise RuntimeError("OIDC callback did not establish a browser session")
+            raise RuntimeError(
+                "OIDC callback did not establish a browser session: "
+                f"status={session['status']}, body={session['body']}"
+            )
         subject = session["body"].get("subject", {})
         if subject.get("administrator"):
             raise RuntimeError("OIDC user was incorrectly granted administrator access")
