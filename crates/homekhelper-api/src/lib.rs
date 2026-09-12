@@ -341,7 +341,7 @@ impl IntoResponse for ApiErrorResponse {
     }
 }
 
-async fn security_headers(mut response: Response) -> Response {
+async fn security_headers(mut response: Response, external_tls: bool) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         "content-security-policy",
@@ -371,6 +371,17 @@ async fn security_headers(mut response: Response) -> Response {
             .parse()
             .expect("static frame options header is valid"),
     );
+    // The daemon accepts an externally terminated HTTPS deployment only when configuration has
+    // explicitly enabled secure cookies. Advertise HSTS in that same mode, but never on the
+    // loopback HTTP development listener where browsers would otherwise cache a false policy.
+    if external_tls {
+        headers.insert(
+            "strict-transport-security",
+            "max-age=15552000"
+                .parse()
+                .expect("static HSTS header is valid"),
+        );
+    }
     response
 }
 
@@ -2079,6 +2090,7 @@ async fn web_css() -> impl IntoResponse {
 }
 
 pub fn router(state: ApiState) -> Router {
+    let external_tls = state.secure_cookies;
     Router::new()
         .route("/", get(web_index))
         .route("/favicon.ico", get(favicon))
@@ -2155,7 +2167,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/policy/check", post(policy_check))
         .route("/api/v1/audit", get(audit_records))
         .route("/api/v1/events", get(events_ws))
-        .layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::map_response(move |response| {
+            security_headers(response, external_tls)
+        }))
         .layer(axum::middleware::from_fn(api_cache_control))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -2233,6 +2247,19 @@ mod tests {
         );
         headers.insert(TRUSTED_SOURCE_IP_HEADER, "not-an-ip".parse().unwrap());
         assert!(trusted_policy_context(&headers).is_empty());
+    }
+
+    #[tokio::test]
+    async fn hsts_is_sent_only_for_explicit_external_tls() {
+        let tls = security_headers(StatusCode::OK.into_response(), true).await;
+        assert_eq!(
+            tls.headers()
+                .get("strict-transport-security")
+                .and_then(|value| value.to_str().ok()),
+            Some("max-age=15552000")
+        );
+        let loopback = security_headers(StatusCode::OK.into_response(), false).await;
+        assert!(!loopback.headers().contains_key("strict-transport-security"));
     }
 
     #[tokio::test]
