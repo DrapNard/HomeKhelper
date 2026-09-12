@@ -192,6 +192,12 @@ fn current_unix() -> u64 {
 #[async_trait]
 pub trait PolicyProvider: Send + Sync {
     fn id(&self) -> &str;
+    /// Add verified attributes to a policy request before persistent ACL rules are evaluated.
+    /// Implementations must never copy caller-controlled headers or request-body values into this
+    /// context without independently authenticating them.
+    async fn enrich_context(&self, _subject: &Subject, _request: &mut PolicyRequest) -> Result<()> {
+        Ok(())
+    }
     async fn evaluate(
         &self,
         subject: &Subject,
@@ -252,10 +258,29 @@ impl PolicyEngine {
     }
 
     pub async fn evaluate(&self, subject: &Subject, request: &PolicyRequest) -> PolicyDecision {
+        let providers: Vec<_> = self
+            .providers
+            .read()
+            .expect("policy provider lock poisoned")
+            .iter()
+            .map(|(id, provider)| (id.clone(), Arc::clone(provider)))
+            .collect();
+        let mut request = request.clone();
+        for (provider_id, provider) in &providers {
+            if let Err(error) = provider.enrich_context(subject, &mut request).await {
+                return PolicyDecision {
+                    allowed: false,
+                    reason: format!(
+                        "policy provider {provider_id} context resolution failed: {error}"
+                    ),
+                    obligations: vec![],
+                };
+            }
+        }
         match self.rules() {
             Ok(rules) => {
                 for rule in rules {
-                    if rule_matches(&rule, subject, request) {
+                    if rule_matches(&rule, subject, &request) {
                         return PolicyDecision {
                             allowed: rule.effect == AclEffect::Allow,
                             reason: format!("ACL rule {}", rule.id),
@@ -297,16 +322,8 @@ impl PolicyEngine {
             };
         }
 
-        let providers: Vec<_> = self
-            .providers
-            .read()
-            .expect("policy provider lock poisoned")
-            .iter()
-            .map(|(id, provider)| (id.clone(), Arc::clone(provider)))
-            .collect();
-
         for (provider_id, provider) in providers {
-            match provider.evaluate(subject, request).await {
+            match provider.evaluate(subject, &request).await {
                 Ok(Some(decision)) => return decision,
                 Ok(None) => {}
                 Err(error) => {
@@ -916,6 +933,62 @@ mod tests {
         assert!(reloaded.evaluate(&subject, &request).await.allowed);
         assert!(
             !reloaded
+                .evaluate(
+                    &subject,
+                    &PolicyRequest {
+                        resource: "share:photos".into(),
+                        action: "share.connect".into(),
+                        context: Default::default(),
+                    }
+                )
+                .await
+                .allowed
+        );
+    }
+
+    struct NetworkContextProvider;
+
+    #[async_trait]
+    impl PolicyProvider for NetworkContextProvider {
+        fn id(&self) -> &str {
+            "test.network-context"
+        }
+
+        async fn enrich_context(&self, _: &Subject, request: &mut PolicyRequest) -> Result<()> {
+            request
+                .context
+                .insert("network_node".into(), "node:verified".into());
+            Ok(())
+        }
+
+        async fn evaluate(&self, _: &Subject, _: &PolicyRequest) -> Result<Option<PolicyDecision>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_enrichment_precedes_persistent_acl_evaluation() {
+        let policy = PolicyEngine::new(StateStore::open(":memory:").unwrap());
+        policy.register(Arc::new(NetworkContextProvider));
+        policy
+            .upsert_rule(&AclRule {
+                id: "verified-network-node".into(),
+                priority: 1,
+                subject: AclSubject::NetworkNode("node:verified".into()),
+                resource: "share:photos".into(),
+                action: "share.connect".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        let subject = Subject {
+            id: uuid::Uuid::nil(),
+            username: "guest".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        };
+        assert!(
+            policy
                 .evaluate(
                     &subject,
                     &PolicyRequest {

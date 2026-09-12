@@ -152,6 +152,12 @@ This avoids a network ACL plugin unexpectedly controlling unrelated storage admi
 
 A Headscale/Tailscale policy plugin is a primary use case.
 
+When enabled, the built-in bridge resolves a Tailnet source only through the local Tailscale
+client's `status --json` output. It is compatible with either the hosted Tailscale control plane
+or Headscale because both use that client interface. Resolution is bounded by a short timeout and
+a 30-second cache; it does not poll while idle. A missing client, timed-out status call, or unknown
+Tailnet source contributes no identity and therefore cannot grant access.
+
 The plugin may expose or consume:
 
 - tailnet identity;

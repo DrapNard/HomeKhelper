@@ -1039,6 +1039,8 @@ dependencies = [
  "homekhelper-auth",
  "homekhelper-core",
  "homekhelper-plugin-api",
+ "serde",
+ "serde_json",
  "tokio",
  "uuid",
 ]

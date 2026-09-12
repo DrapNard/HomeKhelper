@@ -1,29 +1,215 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use homekhelper_auth::Subject;
 use homekhelper_core::{PolicyDecision, PolicyProvider, PolicyRequest};
 use homekhelper_plugin_api::{Plugin, PluginMetadata, PluginTier, UiContribution};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{process::Command, sync::Mutex, time::timeout};
+
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailnetIdentity {
+    pub login: Option<String>,
+    pub node: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[async_trait]
+pub trait TailnetIdentityResolver: Send + Sync {
+    /// `None` means that the source is not a currently verified Tailnet peer; never allow.
+    async fn resolve_source(&self, source_ip: IpAddr) -> Result<Option<TailnetIdentity>>;
+}
+
 #[derive(Default)]
-pub struct TailnetPolicyPlugin;
+struct DisabledResolver;
+
+#[async_trait]
+impl TailnetIdentityResolver for DisabledResolver {
+    async fn resolve_source(&self, _: IpAddr) -> Result<Option<TailnetIdentity>> {
+        Ok(None)
+    }
+}
+
+#[derive(Clone)]
+pub struct CommandTailnetResolver {
+    executable: PathBuf,
+    cache: Arc<Mutex<Option<CachedStatus>>>,
+}
+
+#[derive(Clone)]
+struct CachedStatus {
+    loaded_at: Instant,
+    status: TailnetStatus,
+}
+
+impl CommandTailnetResolver {
+    pub fn new(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+            cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn status(&self) -> Result<TailnetStatus> {
+        let mut cache = self.cache.lock().await;
+        if let Some(cached) = cache.as_ref()
+            && cached.loaded_at.elapsed() < STATUS_CACHE_TTL
+        {
+            return Ok(cached.status.clone());
+        }
+        let mut command = Command::new(&self.executable);
+        command
+            .args(["status", "--json"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .kill_on_drop(true);
+        let output = timeout(STATUS_TIMEOUT, command.output())
+            .await
+            .context("tailscale status command timed out")??;
+        if !output.status.success() {
+            anyhow::bail!("tailscale status command failed with {}", output.status);
+        }
+        let status: TailnetStatus =
+            serde_json::from_slice(&output.stdout).context("parse tailscale status JSON")?;
+        *cache = Some(CachedStatus {
+            loaded_at: Instant::now(),
+            status: status.clone(),
+        });
+        Ok(status)
+    }
+}
+
+#[async_trait]
+impl TailnetIdentityResolver for CommandTailnetResolver {
+    async fn resolve_source(&self, source_ip: IpAddr) -> Result<Option<TailnetIdentity>> {
+        if !is_tailnet_ip(source_ip) {
+            return Ok(None);
+        }
+        self.status().await?.identity_for(source_ip)
+    }
+}
+
+fn is_tailnet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]),
+        IpAddr::V6(ip) => ip.octets()[..6] == [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0],
+    }
+}
+
+#[derive(Clone, Deserialize)]
+struct TailnetStatus {
+    #[serde(rename = "Self")]
+    self_node: Option<TailnetNode>,
+    #[serde(rename = "Peer", default)]
+    peers: BTreeMap<String, TailnetNode>,
+}
+
+impl TailnetStatus {
+    fn identity_for(&self, source_ip: IpAddr) -> Result<Option<TailnetIdentity>> {
+        for node in self.self_node.iter().chain(self.peers.values()) {
+            if node
+                .tailscale_ips
+                .iter()
+                .filter_map(|value| value.parse::<IpAddr>().ok())
+                .any(|ip| ip == source_ip)
+            {
+                return Ok(Some(node.identity()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Deserialize)]
+struct TailnetNode {
+    #[serde(rename = "ID")]
+    id: Option<String>,
+    #[serde(rename = "TailscaleIPs", default)]
+    tailscale_ips: Vec<String>,
+    #[serde(rename = "LoginName")]
+    login_name: Option<String>,
+    #[serde(rename = "UserLogin")]
+    user_login: Option<String>,
+    #[serde(rename = "Tags", default)]
+    tags: Vec<String>,
+}
+
+impl TailnetNode {
+    fn identity(&self) -> TailnetIdentity {
+        let mut tags = self.tags.clone();
+        tags.sort();
+        tags.dedup();
+        TailnetIdentity {
+            login: self.login_name.clone().or_else(|| self.user_login.clone()),
+            node: self.id.as_ref().map(|id| format!("node:{id}")),
+            tags,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TailnetPolicyPlugin {
+    resolver: Arc<dyn TailnetIdentityResolver>,
+}
+
+impl Default for TailnetPolicyPlugin {
+    fn default() -> Self {
+        Self::new(Arc::new(DisabledResolver))
+    }
+}
+
+impl TailnetPolicyPlugin {
+    pub fn new(resolver: Arc<dyn TailnetIdentityResolver>) -> Self {
+        Self { resolver }
+    }
+    pub fn with_status_command(executable: impl Into<PathBuf>) -> Self {
+        Self::new(Arc::new(CommandTailnetResolver::new(executable)))
+    }
+}
+
 #[async_trait]
 impl PolicyProvider for TailnetPolicyPlugin {
     fn id(&self) -> &str {
         "network.tailnet-policy"
     }
-    async fn evaluate(&self, _: &Subject, r: &PolicyRequest) -> Result<Option<PolicyDecision>> {
-        let Some(tags) = r.context.get("tailnet_tags") else {
-            return Ok(None);
+    async fn enrich_context(&self, _: &Subject, request: &mut PolicyRequest) -> Result<()> {
+        let Some(source_ip) = request
+            .context
+            .get("source_ip")
+            .and_then(|value| value.parse::<IpAddr>().ok())
+        else {
+            return Ok(());
         };
-        if tags.split(',').any(|x| x.trim() == "tag:admin") {
-            return Ok(Some(PolicyDecision {
-                allowed: true,
-                reason: "tailnet tag:admin policy".into(),
-                obligations: vec![],
-            }));
+        let Some(identity) = self.resolver.resolve_source(source_ip).await? else {
+            return Ok(());
+        };
+        if let Some(login) = identity.login {
+            request.context.insert("network_login".into(), login);
         }
+        if let Some(node) = identity.node {
+            request.context.insert("network_node".into(), node);
+        }
+        if !identity.tags.is_empty() {
+            request
+                .context
+                .insert("network_tags".into(), identity.tags.join(","));
+        }
+        Ok(())
+    }
+    async fn evaluate(&self, _: &Subject, _: &PolicyRequest) -> Result<Option<PolicyDecision>> {
         Ok(None)
     }
 }
+
 #[async_trait]
 impl Plugin for TailnetPolicyPlugin {
     fn metadata(&self) -> PluginMetadata {
@@ -47,7 +233,14 @@ impl Plugin for TailnetPolicyPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    #[derive(Clone)]
+    struct TestResolver(Option<TailnetIdentity>);
+    #[async_trait]
+    impl TailnetIdentityResolver for TestResolver {
+        async fn resolve_source(&self, _: IpAddr) -> Result<Option<TailnetIdentity>> {
+            Ok(self.0.clone())
+        }
+    }
     fn subject() -> Subject {
         Subject {
             id: uuid::Uuid::nil(),
@@ -57,54 +250,59 @@ mod tests {
             capabilities: Default::default(),
         }
     }
-
     #[tokio::test]
-    async fn admin_tag_grants_the_documented_policy_decision() {
-        let request = PolicyRequest {
-            resource: "server".into(),
-            action: "server.view".into(),
-            context: [("tailnet_tags".into(), "tag:member,tag:admin".into())]
+    async fn verified_tailnet_identity_enriches_context() {
+        let plugin = TailnetPolicyPlugin::new(Arc::new(TestResolver(Some(TailnetIdentity {
+            login: Some("alice@example.test".into()),
+            node: Some("node:alice-laptop".into()),
+            tags: vec!["tag:family".into(), "tag:media".into()],
+        }))));
+        let mut request = PolicyRequest {
+            resource: "share:photos".into(),
+            action: "share.connect".into(),
+            context: [("source_ip".into(), "100.64.0.12".into())]
                 .into_iter()
                 .collect(),
         };
-        assert!(
-            TailnetPolicyPlugin
-                .evaluate(&subject(), &request)
-                .await
-                .unwrap()
-                .unwrap()
-                .allowed
+        plugin
+            .enrich_context(&subject(), &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            request.context.get("network_login").map(String::as_str),
+            Some("alice@example.test")
+        );
+        assert_eq!(
+            request.context.get("network_node").map(String::as_str),
+            Some("node:alice-laptop")
+        );
+        assert_eq!(
+            request.context.get("network_tags").map(String::as_str),
+            Some("tag:family,tag:media")
         );
     }
-
-    #[tokio::test]
-    async fn absent_or_non_admin_tags_do_not_grant_access() {
-        let plugin = TailnetPolicyPlugin;
-        let request = PolicyRequest {
-            resource: "server".into(),
-            action: "server.view".into(),
-            context: Default::default(),
-        };
+    #[test]
+    fn status_maps_only_verified_source_node() {
+        let status: TailnetStatus = serde_json::from_str(r#"{"Self":{"ID":"self","TailscaleIPs":["100.64.0.1"]},"Peer":{"peer":{"ID":"peer-id","TailscaleIPs":["100.64.0.12"],"LoginName":"alice@example.test","Tags":["tag:family","tag:family"]}}}"#).unwrap();
+        let identity = status
+            .identity_for("100.64.0.12".parse().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.node.as_deref(), Some("node:peer-id"));
+        assert_eq!(identity.login.as_deref(), Some("alice@example.test"));
+        assert_eq!(identity.tags, ["tag:family"]);
         assert!(
-            plugin
-                .evaluate(&subject(), &request)
-                .await
+            status
+                .identity_for("100.64.0.99".parse().unwrap())
                 .unwrap()
                 .is_none()
         );
-        let request = PolicyRequest {
-            resource: "server".into(),
-            action: "server.view".into(),
-            context: [("tailnet_tags".into(), "tag:member".into())]
-                .into_iter()
-                .collect(),
-        };
-        assert!(
-            plugin
-                .evaluate(&subject(), &request)
-                .await
-                .unwrap()
-                .is_none()
-        );
+    }
+    #[test]
+    fn only_tailscale_ranges_trigger_resolution() {
+        assert!(is_tailnet_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_tailnet_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(!is_tailnet_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_tailnet_ip("192.168.1.2".parse().unwrap()));
     }
 }

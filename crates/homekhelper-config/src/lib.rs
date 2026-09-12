@@ -22,6 +22,9 @@ pub struct Config {
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
     /// web UI until a real identity source is configured by an administrator.
     pub tailnet_policy: bool,
+    /// Absolute path to the local Tailscale CLI. The client may use either Tailscale's hosted
+    /// control plane or Headscale; HomeKhelper consumes only its authenticated local status API.
+    pub tailnet_status_command: Option<PathBuf>,
     /// Optional generic OIDC relying-party configuration. The client secret itself is referenced
     /// by key and belongs in SecretStore, never in this environment configuration or SQLite.
     pub oidc: Option<OidcSettings>,
@@ -59,6 +62,7 @@ impl Default for Config {
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
             tailnet_policy: false,
+            tailnet_status_command: None,
             oidc: None,
             webauthn: None,
         }
@@ -100,6 +104,13 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_TAILNET_POLICY") {
             config.tailnet_policy = parse_bool("HOMEKHELPER_TAILNET_POLICY", &enabled)?;
+        }
+        if let Ok(path) = std::env::var("HOMEKHELPER_TAILNET_STATUS_COMMAND") {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                bail!("HOMEKHELPER_TAILNET_STATUS_COMMAND must be an absolute path")
+            }
+            config.tailnet_status_command = Some(path);
         }
         config.oidc = oidc_from_environment()?;
         config.webauthn = webauthn_from_environment()?;
@@ -171,6 +182,9 @@ fn validate_security(config: &Config) -> Result<()> {
         bail!(
             "HOMEKHELPER_DEV_BOOTSTRAP_AUTH may only be enabled while listening on a loopback address"
         )
+    }
+    if config.tailnet_policy && config.tailnet_status_command.is_none() {
+        bail!("HOMEKHELPER_TAILNET_POLICY requires HOMEKHELPER_TAILNET_STATUS_COMMAND")
     }
     if !config.listen.ip().is_loopback() && !config.external_tls {
         bail!(
@@ -245,6 +259,7 @@ mod tests {
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
             tailnet_policy: false,
+            tailnet_status_command: None,
             oidc: None,
             webauthn: None,
         };
@@ -266,6 +281,7 @@ mod tests {
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
             tailnet_policy: false,
+            tailnet_status_command: None,
             oidc: None,
             webauthn: None,
         };
@@ -289,6 +305,13 @@ mod tests {
     fn optional_tailnet_policy_defaults_to_off() {
         assert!(!Config::default().tailnet_policy);
         assert!(parse_bool("HOMEKHELPER_TAILNET_POLICY", "true").unwrap());
+        let mut configured = Config {
+            tailnet_policy: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&configured).is_err());
+        configured.tailnet_status_command = Some(PathBuf::from("/usr/bin/tailscale"));
+        assert!(validate_security(&configured).is_ok());
     }
 
     #[test]

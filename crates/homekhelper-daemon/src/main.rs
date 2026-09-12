@@ -511,7 +511,12 @@ async fn main() -> Result<()> {
     };
     core.plugins.register(shares).await?;
     if config.tailnet_policy {
-        let tailnet = Arc::new(TailnetPolicyPlugin);
+        let tailnet = Arc::new(TailnetPolicyPlugin::with_status_command(
+            config
+                .tailnet_status_command
+                .as_ref()
+                .expect("validated Tailnet configuration includes a status command"),
+        ));
         core.policy.register(tailnet.clone());
         core.plugins.register(tailnet).await?;
     }
