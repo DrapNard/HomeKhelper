@@ -8,9 +8,9 @@ The current backends are pre-alpha foundations.
 - Optional OIDC uses discovery, Authorization Code with PKCE S256, a single-use browser-bound
   transaction state, nonce-bound signed ID-token validation against the provider JWKS, and
   non-administrative external identity provisioning. A disposable Debian VM now exercises the
-  complete browser flow against a real TLS-protected Keycloak realm and private CA. Authentik and
-  Kanidm interoperability still need equivalent integration coverage before a broad provider
-  support claim.
+  complete browser flow against real TLS-protected Keycloak and Kanidm providers with private
+  CAs. Authentik interoperability still needs equivalent integration coverage before a broad
+  provider support claim.
 - Optional WebAuthn passkeys require an exact HTTPS relying-party origin. Registration is bound
   to the authenticated browser CSRF token; registration and login state are persisted server-side,
   expire, are single-use, and are bounded. A disposable Debian VM exercises a real HTTPS proxy,
