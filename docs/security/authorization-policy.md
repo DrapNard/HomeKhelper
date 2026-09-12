@@ -260,6 +260,20 @@ Possible attributes:
 
 Sensitive dynamic checks must remain server-side.
 
+## Persistent ACL subjects
+
+The built-in ACL store persists rules for local users, groups, roles, and everyone, plus optional
+network-aware subjects:
+
+- `network_login` for a verified network identity;
+- `network_node` for a verified node identifier;
+- `network_tag` for one verified tag among a request's network tags;
+- `context` for an exact trusted context key/value pair.
+
+Missing context never matches a contextual rule. Context is resolved by the daemon or a verified
+identity provider; raw caller-controlled headers and request bodies must not populate it. Normal
+ACL priority and deny precedence apply to these subjects exactly as they do to local subjects.
+
 ## Obligations
 
 A policy provider may return obligations in addition to allow/deny.

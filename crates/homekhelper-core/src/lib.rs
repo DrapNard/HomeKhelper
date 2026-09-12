@@ -27,6 +27,18 @@ pub enum AclSubject {
     Group(String),
     Role(String),
     Everyone,
+    /// A verified identity supplied by an optional network identity provider.
+    NetworkLogin(String),
+    /// A verified network node identifier supplied by an optional network identity provider.
+    NetworkNode(String),
+    /// A verified network tag. A request may carry several tags.
+    NetworkTag(String),
+    /// A value in a trusted invocation context. API handlers must never populate this from a
+    /// caller-controlled request body or header without independently verifying the value.
+    Context {
+        key: String,
+        value: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,6 +88,8 @@ pub struct PolicyRequest {
     pub resource: String,
     pub action: String,
     #[serde(default)]
+    /// Trusted request attributes resolved by the daemon or an authorized identity provider.
+    /// This is not a place for raw client-supplied data: `Context` ACL subjects rely on it.
     pub context: BTreeMap<String, String>,
 }
 
@@ -334,6 +348,31 @@ fn validate_acl_rule(rule: &AclRule) -> Result<()> {
             return Err(anyhow!("ACL {label} pattern is invalid"));
         }
     }
+    match &rule.subject {
+        AclSubject::Everyone => {}
+        AclSubject::User(value)
+        | AclSubject::Group(value)
+        | AclSubject::Role(value)
+        | AclSubject::NetworkLogin(value)
+        | AclSubject::NetworkNode(value)
+        | AclSubject::NetworkTag(value) => validate_acl_subject_component("subject", value)?,
+        AclSubject::Context { key, value } => {
+            validate_acl_subject_component("context key", key)?;
+            validate_acl_subject_component("context value", value)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_acl_subject_component(label: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 256
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'@')
+        })
+    {
+        return Err(anyhow!("ACL {label} must be a portable identifier"));
+    }
     Ok(())
 }
 
@@ -343,6 +382,22 @@ fn rule_matches(rule: &AclRule, subject: &Subject, request: &PolicyRequest) -> b
         AclSubject::Group(group) => subject.groups.contains(group),
         AclSubject::Role(role) => subject.roles.contains(role),
         AclSubject::Everyone => true,
+        AclSubject::NetworkLogin(login) => request
+            .context
+            .get("network_login")
+            .is_some_and(|value| value == login),
+        AclSubject::NetworkNode(node) => request
+            .context
+            .get("network_node")
+            .is_some_and(|value| value == node),
+        AclSubject::NetworkTag(tag) => request
+            .context
+            .get("network_tags")
+            .is_some_and(|tags| tags.split(',').any(|candidate| candidate.trim() == tag)),
+        AclSubject::Context { key, value } => request
+            .context
+            .get(key)
+            .is_some_and(|actual| actual == value),
     };
     subject_matches
         && pattern_matches(&rule.resource, &request.resource)
@@ -794,6 +849,84 @@ mod tests {
         rule.resource = "app:*".into();
         rule.id = "unsafe id".into();
         assert!(validate_acl_rule(&rule).is_err());
+        rule.id = "valid-rule".into();
+        rule.subject = AclSubject::NetworkTag("tag:family".into());
+        assert!(validate_acl_rule(&rule).is_ok());
+        rule.subject = AclSubject::Context {
+            key: "source_ip".into(),
+            value: "192.168.1.20".into(),
+        };
+        assert!(validate_acl_rule(&rule).is_ok());
+        rule.subject = AclSubject::NetworkNode("not a node id".into());
+        assert!(validate_acl_rule(&rule).is_err());
+    }
+
+    #[tokio::test]
+    async fn network_and_context_subjects_require_matching_trusted_context() {
+        let state = StateStore::open(":memory:").unwrap();
+        let policy = PolicyEngine::new(state.clone());
+        policy
+            .upsert_rule(&AclRule {
+                id: "family-network".into(),
+                priority: 10,
+                subject: AclSubject::NetworkTag("tag:family".into()),
+                resource: "share:photos".into(),
+                action: "share.connect".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        policy
+            .upsert_rule(&AclRule {
+                id: "deny-guest-node".into(),
+                priority: 10,
+                subject: AclSubject::NetworkNode("node:guest-laptop".into()),
+                resource: "share:photos".into(),
+                action: "share.connect".into(),
+                effect: AclEffect::Deny,
+            })
+            .unwrap();
+        let subject = Subject {
+            id: uuid::Uuid::nil(),
+            username: "guest".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        };
+        let request = PolicyRequest {
+            resource: "share:photos".into(),
+            action: "share.connect".into(),
+            context: [
+                ("network_tags".into(), "tag:family,tag:media".into()),
+                ("network_node".into(), "node:guest-laptop".into()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert!(!policy.evaluate(&subject, &request).await.allowed);
+
+        let request = PolicyRequest {
+            context: [("network_tags".into(), "tag:family".into())]
+                .into_iter()
+                .collect(),
+            ..request
+        };
+        assert!(policy.evaluate(&subject, &request).await.allowed);
+
+        let reloaded = PolicyEngine::new(state);
+        assert!(reloaded.evaluate(&subject, &request).await.allowed);
+        assert!(
+            !reloaded
+                .evaluate(
+                    &subject,
+                    &PolicyRequest {
+                        resource: "share:photos".into(),
+                        action: "share.connect".into(),
+                        context: Default::default(),
+                    }
+                )
+                .await
+                .allowed
+        );
     }
 
     #[tokio::test]
