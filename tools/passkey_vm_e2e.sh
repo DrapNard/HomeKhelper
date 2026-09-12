@@ -29,6 +29,7 @@ cleanup() {
 }
 trap cleanup EXIT
 command -v certutil >/dev/null || { apt-get update >/dev/null; apt-get install --yes libnss3-tools >/dev/null; }
+command -v nginx >/dev/null || { apt-get update >/dev/null; apt-get install --yes nginx >/dev/null; }
 openssl req -x509 -new -nodes -newkey rsa:2048 -keyout "$test_root/key.pem" -out "$test_root/cert.pem" \
   -days 1 -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1
 cat > "$test_root/nginx.conf" <<EOF

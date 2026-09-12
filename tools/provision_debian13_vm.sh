@@ -13,6 +13,7 @@ readonly image_name='debian-13-genericcloud-amd64.qcow2'
 readonly image_url="https://cloud.debian.org/images/cloud/trixie/latest/${image_name}"
 readonly checksums_url='https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS'
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+readonly disk_size="${HOMEKHELPER_VM_DISK_SIZE:-12G}"
 readonly ssh_key="$vm_root/id_ed25519"
 readonly known_hosts="$vm_root/known_hosts"
 readonly base_image="$vm_root/$image_name"
@@ -26,6 +27,10 @@ for command in curl qemu-img qemu-system-x86_64 ssh ssh-keygen ssh-keyscan xorri
         exit 1
     }
 done
+[[ $disk_size =~ ^[1-9][0-9]*G$ ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_DISK_SIZE must be a whole number of GiB (for example 12G)' >&2
+    exit 2
+}
 
 if [[ -e $vm_root ]]; then
     printf 'refusing to replace existing VM directory: %s\n' "$vm_root" >&2
@@ -59,6 +64,10 @@ grep --fixed-strings -- " ${image_name}" "$vm_root/SHA512SUMS" > "$vm_root/image
 rm -- "$vm_root/SHA512SUMS" "$vm_root/image.sha512"
 
 qemu-img create -f qcow2 -F qcow2 -b "$base_image" "$overlay_image" >/dev/null
+# The generic Debian image is roughly 3 GiB. Browser, Samba/NFS and OIDC provider tests need
+# temporary copies of the daemon and pinned container layers, so give the disposable VM a
+# bounded 12 GiB virtual disk. This affects only the overlay in `$vm_root`.
+qemu-img resize "$overlay_image" "$disk_size" >/dev/null
 ssh-keygen -q -t ed25519 -N '' -f "$ssh_key"
 chmod 0600 "$ssh_key"
 
