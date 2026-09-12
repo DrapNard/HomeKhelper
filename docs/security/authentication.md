@@ -53,7 +53,10 @@ uses Authorization Code with PKCE S256. A short-lived, single-use transaction is
 HttpOnly, SameSite=Lax cookie; the callback rejects a missing or mismatched cookie state. ID tokens
 must have a permitted asymmetric signature algorithm, a matching JWKS key, issuer, audience,
 authorized party where required, expiry, subject, and nonce. The provider client secret is resolved
-only through SecretStore.
+only through SecretStore. A successful OIDC callback creates an HttpOnly, SameSite=Lax session
+cookie so a browser can carry the session across the provider's top-level redirect; password and
+passkey sessions remain SameSite=Strict. Every unsafe request still requires the session-bound
+CSRF token.
 
 Verified external identities are mapped persistently and receive deterministic non-administrator
 local accounts. Provider groups are namespaced (for example `oidc:authentik:family`); they cannot
