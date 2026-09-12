@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SHARES_NAMESPACE: &str = "shares";
 const HELPER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_ALLOWED_CLIENTS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -211,6 +212,9 @@ impl SharesPlugin {
             || share.name.contains(['\n', '\r', '[', ']', '"'])
         {
             bail!("share name contains unsafe characters")
+        }
+        if share.allowed_clients.len() > MAX_ALLOWED_CLIENTS {
+            bail!("share has too many allowed clients")
         }
         for client in &share.allowed_clients {
             validate_client(&share.protocol, client)?;
@@ -478,6 +482,9 @@ mod tests {
         assert!(SharesPlugin::validate(&item).is_err());
         item = share(ShareProtocol::Smb);
         item.allowed_clients = vec!["host;rm".into()];
+        assert!(SharesPlugin::validate(&item).is_err());
+        item = share(ShareProtocol::Smb);
+        item.allowed_clients = vec!["192.0.2.1".into(); MAX_ALLOWED_CLIENTS + 1];
         assert!(SharesPlugin::validate(&item).is_err());
     }
 

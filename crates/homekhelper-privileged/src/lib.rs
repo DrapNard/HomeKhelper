@@ -328,6 +328,7 @@ fn restore_live_provider_state(
 }
 
 fn normalize_share(share: &ShareDefinition, paths: &HelperPaths) -> Result<ShareDefinition> {
+    const MAX_ALLOWED_CLIENTS: usize = 64;
     if !portable_identifier(&share.id) {
         bail!("share id must be a portable identifier")
     }
@@ -344,6 +345,9 @@ fn normalize_share(share: &ShareDefinition, paths: &HelperPaths) -> Result<Share
             .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
     {
         bail!("share path must be an absolute normalized managed path")
+    }
+    if share.allowed_clients.len() > MAX_ALLOWED_CLIENTS {
+        bail!("share has too many allowed clients")
     }
     for client in &share.allowed_clients {
         validate_client(&share.provider, client)?;
@@ -684,6 +688,17 @@ mod tests {
             plan(
                 &PrivilegedRequest::ApplyShares { shares: vec![nfs] },
                 &paths("nfs-without-client")
+            )
+            .is_err()
+        );
+        let mut many_clients = share(ShareProvider::Smb);
+        many_clients.allowed_clients = vec!["192.0.2.1".into(); 65];
+        assert!(
+            plan(
+                &PrivilegedRequest::ApplyShares {
+                    shares: vec![many_clients]
+                },
+                &paths("too-many-clients")
             )
             .is_err()
         );
