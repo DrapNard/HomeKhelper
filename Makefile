@@ -49,7 +49,7 @@ kanidm-oidc-vm-e2e:
 passkey-vm-e2e:
 	tools/passkey_vm_e2e.sh
 
-vm-e2e: webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e
+vm-e2e: policy-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e
 
 api-e2e:
 	cargo build -p homekhelperd
