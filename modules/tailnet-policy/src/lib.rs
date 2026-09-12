@@ -305,4 +305,46 @@ mod tests {
         assert!(!is_tailnet_ip("127.0.0.1".parse().unwrap()));
         assert!(!is_tailnet_ip("192.168.1.2".parse().unwrap()));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_resolver_parses_status_once_then_uses_its_short_cache() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-tailnet-status-{nonce}"));
+        fs::create_dir_all(&root).unwrap();
+        let command = root.join("tailscale-status");
+        fs::write(
+            &command,
+            "#!/bin/sh\nprintf '%s\\n' '{\"Peer\":{\"peer\":{\"ID\":\"peer-id\",\"TailscaleIPs\":[\"100.64.0.12\"],\"Tags\":[\"tag:family\"]}}}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let resolver = CommandTailnetResolver::new(&command);
+        let source = "100.64.0.12".parse().unwrap();
+        assert_eq!(
+            resolver
+                .resolve_source(source)
+                .await
+                .unwrap()
+                .unwrap()
+                .node
+                .as_deref(),
+            Some("node:peer-id")
+        );
+        fs::remove_file(&command).unwrap();
+        // The command is gone, so this successful second lookup proves that the cache rather
+        // than a permanent polling task supplies a recent identity.
+        assert!(resolver.resolve_source(source).await.unwrap().is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
