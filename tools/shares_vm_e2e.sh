@@ -60,6 +60,14 @@ unsafe_nfs_status=\$(curl -q --silent --output /dev/null --write-out '%{http_cod
 test "\$unsafe_nfs_status" = 400
 test "\$exports_before" = "\$(sha256sum "\$exports_file")"
 test ! -e "\$shares/unsafe-nfs-e2e"
+samba_before=\$(sha256sum /etc/samba/smb.conf.d/homekhelper.conf)
+unsafe_smb_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' \
+  --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' \
+  --data '{"id":"unsafe-smb-e2e","name":"Unsafe]\ninclude = /etc/shadow","path":"unsafe-smb-e2e","protocol":"smb","read_only":true,"allowed_clients":[]}' \
+  http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
+test "\$unsafe_smb_status" = 400
+test "\$samba_before" = "\$(sha256sum /etc/samba/smb.conf.d/homekhelper.conf)"
+test ! -e "\$shares/unsafe-smb-e2e"
 useradd --system --groups homekhelper --home-dir /nonexistent --shell /usr/sbin/nologin "\$smb_user"
 install --directory --owner "\$smb_user" --group "\$smb_user" --mode 0700 "\$shares/\$smb_id"
 install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$nfs_id"
