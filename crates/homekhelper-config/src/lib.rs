@@ -214,6 +214,9 @@ fn validate_security(config: &Config) -> Result<()> {
             "a non-loopback listener requires HOMEKHELPER_EXTERNAL_TLS=true behind an HTTPS reverse proxy"
         )
     }
+    if !config.trusted_proxy_ips.is_empty() && !config.external_tls {
+        bail!("HOMEKHELPER_TRUSTED_PROXY_IPS requires HOMEKHELPER_EXTERNAL_TLS=true")
+    }
     if let Some(socket) = &config.privileged_socket
         && !socket.is_absolute()
     {
@@ -350,6 +353,14 @@ mod tests {
         );
         assert!(parse_trusted_proxy_ips("127.0.0.1/8").is_err());
         assert!(parse_trusted_proxy_ips(" ").is_err());
+
+        let mut config = Config {
+            trusted_proxy_ips: vec!["127.0.0.1".parse().unwrap()],
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.external_tls = true;
+        assert!(validate_security(&config).is_ok());
     }
 
     #[test]
