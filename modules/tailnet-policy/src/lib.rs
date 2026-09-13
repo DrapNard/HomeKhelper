@@ -109,13 +109,18 @@ fn is_tailnet_ip(ip: IpAddr) -> bool {
 struct TailnetStatus {
     #[serde(rename = "Self")]
     self_node: Option<TailnetNode>,
+    // A newly enrolled Headscale client reports `Peer: null` until another node is visible.
     #[serde(rename = "Peer", default)]
-    peers: BTreeMap<String, TailnetNode>,
+    peers: Option<BTreeMap<String, TailnetNode>>,
 }
 
 impl TailnetStatus {
     fn identity_for(&self, source_ip: IpAddr) -> Result<Option<TailnetIdentity>> {
-        for node in self.self_node.iter().chain(self.peers.values()) {
+        for node in self
+            .self_node
+            .iter()
+            .chain(self.peers.iter().flat_map(|peers| peers.values()))
+        {
             if node
                 .tailscale_ips
                 .iter()
@@ -139,13 +144,15 @@ struct TailnetNode {
     login_name: Option<String>,
     #[serde(rename = "UserLogin")]
     user_login: Option<String>,
+    // Tailscale returns `null` rather than an empty array for an untagged Headscale node.
+    // Both forms mean that no network tags may be added to the authorization context.
     #[serde(rename = "Tags", default)]
-    tags: Vec<String>,
+    tags: Option<Vec<String>>,
 }
 
 impl TailnetNode {
     fn identity(&self) -> TailnetIdentity {
-        let mut tags = self.tags.clone();
+        let mut tags = self.tags.clone().unwrap_or_default();
         tags.sort();
         tags.dedup();
         TailnetIdentity {
@@ -296,6 +303,35 @@ mod tests {
                 .identity_for("100.64.0.99".parse().unwrap())
                 .unwrap()
                 .is_none()
+        );
+    }
+    #[test]
+    fn status_accepts_headscale_null_tags() {
+        let status: TailnetStatus = serde_json::from_str(
+            r#"{"Self":{"ID":"headscale-node","TailscaleIPs":["100.64.0.1"],"Tags":null}}"#,
+        )
+        .unwrap();
+        let identity = status
+            .identity_for("100.64.0.1".parse().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.node.as_deref(), Some("node:headscale-node"));
+        assert!(identity.tags.is_empty());
+    }
+    #[test]
+    fn status_accepts_headscale_without_peers() {
+        let status: TailnetStatus = serde_json::from_str(
+            r#"{"Self":{"ID":"headscale-node","TailscaleIPs":["100.64.0.1"]},"Peer":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status
+                .identity_for("100.64.0.1".parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .node
+                .as_deref(),
+            Some("node:headscale-node")
         );
     }
     #[test]

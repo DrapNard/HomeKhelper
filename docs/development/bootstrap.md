@@ -158,6 +158,45 @@ make install-vm-e2e
 
 `make vm-e2e` includes this check before the policy, share, SecretStore, and browser checks.
 
+### Dedicated Btrfs and TPM VM devices
+
+The VM provisioner can additionally create a separate, empty QCOW2 disk and attach an emulated
+TPM 2.0. Both are opt-in; neither option can select or modify a host disk:
+
+```bash
+HOMEKHELPER_PROVISION_VM=1 \
+HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13-btrfs-tpm \
+HOMEKHELPER_VM_BTRFS_DISK_SIZE=4G \
+HOMEKHELPER_VM_ENABLE_TPM2=1 \
+tools/provision_debian13_vm.sh
+```
+
+The Btrfs test continues to use a loop-backed file by default. To format the provisioner's
+dedicated VM disk, name it explicitly; the test rejects mounted and root devices before doing
+anything:
+
+```bash
+HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13-btrfs-tpm \
+HOMEKHELPER_RUN_BTRFS_VM_E2E=1 \
+HOMEKHELPER_BTRFS_VM_DEVICE=/dev/vdb \
+make btrfs-vm-e2e
+
+HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13-btrfs-tpm \
+HOMEKHELPER_RUN_TPM_VM_E2E=1 \
+make tpm-vm-e2e
+```
+
+The TPM test encrypts a fresh temporary credential with `systemd-creds --with-key=tpm2`, proves
+the ciphertext contains no plaintext, and validates decryption. It does not expose the generated
+secret in output.
+
+### Tailnet / Headscale policy integration
+
+`make tailnet-vm-e2e` requires a local Headscale container and an enrolled Tailscale client in the
+disposable VM. It validates the real client status format, then checks a `network_node` ACL through
+an isolated daemon behind an explicitly trusted loopback proxy. A known Headscale node is allowed;
+an unknown Tailnet IP and a forged internal source header are denied.
+
 ## Performance budget
 
 ```bash

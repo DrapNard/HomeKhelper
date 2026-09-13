@@ -14,12 +14,18 @@ readonly image_url="https://cloud.debian.org/images/cloud/trixie/latest/${image_
 readonly checksums_url='https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS'
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly disk_size="${HOMEKHELPER_VM_DISK_SIZE:-12G}"
+readonly btrfs_disk_size="${HOMEKHELPER_VM_BTRFS_DISK_SIZE:-}"
+readonly enable_tpm2="${HOMEKHELPER_VM_ENABLE_TPM2:-0}"
 readonly ssh_key="$vm_root/id_ed25519"
 readonly known_hosts="$vm_root/known_hosts"
 readonly base_image="$vm_root/$image_name"
 readonly overlay_image="$vm_root/homekhelper-debian13.qcow2"
+readonly btrfs_image="$vm_root/btrfs-test.qcow2"
 readonly seed_image="$vm_root/seed.iso"
 readonly pid_file="$vm_root/qemu.pid"
+readonly tpm_state="$vm_root/swtpm-state"
+readonly tpm_socket="$vm_root/swtpm.sock"
+readonly tpm_pid_file="$vm_root/swtpm.pid"
 
 for command in curl qemu-img qemu-system-x86_64 ssh ssh-keygen ssh-keyscan xorriso; do
     command -v "$command" >/dev/null || {
@@ -31,6 +37,20 @@ done
     printf '%s\n' 'HOMEKHELPER_VM_DISK_SIZE must be a whole number of GiB (for example 12G)' >&2
     exit 2
 }
+if [[ -n $btrfs_disk_size && ! $btrfs_disk_size =~ ^[1-9][0-9]*G$ ]]; then
+    printf '%s\n' 'HOMEKHELPER_VM_BTRFS_DISK_SIZE must be a whole number of GiB (for example 4G)' >&2
+    exit 2
+fi
+[[ $enable_tpm2 == 0 || $enable_tpm2 == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_ENABLE_TPM2 must be 0 or 1' >&2
+    exit 2
+}
+if [[ $enable_tpm2 == 1 ]]; then
+    command -v swtpm >/dev/null || {
+        printf '%s\n' 'missing required command: swtpm (required by HOMEKHELPER_VM_ENABLE_TPM2=1)' >&2
+        exit 1
+    }
+fi
 
 if [[ -e $vm_root ]]; then
     printf 'refusing to replace existing VM directory: %s\n' "$vm_root" >&2
@@ -42,6 +62,9 @@ install --directory --mode 0700 "$vm_root"
 cleanup() {
     status=$?
     if (( status != 0 )); then
+        if [[ $enable_tpm2 == 1 && -s $tpm_pid_file ]] && kill -0 "$(<"$tpm_pid_file")" 2>/dev/null; then
+            kill "$(<"$tpm_pid_file")" 2>/dev/null || true
+        fi
         rm -rf -- "$vm_root"
     fi
     exit "$status"
@@ -68,6 +91,11 @@ qemu-img create -f qcow2 -F qcow2 -b "$base_image" "$overlay_image" >/dev/null
 # temporary copies of the daemon and pinned container layers, so give the disposable VM a
 # bounded 12 GiB virtual disk. This affects only the overlay in `$vm_root`.
 qemu-img resize "$overlay_image" "$disk_size" >/dev/null
+if [[ -n $btrfs_disk_size ]]; then
+    # This is an independent empty QCOW2 image, never a host block device. The Btrfs integration
+    # test may format it only after an explicit VM-device selection.
+    qemu-img create -f qcow2 "$btrfs_image" "$btrfs_disk_size" >/dev/null
+fi
 ssh-keygen -q -t ed25519 -N '' -f "$ssh_key"
 chmod 0600 "$ssh_key"
 
@@ -82,18 +110,38 @@ xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed_image" \
 rm -rf -- "$vm_root/seed"
 
 start_vm() {
-    qemu-system-x86_64 \
+    local -a qemu_args=(
         -name homekhelper-debian13 \
         -machine accel=kvm:tcg \
         -cpu host \
         -m 4096 \
         -smp 2 \
         -drive "file=$overlay_image,format=qcow2,if=virtio" \
-        -drive "file=$seed_image,media=cdrom,readonly=on" \
+    )
+    if [[ -n $btrfs_disk_size ]]; then
+        qemu_args+=(-drive "file=$btrfs_image,format=qcow2,if=virtio")
+    fi
+    if [[ $enable_tpm2 == 1 ]]; then
+        if [[ ! -s $tpm_pid_file ]] || ! kill -0 "$(<"$tpm_pid_file")" 2>/dev/null; then
+            install --directory --mode 0700 "$tpm_state"
+            rm -f -- "$tpm_socket" "$tpm_pid_file"
+            swtpm socket --tpm2 --tpmstate "dir=$tpm_state" \
+                --ctrl "type=unixio,path=$tpm_socket" --daemon --pid "file=$tpm_pid_file"
+        fi
+        qemu_args+=(
+            -chardev "socket,id=chrtpm,path=$tpm_socket"
+            -tpmdev emulator,id=tpm0,chardev=chrtpm
+            -device tpm-crb,tpmdev=tpm0
+        )
+    fi
+    qemu_args+=(
+        -drive "file=$seed_image,media=cdrom,readonly=on"
         -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:${ssh_port}-:22" \
         -display none \
         -daemonize \
         -pidfile "$pid_file"
+    )
+    qemu-system-x86_64 "${qemu_args[@]}"
 }
 
 wait_for_ssh() {

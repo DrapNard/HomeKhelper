@@ -15,6 +15,13 @@ readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
+# Empty (the default) uses a disposable loop-backed file. Supplying a device is deliberately
+# opt-in and is intended only for the additional QCOW2 disk created by the VM provisioner.
+readonly btrfs_device="${HOMEKHELPER_BTRFS_VM_DEVICE:-}"
+if [[ -n $btrfs_device && ! $btrfs_device =~ ^/dev/[A-Za-z0-9._-]+$ ]]; then
+    printf '%s\n' 'HOMEKHELPER_BTRFS_VM_DEVICE must be a simple /dev device path' >&2
+    exit 2
+fi
 
 cargo test -p homekhelper-snapshotfs --test btrfs_integration --no-run
 test_binary=''
@@ -33,8 +40,10 @@ scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     "$test_binary" "$ssh_target:/tmp/homekhelper-btrfs-integration-test"
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
-    -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<'REMOTE'
+    -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
+    "bash -s -- '$btrfs_device'" <<'REMOTE'
 set -euo pipefail
+readonly requested_device=$1
 
 command -v btrfs >/dev/null || {
   export DEBIAN_FRONTEND=noninteractive
@@ -54,12 +63,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# `image` is a new regular file under the VM-only temporary directory. Formatting it cannot
-# affect the VM root filesystem or any host block device.
-truncate --size 1G "$image"
-mkfs.btrfs --force --quiet "$image"
 install --directory --mode 0700 "$mount_root"
-mount --options loop "$image" "$mount_root"
+if [ -n "$requested_device" ]; then
+  # This path is never inferred. It must be an unmounted non-root virtual disk explicitly named
+  # by the caller, normally the `btrfs-test.qcow2` disk attached to this disposable VM.
+  test "$(lsblk --nodeps --noheadings --output TYPE "$requested_device" | tr -d '[:space:]')" = disk
+  test -z "$(lsblk --noheadings --output MOUNTPOINT "$requested_device" | tr -d '[:space:]')"
+  root_source=$(findmnt --noheadings --output SOURCE --target / | tr -d '[:space:]')
+  root_disk=$(lsblk --noheadings --output PKNAME "$root_source" | tr -d '[:space:]')
+  test "$(basename "$requested_device")" != "$root_disk"
+  mkfs.btrfs --force --quiet "$requested_device"
+  mount "$requested_device" "$mount_root"
+else
+  # `image` is a new regular file under the VM-only temporary directory. Formatting it cannot
+  # affect the VM root filesystem or any host block device.
+  truncate --size 1G "$image"
+  mkfs.btrfs --force --quiet "$image"
+  mount --options loop "$image" "$mount_root"
+fi
 mounted=true
 
 HOMEKHELPER_RUN_BTRFS_INTEGRATION=1 \
