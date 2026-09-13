@@ -64,15 +64,13 @@ IPC/RPC.
 
 ### Scheduler
 
-The scheduler provides:
+The current scheduler foundation provides persisted, bounded one-shot jobs, cancellation, atomic
+claiming, and an event-driven wait-until-next-job primitive. It starts no worker or polling loop
+by itself; the module that owns a job is responsible for execution after claiming it.
 
--   one-shot jobs;
--   recurring jobs;
--   retries;
--   cancellation;
--   progress reporting;
--   timeouts;
--   persisted job state.
+Recurring jobs, retries, progress reporting, timeouts, and missed-run semantics are deliberately
+not advertised yet. They need explicit policy and time-zone behavior rather than an implicit
+background timer.
 
 Plugins should reuse it for backups, scrubs, indexing, updates, health
 checks, and synchronization.

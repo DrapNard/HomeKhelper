@@ -15,6 +15,7 @@ homekhelper-events = { path = "../homekhelper-events" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 homekhelper-platform = { path = "../homekhelper-platform" }
 homekhelper-state = { path = "../homekhelper-state" }
+tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

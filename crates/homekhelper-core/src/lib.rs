@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, RwLock},
+    time::Duration,
 };
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 const ACL_NAMESPACE: &str = "policy.acl";
@@ -19,6 +21,9 @@ const MAX_AUDIT_SUBJECT_CHARS: usize = 128;
 const MAX_AUDIT_RESOURCE_CHARS: usize = 512;
 const MAX_AUDIT_ACTION_CHARS: usize = 128;
 const MAX_AUDIT_REASON_CHARS: usize = 1_024;
+const SCHEDULED_JOBS_NAMESPACE: &str = "scheduler.jobs";
+const MAX_SCHEDULED_JOBS: usize = 4_096;
+const MAX_SCHEDULED_JOB_PAYLOAD_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +192,156 @@ fn current_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
+}
+
+/// A durable, one-shot job owned by a core service or plugin. Recurrence is intentionally not
+/// represented here: it needs explicit missed-run and time-zone semantics rather than a hidden
+/// periodic polling loop.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ScheduledJob {
+    pub id: String,
+    pub owner: String,
+    pub run_at_unix: u64,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+/// Persistent, event-driven scheduling primitive. It starts no task or thread itself; a service
+/// that owns executable jobs calls `wait_for_due` and then atomically `claim_due`. Consequently an
+/// installation with no scheduled work has no wake-up loop or runtime CPU cost.
+#[derive(Clone)]
+pub struct Scheduler {
+    state: StateStore,
+    changed: Arc<Notify>,
+}
+
+impl Scheduler {
+    pub fn new(state: StateStore) -> Self {
+        Self {
+            state,
+            changed: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn schedule(&self, job: ScheduledJob) -> Result<()> {
+        validate_scheduled_job(&job)?;
+        let existing = self.state.get(SCHEDULED_JOBS_NAMESPACE, &job.id)?;
+        if existing.is_none()
+            && self.state.list(SCHEDULED_JOBS_NAMESPACE)?.len() >= MAX_SCHEDULED_JOBS
+        {
+            anyhow::bail!("scheduled job limit reached")
+        }
+        self.state.put(
+            SCHEDULED_JOBS_NAMESPACE,
+            &job.id,
+            &serde_json::to_string(&job)?,
+        )?;
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<()> {
+        validate_scheduled_identifier("scheduled job id", id)?;
+        self.state.delete(SCHEDULED_JOBS_NAMESPACE, id)?;
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    pub fn jobs(&self) -> Result<Vec<ScheduledJob>> {
+        let mut jobs = self
+            .state
+            .list(SCHEDULED_JOBS_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<Vec<ScheduledJob>>>()?;
+        jobs.sort_by(|left, right| {
+            left.run_at_unix
+                .cmp(&right.run_at_unix)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(jobs)
+    }
+
+    /// Remove and return every job due at `now_unix` in one SQLite transaction. A second worker
+    /// therefore cannot execute the same persisted job after the first worker has claimed it.
+    pub fn claim_due(&self, now_unix: u64) -> Result<Vec<ScheduledJob>> {
+        self.state.transaction(|transaction| {
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+            let rows = statement.query_map([SCHEDULED_JOBS_NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut due = Vec::new();
+            for row in rows {
+                let (key, value) = row?;
+                let job: ScheduledJob = serde_json::from_str(&value)?;
+                if job.id != key {
+                    anyhow::bail!("scheduled job state key does not match its identifier")
+                }
+                validate_scheduled_job(&job)?;
+                if job.run_at_unix <= now_unix {
+                    due.push(job);
+                }
+            }
+            drop(statement);
+            for job in &due {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (SCHEDULED_JOBS_NAMESPACE, &job.id),
+                )?;
+            }
+            due.sort_by(|left, right| {
+                left.run_at_unix
+                    .cmp(&right.run_at_unix)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            Ok(due)
+        })
+    }
+
+    /// Sleep only until the earliest pending job, or wake immediately when schedule/cancel
+    /// changes it. The caller then chooses when to claim and execute due jobs.
+    pub async fn wait_for_due(&self) -> Result<()> {
+        loop {
+            // Create the waiter before reading state so an update between the read and await
+            // leaves a Notify permit and cannot strand the scheduler.
+            let changed = self.changed.notified();
+            let next_due = self.jobs()?.first().map(|job| job.run_at_unix);
+            let now = current_unix();
+            match next_due {
+                Some(run_at) if run_at <= now => return Ok(()),
+                Some(run_at) => {
+                    let delay = Duration::from_secs(run_at.saturating_sub(now));
+                    tokio::select! {
+                        _ = changed => {}
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                None => changed.await,
+            }
+        }
+    }
+}
+
+fn validate_scheduled_identifier(label: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
+    {
+        anyhow::bail!("{label} must be a portable identifier")
+    }
+    Ok(())
+}
+
+fn validate_scheduled_job(job: &ScheduledJob) -> Result<()> {
+    validate_scheduled_identifier("scheduled job id", &job.id)?;
+    validate_scheduled_identifier("scheduled job owner", &job.owner)?;
+    if serde_json::to_vec(&job.payload)?.len() > MAX_SCHEDULED_JOB_PAYLOAD_BYTES {
+        anyhow::bail!("scheduled job payload exceeds its bound")
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -592,6 +747,7 @@ pub struct Core {
     pub plugins: Arc<PluginManager>,
     pub policy: Arc<PolicyEngine>,
     pub platform: Arc<dyn Platform>,
+    pub scheduler: Arc<Scheduler>,
     pub state: StateStore,
 }
 
@@ -604,6 +760,7 @@ impl Core {
             plugins: Arc::new(PluginManager::new(events.clone(), state.clone())),
             policy: Arc::new(PolicyEngine::new(state.clone())),
             platform: homekhelper_platform::current(),
+            scheduler: Arc::new(Scheduler::new(state.clone())),
             events,
             state,
         }
@@ -1161,5 +1318,94 @@ mod tests {
         assert_eq!(record.action.chars().count(), MAX_AUDIT_ACTION_CHARS + 1);
         assert_eq!(record.reason.chars().count(), MAX_AUDIT_REASON_CHARS + 1);
         assert!(record.reason.ends_with('…'));
+    }
+
+    #[test]
+    fn scheduler_persists_orders_and_atomically_claims_due_jobs() {
+        let state = StateStore::open(":memory:").unwrap();
+        let scheduler = Scheduler::new(state.clone());
+        scheduler
+            .schedule(ScheduledJob {
+                id: "later".into(),
+                owner: "backup.core".into(),
+                run_at_unix: 200,
+                payload: serde_json::json!({"destination":"usb"}),
+            })
+            .unwrap();
+        scheduler
+            .schedule(ScheduledJob {
+                id: "first".into(),
+                owner: "backup.core".into(),
+                run_at_unix: 100,
+                payload: serde_json::Value::Null,
+            })
+            .unwrap();
+        let reloaded = Scheduler::new(state);
+        assert_eq!(
+            reloaded
+                .jobs()
+                .unwrap()
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "later"]
+        );
+        assert_eq!(
+            reloaded
+                .claim_due(100)
+                .unwrap()
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first"]
+        );
+        assert!(reloaded.claim_due(100).unwrap().is_empty());
+        assert_eq!(reloaded.jobs().unwrap()[0].id, "later");
+    }
+
+    #[tokio::test]
+    async fn scheduler_waits_for_notification_without_a_polling_timer() {
+        let scheduler = Scheduler::new(StateStore::open(":memory:").unwrap());
+        let waiter = scheduler.clone();
+        let task = tokio::spawn(async move { waiter.wait_for_due().await });
+        tokio::task::yield_now().await;
+        scheduler
+            .schedule(ScheduledJob {
+                id: "immediate".into(),
+                owner: "test.core".into(),
+                run_at_unix: current_unix(),
+                payload: serde_json::Value::Null,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("scheduled change must wake the waiter")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn scheduler_rejects_unsafe_identifiers_and_oversized_payloads() {
+        let scheduler = Scheduler::new(StateStore::open(":memory:").unwrap());
+        assert!(
+            scheduler
+                .schedule(ScheduledJob {
+                    id: "../escape".into(),
+                    owner: "test.core".into(),
+                    run_at_unix: 1,
+                    payload: serde_json::Value::Null,
+                })
+                .is_err()
+        );
+        assert!(
+            scheduler
+                .schedule(ScheduledJob {
+                    id: "large".into(),
+                    owner: "test.core".into(),
+                    run_at_unix: 1,
+                    payload: serde_json::Value::String("x".repeat(MAX_SCHEDULED_JOB_PAYLOAD_BYTES)),
+                })
+                .is_err()
+        );
     }
 }

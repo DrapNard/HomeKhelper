@@ -16,6 +16,8 @@ optional OIDC login, native C-ABI descriptor validation, and a capability-limite
 The encrypted-vault fallback and direct macOS Keychain backend are available, while Linux
 `systemd-creds`/TPM behavior remains deliberately fail-closed. Btrfs and APFS backends expose
 only the snapshot operations they can actually provide.
+The core also provides a persisted, bounded one-shot scheduler with notification-driven waiting;
+it does not start a polling worker when no module has scheduled work.
 
 These foundations are not a production-support claim: `corec` now bundles explicitly declared
 native/WASM payloads into signed generations and the daemon verifies then registers them through
