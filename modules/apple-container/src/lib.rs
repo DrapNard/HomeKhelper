@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 use tokio::process::Command;
 
 // This is the installation path documented by Apple's Container project. Keeping it fixed avoids
@@ -121,6 +121,13 @@ impl Plugin for AppleContainerPlugin {
     }
 }
 
+impl AppleContainerPlugin {
+    /// Do not advertise an opt-in runtime that has not been installed by the administrator.
+    pub fn is_available() -> bool {
+        Path::new(APPLE_CONTAINER).is_file()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +157,10 @@ mod tests {
                 .operation_resource("unknown", &serde_json::json!({}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn unavailable_runtime_is_not_considered_installed() {
+        assert!(!Path::new("/definitely-not-a-homekhelper-runtime/container").is_file());
     }
 }

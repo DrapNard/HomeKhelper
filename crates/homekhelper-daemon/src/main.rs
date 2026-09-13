@@ -514,20 +514,30 @@ async fn main() -> Result<()> {
     };
     core.plugins.register(shares).await?;
     if config.docker_runtime {
-        core.plugins
-            .register(Arc::new(DockerPlugin::new(
-                config
-                    .privileged_socket
-                    .as_ref()
-                    .expect("validated Docker socket"),
-            )))
-            .await?;
+        if DockerPlugin::is_available() {
+            core.plugins
+                .register(Arc::new(DockerPlugin::new(
+                    config
+                        .privileged_socket
+                        .as_ref()
+                        .expect("validated Docker socket"),
+                )))
+                .await?;
+        } else {
+            tracing::warn!("Docker runtime was requested but /usr/bin/docker is unavailable");
+        }
     }
     #[cfg(target_os = "macos")]
     if config.apple_container_runtime {
-        core.plugins
-            .register(Arc::new(AppleContainerPlugin::default()))
-            .await?;
+        if AppleContainerPlugin::is_available() {
+            core.plugins
+                .register(Arc::new(AppleContainerPlugin::default()))
+                .await?;
+        } else {
+            tracing::warn!(
+                "Apple Container runtime was requested but /usr/local/bin/container is unavailable"
+            );
+        }
     }
     if config.tailnet_policy {
         let tailnet = Arc::new(TailnetPolicyPlugin::with_status_command(

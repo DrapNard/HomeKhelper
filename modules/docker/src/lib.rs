@@ -4,18 +4,28 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use homekhelper_privileged::{ContainerAction, PrivilegedRequest, PrivilegedResponse};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // Docker lifecycle requests deliberately allow a ten-second graceful stop. Leave transport
 // headroom for process start-up and Unix-socket scheduling so a valid restart cannot race the
 // client-side timeout.
 const HELPER_TIMEOUT: Duration = Duration::from_secs(20);
+const DOCKER_BINARY: &str = "/usr/bin/docker";
 
 pub struct DockerPlugin {
     socket: PathBuf,
 }
 impl DockerPlugin {
+    /// The privileged helper uses this fixed path too. Checking it before registration keeps a
+    /// requested-but-uninstalled runtime out of plugin discovery and the web shell.
+    pub fn is_available() -> bool {
+        runtime_is_available_at(Path::new(DOCKER_BINARY))
+    }
+
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
@@ -47,6 +57,10 @@ impl DockerPlugin {
             _ => bail!("unexpected privileged container response"),
         }
     }
+}
+
+fn runtime_is_available_at(path: &Path) -> bool {
+    path.is_file()
 }
 
 fn container_id(input: &serde_json::Value) -> Result<&str> {
@@ -155,5 +169,12 @@ mod tests {
                 .operation_resource("start", &serde_json::json!({"id": "web; shutdown"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn unavailable_runtime_is_not_considered_installed() {
+        assert!(!runtime_is_available_at(Path::new(
+            "/definitely-not-a-homekhelper-runtime/docker"
+        )));
     }
 }
