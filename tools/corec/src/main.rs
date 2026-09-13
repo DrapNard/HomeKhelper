@@ -773,6 +773,10 @@ impl ActivationHooks for SystemdActivationHooks {
     }
 
     fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+        // The replacement daemon may have passed `systemctl start` but failed the health gate.
+        // Its SQLite handles must be closed before the Btrfs subvolume is atomically replaced;
+        // otherwise a still-running process could write into an unlinked former subvolume.
+        self.systemctl("stop")?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

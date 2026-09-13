@@ -133,8 +133,10 @@ An artifact received from a CI or remote builder can be checked without installa
 cargo run -p corec -- verify dist --trusted-public-key /path/to/ed25519-public-key
 ```
 
-Compilation, migration planning, SnapshotFS activation, and health-gated rollback remain staged
-work.
+Linux systemd activation performs its Btrfs state snapshot, rejects undeclared migrations,
+switches immutable generation pointers atomically, restarts the daemon, and health-checks its
+loopback endpoint. A failed post-snapshot activation restores both the state subvolume and the
+previous pointer before restarting the prior generation.
 
 ## Validate
 
@@ -189,6 +191,22 @@ make tpm-vm-e2e
 The TPM test encrypts a fresh temporary credential with `systemd-creds --with-key=tpm2`, proves
 the ciphertext contains no plaintext, and validates decryption. It does not expose the generated
 secret in output.
+
+### Signed generation activation and rollback
+
+With the dedicated Btrfs VM disk attached, the following test creates two signed immutable
+generations. It activates the first through the real systemd service, then deliberately gives the
+second an unreachable loopback health endpoint and proves automatic state/pointer rollback:
+
+```bash
+HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13-btrfs-tpm \
+HOMEKHELPER_RUN_GENERATION_VM_E2E=1 \
+HOMEKHELPER_BTRFS_VM_DEVICE=/dev/vdb \
+make generation-vm-e2e
+```
+
+The test installs a temporary service override and removes it after completion. It only accepts an
+explicit, unmounted, non-root virtual disk and never operates on a host disk.
 
 ### Tailnet / Headscale policy integration
 
