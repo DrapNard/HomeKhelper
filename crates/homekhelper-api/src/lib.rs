@@ -18,7 +18,7 @@ use homekhelper_webauthn::PasskeyService;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -48,6 +48,7 @@ pub struct ApiState {
     pub core: Arc<Core>,
     pub dev_bootstrap_auth: bool,
     pub secure_cookies: bool,
+    trusted_proxy_ips: Arc<Vec<IpAddr>>,
     login_throttle: Arc<LoginThrottle>,
     oidc: Option<Arc<OidcApiConfiguration>>,
     passkeys: Option<Arc<PasskeyApiConfiguration>>,
@@ -72,11 +73,17 @@ impl ApiState {
             core,
             dev_bootstrap_auth,
             secure_cookies,
+            trusted_proxy_ips: Arc::new(Vec::new()),
             login_throttle: Arc::new(LoginThrottle::default()),
             oidc: None,
             passkeys: None,
             external_plugins: None,
         }
+    }
+
+    pub fn with_trusted_proxy_ips(mut self, addresses: Vec<IpAddr>) -> Self {
+        self.trusted_proxy_ips = Arc::new(addresses);
+        self
     }
 
     pub fn with_oidc(mut self, oidc: OidcApiConfiguration) -> Self {
@@ -401,26 +408,53 @@ async fn api_cache_control(request: Request, next: Next) -> Response {
     response
 }
 
-/// Preserve the transport peer address as a daemon-controlled policy attribute. A caller may
-/// send the same header, so remove it before deriving the replacement from Axum's `ConnectInfo`.
-/// An externally TLS-terminating proxy is the TCP peer in this process, not the user: source-IP
-/// context is intentionally absent until an explicit trusted-proxy resolver exists. When a router
-/// is embedded without a TCP listener (for example a unit test), contextual rules also fail closed.
+/// Preserve a daemon-controlled source address. A client cannot supply this internal header. An
+/// external TLS proxy is accepted only when its exact TCP peer address was configured, and only
+/// when it supplies one unambiguous forwarded address.
 async fn trusted_request_context(
     State(state): State<ApiState>,
     mut request: Request,
     next: Next,
 ) -> Response {
     request.headers_mut().remove(TRUSTED_SOURCE_IP_HEADER);
-    if !state.secure_cookies
-        && let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>()
-        && let Ok(value) = HeaderValue::from_str(&peer.ip().to_string())
+    let source = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .and_then(|ConnectInfo(peer)| {
+            trusted_source_from_peer(
+                state.secure_cookies,
+                &state.trusted_proxy_ips,
+                peer.ip(),
+                request
+                    .headers()
+                    .get("x-forwarded-for")
+                    .and_then(|value| value.to_str().ok()),
+            )
+        });
+    if let Some(source) = source
+        && let Ok(value) = HeaderValue::from_str(&source.to_string())
     {
         request
             .headers_mut()
             .insert(TRUSTED_SOURCE_IP_HEADER, value);
     }
     next.run(request).await
+}
+
+fn trusted_source_from_peer(
+    external_tls: bool,
+    trusted_proxies: &[IpAddr],
+    peer: IpAddr,
+    forwarded: Option<&str>,
+) -> Option<IpAddr> {
+    if !external_tls {
+        return Some(peer);
+    }
+    trusted_proxies.contains(&peer).then(|| {
+        forwarded
+            .filter(|value| !value.contains(','))
+            .and_then(|value| value.trim().parse::<IpAddr>().ok())
+    })?
 }
 
 fn trusted_policy_context(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -2250,6 +2284,21 @@ mod tests {
         );
         headers.insert(TRUSTED_SOURCE_IP_HEADER, "not-an-ip".parse().unwrap());
         assert!(trusted_policy_context(&headers).is_empty());
+    }
+
+    #[test]
+    fn external_proxy_context_requires_an_exact_trusted_peer_and_one_address() {
+        let proxy = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            trusted_source_from_peer(true, &[proxy], proxy, Some("100.64.0.12")),
+            Some("100.64.0.12".parse().unwrap())
+        );
+        assert!(trusted_source_from_peer(true, &[], proxy, Some("100.64.0.12")).is_none());
+        assert!(
+            trusted_source_from_peer(true, &[proxy], proxy, Some("100.64.0.12, 127.0.0.1"))
+                .is_none()
+        );
+        assert!(trusted_source_from_peer(true, &[], "100.64.0.2".parse().unwrap(), None).is_none());
     }
 
     #[tokio::test]

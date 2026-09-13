@@ -24,6 +24,12 @@ The daemon remains loopback-only unless an administrator explicitly sets a liste
 that TLS is terminated by a reverse proxy. The unit does not grant root access or access to
 arbitrary host paths.
 
+When a reverse proxy must preserve a Tailnet client's address for policy evaluation, set
+`HOMEKHELPER_TRUSTED_PROXY_IPS` to the exact IP address(es) of the direct proxy peer, for example
+`127.0.0.1`. HomeKhelper then accepts only a single-address `X-Forwarded-For` value from that
+peer. Do not use broad ranges, pass client-supplied forwarding headers through unchanged, or set
+this option when the daemon is directly exposed: all other forwarded identity remains fail-closed.
+
 To enable actual SMB/NFS/WebDAV share application on Linux, also install
 `systemd/homekhelper-privileged.service`. It is a separate root helper with a single typed Unix
 socket protocol; the socket is readable only by the `homekhelper` group. Before enabling either

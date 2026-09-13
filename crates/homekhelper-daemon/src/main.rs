@@ -528,7 +528,8 @@ async fn main() -> Result<()> {
         Arc::clone(&core),
         config.dev_bootstrap_auth,
         config.external_tls,
-    );
+    )
+    .with_trusted_proxy_ips(config.trusted_proxy_ips.clone());
     if let Some(controller) = external_plugins {
         api_state = api_state.with_external_plugins(controller);
     }

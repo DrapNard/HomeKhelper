@@ -13,6 +13,9 @@ pub struct Config {
     /// Set only when an HTTPS reverse proxy is the public endpoint. The daemon itself remains
     /// plain HTTP, but browser session cookies are marked Secure.
     pub external_tls: bool,
+    /// Exact TCP peers allowed to supply a single client address through X-Forwarded-For.
+    /// This is empty by default: headers alone are never a network identity source.
+    pub trusted_proxy_ips: Vec<IpAddr>,
     /// Directory tree the daemon is allowed to expose through share providers. Development uses
     /// a local relative directory; installed systems must configure an administrator-owned root.
     pub managed_share_root: PathBuf,
@@ -59,6 +62,7 @@ impl Default for Config {
             state_path: PathBuf::from("./homekhelper.db"),
             dev_bootstrap_auth: false,
             external_tls: false,
+            trusted_proxy_ips: Vec::new(),
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
             tailnet_policy: false,
@@ -90,6 +94,9 @@ impl Config {
         if let Ok(enabled) = std::env::var("HOMEKHELPER_EXTERNAL_TLS") {
             config.external_tls = parse_bool("HOMEKHELPER_EXTERNAL_TLS", &enabled)?;
         }
+        if let Ok(value) = std::env::var("HOMEKHELPER_TRUSTED_PROXY_IPS") {
+            config.trusted_proxy_ips = parse_trusted_proxy_ips(&value)?;
+        }
         if let Ok(path) = std::env::var("HOMEKHELPER_MANAGED_SHARE_ROOT") {
             if path.trim().is_empty() {
                 bail!("HOMEKHELPER_MANAGED_SHARE_ROOT cannot be empty")
@@ -117,6 +124,22 @@ impl Config {
         validate_security(&config)?;
         Ok(config)
     }
+}
+
+fn parse_trusted_proxy_ips(value: &str) -> Result<Vec<IpAddr>> {
+    let mut addresses = Vec::new();
+    for raw in value.split(',') {
+        let address = raw.trim().parse::<IpAddr>().with_context(
+            || "HOMEKHELPER_TRUSTED_PROXY_IPS must be a comma-separated list of IP addresses",
+        )?;
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    if addresses.is_empty() {
+        bail!("HOMEKHELPER_TRUSTED_PROXY_IPS cannot be empty")
+    }
+    Ok(addresses)
 }
 
 fn webauthn_from_environment() -> Result<Option<WebauthnSettings>> {
@@ -256,6 +279,7 @@ mod tests {
             state_path: PathBuf::from("state.db"),
             dev_bootstrap_auth: true,
             external_tls: false,
+            trusted_proxy_ips: Vec::new(),
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
             tailnet_policy: false,
@@ -278,6 +302,7 @@ mod tests {
             state_path: PathBuf::from("state.db"),
             dev_bootstrap_auth: false,
             external_tls: false,
+            trusted_proxy_ips: Vec::new(),
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
             tailnet_policy: false,
@@ -312,6 +337,19 @@ mod tests {
         assert!(validate_security(&configured).is_err());
         configured.tailnet_status_command = Some(PathBuf::from("/usr/bin/tailscale"));
         assert!(validate_security(&configured).is_ok());
+    }
+
+    #[test]
+    fn trusted_proxy_addresses_are_exact_and_deduplicated() {
+        assert_eq!(
+            parse_trusted_proxy_ips("127.0.0.1, ::1,127.0.0.1").unwrap(),
+            vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert!(parse_trusted_proxy_ips("127.0.0.1/8").is_err());
+        assert!(parse_trusted_proxy_ips(" ").is_err());
     }
 
     #[test]
