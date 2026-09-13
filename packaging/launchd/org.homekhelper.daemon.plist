@@ -12,6 +12,9 @@
   <string>/Library/Application Support/HomeKhelper</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <!-- Apple Container and HomeKhelper's own local state require a deterministic, private home. -->
+    <key>HOME</key>
+    <string>/Library/Application Support/HomeKhelper</string>
     <key>HOMEKHELPER_STATE_PATH</key>
     <string>/Library/Application Support/HomeKhelper/homekhelper.db</string>
   </dict>

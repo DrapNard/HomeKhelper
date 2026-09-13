@@ -177,6 +177,8 @@ def check_launchd() -> None:
         "/Library/Application Support/HomeKhelper/homekhelper.db"
     ):
         raise RuntimeError("launchd daemon must use its dedicated state path")
+    if environment.get("HOME") != "/Library/Application Support/HomeKhelper":
+        raise RuntimeError("launchd daemon must use its dedicated private HOME")
     if "HOMEKHELPER_DEV_BOOTSTRAP_AUTH" in environment:
         raise RuntimeError("launchd unit must not enable development bootstrap authentication")
 

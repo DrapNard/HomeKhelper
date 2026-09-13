@@ -58,7 +58,10 @@ replacement for HomeKhelper ACLs.
 
 Install the daemon at `/usr/local/libexec/homekhelperd`, create an unprivileged
 `homekhelper` account, and create `/Library/Application Support/HomeKhelper` with mode `0700`
-and ownership `homekhelper`. Install `launchd/org.homekhelper.daemon.plist` as a system daemon
+and ownership `homekhelper`. The launchd template uses that directory for both `HOME` and
+HomeKhelper state; this gives optional Apple Container a private, deterministic user-state
+directory without inheriting a login user's environment. Install
+`launchd/org.homekhelper.daemon.plist` as a system daemon
 only after validating it with `plutil -lint`.
 
 The launchd template also preserves the default loopback listener. Do not add an exposed listener
