@@ -43,6 +43,29 @@ account and a private state directory.
 `HOMEKHELPER_DEV_BOOTSTRAP_AUTH=true` is a test-only identity bypass. It is rejected for
 non-loopback listeners and must never be used in a deployed installation.
 
+## Optional container runtimes
+
+Container providers are opt-in and do not add a background worker. On Linux,
+enable the Docker adapter only after Docker itself and the
+`homekhelper-privileged` service are installed:
+
+```bash
+sudo systemctl edit homekhelperd
+```
+
+Add:
+
+```ini
+[Service]
+Environment=HOMEKHELPER_DOCKER_RUNTIME=true
+```
+
+Reload and restart the daemon. The plugin appears only if the fixed Docker
+binary path exists; an unavailable optional runtime is not exposed in the UI.
+Do not grant `containers.manage` broadly: Docker lifecycle actions are
+privileged host operations, even though HomeKhelper restricts them to typed
+`list`, `start`, `stop`, and `restart` requests.
+
 ## Optional OIDC login
 
 OIDC is disabled unless all of these non-secret settings are present:

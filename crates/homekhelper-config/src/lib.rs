@@ -364,6 +364,19 @@ mod tests {
         assert!(validate_security(&configured).is_ok());
     }
 
+    #[test]
+    fn optional_container_runtimes_default_to_off_and_docker_requires_the_helper() {
+        let mut config = Config {
+            docker_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
+        assert!(validate_security(&config).is_ok());
+        assert!(!config.apple_container_runtime);
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn apple_container_runtime_is_refused_off_macos() {

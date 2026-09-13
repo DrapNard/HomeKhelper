@@ -40,3 +40,27 @@ Examples:
 
 Platform-specific functionality must never leak into the cross-platform
 core API without capability discovery.
+
+### Docker
+
+`containers.docker` is disabled by default. It is registered only when all of
+the following are true:
+
+- `HOMEKHELPER_DOCKER_RUNTIME=true`;
+- `HOMEKHELPER_PRIVILEGED_SOCKET` points to the restricted HomeKhelper helper;
+- `/usr/bin/docker` exists on the host.
+
+For a systemd installation, use a local drop-in rather than editing the
+packaged unit:
+
+```ini
+[Service]
+Environment=HOMEKHELPER_DOCKER_RUNTIME=true
+```
+
+Then run `systemctl daemon-reload && systemctl restart homekhelperd`. The
+plugin communicates only with the typed HomeKhelper helper protocol; it never
+gets a Docker socket or an arbitrary-command interface. Central policy still
+controls `containers.view` and `containers.manage` per container resource.
+If Docker is uninstalled or the option is disabled, the plugin is absent from
+API discovery and the web UI.
