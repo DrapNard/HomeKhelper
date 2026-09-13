@@ -260,7 +260,8 @@ def main() -> None:
                     const embedded = embedDialog.open
                       && document.querySelector('#embed-app-frame').src === 'https://example.invalid/embed';
                     embedDialog.close();
-                    const embedCleared = document.querySelector('#embed-app-frame').src === 'about:blank';
+                    await delay(50);
+                    const embedCleared = document.querySelector('#embed-app-frame').getAttribute('src') === 'about:blank';
                     const removed = await fetch('/api/v1/plugins/apps.core/operations/remove', {
                       method: 'POST', credentials: 'same-origin',
                       headers: {'content-type': 'application/json', 'x-csrf-token': csrf},

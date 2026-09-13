@@ -9,6 +9,12 @@ readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-/tmp/homekhelper-debian13/known_hosts}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
 
+# Browser coverage must be reproducible from the clean Debian VM snapshot rather than relying on
+# Chromium having been left behind by another optional integration suite.
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \
+    -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
+    'if ! command -v chromium >/dev/null; then apt-get update >/dev/null && apt-get install --yes chromium >/dev/null; fi'
+
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \
     -i "$ssh_key" -P "$ssh_port" tools/ui_browser_vm_e2e.py \
     "$ssh_target:/tmp/homekhelper-ui-browser-e2e.py"
