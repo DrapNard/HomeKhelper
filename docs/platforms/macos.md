@@ -48,6 +48,18 @@ binary with fixed argument shapes and validated container IDs. Authorization
 continues to be enforced by HomeKhelper capabilities (`containers.view` and
 `containers.manage`) before the plugin is invoked.
 
+After installing Container and starting its service with `container system start`, add the
+following entry to the `EnvironmentVariables` dictionary in the reviewed launchd plist, then
+reload the daemon. It is deliberately absent from the shipped template:
+
+```xml
+<key>HOMEKHELPER_APPLE_CONTAINER_RUNTIME</key>
+<string>true</string>
+```
+
+The plugin remains absent if either this explicit opt-in or the fixed Container executable is
+missing.
+
 This adapter has unit coverage but has not yet been validated on supported
 Apple hardware; it is not a production-support claim.
 
