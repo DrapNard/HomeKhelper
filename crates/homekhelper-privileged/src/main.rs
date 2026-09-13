@@ -260,6 +260,7 @@ fn main() -> Result<()> {
             let request = request_from_reader(&mut std::io::stdin())?;
             match handle_request(&request, &HelperPaths::default(), &LinuxActions) {
                 PrivilegedResponse::Applied => {}
+                PrivilegedResponse::Containers { output } => println!("{output}"),
                 PrivilegedResponse::Rejected { message } => bail!(message),
             }
         }

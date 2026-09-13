@@ -23,6 +23,17 @@ pub enum ShareProvider {
     Webdav,
 }
 
+/// The only lifecycle actions a container runtime plugin may request.  This is deliberately not
+/// an argv-shaped API: the privileged helper never accepts arbitrary Docker subcommands.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerAction {
+    List,
+    Start,
+    Stop,
+    Restart,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ShareDefinition {
     pub id: String,
@@ -37,7 +48,15 @@ pub struct ShareDefinition {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedRequest {
-    ApplyShares { shares: Vec<ShareDefinition> },
+    ApplyShares {
+        shares: Vec<ShareDefinition>,
+    },
+    /// Container management is opt-in and restricted to a portable container identifier.
+    Container {
+        action: ContainerAction,
+        #[serde(default)]
+        id: Option<String>,
+    },
 }
 
 /// The only response accepted by the daemon-side transport. Errors are descriptive but do not
@@ -46,6 +65,7 @@ pub enum PrivilegedRequest {
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedResponse {
     Applied,
+    Containers { output: String },
     Rejected { message: String },
 }
 
@@ -117,10 +137,15 @@ pub fn handle_request(
     paths: &HelperPaths,
     actions: &dyn SystemActions,
 ) -> PrivilegedResponse {
-    match apply(request, paths, actions) {
-        Ok(()) => PrivilegedResponse::Applied,
-        Err(error) => PrivilegedResponse::Rejected {
-            message: bounded_response_message(error.to_string()),
+    match request {
+        PrivilegedRequest::ApplyShares { .. } => match apply(request, paths, actions) {
+            Ok(()) => PrivilegedResponse::Applied,
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::Container { .. } => PrivilegedResponse::Rejected {
+            message: "container runtime is not enabled by this helper build".into(),
         },
     }
 }
@@ -137,7 +162,9 @@ fn bounded_response_message(value: String) -> String {
 }
 
 pub fn plan(request: &PrivilegedRequest, paths: &HelperPaths) -> Result<ApplyPlan> {
-    let PrivilegedRequest::ApplyShares { shares } = request;
+    let PrivilegedRequest::ApplyShares { shares } = request else {
+        bail!("a container request has no share apply plan")
+    };
     let shares: Vec<_> = shares
         .iter()
         .map(|share| normalize_share(share, paths))
