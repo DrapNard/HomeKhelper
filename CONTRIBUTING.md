@@ -50,6 +50,18 @@ Never commit:
 
 Security-sensitive changes require additional review.
 
+Before submitting a security-sensitive change, run:
+
+```bash
+make check
+cargo test --workspace
+cargo audit
+```
+
+`make check` rejects compiler warnings and undocumented `unsafe` blocks. If `cargo audit` is
+not installed locally, install the RustSec tool with `cargo install cargo-audit`; CI runs the
+same advisory check independently.
+
 ## Documentation
 
 Public APIs and user-visible behavior should be documented in English.
