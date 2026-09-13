@@ -5,11 +5,12 @@ set -euo pipefail
 : "${HOMEKHELPER_RUN_PASSKEY_VM_E2E:?set to 1 to run the disposable VM passkey test}"
 [[ $HOMEKHELPER_RUN_PASSKEY_VM_E2E == 1 ]] || { printf '%s\n' 'HOMEKHELPER_RUN_PASSKEY_VM_E2E must be 1' >&2; exit 2; }
 
-readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-/tmp/homekhelper-debian13/id_ed25519}"
+readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
+readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
-readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-/tmp/homekhelper-debian13/known_hosts}"
+readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 
 cargo build -p homekhelperd
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
