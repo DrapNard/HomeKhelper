@@ -194,6 +194,8 @@ fn uid_for_user(name: &str) -> Result<libc::uid_t> {
 
 #[cfg(target_os = "linux")]
 fn peer_uid(stream: &UnixStream) -> Result<libc::uid_t> {
+    // SAFETY: `libc::ucred` is a plain C credentials struct; zero is a valid initial buffer for
+    // `getsockopt`, which fills every field before this value is observed.
     let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
     let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // Safety: all pointers refer to writable local values of the supplied sizes; `stream` owns a

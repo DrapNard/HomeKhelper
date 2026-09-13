@@ -99,6 +99,8 @@ pub unsafe fn validate_native_plugin_descriptor_v1(
             "native plugin descriptor has an incomplete lifecycle table"
         ));
     }
+    // SAFETY: `descriptor` was checked non-null above. Each ABI string is independently bounded
+    // and validated by `decode_native_abi_string` before it is used as Rust data.
     let id = unsafe { decode_native_abi_string(descriptor.id) }?;
     if !id
         .bytes()
@@ -109,7 +111,9 @@ pub unsafe fn validate_native_plugin_descriptor_v1(
     }
     Ok(ValidatedNativePluginDescriptor {
         id,
+        // SAFETY: see the validated descriptor/string invariant above.
         name: unsafe { decode_native_abi_string(descriptor.name) }?,
+        // SAFETY: see the validated descriptor/string invariant above.
         version: unsafe { decode_native_abi_string(descriptor.version) }?,
         lifecycle: descriptor.lifecycle,
     })
@@ -291,6 +295,7 @@ mod tests {
     #[test]
     fn native_descriptor_uses_a_validated_c_abi() {
         let descriptor = descriptor();
+        // SAFETY: the descriptor and its static strings remain valid for this call.
         let parsed = unsafe { validate_native_plugin_descriptor_v1(&descriptor) }.unwrap();
         assert_eq!(parsed.id, "storage.zfs");
         assert_eq!(parsed.version, "1.0.0");
@@ -300,21 +305,25 @@ mod tests {
     fn native_descriptor_rejects_abi_mismatch_and_invalid_ids() {
         let mut incompatible = descriptor();
         incompatible.abi_version += 1;
+        // SAFETY: the local descriptor remains valid for this call.
         assert!(unsafe { validate_native_plugin_descriptor_v1(&incompatible) }.is_err());
 
         let mut invalid_id = descriptor();
         invalid_id.id = NativeAbiString::from_static("../../unsafe");
+        // SAFETY: the local descriptor remains valid for this call.
         assert!(unsafe { validate_native_plugin_descriptor_v1(&invalid_id) }.is_err());
     }
 
     #[test]
     fn native_descriptor_rejects_null_and_oversized_strings() {
+        // SAFETY: the function explicitly supports a null pointer to test rejection.
         assert!(unsafe { validate_native_plugin_descriptor_v1(std::ptr::null()) }.is_err());
         let mut oversized = descriptor();
         oversized.name = NativeAbiString {
             ptr: b"x".as_ptr(),
             len: MAX_NATIVE_ABI_STRING_BYTES + 1,
         };
+        // SAFETY: the local descriptor remains valid for this call.
         assert!(unsafe { validate_native_plugin_descriptor_v1(&oversized) }.is_err());
     }
 
@@ -322,6 +331,7 @@ mod tests {
     fn native_descriptor_requires_a_complete_lifecycle_table() {
         let mut descriptor = descriptor();
         descriptor.lifecycle.stop = None;
+        // SAFETY: the local descriptor remains valid for this call.
         assert!(unsafe { validate_native_plugin_descriptor_v1(&descriptor) }.is_err());
     }
 }

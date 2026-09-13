@@ -10,7 +10,7 @@ format-check:
 check:
 	$(MAKE) format-check
 	$(MAKE) packaging-check
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
 	node --check web/app.js
 
 packaging-check:
