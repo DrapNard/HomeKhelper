@@ -653,6 +653,30 @@ def main() -> int:
             }
             expect_status(lambda: request(opener, "/api/v1/policy/rules", list_rule, csrf), 200)
             expect_status(lambda: request(opener, "/api/v1/policy/rules", view_rule, csrf), 200)
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/plugins/apps.core/operations/upsert",
+                    {
+                        "id": "disabled-app",
+                        "name": "Disabled app",
+                        "url": "https://example.invalid",
+                        "embed_url": None,
+                        "icon": None,
+                        "enabled": False,
+                    },
+                    csrf,
+                ),
+                200,
+            )
+            disabled_view_rule = {
+                **view_rule,
+                "id": "e2e-view-disabled-app",
+                "resource": "app:disabled-app",
+            }
+            expect_status(
+                lambda: request(opener, "/api/v1/policy/rules", disabled_view_rule, csrf), 200
+            )
             with request(
                 limited_opener,
                 "/api/v1/plugins/apps.core/operations/list",
@@ -661,7 +685,9 @@ def main() -> int:
             ) as response:
                 visible_apps = json.load(response)
             if [app["id"] for app in visible_apps] != ["limited-app"]:
-                raise RuntimeError(f"app list was not filtered by per-app policy: {visible_apps}")
+                raise RuntimeError(
+                    f"app list exposed an unauthorized or disabled application: {visible_apps}"
+                )
             deny_rule = {**allow_rule, "id": "e2e-deny-limited-apps", "effect": "deny"}
             expect_status(lambda: request(opener, "/api/v1/policy/rules", deny_rule, csrf), 200)
             expect_status(

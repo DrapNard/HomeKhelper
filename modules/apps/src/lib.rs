@@ -67,12 +67,14 @@ fn portable_identifier(value: &str) -> bool {
 }
 
 fn validate_url(value: &str) -> Result<()> {
-    let lower = value.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://"))
-        || value.contains(char::is_whitespace)
+    let parsed = url::Url::parse(value).map_err(|_| anyhow!("app URL is invalid"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
     {
         return Err(anyhow!(
-            "app URLs must use http or https without whitespace"
+            "app URLs must be absolute http or https URLs without credentials"
         ));
     }
     Ok(())
@@ -163,6 +165,9 @@ impl Plugin for AppsPlugin {
         }
         let mut visible = Vec::new();
         for app in self.list()? {
+            if !app.enabled {
+                continue;
+            }
             if context.can(&format!("app:{}", app.id), "app.view").await? {
                 visible.push(app);
             }
@@ -213,6 +218,8 @@ mod tests {
             "javascript:alert(1)",
             "file:///etc/passwd",
             "https://media.example path",
+            "https://?missing-host",
+            "https://alice:password@media.example",
         ] {
             assert!(
                 AppsPlugin::validate(&app(url)).is_err(),
