@@ -3,7 +3,11 @@ use async_trait::async_trait;
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
-use std::{ffi::OsString, path::Path, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::process::Command;
 
 // This is the installation path documented by Apple's Container project. Keeping it fixed avoids
@@ -12,8 +16,17 @@ const APPLE_CONTAINER: &str = "/usr/local/bin/container";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
-#[derive(Default)]
-pub struct AppleContainerPlugin;
+pub struct AppleContainerPlugin {
+    executable: PathBuf,
+}
+
+impl Default for AppleContainerPlugin {
+    fn default() -> Self {
+        Self {
+            executable: PathBuf::from(APPLE_CONTAINER),
+        }
+    }
+}
 
 fn container_id(input: &serde_json::Value) -> Result<&str> {
     input
@@ -29,10 +42,9 @@ fn container_id(input: &serde_json::Value) -> Result<&str> {
         .ok_or_else(|| anyhow!("container id is required"))
 }
 
-async fn run(arguments: &[&str]) -> Result<serde_json::Value> {
-    let home = validated_home_directory()?;
+async fn run(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<serde_json::Value> {
     let output = tokio::time::timeout(COMMAND_TIMEOUT, async {
-        let mut command = Command::new(APPLE_CONTAINER);
+        let mut command = Command::new(executable);
         command
             .args(arguments)
             .env_clear()
@@ -133,10 +145,25 @@ impl Plugin for AppleContainerPlugin {
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        let home = validated_home_directory()?;
         match operation {
-            "list" => run(&["list", "--all", "--format", "json"]).await,
-            "start" => run(&["start", container_id(&input)?]).await,
-            "stop" => run(&["stop", "--time", "10", container_id(&input)?]).await,
+            "list" => {
+                run(
+                    &self.executable,
+                    &home,
+                    &["list", "--all", "--format", "json"],
+                )
+                .await
+            }
+            "start" => run(&self.executable, &home, &["start", container_id(&input)?]).await,
+            "stop" => {
+                run(
+                    &self.executable,
+                    &home,
+                    &["stop", "--time", "10", container_id(&input)?],
+                )
+                .await
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -152,10 +179,29 @@ impl AppleContainerPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt, time::SystemTime};
+
+    fn test_executable(contents: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "homekhelper-apple-container-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let executable = directory.join("container");
+        fs::write(&executable, contents).unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&executable, permissions).unwrap();
+        executable
+    }
 
     #[test]
     fn operation_resources_are_scoped_to_safe_container_identifiers() {
-        let plugin = AppleContainerPlugin;
+        let plugin = AppleContainerPlugin::default();
 
         assert_eq!(
             plugin
@@ -192,5 +238,31 @@ mod tests {
             OsString::from("/Users/homekhelper")
         );
         assert!(validate_home_path(OsString::from("relative-home")).is_err());
+    }
+
+    #[tokio::test]
+    async fn list_uses_the_documented_json_command_with_a_minimal_environment() {
+        let executable = test_executable(
+            "#!/bin/sh\n\
+             test \"$#\" = 4\n\
+             test \"$1\" = list\n\
+             test \"$2\" = --all\n\
+             test \"$3\" = --format\n\
+             test \"$4\" = json\n\
+             test \"$PATH\" = /usr/bin:/bin\n\
+             test \"$LANG\" = C\n\
+             test \"$HOME\" = /tmp/homekhelper-apple-container-home\n\
+             printf '%s' '[{\"id\":\"web\"}]'\n",
+        );
+        // This test executes no host container command; its private shell fixture only checks
+        // HomeKhelper's fixed invocation shape.
+        let result = run(
+            &executable,
+            &OsString::from("/tmp/homekhelper-apple-container-home"),
+            &["list", "--all", "--format", "json"],
+        )
+        .await;
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+        assert_eq!(result.unwrap(), serde_json::json!([{ "id": "web" }]));
     }
 }
