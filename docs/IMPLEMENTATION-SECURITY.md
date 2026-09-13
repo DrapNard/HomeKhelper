@@ -15,6 +15,11 @@ The current backends are pre-alpha foundations.
   to the authenticated browser CSRF token; registration and login state are persisted server-side,
   expire, are single-use, and are bounded. A disposable Debian VM exercises a real HTTPS proxy,
   Chromium's virtual authenticator, registration, logout, and a subsequent passkey login.
+- A TLS-terminating proxy does not automatically become an identity authority. Forwarded client
+  addresses are ignored unless the direct TCP peer is listed exactly in
+  `HOMEKHELPER_TRUSTED_PROXY_IPS`; even then HomeKhelper accepts only one valid
+  `X-Forwarded-For` address. Caller-supplied policy context is discarded, including by the
+  policy diagnostic endpoint.
 - Btrfs snapshots are real read-only subvolume snapshots under a managed snapshot directory.
   A restore creates a writable clone beside the managed state, atomically swaps it into place,
   and removes the old subvolume only after the swap succeeds. An opt-in integration test
