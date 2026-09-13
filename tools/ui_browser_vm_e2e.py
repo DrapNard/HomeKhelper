@@ -246,10 +246,21 @@ def main() -> None:
                     form.elements.id.value = 'browser-e2e';
                     form.elements.name.value = 'Browser E2E';
                     form.elements.url.value = 'https://example.invalid';
+                    form.elements.embed_url.value = 'https://example.invalid/embed';
                     form.requestSubmit();
                     await delay(600);
                     const appVisible = [...document.querySelectorAll('#apps .app-name')]
                       .some(element => element.textContent === 'Browser E2E');
+                    const embed = [...document.querySelectorAll('#apps button')]
+                      .find(button => button.textContent.trim() === 'Embed');
+                    if (!embed) throw new Error('Embedded application action did not render');
+                    embed.click();
+                    await delay(100);
+                    const embedDialog = document.querySelector('#embed-app-dialog');
+                    const embedded = embedDialog.open
+                      && document.querySelector('#embed-app-frame').src === 'https://example.invalid/embed';
+                    embedDialog.close();
+                    const embedCleared = document.querySelector('#embed-app-frame').src === 'about:blank';
                     const removed = await fetch('/api/v1/plugins/apps.core/operations/remove', {
                       method: 'POST', credentials: 'same-origin',
                       headers: {'content-type': 'application/json', 'x-csrf-token': csrf},
@@ -267,7 +278,7 @@ def main() -> None:
                     const pluginListOutput = listCard.querySelector('pre').textContent;
                     const pluginConsoleWorked = pluginListOutput.startsWith('[')
                       && !pluginListOutput.includes('415');
-                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, removed: removed.status, pluginConsoleWorked});
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, embedded, embedCleared, removed: removed.status, pluginConsoleWorked});
                 })()""",
             )
         )
@@ -279,6 +290,8 @@ def main() -> None:
             "adminFlow": True,
             "cleanup": [200, 204, 204],
             "appVisible": True,
+            "embedded": True,
+            "embedCleared": True,
             "removed": 200,
             "pluginConsoleWorked": True,
         }

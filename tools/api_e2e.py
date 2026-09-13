@@ -173,7 +173,11 @@ def main() -> int:
             )
             with request(opener, "/") as response:
                 csp = response.headers.get("Content-Security-Policy", "")
-                if "default-src 'self'" not in csp or "frame-ancestors 'self'" not in csp:
+                if (
+                    "default-src 'self'" not in csp
+                    or "frame-ancestors 'self'" not in csp
+                    or "frame-src http: https:" not in csp
+                ):
                     raise RuntimeError("missing Content-Security-Policy header")
                 if response.headers.get("X-Content-Type-Options") != "nosniff":
                     raise RuntimeError("missing X-Content-Type-Options: nosniff header")
@@ -213,6 +217,8 @@ def main() -> int:
                     raise RuntimeError("web shell interpolates an untrusted plugin title as HTML")
                 if "title.textContent = item.title" not in source:
                     raise RuntimeError("web shell does not safely render plugin navigation titles")
+                if "openEmbeddedApp(app)" not in source:
+                    raise RuntimeError("web shell is missing the safe embedded-app action")
             expect_status(lambda: request(opener, "/favicon.ico"), 204)
             with request(opener, "/favicon.svg") as response:
                 if response.headers.get_content_type() != "image/svg+xml" or b"<svg" not in response.read():

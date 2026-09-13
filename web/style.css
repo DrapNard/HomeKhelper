@@ -232,6 +232,25 @@ h2 {
 .app-card:hover {
   transform: translateY(-2px);
 }
+.app-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.embed-dialog {
+  width: min(1100px, calc(100vw - 32px));
+  height: min(760px, calc(100vh - 32px));
+}
+.embed-dialog::backdrop {
+  background: #141425a8;
+}
+#embed-app-frame {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  width: 100%;
+  height: calc(100% - 68px);
+  background: var(--surface);
+}
 .app-icon {
   width: 44px;
   height: 44px;

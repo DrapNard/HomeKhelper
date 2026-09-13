@@ -132,11 +132,8 @@ function renderApps(apps) {
     return;
   }
   for (const app of enabled) {
-    const card = document.createElement('a');
+    const card = document.createElement('article');
     card.className = 'app-card';
-    card.href = app.url;
-    card.target = '_blank';
-    card.rel = 'noopener noreferrer';
     const icon = document.createElement('div');
     icon.className = 'app-icon';
     icon.textContent = (app.icon || app.name).slice(0, 1).toUpperCase();
@@ -146,12 +143,41 @@ function renderApps(apps) {
     name.textContent = app.name;
     const status = document.createElement('div');
     status.className = 'app-sub';
-    status.textContent = 'Open application';
+    status.textContent = app.embed_url ? 'Open or embed application' : 'Open application';
     details.append(name, status);
-    card.append(icon, details);
+    const actions = document.createElement('div');
+    actions.className = 'app-actions';
+    const open = document.createElement('a');
+    open.className = 'link-button';
+    open.href = app.url;
+    open.target = '_blank';
+    open.rel = 'noopener noreferrer';
+    open.textContent = 'Open';
+    actions.append(open);
+    if (app.embed_url) {
+      const embed = document.createElement('button');
+      embed.className = 'link-button';
+      embed.type = 'button';
+      embed.textContent = 'Embed';
+      embed.onclick = () => openEmbeddedApp(app);
+      actions.append(embed);
+    }
+    card.append(icon, details, actions);
     root.append(card);
   }
 }
+function openEmbeddedApp(app) {
+  const dialog = document.querySelector('#embed-app-dialog');
+  document.querySelector('#embed-app-title').textContent = app.name;
+  const frame = document.querySelector('#embed-app-frame');
+  frame.src = app.embed_url;
+  dialog.showModal();
+}
+document.querySelector('#embed-app-dialog').addEventListener('close', () => {
+  document.querySelector('#embed-app-frame').src = 'about:blank';
+});
+document.querySelector('[data-action="close-embed-app"]').onclick = () =>
+  document.querySelector('#embed-app-dialog').close();
 function renderWidgets(health, plugins, performance) {
   const data = {
     platform: ['Platform', health.platform.os, health.platform.architecture],
@@ -235,7 +261,7 @@ document.querySelector('#add-app-form').onsubmit = async (event) => {
         id: form.get('id').trim(),
         name: form.get('name').trim(),
         url: form.get('url').trim(),
-        embed_url: null,
+        embed_url: form.get('embed_url').trim() || null,
         icon: icon || null,
         enabled: form.get('enabled') === 'on',
       }),

@@ -345,7 +345,10 @@ async fn security_headers(mut response: Response, external_tls: bool) -> Respons
     let headers = response.headers_mut();
     headers.insert(
         "content-security-policy",
-        ("default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'self'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'")
+        // App embeds are created only from administrator-managed, HTTP(S)-validated launcher
+        // records. The shell cannot execute their content because the iframe stays
+        // cross-origin; plugin UIs still cannot inject arbitrary browser JavaScript.
+        ("default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'self'; frame-src http: https:; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'")
             .parse()
             .expect("static CSP header is valid"),
     );

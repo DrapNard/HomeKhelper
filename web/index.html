@@ -185,6 +185,10 @@
           />
         </label>
         <label class="field-label"
+          >Embedded URL <span class="hint">optional; HTTP(S) only</span
+          ><input name="embed_url" type="url" inputmode="url" placeholder="https://media.example" />
+        </label>
+        <label class="field-label"
           >Icon letter <span class="hint">optional</span
           ><input name="icon" maxlength="8" placeholder="J" />
         </label>
@@ -196,6 +200,20 @@
           <button class="soft-button" type="submit">Save application</button>
         </div>
       </form>
+    </dialog>
+    <dialog id="embed-app-dialog" class="embed-dialog">
+      <div class="dialog-head">
+        <div>
+          <div class="eyebrow">Embedded application</div>
+          <h2 id="embed-app-title"></h2>
+        </div>
+        <button class="icon-button" type="button" data-action="close-embed-app">×</button>
+      </div>
+      <iframe
+        id="embed-app-frame"
+        title="Embedded application"
+        sandbox="allow-forms allow-popups allow-scripts"
+      ></iframe>
     </dialog>
     <dialog id="create-user-dialog">
       <form id="create-user-form">
