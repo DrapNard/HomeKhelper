@@ -60,7 +60,8 @@ Install the daemon at `/usr/local/libexec/homekhelperd`, create an unprivileged
 `homekhelper` account, and create `/Library/Application Support/HomeKhelper` with mode `0700`
 and ownership `homekhelper`. The launchd template uses that directory for both `HOME` and
 HomeKhelper state; this gives optional Apple Container a private, deterministic user-state
-directory without inheriting a login user's environment. Install
+directory without inheriting a login user's environment. Its owner-private umask prevents newly
+created local files from being exposed to other accounts. Install
 `launchd/org.homekhelper.daemon.plist` as a system daemon
 only after validating it with `plutil -lint`.
 

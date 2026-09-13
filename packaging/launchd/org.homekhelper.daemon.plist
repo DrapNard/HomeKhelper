@@ -20,6 +20,9 @@
   </dict>
   <key>UserName</key>
   <string>homekhelper</string>
+  <!-- Decimal 63 is octal 077: state, sessions, and vault files stay owner-private by default. -->
+  <key>Umask</key>
+  <integer>63</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

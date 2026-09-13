@@ -167,6 +167,8 @@ def check_launchd() -> None:
         service = plistlib.load(source)
     if service.get("UserName") != "homekhelper":
         raise RuntimeError("launchd daemon must run as the homekhelper account")
+    if service.get("Umask") != 0o077:
+        raise RuntimeError("launchd daemon must use an owner-private umask")
     if service.get("RunAtLoad") is not True:
         raise RuntimeError("launchd daemon must start on load")
     arguments = service.get("ProgramArguments")
