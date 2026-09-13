@@ -2071,13 +2071,17 @@ async fn plugin_invoke(
 async fn policy_check(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(request): Json<PolicyRequest>,
+    Json(mut request): Json<PolicyRequest>,
 ) -> Response {
     let subject =
         match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, true) {
             Ok(s) => s,
             Err(r) => return r.into_response(),
         };
+    // The request body is useful for selecting a resource and action, but it can never supply
+    // trusted attributes such as a Tailnet identity or transport peer. Keep this diagnostic
+    // endpoint consistent with actual API authorization.
+    request.context = trusted_policy_context(&headers);
     Json(state.core.policy.evaluate(&subject, &request).await).into_response()
 }
 
@@ -2299,6 +2303,56 @@ mod tests {
                 .is_none()
         );
         assert!(trusted_source_from_peer(true, &[], "100.64.0.2".parse().unwrap(), None).is_none());
+    }
+
+    #[tokio::test]
+    async fn policy_diagnostic_rejects_caller_supplied_trusted_context() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "diagnostic-user",
+                "Diagnostic user",
+                "diagnostic-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        let token = core.auth.issue_api_token(user.id).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "network-context-only".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::Context {
+                    key: "source_ip".into(),
+                    value: "100.64.0.12".into(),
+                },
+                resource: "diagnostic:network".into(),
+                action: "diagnostic.read".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let response = policy_check(
+            State(ApiState::new(core, false, false)),
+            headers,
+            Json(PolicyRequest {
+                resource: "diagnostic:network".into(),
+                action: "diagnostic.read".into(),
+                context: [("source_ip".into(), "100.64.0.12".into())]
+                    .into_iter()
+                    .collect(),
+            }),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let decision: homekhelper_core::PolicyDecision = serde_json::from_slice(&body).unwrap();
+        assert!(!decision.allowed);
     }
 
     #[tokio::test]
