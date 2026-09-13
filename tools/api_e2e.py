@@ -528,6 +528,36 @@ def main() -> int:
                 {"username": "limiteduser", "password": "limited-user-password-is-long-enough"},
             ) as response:
                 limited_csrf = json.load(response)["csrf_token"]
+            context_rule = {
+                "id": "e2e-context-spoof",
+                "priority": 100,
+                "subject": {"context": {"key": "source_ip", "value": "100.64.0.12"}},
+                "resource": "diagnostic:network",
+                "action": "diagnostic.read",
+                "effect": "allow",
+            }
+            expect_status(lambda: request(opener, "/api/v1/policy/rules", context_rule, csrf), 200)
+            with request(
+                limited_opener,
+                "/api/v1/policy/check",
+                {
+                    "resource": "diagnostic:network",
+                    "action": "diagnostic.read",
+                    "context": {"source_ip": "100.64.0.12"},
+                },
+                limited_csrf,
+            ) as response:
+                if json.load(response)["allowed"]:
+                    raise RuntimeError("policy diagnostic accepted caller-supplied trusted context")
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/policy/rules/e2e-context-spoof",
+                    csrf=csrf,
+                    method="DELETE",
+                ),
+                200,
+            )
             expect_status(
                 lambda: request(
                     limited_opener,
