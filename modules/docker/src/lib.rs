@@ -7,7 +7,10 @@ use homekhelper_privileged::{ContainerAction, PrivilegedRequest, PrivilegedRespo
 use std::{path::PathBuf, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+// Docker lifecycle requests deliberately allow a ten-second graceful stop. Leave transport
+// headroom for process start-up and Unix-socket scheduling so a valid restart cannot race the
+// client-side timeout.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct DockerPlugin {
     socket: PathBuf,

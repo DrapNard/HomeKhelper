@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Exercise the Docker plugin through the real restricted helper in the disposable VM only.
+# It neither formats nor mounts a filesystem and never reaches a host Docker daemon.
+set -euo pipefail
+
+readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
+readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
+readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
+readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
+readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
+: "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
+
+# Keep credentials out of the remote command source. The generated value is test-only and is
+# discarded when this command exits.
+readonly admin_password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')
+
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
+    "HOMEKHELPER_E2E_PASSWORD_BASE64='$admin_password_base64' bash -s" <<'REMOTE'
+set -euo pipefail
+
+readonly admin_password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
+readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
+readonly override_file="$override_directory/docker-e2e.conf"
+readonly container_name='homekhelper-docker-e2e'
+readonly image='docker.io/library/busybox:1.36.1'
+readonly cookie_jar=$(mktemp)
+csrf=''
+
+cleanup() {
+  docker rm --force "$container_name" >/dev/null 2>&1 || true
+  rm -f -- "$override_file" "$cookie_jar"
+  rmdir "$override_directory" 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl restart homekhelperd.service || true
+}
+trap cleanup EXIT
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update --quiet
+apt-get install --yes --quiet docker.io
+systemctl enable --now docker.service
+docker info >/dev/null
+
+# This image and container live only in the disposable test VM. Network access is disabled for
+# the workload itself; Docker pulls the explicitly versioned test image before it is created.
+docker image inspect "$image" >/dev/null 2>&1 || docker pull --quiet "$image"
+docker rm --force "$container_name" >/dev/null 2>&1 || true
+docker create --name "$container_name" --network none --restart=no "$image" sleep 600 >/dev/null
+
+admin_password=$(printf '%s' "$admin_password_base64" | base64 --decode)
+login_payload=$(printf '%s' "$admin_password" | python3 -c \
+  'import json, sys; print(json.dumps({"username": "integration-admin", "password": sys.stdin.read()}))')
+login=$(curl --fail --silent --show-error --cookie-jar "$cookie_jar" \
+  --header 'content-type: application/json' --data "$login_payload" \
+  http://127.0.0.1:9080/api/v1/auth/login)
+csrf=$(printf '%s' "$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
+test -n "$csrf"
+
+# Disabled plugins must not leak into the shell/API before explicit administrator activation.
+plugins_before=$(curl --fail --silent --show-error --cookie "$cookie_jar" http://127.0.0.1:9080/api/v1/plugins)
+! printf '%s' "$plugins_before" | grep --fixed-strings --quiet 'containers.docker'
+
+install --directory --mode 0755 "$override_directory"
+printf '[Service]\nEnvironment=HOMEKHELPER_DOCKER_RUNTIME=true\n' > "$override_file"
+systemctl daemon-reload
+systemctl restart homekhelperd.service
+systemctl is-active --quiet homekhelperd.service
+
+plugins_after=
+for attempt in 1 2 3 4 5; do
+  plugins_after=$(curl --fail --silent --cookie "$cookie_jar" http://127.0.0.1:9080/api/v1/plugins || true)
+  printf '%s' "$plugins_after" | grep --fixed-strings --quiet 'containers.docker' && break
+  sleep 1
+done
+printf '%s' "$plugins_after" | grep --fixed-strings --quiet 'containers.docker'
+
+# Restarting the daemon invalidates browser sessions. Obtain a fresh CSRF-bound session before
+# executing typed lifecycle operations.
+rm -f -- "$cookie_jar"
+touch "$cookie_jar"
+login=$(curl --fail --silent --show-error --cookie-jar "$cookie_jar" \
+  --header 'content-type: application/json' --data "$login_payload" \
+  http://127.0.0.1:9080/api/v1/auth/login)
+csrf=$(printf '%s' "$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
+test -n "$csrf"
+
+invoke() {
+  curl --fail --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+    --header 'content-type: application/json' --data "$2" \
+    "http://127.0.0.1:9080/api/v1/plugins/containers.docker/operations/$1"
+}
+
+list_output=$(invoke list '{}')
+printf '%s' "$list_output" | grep --fixed-strings --quiet "$container_name"
+invoke start "{\"id\":\"$container_name\"}" >/dev/null
+test "$(docker inspect --format '{{.State.Running}}' "$container_name")" = true
+invoke restart "{\"id\":\"$container_name\"}" >/dev/null
+test "$(docker inspect --format '{{.State.Running}}' "$container_name")" = true
+invoke stop "{\"id\":\"$container_name\"}" >/dev/null
+test "$(docker inspect --format '{{.State.Running}}' "$container_name")" = false
+
+# The plugin rejects argument-shaped input before it crosses the privileged Unix socket.
+unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
+  --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+  --data '{"id":"homekhelper-docker-e2e;shutdown"}' \
+  http://127.0.0.1:9080/api/v1/plugins/containers.docker/operations/start)
+test "$unsafe_status" = 400
+REMOTE
+
+printf '%s\n' 'Docker plugin VM integration test passed.'

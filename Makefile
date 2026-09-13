@@ -1,4 +1,4 @@
-.PHONY: check test api-e2e plugins-generation-e2e vm-provision install-vm-e2e btrfs-vm-e2e generation-vm-e2e tpm-vm-e2e policy-vm-e2e tailnet-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check
+.PHONY: check test api-e2e plugins-generation-e2e vm-provision install-vm-e2e btrfs-vm-e2e generation-vm-e2e tpm-vm-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -40,6 +40,9 @@ policy-vm-e2e:
 tailnet-vm-e2e:
 	tools/tailnet_vm_e2e.sh
 
+docker-vm-e2e:
+	tools/docker_vm_e2e.sh
+
 ui-vm-e2e:
 	tools/ui_vm_e2e.sh
 
@@ -61,7 +64,7 @@ kanidm-oidc-vm-e2e:
 passkey-vm-e2e:
 	tools/passkey_vm_e2e.sh
 
-vm-e2e: install-vm-e2e policy-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e
+vm-e2e: install-vm-e2e policy-vm-e2e docker-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e
 
 api-e2e:
 	cargo build -p homekhelperd
