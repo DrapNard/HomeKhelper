@@ -2073,11 +2073,10 @@ async fn policy_check(
     headers: HeaderMap,
     Json(mut request): Json<PolicyRequest>,
 ) -> Response {
-    let subject =
-        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, true) {
-            Ok(s) => s,
-            Err(r) => return r.into_response(),
-        };
+    let subject = match authorize(&state, &headers, "policy", "policy.manage").await {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
     // The request body is useful for selecting a resource and action, but it can never supply
     // trusted attributes such as a Tailnet identity or transport peer. Keep this diagnostic
     // endpoint consistent with actual API authorization.
@@ -2323,6 +2322,16 @@ mod tests {
             axum::http::header::AUTHORIZATION,
             format!("Bearer {}", token.token).parse().unwrap(),
         );
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "diagnostic-access".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("diagnostic-user".into()),
+                resource: "policy".into(),
+                action: "policy.manage".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
         core.policy
             .upsert_rule(&AclRule {
                 id: "network-context-only".into(),

@@ -536,7 +536,16 @@ def main() -> int:
                 "action": "diagnostic.read",
                 "effect": "allow",
             }
+            policy_access_rule = {
+                "id": "e2e-policy-diagnostic-access",
+                "priority": 100,
+                "subject": {"user": "limiteduser"},
+                "resource": "policy",
+                "action": "policy.manage",
+                "effect": "allow",
+            }
             expect_status(lambda: request(opener, "/api/v1/policy/rules", context_rule, csrf), 200)
+            expect_status(lambda: request(opener, "/api/v1/policy/rules", policy_access_rule, csrf), 200)
             with request(
                 limited_opener,
                 "/api/v1/policy/check",
@@ -553,6 +562,15 @@ def main() -> int:
                 lambda: request(
                     opener,
                     "/api/v1/policy/rules/e2e-context-spoof",
+                    csrf=csrf,
+                    method="DELETE",
+                ),
+                200,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/policy/rules/e2e-policy-diagnostic-access",
                     csrf=csrf,
                     method="DELETE",
                 ),
