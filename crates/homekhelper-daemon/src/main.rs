@@ -6,8 +6,11 @@ use homekhelper_api::{
 };
 use homekhelper_config::Config;
 use homekhelper_core::Core;
+#[cfg(target_os = "macos")]
+use homekhelper_module_apple_container::AppleContainerPlugin;
 use homekhelper_module_apps::AppsPlugin;
 use homekhelper_module_audit::AuditPlugin;
+use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
@@ -510,6 +513,22 @@ async fn main() -> Result<()> {
         None => Arc::new(SharesPlugin::new(config.managed_share_root.clone())),
     };
     core.plugins.register(shares).await?;
+    if config.docker_runtime {
+        core.plugins
+            .register(Arc::new(DockerPlugin::new(
+                config
+                    .privileged_socket
+                    .as_ref()
+                    .expect("validated Docker socket"),
+            )))
+            .await?;
+    }
+    #[cfg(target_os = "macos")]
+    if config.apple_container_runtime {
+        core.plugins
+            .register(Arc::new(AppleContainerPlugin::default()))
+            .await?;
+    }
     if config.tailnet_policy {
         let tailnet = Arc::new(TailnetPolicyPlugin::with_status_command(
             config

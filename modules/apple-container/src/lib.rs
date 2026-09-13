@@ -1,0 +1,154 @@
+use anyhow::{Result, anyhow, bail};
+use async_trait::async_trait;
+use homekhelper_plugin_api::{
+    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+};
+use std::time::Duration;
+use tokio::process::Command;
+
+// This is the installation path documented by Apple's Container project. Keeping it fixed avoids
+// turning a plugin setting into arbitrary host command execution.
+const APPLE_CONTAINER: &str = "/usr/local/bin/container";
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+pub struct AppleContainerPlugin;
+
+fn container_id(input: &serde_json::Value) -> Result<&str> {
+    input
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+        .ok_or_else(|| anyhow!("container id is required"))
+}
+
+async fn run(arguments: &[&str]) -> Result<serde_json::Value> {
+    let output = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        let mut command = Command::new(APPLE_CONTAINER);
+        command
+            .args(arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C");
+        Ok::<_, anyhow::Error>(command.output().await?)
+    })
+    .await
+    .map_err(|_| anyhow!("Apple Container command timed out"))??;
+
+    if !output.status.success() {
+        bail!("Apple Container command failed")
+    }
+    if output.stdout.len() > MAX_OUTPUT_BYTES {
+        bail!("Apple Container output exceeds its limit")
+    }
+
+    Ok(serde_json::json!({
+        "output": String::from_utf8(output.stdout)?,
+    }))
+}
+
+#[async_trait]
+impl Plugin for AppleContainerPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "containers.apple".into(),
+            name: "Apple Container".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            tier: PluginTier::CompileTime,
+            platforms: vec!["macos".into()],
+        }
+    }
+
+    fn ui(&self) -> Vec<UiContribution> {
+        vec![UiContribution::Page {
+            route: "/containers".into(),
+            title: "Containers".into(),
+            icon: "box".into(),
+        }]
+    }
+
+    fn operations(&self) -> Vec<PluginOperation> {
+        vec![
+            PluginOperation {
+                id: "list".into(),
+                title: "List containers".into(),
+                description: "List Apple Container workloads on demand.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "start".into(),
+                title: "Start container".into(),
+                description: "Start one Apple Container workload.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id": "web"}),
+            },
+            PluginOperation {
+                id: "stop".into(),
+                title: "Stop container".into(),
+                description: "Stop one Apple Container workload.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id": "web"}),
+            },
+        ]
+    }
+
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        match operation {
+            "list" => Ok("plugin:containers.apple".into()),
+            "start" | "stop" => Ok(format!("container:{}", container_id(input)?)),
+            _ => bail!("unknown operation {operation}"),
+        }
+    }
+
+    async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        match operation {
+            "list" => run(&["list", "--all", "--format", "json"]).await,
+            "start" => run(&["start", container_id(&input)?]).await,
+            "stop" => run(&["stop", "--time", "10", container_id(&input)?]).await,
+            _ => bail!("unknown operation {operation}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_resources_are_scoped_to_safe_container_identifiers() {
+        let plugin = AppleContainerPlugin;
+
+        assert_eq!(
+            plugin
+                .operation_resource("start", &serde_json::json!({"id": "web_01"}))
+                .unwrap(),
+            "container:web_01"
+        );
+        assert!(
+            plugin
+                .operation_resource("start", &serde_json::json!({"id": "web; rm -rf /"}))
+                .is_err()
+        );
+        assert!(
+            plugin
+                .operation_resource("stop", &serde_json::json!({"id": ""}))
+                .is_err()
+        );
+        assert!(
+            plugin
+                .operation_resource("unknown", &serde_json::json!({}))
+                .is_err()
+        );
+    }
+}

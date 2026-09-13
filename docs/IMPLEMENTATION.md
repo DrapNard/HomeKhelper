@@ -10,6 +10,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 - `notifications.core` — bounded in-memory notification stream.
 - `audit.core` — audit UI/service extension point.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
+- `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
+- `containers.apple` — optional macOS adapter for Apple's Container runtime.
 
 The current implementation includes local authentication with browser-session CSRF protection,
 optional OIDC login, native C-ABI descriptor validation, and a capability-limited WASM runtime.

@@ -1,0 +1,156 @@
+use anyhow::{Result, anyhow, bail};
+use async_trait::async_trait;
+use homekhelper_plugin_api::{
+    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+};
+use homekhelper_privileged::{ContainerAction, PrivilegedRequest, PrivilegedResponse};
+use std::{path::PathBuf, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct DockerPlugin {
+    socket: PathBuf,
+}
+impl DockerPlugin {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+    async fn call(&self, action: ContainerAction, id: Option<String>) -> Result<serde_json::Value> {
+        let request = serde_json::to_vec(&PrivilegedRequest::Container { action, id })?;
+        let response = tokio::time::timeout(HELPER_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut bytes = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .await?;
+            if bytes.len() > homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES {
+                bail!("privileged container response exceeds its limit")
+            }
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<PrivilegedResponse>(&bytes)?)
+        })
+        .await
+        .map_err(|_| anyhow!("privileged container helper timed out"))??;
+        match response {
+            PrivilegedResponse::Containers { output } => Ok(serde_json::json!({"output":output})),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged container request rejected: {message}")
+            }
+            _ => bail!("unexpected privileged container response"),
+        }
+    }
+}
+
+fn container_id(input: &serde_json::Value) -> Result<&str> {
+    input
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+        .ok_or_else(|| anyhow!("container id is required"))
+}
+
+#[async_trait]
+impl Plugin for DockerPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "containers.docker".into(),
+            name: "Docker".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            tier: PluginTier::CompileTime,
+            platforms: vec!["linux".into()],
+        }
+    }
+    fn ui(&self) -> Vec<UiContribution> {
+        vec![UiContribution::Page {
+            route: "/containers".into(),
+            title: "Containers".into(),
+            icon: "box".into(),
+        }]
+    }
+    fn operations(&self) -> Vec<PluginOperation> {
+        vec![
+            PluginOperation {
+                id: "list".into(),
+                title: "List containers".into(),
+                description: "List Docker containers on demand.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "start".into(),
+                title: "Start container".into(),
+                description: "Start one Docker container.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
+            PluginOperation {
+                id: "stop".into(),
+                title: "Stop container".into(),
+                description: "Stop one Docker container.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
+            PluginOperation {
+                id: "restart".into(),
+                title: "Restart container".into(),
+                description: "Restart one Docker container.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
+        ]
+    }
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        match operation {
+            "list" => Ok("plugin:containers.docker".into()),
+            "start" | "stop" | "restart" => Ok(format!("container:{}", container_id(input)?)),
+            _ => bail!("unknown operation {operation}"),
+        }
+    }
+    async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        let id = input.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+        match operation {
+            "list" => self.call(ContainerAction::List, None).await,
+            "start" => self.call(ContainerAction::Start, id).await,
+            "stop" => self.call(ContainerAction::Stop, id).await,
+            "restart" => self.call(ContainerAction::Restart, id).await,
+            _ => bail!("unknown operation {operation}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_resources_are_scoped_to_safe_container_identifiers() {
+        let plugin = DockerPlugin::new("/run/homekhelper/helper.sock");
+
+        assert_eq!(
+            plugin
+                .operation_resource("restart", &serde_json::json!({"id": "jellyfin-1"}))
+                .unwrap(),
+            "container:jellyfin-1"
+        );
+        assert!(
+            plugin
+                .operation_resource("start", &serde_json::json!({"id": "web; shutdown"}))
+                .is_err()
+        );
+    }
+}

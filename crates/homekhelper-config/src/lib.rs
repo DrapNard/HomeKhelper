@@ -22,6 +22,9 @@ pub struct Config {
     /// Optional restricted Unix socket served by `homekhelper-privileged` on Linux. Leaving it
     /// unset keeps share definitions configuration-only rather than pretending they are live.
     pub privileged_socket: Option<PathBuf>,
+    pub docker_runtime: bool,
+    /// Apple Container is a separately installed macOS runtime. It is never enabled implicitly.
+    pub apple_container_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
     /// web UI until a real identity source is configured by an administrator.
     pub tailnet_policy: bool,
@@ -65,6 +68,8 @@ impl Default for Config {
             trusted_proxy_ips: Vec::new(),
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
+            docker_runtime: false,
+            apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
@@ -108,6 +113,13 @@ impl Config {
                 bail!("HOMEKHELPER_PRIVILEGED_SOCKET cannot be empty")
             }
             config.privileged_socket = Some(PathBuf::from(path));
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_DOCKER_RUNTIME") {
+            config.docker_runtime = parse_bool("HOMEKHELPER_DOCKER_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_APPLE_CONTAINER_RUNTIME") {
+            config.apple_container_runtime =
+                parse_bool("HOMEKHELPER_APPLE_CONTAINER_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_TAILNET_POLICY") {
             config.tailnet_policy = parse_bool("HOMEKHELPER_TAILNET_POLICY", &enabled)?;
@@ -222,6 +234,12 @@ fn validate_security(config: &Config) -> Result<()> {
     {
         bail!("HOMEKHELPER_PRIVILEGED_SOCKET must be an absolute Unix socket path")
     }
+    if config.docker_runtime && config.privileged_socket.is_none() {
+        bail!("HOMEKHELPER_DOCKER_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
+    if config.apple_container_runtime && !cfg!(target_os = "macos") {
+        bail!("HOMEKHELPER_APPLE_CONTAINER_RUNTIME is supported only on macOS")
+    }
     if let Some(oidc) = &config.oidc
         && let Some(certificate) = &oidc.ca_certificate
         && !certificate.is_absolute()
@@ -285,6 +303,8 @@ mod tests {
             trusted_proxy_ips: Vec::new(),
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
+            docker_runtime: false,
+            apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
@@ -308,6 +328,8 @@ mod tests {
             trusted_proxy_ips: Vec::new(),
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
+            docker_runtime: false,
+            apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
@@ -340,6 +362,16 @@ mod tests {
         assert!(validate_security(&configured).is_err());
         configured.tailnet_status_command = Some(PathBuf::from("/usr/bin/tailscale"));
         assert!(validate_security(&configured).is_ok());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn apple_container_runtime_is_refused_off_macos() {
+        let config = Config {
+            apple_container_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
     }
 
     #[test]

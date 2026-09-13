@@ -27,6 +27,8 @@ members = [
   "modules/audit",
   "modules/shares",
   "modules/tailnet-policy",
+  "modules/docker",
+  "modules/apple-container",
   "tools/homectl",
   "tools/corec",
   "tools/homekhelper-generation-resolver",

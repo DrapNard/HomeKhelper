@@ -959,6 +959,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-apple-container"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "homekhelper-module-apps"
 version = "0.0.1"
 dependencies = [
@@ -979,6 +990,18 @@ dependencies = [
  "async-trait",
  "homekhelper-plugin-api",
  "serde_json",
+]
+
+[[package]]
+name = "homekhelper-module-docker"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "homekhelper-privileged",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1203,8 +1226,10 @@ dependencies = [
  "homekhelper-api",
  "homekhelper-config",
  "homekhelper-core",
+ "homekhelper-module-apple-container",
  "homekhelper-module-apps",
  "homekhelper-module-audit",
+ "homekhelper-module-docker",
  "homekhelper-module-files",
  "homekhelper-module-notifications",
  "homekhelper-module-shares",

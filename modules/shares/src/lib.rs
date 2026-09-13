@@ -120,6 +120,9 @@ impl ShareApplier for UnixSocketShareApplier {
                 .map_err(|error| anyhow!("invalid privileged helper response: {error}"))?
             {
                 PrivilegedResponse::Applied => Ok(()),
+                PrivilegedResponse::Containers { .. } => {
+                    bail!("privileged share helper returned an unexpected container response")
+                }
                 PrivilegedResponse::Rejected { message } => {
                     bail!("privileged share apply rejected: {message}")
                 }

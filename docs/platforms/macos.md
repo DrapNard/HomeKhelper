@@ -32,6 +32,25 @@ KVM/VFIO plugins are Linux-only.
 A macOS virtualization plugin may instead integrate with Apple's
 Virtualization.framework where the required functionality is available.
 
+## Apple Container runtime
+
+`containers.apple` is an opt-in compile-time plugin for Apple's
+[Container](https://github.com/apple/container) runtime. It is registered only
+on macOS when `HOMEKHELPER_APPLE_CONTAINER_RUNTIME=true` is set. The plugin
+lists, starts, and stops existing workloads on demand; it does not start a
+background poller, install software, or automatically start the Container
+system service.
+
+Apple documents Container as requiring Apple Silicon and macOS 26. The runtime
+must therefore be installed and initialized by the administrator before it is
+enabled in HomeKhelper. Calls use the documented `/usr/local/bin/container`
+binary with fixed argument shapes and validated container IDs. Authorization
+continues to be enforced by HomeKhelper capabilities (`containers.view` and
+`containers.manage`) before the plugin is invoked.
+
+This adapter has unit coverage but has not yet been validated on supported
+Apple hardware; it is not a production-support claim.
+
 ## Feature discovery
 
 The UI must hide or clearly mark functionality that cannot exist on the
