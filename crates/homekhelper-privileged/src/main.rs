@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
-    HelperPaths, PrivilegedResponse, ShareDefinition, ShareProvider, SystemActions, handle_request,
-    plan, request_from_reader,
+    ContainerAction, HelperPaths, PrivilegedResponse, ShareDefinition, ShareProvider,
+    SystemActions, handle_request, plan, request_from_reader,
 };
 use std::{
     fs,
@@ -102,6 +102,37 @@ impl SystemActions for LinuxActions {
             bail!("WebDAV sidecar {action} failed")
         }
         Ok(())
+    }
+
+    fn manage_container(&self, action: &ContainerAction, id: Option<&str>) -> Result<String> {
+        let mut command = system_command("/usr/bin/docker");
+        match action {
+            ContainerAction::List => {
+                command.args(["ps", "--all", "--format", "{{json .}}"]);
+            }
+            ContainerAction::Start => {
+                command.args(["start", id.expect("validated container id")]);
+            }
+            ContainerAction::Stop => {
+                command.args(["stop", "--time", "10", id.expect("validated container id")]);
+            }
+            ContainerAction::Restart => {
+                command.args([
+                    "restart",
+                    "--time",
+                    "10",
+                    id.expect("validated container id"),
+                ]);
+            }
+        };
+        let output = command.output().context("run Docker lifecycle command")?;
+        if !output.status.success() {
+            bail!("Docker lifecycle command failed")
+        }
+        if output.stdout.len() > homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES {
+            bail!("Docker lifecycle command output exceeds its limit")
+        }
+        String::from_utf8(output.stdout).context("Docker lifecycle output is not UTF-8")
     }
 }
 

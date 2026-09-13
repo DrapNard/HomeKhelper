@@ -12,6 +12,7 @@ use uuid::Uuid;
 /// contents or arbitrary commands.
 pub const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 4 * 1024;
+pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// The only share transports understood by the privileged helper. It deliberately
 /// does not offer arbitrary command execution or arbitrary file writes.
@@ -116,6 +117,7 @@ pub trait SystemActions {
     fn reload_samba(&self) -> Result<()>;
     fn reload_nfs(&self) -> Result<()>;
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
+    fn manage_container(&self, action: &ContainerAction, id: Option<&str>) -> Result<String>;
 }
 
 /// Decode exactly one bounded JSON request. Both stdin mode and the Unix-socket service use this
@@ -145,23 +147,42 @@ pub fn handle_request(
             },
         },
         PrivilegedRequest::Container { action, id } => {
-            let valid = id.as_deref().is_some_and(|id| {
-                id.len() <= 128
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            });
-            let shape_ok = matches!(action, ContainerAction::List) == id.is_none()
-                || (!matches!(action, ContainerAction::List) && valid);
-            PrivilegedResponse::Rejected {
-                message: if shape_ok {
-                    "container runtime is not enabled by this helper build".into()
-                } else {
-                    "invalid typed container request".into()
+            match validate_container_request(action, id.as_deref()) {
+                Ok(()) => match actions.manage_container(action, id.as_deref()) {
+                    Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
+                        PrivilegedResponse::Containers { output }
+                    }
+                    Ok(_) => PrivilegedResponse::Rejected {
+                        message: "container runtime response exceeds its limit".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
                 },
             }
         }
     }
+}
+
+fn validate_container_request(action: &ContainerAction, id: Option<&str>) -> Result<()> {
+    if matches!(action, ContainerAction::List) && id.is_none() {
+        return Ok(());
+    }
+    let Some(id) = id else {
+        bail!("container id is required")
+    };
+    if matches!(action, ContainerAction::List)
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!("invalid typed container request")
+    }
+    Ok(())
 }
 
 fn bounded_response_message(value: String) -> String {
@@ -691,6 +712,10 @@ mod tests {
             self.webdav_updates.set(self.webdav_updates.get() + 1);
             Ok(())
         }
+
+        fn manage_container(&self, _: &ContainerAction, _: Option<&str>) -> Result<String> {
+            bail!("container runtime is unavailable")
+        }
     }
 
     #[test]
@@ -892,6 +917,13 @@ mod tests {
             }
             fn manage_webdav(&self, _: &Path) -> Result<()> {
                 bail!("WebDAV sidecar is unavailable")
+            }
+            fn manage_container(
+                &self,
+                action: &ContainerAction,
+                id: Option<&str>,
+            ) -> Result<String> {
+                self.0.manage_container(action, id)
             }
         }
 
