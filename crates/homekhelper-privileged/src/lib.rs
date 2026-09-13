@@ -144,9 +144,23 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
-        PrivilegedRequest::Container { .. } => PrivilegedResponse::Rejected {
-            message: "container runtime is not enabled by this helper build".into(),
-        },
+        PrivilegedRequest::Container { action, id } => {
+            let valid = id.as_deref().is_some_and(|id| {
+                id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            });
+            let shape_ok = matches!(action, ContainerAction::List) == id.is_none()
+                || (!matches!(action, ContainerAction::List) && valid);
+            PrivilegedResponse::Rejected {
+                message: if shape_ok {
+                    "container runtime is not enabled by this helper build".into()
+                } else {
+                    "invalid typed container request".into()
+                },
+            }
+        }
     }
 }
 
