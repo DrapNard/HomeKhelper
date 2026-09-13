@@ -42,6 +42,20 @@ cleanup() {
   rmdir "\$shares/\$nfs_id" 2>/dev/null || true
 }
 trap cleanup EXIT
+# The base installer intentionally does not install optional share providers.  This disposable
+# VM test installs the real Debian providers before exercising the helper-managed config flow.
+# No package or service on the host is touched.
+export DEBIAN_FRONTEND=noninteractive
+apt-get update --quiet
+apt-get install --yes --quiet samba samba-common-bin smbclient nfs-common nfs-kernel-server
+systemctl enable --now smbd nfs-server
+digest_or_absent() {
+  if [[ -e \$1 ]]; then
+    sha256sum "\$1"
+  else
+    printf '%s\n' absent
+  fi
+}
 test ! -e "\$shares/\$smb_id"
 test ! -e "\$shares/\$nfs_id"
 ! id --user "\$smb_user" >/dev/null 2>&1
@@ -53,21 +67,21 @@ login=\$(curl -q --fail --silent --show-error --cookie-jar "\$jar" --header 'con
 csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "\$csrf"
 exports_file='/etc/exports.d/homekhelper.exports'
-exports_before=\$(sha256sum "\$exports_file")
+exports_before=\$(digest_or_absent "\$exports_file")
 unsafe_nfs_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' \
   --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' \
   --data '{"id":"unsafe-nfs-e2e","name":"Unsafe NFS E2E","path":"unsafe-nfs-e2e","protocol":"nfs","read_only":true,"allowed_clients":["*"]}' \
   http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
 test "\$unsafe_nfs_status" = 400
-test "\$exports_before" = "\$(sha256sum "\$exports_file")"
+test "\$exports_before" = "\$(digest_or_absent "\$exports_file")"
 test ! -e "\$shares/unsafe-nfs-e2e"
-samba_before=\$(sha256sum /etc/samba/smb.conf.d/homekhelper.conf)
+samba_before=\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)
 unsafe_smb_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' \
   --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' \
   --data '{"id":"unsafe-smb-e2e","name":"Unsafe]\ninclude = /etc/shadow","path":"unsafe-smb-e2e","protocol":"smb","read_only":true,"allowed_clients":[]}' \
   http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
 test "\$unsafe_smb_status" = 400
-test "\$samba_before" = "\$(sha256sum /etc/samba/smb.conf.d/homekhelper.conf)"
+test "\$samba_before" = "\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)"
 test ! -e "\$shares/unsafe-smb-e2e"
 useradd --system --groups homekhelper --home-dir /nonexistent --shell /usr/sbin/nologin "\$smb_user"
 install --directory --owner "\$smb_user" --group "\$smb_user" --mode 0700 "\$shares/\$smb_id"
