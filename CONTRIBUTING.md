@@ -55,7 +55,7 @@ Before submitting a security-sensitive change, run:
 ```bash
 make check
 cargo test --workspace
-cargo audit
+make security-audit
 ```
 
 `make check` rejects compiler warnings and undocumented `unsafe` blocks. If `cargo audit` is
