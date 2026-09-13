@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
-use std::{path::Path, time::Duration};
+use std::{ffi::OsString, path::Path, time::Duration};
 use tokio::process::Command;
 
 // This is the installation path documented by Apple's Container project. Keeping it fixed avoids
@@ -30,13 +30,17 @@ fn container_id(input: &serde_json::Value) -> Result<&str> {
 }
 
 async fn run(arguments: &[&str]) -> Result<serde_json::Value> {
+    let home = validated_home_directory()?;
     let output = tokio::time::timeout(COMMAND_TIMEOUT, async {
         let mut command = Command::new(APPLE_CONTAINER);
         command
             .args(arguments)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("LANG", "C");
+            .env("LANG", "C")
+            // Apple Container keeps its per-user state below HOME. Preserve only that one
+            // validated value rather than inheriting the daemon's entire environment.
+            .env("HOME", home);
         Ok::<_, anyhow::Error>(command.output().await?)
     })
     .await
@@ -49,9 +53,26 @@ async fn run(arguments: &[&str]) -> Result<serde_json::Value> {
         bail!("Apple Container output exceeds its limit")
     }
 
+    if arguments.first() == Some(&"list") {
+        return serde_json::from_slice(&output.stdout)
+            .map_err(|_| anyhow!("Apple Container returned invalid JSON"));
+    }
+
     Ok(serde_json::json!({
         "output": String::from_utf8(output.stdout)?,
     }))
+}
+
+fn validated_home_directory() -> Result<OsString> {
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not configured"))?;
+    validate_home_path(home)
+}
+
+fn validate_home_path(home: OsString) -> Result<OsString> {
+    if !Path::new(&home).is_absolute() {
+        bail!("HOME must be an absolute path")
+    }
+    Ok(home)
 }
 
 #[async_trait]
@@ -162,5 +183,14 @@ mod tests {
     #[test]
     fn unavailable_runtime_is_not_considered_installed() {
         assert!(!Path::new("/definitely-not-a-homekhelper-runtime/container").is_file());
+    }
+
+    #[test]
+    fn home_directory_must_be_absolute() {
+        assert_eq!(
+            validate_home_path(OsString::from("/Users/homekhelper")).unwrap(),
+            OsString::from("/Users/homekhelper")
+        );
+        assert!(validate_home_path(OsString::from("relative-home")).is_err());
     }
 }
