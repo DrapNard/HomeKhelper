@@ -78,7 +78,7 @@ def wait_for_health(process: subprocess.Popen[bytes], stderr) -> None:
 
 
 @contextmanager
-def isolated_daemon(state_dir: str):
+def isolated_daemon(state_dir: str, external_tls: bool = False):
     """Start the daemon and always require a clean SIGTERM shutdown."""
     with tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen(
@@ -90,6 +90,7 @@ def isolated_daemon(state_dir: str):
                 **os.environ,
                 "HOMEKHELPER_LISTEN": f"127.0.0.1:{SERVER_PORT}",
                 "RUST_BACKTRACE": "0",
+                **({"HOMEKHELPER_EXTERNAL_TLS": "true"} if external_tls else {}),
             },
         )
         try:
@@ -719,12 +720,24 @@ def main() -> int:
                 ),
                 429,
             )
-            print(
-                "API E2E passed: auth, browser CSRF and WebSocket restore, bearer/browser isolation, "
-                "operations, safe NFS rejection, ACL deny precedence, preferences, first-run bootstrap, "
-                "logout, user safety, throttle, and audit log"
-            )
-            return 0
+    # A secure-cookie deployment is normally reached through HTTPS at a reverse proxy. The
+    # daemon remains loopback HTTP here, but this separate process verifies the exact response
+    # policy selected by the explicit external-TLS configuration without trying to send secure
+    # browser cookies over HTTP.
+    SERVER_PORT = reserve_loopback_port()
+    BASE_URL = f"http://127.0.0.1:{SERVER_PORT}"
+    with tempfile.TemporaryDirectory(prefix="homekhelper-api-tls-e2e-") as state_dir:
+        with isolated_daemon(state_dir, external_tls=True) as (process, stderr):
+            wait_for_health(process, stderr)
+            with urllib.request.urlopen(f"{BASE_URL}/", timeout=2) as response:
+                if response.headers.get("Strict-Transport-Security") != "max-age=15552000":
+                    raise RuntimeError("external TLS deployment did not send HSTS")
+    print(
+        "API E2E passed: auth, browser CSRF and WebSocket restore, bearer/browser isolation, "
+        "operations, safe NFS rejection, ACL deny precedence, preferences, first-run bootstrap, "
+        "logout, user safety, throttle, audit log, and external-TLS HSTS"
+    )
+    return 0
 
 
 if __name__ == "__main__":
