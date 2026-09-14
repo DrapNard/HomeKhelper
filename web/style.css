@@ -501,18 +501,79 @@ dialog form {
 
 .plugin-console {
   display: grid;
-  gap: 1rem;
+  gap: 14px;
+  max-width: 880px;
+}
+.plugin-console-intro {
+  max-width: 680px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.card {
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
 }
 .operation textarea {
   width: 100%;
   min-height: 9rem;
   box-sizing: border-box;
-  margin: 0.75rem 0;
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
   font-family: ui-monospace, monospace;
 }
 .operation pre {
+  min-height: 0;
+  margin: 14px 0 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent), transparent 93%);
+  font-size: 12px;
   overflow: auto;
   white-space: pre-wrap;
+}
+.operation h3 {
+  margin: 0 0 6px;
+  font-size: 17px;
+}
+.operation > p {
+  margin: 0 0 8px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.operation > small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.operation-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 14px;
+  margin: 14px 0;
+}
+.operation-form .operation-raw,
+.operation-empty-input {
+  grid-column: 1 / -1;
+}
+.operation-raw {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.operation-raw summary {
+  cursor: pointer;
+}
+.operation-empty-input {
+  margin: 2px 0;
+  color: var(--muted);
+  font-size: 13px;
 }
 .field-label {
   display: grid;
@@ -576,6 +637,9 @@ dialog form {
   background: #1d1e27;
   color: #f3f3f8;
 }
+[data-theme='dark'] .operation textarea {
+  background: #1d1e27;
+}
 [data-theme='dark'] .command-head input {
   color: #f3f3f8;
 }
@@ -604,4 +668,9 @@ dialog form {
 #toast.visible {
   opacity: 1;
   transform: translateY(0);
+}
+@media (max-width: 600px) {
+  .operation-form {
+    grid-template-columns: 1fr;
+  }
 }

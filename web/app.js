@@ -1232,26 +1232,118 @@ function escapeHtml(value) {
   return node.innerHTML;
 }
 
+function simpleOperationExample(value) {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.values(value).every(
+      (item) => item === null || ['string', 'number', 'boolean'].includes(typeof item),
+    )
+  );
+}
+
+function humanizeField(value) {
+  return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function operationForm(example) {
+  const root = document.createElement('div');
+  root.className = 'operation-form';
+  const raw = document.createElement('details');
+  raw.className = 'operation-raw';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Advanced JSON input';
+  const textarea = document.createElement('textarea');
+  textarea.spellcheck = false;
+  textarea.value = JSON.stringify(example ?? {}, null, 2);
+  raw.append(summary, textarea);
+
+  if (!simpleOperationExample(example)) {
+    root.append(raw);
+    return {
+      root,
+      read: () => JSON.parse(textarea.value || '{}'),
+    };
+  }
+
+  const fields = [];
+  for (const [name, initial] of Object.entries(example)) {
+    const label = document.createElement('label');
+    label.className = 'field-label';
+    label.textContent = humanizeField(name);
+    const input = document.createElement('input');
+    input.name = name;
+    if (typeof initial === 'boolean') {
+      input.type = 'checkbox';
+      input.checked = initial;
+      label.className = 'checkbox-label';
+      label.prepend(input);
+    } else {
+      input.type = typeof initial === 'number' ? 'number' : 'text';
+      input.value = initial == null ? '' : String(initial);
+      if (typeof initial === 'number') input.step = 'any';
+      if (name.includes('url') || name === 'endpoint') input.inputMode = 'url';
+      label.append(input);
+    }
+    fields.push({ name, initial, input });
+    root.append(label);
+  }
+  if (!fields.length) {
+    const hint = document.createElement('p');
+    hint.className = 'operation-empty-input';
+    hint.textContent = 'This operation needs no input.';
+    root.append(hint);
+  }
+  root.append(raw);
+  return {
+    root,
+    read: () => {
+      if (raw.open) return JSON.parse(textarea.value || '{}');
+      return Object.fromEntries(
+        fields.map(({ name, initial, input }) => {
+          if (typeof initial === 'boolean') return [name, input.checked];
+          if (typeof initial === 'number') return [name, Number(input.value)];
+          return [name, input.value];
+        }),
+      );
+    },
+  };
+}
+
 async function hkPluginConsole(pluginId, target) {
   const operations = await json(`/api/v1/plugins/${encodeURIComponent(pluginId)}/operations`);
-  target.innerHTML = '<div class="plugin-console"><h2></h2></div>';
-  target.querySelector('h2').textContent = pluginId;
-  const host = target.querySelector('.plugin-console');
+  target.replaceChildren();
+  const host = document.createElement('div');
+  host.className = 'plugin-console';
+  const title = document.createElement('h2');
+  title.textContent = pluginId;
+  const description = document.createElement('p');
+  description.className = 'plugin-console-intro';
+  description.textContent =
+    'This page is generated from the plugin’s declared operations. Permissions are verified by HomeKhelper before every request.';
+  host.append(title, description);
   for (const op of operations) {
     const card = document.createElement('section');
     card.className = 'card operation';
-    const example = JSON.stringify(op.input_example ?? {}, null, 2);
-    card.innerHTML = `
-      <h3>${escapeHtml(op.title)}</h3>
-      <p>${escapeHtml(op.description)}</p>
-      <small>${escapeHtml(op.kind)} · ${escapeHtml(op.capability)}</small>
-      <textarea spellcheck="false">${escapeHtml(example)}</textarea>
-      <button>Run</button>
-      <pre></pre>`;
-    card.querySelector('button').onclick = async () => {
-      const output = card.querySelector('pre');
+    const heading = document.createElement('h3');
+    heading.textContent = op.title;
+    const opDescription = document.createElement('p');
+    opDescription.textContent = op.description;
+    const metadata = document.createElement('small');
+    metadata.textContent = `${op.kind} · ${op.capability}`;
+    const form = operationForm(op.input_example ?? {});
+    const run = document.createElement('button');
+    run.type = 'button';
+    const command = String(op.kind).toLocaleLowerCase() === 'command';
+    run.className = command ? 'soft-button' : 'link-button';
+    run.textContent = command ? 'Run command' : 'Run query';
+    const output = document.createElement('pre');
+    run.onclick = async () => {
+      run.disabled = true;
+      output.textContent = 'Working…';
       try {
-        const input = JSON.parse(card.querySelector('textarea').value || '{}');
+        const input = form.read();
         const result = await json(
           `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(op.id)}`,
           {
@@ -1262,9 +1354,13 @@ async function hkPluginConsole(pluginId, target) {
         );
         output.textContent = JSON.stringify(result, null, 2);
       } catch (error) {
-        output.textContent = String(error);
+        output.textContent = errorMessage(error, 'The operation failed.');
+      } finally {
+        run.disabled = false;
       }
     };
-    host.appendChild(card);
+    card.append(heading, opDescription, metadata, form.root, run, output);
+    host.append(card);
   }
+  target.append(host);
 }
