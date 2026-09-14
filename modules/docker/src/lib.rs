@@ -151,12 +151,20 @@ impl Plugin for DockerPlugin {
                 capability: "containers.manage".into(),
                 input_example: serde_json::json!({"id":"jellyfin"}),
             },
+            PluginOperation {
+                id: "remove".into(),
+                title: "Remove container".into(),
+                description: "Remove one Docker container by validated identifier.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
         ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.docker".into()),
-            "create" | "start" | "stop" | "restart" => {
+            "create" | "start" | "stop" | "restart" | "remove" => {
                 Ok(format!("container:{}", container_id(input)?))
             }
             _ => bail!("unknown operation {operation}"),
@@ -174,6 +182,7 @@ impl Plugin for DockerPlugin {
             "start" => self.call(ContainerAction::Start, id, None).await,
             "stop" => self.call(ContainerAction::Stop, id, None).await,
             "restart" => self.call(ContainerAction::Restart, id, None).await,
+            "remove" => self.call(ContainerAction::Remove, id, None).await,
             _ => bail!("unknown operation {operation}"),
         }
     }

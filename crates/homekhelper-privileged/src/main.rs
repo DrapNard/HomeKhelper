@@ -144,6 +144,9 @@ impl SystemActions for LinuxActions {
                     id.expect("validated container id"),
                 ]);
             }
+            ContainerAction::Remove => {
+                command.args(["rm", "--force", id.expect("validated container id")]);
+            }
         };
         let output = command
             .output()

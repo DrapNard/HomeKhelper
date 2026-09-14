@@ -35,6 +35,7 @@ pub enum ContainerAction {
     Start,
     Stop,
     Restart,
+    Remove,
 }
 
 /// Explicitly selects one reviewed container runtime. The default preserves compatibility with
@@ -219,7 +220,10 @@ fn validate_container_request(
         ContainerAction::Create => {
             validate_container_image(image.context("container image is required")?)
         }
-        ContainerAction::Start | ContainerAction::Stop | ContainerAction::Restart
+        ContainerAction::Start
+        | ContainerAction::Stop
+        | ContainerAction::Restart
+        | ContainerAction::Remove
             if image.is_none() =>
         {
             Ok(())

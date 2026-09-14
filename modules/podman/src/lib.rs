@@ -146,6 +146,13 @@ impl Plugin for PodmanPlugin {
                 OperationKind::Command,
                 "containers.manage",
             ),
+            (
+                "remove",
+                "Remove container",
+                "Remove one Podman container by validated identifier.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
         ]
         .into_iter()
         .map(
@@ -170,7 +177,7 @@ impl Plugin for PodmanPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.podman".into()),
-            "create" | "start" | "stop" | "restart" => {
+            "create" | "start" | "stop" | "restart" | "remove" => {
                 Ok(format!("container:{}", container_id(input)?))
             }
             _ => bail!("unknown operation {operation}"),
@@ -192,6 +199,7 @@ impl Plugin for PodmanPlugin {
             "start" => self.call(ContainerAction::Start, id, None).await,
             "stop" => self.call(ContainerAction::Stop, id, None).await,
             "restart" => self.call(ContainerAction::Restart, id, None).await,
+            "remove" => self.call(ContainerAction::Remove, id, None).await,
             _ => bail!("unknown operation {operation}"),
         }
     }
