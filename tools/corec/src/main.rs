@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 const GENERATION_FORMAT_VERSION: u32 = 2;
 const TRUSTED_PUBLIC_KEY_FILE: &str = "trusted-generation-public-key";
+const EXTERNAL_PLUGIN_API_VERSION: u32 = 1;
 
 #[derive(Parser)]
 #[command(name = "corec", about = "HomeKhelper generation builder")]
@@ -126,6 +127,10 @@ enum ExternalPluginKind {
 #[serde(deny_unknown_fields)]
 struct ExternalPluginSource {
     format_version: u32,
+    /// Version of the stable generic plugin manifest/host-operation contract. This is separate
+    /// from the package's release version and the native C ABI version.
+    #[serde(default = "default_external_plugin_api_version")]
+    plugin_api_version: u32,
     id: String,
     name: String,
     version: String,
@@ -140,6 +145,10 @@ struct ExternalPluginSource {
     fuel: Option<u64>,
     #[serde(default)]
     max_memory_bytes: Option<usize>,
+}
+
+const fn default_external_plugin_api_version() -> u32 {
+    EXTERNAL_PLUGIN_API_VERSION
 }
 
 fn validate_plugin_id(id: &str) -> Result<()> {
@@ -899,7 +908,7 @@ fn assemble_generation_from(
     let mut ids = std::collections::BTreeSet::new();
     for source_path in plugins {
         let source: ExternalPluginSource = serde_json::from_slice(&fs::read(source_path)?)?;
-        if source.format_version != 1 {
+        if source.format_version != 1 || source.plugin_api_version != EXTERNAL_PLUGIN_API_VERSION {
             bail!("unsupported external plugin manifest format")
         }
         validate_plugin_id(&source.id)?;
@@ -1294,6 +1303,7 @@ mod tests {
             &source_manifest,
             serde_json::to_vec(&ExternalPluginSource {
                 format_version: 1,
+                plugin_api_version: EXTERNAL_PLUGIN_API_VERSION,
                 id: "example.wasm".into(),
                 name: "Example WASM".into(),
                 version: "1.0.0".into(),
@@ -1318,6 +1328,7 @@ mod tests {
         let bundled: ExternalPluginSource =
             serde_json::from_slice(&fs::read(output.join("plugins/example.wasm.json")).unwrap())
                 .unwrap();
+        assert_eq!(bundled.plugin_api_version, EXTERNAL_PLUGIN_API_VERSION);
         assert_eq!(
             bundled.payload,
             PathBuf::from("plugins/payloads/example.wasm.wasm")
@@ -1327,6 +1338,7 @@ mod tests {
             &escaping_manifest,
             serde_json::to_vec(&ExternalPluginSource {
                 format_version: 1,
+                plugin_api_version: EXTERNAL_PLUGIN_API_VERSION,
                 id: "escaping.wasm".into(),
                 name: "Escaping WASM".into(),
                 version: "1.0.0".into(),
@@ -1340,6 +1352,26 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+
+        let incompatible_manifest = plugin_source.join("incompatible.json");
+        let mut incompatible = bundled.clone();
+        incompatible.id = "incompatible.wasm".into();
+        incompatible.plugin_api_version = EXTERNAL_PLUGIN_API_VERSION + 1;
+        incompatible.payload = PathBuf::from("example.wasm");
+        fs::write(
+            &incompatible_manifest,
+            serde_json::to_vec(&incompatible).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            assemble_generation_from(
+                &daemon,
+                &web,
+                &root.join("incompatible"),
+                &[incompatible_manifest]
+            )
+            .is_err()
+        );
         assert!(
             assemble_generation_from(
                 &daemon,

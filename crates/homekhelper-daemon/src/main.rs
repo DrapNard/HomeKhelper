@@ -13,6 +13,7 @@ use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
+use homekhelper_module_podman::PodmanPlugin;
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
@@ -36,6 +37,7 @@ use std::{
 use tracing::{error, info};
 
 const GENERATION_ROOT: &str = "/var/lib/homekhelper-generations";
+const EXTERNAL_PLUGIN_API_VERSION: u32 = 1;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct UnsignedGenerationManifest {
@@ -72,6 +74,10 @@ enum ExternalPluginKind {
 #[serde(deny_unknown_fields)]
 struct ExternalPluginManifest {
     format_version: u32,
+    /// Stable generic manifest/host-operation API. Package releases and the native C ABI are
+    /// versioned independently, so a plugin cannot accidentally load against a future host.
+    #[serde(default = "default_external_plugin_api_version")]
+    plugin_api_version: u32,
     id: String,
     name: String,
     version: String,
@@ -85,6 +91,10 @@ struct ExternalPluginManifest {
     fuel: Option<u64>,
     #[serde(default)]
     max_memory_bytes: Option<usize>,
+}
+
+const fn default_external_plugin_api_version() -> u32 {
+    EXTERNAL_PLUGIN_API_VERSION
 }
 
 const EXTERNAL_PLUGIN_STATE_NAMESPACE: &str = "external-plugin.enabled";
@@ -224,6 +234,7 @@ fn external_plugin_is_enabled(core: &Core, id: &str) -> Result<bool> {
 
 fn validate_external_plugin_metadata(manifest: &ExternalPluginManifest) -> Result<()> {
     if manifest.format_version != 1
+        || manifest.plugin_api_version != EXTERNAL_PLUGIN_API_VERSION
         || manifest.id.is_empty()
         || manifest.id.len() > 128
         || !manifest
@@ -525,6 +536,20 @@ async fn main() -> Result<()> {
                 .await?;
         } else {
             tracing::warn!("Docker runtime was requested but /usr/bin/docker is unavailable");
+        }
+    }
+    if config.podman_runtime {
+        if PodmanPlugin::is_available() {
+            core.plugins
+                .register(Arc::new(PodmanPlugin::new(
+                    config
+                        .privileged_socket
+                        .as_ref()
+                        .expect("validated Podman socket"),
+                )))
+                .await?;
+        } else {
+            tracing::warn!("Podman runtime was requested but /usr/bin/podman is unavailable");
         }
     }
     #[cfg(target_os = "macos")]

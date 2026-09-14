@@ -57,6 +57,7 @@ an extension unless its manifest and payload appear in that signed payload map.
 ```json
 {
   "format_version": 1,
+  "plugin_api_version": 1,
   "id": "example.notify",
   "name": "Example notifier",
   "version": "1.0.0",
@@ -68,6 +69,13 @@ an extension unless its manifest and payload appear in that signed payload map.
   "max_memory_bytes": 16777216
 }
 ```
+
+`plugin_api_version` is the versioned generic plugin contract used for manifest validation,
+operation discovery, and lifecycle registration. It is intentionally separate from the package
+`version`, the generation `format_version`, and the native plugin C `abi_version`. Current hosts
+support API version `1` only and reject a future API version before loading any plugin payload.
+Older version-one manifests that omitted it decode as API version `1`; newly produced manifests
+always include it.
 
 For `native`, `export`, `capabilities`, `fuel`, and `max_memory_bytes` are forbidden. Native
 payloads additionally require the stable HomeKhelper C ABI descriptor and must match the signed

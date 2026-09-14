@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
-    ContainerAction, HelperPaths, PrivilegedResponse, ShareDefinition, ShareProvider,
-    SystemActions, handle_request, plan, request_from_reader,
+    ContainerAction, ContainerRuntime, HelperPaths, PrivilegedResponse, ShareDefinition,
+    ShareProvider, SystemActions, handle_request, plan, request_from_reader,
 };
 use std::{
     fs,
@@ -104,8 +104,17 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
-    fn manage_container(&self, action: &ContainerAction, id: Option<&str>) -> Result<String> {
-        let mut command = system_command("/usr/bin/docker");
+    fn manage_container(
+        &self,
+        runtime: &ContainerRuntime,
+        action: &ContainerAction,
+        id: Option<&str>,
+    ) -> Result<String> {
+        let (binary, display_name) = match runtime {
+            ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
+            ContainerRuntime::Podman => ("/usr/bin/podman", "Podman"),
+        };
+        let mut command = system_command(binary);
         match action {
             ContainerAction::List => {
                 command.args(["ps", "--all", "--format", "{{json .}}"]);
@@ -125,14 +134,17 @@ impl SystemActions for LinuxActions {
                 ]);
             }
         };
-        let output = command.output().context("run Docker lifecycle command")?;
+        let output = command
+            .output()
+            .with_context(|| format!("run {display_name} lifecycle command"))?;
         if !output.status.success() {
-            bail!("Docker lifecycle command failed")
+            bail!("{display_name} lifecycle command failed")
         }
         if output.stdout.len() > homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES {
-            bail!("Docker lifecycle command output exceeds its limit")
+            bail!("{display_name} lifecycle command output exceeds its limit")
         }
-        String::from_utf8(output.stdout).context("Docker lifecycle output is not UTF-8")
+        String::from_utf8(output.stdout)
+            .with_context(|| format!("{display_name} lifecycle output is not UTF-8"))
     }
 }
 

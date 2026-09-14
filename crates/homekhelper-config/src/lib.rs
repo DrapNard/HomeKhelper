@@ -23,6 +23,8 @@ pub struct Config {
     /// unset keeps share definitions configuration-only rather than pretending they are live.
     pub privileged_socket: Option<PathBuf>,
     pub docker_runtime: bool,
+    /// Podman is optional and has no daemon cost unless explicitly enabled.
+    pub podman_runtime: bool,
     /// Apple Container is a separately installed macOS runtime. It is never enabled implicitly.
     pub apple_container_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
@@ -69,6 +71,7 @@ impl Default for Config {
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
             docker_runtime: false,
+            podman_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -116,6 +119,9 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_DOCKER_RUNTIME") {
             config.docker_runtime = parse_bool("HOMEKHELPER_DOCKER_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_PODMAN_RUNTIME") {
+            config.podman_runtime = parse_bool("HOMEKHELPER_PODMAN_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_APPLE_CONTAINER_RUNTIME") {
             config.apple_container_runtime =
@@ -234,8 +240,8 @@ fn validate_security(config: &Config) -> Result<()> {
     {
         bail!("HOMEKHELPER_PRIVILEGED_SOCKET must be an absolute Unix socket path")
     }
-    if config.docker_runtime && config.privileged_socket.is_none() {
-        bail!("HOMEKHELPER_DOCKER_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
+    if (config.docker_runtime || config.podman_runtime) && config.privileged_socket.is_none() {
+        bail!("container runtimes require HOMEKHELPER_PRIVILEGED_SOCKET")
     }
     if config.apple_container_runtime && !cfg!(target_os = "macos") {
         bail!("HOMEKHELPER_APPLE_CONTAINER_RUNTIME is supported only on macOS")
@@ -304,6 +310,7 @@ mod tests {
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
             docker_runtime: false,
+            podman_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -329,6 +336,7 @@ mod tests {
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
             docker_runtime: false,
+            podman_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,

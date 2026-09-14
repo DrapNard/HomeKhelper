@@ -3,7 +3,9 @@ use async_trait::async_trait;
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
-use homekhelper_privileged::{ContainerAction, PrivilegedRequest, PrivilegedResponse};
+use homekhelper_privileged::{
+    ContainerAction, ContainerRuntime, PrivilegedRequest, PrivilegedResponse,
+};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -32,7 +34,11 @@ impl DockerPlugin {
         }
     }
     async fn call(&self, action: ContainerAction, id: Option<String>) -> Result<serde_json::Value> {
-        let request = serde_json::to_vec(&PrivilegedRequest::Container { action, id })?;
+        let request = serde_json::to_vec(&PrivilegedRequest::Container {
+            runtime: ContainerRuntime::Docker,
+            action,
+            id,
+        })?;
         let response = tokio::time::timeout(HELPER_TIMEOUT, async {
             let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
             stream.write_all(&request).await?;

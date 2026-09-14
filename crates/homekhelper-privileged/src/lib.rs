@@ -35,6 +35,17 @@ pub enum ContainerAction {
     Restart,
 }
 
+/// Explicitly selects one reviewed container runtime. The default preserves compatibility with
+/// version-one daemon requests that predate the field, while the helper still owns the command
+/// path and exact argv for each runtime.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerRuntime {
+    #[default]
+    Docker,
+    Podman,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ShareDefinition {
     pub id: String,
@@ -54,6 +65,8 @@ pub enum PrivilegedRequest {
     },
     /// Container management is opt-in and restricted to a portable container identifier.
     Container {
+        #[serde(default)]
+        runtime: ContainerRuntime,
         action: ContainerAction,
         #[serde(default)]
         id: Option<String>,
@@ -117,7 +130,12 @@ pub trait SystemActions {
     fn reload_samba(&self) -> Result<()>;
     fn reload_nfs(&self) -> Result<()>;
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
-    fn manage_container(&self, action: &ContainerAction, id: Option<&str>) -> Result<String>;
+    fn manage_container(
+        &self,
+        runtime: &ContainerRuntime,
+        action: &ContainerAction,
+        id: Option<&str>,
+    ) -> Result<String>;
 }
 
 /// Decode exactly one bounded JSON request. Both stdin mode and the Unix-socket service use this
@@ -146,24 +164,26 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
-        PrivilegedRequest::Container { action, id } => {
-            match validate_container_request(action, id.as_deref()) {
-                Ok(()) => match actions.manage_container(action, id.as_deref()) {
-                    Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
-                        PrivilegedResponse::Containers { output }
-                    }
-                    Ok(_) => PrivilegedResponse::Rejected {
-                        message: "container runtime response exceeds its limit".into(),
-                    },
-                    Err(error) => PrivilegedResponse::Rejected {
-                        message: bounded_response_message(error.to_string()),
-                    },
+        PrivilegedRequest::Container {
+            runtime,
+            action,
+            id,
+        } => match validate_container_request(action, id.as_deref()) {
+            Ok(()) => match actions.manage_container(runtime, action, id.as_deref()) {
+                Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
+                    PrivilegedResponse::Containers { output }
+                }
+                Ok(_) => PrivilegedResponse::Rejected {
+                    message: "container runtime response exceeds its limit".into(),
                 },
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
                 },
-            }
-        }
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
     }
 }
 
@@ -713,9 +733,38 @@ mod tests {
             Ok(())
         }
 
-        fn manage_container(&self, _: &ContainerAction, _: Option<&str>) -> Result<String> {
+        fn manage_container(
+            &self,
+            _: &ContainerRuntime,
+            _: &ContainerAction,
+            _: Option<&str>,
+        ) -> Result<String> {
             bail!("container runtime is unavailable")
         }
+    }
+
+    #[test]
+    fn container_runtime_is_explicit_and_legacy_requests_default_to_docker() {
+        let legacy: PrivilegedRequest =
+            serde_json::from_str(r#"{"container":{"action":"list"}}"#).unwrap();
+        assert!(matches!(
+            legacy,
+            PrivilegedRequest::Container {
+                runtime: ContainerRuntime::Docker,
+                action: ContainerAction::List,
+                id: None,
+            }
+        ));
+        let podman = PrivilegedRequest::Container {
+            runtime: ContainerRuntime::Podman,
+            action: ContainerAction::List,
+            id: None,
+        };
+        assert!(
+            serde_json::to_string(&podman)
+                .unwrap()
+                .contains(r#""runtime":"podman""#)
+        );
     }
 
     #[test]
@@ -920,10 +969,11 @@ mod tests {
             }
             fn manage_container(
                 &self,
+                runtime: &ContainerRuntime,
                 action: &ContainerAction,
                 id: Option<&str>,
             ) -> Result<String> {
-                self.0.manage_container(action, id)
+                self.0.manage_container(runtime, action, id)
             }
         }
 

@@ -1,0 +1,203 @@
+use anyhow::{Result, anyhow, bail};
+use async_trait::async_trait;
+use homekhelper_plugin_api::{
+    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+};
+use homekhelper_privileged::{
+    ContainerAction, ContainerRuntime, PrivilegedRequest, PrivilegedResponse,
+};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const HELPER_TIMEOUT: Duration = Duration::from_secs(20);
+const PODMAN_BINARY: &str = "/usr/bin/podman";
+
+/// Optional Linux Podman adapter. The daemon has no direct access to the Podman socket or CLI;
+/// all lifecycle calls remain constrained by the privileged helper's typed request protocol.
+pub struct PodmanPlugin {
+    socket: PathBuf,
+}
+
+impl PodmanPlugin {
+    pub fn is_available() -> bool {
+        runtime_is_available_at(Path::new(PODMAN_BINARY))
+    }
+
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    async fn call(&self, action: ContainerAction, id: Option<String>) -> Result<serde_json::Value> {
+        let request = serde_json::to_vec(&PrivilegedRequest::Container {
+            runtime: ContainerRuntime::Podman,
+            action,
+            id,
+        })?;
+        let response = tokio::time::timeout(HELPER_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut bytes = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .await?;
+            if bytes.len() > homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES {
+                bail!("privileged container response exceeds its limit")
+            }
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<PrivilegedResponse>(&bytes)?)
+        })
+        .await
+        .map_err(|_| anyhow!("privileged container helper timed out"))??;
+        match response {
+            PrivilegedResponse::Containers { output } => Ok(serde_json::json!({"output": output})),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged container request rejected: {message}")
+            }
+            _ => bail!("unexpected privileged container response"),
+        }
+    }
+}
+
+fn runtime_is_available_at(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn container_id(input: &serde_json::Value) -> Result<&str> {
+    input
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+        .ok_or_else(|| anyhow!("container id is required"))
+}
+
+#[async_trait]
+impl Plugin for PodmanPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "containers.podman".into(),
+            name: "Podman".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            tier: PluginTier::CompileTime,
+            platforms: vec!["linux".into()],
+        }
+    }
+
+    fn ui(&self) -> Vec<UiContribution> {
+        vec![UiContribution::Page {
+            route: "/containers/podman".into(),
+            title: "Podman containers".into(),
+            icon: "box".into(),
+        }]
+    }
+
+    fn operations(&self) -> Vec<PluginOperation> {
+        [
+            (
+                "list",
+                "List containers",
+                "List Podman containers on demand.",
+                OperationKind::Query,
+                "containers.view",
+            ),
+            (
+                "start",
+                "Start container",
+                "Start one Podman container.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
+            (
+                "stop",
+                "Stop container",
+                "Stop one Podman container.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
+            (
+                "restart",
+                "Restart container",
+                "Restart one Podman container.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
+        ]
+        .into_iter()
+        .map(
+            |(id, title, description, kind, capability)| PluginOperation {
+                id: id.into(),
+                title: title.into(),
+                description: description.into(),
+                kind,
+                capability: capability.into(),
+                input_example: if id == "list" {
+                    serde_json::json!({})
+                } else {
+                    serde_json::json!({"id": "jellyfin"})
+                },
+            },
+        )
+        .collect()
+    }
+
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        match operation {
+            "list" => Ok("plugin:containers.podman".into()),
+            "start" | "stop" | "restart" => Ok(format!("container:{}", container_id(input)?)),
+            _ => bail!("unknown operation {operation}"),
+        }
+    }
+
+    async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        let id = input
+            .get("id")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+        match operation {
+            "list" => self.call(ContainerAction::List, None).await,
+            "start" => self.call(ContainerAction::Start, id).await,
+            "stop" => self.call(ContainerAction::Stop, id).await,
+            "restart" => self.call(ContainerAction::Restart, id).await,
+            _ => bail!("unknown operation {operation}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resources_are_scoped_to_safe_container_identifiers() {
+        let plugin = PodmanPlugin::new("/run/homekhelper/helper.sock");
+        assert_eq!(
+            plugin
+                .operation_resource("restart", &serde_json::json!({"id": "media-server"}))
+                .unwrap(),
+            "container:media-server"
+        );
+        assert!(
+            plugin
+                .operation_resource("start", &serde_json::json!({"id": "bad; id"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn missing_runtime_is_not_available() {
+        assert!(!runtime_is_available_at(Path::new(
+            "/not-a-homekhelper-runtime/podman"
+        )));
+    }
+}

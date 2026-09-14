@@ -50,6 +50,11 @@ the following are true:
 - `HOMEKHELPER_PRIVILEGED_SOCKET` points to the restricted HomeKhelper helper;
 - `/usr/bin/docker` exists on the host.
 
+`containers.podman` follows the same rule with `HOMEKHELPER_PODMAN_RUNTIME=true`, a configured
+privileged helper socket, and the fixed `/usr/bin/podman` executable. Neither runtime is exposed
+when disabled or absent. Both send only typed `list`, `start`, `stop`, and `restart` requests to
+the helper; they never forward arbitrary runtime arguments.
+
 For a systemd installation, use a local drop-in rather than editing the
 packaged unit:
 

@@ -1027,6 +1027,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-podman"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "homekhelper-privileged",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "homekhelper-module-shares"
 version = "0.0.1"
 dependencies = [
@@ -1232,6 +1244,7 @@ dependencies = [
  "homekhelper-module-docker",
  "homekhelper-module-files",
  "homekhelper-module-notifications",
+ "homekhelper-module-podman",
  "homekhelper-module-shares",
  "homekhelper-module-system",
  "homekhelper-module-tailnet-policy",

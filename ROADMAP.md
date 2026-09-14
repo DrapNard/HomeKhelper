@@ -16,6 +16,8 @@ ecosystem before the architecture is proven.
 -   platform detection
 -   basic Linux backend
 -   basic macOS backend
+-   Windows platform contract and capability discovery (future target; unsupported system
+    mutations must remain absent rather than emulated)
 -   initial API
 -   initial CLI
 
@@ -126,3 +128,13 @@ layer: disabling it must add no persistent network control plane or background w
 
 No phase is a release promise. Priorities should follow architecture
 maturity and real-world testing.
+
+## Windows preparation
+
+Windows is a future first-class platform target, not a compatibility claim today. Generic core,
+state, policy, plugin manifest, API, UI, and generation formats must remain OS-neutral. Plugins
+must declare supported platforms and HomeKhelper must not expose a Linux/macOS-only operation on
+Windows. Future Windows integrations belong in optional modules, for example a Windows container
+runtime, Storage Spaces, SMB service management, Hyper-V, DPAPI/Windows Credential Manager, and
+VSS snapshot support. Until each capability has a reviewed implementation and integration tests,
+the platform layer reports it as unsupported and the UI hides it.
