@@ -114,7 +114,10 @@ impl WasmPlugin {
                 version,
                 plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
                 tier: PluginTier::Wasm,
-                platforms: vec!["linux".into(), "macos".into()],
+                // A generation is already target-OS verified before construction. WASM hosts are
+                // portable across supported operating systems, so report the actual host rather
+                // than accidentally hiding a valid future Windows generation.
+                platforms: vec![std::env::consts::OS.into()],
             },
             module,
             export,

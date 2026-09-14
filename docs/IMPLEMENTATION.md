@@ -44,6 +44,11 @@ only the snapshot operations they can actually provide.
 The core also provides a persisted, bounded one-shot scheduler with notification-driven waiting;
 it does not start a polling worker when no module has scheduled work.
 
+Plugin registration now enforces both the declared host API version and the current operating
+system before any plugin lifecycle method runs. This is part of the Windows preparation: portable
+modules may explicitly opt in to Windows, while Linux/macOS-only providers remain absent rather
+than exposing unusable UI or actions.
+
 These foundations are not a production-support claim: `corec` now bundles explicitly declared
 native/WASM payloads into signed generations and the daemon verifies then registers them through
 their constrained runtimes. The Debian 13 installer and all three share providers have isolated

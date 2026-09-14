@@ -3,7 +3,9 @@ use async_trait::async_trait;
 use homekhelper_auth::{AuthService, Subject};
 use homekhelper_events::{Event, EventBus};
 use homekhelper_platform::Platform;
-use homekhelper_plugin_api::{Plugin, PluginContext, PluginMetadata, UiContribution};
+use homekhelper_plugin_api::{
+    PLUGIN_API_VERSION, Plugin, PluginContext, PluginMetadata, UiContribution,
+};
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -588,19 +590,47 @@ pub struct PluginManager {
     plugins: RwLock<HashMap<String, Arc<dyn Plugin>>>,
     events: EventBus,
     state: StateStore,
+    host_os: String,
 }
 
 impl PluginManager {
     pub fn new(events: EventBus, state: StateStore) -> Self {
+        Self::new_for_platform(events, state, std::env::consts::OS)
+    }
+
+    pub fn new_for_platform(
+        events: EventBus,
+        state: StateStore,
+        host_os: impl Into<String>,
+    ) -> Self {
         Self {
             plugins: RwLock::new(HashMap::new()),
             events,
             state,
+            host_os: host_os.into(),
         }
     }
 
     pub async fn register(&self, plugin: Arc<dyn Plugin>) -> Result<()> {
         let meta = plugin.metadata();
+        if meta.plugin_api_version != PLUGIN_API_VERSION {
+            return Err(anyhow!(
+                "plugin {} requires unsupported host API version {}",
+                meta.id,
+                meta.plugin_api_version
+            ));
+        }
+        if !meta
+            .platforms
+            .iter()
+            .any(|platform| platform == &self.host_os)
+        {
+            return Err(anyhow!(
+                "plugin {} does not support host platform {}",
+                meta.id,
+                self.host_os
+            ));
+        }
         {
             let plugins = self.plugins.read().expect("plugin lock poisoned");
             if plugins.contains_key(&meta.id) {
@@ -754,12 +784,18 @@ pub struct Core {
 impl Core {
     pub fn new(state: StateStore) -> Self {
         let events = EventBus::default();
+        let platform = homekhelper_platform::current();
+        let host_os = platform.info().os;
         Self {
             audit: Arc::new(AuditLog::new(state.clone())),
             auth: Arc::new(AuthService::new(state.clone())),
-            plugins: Arc::new(PluginManager::new(events.clone(), state.clone())),
+            plugins: Arc::new(PluginManager::new_for_platform(
+                events.clone(),
+                state.clone(),
+                host_os,
+            )),
             policy: Arc::new(PolicyEngine::new(state.clone())),
-            platform: homekhelper_platform::current(),
+            platform,
             scheduler: Arc::new(Scheduler::new(state.clone())),
             events,
             state,
@@ -805,7 +841,7 @@ mod tests {
                 version: "1".into(),
                 plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
                 tier: homekhelper_plugin_api::PluginTier::CompileTime,
-                platforms: vec!["test".into()],
+                platforms: vec![std::env::consts::OS.into()],
             }
         }
 
@@ -882,6 +918,20 @@ mod tests {
         let event = receiver.recv().await.unwrap();
         assert_eq!(event.topic, "plugin.started");
         assert_eq!(event.payload["id"], "test.lifecycle");
+    }
+
+    #[tokio::test]
+    async fn unsupported_platform_is_rejected_before_plugin_lifecycle_runs() {
+        let state = StateStore::open(":memory:").unwrap();
+        let manager = PluginManager::new_for_platform(EventBus::new(4), state, "windows");
+        let (plugin, init_calls, start_calls, stop_calls) = test_plugin("test.linux-only", false);
+
+        let error = manager.register(plugin).await.unwrap_err().to_string();
+        assert!(error.contains("does not support host platform windows"));
+        assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+        assert!(manager.is_empty());
     }
 
     #[tokio::test]
