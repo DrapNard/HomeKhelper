@@ -26,6 +26,10 @@ pub struct BackupJob {
     /// Relative directory beneath the configured managed backup root.
     pub destination: String,
     pub enabled: bool,
+    /// When set, retain this many newest HomeKhelper-generated versions. A missing value keeps
+    /// every version, which is the non-destructive default for existing jobs.
+    #[serde(default)]
+    pub keep_versions: Option<u32>,
 }
 
 pub struct BackupPlugin {
@@ -71,6 +75,12 @@ impl BackupPlugin {
         }
         validate_relative_path(&job.source, "backup source")?;
         validate_relative_path(&job.destination, "backup destination")?;
+        if job
+            .keep_versions
+            .is_some_and(|count| count == 0 || count > 3650)
+        {
+            bail!("backup retention must retain between 1 and 3650 versions")
+        }
         Ok(())
     }
 
@@ -170,6 +180,40 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<u64> {
     Ok(files)
 }
 
+fn is_backup_version_name(value: &str) -> bool {
+    value.len() == 20 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Delete only completed, direct child version directories produced by this provider. A symbolic
+/// link or unexpected file under a version name is a fail-closed error rather than a deletion.
+fn apply_retention(destination: &Path, keep_versions: u32) -> Result<u64> {
+    let destination = fs::canonicalize(destination).context("resolve backup destination")?;
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(&destination)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_backup_version_name(&name) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("backup version path is not a regular directory")
+        }
+        versions.push((name, entry.path()));
+    }
+    versions.sort_by(|left, right| right.0.cmp(&left.0));
+    let mut removed = 0;
+    for (_, path) in versions.into_iter().skip(keep_versions as usize) {
+        let canonical = fs::canonicalize(&path).context("resolve backup version for retention")?;
+        if canonical.parent() != Some(destination.as_path()) {
+            bail!("backup retention target escapes destination")
+        }
+        fs::remove_dir_all(&canonical).context("remove expired backup version")?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 fn run_local_backup(
     source_root: PathBuf,
     backup_root: PathBuf,
@@ -195,10 +239,15 @@ fn run_local_backup(
     }
     let files = copy_tree(&source, &staging)?;
     fs::rename(&staging, &final_destination).context("atomically publish backup version")?;
+    let removed_versions = match job.keep_versions {
+        Some(keep_versions) => apply_retention(&destination, keep_versions)?,
+        None => 0,
+    };
     Ok(serde_json::json!({
         "job_id": job.id,
         "version": version,
         "files": files,
+        "removed_versions": removed_versions,
     }))
 }
 
@@ -251,7 +300,7 @@ impl Plugin for BackupPlugin {
                 description: "Persist a managed local backup job.".into(),
                 kind: OperationKind::Command,
                 capability: "backup.manage".into(),
-                input_example: serde_json::json!({"id":"documents","name":"Documents","source":"documents","destination":"documents","enabled":true}),
+                input_example: serde_json::json!({"id":"documents","name":"Documents","source":"documents","destination":"documents","enabled":true,"keep_versions":7}),
             },
             PluginOperation {
                 id: "remove".into(),
@@ -341,6 +390,7 @@ mod tests {
             source: "documents".into(),
             destination: "documents".into(),
             enabled: true,
+            keep_versions: None,
         }
     }
 
@@ -361,6 +411,9 @@ mod tests {
                 .operation_resource("run", &serde_json::json!({"id":"../documents"}))
                 .is_err()
         );
+        invalid = job();
+        invalid.keep_versions = Some(0);
+        assert!(BackupPlugin::validate(&invalid).is_err());
     }
 
     #[test]
@@ -391,6 +444,25 @@ mod tests {
             .unwrap(),
             b"safe backup"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_removes_only_the_oldest_provider_versions() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-backup-retention-{nonce}"));
+        fs::create_dir_all(root.join("00000000000000000001")).unwrap();
+        fs::create_dir_all(root.join("00000000000000000002")).unwrap();
+        fs::create_dir_all(root.join("00000000000000000003")).unwrap();
+        fs::create_dir_all(root.join("manual-not-a-version")).unwrap();
+        assert_eq!(apply_retention(&root, 2).unwrap(), 1);
+        assert!(!root.join("00000000000000000001").exists());
+        assert!(root.join("00000000000000000002").exists());
+        assert!(root.join("00000000000000000003").exists());
+        assert!(root.join("manual-not-a-version").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

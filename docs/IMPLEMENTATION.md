@@ -11,8 +11,9 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   authorized operations and recipient isolation. Future delivery transports remain optional
   provider plugins.
 - `audit.core` — audit UI/service extension point.
-- `backup.core` — local, versioned backup jobs confined to managed roots; remote transports are
-  provider plugins, not core daemon features.
+- `backup.core` — local, versioned backup jobs confined to managed roots, with optional bounded
+  retention that removes only provider-created version directories; remote transports are provider
+  plugins, not core daemon features.
 - `sync.core` — local one-way synchronization jobs confined to managed roots. The initial
   provider only creates or replaces regular destination files and never deletes destination data;
   remote transports and destructive mirror mode require separate reviewed providers.
