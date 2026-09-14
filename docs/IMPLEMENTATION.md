@@ -29,6 +29,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   and revocation. It does not establish a network until a future transport provider is installed.
 - `network.wireguard` — optional Linux, secret-free WireGuard status provider. It reads only
   interface names and peer handshake times; future typed privileged operations own configuration.
+- `network.openvpn` — optional local OpenVPN management-socket status provider. It is activated
+  only with an absolute socket path and can only issue the fixed read-only `status 3` query.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
 - `containers.podman` — optional Linux Podman adapter through the same typed privileged helper.

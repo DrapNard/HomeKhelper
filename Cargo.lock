@@ -1087,6 +1087,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-openvpn"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "homekhelper-module-podman"
 version = "0.0.1"
 dependencies = [
@@ -1367,6 +1379,7 @@ dependencies = [
  "homekhelper-module-network",
  "homekhelper-module-nodes",
  "homekhelper-module-notifications",
+ "homekhelper-module-openvpn",
  "homekhelper-module-podman",
  "homekhelper-module-raid",
  "homekhelper-module-shares",

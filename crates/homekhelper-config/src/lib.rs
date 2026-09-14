@@ -35,6 +35,8 @@ pub struct Config {
     pub nodes_enabled: bool,
     /// WireGuard discovery is optional and only reads secret-free local status views.
     pub wireguard_runtime: bool,
+    /// Absolute local OpenVPN management socket. Its presence enables the status-only provider.
+    pub openvpn_management_socket: Option<PathBuf>,
     /// Apple Container is a separately installed macOS runtime. It is never enabled implicitly.
     pub apple_container_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
@@ -86,6 +88,7 @@ impl Default for Config {
             ups_target: None,
             nodes_enabled: false,
             wireguard_runtime: false,
+            openvpn_management_socket: None,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -150,6 +153,9 @@ impl Config {
         if let Ok(enabled) = std::env::var("HOMEKHELPER_WIREGUARD_RUNTIME") {
             config.wireguard_runtime = parse_bool("HOMEKHELPER_WIREGUARD_RUNTIME", &enabled)?;
         }
+        if let Ok(socket) = std::env::var("HOMEKHELPER_OPENVPN_MANAGEMENT_SOCKET") {
+            config.openvpn_management_socket = Some(parse_openvpn_management_socket(&socket)?);
+        }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_APPLE_CONTAINER_RUNTIME") {
             config.apple_container_runtime =
                 parse_bool("HOMEKHELPER_APPLE_CONTAINER_RUNTIME", &enabled)?;
@@ -198,6 +204,14 @@ fn validate_ups_target(value: &str) -> Result<()> {
         bail!("HOMEKHELPER_UPS_TARGET is not a portable NUT endpoint identifier")
     }
     Ok(())
+}
+
+fn parse_openvpn_management_socket(value: &str) -> Result<PathBuf> {
+    let socket = PathBuf::from(value);
+    if !socket.is_absolute() {
+        bail!("HOMEKHELPER_OPENVPN_MANAGEMENT_SOCKET must be absolute")
+    }
+    Ok(socket)
 }
 
 fn webauthn_from_environment() -> Result<Option<WebauthnSettings>> {
@@ -355,6 +369,7 @@ mod tests {
             ups_target: None,
             nodes_enabled: false,
             wireguard_runtime: false,
+            openvpn_management_socket: None,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -385,6 +400,7 @@ mod tests {
             ups_target: None,
             nodes_enabled: false,
             wireguard_runtime: false,
+            openvpn_management_socket: None,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -435,6 +451,7 @@ mod tests {
         assert!(config.ups_target.is_none());
         assert!(!config.nodes_enabled);
         assert!(!config.wireguard_runtime);
+        assert!(config.openvpn_management_socket.is_none());
     }
 
     #[test]
@@ -442,6 +459,15 @@ mod tests {
         assert!(validate_ups_target("ups@127.0.0.1").is_ok());
         assert!(validate_ups_target("ups;reboot").is_err());
         assert!(validate_ups_target("ups name").is_err());
+    }
+
+    #[test]
+    fn openvpn_management_socket_must_be_absolute() {
+        assert!(parse_openvpn_management_socket("run/openvpn.sock").is_err());
+        assert_eq!(
+            parse_openvpn_management_socket("/run/openvpn.sock").unwrap(),
+            PathBuf::from("/run/openvpn.sock")
+        );
     }
 
     #[cfg(not(target_os = "macos"))]

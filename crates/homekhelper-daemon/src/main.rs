@@ -21,6 +21,7 @@ use homekhelper_module_monitoring::MonitoringPlugin;
 use homekhelper_module_network::NetworkPlugin;
 use homekhelper_module_nodes::NodesPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
+use homekhelper_module_openvpn::OpenVpnPlugin;
 use homekhelper_module_podman::PodmanPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_raid::RaidPlugin;
@@ -542,6 +543,11 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     if config.wireguard_runtime && WireGuardPlugin::is_available() {
         core.plugins.register(Arc::new(WireGuardPlugin)).await?;
+    }
+    if let Some(socket) = config.openvpn_management_socket.as_ref() {
+        core.plugins
+            .register(Arc::new(OpenVpnPlugin::new(socket)?))
+            .await?;
     }
     core.plugins
         .register(Arc::new(BackupPlugin::new("data", "data/backups")))

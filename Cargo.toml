@@ -39,6 +39,7 @@ members = [
   "modules/devices",
   "modules/nodes",
   "modules/wireguard",
+  "modules/openvpn",
   "modules/apple-container",
   "tools/homectl",
   "tools/corec",
