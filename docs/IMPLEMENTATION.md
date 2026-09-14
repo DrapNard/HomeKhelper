@@ -23,6 +23,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   UPS endpoint; it cannot issue UPS actions and has no polling loop.
 - `storage.raid` — Linux md RAID health inventory read from `/proc/mdstat` on demand; it never
   assembles, creates, or mutates arrays.
+- `devices.core` — Linux USB inventory read from sysfs only when requested; device mutation and
+  hotplug handling remain separate privileged features.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
 - `containers.podman` — optional Linux Podman adapter through the same typed privileged helper.

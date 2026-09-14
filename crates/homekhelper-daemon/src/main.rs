@@ -11,6 +11,8 @@ use homekhelper_module_apple_container::AppleContainerPlugin;
 use homekhelper_module_apps::AppsPlugin;
 use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_backup::BackupPlugin;
+#[cfg(target_os = "linux")]
+use homekhelper_module_devices::DevicesPlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
 #[cfg(target_os = "linux")]
@@ -540,6 +542,8 @@ async fn main() -> Result<()> {
     core.plugins.register(Arc::new(NetworkPlugin)).await?;
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(RaidPlugin)).await?;
+    #[cfg(target_os = "linux")]
+    core.plugins.register(Arc::new(DevicesPlugin)).await?;
     #[cfg(target_os = "linux")]
     if config.zfs_runtime && ZfsPlugin::is_available() {
         core.plugins.register(Arc::new(ZfsPlugin)).await?;
