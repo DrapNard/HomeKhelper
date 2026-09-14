@@ -81,6 +81,9 @@ The `/api/v1/plugins` response reports the same `plugin_api_version` for built-i
 trusted native plugins, and WASM plugins. This makes host compatibility explicit without
 conflating it with the plugin package's semantic `version`.
 
+Package `version` values must use SemVer (`MAJOR.MINOR.PATCH`, with optional prerelease or build
+identifiers). The core validates the package version before it calls any plugin lifecycle method.
+
 For `native`, `export`, `capabilities`, `fuel`, and `max_memory_bytes` are forbidden. Native
 payloads additionally require the stable HomeKhelper C ABI descriptor and must match the signed
 manifest's id, name, and version. For `wasm`, `export` is required; only the explicit

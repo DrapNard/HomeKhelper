@@ -156,6 +156,55 @@ pub struct PluginMetadata {
     pub platforms: Vec<String>,
 }
 
+/// Validate a plugin package version without pulling a general-purpose SemVer parser into the
+/// daemon. Package versions use SemVer `MAJOR.MINOR.PATCH` with optional pre-release/build
+/// identifiers. Host-API compatibility remains the separate `plugin_api_version` field.
+pub fn validate_plugin_package_version(value: &str) -> Result<()> {
+    let (core_and_pre, build) = match value.split_once('+') {
+        Some((left, right)) => (left, Some(right)),
+        None => (value, None),
+    };
+    if build.is_some_and(|build| !valid_semver_identifiers(build)) {
+        return Err(anyhow!("plugin package build metadata is invalid"));
+    }
+    let (core, prerelease) = match core_and_pre.split_once('-') {
+        Some((left, right)) => (left, Some(right)),
+        None => (core_and_pre, None),
+    };
+    if prerelease.is_some_and(|prerelease| !valid_semver_identifiers(prerelease)) {
+        return Err(anyhow!("plugin package prerelease is invalid"));
+    }
+    let components: Vec<_> = core.split('.').collect();
+    if components.len() != 3
+        || components
+            .iter()
+            .any(|component| !valid_semver_number(component))
+    {
+        return Err(anyhow!(
+            "plugin package version must use SemVer MAJOR.MINOR.PATCH"
+        ));
+    }
+    Ok(())
+}
+
+fn valid_semver_number(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (value == "0" || !value.starts_with('0'))
+}
+
+fn valid_semver_identifiers(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('.').all(|identifier| {
+            !identifier.is_empty()
+                && identifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && (!identifier.bytes().all(|byte| byte.is_ascii_digit())
+                    || valid_semver_number(identifier))
+        })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationKind {
@@ -353,5 +402,21 @@ mod tests {
         let value = serde_json::to_value(metadata).unwrap();
         assert_eq!(value["version"], "2.4.1");
         assert_eq!(value["plugin_api_version"], PLUGIN_API_VERSION);
+    }
+
+    #[test]
+    fn package_versions_require_unambiguous_semver() {
+        for version in ["0.0.1", "1.2.3-alpha.1", "1.2.3+build.42"] {
+            assert!(
+                validate_plugin_package_version(version).is_ok(),
+                "{version}"
+            );
+        }
+        for version in ["1", "1.2", "01.2.3", "1.2.3-", "1.2.3+bad space"] {
+            assert!(
+                validate_plugin_package_version(version).is_err(),
+                "{version}"
+            );
+        }
     }
 }

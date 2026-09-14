@@ -5,6 +5,7 @@ use homekhelper_events::{Event, EventBus};
 use homekhelper_platform::Platform;
 use homekhelper_plugin_api::{
     PLUGIN_API_VERSION, Plugin, PluginContext, PluginMetadata, UiContribution,
+    validate_plugin_package_version,
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
@@ -620,6 +621,8 @@ impl PluginManager {
                 meta.plugin_api_version
             ));
         }
+        validate_plugin_package_version(&meta.version)
+            .with_context(|| format!("plugin {} has an invalid package version", meta.id))?;
         if !meta
             .platforms
             .iter()
@@ -824,6 +827,7 @@ mod tests {
 
     struct TestPlugin {
         id: String,
+        version: String,
         init_calls: Arc<AtomicUsize>,
         start_calls: Arc<AtomicUsize>,
         stop_calls: Arc<AtomicUsize>,
@@ -838,7 +842,7 @@ mod tests {
             PluginMetadata {
                 id: self.id.clone(),
                 name: "Test plugin".into(),
-                version: "1".into(),
+                version: self.version.clone(),
                 plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
                 tier: homekhelper_plugin_api::PluginTier::CompileTime,
                 platforms: vec![std::env::consts::OS.into()],
@@ -880,11 +884,25 @@ mod tests {
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
     ) {
+        test_plugin_with_version(id, "1.0.0", fail_init)
+    }
+
+    fn test_plugin_with_version(
+        id: &str,
+        version: &str,
+        fail_init: bool,
+    ) -> (
+        Arc<TestPlugin>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
         let init_calls = Arc::new(AtomicUsize::new(0));
         let start_calls = Arc::new(AtomicUsize::new(0));
         let stop_calls = Arc::new(AtomicUsize::new(0));
         let plugin = Arc::new(TestPlugin {
             id: id.into(),
+            version: version.into(),
             init_calls: Arc::clone(&init_calls),
             start_calls: Arc::clone(&start_calls),
             stop_calls: Arc::clone(&stop_calls),
@@ -932,6 +950,20 @@ mod tests {
         assert_eq!(start_calls.load(Ordering::SeqCst), 0);
         assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
         assert!(manager.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_package_version_is_rejected_before_plugin_lifecycle_runs() {
+        let state = StateStore::open(":memory:").unwrap();
+        let manager = PluginManager::new(EventBus::new(4), state);
+        let (plugin, init_calls, start_calls, stop_calls) =
+            test_plugin_with_version("test.version", "not-semver", false);
+
+        let error = manager.register(plugin).await.unwrap_err().to_string();
+        assert!(error.contains("invalid package version"));
+        assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
