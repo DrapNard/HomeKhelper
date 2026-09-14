@@ -2,8 +2,10 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use homekhelper_auth::Subject;
 use homekhelper_core::{PolicyDecision, PolicyProvider, PolicyRequest};
-use homekhelper_plugin_api::{Plugin, PluginMetadata, PluginTier, UiContribution};
-use serde::Deserialize;
+use homekhelper_plugin_api::{
+    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     net::IpAddr,
@@ -107,11 +109,20 @@ fn is_tailnet_ip(ip: IpAddr) -> bool {
 
 #[derive(Clone, Deserialize)]
 struct TailnetStatus {
+    #[serde(rename = "BackendState")]
+    backend_state: Option<String>,
     #[serde(rename = "Self")]
     self_node: Option<TailnetNode>,
     // A newly enrolled Headscale client reports `Peer: null` until another node is visible.
     #[serde(rename = "Peer", default)]
     peers: Option<BTreeMap<String, TailnetNode>>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct TailnetStatusSnapshot {
+    backend_state: Option<String>,
+    self_node: Option<String>,
+    peers: usize,
 }
 
 impl TailnetStatus {
@@ -131,6 +142,18 @@ impl TailnetStatus {
             }
         }
         Ok(None)
+    }
+
+    fn snapshot(&self) -> TailnetStatusSnapshot {
+        TailnetStatusSnapshot {
+            backend_state: self.backend_state.clone(),
+            self_node: self
+                .self_node
+                .as_ref()
+                .and_then(|node| node.id.as_ref())
+                .map(|id| format!("node:{id}")),
+            peers: self.peers.as_ref().map_or(0, BTreeMap::len),
+        }
     }
 }
 
@@ -166,6 +189,7 @@ impl TailnetNode {
 #[derive(Clone)]
 pub struct TailnetPolicyPlugin {
     resolver: Arc<dyn TailnetIdentityResolver>,
+    status_resolver: Option<Arc<CommandTailnetResolver>>,
 }
 
 impl Default for TailnetPolicyPlugin {
@@ -176,10 +200,17 @@ impl Default for TailnetPolicyPlugin {
 
 impl TailnetPolicyPlugin {
     pub fn new(resolver: Arc<dyn TailnetIdentityResolver>) -> Self {
-        Self { resolver }
+        Self {
+            resolver,
+            status_resolver: None,
+        }
     }
     pub fn with_status_command(executable: impl Into<PathBuf>) -> Self {
-        Self::new(Arc::new(CommandTailnetResolver::new(executable)))
+        let resolver = Arc::new(CommandTailnetResolver::new(executable));
+        Self {
+            resolver: resolver.clone(),
+            status_resolver: Some(resolver),
+        }
     }
 }
 
@@ -235,6 +266,33 @@ impl Plugin for TailnetPolicyPlugin {
             title: "Tailnet ACL".into(),
             icon: "network".into(),
         }]
+    }
+    fn operations(&self) -> Vec<PluginOperation> {
+        vec![PluginOperation {
+            id: "status".into(),
+            title: "Read Tailnet status".into(),
+            description: "Read bounded local Tailscale or Headscale client status on demand; no identity is accepted from browser input."
+                .into(),
+            kind: OperationKind::Query,
+            capability: "tailnet.view".into(),
+            input_example: serde_json::json!({}),
+        }]
+    }
+    fn operation_resource(&self, operation: &str, _: &serde_json::Value) -> Result<String> {
+        if operation == "status" {
+            Ok("plugin:network.tailnet-policy".into())
+        } else {
+            anyhow::bail!("unknown tailnet operation")
+        }
+    }
+    async fn invoke(&self, operation: &str, _: serde_json::Value) -> Result<serde_json::Value> {
+        if operation != "status" {
+            anyhow::bail!("unknown tailnet operation")
+        }
+        let Some(resolver) = self.status_resolver.as_ref() else {
+            anyhow::bail!("Tailnet status provider is not configured")
+        };
+        Ok(serde_json::to_value(resolver.status().await?.snapshot())?)
     }
 }
 
@@ -304,6 +362,21 @@ mod tests {
                 .identity_for("100.64.0.99".parse().unwrap())
                 .unwrap()
                 .is_none()
+        );
+    }
+    #[test]
+    fn status_snapshot_exposes_only_routing_safe_summary() {
+        let status: TailnetStatus = serde_json::from_str(
+            r#"{"BackendState":"Running","Self":{"ID":"self-id","TailscaleIPs":["100.64.0.1"]},"Peer":{"peer-a":{"ID":"a","TailscaleIPs":["100.64.0.2"]},"peer-b":{"ID":"b","TailscaleIPs":["100.64.0.3"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status.snapshot(),
+            TailnetStatusSnapshot {
+                backend_state: Some("Running".into()),
+                self_node: Some("node:self-id".into()),
+                peers: 2,
+            }
         );
     }
     #[test]
