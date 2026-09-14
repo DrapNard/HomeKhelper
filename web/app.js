@@ -17,6 +17,7 @@ let preferencesLoaded = false;
 let preferenceSaveTimer;
 let passkeysConfigured = false;
 prefs.nav ??= Object.fromEntries(navDefaults.map(([id]) => [id, true]));
+prefs.navOrder ??= navDefaults.map(([id]) => id);
 prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesystem'];
 prefs.widgetVisibility ??= Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
 prefs.theme ??= 'light';
@@ -34,6 +35,7 @@ function save() {
 async function loadPreferences() {
   const stored = await json('/api/v1/ui/preferences');
   prefs.nav = stored.nav;
+  prefs.navOrder = stored.nav_order ?? navDefaults.map(([id]) => id);
   prefs.widgetOrder = stored.widget_order;
   prefs.widgetVisibility =
     stored.widget_visibility ?? Object.fromEntries(stored.widget_order.map((id) => [id, true]));
@@ -49,6 +51,7 @@ async function persistPreferences() {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       nav: prefs.nav,
+      nav_order: prefs.navOrder,
       widget_order: prefs.widgetOrder,
       widget_visibility: prefs.widgetVisibility,
       theme: prefs.theme,
@@ -84,7 +87,7 @@ function openAccountMenu() {
 function renderNav() {
   const root = document.querySelector('#nav');
   root.innerHTML = '';
-  for (const [id, icon, label] of navDefaults) {
+  for (const [id, icon, label] of orderedNavDefaults()) {
     if (!prefs.nav[id]) continue;
     const b = document.createElement('button');
     b.className = 'nav-item' + (id === activeView ? ' active' : '');
@@ -94,10 +97,15 @@ function renderNav() {
   }
   renderPluginNav();
 }
+function orderedNavDefaults() {
+  return prefs.navOrder
+    .map((id) => navDefaults.find(([candidate]) => candidate === id))
+    .filter(Boolean);
+}
 function renderSettings() {
   const root = document.querySelector('#nav-settings');
   root.innerHTML = '';
-  for (const [id, , label] of navDefaults) {
+  for (const [id, , label] of orderedNavDefaults()) {
     const row = document.createElement('label');
     row.className = 'setting-row';
     row.innerHTML = `<span>${label}</span><input type="checkbox" ${prefs.nav[id] ? 'checked' : ''}>`;
@@ -106,6 +114,32 @@ function renderSettings() {
       save();
       renderNav();
     };
+    const order = document.createElement('span');
+    order.className = 'customize-order';
+    for (const [offset, text, title] of [
+      [-1, '↑', 'Move up'],
+      [1, '↓', 'Move down'],
+    ]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'link-button';
+      button.textContent = text;
+      button.title = title;
+      const position = prefs.navOrder.indexOf(id);
+      button.disabled = position + offset < 0 || position + offset >= prefs.navOrder.length;
+      button.onclick = () => {
+        const target = position + offset;
+        [prefs.navOrder[position], prefs.navOrder[target]] = [
+          prefs.navOrder[target],
+          prefs.navOrder[position],
+        ];
+        save();
+        renderNav();
+        renderSettings();
+      };
+      order.append(button);
+    }
+    row.append(order);
     root.append(row);
   }
   const widgetsHeading = document.createElement('h3');
@@ -323,7 +357,7 @@ document.querySelector('[data-action="theme"]').onclick = () => {
   toast(`${prefs.theme[0].toUpperCase() + prefs.theme.slice(1)} theme enabled`);
 };
 function commandEntries() {
-  const entries = navDefaults
+  const entries = orderedNavDefaults()
     .filter(([id]) => prefs.nav[id])
     .map(([id, icon, label]) => ({
       kind: 'Page',

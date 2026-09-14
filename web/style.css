@@ -537,6 +537,19 @@ dialog form {
   font-size: 13px;
   color: var(--muted);
 }
+.customize-order {
+  display: inline-flex;
+  gap: 3px;
+  margin-left: auto;
+}
+.customize-order button {
+  min-width: 24px;
+  padding: 2px 5px;
+}
+.customize-order button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
 .settings-tabs {
   display: flex;
   gap: 6px;

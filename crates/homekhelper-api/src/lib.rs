@@ -304,10 +304,19 @@ struct OidcProviderSummary {
 #[derive(Clone, Deserialize, Serialize)]
 struct UiPreferences {
     nav: BTreeMap<String, bool>,
+    #[serde(default = "default_nav_order")]
+    nav_order: Vec<String>,
     widget_order: Vec<String>,
     #[serde(default = "default_widget_visibility")]
     widget_visibility: BTreeMap<String, bool>,
     theme: String,
+}
+
+fn default_nav_order() -> Vec<String> {
+    ["home", "files", "apps"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn default_widget_visibility() -> BTreeMap<String, bool> {
@@ -331,6 +340,7 @@ impl Default for UiPreferences {
                 ("files".into(), true),
                 ("apps".into(), true),
             ]),
+            nav_order: default_nav_order(),
             widget_order: vec![
                 "platform".into(),
                 "plugins".into(),
@@ -681,6 +691,20 @@ fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static s
             .any(|key| !preferences.nav.contains_key(*key))
     {
         return Err("navigation preferences are invalid");
+    }
+    if preferences.nav_order.len() != expected_nav.len()
+        || preferences
+            .nav_order
+            .iter()
+            .any(|page| !expected_nav.contains(&page.as_str()))
+        || preferences
+            .nav_order
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != expected_nav.len()
+    {
+        return Err("navigation order preferences are invalid");
     }
     let expected_widgets = [
         "platform",
@@ -2258,6 +2282,7 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_ui_preferences(&preferences).is_ok());
+        assert_eq!(preferences.nav_order, default_nav_order());
         assert!(
             preferences
                 .widget_visibility
