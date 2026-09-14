@@ -32,11 +32,17 @@ impl PodmanPlugin {
         }
     }
 
-    async fn call(&self, action: ContainerAction, id: Option<String>) -> Result<serde_json::Value> {
+    async fn call(
+        &self,
+        action: ContainerAction,
+        id: Option<String>,
+        image: Option<String>,
+    ) -> Result<serde_json::Value> {
         let request = serde_json::to_vec(&PrivilegedRequest::Container {
             runtime: ContainerRuntime::Podman,
             action,
             id,
+            image,
         })?;
         let response = tokio::time::timeout(HELPER_TIMEOUT, async {
             let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
@@ -106,6 +112,13 @@ impl Plugin for PodmanPlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         [
             (
+                "create",
+                "Create pre-pulled container",
+                "Create from an already-present immutable image digest without pulling it.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
+            (
                 "list",
                 "List containers",
                 "List Podman containers on demand.",
@@ -144,6 +157,8 @@ impl Plugin for PodmanPlugin {
                 capability: capability.into(),
                 input_example: if id == "list" {
                     serde_json::json!({})
+                } else if id == "create" {
+                    serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
                 } else {
                     serde_json::json!({"id": "jellyfin"})
                 },
@@ -155,7 +170,9 @@ impl Plugin for PodmanPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.podman".into()),
-            "start" | "stop" | "restart" => Ok(format!("container:{}", container_id(input)?)),
+            "create" | "start" | "stop" | "restart" => {
+                Ok(format!("container:{}", container_id(input)?))
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -165,11 +182,16 @@ impl Plugin for PodmanPlugin {
             .get("id")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
+        let image = input
+            .get("image")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
         match operation {
-            "list" => self.call(ContainerAction::List, None).await,
-            "start" => self.call(ContainerAction::Start, id).await,
-            "stop" => self.call(ContainerAction::Stop, id).await,
-            "restart" => self.call(ContainerAction::Restart, id).await,
+            "list" => self.call(ContainerAction::List, None, None).await,
+            "create" => self.call(ContainerAction::Create, id, image).await,
+            "start" => self.call(ContainerAction::Start, id, None).await,
+            "stop" => self.call(ContainerAction::Stop, id, None).await,
+            "restart" => self.call(ContainerAction::Restart, id, None).await,
             _ => bail!("unknown operation {operation}"),
         }
     }

@@ -33,11 +33,17 @@ impl DockerPlugin {
             socket: socket.into(),
         }
     }
-    async fn call(&self, action: ContainerAction, id: Option<String>) -> Result<serde_json::Value> {
+    async fn call(
+        &self,
+        action: ContainerAction,
+        id: Option<String>,
+        image: Option<String>,
+    ) -> Result<serde_json::Value> {
         let request = serde_json::to_vec(&PrivilegedRequest::Container {
             runtime: ContainerRuntime::Docker,
             action,
             id,
+            image,
         })?;
         let response = tokio::time::timeout(HELPER_TIMEOUT, async {
             let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
@@ -113,6 +119,15 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "create".into(),
+                title: "Create pre-pulled container".into(),
+                description: "Create a container from an already-present immutable image digest; this operation does not pull images."
+                    .into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            },
+            PluginOperation {
                 id: "start".into(),
                 title: "Start container".into(),
                 description: "Start one Docker container.".into(),
@@ -141,17 +156,24 @@ impl Plugin for DockerPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.docker".into()),
-            "start" | "stop" | "restart" => Ok(format!("container:{}", container_id(input)?)),
+            "create" | "start" | "stop" | "restart" => {
+                Ok(format!("container:{}", container_id(input)?))
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         let id = input.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+        let image = input
+            .get("image")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
         match operation {
-            "list" => self.call(ContainerAction::List, None).await,
-            "start" => self.call(ContainerAction::Start, id).await,
-            "stop" => self.call(ContainerAction::Stop, id).await,
-            "restart" => self.call(ContainerAction::Restart, id).await,
+            "list" => self.call(ContainerAction::List, None, None).await,
+            "create" => self.call(ContainerAction::Create, id, image).await,
+            "start" => self.call(ContainerAction::Start, id, None).await,
+            "stop" => self.call(ContainerAction::Stop, id, None).await,
+            "restart" => self.call(ContainerAction::Restart, id, None).await,
             _ => bail!("unknown operation {operation}"),
         }
     }

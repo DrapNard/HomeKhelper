@@ -109,6 +109,7 @@ impl SystemActions for LinuxActions {
         runtime: &ContainerRuntime,
         action: &ContainerAction,
         id: Option<&str>,
+        image: Option<&str>,
     ) -> Result<String> {
         let (binary, display_name) = match runtime {
             ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
@@ -118,6 +119,16 @@ impl SystemActions for LinuxActions {
         match action {
             ContainerAction::List => {
                 command.args(["ps", "--all", "--format", "{{json .}}"]);
+            }
+            ContainerAction::Create => {
+                command.args([
+                    "create",
+                    "--pull",
+                    "never",
+                    "--name",
+                    id.expect("validated container id"),
+                    image.expect("validated container image"),
+                ]);
             }
             ContainerAction::Start => {
                 command.args(["start", id.expect("validated container id")]);

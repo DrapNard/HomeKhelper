@@ -30,6 +30,8 @@ pub enum ShareProvider {
 #[serde(rename_all = "snake_case")]
 pub enum ContainerAction {
     List,
+    /// Create from an image already present locally. The helper never pulls arbitrary images.
+    Create,
     Start,
     Stop,
     Restart,
@@ -70,6 +72,9 @@ pub enum PrivilegedRequest {
         action: ContainerAction,
         #[serde(default)]
         id: Option<String>,
+        /// Required only for `create`; it must be an immutable `@sha256:` image reference.
+        #[serde(default)]
+        image: Option<String>,
     },
 }
 
@@ -135,6 +140,7 @@ pub trait SystemActions {
         runtime: &ContainerRuntime,
         action: &ContainerAction,
         id: Option<&str>,
+        image: Option<&str>,
     ) -> Result<String>;
 }
 
@@ -168,18 +174,21 @@ pub fn handle_request(
             runtime,
             action,
             id,
-        } => match validate_container_request(action, id.as_deref()) {
-            Ok(()) => match actions.manage_container(runtime, action, id.as_deref()) {
-                Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
-                    PrivilegedResponse::Containers { output }
+            image,
+        } => match validate_container_request(action, id.as_deref(), image.as_deref()) {
+            Ok(()) => {
+                match actions.manage_container(runtime, action, id.as_deref(), image.as_deref()) {
+                    Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
+                        PrivilegedResponse::Containers { output }
+                    }
+                    Ok(_) => PrivilegedResponse::Rejected {
+                        message: "container runtime response exceeds its limit".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
                 }
-                Ok(_) => PrivilegedResponse::Rejected {
-                    message: "container runtime response exceeds its limit".into(),
-                },
-                Err(error) => PrivilegedResponse::Rejected {
-                    message: bounded_response_message(error.to_string()),
-                },
-            },
+            }
             Err(error) => PrivilegedResponse::Rejected {
                 message: bounded_response_message(error.to_string()),
             },
@@ -187,8 +196,12 @@ pub fn handle_request(
     }
 }
 
-fn validate_container_request(action: &ContainerAction, id: Option<&str>) -> Result<()> {
-    if matches!(action, ContainerAction::List) && id.is_none() {
+fn validate_container_request(
+    action: &ContainerAction,
+    id: Option<&str>,
+    image: Option<&str>,
+) -> Result<()> {
+    if matches!(action, ContainerAction::List) && id.is_none() && image.is_none() {
         return Ok(());
     }
     let Some(id) = id else {
@@ -201,6 +214,36 @@ fn validate_container_request(action: &ContainerAction, id: Option<&str>) -> Res
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         bail!("invalid typed container request")
+    }
+    match action {
+        ContainerAction::Create => {
+            validate_container_image(image.context("container image is required")?)
+        }
+        ContainerAction::Start | ContainerAction::Stop | ContainerAction::Restart
+            if image.is_none() =>
+        {
+            Ok(())
+        }
+        _ => bail!("invalid typed container request"),
+    }
+}
+
+fn validate_container_image(image: &str) -> Result<()> {
+    let Some((repository, digest)) = image.split_once("@sha256:") else {
+        bail!("container image must be pinned to a SHA-256 digest")
+    };
+    if repository.is_empty()
+        || repository.len() > 512
+        || repository.contains("..")
+        || repository.starts_with('/')
+        || repository.ends_with('/')
+        || !repository.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':')
+        })
+        || digest.len() != 64
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        bail!("container image reference is invalid")
     }
     Ok(())
 }
@@ -738,6 +781,7 @@ mod tests {
             _: &ContainerRuntime,
             _: &ContainerAction,
             _: Option<&str>,
+            _: Option<&str>,
         ) -> Result<String> {
             bail!("container runtime is unavailable")
         }
@@ -753,17 +797,41 @@ mod tests {
                 runtime: ContainerRuntime::Docker,
                 action: ContainerAction::List,
                 id: None,
+                image: None,
             }
         ));
         let podman = PrivilegedRequest::Container {
             runtime: ContainerRuntime::Podman,
             action: ContainerAction::List,
             id: None,
+            image: None,
         };
         assert!(
             serde_json::to_string(&podman)
                 .unwrap()
                 .contains(r#""runtime":"podman""#)
+        );
+    }
+
+    #[test]
+    fn container_creation_requires_an_immutable_existing_image_reference() {
+        let image = format!("registry.example/app@sha256:{}", "a".repeat(64));
+        assert!(
+            validate_container_request(&ContainerAction::Create, Some("app"), Some(&image),)
+                .is_ok()
+        );
+        assert!(
+            validate_container_request(
+                &ContainerAction::Create,
+                Some("app"),
+                Some("registry.example/app:latest"),
+            )
+            .is_err()
+        );
+        assert!(validate_container_request(&ContainerAction::Create, Some("app"), None).is_err());
+        assert!(
+            validate_container_request(&ContainerAction::Start, Some("app"), Some(&image),)
+                .is_err()
         );
     }
 
@@ -972,8 +1040,9 @@ mod tests {
                 runtime: &ContainerRuntime,
                 action: &ContainerAction,
                 id: Option<&str>,
+                image: Option<&str>,
             ) -> Result<String> {
-                self.0.manage_container(runtime, action, id)
+                self.0.manage_container(runtime, action, id, image)
             }
         }
 
