@@ -131,9 +131,21 @@ def main() -> None:
             )
         )
         if session["status"] != 200:
+            cookies = devtools.command("Network.getAllCookies").get("cookies", [])
+            cookie_metadata = [
+                {
+                    "name": cookie.get("name"),
+                    "domain": cookie.get("domain"),
+                    "path": cookie.get("path"),
+                    "secure": cookie.get("secure"),
+                    "sameSite": cookie.get("sameSite"),
+                }
+                for cookie in cookies
+            ]
             raise RuntimeError(
                 "OIDC callback did not establish a browser session: "
-                f"status={session['status']}, body={session['body']}"
+                f"status={session['status']}, body={session['body']}, "
+                f"cookies={cookie_metadata}"
             )
         subject = session["body"].get("subject", {})
         if subject.get("administrator"):
