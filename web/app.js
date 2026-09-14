@@ -22,6 +22,17 @@ prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesy
 prefs.widgetVisibility ??= Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
 prefs.theme ??= 'light';
 let activeView = 'home';
+function homeKicker() {
+  const now = new Date();
+  const hour = now.getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const date = new Intl.DateTimeFormat(undefined, {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+  }).format(now);
+  return `${greeting} · ${date}`;
+}
 function save() {
   localStorage.setItem(key, JSON.stringify(prefs));
   if (!preferencesLoaded) return;
@@ -1058,7 +1069,7 @@ function selectView(id, label) {
   activeView = id;
   document.querySelector('#page-title').textContent = label;
   document.querySelector('#page-kicker').textContent =
-    id === 'home' ? 'Good evening' : `Workspace · ${label}`;
+    id === 'home' ? homeKicker() : `Workspace · ${label}`;
   renderNav();
   const dashboard = document.querySelector('#dashboard-content');
   const page = document.querySelector('#plugin-page');
@@ -1090,6 +1101,7 @@ function errorMessage(reason, fallback) {
   return message.replace(/^\"|\"$/g, '');
 }
 applyTheme();
+document.querySelector('#page-kicker').textContent = homeKicker();
 renderNav();
 
 async function initialize() {
