@@ -13,6 +13,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   provider plugins, not core daemon features.
 - `storage.core` — Linux live block-device inventory collected only on request; it performs no
   storage mutation and does not infer live hardware from SQLite.
+- `monitoring.core` — Linux load, memory, and uptime snapshots collected only when an authorized
+  client requests them; it has no idle polling loop.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
 - `containers.podman` — optional Linux Podman adapter through the same typed privileged helper.

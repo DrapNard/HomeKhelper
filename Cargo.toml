@@ -31,6 +31,7 @@ members = [
   "modules/podman",
   "modules/backup",
   "modules/storage",
+  "modules/monitoring",
   "modules/apple-container",
   "tools/homectl",
   "tools/corec",

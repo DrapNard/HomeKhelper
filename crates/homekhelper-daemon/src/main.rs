@@ -13,6 +13,8 @@ use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_backup::BackupPlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
+#[cfg(target_os = "linux")]
+use homekhelper_module_monitoring::MonitoringPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
 use homekhelper_module_podman::PodmanPlugin;
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
@@ -524,6 +526,8 @@ async fn main() -> Result<()> {
         .await?;
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(StoragePlugin)).await?;
+    #[cfg(target_os = "linux")]
+    core.plugins.register(Arc::new(MonitoringPlugin)).await?;
     let shares: Arc<SharesPlugin> = match config.privileged_socket.as_ref() {
         Some(socket) => Arc::new(SharesPlugin::with_applier(
             config.managed_share_root.clone(),

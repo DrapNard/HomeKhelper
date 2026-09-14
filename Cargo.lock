@@ -1029,6 +1029,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-monitoring"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "homekhelper-module-notifications"
 version = "0.0.1"
 dependencies = [
@@ -1268,6 +1279,7 @@ dependencies = [
  "homekhelper-module-backup",
  "homekhelper-module-docker",
  "homekhelper-module-files",
+ "homekhelper-module-monitoring",
  "homekhelper-module-notifications",
  "homekhelper-module-podman",
  "homekhelper-module-shares",
