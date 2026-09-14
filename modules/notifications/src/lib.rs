@@ -1,28 +1,84 @@
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_plugin_api::{Plugin, PluginMetadata, PluginTier, UiContribution};
+use homekhelper_plugin_api::{
+    InvocationContext, OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier,
+    UiContribution,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
+
+const MAX_NOTIFICATIONS: usize = 64;
+const MAX_NOTIFICATION_TEXT_BYTES: usize = 2048;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Notification {
     pub level: String,
     pub title: String,
     pub body: String,
+    /// A local HomeKhelper username. `None` is a system notification visible only to subjects
+    /// with the dedicated global notifications capability.
+    #[serde(default)]
+    pub recipient: Option<String>,
 }
 #[derive(Default)]
 pub struct NotificationsPlugin {
     items: RwLock<Vec<Notification>>,
 }
 impl NotificationsPlugin {
-    pub fn push(&self, n: Notification) {
+    pub fn push(&self, n: Notification) -> Result<()> {
+        validate_notification(&n)?;
         let mut x = self.items.write().unwrap();
         x.push(n);
-        if x.len() > 64 {
+        if x.len() > MAX_NOTIFICATIONS {
             x.remove(0);
         }
+        Ok(())
     }
     pub fn list(&self) -> Vec<Notification> {
         self.items.read().unwrap().clone()
     }
+}
+
+fn validate_notification(notification: &Notification) -> Result<()> {
+    if !matches!(
+        notification.level.as_str(),
+        "info" | "success" | "warning" | "error"
+    ) {
+        bail!("notification level is invalid")
+    }
+    for (label, value) in [("title", &notification.title), ("body", &notification.body)] {
+        if value.trim().is_empty()
+            || value.len() > MAX_NOTIFICATION_TEXT_BYTES
+            || value.chars().any(char::is_control)
+        {
+            bail!("notification {label} is invalid")
+        }
+    }
+    if let Some(recipient) = &notification.recipient
+        && (recipient.is_empty()
+            || recipient.len() > 96
+            || !recipient
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')))
+    {
+        bail!("notification recipient is invalid")
+    }
+    Ok(())
+}
+
+fn notification_resource(input: &serde_json::Value) -> Result<String> {
+    let recipient = input
+        .get("recipient")
+        .and_then(serde_json::Value::as_str)
+        .filter(|recipient| !recipient.is_empty())
+        .ok_or_else(|| anyhow!("notification recipient is required"))?;
+    if !recipient
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("notification recipient is invalid")
+    }
+    Ok(format!("user:{recipient}"))
 }
 #[async_trait]
 impl Plugin for NotificationsPlugin {
@@ -46,6 +102,88 @@ impl Plugin for NotificationsPlugin {
     fn status(&self) -> serde_json::Value {
         serde_json::json!({"state":"healthy","count":self.items.read().unwrap().len()})
     }
+    fn operations(&self) -> Vec<PluginOperation> {
+        vec![
+            PluginOperation {
+                id: "list".into(),
+                title: "List notifications".into(),
+                description: "List notifications addressed to the current user. System notifications require a separate global capability.".into(),
+                kind: OperationKind::Query,
+                capability: "notifications.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "push".into(),
+                title: "Create notification".into(),
+                description: "Create one bounded in-memory notification for a HomeKhelper user.".into(),
+                kind: OperationKind::Command,
+                capability: "notifications.manage".into(),
+                input_example: serde_json::json!({"level":"info","title":"Backup finished","body":"Documents backup completed.","recipient":"alice"}),
+            },
+            PluginOperation {
+                id: "clear_mine".into(),
+                title: "Clear my notifications".into(),
+                description: "Clear notifications addressed to the current user only.".into(),
+                kind: OperationKind::Command,
+                capability: "notifications.manage_own".into(),
+                input_example: serde_json::json!({}),
+            },
+        ]
+    }
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        match operation {
+            "list" | "clear_mine" if input.is_null() || input == &serde_json::json!({}) => {
+                Ok("plugin:notifications.core".into())
+            }
+            "push" => notification_resource(input),
+            _ => bail!("unknown notifications operation or invalid input"),
+        }
+    }
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        match operation {
+            "list" => {
+                let can_view_system = context
+                    .can("plugin:notifications.core", "notifications.view_system")
+                    .await?;
+                Ok(serde_json::to_value(
+                    self.list()
+                        .into_iter()
+                        .filter(|notification| {
+                            notification.recipient.as_deref() == Some(&context.subject.username)
+                                || (notification.recipient.is_none() && can_view_system)
+                        })
+                        .collect::<Vec<_>>(),
+                )?)
+            }
+            "clear_mine" => {
+                let mut notifications = self
+                    .items
+                    .write()
+                    .map_err(|_| anyhow!("notification state lock is poisoned"))?;
+                let before = notifications.len();
+                notifications.retain(|notification| {
+                    notification.recipient.as_deref() != Some(&context.subject.username)
+                });
+                Ok(serde_json::json!({"removed": before - notifications.len()}))
+            }
+            _ => self.invoke(operation, input).await,
+        }
+    }
+    async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        match operation {
+            "push" => {
+                let notification: Notification = serde_json::from_value(input)?;
+                self.push(notification.clone())?;
+                Ok(serde_json::to_value(notification)?)
+            }
+            _ => bail!("notifications operation requires an invocation context"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -56,15 +194,47 @@ mod tests {
     fn notification_buffer_is_bounded_and_keeps_recent_entries() {
         let plugin = NotificationsPlugin::default();
         for index in 0..65 {
-            plugin.push(Notification {
-                level: "info".into(),
-                title: index.to_string(),
-                body: String::new(),
-            });
+            plugin
+                .push(Notification {
+                    level: "info".into(),
+                    title: index.to_string(),
+                    body: "notification".into(),
+                    recipient: Some("alice".into()),
+                })
+                .unwrap();
         }
         let notifications = plugin.list();
         assert_eq!(notifications.len(), 64);
         assert_eq!(notifications.first().unwrap().title, "1");
         assert_eq!(notifications.last().unwrap().title, "64");
+    }
+
+    #[test]
+    fn notification_input_is_bounded_and_recipient_is_portable() {
+        let plugin = NotificationsPlugin::default();
+        assert!(
+            plugin
+                .push(Notification {
+                    level: "invalid".into(),
+                    title: "test".into(),
+                    body: "body".into(),
+                    recipient: Some("alice".into())
+                })
+                .is_err()
+        );
+        assert!(
+            plugin
+                .push(Notification {
+                    level: "info".into(),
+                    title: "test".into(),
+                    body: "body".into(),
+                    recipient: Some("../root".into())
+                })
+                .is_err()
+        );
+        assert_eq!(
+            notification_resource(&serde_json::json!({"recipient":"alice"})).unwrap(),
+            "user:alice"
+        );
     }
 }

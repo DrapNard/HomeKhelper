@@ -7,7 +7,9 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 - `system.core` — platform/system integration surface.
 - `apps.core` — application model foundation.
 - `shares.core` — SMB/NFS/WebDAV-neutral share model foundation.
-- `notifications.core` — bounded in-memory notification stream.
+- `notifications.core` — bounded in-memory notification stream with generic, centrally
+  authorized operations and recipient isolation. Future delivery transports remain optional
+  provider plugins.
 - `audit.core` — audit UI/service extension point.
 - `backup.core` — local, versioned backup jobs confined to managed roots; remote transports are
   provider plugins, not core daemon features.
