@@ -9,6 +9,8 @@ set -euo pipefail
 }
 
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
+readonly vm_name="${HOMEKHELPER_VM_NAME:-homekhelper-debian13}"
+readonly vm_hostname="${HOMEKHELPER_VM_HOSTNAME:-$vm_name}"
 readonly image_name='debian-13-genericcloud-amd64.qcow2'
 readonly image_url="https://cloud.debian.org/images/cloud/trixie/latest/${image_name}"
 readonly checksums_url='https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS'
@@ -16,6 +18,10 @@ readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly disk_size="${HOMEKHELPER_VM_DISK_SIZE:-12G}"
 readonly btrfs_disk_size="${HOMEKHELPER_VM_BTRFS_DISK_SIZE:-}"
 readonly enable_tpm2="${HOMEKHELPER_VM_ENABLE_TPM2:-0}"
+readonly lan_mode="${HOMEKHELPER_VM_LAN_MODE:-}"
+readonly lan_port="${HOMEKHELPER_VM_LAN_PORT:-}"
+readonly lan_address="${HOMEKHELPER_VM_LAN_ADDRESS:-}"
+readonly lan_mac="${HOMEKHELPER_VM_LAN_MAC:-}"
 readonly ssh_key="$vm_root/id_ed25519"
 readonly known_hosts="$vm_root/known_hosts"
 readonly base_image="$vm_root/$image_name"
@@ -45,6 +51,37 @@ fi
     printf '%s\n' 'HOMEKHELPER_VM_ENABLE_TPM2 must be 0 or 1' >&2
     exit 2
 }
+[[ $vm_name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_NAME contains unsupported characters' >&2
+    exit 2
+}
+[[ $vm_hostname =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_HOSTNAME contains unsupported characters' >&2
+    exit 2
+}
+if [[ -n $lan_mode || -n $lan_port || -n $lan_address || -n $lan_mac ]]; then
+    [[ $lan_mode == listen || $lan_mode == connect ]] || {
+        printf '%s\n' 'HOMEKHELPER_VM_LAN_MODE must be listen or connect' >&2
+        exit 2
+    }
+    [[ $lan_port =~ ^[1-9][0-9]{3,4}$ ]] && (( lan_port <= 65535 )) || {
+        printf '%s\n' 'HOMEKHELPER_VM_LAN_PORT must be a TCP port between 1000 and 65535' >&2
+        exit 2
+    }
+    [[ $lan_address =~ ^192\.168\.250\.(1|2)/24$ ]] || {
+        printf '%s\n' 'HOMEKHELPER_VM_LAN_ADDRESS must be 192.168.250.1/24 or 192.168.250.2/24' >&2
+        exit 2
+    }
+    [[ $lan_mac =~ ^52:54:00:25:00:0[12]$ ]] || {
+        printf '%s\n' 'HOMEKHELPER_VM_LAN_MAC must be 52:54:00:25:00:01 or 52:54:00:25:00:02' >&2
+        exit 2
+    }
+    if [[ $lan_mac == 52:54:00:25:00:01 && $lan_address != 192.168.250.1/24 ]] || \
+        [[ $lan_mac == 52:54:00:25:00:02 && $lan_address != 192.168.250.2/24 ]]; then
+        printf '%s\n' 'HOMEKHELPER_VM_LAN_MAC must match the selected private LAN address' >&2
+        exit 2
+    fi
+fi
 if [[ $enable_tpm2 == 1 ]]; then
     command -v swtpm >/dev/null || {
         printf '%s\n' 'missing required command: swtpm (required by HOMEKHELPER_VM_ENABLE_TPM2=1)' >&2
@@ -103,15 +140,24 @@ install --directory --mode 0700 "$vm_root/seed"
 printf '%s\n' '#cloud-config' 'users:' '  - name: root' '    lock_passwd: true' \
     '    ssh_authorized_keys:' "      - $(<"$ssh_key.pub")" \
     'ssh_pwauth: false' 'disable_root: false' > "$vm_root/seed/user-data"
-printf '%s\n' 'instance-id: homekhelper-debian13' 'local-hostname: homekhelper-debian13' \
+printf '%s\n' "instance-id: $vm_name" "local-hostname: $vm_hostname" \
     > "$vm_root/seed/meta-data"
-xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed_image" \
-    "$vm_root/seed/user-data" "$vm_root/seed/meta-data"
+if [[ -n $lan_mode ]]; then
+    printf '%s\n' 'version: 2' 'ethernets:' '  primary:' '    match:' \
+        '      macaddress: "52:54:00:12:34:56"' '    dhcp4: true' '  homekhelper-lan:' \
+        '    match:' "      macaddress: '$lan_mac'" '    set-name: homekhelper-lan' \
+        '    addresses:' "      - $lan_address" > "$vm_root/seed/network-config"
+fi
+seed_files=("$vm_root/seed/user-data" "$vm_root/seed/meta-data")
+if [[ -n $lan_mode ]]; then
+    seed_files+=("$vm_root/seed/network-config")
+fi
+xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed_image" "${seed_files[@]}"
 rm -rf -- "$vm_root/seed"
 
 start_vm() {
     local -a qemu_args=(
-        -name homekhelper-debian13 \
+        -name "$vm_name" \
         -machine accel=kvm:tcg \
         -cpu host \
         -m 4096 \
@@ -133,6 +179,19 @@ start_vm() {
             -tpmdev emulator,id=tpm0,chardev=chrtpm
             -device tpm-crb,tpmdev=tpm0
         )
+    fi
+    if [[ -n $lan_mode ]]; then
+        if [[ $lan_mode == listen ]]; then
+            qemu_args+=(
+                -netdev "socket,id=homekhelperlan,listen=127.0.0.1:$lan_port"
+                -device "virtio-net-pci,netdev=homekhelperlan,mac=$lan_mac"
+            )
+        else
+            qemu_args+=(
+                -netdev "socket,id=homekhelperlan,connect=127.0.0.1:$lan_port"
+                -device "virtio-net-pci,netdev=homekhelperlan,mac=$lan_mac"
+            )
+        fi
     fi
     qemu_args+=(
         -drive "file=$seed_image,media=cdrom,readonly=on"
