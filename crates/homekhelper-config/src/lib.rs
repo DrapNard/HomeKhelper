@@ -28,6 +28,8 @@ pub struct Config {
     /// ZFS management is an optional provider and requires both explicit enablement and the
     /// locally installed fixed-path ZFS tools.
     pub zfs_runtime: bool,
+    /// Explicit block-device paths queried by the optional, read-only SMART provider.
+    pub smart_devices: Vec<PathBuf>,
     /// NUT endpoint identifier such as `ups@127.0.0.1`; without it the UPS plugin is absent.
     pub ups_target: Option<String>,
     /// Multi-node state and providers are fully optional; the nodes plugin is absent unless this
@@ -86,6 +88,7 @@ impl Default for Config {
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
+            smart_devices: Vec::new(),
             ups_target: None,
             nodes_enabled: false,
             wireguard_runtime: false,
@@ -144,6 +147,9 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_ZFS_RUNTIME") {
             config.zfs_runtime = parse_bool("HOMEKHELPER_ZFS_RUNTIME", &enabled)?;
+        }
+        if let Ok(devices) = std::env::var("HOMEKHELPER_SMART_DEVICES") {
+            config.smart_devices = parse_smart_devices(&devices)?;
         }
         if let Ok(target) = std::env::var("HOMEKHELPER_UPS_TARGET") {
             validate_ups_target(&target)?;
@@ -209,6 +215,31 @@ fn validate_ups_target(value: &str) -> Result<()> {
         bail!("HOMEKHELPER_UPS_TARGET is not a portable NUT endpoint identifier")
     }
     Ok(())
+}
+
+fn parse_smart_devices(value: &str) -> Result<Vec<PathBuf>> {
+    let mut devices = Vec::new();
+    for raw in value.split(',') {
+        let path = PathBuf::from(raw.trim());
+        let name = path.file_name().and_then(|name| name.to_str());
+        if !path.is_absolute()
+            || path.parent() != Some(std::path::Path::new("/dev"))
+            || !name.is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 64
+                    && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+        {
+            bail!("HOMEKHELPER_SMART_DEVICES must be comma-separated direct /dev device paths")
+        }
+        if !devices.contains(&path) {
+            devices.push(path);
+        }
+    }
+    if devices.is_empty() {
+        bail!("HOMEKHELPER_SMART_DEVICES cannot be empty")
+    }
+    Ok(devices)
 }
 
 fn parse_openvpn_management_socket(value: &str) -> Result<PathBuf> {
@@ -371,6 +402,7 @@ mod tests {
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
+            smart_devices: Vec::new(),
             ups_target: None,
             nodes_enabled: false,
             wireguard_runtime: false,
@@ -403,6 +435,7 @@ mod tests {
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
+            smart_devices: Vec::new(),
             ups_target: None,
             nodes_enabled: false,
             wireguard_runtime: false,
@@ -460,6 +493,17 @@ mod tests {
         assert!(!config.wireguard_runtime);
         assert!(config.openvpn_management_socket.is_none());
         assert!(!config.kvm_runtime);
+    }
+
+    #[test]
+    fn smart_devices_are_direct_dev_paths_only() {
+        assert_eq!(
+            parse_smart_devices("/dev/sda,/dev/nvme0n1").unwrap(),
+            vec![PathBuf::from("/dev/sda"), PathBuf::from("/dev/nvme0n1")]
+        );
+        assert!(parse_smart_devices("/dev/../sda").is_err());
+        assert!(parse_smart_devices("/dev/sda,/dev/sda").is_ok());
+        assert!(parse_smart_devices("/dev/sda;rm").is_err());
     }
 
     #[test]

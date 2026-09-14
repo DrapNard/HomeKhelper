@@ -16,6 +16,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   remote transports and destructive mirror mode require separate reviewed providers.
 - `storage.core` — Linux live block-device inventory collected only on request; it performs no
   storage mutation and does not infer live hardware from SQLite.
+- `storage.smart` — optional Linux SMART health snapshots for explicitly configured direct
+  `/dev` devices, using a fixed read-only command only when queried.
 - `monitoring.core` — Linux load, memory, and uptime snapshots collected only when an authorized
   client requests them; it has no idle polling loop.
 - `network.core` — Linux live network-link inventory collected only on request; routing, VPN,

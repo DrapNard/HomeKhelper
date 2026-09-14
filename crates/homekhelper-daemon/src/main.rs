@@ -29,6 +29,8 @@ use homekhelper_module_podman::PodmanPlugin;
 use homekhelper_module_raid::RaidPlugin;
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 #[cfg(target_os = "linux")]
+use homekhelper_module_smart::SmartPlugin;
+#[cfg(target_os = "linux")]
 use homekhelper_module_storage::StoragePlugin;
 use homekhelper_module_sync::SyncPlugin;
 use homekhelper_module_system::SystemPlugin;
@@ -564,6 +566,12 @@ async fn main() -> Result<()> {
         .await?;
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(StoragePlugin)).await?;
+    #[cfg(target_os = "linux")]
+    if !config.smart_devices.is_empty() && SmartPlugin::is_available() {
+        core.plugins
+            .register(Arc::new(SmartPlugin::new(config.smart_devices.clone())))
+            .await?;
+    }
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(MonitoringPlugin)).await?;
     #[cfg(target_os = "linux")]
