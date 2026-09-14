@@ -233,6 +233,15 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({"manifest_version":1,"id":"jellyfin","name":"Jellyfin","runtime":"docker","description":"Media server","package":{"format_version":1,"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}),
             },
             PluginOperation {
+                id: "remove_catalog".into(),
+                title: "Remove application catalog entry".into(),
+                description: "Remove catalog metadata without changing any installed workload."
+                    .into(),
+                kind: OperationKind::Command,
+                capability: "app.catalog.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
+            PluginOperation {
                 id: "upsert".into(),
                 title: "Add or update application".into(),
                 description: "Persist an application launcher entry.".into(),
@@ -253,7 +262,7 @@ impl Plugin for AppsPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" | "list_catalog" => Ok("plugin:apps.core".into()),
-            "upsert" | "remove" | "upsert_catalog" => {
+            "upsert" | "remove" | "upsert_catalog" | "remove_catalog" => {
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -312,6 +321,15 @@ impl Plugin for AppsPlugin {
                     &serde_json::to_string(&entry)?,
                 )?;
                 Ok(serde_json::to_value(entry)?)
+            }
+            "remove_catalog" => {
+                let id = input
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("catalog id is required"))?;
+                self.store()?.delete(CATALOG_NAMESPACE, id)?;
+                Ok(serde_json::json!({"removed":id}))
             }
             _ => Err(anyhow!("unknown operation {operation}")),
         }
@@ -406,5 +424,27 @@ mod tests {
         let mut incompatible = package;
         incompatible.format_version += 1;
         assert!(validate_app_package(&incompatible).is_err());
+    }
+
+    #[test]
+    fn catalog_removal_uses_the_catalog_capability_and_individual_resource() {
+        let plugin = AppsPlugin::default();
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "remove_catalog")
+            .expect("catalog removal operation");
+        assert_eq!(operation.capability, "app.catalog.manage");
+        assert_eq!(
+            plugin
+                .operation_resource("remove_catalog", &serde_json::json!({"id":"jellyfin"}))
+                .unwrap(),
+            "app:jellyfin"
+        );
+        assert!(
+            plugin
+                .operation_resource("remove_catalog", &serde_json::json!({"id":"../unsafe"}))
+                .is_err()
+        );
     }
 }
