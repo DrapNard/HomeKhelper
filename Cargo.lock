@@ -1062,6 +1062,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-nodes"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-events",
+ "homekhelper-plugin-api",
+ "homekhelper-state",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "homekhelper-module-notifications"
 version = "0.0.1"
 dependencies = [
@@ -1339,6 +1353,7 @@ dependencies = [
  "homekhelper-module-files",
  "homekhelper-module-monitoring",
  "homekhelper-module-network",
+ "homekhelper-module-nodes",
  "homekhelper-module-notifications",
  "homekhelper-module-podman",
  "homekhelper-module-raid",

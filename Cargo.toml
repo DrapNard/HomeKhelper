@@ -37,6 +37,7 @@ members = [
   "modules/ups",
   "modules/raid",
   "modules/devices",
+  "modules/nodes",
   "modules/apple-container",
   "tools/homectl",
   "tools/corec",

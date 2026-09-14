@@ -40,6 +40,7 @@ homekhelper-module-zfs = { path = "../../modules/zfs" }
 homekhelper-module-ups = { path = "../../modules/ups" }
 homekhelper-module-raid = { path = "../../modules/raid" }
 homekhelper-module-devices = { path = "../../modules/devices" }
+homekhelper-module-nodes = { path = "../../modules/nodes" }
 homekhelper-module-apple-container = { path = "../../modules/apple-container" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }

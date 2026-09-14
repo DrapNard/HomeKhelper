@@ -19,6 +19,7 @@ use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_monitoring::MonitoringPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_network::NetworkPlugin;
+use homekhelper_module_nodes::NodesPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
 use homekhelper_module_podman::PodmanPlugin;
 #[cfg(target_os = "linux")]
@@ -531,6 +532,11 @@ async fn main() -> Result<()> {
         .register(Arc::new(NotificationsPlugin::default()))
         .await?;
     core.plugins.register(Arc::new(AuditPlugin)).await?;
+    if config.nodes_enabled {
+        core.plugins
+            .register(Arc::new(NodesPlugin::default()))
+            .await?;
+    }
     core.plugins
         .register(Arc::new(BackupPlugin::new("data", "data/backups")))
         .await?;
