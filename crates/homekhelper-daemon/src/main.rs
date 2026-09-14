@@ -32,6 +32,8 @@ use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_ups::UpsPlugin;
 #[cfg(target_os = "linux")]
+use homekhelper_module_wireguard::WireGuardPlugin;
+#[cfg(target_os = "linux")]
 use homekhelper_module_zfs::ZfsPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_plugin_api::Plugin;
@@ -536,6 +538,10 @@ async fn main() -> Result<()> {
         core.plugins
             .register(Arc::new(NodesPlugin::default()))
             .await?;
+    }
+    #[cfg(target_os = "linux")]
+    if config.wireguard_runtime && WireGuardPlugin::is_available() {
+        core.plugins.register(Arc::new(WireGuardPlugin)).await?;
     }
     core.plugins
         .register(Arc::new(BackupPlugin::new("data", "data/backups")))

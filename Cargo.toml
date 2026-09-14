@@ -38,6 +38,7 @@ members = [
   "modules/raid",
   "modules/devices",
   "modules/nodes",
+  "modules/wireguard",
   "modules/apple-container",
   "tools/homectl",
   "tools/corec",

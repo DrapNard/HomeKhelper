@@ -33,6 +33,8 @@ pub struct Config {
     /// Multi-node state and providers are fully optional; the nodes plugin is absent unless this
     /// is explicitly enabled by the administrator.
     pub nodes_enabled: bool,
+    /// WireGuard discovery is optional and only reads secret-free local status views.
+    pub wireguard_runtime: bool,
     /// Apple Container is a separately installed macOS runtime. It is never enabled implicitly.
     pub apple_container_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
@@ -83,6 +85,7 @@ impl Default for Config {
             zfs_runtime: false,
             ups_target: None,
             nodes_enabled: false,
+            wireguard_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -143,6 +146,9 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_NODES_ENABLED") {
             config.nodes_enabled = parse_bool("HOMEKHELPER_NODES_ENABLED", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_WIREGUARD_RUNTIME") {
+            config.wireguard_runtime = parse_bool("HOMEKHELPER_WIREGUARD_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_APPLE_CONTAINER_RUNTIME") {
             config.apple_container_runtime =
@@ -348,6 +354,7 @@ mod tests {
             zfs_runtime: false,
             ups_target: None,
             nodes_enabled: false,
+            wireguard_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -377,6 +384,7 @@ mod tests {
             zfs_runtime: false,
             ups_target: None,
             nodes_enabled: false,
+            wireguard_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -426,6 +434,7 @@ mod tests {
         assert!(!config.zfs_runtime);
         assert!(config.ups_target.is_none());
         assert!(!config.nodes_enabled);
+        assert!(!config.wireguard_runtime);
     }
 
     #[test]
