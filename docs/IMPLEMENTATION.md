@@ -11,6 +11,9 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 - `audit.core` — audit UI/service extension point.
 - `backup.core` — local, versioned backup jobs confined to managed roots; remote transports are
   provider plugins, not core daemon features.
+- `sync.core` — local one-way synchronization jobs confined to managed roots. The initial
+  provider only creates or replaces regular destination files and never deletes destination data;
+  remote transports and destructive mirror mode require separate reviewed providers.
 - `storage.core` — Linux live block-device inventory collected only on request; it performs no
   storage mutation and does not infer live hardware from SQLite.
 - `monitoring.core` — Linux load, memory, and uptime snapshots collected only when an authorized

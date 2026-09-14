@@ -30,6 +30,7 @@ use homekhelper_module_raid::RaidPlugin;
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 #[cfg(target_os = "linux")]
 use homekhelper_module_storage::StoragePlugin;
+use homekhelper_module_sync::SyncPlugin;
 use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 #[cfg(target_os = "linux")]
@@ -557,6 +558,9 @@ async fn main() -> Result<()> {
     }
     core.plugins
         .register(Arc::new(BackupPlugin::new("data", "data/backups")))
+        .await?;
+    core.plugins
+        .register(Arc::new(SyncPlugin::new("data", "data/sync")))
         .await?;
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(StoragePlugin)).await?;

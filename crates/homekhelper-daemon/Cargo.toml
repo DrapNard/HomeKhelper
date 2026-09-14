@@ -33,6 +33,7 @@ homekhelper-module-tailnet-policy = { path = "../../modules/tailnet-policy" }
 homekhelper-module-docker = { path = "../../modules/docker" }
 homekhelper-module-podman = { path = "../../modules/podman" }
 homekhelper-module-backup = { path = "../../modules/backup" }
+homekhelper-module-sync = { path = "../../modules/sync" }
 homekhelper-module-storage = { path = "../../modules/storage" }
 homekhelper-module-monitoring = { path = "../../modules/monitoring" }
 homekhelper-module-network = { path = "../../modules/network" }
