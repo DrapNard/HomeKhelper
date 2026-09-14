@@ -11,6 +11,7 @@ use std::sync::RwLock;
 const APPS_NAMESPACE: &str = "apps";
 const CATALOG_NAMESPACE: &str = "apps.catalog";
 pub const APP_MANIFEST_VERSION: u32 = 1;
+pub const APP_PACKAGE_FORMAT_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct App {
@@ -31,6 +32,19 @@ pub struct AppCatalogEntry {
     pub name: String,
     pub runtime: String,
     pub description: String,
+    /// Optional immutable workload source. Catalog-only entries remain supported so an
+    /// administrator can maintain launchers independently of a runtime provider.
+    #[serde(default)]
+    pub package: Option<AppPackage>,
+}
+
+/// Versioned runtime payload metadata. It is not an instruction to execute a command: a matching
+/// runtime provider must later consume this declared package through its own typed contract.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AppPackage {
+    pub format_version: u32,
+    /// OCI image reference pinned to a SHA-256 digest, never a mutable tag.
+    pub image: String,
 }
 
 #[derive(Default)]
@@ -97,8 +111,41 @@ impl AppsPlugin {
         {
             return Err(anyhow!("app catalog entry has invalid metadata"));
         }
+        if let Some(package) = &entry.package {
+            if !matches!(entry.runtime.as_str(), "docker" | "podman") {
+                return Err(anyhow!(
+                    "only container runtime catalog entries may declare an image package"
+                ));
+            }
+            validate_app_package(package)?;
+        }
         Ok(())
     }
+}
+
+fn validate_app_package(package: &AppPackage) -> Result<()> {
+    if package.format_version != APP_PACKAGE_FORMAT_VERSION {
+        return Err(anyhow!("app package format is incompatible"));
+    }
+    let Some((repository, digest)) = package.image.split_once("@sha256:") else {
+        return Err(anyhow!(
+            "app package image must be pinned to a SHA-256 digest"
+        ));
+    };
+    if repository.is_empty()
+        || repository.len() > 512
+        || repository.contains("..")
+        || repository.starts_with('/')
+        || repository.ends_with('/')
+        || !repository.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':')
+        })
+        || digest.len() != 64
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(anyhow!("app package image reference is invalid"));
+    }
+    Ok(())
 }
 
 fn portable_identifier(value: &str) -> bool {
@@ -183,7 +230,7 @@ impl Plugin for AppsPlugin {
                     "Persist a versioned application catalog record without installing it.".into(),
                 kind: OperationKind::Command,
                 capability: "app.catalog.manage".into(),
-                input_example: serde_json::json!({"manifest_version":1,"id":"jellyfin","name":"Jellyfin","runtime":"docker","description":"Media server"}),
+                input_example: serde_json::json!({"manifest_version":1,"id":"jellyfin","name":"Jellyfin","runtime":"docker","description":"Media server","package":{"format_version":1,"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}),
             },
             PluginOperation {
                 id: "upsert".into(),
@@ -335,6 +382,7 @@ mod tests {
             name: "Jellyfin".into(),
             runtime: "docker".into(),
             description: "Media server".into(),
+            package: None,
         };
         assert!(AppsPlugin::validate_catalog(&valid).is_ok());
         let mut incompatible = valid.clone();
@@ -343,5 +391,20 @@ mod tests {
         incompatible.manifest_version = APP_MANIFEST_VERSION;
         incompatible.runtime = "shell".into();
         assert!(AppsPlugin::validate_catalog(&incompatible).is_err());
+    }
+
+    #[test]
+    fn container_catalog_packages_require_immutable_digest_references() {
+        let package = AppPackage {
+            format_version: APP_PACKAGE_FORMAT_VERSION,
+            image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
+        };
+        assert!(validate_app_package(&package).is_ok());
+        let mut mutable = package.clone();
+        mutable.image = "registry.example/jellyfin:latest".into();
+        assert!(validate_app_package(&mutable).is_err());
+        let mut incompatible = package;
+        incompatible.format_version += 1;
+        assert!(validate_app_package(&incompatible).is_err());
     }
 }

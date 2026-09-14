@@ -46,6 +46,10 @@ The current `apps.core` catalog foundation persists metadata-only records with
 `system_service`, or `vm`). A catalog entry is not an installed workload and cannot grant plugin
 capabilities; installation remains the responsibility of a compatible runtime provider.
 
+Container catalog records may additionally carry `package.format_version: 1` and an OCI image
+reference pinned to `@sha256:<digest>`. Mutable tags are rejected. The package describes an
+immutable source only; it still does not cause a pull, container creation, or runtime action.
+
 ## App store
 
 An application catalog should be metadata-driven and support multiple
