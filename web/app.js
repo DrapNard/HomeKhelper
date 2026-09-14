@@ -1800,6 +1800,7 @@ function operationForm(example) {
         fields.map(({ name, initial, input }) => {
           if (typeof initial === 'boolean') return [name, input.checked];
           if (typeof initial === 'number') return [name, Number(input.value)];
+          if (initial === null) return [name, input.value || null];
           return [name, input.value];
         }),
       );
