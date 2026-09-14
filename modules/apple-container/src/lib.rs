@@ -50,6 +50,9 @@ async fn run(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<s
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C")
+            // A timeout drops the command future. Kill the child in that case so an expired API
+            // request cannot leave a background `container` process running.
+            .kill_on_drop(true)
             // Apple Container keeps its per-user state below HOME. Preserve only that one
             // validated value rather than inheriting the daemon's entire environment.
             .env("HOME", home);
