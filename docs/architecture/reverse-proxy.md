@@ -6,7 +6,14 @@ and the UI does not show publishing controls.
 
 ## Exposure modes
 
-Each published route has one explicit exposure mode.
+The UI presents one unified publication record per application/service. A
+record has one local upstream and one or more explicit exposures, so the same
+service can safely be published to the VPN and to the Internet at the same
+time. Each exposure has its own hostname, bind address, TLS policy, and access
+rules; changing the external route cannot silently widen the VPN route, or the
+reverse.
+
+The two initial exposure modes are:
 
 - **`vpn_only`:** the listener is bound only to an administrator-selected VPN
   interface/address. It is intended for WireGuard, Tailscale, Headscale, or
@@ -22,10 +29,16 @@ The provider must reject arbitrary URLs, shell fragments, paths, headers, and
 unbounded proxy options. It must never turn a route into an ambient SSRF
 primitive.
 
+For example, `jellyfin` may have a `vpn_only` route at
+`jellyfin.tailnet.example` and an `external_tls` route at
+`media.example.net`; both route to the same private local upstream but are
+separately auditable and revocable.
+
 ## Authorization and identity
 
-Publishing a route requires `proxy.manage` on `proxy:<route-id>`. Viewing it
-requires `proxy.view`. Routing does not grant access to the application:
+Creating, changing, or deleting an exposure requires `proxy.manage` on
+`proxy:<publication-id>`. Viewing it requires `proxy.view`. Routing does not
+grant access to the application:
 HomeKhelper authorization, application authentication, and any Tailnet policy
 remain independently enforced.
 
