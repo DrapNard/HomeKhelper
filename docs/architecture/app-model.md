@@ -41,6 +41,11 @@ volumes:
 
 The final schema will be versioned separately from plugin manifests.
 
+The current `apps.core` catalog foundation persists metadata-only records with
+`manifest_version: 1` and an explicit runtime kind (`docker`, `podman`, `native`,
+`system_service`, or `vm`). A catalog entry is not an installed workload and cannot grant plugin
+capabilities; installation remains the responsibility of a compatible runtime provider.
+
 ## App store
 
 An application catalog should be metadata-driven and support multiple

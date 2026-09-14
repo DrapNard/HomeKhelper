@@ -8,6 +8,10 @@ use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
 
+const APPS_NAMESPACE: &str = "apps";
+const CATALOG_NAMESPACE: &str = "apps.catalog";
+pub const APP_MANIFEST_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct App {
     pub id: String,
@@ -16,6 +20,17 @@ pub struct App {
     pub embed_url: Option<String>,
     pub icon: Option<String>,
     pub enabled: bool,
+}
+
+/// Metadata-only catalog record. A catalog entry is not an installed application and may never
+/// grant HomeKhelper plugin capabilities. Runtime providers consume this versioned contract later.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppCatalogEntry {
+    pub manifest_version: u32,
+    pub id: String,
+    pub name: String,
+    pub runtime: String,
+    pub description: String,
 }
 
 #[derive(Default)]
@@ -34,7 +49,7 @@ impl AppsPlugin {
     fn list(&self) -> Result<Vec<App>> {
         let mut apps: Vec<App> = self
             .store()?
-            .list("apps")?
+            .list(APPS_NAMESPACE)?
             .into_iter()
             .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
             .collect::<Result<_>>()?;
@@ -53,6 +68,34 @@ impl AppsPlugin {
         validate_url(&app.url)?;
         if let Some(embed_url) = &app.embed_url {
             validate_url(embed_url)?;
+        }
+        Ok(())
+    }
+    fn catalog(&self) -> Result<Vec<AppCatalogEntry>> {
+        let mut entries: Vec<AppCatalogEntry> = self
+            .store()?
+            .list(CATALOG_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        entries.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
+        Ok(entries)
+    }
+    fn validate_catalog(entry: &AppCatalogEntry) -> Result<()> {
+        if entry.manifest_version != APP_MANIFEST_VERSION || !portable_identifier(&entry.id) {
+            return Err(anyhow!(
+                "app catalog manifest is incompatible or has an invalid id"
+            ));
+        }
+        if entry.name.trim().is_empty()
+            || entry.name.len() > 128
+            || entry.description.len() > 2048
+            || !matches!(
+                entry.runtime.as_str(),
+                "docker" | "podman" | "native" | "system_service" | "vm"
+            )
+        {
+            return Err(anyhow!("app catalog entry has invalid metadata"));
         }
         Ok(())
     }
@@ -124,6 +167,25 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "list_catalog".into(),
+                title: "List application catalog".into(),
+                description:
+                    "List versioned application metadata; entries are not installed workloads."
+                        .into(),
+                kind: OperationKind::Query,
+                capability: "app.catalog.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "upsert_catalog".into(),
+                title: "Add or update catalog entry".into(),
+                description:
+                    "Persist a versioned application catalog record without installing it.".into(),
+                kind: OperationKind::Command,
+                capability: "app.catalog.manage".into(),
+                input_example: serde_json::json!({"manifest_version":1,"id":"jellyfin","name":"Jellyfin","runtime":"docker","description":"Media server"}),
+            },
+            PluginOperation {
                 id: "upsert".into(),
                 title: "Add or update application".into(),
                 description: "Persist an application launcher entry.".into(),
@@ -143,8 +205,8 @@ impl Plugin for AppsPlugin {
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" => Ok("plugin:apps.core".into()),
-            "upsert" | "remove" => {
+            "list" | "list_catalog" => Ok("plugin:apps.core".into()),
+            "upsert" | "remove" | "upsert_catalog" => {
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -182,7 +244,7 @@ impl Plugin for AppsPlugin {
                 let app: App = serde_json::from_value(input)?;
                 Self::validate(&app)?;
                 self.store()?
-                    .put("apps", &app.id, &serde_json::to_string(&app)?)?;
+                    .put(APPS_NAMESPACE, &app.id, &serde_json::to_string(&app)?)?;
                 Ok(serde_json::to_value(app)?)
             }
             "remove" => {
@@ -190,8 +252,19 @@ impl Plugin for AppsPlugin {
                     .get("id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("id is required"))?;
-                self.store()?.delete("apps", id)?;
+                self.store()?.delete(APPS_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed":id}))
+            }
+            "list_catalog" => Ok(serde_json::to_value(self.catalog()?)?),
+            "upsert_catalog" => {
+                let entry: AppCatalogEntry = serde_json::from_value(input)?;
+                Self::validate_catalog(&entry)?;
+                self.store()?.put(
+                    CATALOG_NAMESPACE,
+                    &entry.id,
+                    &serde_json::to_string(&entry)?,
+                )?;
+                Ok(serde_json::to_value(entry)?)
             }
             _ => Err(anyhow!("unknown operation {operation}")),
         }
@@ -252,5 +325,23 @@ mod tests {
                 .operation_resource("remove", &serde_json::json!({"id":"../unsafe"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn catalog_schema_is_versioned_and_rejects_unknown_runtimes() {
+        let valid = AppCatalogEntry {
+            manifest_version: APP_MANIFEST_VERSION,
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            runtime: "docker".into(),
+            description: "Media server".into(),
+        };
+        assert!(AppsPlugin::validate_catalog(&valid).is_ok());
+        let mut incompatible = valid.clone();
+        incompatible.manifest_version += 1;
+        assert!(AppsPlugin::validate_catalog(&incompatible).is_err());
+        incompatible.manifest_version = APP_MANIFEST_VERSION;
+        incompatible.runtime = "shell".into();
+        assert!(AppsPlugin::validate_catalog(&incompatible).is_err());
     }
 }
