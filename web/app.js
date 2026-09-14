@@ -140,6 +140,20 @@ async function refresh() {
   } catch (e) {
     document.querySelector('#server-status').textContent = 'Daemon unavailable';
     document.querySelector('#server-meta').textContent = e.message;
+    const message = document.createElement('div');
+    message.className = 'dashboard-error';
+    const title = document.createElement('strong');
+    title.textContent = 'Dashboard data could not be loaded.';
+    const detail = document.createElement('span');
+    detail.textContent = 'Check your connection, then try again.';
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'soft-button';
+    retry.textContent = 'Try again';
+    retry.onclick = refresh;
+    message.append(title, detail, retry);
+    document.querySelector('#apps').replaceChildren(message);
+    document.querySelector('#widgets').replaceChildren();
   }
 }
 function renderApps(apps) {

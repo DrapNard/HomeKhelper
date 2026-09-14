@@ -51,12 +51,19 @@
             <h2>Apps & services</h2>
             <button class="link-button" data-action="add-app">+ Add app</button>
           </div>
-          <section id="apps" class="apps-grid"></section>
+          <section id="apps" class="apps-grid" aria-live="polite">
+            <div class="loading-card"><span></span><span></span><span></span></div>
+            <div class="loading-card"><span></span><span></span><span></span></div>
+          </section>
           <div class="section-title">
             <h2>At a glance</h2>
             <span class="hint">Drag cards to reorder</span>
           </div>
-          <section id="widgets" class="widget-grid"></section>
+          <section id="widgets" class="widget-grid" aria-live="polite">
+            <div class="loading-card widget-loading"><span></span><span></span></div>
+            <div class="loading-card widget-loading"><span></span><span></span></div>
+            <div class="loading-card widget-loading"><span></span><span></span></div>
+          </section>
         </div>
         <section id="plugin-page" hidden></section>
       </main>

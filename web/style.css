@@ -231,6 +231,72 @@ h2 {
   border-radius: 18px;
   box-shadow: var(--shadow);
 }
+.loading-card {
+  min-height: 128px;
+  display: grid;
+  align-content: center;
+  gap: 11px;
+  padding: 17px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.loading-card span {
+  display: block;
+  height: 11px;
+  border-radius: 99px;
+  background: linear-gradient(
+    100deg,
+    color-mix(in srgb, var(--muted), transparent 86%) 20%,
+    color-mix(in srgb, var(--muted), transparent 75%) 45%,
+    color-mix(in srgb, var(--muted), transparent 86%) 70%
+  );
+  background-size: 200% 100%;
+  animation: loading-sweep 1.4s ease-in-out infinite;
+}
+.loading-card span:nth-child(1) {
+  width: 34%;
+}
+.loading-card span:nth-child(2) {
+  width: 72%;
+}
+.loading-card span:nth-child(3) {
+  width: 48%;
+}
+.widget-loading {
+  min-height: 120px;
+}
+.dashboard-error {
+  display: grid;
+  gap: 8px;
+  grid-column: 1 / -1;
+  padding: 22px;
+  border: 1px solid color-mix(in srgb, #c56, transparent 55%);
+  border-radius: 18px;
+  background: color-mix(in srgb, #c56, transparent 94%);
+}
+.dashboard-error span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.dashboard-error button {
+  justify-self: start;
+  margin-top: 4px;
+}
+@keyframes loading-sweep {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .loading-card span {
+    animation: none;
+  }
+}
 .app-card {
   min-height: 128px;
   padding: 17px;
