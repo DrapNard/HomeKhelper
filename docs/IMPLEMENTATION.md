@@ -11,6 +11,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 - `audit.core` — audit UI/service extension point.
 - `backup.core` — local, versioned backup jobs confined to managed roots; remote transports are
   provider plugins, not core daemon features.
+- `storage.core` — Linux live block-device inventory collected only on request; it performs no
+  storage mutation and does not infer live hardware from SQLite.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
 - `containers.podman` — optional Linux Podman adapter through the same typed privileged helper.

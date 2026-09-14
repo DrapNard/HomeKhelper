@@ -16,6 +16,8 @@ use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
 use homekhelper_module_podman::PodmanPlugin;
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
+#[cfg(target_os = "linux")]
+use homekhelper_module_storage::StoragePlugin;
 use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
@@ -520,6 +522,8 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(BackupPlugin::new("data", "data/backups")))
         .await?;
+    #[cfg(target_os = "linux")]
+    core.plugins.register(Arc::new(StoragePlugin)).await?;
     let shares: Arc<SharesPlugin> = match config.privileged_socket.as_ref() {
         Some(socket) => Arc::new(SharesPlugin::with_applier(
             config.managed_share_root.clone(),
