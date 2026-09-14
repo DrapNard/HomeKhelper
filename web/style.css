@@ -582,6 +582,48 @@ dialog form {
   padding: 12px 3px;
   border-bottom: 1px solid var(--border);
 }
+.audit-row {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 3px;
+  border-bottom: 1px solid var(--border);
+}
+.audit-row strong,
+.audit-row span:not(.audit-result) {
+  display: block;
+}
+.audit-row span:not(.audit-result) {
+  max-width: 510px;
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.audit-result {
+  flex: 0 0 auto;
+  border-radius: 99px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.audit-result.allowed {
+  background: #67c89324;
+  color: #24754a;
+}
+.audit-result.denied {
+  background: #c9536520;
+  color: #a32f40;
+}
+[data-theme='dark'] .audit-result.allowed {
+  color: #84e4ad;
+}
+[data-theme='dark'] .audit-result.denied {
+  color: #ff9ca8;
+}
 .dialog-actions {
   display: flex;
   align-items: center;

@@ -800,12 +800,18 @@ function renderAuditLog(records) {
   root.append(title);
   for (const record of records.slice(0, 20)) {
     const row = document.createElement('div');
-    row.className = 'setting-row';
-    const action = document.createElement('span');
+    row.className = 'audit-row';
+    const details = document.createElement('div');
+    const action = document.createElement('strong');
     action.textContent = `${record.subject} · ${record.action}`;
-    const result = document.createElement('strong');
-    result.textContent = record.allowed ? 'allowed' : 'denied';
-    row.append(action, result);
+    const metadata = document.createElement('span');
+    const time = new Date(record.timestamp_unix * 1000).toLocaleString();
+    metadata.textContent = `${time} · ${record.resource} · ${record.reason}`;
+    details.append(action, metadata);
+    const result = document.createElement('span');
+    result.className = `audit-result ${record.allowed ? 'allowed' : 'denied'}`;
+    result.textContent = record.allowed ? 'Allowed' : 'Denied';
+    row.append(details, result);
     root.append(row);
   }
 }
