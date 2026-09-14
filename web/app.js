@@ -336,6 +336,7 @@ function openCommandPalette() {
 }
 
 document.querySelector('[data-action="search"]').onclick = openCommandPalette;
+document.querySelector('#mobile-more').onclick = openCommandPalette;
 document.querySelector('#command-query').oninput = () => {
   commandSelection = 0;
   renderCommandResults();
