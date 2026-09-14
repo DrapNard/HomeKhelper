@@ -44,7 +44,7 @@ use homekhelper_module_wireguard::WireGuardPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_zfs::ZfsPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
-use homekhelper_plugin_api::Plugin;
+use homekhelper_plugin_api::{Plugin, validate_plugin_package_version};
 use homekhelper_plugin_runtime::{NativePluginLoader, TrustedDigestVerifier};
 use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
@@ -269,11 +269,12 @@ fn validate_external_plugin_metadata(manifest: &ExternalPluginManifest) -> Resul
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || manifest.name.is_empty()
         || manifest.name.len() > 128
-        || manifest.version.is_empty()
         || manifest.version.len() > 64
     {
         anyhow::bail!("external plugin manifest metadata is invalid")
     }
+    validate_plugin_package_version(&manifest.version)
+        .context("external plugin package version is invalid")?;
     Ok(())
 }
 

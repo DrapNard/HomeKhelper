@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use homekhelper_plugin_api::validate_plugin_package_version;
 use homekhelper_snapshotfs::{BtrfsSnapshotFs, Snapshot, SnapshotFs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -915,13 +916,11 @@ fn assemble_generation_from(
         if !ids.insert(source.id.clone()) {
             bail!("external plugin {} was provided more than once", source.id)
         }
-        if source.name.is_empty()
-            || source.name.len() > 128
-            || source.version.is_empty()
-            || source.version.len() > 64
-        {
+        if source.name.is_empty() || source.name.len() > 128 || source.version.len() > 64 {
             bail!("external plugin name or version is invalid")
         }
+        validate_plugin_package_version(&source.version)
+            .context("external plugin package version is invalid")?;
         match source.kind {
             ExternalPluginKind::Native => {
                 if source.export.is_some()
@@ -1369,6 +1368,25 @@ mod tests {
                 &web,
                 &root.join("incompatible"),
                 &[incompatible_manifest]
+            )
+            .is_err()
+        );
+        let invalid_version_manifest = plugin_source.join("invalid-version.json");
+        let mut invalid_version = bundled.clone();
+        invalid_version.id = "invalid-version.wasm".into();
+        invalid_version.version = "not-semver".into();
+        invalid_version.payload = PathBuf::from("example.wasm");
+        fs::write(
+            &invalid_version_manifest,
+            serde_json::to_vec(&invalid_version).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            assemble_generation_from(
+                &daemon,
+                &web,
+                &root.join("invalid-version"),
+                &[invalid_version_manifest]
             )
             .is_err()
         );

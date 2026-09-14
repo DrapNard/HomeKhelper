@@ -395,6 +395,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ed25519-dalek",
+ "homekhelper-plugin-api",
  "homekhelper-snapshotfs",
  "libc",
  "serde",
