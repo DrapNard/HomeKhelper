@@ -1,7 +1,7 @@
 const navDefaults = [
   ['home', '⌂', 'Home'],
-  ['files', '⌘', 'Files'],
-  ['apps', '◫', 'Apps'],
+  ['files', '▤', 'Files'],
+  ['apps', '▦', 'Apps'],
 ];
 let pluginUi = [];
 let serverGroups = [];
@@ -52,7 +52,8 @@ async function persistPreferences() {
 }
 function applyTheme() {
   document.documentElement.dataset.theme = prefs.theme;
-  document.querySelector('[data-action="theme"]').textContent = prefs.theme === 'dark' ? '☀' : '◐';
+  document.querySelector('[data-action="theme"]').textContent =
+    prefs.theme === 'dark' ? 'Light' : 'Dark';
 }
 function setCurrentSubject(subject) {
   currentSubject = subject;
@@ -1255,7 +1256,7 @@ function renderPluginNav() {
     b.className = 'nav-item' + (activeView === `plugin:${plugin}` ? ' active' : '');
     b.dataset.plugin = plugin;
     const icon = document.createElement('span');
-    icon.textContent = '◇';
+    icon.textContent = '▧';
     const title = document.createElement('span');
     title.textContent = item.title;
     b.append(icon, title);
