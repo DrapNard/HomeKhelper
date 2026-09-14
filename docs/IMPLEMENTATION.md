@@ -21,6 +21,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   absent until explicitly enabled and the local ZFS tool is installed.
 - `power.ups` — optional NUT status snapshot provider with a fixed client command and an explicit
   UPS endpoint; it cannot issue UPS actions and has no polling loop.
+- `storage.raid` — Linux md RAID health inventory read from `/proc/mdstat` on demand; it never
+  assembles, creates, or mutates arrays.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
 - `containers.podman` — optional Linux Podman adapter through the same typed privileged helper.

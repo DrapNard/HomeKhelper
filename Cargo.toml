@@ -35,6 +35,7 @@ members = [
   "modules/network",
   "modules/zfs",
   "modules/ups",
+  "modules/raid",
   "modules/apple-container",
   "tools/homectl",
   "tools/corec",

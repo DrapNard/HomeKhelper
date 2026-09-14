@@ -19,6 +19,8 @@ use homekhelper_module_monitoring::MonitoringPlugin;
 use homekhelper_module_network::NetworkPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
 use homekhelper_module_podman::PodmanPlugin;
+#[cfg(target_os = "linux")]
+use homekhelper_module_raid::RaidPlugin;
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 #[cfg(target_os = "linux")]
 use homekhelper_module_storage::StoragePlugin;
@@ -536,6 +538,8 @@ async fn main() -> Result<()> {
     core.plugins.register(Arc::new(MonitoringPlugin)).await?;
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(NetworkPlugin)).await?;
+    #[cfg(target_os = "linux")]
+    core.plugins.register(Arc::new(RaidPlugin)).await?;
     #[cfg(target_os = "linux")]
     if config.zfs_runtime && ZfsPlugin::is_available() {
         core.plugins.register(Arc::new(ZfsPlugin)).await?;
