@@ -59,6 +59,22 @@ Example concept:
 @data
 ```
 
+## macOS layout
+
+APFS is the equivalent managed-workload filesystem on macOS. HomeKhelper
+should place its state, application data, and each managed application or
+container in separately declared APFS volumes where the administrator has
+granted it a managed APFS container. This keeps application data isolated and
+makes APFS snapshot-based backup or later migration practical without treating
+an entire user-data tree as one workload.
+
+APFS is not described as a Btrfs clone. HomeKhelper exposes only capabilities
+that its supported public macOS APIs can safely provide. At present this means
+safe local snapshot creation; generic APFS snapshot deletion and rollback are
+reported as unsupported until a reviewed implementation exists. A managed APFS
+volume must be created through a typed privileged operation and never by
+repartitioning, formatting, or mounting an arbitrary host disk.
+
 ## Unsupported filesystems
 
 An official Linux installation on ext4 or XFS is not considered a fully
@@ -85,6 +101,8 @@ The live `storage.core/list_filesystems` operation reports this distinction as
 `recommended`, `compatibility`, or `unsupported`. It never infers a disk's
 presence from SQLite.
 
-Creating a managed workload volume is a separate, privileged operation. It may
-only create a child subvolume inside an administrator-declared managed Btrfs
-root; it must never repartition, format, or mount an arbitrary host disk.
+Creating a managed workload volume is a separate, privileged operation. On
+Linux it may only create a child subvolume inside an administrator-declared
+managed Btrfs root; on macOS it may only create a managed APFS volume in an
+administrator-declared APFS container. It must never repartition, format, or
+mount an arbitrary host disk.

@@ -7,6 +7,13 @@ port.
 
 APFS is the required filesystem for HomeKhelper-managed system state.
 
+Managed workloads should use separately declared APFS volumes for state,
+application data, and each managed application/container. This provides the
+same isolation objective as Btrfs subvolumes on Linux, while respecting APFS's
+different model. HomeKhelper currently claims safe APFS snapshot creation only;
+it must report generic deletion and rollback as unsupported until public,
+reviewed APIs provide safe semantics.
+
 ## Platform backend
 
 The macOS implementation may use native frameworks and services such as:
