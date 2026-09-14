@@ -36,6 +36,7 @@ members = [
   "modules/monitoring",
   "modules/network",
   "modules/zfs",
+  "modules/lvm",
   "modules/ups",
   "modules/raid",
   "modules/devices",

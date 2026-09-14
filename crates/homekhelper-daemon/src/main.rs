@@ -18,6 +18,8 @@ use homekhelper_module_files::FilesPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_kvm::KvmPlugin;
 #[cfg(target_os = "linux")]
+use homekhelper_module_lvm::LvmPlugin;
+#[cfg(target_os = "linux")]
 use homekhelper_module_monitoring::MonitoringPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_network::NetworkPlugin;
@@ -583,6 +585,10 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     if config.zfs_runtime && ZfsPlugin::is_available() {
         core.plugins.register(Arc::new(ZfsPlugin)).await?;
+    }
+    #[cfg(target_os = "linux")]
+    if config.lvm_runtime && LvmPlugin::is_available() {
+        core.plugins.register(Arc::new(LvmPlugin)).await?;
     }
     #[cfg(target_os = "linux")]
     if let Some(target) = config.ups_target.as_deref()

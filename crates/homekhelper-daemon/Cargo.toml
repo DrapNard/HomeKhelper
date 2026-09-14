@@ -39,6 +39,7 @@ homekhelper-module-smart = { path = "../../modules/smart" }
 homekhelper-module-monitoring = { path = "../../modules/monitoring" }
 homekhelper-module-network = { path = "../../modules/network" }
 homekhelper-module-zfs = { path = "../../modules/zfs" }
+homekhelper-module-lvm = { path = "../../modules/lvm" }
 homekhelper-module-ups = { path = "../../modules/ups" }
 homekhelper-module-raid = { path = "../../modules/raid" }
 homekhelper-module-devices = { path = "../../modules/devices" }

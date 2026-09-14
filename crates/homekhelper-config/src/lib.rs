@@ -28,6 +28,8 @@ pub struct Config {
     /// ZFS management is an optional provider and requires both explicit enablement and the
     /// locally installed fixed-path ZFS tools.
     pub zfs_runtime: bool,
+    /// LVM discovery is optional and read-only. It requires a fixed local `lvs` binary.
+    pub lvm_runtime: bool,
     /// Explicit block-device paths queried by the optional, read-only SMART provider.
     pub smart_devices: Vec<PathBuf>,
     /// NUT endpoint identifier such as `ups@127.0.0.1`; without it the UPS plugin is absent.
@@ -88,6 +90,7 @@ impl Default for Config {
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
+            lvm_runtime: false,
             smart_devices: Vec::new(),
             ups_target: None,
             nodes_enabled: false,
@@ -147,6 +150,9 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_ZFS_RUNTIME") {
             config.zfs_runtime = parse_bool("HOMEKHELPER_ZFS_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_LVM_RUNTIME") {
+            config.lvm_runtime = parse_bool("HOMEKHELPER_LVM_RUNTIME", &enabled)?;
         }
         if let Ok(devices) = std::env::var("HOMEKHELPER_SMART_DEVICES") {
             config.smart_devices = parse_smart_devices(&devices)?;
@@ -402,6 +408,7 @@ mod tests {
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
+            lvm_runtime: false,
             smart_devices: Vec::new(),
             ups_target: None,
             nodes_enabled: false,
@@ -435,6 +442,7 @@ mod tests {
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
+            lvm_runtime: false,
             smart_devices: Vec::new(),
             ups_target: None,
             nodes_enabled: false,
