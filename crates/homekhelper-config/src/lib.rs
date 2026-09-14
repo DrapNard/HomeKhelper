@@ -28,6 +28,8 @@ pub struct Config {
     /// ZFS management is an optional provider and requires both explicit enablement and the
     /// locally installed fixed-path ZFS tools.
     pub zfs_runtime: bool,
+    /// NUT endpoint identifier such as `ups@127.0.0.1`; without it the UPS plugin is absent.
+    pub ups_target: Option<String>,
     /// Apple Container is a separately installed macOS runtime. It is never enabled implicitly.
     pub apple_container_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
@@ -76,6 +78,7 @@ impl Default for Config {
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
+            ups_target: None,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -130,6 +133,10 @@ impl Config {
         if let Ok(enabled) = std::env::var("HOMEKHELPER_ZFS_RUNTIME") {
             config.zfs_runtime = parse_bool("HOMEKHELPER_ZFS_RUNTIME", &enabled)?;
         }
+        if let Ok(target) = std::env::var("HOMEKHELPER_UPS_TARGET") {
+            validate_ups_target(&target)?;
+            config.ups_target = Some(target);
+        }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_APPLE_CONTAINER_RUNTIME") {
             config.apple_container_runtime =
                 parse_bool("HOMEKHELPER_APPLE_CONTAINER_RUNTIME", &enabled)?;
@@ -165,6 +172,19 @@ fn parse_trusted_proxy_ips(value: &str) -> Result<Vec<IpAddr>> {
         bail!("HOMEKHELPER_TRUSTED_PROXY_IPS cannot be empty")
     }
     Ok(addresses)
+}
+
+fn validate_ups_target(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 255
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'_' | b'-' | b'@' | b':' | b'[' | b']')
+        })
+    {
+        bail!("HOMEKHELPER_UPS_TARGET is not a portable NUT endpoint identifier")
+    }
+    Ok(())
 }
 
 fn webauthn_from_environment() -> Result<Option<WebauthnSettings>> {
@@ -319,6 +339,7 @@ mod tests {
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
+            ups_target: None,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -346,6 +367,7 @@ mod tests {
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
+            ups_target: None,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -393,6 +415,14 @@ mod tests {
         assert!(validate_security(&config).is_ok());
         assert!(!config.apple_container_runtime);
         assert!(!config.zfs_runtime);
+        assert!(config.ups_target.is_none());
+    }
+
+    #[test]
+    fn ups_target_is_a_single_safe_nut_endpoint() {
+        assert!(validate_ups_target("ups@127.0.0.1").is_ok());
+        assert!(validate_ups_target("ups;reboot").is_err());
+        assert!(validate_ups_target("ups name").is_err());
     }
 
     #[cfg(not(target_os = "macos"))]

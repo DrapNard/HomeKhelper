@@ -25,6 +25,8 @@ use homekhelper_module_storage::StoragePlugin;
 use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 #[cfg(target_os = "linux")]
+use homekhelper_module_ups::UpsPlugin;
+#[cfg(target_os = "linux")]
 use homekhelper_module_zfs::ZfsPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_plugin_api::Plugin;
@@ -537,6 +539,14 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     if config.zfs_runtime && ZfsPlugin::is_available() {
         core.plugins.register(Arc::new(ZfsPlugin)).await?;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(target) = config.ups_target.as_deref()
+        && UpsPlugin::is_available()
+    {
+        core.plugins
+            .register(Arc::new(UpsPlugin::new(target)?))
+            .await?;
     }
     let shares: Arc<SharesPlugin> = match config.privileged_socket.as_ref() {
         Some(socket) => Arc::new(SharesPlugin::with_applier(

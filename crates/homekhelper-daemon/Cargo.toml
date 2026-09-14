@@ -37,6 +37,7 @@ homekhelper-module-storage = { path = "../../modules/storage" }
 homekhelper-module-monitoring = { path = "../../modules/monitoring" }
 homekhelper-module-network = { path = "../../modules/network" }
 homekhelper-module-zfs = { path = "../../modules/zfs" }
+homekhelper-module-ups = { path = "../../modules/ups" }
 homekhelper-module-apple-container = { path = "../../modules/apple-container" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }
