@@ -28,8 +28,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   UPS endpoint; it cannot issue UPS actions and has no polling loop.
 - `storage.raid` — Linux md RAID health inventory read from `/proc/mdstat` on demand; it never
   assembles, creates, or mutates arrays.
-- `devices.core` — Linux USB inventory read from sysfs only when requested; device mutation and
-  hotplug handling remain separate privileged features.
+- `devices.core` — Linux USB and PCI/PCIe inventory read from sysfs only when requested; device
+  mutation, driver binding, and hotplug handling remain separate privileged features.
 - `nodes.core` — optional persisted mesh/master-slave membership model with public node identities,
   revocation, and peer-signed short-lived HTTPS endpoint advertisements. Endpoint selection prefers
   the lowest advertised latency among valid peers, but remains only a routing hint: it does not

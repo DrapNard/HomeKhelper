@@ -14,6 +14,16 @@ pub struct UsbDevice {
     pub product: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PciDevice {
+    /// Linux PCI domain:bus:device.function identifier, never a user supplied path.
+    pub address: String,
+    pub vendor_id: String,
+    pub device_id: String,
+    pub class: String,
+    pub driver: Option<String>,
+}
+
 pub struct DevicesPlugin;
 
 fn portable_identifier(value: &str) -> bool {
@@ -30,6 +40,30 @@ fn hexadecimal_id(value: &str) -> Result<String> {
         bail!("USB identifier is not four hexadecimal digits")
     }
     Ok(value.to_ascii_lowercase())
+}
+
+fn pci_hexadecimal_id(value: &str, digits: usize, label: &str) -> Result<String> {
+    let value = value.trim().strip_prefix("0x").unwrap_or(value.trim());
+    if value.len() != digits || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("PCI {label} is not {digits} hexadecimal digits")
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn pci_address(value: &str) -> Result<&str> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 12
+        || !bytes[0..4].iter().all(u8::is_ascii_hexdigit)
+        || bytes[4] != b':'
+        || !bytes[5..7].iter().all(u8::is_ascii_hexdigit)
+        || bytes[7] != b':'
+        || !bytes[8..10].iter().all(u8::is_ascii_hexdigit)
+        || bytes[10] != b'.'
+        || !bytes[11].is_ascii_hexdigit()
+    {
+        bail!("PCI address is invalid")
+    }
+    Ok(value)
 }
 
 fn display_value(value: Result<String, std::io::Error>) -> Option<String> {
@@ -69,6 +103,50 @@ fn inventory() -> Result<Vec<UsbDevice>> {
     Ok(devices)
 }
 
+#[cfg(target_os = "linux")]
+fn pci_inventory_at(root: &std::path::Path) -> Result<Vec<PciDevice>> {
+    let mut devices = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let address = entry.file_name().to_string_lossy().into_owned();
+        if pci_address(&address).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(vendor) = std::fs::read_to_string(path.join("vendor")) else {
+            continue;
+        };
+        let Ok(device) = std::fs::read_to_string(path.join("device")) else {
+            continue;
+        };
+        let Ok(class) = std::fs::read_to_string(path.join("class")) else {
+            continue;
+        };
+        let driver = std::fs::read_link(path.join("driver"))
+            .ok()
+            .and_then(|driver| {
+                driver
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .filter(|driver| portable_identifier(driver));
+        devices.push(PciDevice {
+            address,
+            vendor_id: pci_hexadecimal_id(&vendor, 4, "vendor identifier")?,
+            device_id: pci_hexadecimal_id(&device, 4, "device identifier")?,
+            class: pci_hexadecimal_id(&class, 6, "class")?,
+            driver,
+        });
+    }
+    devices.sort_by(|left, right| left.address.cmp(&right.address));
+    Ok(devices)
+}
+
+#[cfg(target_os = "linux")]
+fn pci_inventory() -> Result<Vec<PciDevice>> {
+    pci_inventory_at(std::path::Path::new("/sys/bus/pci/devices"))
+}
+
 #[async_trait]
 impl Plugin for DevicesPlugin {
     fn metadata(&self) -> PluginMetadata {
@@ -91,19 +169,30 @@ impl Plugin for DevicesPlugin {
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![PluginOperation {
-            id: "list_usb".into(),
-            title: "List USB devices".into(),
-            description:
-                "Read the live Linux USB inventory on demand without changing device state.".into(),
-            kind: OperationKind::Query,
-            capability: "devices.view".into(),
-            input_example: serde_json::json!({}),
-        }]
+        vec![
+            PluginOperation {
+                id: "list_usb".into(),
+                title: "List USB devices".into(),
+                description: "Read the live Linux USB inventory on demand without changing device state.".into(),
+                kind: OperationKind::Query,
+                capability: "devices.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "list_pci".into(),
+                title: "List PCI devices".into(),
+                description: "Read the live Linux PCI/PCIe inventory on demand without binding drivers or changing device state.".into(),
+                kind: OperationKind::Query,
+                capability: "devices.view".into(),
+                input_example: serde_json::json!({}),
+            },
+        ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
-        if operation == "list_usb" && (input.is_null() || input == &serde_json::json!({})) {
+        if matches!(operation, "list_usb" | "list_pci")
+            && (input.is_null() || input == &serde_json::json!({}))
+        {
             Ok("plugin:devices.core".into())
         } else {
             bail!("unknown devices operation or invalid input")
@@ -114,7 +203,11 @@ impl Plugin for DevicesPlugin {
         self.operation_resource(operation, &input)?;
         #[cfg(target_os = "linux")]
         {
-            Ok(serde_json::to_value(inventory()?)?)
+            match operation {
+                "list_usb" => Ok(serde_json::to_value(inventory()?)?),
+                "list_pci" => Ok(serde_json::to_value(pci_inventory()?)?),
+                _ => unreachable!("operation resource validation accepts only known operations"),
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -139,5 +232,37 @@ mod tests {
             super::display_value(Err(std::io::Error::other("missing"))),
             None
         );
+    }
+
+    #[test]
+    fn pci_identifiers_and_addresses_are_strict() {
+        assert_eq!(super::pci_address("0000:0a:1f.0").unwrap(), "0000:0a:1f.0");
+        assert!(super::pci_address("../../etc").is_err());
+        assert_eq!(
+            super::pci_hexadecimal_id("0x8086\n", 4, "vendor").unwrap(),
+            "8086"
+        );
+        assert!(super::pci_hexadecimal_id("0x123", 4, "vendor").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pci_inventory_parses_only_valid_sysfs_entries() {
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-pci-{nonce}"));
+        let device = root.join("0000:00:1f.0");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("vendor"), "0x8086\n").unwrap();
+        fs::write(device.join("device"), "0x1234\n").unwrap();
+        fs::write(device.join("class"), "0x010601\n").unwrap();
+        assert_eq!(super::pci_inventory_at(&root).unwrap()[0].class, "010601");
+        fs::remove_dir_all(root).unwrap();
     }
 }
