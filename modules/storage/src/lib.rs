@@ -69,6 +69,7 @@ impl Plugin for StoragePlugin {
             id: "storage.core".into(),
             name: "Storage".into(),
             version: env!("CARGO_PKG_VERSION").into(),
+            plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
             tier: PluginTier::CompileTime,
             platforms: vec!["linux".into()],
         }

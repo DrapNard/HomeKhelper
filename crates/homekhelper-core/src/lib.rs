@@ -803,6 +803,7 @@ mod tests {
                 id: self.id.clone(),
                 name: "Test plugin".into(),
                 version: "1".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
                 tier: homekhelper_plugin_api::PluginTier::CompileTime,
                 platforms: vec!["test".into()],
             }

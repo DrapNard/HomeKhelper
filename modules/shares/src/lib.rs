@@ -333,6 +333,7 @@ impl Plugin for SharesPlugin {
             id: "shares.core".into(),
             name: "Shares".into(),
             version: env!("CARGO_PKG_VERSION").into(),
+            plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
             tier: PluginTier::CompileTime,
             platforms: vec!["linux".into(), "macos".into()],
         }

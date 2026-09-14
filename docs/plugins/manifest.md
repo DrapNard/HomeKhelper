@@ -77,6 +77,10 @@ support API version `1` only and reject a future API version before loading any 
 Older version-one manifests that omitted it decode as API version `1`; newly produced manifests
 always include it.
 
+The `/api/v1/plugins` response reports the same `plugin_api_version` for built-in modules,
+trusted native plugins, and WASM plugins. This makes host compatibility explicit without
+conflating it with the plugin package's semantic `version`.
+
 For `native`, `export`, `capabilities`, `fuel`, and `max_memory_bytes` are forbidden. Native
 payloads additionally require the stable HomeKhelper C ABI descriptor and must match the signed
 manifest's id, name, and version. For `wasm`, `export` is required; only the explicit

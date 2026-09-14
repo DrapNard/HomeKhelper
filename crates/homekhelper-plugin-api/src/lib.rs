@@ -8,6 +8,10 @@ use std::sync::Arc;
 
 /// The version of the stable C ABI used by trusted native plugins.
 pub const NATIVE_PLUGIN_ABI_V1: u32 = 1;
+/// Stable generic plugin host-operation API. This is deliberately distinct from package releases,
+/// generation format, and the native C ABI: clients can identify host compatibility without
+/// guessing from a plugin's semantic package version.
+pub const PLUGIN_API_VERSION: u32 = 1;
 pub const NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL: &str = "homekhelper_plugin_descriptor_v1";
 const MAX_NATIVE_ABI_STRING_BYTES: usize = 1024;
 
@@ -147,6 +151,7 @@ pub struct PluginMetadata {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub plugin_api_version: u32,
     pub tier: PluginTier,
     pub platforms: Vec<String>,
 }
@@ -333,5 +338,20 @@ mod tests {
         descriptor.lifecycle.stop = None;
         // SAFETY: the local descriptor remains valid for this call.
         assert!(unsafe { validate_native_plugin_descriptor_v1(&descriptor) }.is_err());
+    }
+
+    #[test]
+    fn metadata_exposes_package_and_host_api_versions_separately() {
+        let metadata = PluginMetadata {
+            id: "example.plugin".into(),
+            name: "Example".into(),
+            version: "2.4.1".into(),
+            plugin_api_version: PLUGIN_API_VERSION,
+            tier: PluginTier::CompileTime,
+            platforms: vec!["linux".into()],
+        };
+        let value = serde_json::to_value(metadata).unwrap();
+        assert_eq!(value["version"], "2.4.1");
+        assert_eq!(value["plugin_api_version"], PLUGIN_API_VERSION);
     }
 }

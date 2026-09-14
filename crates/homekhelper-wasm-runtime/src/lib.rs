@@ -112,6 +112,7 @@ impl WasmPlugin {
                 id,
                 name,
                 version,
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
                 tier: PluginTier::Wasm,
                 platforms: vec!["linux".into(), "macos".into()],
             },

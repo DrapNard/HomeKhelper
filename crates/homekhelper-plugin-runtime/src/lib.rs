@@ -127,6 +127,7 @@ impl Plugin for LoadedNativePlugin {
             id: self.descriptor.id.clone(),
             name: self.descriptor.name.clone(),
             version: self.descriptor.version.clone(),
+            plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
             tier: PluginTier::Native,
             platforms: vec![std::env::consts::OS.into()],
         }
