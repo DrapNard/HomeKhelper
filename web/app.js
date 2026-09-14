@@ -9,6 +9,7 @@ let installedApps = [];
 let commandSelection = 0;
 let fileBrowserPath = '';
 let currentSubject = null;
+let latestDashboard = null;
 const key = 'homekhelper.bootstrap.layout';
 const prefs = JSON.parse(localStorage.getItem(key) || '{}');
 const csrfKey = 'homekhelper.csrf';
@@ -17,6 +18,7 @@ let preferenceSaveTimer;
 let passkeysConfigured = false;
 prefs.nav ??= Object.fromEntries(navDefaults.map(([id]) => [id, true]));
 prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesystem'];
+prefs.widgetVisibility ??= Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
 prefs.theme ??= 'light';
 let activeView = 'home';
 function save() {
@@ -33,6 +35,8 @@ async function loadPreferences() {
   const stored = await json('/api/v1/ui/preferences');
   prefs.nav = stored.nav;
   prefs.widgetOrder = stored.widget_order;
+  prefs.widgetVisibility =
+    stored.widget_visibility ?? Object.fromEntries(stored.widget_order.map((id) => [id, true]));
   prefs.theme = stored.theme;
   localStorage.setItem(key, JSON.stringify(prefs));
   preferencesLoaded = true;
@@ -46,6 +50,7 @@ async function persistPreferences() {
     body: JSON.stringify({
       nav: prefs.nav,
       widget_order: prefs.widgetOrder,
+      widget_visibility: prefs.widgetVisibility,
       theme: prefs.theme,
     }),
   });
@@ -103,6 +108,39 @@ function renderSettings() {
     };
     root.append(row);
   }
+  const widgetsHeading = document.createElement('h3');
+  widgetsHeading.className = 'customize-heading';
+  widgetsHeading.textContent = 'Dashboard widgets';
+  root.append(widgetsHeading);
+  const widgetLabels = {
+    platform: 'Platform',
+    plugins: 'Plugins',
+    performance: 'Core budget',
+    security: 'Security',
+    filesystem: 'SnapshotFS',
+  };
+  for (const id of prefs.widgetOrder) {
+    const row = document.createElement('label');
+    row.className = 'setting-row';
+    const label = document.createElement('span');
+    label.textContent = widgetLabels[id];
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = prefs.widgetVisibility[id] !== false;
+    input.onchange = () => {
+      prefs.widgetVisibility[id] = input.checked;
+      save();
+      if (latestDashboard) {
+        renderWidgets(
+          latestDashboard.health,
+          latestDashboard.plugins,
+          latestDashboard.performance,
+        );
+      }
+    };
+    row.append(label, input);
+    root.append(row);
+  }
 }
 async function json(url, options = {}) {
   const headers = new Headers(options.headers || {});
@@ -131,6 +169,7 @@ async function refresh() {
     ]);
     pluginUi = ui;
     installedApps = apps.filter((app) => app.enabled);
+    latestDashboard = { health, plugins, performance };
     document.querySelector('#server-status').textContent = 'Server online';
     document.querySelector('#server-meta').textContent =
       `${health.platform.os} · ${health.platform.architecture} · ${plugins.length} plugin${plugins.length === 1 ? '' : 's'}`;
@@ -233,7 +272,14 @@ function renderWidgets(health, plugins, performance) {
   };
   const root = document.querySelector('#widgets');
   root.innerHTML = '';
-  for (const id of prefs.widgetOrder) {
+  const visibleWidgets = prefs.widgetOrder.filter((id) => prefs.widgetVisibility[id] !== false);
+  if (!visibleWidgets.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-app';
+    empty.textContent = 'No dashboard widgets selected. Use Customize to show one.';
+    root.append(empty);
+  }
+  for (const id of visibleWidgets) {
     const [label, value, detail] = data[id];
     const el = document.createElement('article');
     el.className = 'widget';

@@ -532,6 +532,11 @@ dialog form {
   gap: 7px;
   margin: 20px 0;
 }
+.customize-heading {
+  margin: 20px 0 2px;
+  font-size: 13px;
+  color: var(--muted);
+}
 .settings-tabs {
   display: flex;
   gap: 6px;

@@ -305,7 +305,22 @@ struct OidcProviderSummary {
 struct UiPreferences {
     nav: BTreeMap<String, bool>,
     widget_order: Vec<String>,
+    #[serde(default = "default_widget_visibility")]
+    widget_visibility: BTreeMap<String, bool>,
     theme: String,
+}
+
+fn default_widget_visibility() -> BTreeMap<String, bool> {
+    [
+        "platform",
+        "plugins",
+        "performance",
+        "security",
+        "filesystem",
+    ]
+    .into_iter()
+    .map(|widget| (widget.into(), true))
+    .collect()
 }
 
 impl Default for UiPreferences {
@@ -323,6 +338,7 @@ impl Default for UiPreferences {
                 "security".into(),
                 "filesystem".into(),
             ],
+            widget_visibility: default_widget_visibility(),
             theme: "light".into(),
         }
     }
@@ -686,6 +702,13 @@ fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static s
             != expected_widgets.len()
     {
         return Err("widget preferences are invalid");
+    }
+    if preferences.widget_visibility.len() != expected_widgets.len()
+        || expected_widgets
+            .iter()
+            .any(|widget| !preferences.widget_visibility.contains_key(*widget))
+    {
+        return Err("widget visibility preferences are invalid");
     }
     if !matches!(preferences.theme.as_str(), "light" | "dark") {
         return Err("theme preference is invalid");
@@ -2225,6 +2248,23 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use ed25519_dalek::SigningKey;
     use homekhelper_oidc::ReqwestOidcHttpClient;
+
+    #[test]
+    fn legacy_ui_preferences_default_all_widget_visibility_to_visible() {
+        let preferences: UiPreferences = serde_json::from_value(serde_json::json!({
+            "nav": {"home": true, "files": true, "apps": true},
+            "widget_order": ["platform", "plugins", "performance", "security", "filesystem"],
+            "theme": "light"
+        }))
+        .unwrap();
+        assert!(validate_ui_preferences(&preferences).is_ok());
+        assert!(
+            preferences
+                .widget_visibility
+                .values()
+                .all(|visible| *visible)
+        );
+    }
     use homekhelper_secrets::{SecretBackendKind, SecretStore};
     use homekhelper_state::StateStore;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::JwkSet};
