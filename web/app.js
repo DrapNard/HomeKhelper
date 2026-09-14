@@ -323,13 +323,15 @@ document.querySelector('[data-action="theme"]').onclick = () => {
   toast(`${prefs.theme[0].toUpperCase() + prefs.theme.slice(1)} theme enabled`);
 };
 function commandEntries() {
-  const entries = navDefaults.map(([id, icon, label]) => ({
-    kind: 'Page',
-    icon,
-    label,
-    detail: 'HomeKhelper workspace',
-    open: () => selectView(id, label),
-  }));
+  const entries = navDefaults
+    .filter(([id]) => prefs.nav[id])
+    .map(([id, icon, label]) => ({
+      kind: 'Page',
+      icon,
+      label,
+      detail: 'HomeKhelper workspace',
+      open: () => selectView(id, label),
+    }));
   for (const app of installedApps) {
     entries.push({
       kind: 'App',
