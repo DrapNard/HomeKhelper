@@ -293,7 +293,15 @@ def main() -> int:
                 raise RuntimeError("new user did not receive default server-side UI preferences")
             saved_preferences = {
                 "nav": {"home": True, "files": False, "apps": True},
+                "nav_order": ["apps", "home", "files"],
                 "widget_order": ["security", "platform", "plugins", "performance", "filesystem"],
+                "widget_visibility": {
+                    "platform": True,
+                    "plugins": False,
+                    "performance": True,
+                    "security": True,
+                    "filesystem": False,
+                },
                 "theme": "dark",
             }
             expect_status(
