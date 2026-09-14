@@ -50,10 +50,15 @@ jobs:
           -p homekhelper-plugin-api
           -p homekhelper-sdk
           -p homekhelper-state
+          -p homekhelper-platform
+          -p homekhelper-wasm-runtime
           -p homekhelper-module-apps
+          -p homekhelper-module-audit
           -p homekhelper-module-backup
           -p homekhelper-module-files
           -p homekhelper-module-nodes
+          -p homekhelper-module-notifications
+          -p homekhelper-module-system
           -p homekhelper-module-sync
 
   web:
