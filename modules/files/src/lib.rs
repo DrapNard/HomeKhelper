@@ -134,6 +134,14 @@ impl Plugin for FilesPlugin {
                 input_example: serde_json::json!({"path":"documents"}),
             },
             PluginOperation {
+                id: "rename".into(),
+                title: "Rename or move".into(),
+                description: "Rename or move a managed file or directory without overwriting an existing destination.".into(),
+                kind: OperationKind::Command,
+                capability: "files.write".into(),
+                input_example: serde_json::json!({"path":"notes/hello.txt","destination":"notes/welcome.txt"}),
+            },
+            PluginOperation {
                 id: "remove".into(),
                 title: "Remove".into(),
                 description: "Remove a file or empty directory.".into(),
@@ -186,6 +194,19 @@ impl Plugin for FilesPlugin {
             "mkdir" => {
                 fs::create_dir_all(self.path(rel, true)?)?;
                 Ok(serde_json::json!({"created":rel}))
+            }
+            "rename" => {
+                let destination = input
+                    .get("destination")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow!("destination required"))?;
+                let source = self.path(rel, false)?;
+                let target = self.path(destination, true)?;
+                if target.exists() {
+                    return Err(anyhow!("destination already exists"));
+                }
+                fs::rename(source, target)?;
+                Ok(serde_json::json!({"renamed":rel,"destination":destination}))
             }
             "remove" => {
                 let p = self.path(rel, false)?;
@@ -289,5 +310,46 @@ mod tests {
         );
         assert!(FilesPlugin::resource_path("../outside").is_err());
         assert!(FilesPlugin::resource_path("/etc/passwd").is_err());
+    }
+
+    #[tokio::test]
+    async fn rename_stays_managed_and_never_overwrites_an_existing_file() {
+        let (plugin, root) = plugin();
+        plugin
+            .invoke(
+                "write_text",
+                serde_json::json!({"path":"notes/first.txt","content":"first"}),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "rename",
+                serde_json::json!({"path":"notes/first.txt","destination":"notes/second.txt"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plugin
+                .invoke("read_text", serde_json::json!({"path":"notes/second.txt"}))
+                .await
+                .unwrap()["content"],
+            "first"
+        );
+        plugin
+            .invoke(
+                "write_text",
+                serde_json::json!({"path":"notes/existing.txt","content":"existing"}),
+            )
+            .await
+            .unwrap();
+        assert!(plugin
+            .invoke(
+                "rename",
+                serde_json::json!({"path":"notes/second.txt","destination":"notes/existing.txt"}),
+            )
+            .await
+            .is_err());
+        let _ = fs::remove_dir_all(root);
     }
 }

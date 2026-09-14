@@ -253,6 +253,23 @@
         <button id="account-logout" class="soft-button" type="button">Sign out</button>
       </div>
     </dialog>
+    <dialog id="rename-file-dialog">
+      <form id="rename-file-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Managed files</div>
+            <h2>Rename item</h2>
+          </div>
+          <button class="icon-button" type="button" data-action="close-rename-file">×</button>
+        </div>
+        <p id="rename-file-error" class="login-error" hidden></p>
+        <label class="field-label">New name<input id="rename-file-name" name="name" maxlength="255" required /></label>
+        <div class="dialog-actions">
+          <button class="link-button" type="button" data-action="close-rename-file">Cancel</button>
+          <button class="soft-button" type="submit">Rename</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="create-user-dialog">
       <form id="create-user-form">
         <div class="dialog-head">

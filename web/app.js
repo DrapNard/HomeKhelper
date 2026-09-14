@@ -1430,6 +1430,44 @@ function fileCreationForm(root, kind) {
   return form;
 }
 
+function openFileRenameDialog(root, path, name) {
+  const dialog = document.querySelector('#rename-file-dialog');
+  dialog.renameRoot = root;
+  dialog.dataset.path = path;
+  document.querySelector('#rename-file-error').hidden = true;
+  document.querySelector('#rename-file-name').value = name;
+  dialog.showModal();
+  document.querySelector('#rename-file-name').focus();
+}
+
+document.querySelectorAll('[data-action="close-rename-file"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#rename-file-dialog').close();
+});
+
+document.querySelector('#rename-file-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const dialog = document.querySelector('#rename-file-dialog');
+  const error = document.querySelector('#rename-file-error');
+  const name = document.querySelector('#rename-file-name').value.trim();
+  error.hidden = true;
+  if (!name || name.includes('/') || name === '.' || name === '..') {
+    error.textContent = 'Choose a single safe file or folder name.';
+    error.hidden = false;
+    return;
+  }
+  const source = dialog.dataset.path;
+  const parent = source.split('/').slice(0, -1).join('/');
+  try {
+    await fileOperation('rename', { path: source, destination: filePath(parent, name) });
+    dialog.close();
+    toast('Item renamed');
+    await renderFileBrowser(dialog.renameRoot);
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'Could not rename this item.');
+    error.hidden = false;
+  }
+};
+
 async function renderFileEditor(root, path, name) {
   const editor = root.querySelector('#file-editor');
   editor.replaceChildren();
@@ -1452,13 +1490,18 @@ async function renderFileEditor(root, path, name) {
   save.type = 'button';
   save.className = 'soft-button';
   save.textContent = 'Save changes';
+  const rename = document.createElement('button');
+  rename.type = 'button';
+  rename.className = 'link-button';
+  rename.textContent = 'Rename';
+  rename.onclick = () => openFileRenameDialog(root, path, name);
   const remove = document.createElement('button');
   remove.type = 'button';
   remove.className = 'link-button danger-button';
   remove.textContent = 'Delete file';
   const status = document.createElement('span');
   status.className = 'hint';
-  actions.append(status, remove, save);
+  actions.append(status, rename, remove, save);
   editor.append(heading, content, actions);
   try {
     const result = await fileOperation('read_text', { path });
