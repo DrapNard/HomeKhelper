@@ -98,6 +98,11 @@ layer: disabling it must add no persistent network control plane or background w
     and be authorized for the requested resource. It must fail over rather than silently proxy
     arbitrary traffic through a distant node
 
+The initial `nodes.core` implementation stores public identities and validates peer-signed,
+short-lived HTTPS endpoint advertisements locally. It can select the lowest advertised latency
+from a non-revoked peer, but does not yet perform enrollment, peer health measurement, transport
+configuration, policy replication, or remote forwarding.
+
 ### Mesh mode
 
 -   no master and no slave nodes

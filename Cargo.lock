@@ -1077,12 +1077,14 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "ed25519-dalek",
  "homekhelper-events",
  "homekhelper-plugin-api",
  "homekhelper-state",
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

@@ -28,8 +28,10 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   assembles, creates, or mutates arrays.
 - `devices.core` — Linux USB inventory read from sysfs only when requested; device mutation and
   hotplug handling remain separate privileged features.
-- `nodes.core` — optional persisted mesh/master-slave membership model with public node identities
-  and revocation. It does not establish a network until a future transport provider is installed.
+- `nodes.core` — optional persisted mesh/master-slave membership model with public node identities,
+  revocation, and peer-signed short-lived HTTPS endpoint advertisements. Endpoint selection prefers
+  the lowest advertised latency among valid peers, but remains only a routing hint: it does not
+  establish a network or grant resource access until a transport provider is installed.
 - `network.wireguard` — optional Linux, secret-free WireGuard status provider. It reads only
   interface names and peer handshake times; future typed privileged operations own configuration.
 - `network.openvpn` — optional local OpenVPN management-socket status provider. It is activated
