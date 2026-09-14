@@ -4,7 +4,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 
 ## Official starter modules
 
-- `system.core` — platform/system integration surface.
+- `system.core` — platform/system integration surface with read-only generic platform and hostname
+  queries; capability discovery prevents unsupported platform actions from being advertised.
 - `apps.core` — application model foundation.
 - `shares.core` — SMB/NFS/WebDAV-neutral share model foundation.
 - `notifications.core` — bounded in-memory notification stream with generic, centrally
