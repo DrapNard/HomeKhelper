@@ -54,6 +54,7 @@ HomeKhelper API
    ├── Secret Store
    ├── State Store
    ├── SnapshotFS
+   ├── Reverse-proxy provider (optional)
    └── Platform API
             │
             ├── Linux backend
