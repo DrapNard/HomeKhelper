@@ -66,3 +66,25 @@ supported HomeKhelper system.
 
 The installer should offer clear migration/reinstallation guidance
 instead of silently disabling core safety guarantees.
+
+## Workload volumes and compatibility filesystems
+
+HomeKhelper distinguishes the filesystem that holds its managed state from data
+volumes that it can access.
+
+- **Btrfs (Linux) / APFS (macOS):** recommended managed-workload volumes. A
+  managed application or container receives its own isolated subvolume/volume
+  where the platform supports it. This is what makes snapshot, backup and a
+  future migration-to-another-disk workflow safe and efficient.
+- **ext4 and NTFS:** writable compatibility volumes. They can hold files,
+  imports, exports, and ordinary shares, but HomeKhelper must show that they do
+  not offer the managed subvolume or SnapshotFS guarantees. They are therefore
+  not recommended for application/container state.
+
+The live `storage.core/list_filesystems` operation reports this distinction as
+`recommended`, `compatibility`, or `unsupported`. It never infers a disk's
+presence from SQLite.
+
+Creating a managed workload volume is a separate, privileged operation. It may
+only create a child subvolume inside an administrator-declared managed Btrfs
+root; it must never repartition, format, or mount an arbitrary host disk.
