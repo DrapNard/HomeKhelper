@@ -7,6 +7,7 @@ let pluginUi = [];
 let serverGroups = [];
 let installedApps = [];
 let commandSelection = 0;
+let fileBrowserPath = '';
 const key = 'homekhelper.bootstrap.layout';
 const prefs = JSON.parse(localStorage.getItem(key) || '{}');
 const csrfKey = 'homekhelper.csrf';
@@ -913,7 +914,7 @@ function selectView(id, label) {
   if (id === 'files') {
     dashboard.hidden = true;
     page.hidden = false;
-    hkPluginConsole('files.core', page).catch((error) => renderPluginError(page, error));
+    renderFileBrowser(page).catch((error) => renderPluginError(page, error));
     return;
   }
   dashboard.hidden = false;
@@ -1224,6 +1225,223 @@ function renderPluginError(target, error) {
   message.className = 'login-error';
   message.textContent = errorMessage(error, 'The plugin page could not be loaded.');
   target.append(message);
+}
+
+async function fileOperation(operation, input) {
+  return json(`/api/v1/plugins/files.core/operations/${operation}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+}
+
+function filePath(parent, name) {
+  return parent ? `${parent}/${name}` : name;
+}
+
+function fileBreadcrumb(root, path) {
+  const nav = document.createElement('nav');
+  nav.className = 'file-breadcrumb';
+  const home = document.createElement('button');
+  home.type = 'button';
+  home.textContent = 'Managed files';
+  home.onclick = () => {
+    fileBrowserPath = '';
+    renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+  };
+  nav.append(home);
+  let accumulated = '';
+  for (const part of path.split('/').filter(Boolean)) {
+    accumulated = filePath(accumulated, part);
+    const separator = document.createElement('span');
+    separator.textContent = '/';
+    const crumb = document.createElement('button');
+    crumb.type = 'button';
+    crumb.textContent = part;
+    const destination = accumulated;
+    crumb.onclick = () => {
+      fileBrowserPath = destination;
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    };
+    nav.append(separator, crumb);
+  }
+  return nav;
+}
+
+function fileCreationForm(root, kind) {
+  const form = document.createElement('form');
+  form.className = 'file-create-form';
+  const input = document.createElement('input');
+  input.required = true;
+  input.autofocus = true;
+  input.maxLength = 255;
+  input.placeholder = kind === 'folder' ? 'Folder name' : 'File name, e.g. notes.txt';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link-button';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => form.remove();
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'soft-button';
+  submit.textContent = kind === 'folder' ? 'Create folder' : 'Create file';
+  form.append(input, cancel, submit);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const name = input.value.trim();
+    if (!name || name.includes('/') || name === '.' || name === '..') {
+      toast('Choose a single safe file or folder name.');
+      return;
+    }
+    submit.disabled = true;
+    try {
+      const path = filePath(fileBrowserPath, name);
+      if (kind === 'folder') await fileOperation('mkdir', { path });
+      else await fileOperation('write_text', { path, content: '' });
+      toast(kind === 'folder' ? 'Folder created' : 'Empty text file created');
+      await renderFileBrowser(root);
+    } catch (error) {
+      toast(errorMessage(error, 'Could not create this item.'));
+      submit.disabled = false;
+    }
+  };
+  return form;
+}
+
+async function renderFileEditor(root, path, name) {
+  const editor = root.querySelector('#file-editor');
+  editor.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = name;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'link-button';
+  close.textContent = 'Close editor';
+  close.onclick = () => editor.replaceChildren();
+  heading.append(title, close);
+  const content = document.createElement('textarea');
+  content.className = 'file-editor-content';
+  content.spellcheck = false;
+  const actions = document.createElement('div');
+  actions.className = 'file-editor-actions';
+  const save = document.createElement('button');
+  save.type = 'button';
+  save.className = 'soft-button';
+  save.textContent = 'Save changes';
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'link-button danger-button';
+  remove.textContent = 'Delete file';
+  const status = document.createElement('span');
+  status.className = 'hint';
+  actions.append(status, remove, save);
+  editor.append(heading, content, actions);
+  try {
+    const result = await fileOperation('read_text', { path });
+    content.value = result.content;
+    status.textContent = 'Loaded from the managed data root';
+  } catch (error) {
+    content.disabled = true;
+    save.disabled = true;
+    status.textContent = errorMessage(error, 'This file cannot be opened as UTF-8 text.');
+  }
+  save.onclick = async () => {
+    save.disabled = true;
+    try {
+      const result = await fileOperation('write_text', { path, content: content.value });
+      status.textContent = `${result.bytes} bytes saved`;
+      toast('File saved');
+    } catch (error) {
+      status.textContent = errorMessage(error, 'Could not save this file.');
+    } finally {
+      save.disabled = false;
+    }
+  };
+  remove.onclick = async () => {
+    if (!window.confirm(`Delete ${name}? This cannot be undone.`)) return;
+    remove.disabled = true;
+    try {
+      await fileOperation('remove', { path });
+      toast('File deleted');
+      await renderFileBrowser(root);
+    } catch (error) {
+      status.textContent = errorMessage(error, 'Could not delete this file.');
+      remove.disabled = false;
+    }
+  };
+}
+
+async function renderFileBrowser(root) {
+  root.replaceChildren();
+  const shell = document.createElement('div');
+  shell.className = 'file-browser';
+  const heading = document.createElement('div');
+  heading.className = 'file-browser-heading';
+  const title = document.createElement('div');
+  const eyebrow = document.createElement('div');
+  eyebrow.className = 'eyebrow';
+  eyebrow.textContent = 'Managed data';
+  const h2 = document.createElement('h2');
+  h2.textContent = 'Files';
+  title.append(eyebrow, h2);
+  const actions = document.createElement('div');
+  actions.className = 'file-browser-actions';
+  const folder = document.createElement('button');
+  folder.type = 'button';
+  folder.className = 'link-button';
+  folder.textContent = '+ Folder';
+  folder.onclick = () => actions.after(fileCreationForm(root, 'folder'));
+  const file = document.createElement('button');
+  file.type = 'button';
+  file.className = 'soft-button';
+  file.textContent = '+ Text file';
+  file.onclick = () => actions.after(fileCreationForm(root, 'file'));
+  actions.append(folder, file);
+  heading.append(title, actions);
+  shell.append(heading, fileBreadcrumb(root, fileBrowserPath));
+  const list = document.createElement('section');
+  list.className = 'file-list';
+  const entries = await fileOperation('list', { path: fileBrowserPath });
+  entries.sort((left, right) => {
+    if (left.directory !== right.directory) return left.directory ? -1 : 1;
+    return left.name.localeCompare(right.name);
+  });
+  if (!entries.length) {
+    const empty = document.createElement('p');
+    empty.className = 'file-empty';
+    empty.textContent = 'This folder is empty.';
+    list.append(empty);
+  }
+  for (const entry of entries) {
+    const path = filePath(fileBrowserPath, entry.name);
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'file-row';
+    const icon = document.createElement('span');
+    icon.className = 'file-row-icon';
+    icon.textContent = entry.directory ? '▣' : '≡';
+    const label = document.createElement('span');
+    label.textContent = entry.name;
+    const detail = document.createElement('small');
+    detail.textContent = entry.directory ? 'Folder' : `${entry.bytes} bytes`;
+    row.append(icon, label, detail);
+    row.onclick = () => {
+      if (entry.directory) {
+        fileBrowserPath = path;
+        renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+      } else {
+        renderFileEditor(root, path, entry.name).catch((error) => renderPluginError(root, error));
+      }
+    };
+    list.append(row);
+  }
+  const editor = document.createElement('section');
+  editor.id = 'file-editor';
+  editor.className = 'file-editor';
+  shell.append(list, editor);
+  root.append(shell);
 }
 
 function escapeHtml(value) {
