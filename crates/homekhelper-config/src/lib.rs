@@ -25,6 +25,9 @@ pub struct Config {
     pub docker_runtime: bool,
     /// Podman is optional and has no daemon cost unless explicitly enabled.
     pub podman_runtime: bool,
+    /// ZFS management is an optional provider and requires both explicit enablement and the
+    /// locally installed fixed-path ZFS tools.
+    pub zfs_runtime: bool,
     /// Apple Container is a separately installed macOS runtime. It is never enabled implicitly.
     pub apple_container_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
@@ -72,6 +75,7 @@ impl Default for Config {
             privileged_socket: None,
             docker_runtime: false,
             podman_runtime: false,
+            zfs_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -122,6 +126,9 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_PODMAN_RUNTIME") {
             config.podman_runtime = parse_bool("HOMEKHELPER_PODMAN_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_ZFS_RUNTIME") {
+            config.zfs_runtime = parse_bool("HOMEKHELPER_ZFS_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_APPLE_CONTAINER_RUNTIME") {
             config.apple_container_runtime =
@@ -311,6 +318,7 @@ mod tests {
             privileged_socket: None,
             docker_runtime: false,
             podman_runtime: false,
+            zfs_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -337,6 +345,7 @@ mod tests {
             privileged_socket: None,
             docker_runtime: false,
             podman_runtime: false,
+            zfs_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -373,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_container_runtimes_default_to_off_and_docker_requires_the_helper() {
+    fn optional_runtimes_default_to_off_and_docker_requires_the_helper() {
         let mut config = Config {
             docker_runtime: true,
             ..Config::default()
@@ -383,6 +392,7 @@ mod tests {
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
         assert!(validate_security(&config).is_ok());
         assert!(!config.apple_container_runtime);
+        assert!(!config.zfs_runtime);
     }
 
     #[cfg(not(target_os = "macos"))]

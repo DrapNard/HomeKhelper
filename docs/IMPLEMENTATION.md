@@ -17,6 +17,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   client requests them; it has no idle polling loop.
 - `network.core` — Linux live network-link inventory collected only on request; routing, VPN,
   firewall, and address configuration are separate privileged provider responsibilities.
+- `storage.zfs` — optional Linux ZFS pool inventory with fixed, read-only `zpool` invocation;
+  absent until explicitly enabled and the local ZFS tool is installed.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
 - `containers.podman` — optional Linux Podman adapter through the same typed privileged helper.

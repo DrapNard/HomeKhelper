@@ -24,6 +24,8 @@ use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 use homekhelper_module_storage::StoragePlugin;
 use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
+#[cfg(target_os = "linux")]
+use homekhelper_module_zfs::ZfsPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_plugin_api::Plugin;
 use homekhelper_plugin_runtime::{NativePluginLoader, TrustedDigestVerifier};
@@ -532,6 +534,10 @@ async fn main() -> Result<()> {
     core.plugins.register(Arc::new(MonitoringPlugin)).await?;
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(NetworkPlugin)).await?;
+    #[cfg(target_os = "linux")]
+    if config.zfs_runtime && ZfsPlugin::is_available() {
+        core.plugins.register(Arc::new(ZfsPlugin)).await?;
+    }
     let shares: Arc<SharesPlugin> = match config.privileged_socket.as_ref() {
         Some(socket) => Arc::new(SharesPlugin::with_applier(
             config.managed_share_root.clone(),
