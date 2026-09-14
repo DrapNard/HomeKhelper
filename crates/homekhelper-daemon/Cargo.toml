@@ -43,6 +43,7 @@ homekhelper-module-devices = { path = "../../modules/devices" }
 homekhelper-module-nodes = { path = "../../modules/nodes" }
 homekhelper-module-wireguard = { path = "../../modules/wireguard" }
 homekhelper-module-openvpn = { path = "../../modules/openvpn" }
+homekhelper-module-kvm = { path = "../../modules/kvm" }
 homekhelper-module-apple-container = { path = "../../modules/apple-container" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }

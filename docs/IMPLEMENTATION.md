@@ -31,6 +31,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   interface names and peer handshake times; future typed privileged operations own configuration.
 - `network.openvpn` — optional local OpenVPN management-socket status provider. It is activated
   only with an absolute socket path and can only issue the fixed read-only `status 3` query.
+- `virtualization.kvm` — optional Linux KVM capability discovery. It is absent unless enabled and
+  `/dev/kvm` is a character device; VM lifecycle remains a future typed privileged provider.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
 - `containers.podman` — optional Linux Podman adapter through the same typed privileged helper.

@@ -16,6 +16,8 @@ use homekhelper_module_devices::DevicesPlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
 #[cfg(target_os = "linux")]
+use homekhelper_module_kvm::KvmPlugin;
+#[cfg(target_os = "linux")]
 use homekhelper_module_monitoring::MonitoringPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_network::NetworkPlugin;
@@ -548,6 +550,10 @@ async fn main() -> Result<()> {
         core.plugins
             .register(Arc::new(OpenVpnPlugin::new(socket)?))
             .await?;
+    }
+    #[cfg(target_os = "linux")]
+    if config.kvm_runtime && KvmPlugin::is_available() {
+        core.plugins.register(Arc::new(KvmPlugin)).await?;
     }
     core.plugins
         .register(Arc::new(BackupPlugin::new("data", "data/backups")))

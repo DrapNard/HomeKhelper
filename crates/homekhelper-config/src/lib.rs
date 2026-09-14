@@ -37,6 +37,7 @@ pub struct Config {
     pub wireguard_runtime: bool,
     /// Absolute local OpenVPN management socket. Its presence enables the status-only provider.
     pub openvpn_management_socket: Option<PathBuf>,
+    pub kvm_runtime: bool,
     /// Apple Container is a separately installed macOS runtime. It is never enabled implicitly.
     pub apple_container_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
@@ -89,6 +90,7 @@ impl Default for Config {
             nodes_enabled: false,
             wireguard_runtime: false,
             openvpn_management_socket: None,
+            kvm_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -155,6 +157,9 @@ impl Config {
         }
         if let Ok(socket) = std::env::var("HOMEKHELPER_OPENVPN_MANAGEMENT_SOCKET") {
             config.openvpn_management_socket = Some(parse_openvpn_management_socket(&socket)?);
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_KVM_RUNTIME") {
+            config.kvm_runtime = parse_bool("HOMEKHELPER_KVM_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_APPLE_CONTAINER_RUNTIME") {
             config.apple_container_runtime =
@@ -370,6 +375,7 @@ mod tests {
             nodes_enabled: false,
             wireguard_runtime: false,
             openvpn_management_socket: None,
+            kvm_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -401,6 +407,7 @@ mod tests {
             nodes_enabled: false,
             wireguard_runtime: false,
             openvpn_management_socket: None,
+            kvm_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -452,6 +459,7 @@ mod tests {
         assert!(!config.nodes_enabled);
         assert!(!config.wireguard_runtime);
         assert!(config.openvpn_management_socket.is_none());
+        assert!(!config.kvm_runtime);
     }
 
     #[test]
