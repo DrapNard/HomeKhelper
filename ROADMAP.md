@@ -143,3 +143,7 @@ Windows. Future Windows integrations belong in optional modules, for example a W
 runtime, Storage Spaces, SMB service management, Hyper-V, DPAPI/Windows Credential Manager, and
 VSS snapshot support. Until each capability has a reviewed implementation and integration tests,
 the platform layer reports it as unsupported and the UI hides it.
+
+CI also compiles the OS-neutral core and explicitly portable modules on a Windows runner. This is
+a portability regression gate only: it does not claim a Windows service, privileged helper, VSS,
+or host-management provider exists yet.

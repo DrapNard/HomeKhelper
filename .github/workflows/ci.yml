@@ -29,6 +29,33 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: make plugins-generation-e2e
 
+  windows-portability:
+    # Windows host-management support is intentionally future work. This gate proves that the
+    # OS-neutral core and explicitly portable modules stay buildable there while Linux/macOS
+    # providers remain excluded by plugin platform metadata and daemon registration.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: 1.97.1
+      - run: >-
+          cargo check
+          -p homekhelper-api
+          -p homekhelper-auth
+          -p homekhelper-capabilities
+          -p homekhelper-config
+          -p homekhelper-core
+          -p homekhelper-events
+          -p homekhelper-plugin-api
+          -p homekhelper-sdk
+          -p homekhelper-state
+          -p homekhelper-module-apps
+          -p homekhelper-module-backup
+          -p homekhelper-module-files
+          -p homekhelper-module-nodes
+          -p homekhelper-module-sync
+
   web:
     runs-on: ubuntu-latest
     steps:
