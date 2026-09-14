@@ -19,6 +19,8 @@ use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_kvm::KvmPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_lvm::LvmPlugin;
+#[cfg(target_os = "macos")]
+use homekhelper_module_macos_virtualization::MacosVirtualizationPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_monitoring::MonitoringPlugin;
 #[cfg(target_os = "linux")]
@@ -562,6 +564,12 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     if config.kvm_runtime && KvmPlugin::is_available() {
         core.plugins.register(Arc::new(KvmPlugin)).await?;
+    }
+    #[cfg(target_os = "macos")]
+    if config.macos_virtualization_runtime && MacosVirtualizationPlugin::is_available() {
+        core.plugins
+            .register(Arc::new(MacosVirtualizationPlugin))
+            .await?;
     }
     core.plugins
         .register(Arc::new(BackupPlugin::new("data", "data/backups")))

@@ -29,6 +29,10 @@ HomeKhelper uses Keychain as the preferred SecretStore backend.
 
 KVM/VFIO plugins are Linux-only.
 
+`virtualization.macos` is an opt-in capability-discovery module for Apple's documented
+Virtualization framework. It deliberately does not claim VM creation, deletion, or lifecycle
+support until those operations have a typed, reviewed macOS provider.
+
 A macOS virtualization plugin may instead integrate with Apple's
 Virtualization.framework where the required functionality is available.
 

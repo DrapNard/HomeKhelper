@@ -1067,6 +1067,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-macos-virtualization"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "serde_json",
+]
+
+[[package]]
 name = "homekhelper-module-monitoring"
 version = "0.0.1"
 dependencies = [

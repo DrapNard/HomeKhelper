@@ -47,6 +47,9 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   only with an absolute socket path and can only issue the fixed read-only `status 3` query.
 - `virtualization.kvm` — optional Linux KVM capability discovery. It is absent unless enabled and
   `/dev/kvm` is a character device; VM lifecycle remains a future typed privileged provider.
+- `virtualization.macos` — optional macOS discovery of Apple's documented Virtualization
+  framework. It is independent from Apple Container and remains capability-only until a typed,
+  reviewed VM lifecycle provider is implemented.
 - `network.tailnet-policy` — optional Headscale/Tailscale-style ACL policy bridge. It resolves
   authenticated local client status on demand with a short cache and exposes only a safe routing
   summary; Tailnet context enriches central ACL evaluation but never replaces it.

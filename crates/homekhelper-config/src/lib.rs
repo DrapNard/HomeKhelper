@@ -42,6 +42,9 @@ pub struct Config {
     /// Absolute local OpenVPN management socket. Its presence enables the status-only provider.
     pub openvpn_management_socket: Option<PathBuf>,
     pub kvm_runtime: bool,
+    /// Apple's Virtualization framework is an opt-in macOS provider, independent from Apple's
+    /// Container runtime. It currently performs capability discovery only.
+    pub macos_virtualization_runtime: bool,
     /// Apple Container is a separately installed macOS runtime. It is never enabled implicitly.
     pub apple_container_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
@@ -97,6 +100,7 @@ impl Default for Config {
             wireguard_runtime: false,
             openvpn_management_socket: None,
             kvm_runtime: false,
+            macos_virtualization_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -172,6 +176,10 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_KVM_RUNTIME") {
             config.kvm_runtime = parse_bool("HOMEKHELPER_KVM_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_MACOS_VIRTUALIZATION_RUNTIME") {
+            config.macos_virtualization_runtime =
+                parse_bool("HOMEKHELPER_MACOS_VIRTUALIZATION_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_APPLE_CONTAINER_RUNTIME") {
             config.apple_container_runtime =
@@ -342,6 +350,9 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.apple_container_runtime && !cfg!(target_os = "macos") {
         bail!("HOMEKHELPER_APPLE_CONTAINER_RUNTIME is supported only on macOS")
     }
+    if config.macos_virtualization_runtime && !cfg!(target_os = "macos") {
+        bail!("HOMEKHELPER_MACOS_VIRTUALIZATION_RUNTIME is supported only on macOS")
+    }
     if !cfg!(target_os = "linux") && linux_only_runtimes_requested(config) {
         bail!("configured runtime provider is supported only on Linux")
     }
@@ -429,6 +440,7 @@ mod tests {
             wireguard_runtime: false,
             openvpn_management_socket: None,
             kvm_runtime: false,
+            macos_virtualization_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -463,6 +475,7 @@ mod tests {
             wireguard_runtime: false,
             openvpn_management_socket: None,
             kvm_runtime: false,
+            macos_virtualization_runtime: false,
             apple_container_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -515,6 +528,7 @@ mod tests {
         assert!(!config.wireguard_runtime);
         assert!(config.openvpn_management_socket.is_none());
         assert!(!config.kvm_runtime);
+        assert!(!config.macos_virtualization_runtime);
     }
 
     #[test]
@@ -563,6 +577,16 @@ mod tests {
     fn apple_container_runtime_is_refused_off_macos() {
         let config = Config {
             apple_container_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn macos_virtualization_runtime_is_refused_off_macos() {
+        let config = Config {
+            macos_virtualization_runtime: true,
             ..Config::default()
         };
         assert!(validate_security(&config).is_err());
