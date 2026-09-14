@@ -360,6 +360,24 @@ document.querySelector('[data-action="customize"]').onclick = () => {
   renderSettings();
   document.querySelector('#customize-dialog').showModal();
 };
+document.querySelector('[data-action="reset-customization"]').onclick = () => {
+  if (!window.confirm('Reset your navigation, dashboard widgets, and theme to their defaults?')) {
+    return;
+  }
+  prefs.nav = Object.fromEntries(navDefaults.map(([id]) => [id, true]));
+  prefs.navOrder = navDefaults.map(([id]) => id);
+  prefs.widgetOrder = ['platform', 'plugins', 'performance', 'security', 'filesystem'];
+  prefs.widgetVisibility = Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
+  prefs.theme = 'light';
+  save();
+  applyTheme();
+  renderNav();
+  renderSettings();
+  if (latestDashboard) {
+    renderWidgets(latestDashboard.health, latestDashboard.plugins, latestDashboard.performance);
+  }
+  toast('Personalization reset');
+};
 document.querySelector('#refresh').onclick = refresh;
 document.querySelector('[data-action="theme"]').onclick = () => {
   prefs.theme = prefs.theme === 'dark' ? 'light' : 'dark';
