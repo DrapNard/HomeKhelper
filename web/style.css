@@ -25,6 +25,24 @@ body {
     radial-gradient(circle at 80% 0%, #eceaff 0, transparent 32%),
     radial-gradient(circle at 10% 80%, #eaf8f4 0, transparent 28%), #f7f7fa;
 }
+.skip-link {
+  position: fixed;
+  z-index: 30;
+  top: 12px;
+  left: 12px;
+  transform: translateY(-160%);
+  border-radius: 9px;
+  padding: 9px 12px;
+  background: #242631;
+  color: #fff;
+  font-size: 13px;
+  text-decoration: none;
+  transition: transform 0.15s ease;
+}
+.skip-link:focus {
+  transform: translateY(0);
+  outline: 3px solid color-mix(in srgb, var(--accent), transparent 35%);
+}
 .shell {
   display: grid;
   grid-template-columns: 220px 1fr;
