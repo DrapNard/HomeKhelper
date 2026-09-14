@@ -233,6 +233,19 @@
       <div id="command-results" class="command-results" role="listbox"></div>
       <p class="command-help"><kbd>↑</kbd><kbd>↓</kbd> to move · <kbd>↵</kbd> to open</p>
     </dialog>
+    <dialog id="account-dialog" class="account-dialog" aria-label="Account menu">
+      <div class="account-card">
+        <div class="account-avatar" id="account-avatar">?</div>
+        <div>
+          <strong id="account-name">Signed-in user</strong>
+          <span id="account-detail"></span>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button id="account-close" class="link-button" type="button">Close</button>
+        <button id="account-logout" class="soft-button" type="button">Sign out</button>
+      </div>
+    </dialog>
     <dialog id="create-user-dialog">
       <form id="create-user-form">
         <div class="dialog-head">

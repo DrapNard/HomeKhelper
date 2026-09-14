@@ -8,6 +8,7 @@ let serverGroups = [];
 let installedApps = [];
 let commandSelection = 0;
 let fileBrowserPath = '';
+let currentSubject = null;
 const key = 'homekhelper.bootstrap.layout';
 const prefs = JSON.parse(localStorage.getItem(key) || '{}');
 const csrfKey = 'homekhelper.csrf';
@@ -52,6 +53,27 @@ async function persistPreferences() {
 function applyTheme() {
   document.documentElement.dataset.theme = prefs.theme;
   document.querySelector('[data-action="theme"]').textContent = prefs.theme === 'dark' ? '☀' : '◐';
+}
+function setCurrentSubject(subject) {
+  currentSubject = subject;
+  const initial = (subject?.username || '?').slice(0, 1).toUpperCase();
+  const avatar = document.querySelector('#logout');
+  avatar.textContent = initial;
+  avatar.title = subject ? `Account: ${subject.username}` : 'Account';
+  avatar.setAttribute('aria-label', avatar.title);
+}
+function openAccountMenu() {
+  if (!currentSubject) return;
+  document.querySelector('#account-avatar').textContent = currentSubject.username
+    .slice(0, 1)
+    .toUpperCase();
+  document.querySelector('#account-name').textContent = currentSubject.username;
+  document.querySelector('#account-detail').textContent = currentSubject.roles.includes(
+    'administrator',
+  )
+    ? 'Administrator account'
+    : 'HomeKhelper account';
+  document.querySelector('#account-dialog').showModal();
 }
 function renderNav() {
   const root = document.querySelector('#nav');
@@ -942,6 +964,7 @@ async function initialize() {
   if (response.ok) {
     const session = await response.json();
     sessionStorage.setItem(csrfKey, session.csrf_token);
+    setCurrentSubject(session.subject);
     await loadPasskeyAvailability();
     await loadPreferences();
     await refresh();
@@ -1051,6 +1074,7 @@ async function establishPasskeySession(username) {
   if (!finish.ok) throw new Error('Passkey sign-in was rejected.');
   const session = await finish.json();
   sessionStorage.setItem(csrfKey, session.csrf_token);
+  setCurrentSubject(session.subject);
   await loadPreferences();
   await refresh();
 }
@@ -1081,6 +1105,7 @@ async function establishBrowserSession(username, password) {
   if (!response.ok) throw new Error('Invalid username or password');
   const session = await response.json();
   sessionStorage.setItem(csrfKey, session.csrf_token);
+  setCurrentSubject(session.subject);
   await loadPreferences();
   await refresh();
 }
@@ -1175,16 +1200,21 @@ document.querySelector('#passkey-login').onclick = async () => {
   }
 };
 
-document.querySelector('#logout').onclick = async () => {
+async function signOut() {
   try {
     await json('/api/v1/auth/logout', { method: 'POST' });
     sessionStorage.removeItem(csrfKey);
     preferencesLoaded = false;
+    currentSubject = null;
+    document.querySelector('#account-dialog').close();
     showLogin();
   } catch (error) {
     toast(errorMessage(error, 'Could not sign out.'));
   }
-};
+}
+document.querySelector('#logout').onclick = openAccountMenu;
+document.querySelector('#account-close').onclick = () => document.querySelector('#account-dialog').close();
+document.querySelector('#account-logout').onclick = signOut;
 
 function renderPluginNav() {
   const root = document.querySelector('#nav');

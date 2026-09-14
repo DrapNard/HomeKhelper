@@ -329,6 +329,36 @@ kbd {
   color: var(--muted);
   font-size: 12px;
 }
+.account-dialog {
+  width: min(360px, calc(100vw - 32px));
+  padding: 20px;
+}
+.account-card {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  margin-bottom: 20px;
+}
+.account-avatar {
+  display: grid;
+  width: 46px;
+  height: 46px;
+  place-items: center;
+  border-radius: 50%;
+  background: #242631;
+  color: #fff;
+  font-size: 18px;
+  font-weight: 750;
+}
+.account-card strong,
+.account-card span {
+  display: block;
+}
+.account-card span {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 13px;
+}
 .command-help {
   border-top: 1px solid var(--border);
 }
