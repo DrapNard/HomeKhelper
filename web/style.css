@@ -433,6 +433,13 @@ dialog::backdrop {
 dialog form {
   padding: 22px;
 }
+#server-settings-dialog {
+  width: min(760px, calc(100vw - 32px));
+}
+#server-settings-dialog form {
+  max-height: min(78vh, 760px);
+  overflow-y: auto;
+}
 .dialog-head {
   display: flex;
   justify-content: space-between;
@@ -451,6 +458,32 @@ dialog form {
   flex-direction: column;
   gap: 7px;
   margin: 20px 0;
+}
+.settings-tabs {
+  display: flex;
+  gap: 6px;
+  margin: 18px 0 6px;
+  overflow-x: auto;
+  padding-bottom: 3px;
+}
+.settings-tabs button {
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+.settings-tabs button:hover,
+.settings-tabs button.active {
+  background: color-mix(in srgb, var(--accent), transparent 87%);
+  color: var(--accent);
+}
+.settings-section {
+  min-height: 230px;
 }
 .setting-row {
   display: flex;

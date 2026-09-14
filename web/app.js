@@ -432,6 +432,19 @@ document.querySelector('#add-app-form').onsubmit = async (event) => {
     error.hidden = false;
   }
 };
+function selectSettingsTab(name) {
+  document.querySelectorAll('[data-settings-tab]').forEach((tab) => {
+    const selected = tab.dataset.settingsTab === name;
+    tab.classList.toggle('active', selected);
+    tab.setAttribute('aria-selected', String(selected));
+  });
+  document.querySelectorAll('[data-settings-section]').forEach((section) => {
+    section.hidden = section.dataset.settingsSection !== name;
+  });
+}
+document.querySelectorAll('[data-settings-tab]').forEach((tab) => {
+  tab.onclick = () => selectSettingsTab(tab.dataset.settingsTab);
+});
 document.querySelector('[data-action="settings"]').onclick = async () => {
   const root = document.querySelector('#server-settings');
   const usersRoot = document.querySelector('#server-users');
@@ -447,6 +460,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   auditRoot.replaceChildren();
   pluginsRoot.replaceChildren();
   renderApiToken(tokenRoot);
+  selectSettingsTab('overview');
   document.querySelector('#server-settings-dialog').showModal();
   try {
     const health = await json('/api/v1/health');
