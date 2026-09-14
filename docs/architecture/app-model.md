@@ -46,6 +46,16 @@ The current `apps.core` catalog foundation persists metadata-only records with
 `system_service`, or `vm`). A catalog entry is not an installed workload and cannot grant plugin
 capabilities; installation remains the responsibility of a compatible runtime provider.
 
+The generic catalog API is intentionally small and versioned:
+
+- `list_catalog` requires `app.catalog.view` on `plugin:apps.core`;
+- `upsert_catalog` requires `app.catalog.manage` on the individual `app:<id>` resource;
+- `remove_catalog` has the same individual-resource authorization and removes metadata only.
+
+In particular, removing a catalog entry never stops, removes, or otherwise changes a workload
+that may have been created previously by a runtime provider. This separation lets a future
+Windows provider consume the same catalog format without inheriting Linux runtime semantics.
+
 Container catalog records may additionally carry `package.format_version: 1` and an OCI image
 reference pinned to `@sha256:<digest>`. Mutable tags are rejected. The package describes an
 immutable source only; it still does not cause a pull, container creation, or runtime action.
