@@ -5,6 +5,8 @@ const navDefaults = [
 ];
 let pluginUi = [];
 let serverGroups = [];
+let installedApps = [];
+let commandSelection = 0;
 const key = 'homekhelper.bootstrap.layout';
 const prefs = JSON.parse(localStorage.getItem(key) || '{}');
 const csrfKey = 'homekhelper.csrf';
@@ -104,6 +106,7 @@ async function refresh() {
       }),
     ]);
     pluginUi = ui;
+    installedApps = apps.filter((app) => app.enabled);
     document.querySelector('#server-status').textContent = 'Server online';
     document.querySelector('#server-meta').textContent =
       `${health.platform.os} · ${health.platform.architecture} · ${plugins.length} plugin${plugins.length === 1 ? '' : 's'}`;
@@ -235,8 +238,128 @@ document.querySelector('[data-action="theme"]').onclick = () => {
   applyTheme();
   toast(`${prefs.theme[0].toUpperCase() + prefs.theme.slice(1)} theme enabled`);
 };
-document.querySelector('[data-action="search"]').onclick = () =>
-  toast('Search will include apps, files, and plugins as they are installed.');
+function commandEntries() {
+  const entries = navDefaults.map(([id, icon, label]) => ({
+    kind: 'Page',
+    icon,
+    label,
+    detail: 'HomeKhelper workspace',
+    open: () => selectView(id, label),
+  }));
+  for (const app of installedApps) {
+    entries.push({
+      kind: 'App',
+      icon: (app.icon || app.name).slice(0, 1).toUpperCase(),
+      label: app.name,
+      detail: app.embed_url ? 'Open or embed application' : 'Open application',
+      open: () => {
+        if (app.embed_url) openEmbeddedApp(app);
+        else window.open(app.url, '_blank', 'noopener,noreferrer');
+      },
+    });
+  }
+  for (const [plugin, item] of pluginUi) {
+    if (item.type !== 'page') continue;
+    entries.push({
+      kind: 'Plugin',
+      icon: '◇',
+      label: item.title,
+      detail: plugin,
+      open: () => selectPluginPage(plugin, item.title),
+    });
+  }
+  return entries;
+}
+
+function filteredCommandEntries() {
+  const query = document.querySelector('#command-query').value.trim().toLocaleLowerCase();
+  return commandEntries().filter((entry) => {
+    if (!query) return true;
+    return `${entry.label} ${entry.detail} ${entry.kind}`.toLocaleLowerCase().includes(query);
+  });
+}
+
+function renderCommandResults() {
+  const root = document.querySelector('#command-results');
+  const entries = filteredCommandEntries();
+  commandSelection = Math.min(commandSelection, Math.max(0, entries.length - 1));
+  root.replaceChildren();
+  if (!entries.length) {
+    const empty = document.createElement('p');
+    empty.className = 'command-empty';
+    empty.textContent = 'No apps, pages, or installed plugins match this search.';
+    root.append(empty);
+    return entries;
+  }
+  entries.forEach((entry, index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'command-result' + (index === commandSelection ? ' selected' : '');
+    button.setAttribute('role', 'option');
+    button.setAttribute('aria-selected', String(index === commandSelection));
+    const icon = document.createElement('span');
+    icon.className = 'command-icon';
+    icon.textContent = entry.icon;
+    const text = document.createElement('span');
+    const label = document.createElement('strong');
+    label.textContent = entry.label;
+    const detail = document.createElement('small');
+    detail.textContent = `${entry.kind} · ${entry.detail}`;
+    text.append(label, detail);
+    button.append(icon, text);
+    button.onclick = () => openCommandEntry(entry);
+    button.onmousemove = () => {
+      if (commandSelection !== index) {
+        commandSelection = index;
+        renderCommandResults();
+      }
+    };
+    root.append(button);
+  });
+  return entries;
+}
+
+function openCommandEntry(entry) {
+  document.querySelector('#command-dialog').close();
+  entry.open();
+}
+
+function openCommandPalette() {
+  const dialog = document.querySelector('#command-dialog');
+  if (!dialog.open) dialog.showModal();
+  const query = document.querySelector('#command-query');
+  query.value = '';
+  commandSelection = 0;
+  renderCommandResults();
+  query.focus();
+}
+
+document.querySelector('[data-action="search"]').onclick = openCommandPalette;
+document.querySelector('#command-query').oninput = () => {
+  commandSelection = 0;
+  renderCommandResults();
+};
+document.querySelector('#command-query').onkeydown = (event) => {
+  const entries = filteredCommandEntries();
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    commandSelection = Math.min(commandSelection + 1, Math.max(0, entries.length - 1));
+    renderCommandResults();
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    commandSelection = Math.max(commandSelection - 1, 0);
+    renderCommandResults();
+  } else if (event.key === 'Enter' && entries[commandSelection]) {
+    event.preventDefault();
+    openCommandEntry(entries[commandSelection]);
+  }
+};
+document.addEventListener('keydown', (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLocaleLowerCase() === 'k') {
+    event.preventDefault();
+    openCommandPalette();
+  }
+});
 document.querySelector('[data-action="add-app"]').onclick = () => {
   const dialog = document.querySelector('#add-app-dialog');
   const form = document.querySelector('#add-app-form');

@@ -215,6 +215,21 @@
         sandbox="allow-forms allow-popups allow-scripts"
       ></iframe>
     </dialog>
+    <dialog id="command-dialog" class="command-dialog" aria-label="Command palette">
+      <div class="command-head">
+        <span aria-hidden="true">⌕</span>
+        <input
+          id="command-query"
+          type="search"
+          autocomplete="off"
+          placeholder="Search apps, pages, and installed plugins…"
+          aria-label="Search apps, pages, and installed plugins"
+        />
+        <kbd>Esc</kbd>
+      </div>
+      <div id="command-results" class="command-results" role="listbox"></div>
+      <p class="command-help"><kbd>↑</kbd><kbd>↓</kbd> to move · <kbd>↵</kbd> to open</p>
+    </dialog>
     <dialog id="create-user-dialog">
       <form id="create-user-form">
         <div class="dialog-head">
