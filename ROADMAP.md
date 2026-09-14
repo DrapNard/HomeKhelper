@@ -147,3 +147,7 @@ the platform layer reports it as unsupported and the UI hides it.
 CI also compiles the OS-neutral core and explicitly portable modules on a Windows runner. This is
 a portability regression gate only: it does not claim a Windows service, privileged helper, VSS,
 or host-management provider exists yet.
+
+The configuration loader also rejects Linux-only provider settings on non-Linux builds. This
+prevents an administrator from believing that Docker, Podman, KVM, LVM, SMART, ZFS, NUT, or
+WireGuard support has silently been enabled on Windows or macOS.

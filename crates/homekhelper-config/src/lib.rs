@@ -342,6 +342,9 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.apple_container_runtime && !cfg!(target_os = "macos") {
         bail!("HOMEKHELPER_APPLE_CONTAINER_RUNTIME is supported only on macOS")
     }
+    if !cfg!(target_os = "linux") && linux_only_runtimes_requested(config) {
+        bail!("configured runtime provider is supported only on Linux")
+    }
     if let Some(oidc) = &config.oidc
         && let Some(certificate) = &oidc.ca_certificate
         && !certificate.is_absolute()
@@ -365,6 +368,17 @@ fn validate_security(config: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn linux_only_runtimes_requested(config: &Config) -> bool {
+    config.docker_runtime
+        || config.podman_runtime
+        || config.zfs_runtime
+        || config.lvm_runtime
+        || !config.smart_devices.is_empty()
+        || config.ups_target.is_some()
+        || config.wireguard_runtime
+        || config.kvm_runtime
 }
 
 fn parse_listen(value: &str) -> Result<SocketAddr> {
@@ -501,6 +515,20 @@ mod tests {
         assert!(!config.wireguard_runtime);
         assert!(config.openvpn_management_socket.is_none());
         assert!(!config.kvm_runtime);
+    }
+
+    #[test]
+    fn linux_only_runtime_detection_covers_every_linux_provider() {
+        let mut config = Config::default();
+        assert!(!linux_only_runtimes_requested(&config));
+        config.lvm_runtime = true;
+        assert!(linux_only_runtimes_requested(&config));
+        config.lvm_runtime = false;
+        config.smart_devices = vec![PathBuf::from("/dev/sda")];
+        assert!(linux_only_runtimes_requested(&config));
+        config.smart_devices.clear();
+        config.kvm_runtime = true;
+        assert!(linux_only_runtimes_requested(&config));
     }
 
     #[test]
