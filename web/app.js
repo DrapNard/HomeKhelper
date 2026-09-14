@@ -708,11 +708,34 @@ function renderApiToken(root) {
   button.className = 'soft-button';
   button.textContent = 'Create API token';
   const output = document.createElement('code');
+  output.tabIndex = -1;
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  copy.className = 'link-button';
+  copy.textContent = 'Copy token';
+  copy.hidden = true;
+  copy.onclick = async () => {
+    const value = output.textContent;
+    try {
+      if (!value || !navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(value);
+      toast('API token copied. Store it securely.');
+    } catch {
+      output.focus();
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(output);
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      toast('Select and copy the token manually.');
+    }
+  };
   button.onclick = async () => {
     button.disabled = true;
     try {
       const token = await json('/api/v1/auth/tokens', { method: 'POST', body: '{}' });
       output.textContent = token.token;
+      copy.hidden = false;
       toast('Copy the API token now; it will not be shown again.');
     } catch (error) {
       output.textContent = errorMessage(error, 'Could not create API token.');
@@ -725,7 +748,7 @@ function renderApiToken(root) {
   const text = document.createElement('div');
   text.append(label, description);
   row.append(text, button);
-  root.append(row, output);
+  root.append(row, output, copy);
 }
 
 function renderServerUsers(users) {
