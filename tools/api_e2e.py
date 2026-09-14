@@ -389,6 +389,49 @@ def main() -> int:
                     raise RuntimeError("new isolated app registry was not empty")
             with request(
                 opener,
+                "/api/v1/plugins/apps.core/operations/list_catalog",
+                {},
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response) != []:
+                    raise RuntimeError("new isolated app catalog was not empty")
+            catalog_entry = {
+                "manifest_version": 1,
+                "id": "e2e-catalog-app",
+                "name": "E2E catalog app",
+                "runtime": "docker",
+                "description": "An immutable integration catalog entry.",
+                "package": {
+                    "format_version": 1,
+                    "image": "registry.example/e2e@sha256:" + "a" * 64,
+                },
+            }
+            with request(
+                opener,
+                "/api/v1/plugins/apps.core/operations/upsert_catalog",
+                catalog_entry,
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response) != catalog_entry:
+                    raise RuntimeError("catalog operation did not persist its versioned entry")
+            with request(
+                opener,
+                "/api/v1/plugins/apps.core/operations/remove_catalog",
+                {"id": "e2e-catalog-app"},
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response) != {"removed": "e2e-catalog-app"}:
+                    raise RuntimeError("catalog removal did not report the removed entry")
+            with request(
+                opener,
+                "/api/v1/plugins/apps.core/operations/list_catalog",
+                {},
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response) != []:
+                    raise RuntimeError("catalog removal did not delete its persisted entry")
+            with request(
+                opener,
                 "/api/v1/plugins/apps.core/operations/upsert",
                 {
                     "id": "e2e-app",
