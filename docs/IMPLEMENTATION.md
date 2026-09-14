@@ -10,7 +10,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 - `notifications.core` — bounded in-memory notification stream with generic, centrally
   authorized operations and recipient isolation. Future delivery transports remain optional
   provider plugins.
-- `audit.core` — audit UI/service extension point.
+- `audit.core` — read-only, capability-protected generic audit-record query and audit UI page;
+  the core remains the sole audit writer.
 - `backup.core` — local, versioned backup jobs confined to managed roots, with optional bounded
   retention that removes only provider-created version directories; remote transports are provider
   plugins, not core daemon features.

@@ -542,7 +542,9 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(NotificationsPlugin::default()))
         .await?;
-    core.plugins.register(Arc::new(AuditPlugin)).await?;
+    core.plugins
+        .register(Arc::new(AuditPlugin::default()))
+        .await?;
     if config.nodes_enabled {
         core.plugins
             .register(Arc::new(NodesPlugin::default()))
