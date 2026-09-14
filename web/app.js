@@ -1874,6 +1874,12 @@ async function hkPluginConsole(pluginId, target) {
   description.textContent =
     'This page is generated from the plugin’s declared operations. Permissions are verified by HomeKhelper before every request.';
   host.append(title, description);
+  if (!operations.length) {
+    const empty = document.createElement('p');
+    empty.className = 'operation-empty-input';
+    empty.textContent = 'This installed plugin does not expose an interactive operation.';
+    host.append(empty);
+  }
   for (const op of operations) {
     const card = document.createElement('section');
     card.className = 'card operation';
@@ -1890,8 +1896,10 @@ async function hkPluginConsole(pluginId, target) {
     run.className = command ? 'soft-button' : 'link-button';
     run.textContent = command ? 'Run command' : 'Run query';
     const output = document.createElement('pre');
+    output.hidden = true;
     run.onclick = async () => {
       run.disabled = true;
+      output.hidden = false;
       output.textContent = 'Working…';
       try {
         const input = form.read();
