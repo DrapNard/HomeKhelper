@@ -384,13 +384,24 @@ document.addEventListener('keydown', (event) => {
     openCommandPalette();
   }
 });
-document.querySelector('[data-action="add-app"]').onclick = () => {
+function openAppDialog(app = null) {
   const dialog = document.querySelector('#add-app-dialog');
   const form = document.querySelector('#add-app-form');
   document.querySelector('#add-app-error').hidden = true;
   form.reset();
+  const id = form.elements.id;
+  id.readOnly = Boolean(app);
+  if (app) {
+    form.elements.id.value = app.id;
+    form.elements.name.value = app.name;
+    form.elements.url.value = app.url;
+    form.elements.embed_url.value = app.embed_url || '';
+    form.elements.icon.value = app.icon || '';
+    form.elements.enabled.checked = app.enabled;
+  }
   dialog.showModal();
-};
+}
+document.querySelector('[data-action="add-app"]').onclick = () => openAppDialog();
 document.querySelectorAll('[data-action="close-add-app"]').forEach((button) => {
   button.onclick = () => document.querySelector('#add-app-dialog').close();
 });
@@ -940,9 +951,14 @@ function selectView(id, label) {
     renderFileBrowser(page).catch((error) => renderPluginError(page, error));
     return;
   }
+  if (id === 'apps') {
+    dashboard.hidden = true;
+    page.hidden = false;
+    renderAppsManager(page).catch((error) => renderPluginError(page, error));
+    return;
+  }
   dashboard.hidden = false;
   page.hidden = true;
-  if (id === 'apps') document.querySelector('#apps').scrollIntoView({ behavior: 'smooth' });
 }
 function toast(message) {
   const node = document.querySelector('#toast');
@@ -1472,6 +1488,119 @@ async function renderFileBrowser(root) {
   editor.id = 'file-editor';
   editor.className = 'file-editor';
   shell.append(list, editor);
+  root.append(shell);
+}
+
+async function renderAppsManager(root) {
+  root.replaceChildren();
+  const shell = document.createElement('div');
+  shell.className = 'apps-manager';
+  const heading = document.createElement('div');
+  heading.className = 'file-browser-heading';
+  const title = document.createElement('div');
+  const eyebrow = document.createElement('div');
+  eyebrow.className = 'eyebrow';
+  eyebrow.textContent = 'Launchers';
+  const h2 = document.createElement('h2');
+  h2.textContent = 'Applications';
+  title.append(eyebrow, h2);
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'soft-button';
+  add.textContent = '+ Add application';
+  add.onclick = () => openAppDialog();
+  heading.append(title, add);
+  const intro = document.createElement('p');
+  intro.className = 'plugin-console-intro';
+  intro.textContent =
+    'Application launchers are personal entry points to services you are allowed to use. Removing a launcher does not delete an app workload.';
+  shell.append(heading, intro);
+  const apps = await json('/api/v1/plugins/apps.core/operations/list', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  const grid = document.createElement('section');
+  grid.className = 'apps-manager-grid';
+  if (!apps.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty-app';
+    empty.textContent = 'No application launchers yet. Add one when an authorized app is available.';
+    grid.append(empty);
+  }
+  for (const app of apps.sort((left, right) => left.name.localeCompare(right.name))) {
+    const card = document.createElement('article');
+    card.className = 'app-manager-card' + (app.enabled ? '' : ' disabled');
+    const top = document.createElement('div');
+    top.className = 'app-manager-top';
+    const icon = document.createElement('div');
+    icon.className = 'app-icon';
+    icon.textContent = (app.icon || app.name).slice(0, 1).toUpperCase();
+    const details = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = app.name;
+    const state = document.createElement('span');
+    state.textContent = app.enabled ? 'Visible on dashboard' : 'Hidden from dashboard';
+    details.append(name, state);
+    top.append(icon, details);
+    const controls = document.createElement('div');
+    controls.className = 'app-manager-controls';
+    const open = document.createElement('a');
+    open.className = 'link-button';
+    open.href = app.url;
+    open.target = '_blank';
+    open.rel = 'noopener noreferrer';
+    open.textContent = 'Open';
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'link-button';
+    edit.textContent = 'Edit';
+    edit.onclick = () => openAppDialog(app);
+    const visibility = document.createElement('button');
+    visibility.type = 'button';
+    visibility.className = 'link-button';
+    visibility.textContent = app.enabled ? 'Hide' : 'Show';
+    visibility.onclick = async () => {
+      visibility.disabled = true;
+      try {
+        await json('/api/v1/plugins/apps.core/operations/upsert', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ...app, enabled: !app.enabled }),
+        });
+        await renderAppsManager(root);
+        await refresh();
+      } catch (error) {
+        toast(errorMessage(error, 'Could not update launcher visibility.'));
+        visibility.disabled = false;
+      }
+    };
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'link-button danger-button';
+    remove.textContent = 'Remove';
+    remove.onclick = async () => {
+      if (!window.confirm(`Remove the ${app.name} launcher? The app itself is not deleted.`)) return;
+      remove.disabled = true;
+      try {
+        await json('/api/v1/plugins/apps.core/operations/remove', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: app.id }),
+        });
+        toast('Application launcher removed');
+        await renderAppsManager(root);
+        await refresh();
+      } catch (error) {
+        toast(errorMessage(error, 'Could not remove this launcher.'));
+        remove.disabled = false;
+      }
+    };
+    controls.append(open, edit, visibility, remove);
+    card.append(top, controls);
+    grid.append(card);
+  }
+  shell.append(grid);
   root.append(shell);
 }
 
