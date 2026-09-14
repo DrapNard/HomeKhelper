@@ -10,6 +10,7 @@ use homekhelper_core::Core;
 use homekhelper_module_apple_container::AppleContainerPlugin;
 use homekhelper_module_apps::AppsPlugin;
 use homekhelper_module_audit::AuditPlugin;
+use homekhelper_module_backup::BackupPlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
@@ -516,6 +517,9 @@ async fn main() -> Result<()> {
         .register(Arc::new(NotificationsPlugin::default()))
         .await?;
     core.plugins.register(Arc::new(AuditPlugin)).await?;
+    core.plugins
+        .register(Arc::new(BackupPlugin::new("data", "data/backups")))
+        .await?;
     let shares: Arc<SharesPlugin> = match config.privileged_socket.as_ref() {
         Some(socket) => Arc::new(SharesPlugin::with_applier(
             config.managed_share_root.clone(),

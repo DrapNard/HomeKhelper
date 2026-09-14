@@ -29,6 +29,7 @@ members = [
   "modules/tailnet-policy",
   "modules/docker",
   "modules/podman",
+  "modules/backup",
   "modules/apple-container",
   "tools/homectl",
   "tools/corec",

@@ -9,6 +9,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 - `shares.core` — SMB/NFS/WebDAV-neutral share model foundation.
 - `notifications.core` — bounded in-memory notification stream.
 - `audit.core` — audit UI/service extension point.
+- `backup.core` — local, versioned backup jobs confined to managed roots; remote transports are
+  provider plugins, not core daemon features.
 - `network.tailnet-policy` — Headscale/Tailscale-style ACL policy bridge foundation.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
 - `containers.podman` — optional Linux Podman adapter through the same typed privileged helper.

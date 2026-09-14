@@ -32,6 +32,7 @@ homekhelper-module-shares = { path = "../../modules/shares" }
 homekhelper-module-tailnet-policy = { path = "../../modules/tailnet-policy" }
 homekhelper-module-docker = { path = "../../modules/docker" }
 homekhelper-module-podman = { path = "../../modules/podman" }
+homekhelper-module-backup = { path = "../../modules/backup" }
 homekhelper-module-apple-container = { path = "../../modules/apple-container" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }
