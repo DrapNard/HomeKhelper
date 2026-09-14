@@ -1105,9 +1105,12 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "homekhelper-auth",
  "homekhelper-plugin-api",
  "serde",
  "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

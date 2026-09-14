@@ -189,6 +189,33 @@ impl Plugin for NotificationsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homekhelper_auth::Subject;
+    use homekhelper_plugin_api::InvocationAuthorizer;
+    use std::sync::Arc;
+
+    struct TestAuthorizer {
+        view_system: bool,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for TestAuthorizer {
+        async fn can(&self, _: &str, action: &str) -> Result<bool> {
+            Ok(action == "notifications.view_system" && self.view_system)
+        }
+    }
+
+    fn context(username: &str, view_system: bool) -> InvocationContext {
+        InvocationContext::new(
+            Subject {
+                id: uuid::Uuid::nil(),
+                username: username.into(),
+                groups: Default::default(),
+                roles: Default::default(),
+                capabilities: Default::default(),
+            },
+            Arc::new(TestAuthorizer { view_system }),
+        )
+    }
 
     #[test]
     fn notification_buffer_is_bounded_and_keeps_recent_entries() {
@@ -236,5 +263,44 @@ mod tests {
             notification_resource(&serde_json::json!({"recipient":"alice"})).unwrap(),
             "user:alice"
         );
+    }
+
+    #[tokio::test]
+    async fn notification_listing_and_clearing_are_recipient_isolated() {
+        let plugin = NotificationsPlugin::default();
+        for (title, recipient) in [
+            ("alice", Some("alice")),
+            ("bob", Some("bob")),
+            ("system", None),
+        ] {
+            plugin
+                .push(Notification {
+                    level: "info".into(),
+                    title: title.into(),
+                    body: "body".into(),
+                    recipient: recipient.map(str::to_owned),
+                })
+                .unwrap();
+        }
+        let alice = plugin
+            .invoke_with_context("list", serde_json::json!({}), context("alice", false))
+            .await
+            .unwrap();
+        assert_eq!(alice.as_array().unwrap().len(), 1);
+        assert_eq!(alice[0]["title"], "alice");
+
+        let admin = plugin
+            .invoke_with_context("list", serde_json::json!({}), context("admin", true))
+            .await
+            .unwrap();
+        assert_eq!(admin.as_array().unwrap().len(), 1);
+        assert_eq!(admin[0]["title"], "system");
+
+        plugin
+            .invoke_with_context("clear_mine", serde_json::json!({}), context("alice", false))
+            .await
+            .unwrap();
+        assert_eq!(plugin.list().len(), 2);
+        assert_eq!(plugin.list()[0].title, "bob");
     }
 }

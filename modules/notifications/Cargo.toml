@@ -10,3 +10,8 @@ async-trait.workspace=true
 serde.workspace=true
 serde_json.workspace=true
 homekhelper-plugin-api={path="../../crates/homekhelper-plugin-api"}
+
+[dev-dependencies]
+homekhelper-auth={path="../../crates/homekhelper-auth"}
+tokio.workspace=true
+uuid.workspace=true
