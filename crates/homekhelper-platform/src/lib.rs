@@ -7,8 +7,27 @@ use std::{process::Command, sync::Arc};
 pub struct PlatformInfo {
     pub os: String,
     pub architecture: String,
+    pub support_level: PlatformSupportLevel,
     pub snapshot_fs: &'static str,
     pub secret_store: &'static str,
+    /// A capability is true only when this build has a reviewed implementation. This lets the
+    /// UI hide platform-specific modules rather than showing an action that will fail later.
+    pub capabilities: PlatformCapabilities,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformSupportLevel {
+    Experimental,
+    Future,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PlatformCapabilities {
+    pub snapshot_fs: bool,
+    pub platform_secret_store: bool,
+    pub privileged_helper: bool,
 }
 
 #[async_trait]
@@ -37,10 +56,34 @@ pub fn current() -> Arc<dyn Platform> {
         info: PlatformInfo {
             os: std::env::consts::OS.into(),
             architecture: std::env::consts::ARCH.into(),
+            support_level: support_level(),
             snapshot_fs: detect_snapshot_fs(),
             secret_store: detect_secret_store(),
+            capabilities: PlatformCapabilities {
+                snapshot_fs: detect_snapshot_fs() != "unsupported",
+                platform_secret_store: platform_secret_store_available(),
+                privileged_helper: privileged_helper_available(),
+            },
         },
     })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const fn support_level() -> PlatformSupportLevel {
+    PlatformSupportLevel::Experimental
+}
+
+/// Windows deliberately reports a future target until its service, VSS, storage, and secret
+/// integrations are implemented and tested. Generic Rust code remains portable, but no caller
+/// may confuse that with host-management support.
+#[cfg(target_os = "windows")]
+const fn support_level() -> PlatformSupportLevel {
+    PlatformSupportLevel::Future
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+const fn support_level() -> PlatformSupportLevel {
+    PlatformSupportLevel::Unsupported
 }
 
 #[cfg(target_os = "linux")]
@@ -95,6 +138,26 @@ fn detect_secret_store() -> &'static str {
     "unsupported"
 }
 
+#[cfg(target_os = "macos")]
+const fn platform_secret_store_available() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn platform_secret_store_available() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+const fn privileged_helper_available() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn privileged_helper_available() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
@@ -104,6 +167,15 @@ mod tests {
         assert_eq!(
             super::snapshot_fs_from_stat_type("ext2/ext3"),
             "unsupported"
+        );
+    }
+
+    #[test]
+    fn current_platform_never_advertises_an_unsupported_snapshot_backend() {
+        let info = super::current().info();
+        assert_eq!(
+            info.capabilities.snapshot_fs,
+            info.snapshot_fs != "unsupported"
         );
     }
 }
