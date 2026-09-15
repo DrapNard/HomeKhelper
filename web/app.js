@@ -26,6 +26,7 @@ prefs.navOrder ??= navDefaults.map(([id]) => id);
 prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesystem'];
 prefs.widgetVisibility ??= Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
 prefs.theme ??= 'light';
+prefs.accent ??= 'violet';
 let activeView = 'home';
 function homeKicker() {
   const now = new Date();
@@ -56,6 +57,7 @@ async function loadPreferences() {
   prefs.widgetVisibility =
     stored.widget_visibility ?? Object.fromEntries(stored.widget_order.map((id) => [id, true]));
   prefs.theme = stored.theme;
+  prefs.accent = stored.accent ?? 'violet';
   localStorage.setItem(key, JSON.stringify(prefs));
   preferencesLoaded = true;
   applyTheme();
@@ -71,11 +73,13 @@ async function persistPreferences() {
       widget_order: prefs.widgetOrder,
       widget_visibility: prefs.widgetVisibility,
       theme: prefs.theme,
+      accent: prefs.accent,
     }),
   });
 }
 function applyTheme() {
   document.documentElement.dataset.theme = prefs.theme;
+  document.documentElement.dataset.accent = prefs.accent;
   document.querySelector('[data-action="theme"]').textContent =
     prefs.theme === 'dark' ? 'Light' : 'Dark';
 }
@@ -98,6 +102,7 @@ function resetWorkspaceForSession() {
   prefs.widgetOrder = ['platform', 'plugins', 'performance', 'security', 'filesystem'];
   prefs.widgetVisibility = Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
   prefs.theme = 'light';
+  prefs.accent = 'violet';
   applyTheme();
   const pluginPage = document.querySelector('#plugin-page');
   pluginPage.replaceChildren();
@@ -241,6 +246,31 @@ function renderSettings() {
   };
   themeRow.append(themeLabel, theme);
   root.append(themeRow);
+  const accentRow = document.createElement('label');
+  accentRow.className = 'setting-row';
+  const accentLabel = document.createElement('span');
+  accentLabel.textContent = 'Accent';
+  const accent = document.createElement('select');
+  for (const [value, label] of [
+    ['violet', 'Violet'],
+    ['blue', 'Blue'],
+    ['emerald', 'Emerald'],
+    ['rose', 'Rose'],
+    ['amber', 'Amber'],
+  ]) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    option.selected = prefs.accent === value;
+    accent.append(option);
+  }
+  accent.onchange = () => {
+    prefs.accent = accent.value;
+    save();
+    applyTheme();
+  };
+  accentRow.append(accentLabel, accent);
+  root.append(accentRow);
 }
 async function json(url, options = {}) {
   const headers = new Headers(options.headers || {});
@@ -460,6 +490,7 @@ document.querySelector('[data-action="reset-customization"]').onclick = () => {
   prefs.widgetOrder = ['platform', 'plugins', 'performance', 'security', 'filesystem'];
   prefs.widgetVisibility = Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
   prefs.theme = 'light';
+  prefs.accent = 'violet';
   save();
   applyTheme();
   renderNav();

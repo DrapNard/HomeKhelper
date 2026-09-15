@@ -321,6 +321,12 @@ struct UiPreferences {
     #[serde(default = "default_widget_visibility")]
     widget_visibility: BTreeMap<String, bool>,
     theme: String,
+    #[serde(default = "default_accent")]
+    accent: String,
+}
+
+fn default_accent() -> String {
+    "violet".into()
 }
 
 fn default_nav_order() -> Vec<String> {
@@ -361,6 +367,7 @@ impl Default for UiPreferences {
             ],
             widget_visibility: default_widget_visibility(),
             theme: "light".into(),
+            accent: default_accent(),
         }
     }
 }
@@ -747,6 +754,12 @@ fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static s
     }
     if !matches!(preferences.theme.as_str(), "light" | "dark") {
         return Err("theme preference is invalid");
+    }
+    if !matches!(
+        preferences.accent.as_str(),
+        "violet" | "blue" | "emerald" | "rose" | "amber"
+    ) {
+        return Err("accent preference is invalid");
     }
     Ok(())
 }
@@ -2447,11 +2460,20 @@ mod tests {
         .unwrap();
         assert!(validate_ui_preferences(&preferences).is_ok());
         assert_eq!(preferences.nav_order, default_nav_order());
+        assert_eq!(preferences.accent, "violet");
         assert!(
             preferences
                 .widget_visibility
                 .values()
                 .all(|visible| *visible)
+        );
+        let invalid_accent = UiPreferences {
+            accent: "unknown".into(),
+            ..UiPreferences::default()
+        };
+        assert_eq!(
+            validate_ui_preferences(&invalid_accent),
+            Err("accent preference is invalid")
         );
     }
     use homekhelper_secrets::{SecretBackendKind, SecretStore};

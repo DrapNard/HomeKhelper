@@ -1113,6 +1113,18 @@ dialog form {
 [data-theme='dark'] .empty-app {
   background: rgba(30, 31, 42, 0.6);
 }
+[data-accent='blue'] {
+  --accent: #3378e8;
+}
+[data-accent='emerald'] {
+  --accent: #159570;
+}
+[data-accent='rose'] {
+  --accent: #d45882;
+}
+[data-accent='amber'] {
+  --accent: #c47c15;
+}
 #toast {
   position: fixed;
   z-index: 10;
