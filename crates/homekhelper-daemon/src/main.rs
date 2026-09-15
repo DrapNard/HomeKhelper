@@ -15,7 +15,7 @@ use homekhelper_module_backup::BackupPlugin;
 use homekhelper_module_devices::DevicesPlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
-use homekhelper_module_files_host::HostFilesPlugin;
+use homekhelper_module_files_host::{HostFilesPlugin, UnixSocketHostFilesystemApplier};
 #[cfg(target_os = "linux")]
 use homekhelper_module_kvm::KvmPlugin;
 #[cfg(target_os = "linux")]
@@ -542,9 +542,6 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(FilesPlugin::new("data")))
         .await?;
-    if config.host_files_runtime {
-        core.plugins.register(Arc::new(HostFilesPlugin)).await?;
-    }
     core.plugins
         .register(Arc::new(NotificationsPlugin::default()))
         .await?;
@@ -621,6 +618,17 @@ async fn main() -> Result<()> {
         None => Arc::new(SharesPlugin::new(config.managed_share_root.clone())),
     };
     core.plugins.register(shares).await?;
+    if config.host_files_runtime {
+        let socket = config
+            .privileged_socket
+            .as_ref()
+            .expect("validated host filesystem socket");
+        core.plugins
+            .register(Arc::new(HostFilesPlugin::with_applier(Arc::new(
+                UnixSocketHostFilesystemApplier::new(socket),
+            ))))
+            .await?;
+    }
     if config.docker_runtime {
         if DockerPlugin::is_available() {
             core.plugins

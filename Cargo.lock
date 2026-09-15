@@ -1051,7 +1051,9 @@ dependencies = [
  "anyhow",
  "async-trait",
  "homekhelper-plugin-api",
+ "homekhelper-privileged",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

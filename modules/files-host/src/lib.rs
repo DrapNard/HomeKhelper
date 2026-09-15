@@ -1,13 +1,81 @@
 //! Optional host-filesystem integration. Privileged transport is intentionally not enabled until
 //! its typed helper protocol and browser elevation validation are connected.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
+use homekhelper_privileged::{HostFilesystemEntry, PrivilegedRequest, PrivilegedResponse};
+use std::{path::PathBuf, sync::Arc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub struct HostFilesPlugin;
+const HELPER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[async_trait]
+pub trait HostFilesystemApplier: Send + Sync {
+    async fn list(&self, path: PathBuf) -> Result<Vec<HostFilesystemEntry>>;
+}
+
+pub struct UnixSocketHostFilesystemApplier {
+    socket: PathBuf,
+}
+
+impl UnixSocketHostFilesystemApplier {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl HostFilesystemApplier for UnixSocketHostFilesystemApplier {
+    async fn list(&self, path: PathBuf) -> Result<Vec<HostFilesystemEntry>> {
+        let request = serde_json::to_vec(&PrivilegedRequest::HostFilesystemList { path })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("host filesystem request exceeds the privileged helper limit")
+        }
+        tokio::time::timeout(HELPER_REQUEST_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|error| {
+                    anyhow!("connect to privileged host filesystem helper: {error}")
+                })?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                bail!("privileged helper response exceeds 1 MiB")
+            }
+            match serde_json::from_slice(&response)
+                .map_err(|error| anyhow!("invalid privileged helper response: {error}"))?
+            {
+                PrivilegedResponse::HostFilesystemEntries { entries } => Ok(entries),
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged host filesystem request rejected: {message}")
+                }
+                _ => bail!("privileged helper returned an unexpected response"),
+            }
+        })
+        .await
+        .context("privileged host filesystem helper did not respond within five seconds")?
+    }
+}
+
+pub struct HostFilesPlugin {
+    applier: Arc<dyn HostFilesystemApplier>,
+}
+
+impl HostFilesPlugin {
+    pub fn with_applier(applier: Arc<dyn HostFilesystemApplier>) -> Self {
+        Self { applier }
+    }
+}
 
 fn host_resource(path: &str) -> Result<String> {
     let path = std::path::Path::new(path);
@@ -77,8 +145,19 @@ impl Plugin for HostFilesPlugin {
         }
         host_resource(path)
     }
-    async fn invoke(&self, _: &str, _: serde_json::Value) -> Result<serde_json::Value> {
-        bail!("host filesystem transport is not configured")
+    async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        if operation != "list" {
+            bail!("unknown host filesystem operation")
+        }
+        let path = input
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("path is required"))?;
+        let resource = host_resource(path)?;
+        let path = resource
+            .strip_prefix("host-file:")
+            .expect("constructed host resource");
+        Ok(serde_json::json!({ "entries": self.applier.list(PathBuf::from(path)).await? }))
     }
 }
 

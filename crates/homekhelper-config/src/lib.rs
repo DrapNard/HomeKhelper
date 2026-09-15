@@ -353,6 +353,9 @@ fn validate_security(config: &Config) -> Result<()> {
     if (config.docker_runtime || config.podman_runtime) && config.privileged_socket.is_none() {
         bail!("container runtimes require HOMEKHELPER_PRIVILEGED_SOCKET")
     }
+    if config.host_files_runtime && config.privileged_socket.is_none() {
+        bail!("HOMEKHELPER_HOST_FILES_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
     if config.apple_container_runtime && !cfg!(target_os = "macos") {
         bail!("HOMEKHELPER_APPLE_CONTAINER_RUNTIME is supported only on macOS")
     }

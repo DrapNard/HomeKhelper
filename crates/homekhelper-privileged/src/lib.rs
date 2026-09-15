@@ -13,6 +13,25 @@ use uuid::Uuid;
 pub const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 4 * 1024;
 pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 256 * 1024;
+/// Host directory listings are deliberately bounded so a privileged request cannot turn into an
+/// unbounded memory transfer through the daemon.
+pub const MAX_HOST_DIRECTORY_ENTRIES: usize = 512;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostFilesystemEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: HostFilesystemEntryKind,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostFilesystemEntryKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
+}
 
 /// The only share transports understood by the privileged helper. It deliberately
 /// does not offer arbitrary command execution or arbitrary file writes.
@@ -77,6 +96,12 @@ pub enum PrivilegedRequest {
         #[serde(default)]
         image: Option<String>,
     },
+    /// Read-only directory discovery for the explicit host-files provider. This is intentionally
+    /// not an arbitrary filesystem API: mutations and file contents use separate reviewed
+    /// request variants when their symlink-safe implementations are ready.
+    HostFilesystemList {
+        path: PathBuf,
+    },
 }
 
 /// The only response accepted by the daemon-side transport. Errors are descriptive but do not
@@ -86,6 +111,7 @@ pub enum PrivilegedRequest {
 pub enum PrivilegedResponse {
     Applied,
     Containers { output: String },
+    HostFilesystemEntries { entries: Vec<HostFilesystemEntry> },
     Rejected { message: String },
 }
 
@@ -143,6 +169,7 @@ pub trait SystemActions {
         id: Option<&str>,
         image: Option<&str>,
     ) -> Result<String>;
+    fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
 }
 
 /// Decode exactly one bounded JSON request. Both stdin mode and the Unix-socket service use this
@@ -194,7 +221,44 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::HostFilesystemList { path } => {
+            match validate_host_directory_path(path) {
+                Ok(path) => match actions.list_host_directory(&path) {
+                    Ok(entries) if entries.len() <= MAX_HOST_DIRECTORY_ENTRIES => {
+                        PrivilegedResponse::HostFilesystemEntries { entries }
+                    }
+                    Ok(_) => PrivilegedResponse::Rejected {
+                        message: "host directory listing exceeds its limit".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
     }
+}
+
+fn validate_host_directory_path(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute()
+        || path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!("host filesystem path is invalid")
+    }
+    // Kernel virtual filesystems are not a file-browser surface. In particular, browsing them
+    // can expose volatile process data or block on device-backed pseudo-files.
+    for prohibited in ["/dev", "/proc", "/sys", "/run"] {
+        if path == Path::new(prohibited) || path.starts_with(prohibited) {
+            bail!("host filesystem path is not browseable")
+        }
+    }
+    Ok(path.to_path_buf())
 }
 
 fn validate_container_request(
@@ -789,6 +853,10 @@ mod tests {
         ) -> Result<String> {
             bail!("container runtime is unavailable")
         }
+
+        fn list_host_directory(&self, _: &Path) -> Result<Vec<HostFilesystemEntry>> {
+            Ok(Vec::new())
+        }
     }
 
     #[test]
@@ -815,6 +883,26 @@ mod tests {
                 .unwrap()
                 .contains(r#""runtime":"podman""#)
         );
+    }
+
+    #[test]
+    fn host_filesystem_request_rejects_traversal_and_kernel_virtual_paths() {
+        let actions = TestActions::stable();
+        let paths = paths("host-filesystem-validation");
+        for path in [
+            PathBuf::from("relative"),
+            PathBuf::from("/srv/../etc"),
+            PathBuf::from("/proc"),
+        ] {
+            assert!(matches!(
+                handle_request(
+                    &PrivilegedRequest::HostFilesystemList { path },
+                    &paths,
+                    &actions,
+                ),
+                PrivilegedResponse::Rejected { .. }
+            ));
+        }
     }
 
     #[test]
@@ -1047,6 +1135,9 @@ mod tests {
                 image: Option<&str>,
             ) -> Result<String> {
                 self.0.manage_container(runtime, action, id, image)
+            }
+            fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
+                self.0.list_host_directory(path)
             }
         }
 

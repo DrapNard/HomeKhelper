@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
-    ContainerAction, ContainerRuntime, HelperPaths, PrivilegedResponse, ShareDefinition,
-    ShareProvider, SystemActions, handle_request, plan, request_from_reader,
+    ContainerAction, ContainerRuntime, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
+    PrivilegedResponse, ShareDefinition, ShareProvider, SystemActions, handle_request, plan,
+    request_from_reader,
 };
 use std::{
     fs,
@@ -159,6 +160,40 @@ impl SystemActions for LinuxActions {
         }
         String::from_utf8(output.stdout)
             .with_context(|| format!("{display_name} lifecycle output is not UTF-8"))
+    }
+
+    fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
+        let metadata = fs::symlink_metadata(path)
+            .with_context(|| format!("inspect host directory {}", path.display()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("host filesystem path must be a real directory")
+        }
+        let mut entries = Vec::new();
+        for entry in
+            fs::read_dir(path).with_context(|| format!("read host directory {}", path.display()))?
+        {
+            if entries.len() == homekhelper_privileged::MAX_HOST_DIRECTORY_ENTRIES {
+                break;
+            }
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let kind = if file_type.is_dir() {
+                HostFilesystemEntryKind::Directory
+            } else if file_type.is_file() {
+                HostFilesystemEntryKind::File
+            } else if file_type.is_symlink() {
+                HostFilesystemEntryKind::Symlink
+            } else {
+                HostFilesystemEntryKind::Other
+            };
+            entries.push(HostFilesystemEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: entry.path(),
+                kind,
+            });
+        }
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(entries)
     }
 }
 
@@ -320,6 +355,9 @@ fn main() -> Result<()> {
             match handle_request(&request, &HelperPaths::default(), &LinuxActions) {
                 PrivilegedResponse::Applied => {}
                 PrivilegedResponse::Containers { output } => println!("{output}"),
+                PrivilegedResponse::HostFilesystemEntries { entries } => {
+                    println!("{}", serde_json::to_string(&entries)?);
+                }
                 PrivilegedResponse::Rejected { message } => bail!(message),
             }
         }
