@@ -10,6 +10,7 @@ let commandSelection = 0;
 let fileBrowserPath = '';
 let hostFileBrowserPath = '/';
 let appsUnavailable = false;
+let visiblePluginIds = null;
 let currentSubject = null;
 let latestDashboard = null;
 const key = 'homekhelper.bootstrap.layout';
@@ -103,7 +104,7 @@ function renderNav() {
   const root = document.querySelector('#nav');
   root.innerHTML = '';
   for (const [id, icon, label] of orderedNavDefaults()) {
-    if (!prefs.nav[id]) continue;
+    if (!prefs.nav[id] || !defaultNavIsAvailable(id)) continue;
     const b = document.createElement('button');
     b.className = 'nav-item' + (id === activeView ? ' active' : '');
     b.innerHTML = `<span>${icon}</span><span>${label}</span>`;
@@ -111,6 +112,11 @@ function renderNav() {
     root.append(b);
   }
   renderPluginNav();
+}
+function defaultNavIsAvailable(id) {
+  if (!visiblePluginIds) return true;
+  const plugin = { files: 'files.core', apps: 'apps.core' }[id];
+  return !plugin || visiblePluginIds.has(plugin);
 }
 function orderedNavDefaults() {
   return prefs.navOrder
@@ -121,6 +127,7 @@ function renderSettings() {
   const root = document.querySelector('#nav-settings');
   root.innerHTML = '';
   for (const [id, , label] of orderedNavDefaults()) {
+    if (!defaultNavIsAvailable(id)) continue;
     const row = document.createElement('label');
     row.className = 'setting-row';
     row.innerHTML = `<span>${label}</span><input type="checkbox" ${prefs.nav[id] ? 'checked' : ''}>`;
@@ -246,6 +253,7 @@ async function refresh() {
       dashboardApps(),
     ]);
     pluginUi = ui;
+    visiblePluginIds = new Set(plugins.map((plugin) => plugin.id));
     installedApps = apps.filter((app) => app.enabled);
     latestDashboard = { health, plugins, performance };
     document.querySelector('#server-status').textContent = 'Server online';
@@ -426,7 +434,7 @@ document.querySelector('[data-action="theme"]').onclick = () => {
 };
 function commandEntries() {
   const entries = orderedNavDefaults()
-    .filter(([id]) => prefs.nav[id])
+    .filter(([id]) => prefs.nav[id] && defaultNavIsAvailable(id))
     .map(([id, icon, label]) => ({
       kind: 'Page',
       icon,

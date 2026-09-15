@@ -2032,22 +2032,44 @@ async fn visible_plugin_ui(
 ) -> Vec<(String, homekhelper_plugin_api::UiContribution)> {
     let mut contributions = Vec::new();
     for (plugin_id, contribution) in core.plugins.ui_contributions() {
-        let decision = core
-            .policy
-            .evaluate(
-                subject,
-                &PolicyRequest {
-                    resource: format!("plugin:{plugin_id}"),
-                    action: "plugin.view".into(),
-                    context: context.clone(),
-                },
-            )
-            .await;
-        if decision.allowed {
+        if plugin_is_visible(core, subject, &plugin_id, &context).await {
             contributions.push((plugin_id, contribution));
         }
     }
     contributions
+}
+
+async fn visible_plugin_metadata(
+    core: &Core,
+    subject: &Subject,
+    context: BTreeMap<String, String>,
+) -> Vec<homekhelper_plugin_api::PluginMetadata> {
+    let mut metadata = Vec::new();
+    for plugin in core.plugins.list() {
+        if plugin_is_visible(core, subject, &plugin.id, &context).await {
+            metadata.push(plugin);
+        }
+    }
+    metadata
+}
+
+async fn plugin_is_visible(
+    core: &Core,
+    subject: &Subject,
+    plugin_id: &str,
+    context: &BTreeMap<String, String>,
+) -> bool {
+    core.policy
+        .evaluate(
+            subject,
+            &PolicyRequest {
+                resource: format!("plugin:{plugin_id}"),
+                action: "plugin.view".into(),
+                context: context.clone(),
+            },
+        )
+        .await
+        .allowed
 }
 
 async fn plugin_statuses(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -2058,10 +2080,12 @@ async fn plugin_statuses(State(state): State<ApiState>, headers: HeaderMap) -> R
 }
 
 async fn plugins(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authorize(&state, &headers, "plugins", "plugin.view").await {
-        return r.into_response();
-    }
-    Json(state.core.plugins.list()).into_response()
+    let subject = match authorize(&state, &headers, "plugins", "plugin.view").await {
+        Ok(subject) => subject,
+        Err(response) => return response.into_response(),
+    };
+    Json(visible_plugin_metadata(&state.core, &subject, trusted_policy_context(&headers)).await)
+        .into_response()
 }
 
 async fn external_plugins(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -2477,6 +2501,9 @@ mod tests {
         let pages = visible_plugin_ui(&core, &user.subject(), BTreeMap::new()).await;
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].0, "visible.plugin");
+        let plugins = visible_plugin_metadata(&core, &user.subject(), BTreeMap::new()).await;
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].id, "visible.plugin");
     }
 
     #[derive(Default)]
