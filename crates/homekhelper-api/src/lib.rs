@@ -2053,6 +2053,20 @@ async fn visible_plugin_metadata(
     metadata
 }
 
+async fn visible_plugin_statuses(
+    core: &Core,
+    subject: &Subject,
+    context: BTreeMap<String, String>,
+) -> Vec<(homekhelper_plugin_api::PluginMetadata, serde_json::Value)> {
+    let mut statuses = Vec::new();
+    for (metadata, status) in core.plugins.statuses() {
+        if plugin_is_visible(core, subject, &metadata.id, &context).await {
+            statuses.push((metadata, status));
+        }
+    }
+    statuses
+}
+
 async fn plugin_is_visible(
     core: &Core,
     subject: &Subject,
@@ -2073,10 +2087,12 @@ async fn plugin_is_visible(
 }
 
 async fn plugin_statuses(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authorize(&state, &headers, "plugins", "plugin.view").await {
-        return r.into_response();
-    }
-    Json(state.core.plugins.statuses()).into_response()
+    let subject = match authorize(&state, &headers, "plugins", "plugin.view").await {
+        Ok(subject) => subject,
+        Err(response) => return response.into_response(),
+    };
+    Json(visible_plugin_statuses(&state.core, &subject, trusted_policy_context(&headers)).await)
+        .into_response()
 }
 
 async fn plugins(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -2504,6 +2520,9 @@ mod tests {
         let plugins = visible_plugin_metadata(&core, &user.subject(), BTreeMap::new()).await;
         assert_eq!(plugins.len(), 1);
         assert_eq!(plugins[0].id, "visible.plugin");
+        let statuses = visible_plugin_statuses(&core, &user.subject(), BTreeMap::new()).await;
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].0.id, "visible.plugin");
     }
 
     #[derive(Default)]
