@@ -199,17 +199,33 @@ async function json(url, options = {}) {
     showLogin();
     throw new Error('Sign in required');
   }
-  if (!r.ok) throw new Error(await r.text());
+  if (!r.ok) {
+    const error = new Error(await r.text());
+    error.status = r.status;
+    throw error;
+  }
   return r.json();
 }
+
+async function optionalJson(url, fallback, options = {}) {
+  try {
+    return await json(url, options);
+  } catch (error) {
+    // A normal family/guest account may legitimately have no permission for Apps or a plugin
+    // page. That must not make the entire Home workspace look offline.
+    if (error.status === 403 || error.status === 404) return fallback;
+    throw error;
+  }
+}
+
 async function refresh() {
   try {
     const [health, plugins, performance, ui, apps] = await Promise.all([
       json('/api/v1/health'),
       json('/api/v1/plugins'),
       json('/api/v1/performance'),
-      json('/api/v1/ui/contributions'),
-      json('/api/v1/plugins/apps.core/operations/list', {
+      optionalJson('/api/v1/ui/contributions', []),
+      optionalJson('/api/v1/plugins/apps.core/operations/list', [], {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{}',
