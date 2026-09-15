@@ -442,27 +442,27 @@
           under Customize.
         </p>
         <div class="settings-tabs" role="tablist" aria-label="Server settings sections">
-          <button type="button" role="tab" data-settings-tab="overview">Overview</button>
-          <button type="button" role="tab" data-settings-tab="accounts">Accounts</button>
-          <button type="button" role="tab" data-settings-tab="access">Access</button>
-          <button type="button" role="tab" data-settings-tab="extensions">Extensions</button>
-          <button type="button" role="tab" data-settings-tab="audit">Audit</button>
+          <button type="button" role="tab" aria-controls="settings-overview" data-settings-tab="overview">Overview</button>
+          <button type="button" role="tab" aria-controls="settings-accounts" data-settings-tab="accounts">Accounts</button>
+          <button type="button" role="tab" aria-controls="settings-access" data-settings-tab="access">Access</button>
+          <button type="button" role="tab" aria-controls="settings-extensions" data-settings-tab="extensions">Extensions</button>
+          <button type="button" role="tab" aria-controls="settings-audit" data-settings-tab="audit">Audit</button>
         </div>
-        <section class="settings-section" data-settings-section="overview">
+        <section id="settings-overview" class="settings-section" role="tabpanel" data-settings-section="overview">
           <div id="server-settings" class="settings-list"></div>
           <div id="server-api-token" class="settings-list"></div>
         </section>
-        <section class="settings-section" data-settings-section="accounts" hidden>
+        <section id="settings-accounts" class="settings-section" role="tabpanel" data-settings-section="accounts" hidden>
           <div id="server-users" class="settings-list"></div>
           <div id="server-groups" class="settings-list"></div>
         </section>
-        <section class="settings-section" data-settings-section="access" hidden>
+        <section id="settings-access" class="settings-section" role="tabpanel" data-settings-section="access" hidden>
           <div id="server-acl" class="settings-list"></div>
         </section>
-        <section class="settings-section" data-settings-section="extensions" hidden>
+        <section id="settings-extensions" class="settings-section" role="tabpanel" data-settings-section="extensions" hidden>
           <div id="server-plugins" class="settings-list"></div>
         </section>
-        <section class="settings-section" data-settings-section="audit" hidden>
+        <section id="settings-audit" class="settings-section" role="tabpanel" data-settings-section="audit" hidden>
           <div id="server-audit" class="settings-list"></div>
         </section>
         <div class="dialog-actions"><button class="soft-button">Done</button></div>

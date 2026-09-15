@@ -609,6 +609,20 @@ function selectSettingsTab(name) {
 }
 document.querySelectorAll('[data-settings-tab]').forEach((tab) => {
   tab.onclick = () => selectSettingsTab(tab.dataset.settingsTab);
+  tab.onkeydown = (event) => {
+    const tabs = [...document.querySelectorAll('[data-settings-tab]')];
+    const index = tabs.indexOf(tab);
+    let destination;
+    if (event.key === 'ArrowRight') destination = (index + 1) % tabs.length;
+    if (event.key === 'ArrowLeft') destination = (index - 1 + tabs.length) % tabs.length;
+    if (event.key === 'Home') destination = 0;
+    if (event.key === 'End') destination = tabs.length - 1;
+    if (destination === undefined) return;
+    event.preventDefault();
+    const next = tabs[destination];
+    selectSettingsTab(next.dataset.settingsTab);
+    next.focus();
+  };
 });
 document.querySelector('[data-action="settings"]').onclick = async () => {
   const root = document.querySelector('#server-settings');
