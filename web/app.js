@@ -8,6 +8,7 @@ let serverGroups = [];
 let installedApps = [];
 let commandSelection = 0;
 let fileBrowserPath = '';
+let hostFileBrowserPath = '/';
 let currentSubject = null;
 let latestDashboard = null;
 const key = 'homekhelper.bootstrap.layout';
@@ -1516,6 +1517,10 @@ async function selectPluginPage(pluginId, title) {
       await renderBackupsManager(page);
       return;
     }
+    if (pluginId === 'files.host') {
+      await renderHostFileBrowser(page);
+      return;
+    }
     await hkPluginConsole(pluginId, page);
   } catch (error) {
     renderPluginError(page, error);
@@ -1536,6 +1541,98 @@ async function fileOperation(operation, input) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(input),
   });
+}
+
+async function hostFileOperation(operation, input) {
+  return json(`/api/v1/plugins/files.host/operations/${operation}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+}
+
+function hostFileBreadcrumb(root, path) {
+  const nav = document.createElement('nav');
+  nav.className = 'file-breadcrumb';
+  const home = document.createElement('button');
+  home.type = 'button';
+  home.textContent = 'Host /';
+  home.onclick = () => {
+    hostFileBrowserPath = '/';
+    renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
+  };
+  nav.append(home);
+  let accumulated = '';
+  for (const part of path.split('/').filter(Boolean)) {
+    accumulated += `/${part}`;
+    const separator = document.createElement('span');
+    separator.textContent = '/';
+    const crumb = document.createElement('button');
+    crumb.type = 'button';
+    crumb.textContent = part;
+    const destination = accumulated;
+    crumb.onclick = () => {
+      hostFileBrowserPath = destination;
+      renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
+    };
+    nav.append(separator, crumb);
+  }
+  return nav;
+}
+
+async function renderHostFileBrowser(root) {
+  root.replaceChildren();
+  const shell = document.createElement('div');
+  shell.className = 'file-browser';
+  const heading = document.createElement('div');
+  heading.className = 'file-browser-heading';
+  const title = document.createElement('div');
+  const eyebrow = document.createElement('div');
+  eyebrow.className = 'eyebrow';
+  eyebrow.textContent = 'Privileged provider · read only';
+  const h2 = document.createElement('h2');
+  h2.textContent = 'System files';
+  const warning = document.createElement('p');
+  warning.className = 'hint';
+  warning.textContent = 'Only directories authorized by the server ACL are visible. Kernel pseudo-filesystems are intentionally unavailable.';
+  title.append(eyebrow, h2, warning);
+  heading.append(title);
+  shell.append(heading, hostFileBreadcrumb(root, hostFileBrowserPath));
+  const list = document.createElement('section');
+  list.className = 'file-list';
+  const result = await hostFileOperation('list', { path: hostFileBrowserPath });
+  const entries = result.entries || [];
+  entries.sort((left, right) => {
+    if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1;
+    return left.name.localeCompare(right.name);
+  });
+  if (!entries.length) {
+    const empty = document.createElement('p');
+    empty.className = 'file-empty';
+    empty.textContent = 'This directory is empty, unavailable, or has no visible entries.';
+    list.append(empty);
+  }
+  for (const entry of entries) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'file-row';
+    row.disabled = entry.kind !== 'directory';
+    const icon = document.createElement('span');
+    icon.className = 'file-row-icon';
+    icon.textContent = entry.kind === 'directory' ? '▣' : entry.kind === 'symlink' ? '↗' : '≡';
+    const label = document.createElement('span');
+    label.textContent = entry.name;
+    const detail = document.createElement('small');
+    detail.textContent = entry.kind === 'directory' ? 'Folder' : entry.kind;
+    row.append(icon, label, detail);
+    row.onclick = () => {
+      hostFileBrowserPath = entry.path;
+      renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
+    };
+    list.append(row);
+  }
+  shell.append(list);
+  root.append(shell);
 }
 
 function filePath(parent, name) {

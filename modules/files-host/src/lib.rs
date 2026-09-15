@@ -125,8 +125,7 @@ impl Plugin for HostFilesPlugin {
             id: "list".into(),
             title: "List host directory".into(),
             description:
-                "Requires host filesystem ACL and temporary browser elevation for sensitive paths."
-                    .into(),
+                "Read-only host directory listing protected by the central filesystem ACL.".into(),
             kind: OperationKind::Query,
             capability: "filesystem.host.read".into(),
             input_example: serde_json::json!({"path":"/"}),
