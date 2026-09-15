@@ -197,6 +197,32 @@ function renderSettings() {
     row.append(label, input);
     root.append(row);
   }
+  const displayHeading = document.createElement('h3');
+  displayHeading.className = 'customize-heading';
+  displayHeading.textContent = 'Display';
+  root.append(displayHeading);
+  const themeRow = document.createElement('label');
+  themeRow.className = 'setting-row';
+  const themeLabel = document.createElement('span');
+  themeLabel.textContent = 'Theme';
+  const theme = document.createElement('select');
+  for (const [value, label] of [
+    ['light', 'Light'],
+    ['dark', 'Dark'],
+  ]) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    option.selected = prefs.theme === value;
+    theme.append(option);
+  }
+  theme.onchange = () => {
+    prefs.theme = theme.value;
+    save();
+    applyTheme();
+  };
+  themeRow.append(themeLabel, theme);
+  root.append(themeRow);
 }
 async function json(url, options = {}) {
   const headers = new Headers(options.headers || {});

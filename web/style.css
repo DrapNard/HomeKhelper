@@ -614,6 +614,14 @@ dialog form {
   padding: 12px 3px;
   border-bottom: 1px solid var(--border);
 }
+.setting-row select {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 6px 28px 6px 9px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
 .audit-row {
   display: flex;
   align-items: start;
@@ -1078,6 +1086,10 @@ dialog form {
   color: #f3f3f8;
 }
 [data-theme='dark'] .field-label input {
+  background: #1d1e27;
+  color: #f3f3f8;
+}
+[data-theme='dark'] .setting-row select {
   background: #1d1e27;
   color: #f3f3f8;
 }
