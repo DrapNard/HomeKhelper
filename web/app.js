@@ -719,8 +719,9 @@ function renderExternalPlugins(root, plugins) {
 
 async function renderPasskeyRegistration(root) {
   if (!passkeysConfigured || !window.PublicKeyCredential) return;
+  root.querySelectorAll('.passkey-row').forEach((row) => row.remove());
   const row = document.createElement('div');
-  row.className = 'setting-row';
+  row.className = 'setting-row passkey-row';
   const text = document.createElement('div');
   const label = document.createElement('strong');
   label.textContent = 'Passkeys';
@@ -749,7 +750,7 @@ async function renderPasskeyRegistration(root) {
     const registered = await json('/api/v1/auth/passkeys');
     for (const passkey of registered) {
       const item = document.createElement('div');
-      item.className = 'setting-row';
+      item.className = 'setting-row passkey-row';
       const title = document.createElement('span');
       title.textContent = 'Registered passkey';
       const remove = document.createElement('button');
