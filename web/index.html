@@ -35,8 +35,16 @@
             <h1 id="page-title">Home</h1>
           </div>
           <div class="header-actions">
-            <button class="icon-button search-button" data-action="search" title="Search apps and pages">Search</button>
-            <button class="icon-button theme-button" data-action="theme" title="Toggle dark theme">Dark</button>
+            <button
+              class="icon-button search-button"
+              data-action="search"
+              title="Search apps and pages"
+            >
+              Search
+            </button>
+            <button class="icon-button theme-button" data-action="theme" title="Toggle dark theme">
+              Dark
+            </button>
             <button id="logout" class="avatar" title="Sign out" aria-label="Sign out">D</button>
           </div>
         </header>
@@ -269,7 +277,9 @@
           <button class="icon-button" type="button" data-action="close-rename-file">×</button>
         </div>
         <p id="rename-file-error" class="login-error" hidden></p>
-        <label class="field-label">New name<input id="rename-file-name" name="name" maxlength="255" required /></label>
+        <label class="field-label"
+          >New name<input id="rename-file-name" name="name" maxlength="255" required
+        /></label>
         <div class="dialog-actions">
           <button class="link-button" type="button" data-action="close-rename-file">Cancel</button>
           <button class="soft-button" type="submit">Rename</button>
@@ -286,8 +296,8 @@
           <button class="icon-button" type="button" data-action="close-host-access">×</button>
         </div>
         <p class="login-error">
-          You are about to unlock access to the server’s real filesystem, including protected
-          system files. Changes can stop the server or operating system.
+          You are about to unlock access to the server’s real filesystem, including protected system
+          files. Changes can stop the server or operating system.
         </p>
         <p>The unlock is limited to this browser session and expires after five minutes.</p>
         <p id="host-access-error" class="login-error" hidden></p>
@@ -300,8 +310,8 @@
             required
         /></label>
         <label class="checkbox-label"
-          ><input name="acknowledged" type="checkbox" required /> I understand that this can
-          modify protected system files.</label
+          ><input name="acknowledged" type="checkbox" required /> I understand that this can modify
+          protected system files.</label
         >
         <div class="dialog-actions">
           <button class="link-button" type="button" data-action="close-host-access">Cancel</button>
@@ -442,27 +452,86 @@
           under Customize.
         </p>
         <div class="settings-tabs" role="tablist" aria-label="Server settings sections">
-          <button type="button" role="tab" aria-controls="settings-overview" data-settings-tab="overview">Overview</button>
-          <button type="button" role="tab" aria-controls="settings-accounts" data-settings-tab="accounts">Accounts</button>
-          <button type="button" role="tab" aria-controls="settings-access" data-settings-tab="access">Access</button>
-          <button type="button" role="tab" aria-controls="settings-extensions" data-settings-tab="extensions">Extensions</button>
-          <button type="button" role="tab" aria-controls="settings-audit" data-settings-tab="audit">Audit</button>
+          <button
+            type="button"
+            role="tab"
+            aria-controls="settings-overview"
+            data-settings-tab="overview"
+          >
+            Overview
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-controls="settings-accounts"
+            data-settings-tab="accounts"
+          >
+            Accounts
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-controls="settings-access"
+            data-settings-tab="access"
+          >
+            Access
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-controls="settings-extensions"
+            data-settings-tab="extensions"
+          >
+            Extensions
+          </button>
+          <button type="button" role="tab" aria-controls="settings-audit" data-settings-tab="audit">
+            Audit
+          </button>
         </div>
-        <section id="settings-overview" class="settings-section" role="tabpanel" data-settings-section="overview">
+        <section
+          id="settings-overview"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="overview"
+        >
           <div id="server-settings" class="settings-list"></div>
           <div id="server-api-token" class="settings-list"></div>
         </section>
-        <section id="settings-accounts" class="settings-section" role="tabpanel" data-settings-section="accounts" hidden>
+        <section
+          id="settings-accounts"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="accounts"
+          hidden
+        >
           <div id="server-users" class="settings-list"></div>
           <div id="server-groups" class="settings-list"></div>
         </section>
-        <section id="settings-access" class="settings-section" role="tabpanel" data-settings-section="access" hidden>
+        <section
+          id="settings-access"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="access"
+          hidden
+        >
           <div id="server-acl" class="settings-list"></div>
         </section>
-        <section id="settings-extensions" class="settings-section" role="tabpanel" data-settings-section="extensions" hidden>
+        <section
+          id="settings-extensions"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="extensions"
+          hidden
+        >
           <div id="server-plugins" class="settings-list"></div>
         </section>
-        <section id="settings-audit" class="settings-section" role="tabpanel" data-settings-section="audit" hidden>
+        <section
+          id="settings-audit"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="audit"
+          hidden
+        >
           <div id="server-audit" class="settings-list"></div>
         </section>
         <div class="dialog-actions"><button class="soft-button">Done</button></div>

@@ -367,7 +367,11 @@ kbd {
   padding: 1px 5px;
   background: var(--surface);
   color: var(--muted);
-  font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font:
+    11px ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
 }
 .command-results {
   display: grid;
@@ -944,7 +948,11 @@ dialog form {
   padding: 12px;
   background: transparent;
   color: inherit;
-  font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font:
+    13px ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
   line-height: 1.5;
 }
 .file-editor-actions {

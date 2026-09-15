@@ -187,11 +187,7 @@ function renderSettings() {
       prefs.widgetVisibility[id] = input.checked;
       save();
       if (latestDashboard) {
-        renderWidgets(
-          latestDashboard.health,
-          latestDashboard.plugins,
-          latestDashboard.performance,
-        );
+        renderWidgets(latestDashboard.health, latestDashboard.plugins, latestDashboard.performance);
       }
     };
     row.append(label, input);
@@ -865,7 +861,11 @@ function clearHostFilesystemElevation() {
 
 function hostFilesystemElevationActive() {
   const expiry = Number(sessionStorage.getItem(hostAccessExpiryKey));
-  if (!sessionStorage.getItem(hostAccessTokenKey) || !Number.isFinite(expiry) || expiry <= Date.now() / 1000) {
+  if (
+    !sessionStorage.getItem(hostAccessTokenKey) ||
+    !Number.isFinite(expiry) ||
+    expiry <= Date.now() / 1000
+  ) {
     clearHostFilesystemElevation();
     return false;
   }
@@ -1563,7 +1563,8 @@ async function signOut() {
   }
 }
 document.querySelector('#logout').onclick = openAccountMenu;
-document.querySelector('#account-close').onclick = () => document.querySelector('#account-dialog').close();
+document.querySelector('#account-close').onclick = () =>
+  document.querySelector('#account-dialog').close();
 document.querySelector('#account-logout').onclick = signOut;
 
 function renderPluginNav() {
@@ -1699,7 +1700,8 @@ async function renderHostFileBrowser(root) {
   h2.textContent = 'System files';
   const warning = document.createElement('p');
   warning.className = 'hint';
-  warning.textContent = 'Only directories authorized by the server ACL are visible. Kernel pseudo-filesystems are intentionally unavailable.';
+  warning.textContent =
+    'Only directories authorized by the server ACL are visible. Kernel pseudo-filesystems are intentionally unavailable.';
   title.append(eyebrow, h2, warning);
   heading.append(title);
   shell.append(heading, hostFileBreadcrumb(root, hostFileBrowserPath));
@@ -2026,7 +2028,8 @@ async function renderAppsManager(root) {
   if (!apps.length) {
     const empty = document.createElement('p');
     empty.className = 'empty-app';
-    empty.textContent = 'No application launchers yet. Add one when an authorized app is available.';
+    empty.textContent =
+      'No application launchers yet. Add one when an authorized app is available.';
     grid.append(empty);
   }
   for (const app of apps.sort((left, right) => left.name.localeCompare(right.name))) {
@@ -2081,7 +2084,8 @@ async function renderAppsManager(root) {
     remove.className = 'link-button danger-button';
     remove.textContent = 'Remove';
     remove.onclick = async () => {
-      if (!window.confirm(`Remove the ${app.name} launcher? The app itself is not deleted.`)) return;
+      if (!window.confirm(`Remove the ${app.name} launcher? The app itself is not deleted.`))
+        return;
       remove.disabled = true;
       try {
         await json('/api/v1/plugins/apps.core/operations/remove', {
@@ -2198,10 +2202,15 @@ function shareEditor(root, existing = null) {
   form.append(
     protocolLabel,
     readOnly,
-    managerTextField('Allowed clients', 'allowed_clients', (existing?.allowed_clients || []).join(', '), {
-      multiline: true,
-      placeholder: '100.64.0.0/10, 192.168.1.20',
-    }),
+    managerTextField(
+      'Allowed clients',
+      'allowed_clients',
+      (existing?.allowed_clients || []).join(', '),
+      {
+        multiline: true,
+        placeholder: '100.64.0.0/10, 192.168.1.20',
+      },
+    ),
   );
   const feedback = document.createElement('p');
   feedback.className = 'login-error';
@@ -2253,7 +2262,9 @@ async function renderSharesManager(root) {
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
-  shell.append(managerHeading('Network storage', 'Shares', '+ Create share', () => shareEditor(root)));
+  shell.append(
+    managerHeading('Network storage', 'Shares', '+ Create share', () => shareEditor(root)),
+  );
   const intro = document.createElement('p');
   intro.className = 'plugin-console-intro';
   intro.textContent =
@@ -2275,7 +2286,9 @@ async function renderSharesManager(root) {
     top.className = 'app-manager-top';
     const icon = document.createElement('div');
     icon.className = 'app-icon';
-    icon.textContent = String(share.protocol || '?').slice(0, 1).toUpperCase();
+    icon.textContent = String(share.protocol || '?')
+      .slice(0, 1)
+      .toUpperCase();
     const details = document.createElement('div');
     const name = document.createElement('strong');
     name.textContent = share.name;
@@ -2338,12 +2351,19 @@ function backupEditor(root, existing = null) {
     }),
     managerTextField('Name', 'name', existing?.name || '', { required: true }),
     managerTextField('Source folder', 'source', existing?.source || '', { required: true }),
-    managerTextField('Destination folder', 'destination', existing?.destination || '', { required: true }),
-    managerTextField('Versions to retain (optional)', 'keep_versions', existing?.keep_versions ?? '', {
-      type: 'number',
-      min: '1',
-      max: '3650',
+    managerTextField('Destination folder', 'destination', existing?.destination || '', {
+      required: true,
     }),
+    managerTextField(
+      'Versions to retain (optional)',
+      'keep_versions',
+      existing?.keep_versions ?? '',
+      {
+        type: 'number',
+        min: '1',
+        max: '3650',
+      },
+    ),
   );
   const enabled = document.createElement('label');
   enabled.className = 'checkbox-label';
@@ -2362,7 +2382,8 @@ function backupEditor(root, existing = null) {
   cancel.type = 'button';
   cancel.className = 'link-button';
   cancel.textContent = 'Cancel';
-  cancel.onclick = () => renderBackupsManager(root).catch((error) => renderPluginError(root, error));
+  cancel.onclick = () =>
+    renderBackupsManager(root).catch((error) => renderPluginError(root, error));
   const save = document.createElement('button');
   save.type = 'submit';
   save.className = 'soft-button';
@@ -2400,7 +2421,9 @@ async function renderBackupsManager(root) {
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
-  shell.append(managerHeading('Protected copies', 'Backups', '+ Create backup job', () => backupEditor(root)));
+  shell.append(
+    managerHeading('Protected copies', 'Backups', '+ Create backup job', () => backupEditor(root)),
+  );
   const intro = document.createElement('p');
   intro.className = 'plugin-console-intro';
   intro.textContent =
