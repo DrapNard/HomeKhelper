@@ -2017,10 +2017,37 @@ async fn performance(State(state): State<ApiState>, headers: HeaderMap) -> Respo
 }
 
 async fn plugin_ui(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(r) = authorize(&state, &headers, "plugins.ui", "plugin.view").await {
-        return r.into_response();
+    let subject = match authorize(&state, &headers, "plugins.ui", "plugin.view").await {
+        Ok(subject) => subject,
+        Err(response) => return response.into_response(),
+    };
+    Json(visible_plugin_ui(&state.core, &subject, trusted_policy_context(&headers)).await)
+        .into_response()
+}
+
+async fn visible_plugin_ui(
+    core: &Core,
+    subject: &Subject,
+    context: BTreeMap<String, String>,
+) -> Vec<(String, homekhelper_plugin_api::UiContribution)> {
+    let mut contributions = Vec::new();
+    for (plugin_id, contribution) in core.plugins.ui_contributions() {
+        let decision = core
+            .policy
+            .evaluate(
+                subject,
+                &PolicyRequest {
+                    resource: format!("plugin:{plugin_id}"),
+                    action: "plugin.view".into(),
+                    context: context.clone(),
+                },
+            )
+            .await;
+        if decision.allowed {
+            contributions.push((plugin_id, contribution));
+        }
     }
-    Json(state.core.plugins.ui_contributions()).into_response()
+    contributions
 }
 
 async fn plugin_statuses(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -2391,6 +2418,66 @@ mod tests {
     use homekhelper_state::StateStore;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::JwkSet};
     use std::{collections::HashMap, sync::Mutex};
+
+    struct UiTestPlugin(&'static str);
+
+    #[async_trait]
+    impl homekhelper_plugin_api::Plugin for UiTestPlugin {
+        fn metadata(&self) -> homekhelper_plugin_api::PluginMetadata {
+            homekhelper_plugin_api::PluginMetadata {
+                id: self.0.into(),
+                name: self.0.into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: homekhelper_plugin_api::PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn ui(&self) -> Vec<homekhelper_plugin_api::UiContribution> {
+            vec![homekhelper_plugin_api::UiContribution::Page {
+                route: format!("/{}", self.0),
+                title: self.0.into(),
+                icon: "page".into(),
+            }]
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_ui_hides_pages_without_per_plugin_access() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.plugins
+            .register(Arc::new(UiTestPlugin("visible.plugin")))
+            .await
+            .unwrap();
+        core.plugins
+            .register(Arc::new(UiTestPlugin("hidden.plugin")))
+            .await
+            .unwrap();
+        let user = core
+            .auth
+            .create_user(
+                "limited-ui-user",
+                "Limited UI user",
+                "limited-ui-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "limited-ui-visible-plugin".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User(user.username.clone()),
+                resource: "plugin:visible.plugin".into(),
+                action: "plugin.view".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+
+        let pages = visible_plugin_ui(&core, &user.subject(), BTreeMap::new()).await;
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].0, "visible.plugin");
+    }
 
     #[derive(Default)]
     struct TestExternalPlugins {

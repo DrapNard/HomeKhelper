@@ -466,13 +466,15 @@ impl PolicyEngine {
             };
         }
 
-        // Every authenticated user needs these read-only shell endpoints to reach their
-        // authorized workspace. Plugin commands and resource operations remain subject to
-        // their explicit capabilities or ACL rules.
+        // Every authenticated user needs a small set of read-only shell endpoints to reach an
+        // authorized workspace. A plugin-specific `plugin.view` is deliberately *not* included:
+        // it controls page visibility and must remain ACL-driven per plugin.
         if matches!(
             request.action.as_str(),
-            "plugin.view" | "system.performance.view" | "ui.preferences.manage"
-        ) {
+            "system.performance.view" | "ui.preferences.manage"
+        ) || (request.action == "plugin.view"
+            && matches!(request.resource.as_str(), "plugins" | "plugins.ui"))
+        {
             return PolicyDecision {
                 allowed: true,
                 reason: "authenticated shell access".into(),
@@ -1335,11 +1337,24 @@ mod tests {
             capabilities: Default::default(),
         };
         assert!(
-            policy
+            !policy
                 .evaluate(
                     &subject,
                     &PolicyRequest {
                         resource: "plugin:apps.core".into(),
+                        action: "plugin.view".into(),
+                        context: Default::default(),
+                    },
+                )
+                .await
+                .allowed
+        );
+        assert!(
+            policy
+                .evaluate(
+                    &subject,
+                    &PolicyRequest {
+                        resource: "plugins".into(),
                         action: "plugin.view".into(),
                         context: Default::default(),
                     },
