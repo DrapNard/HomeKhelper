@@ -1565,6 +1565,26 @@ async function selectPluginPage(pluginId, title) {
 
 function renderPluginError(target, error) {
   target.replaceChildren();
+  if (error.status === 403) {
+    const restricted = document.createElement('section');
+    restricted.className = 'access-restricted';
+    const eyebrow = document.createElement('div');
+    eyebrow.className = 'eyebrow';
+    eyebrow.textContent = 'Access restricted';
+    const title = document.createElement('h2');
+    title.textContent = 'This workspace is not available to your account';
+    const detail = document.createElement('p');
+    detail.textContent =
+      'HomeKhelper kept this item out of reach because your server policy does not grant the required permission.';
+    const home = document.createElement('button');
+    home.type = 'button';
+    home.className = 'soft-button';
+    home.textContent = 'Back to Home';
+    home.onclick = () => selectView('home', 'Home');
+    restricted.append(eyebrow, title, detail, home);
+    target.append(restricted);
+    return;
+  }
   const message = document.createElement('p');
   message.className = 'login-error';
   message.textContent = errorMessage(error, 'The plugin page could not be loaded.');

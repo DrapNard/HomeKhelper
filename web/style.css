@@ -509,6 +509,20 @@ kbd {
   color: var(--muted);
   background: rgba(255, 255, 255, 0.44);
 }
+.access-restricted {
+  max-width: 560px;
+  margin: 42px auto;
+  padding: 30px;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.access-restricted p {
+  margin: 13px 0 22px;
+  color: var(--muted);
+  line-height: 1.55;
+}
 dialog {
   border: 1px solid var(--border);
   border-radius: 20px;
