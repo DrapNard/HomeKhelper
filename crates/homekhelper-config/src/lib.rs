@@ -451,6 +451,7 @@ mod tests {
             kvm_runtime: false,
             macos_virtualization_runtime: false,
             apple_container_runtime: false,
+            host_files_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
@@ -486,6 +487,7 @@ mod tests {
             kvm_runtime: false,
             macos_virtualization_runtime: false,
             apple_container_runtime: false,
+            host_files_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
@@ -538,6 +540,17 @@ mod tests {
         assert!(config.openvpn_management_socket.is_none());
         assert!(!config.kvm_runtime);
         assert!(!config.macos_virtualization_runtime);
+    }
+
+    #[test]
+    fn host_files_runtime_requires_the_privileged_helper() {
+        let mut config = Config {
+            host_files_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
+        assert!(validate_security(&config).is_ok());
     }
 
     #[test]
