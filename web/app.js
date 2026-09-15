@@ -87,6 +87,22 @@ function setCurrentSubject(subject) {
   avatar.title = subject ? `Account: ${subject.username}` : 'Account';
   avatar.setAttribute('aria-label', avatar.title);
 }
+function resetWorkspaceForSession() {
+  pluginUi = [];
+  installedApps = [];
+  visiblePluginIds = null;
+  latestDashboard = null;
+  activeView = 'home';
+  const pluginPage = document.querySelector('#plugin-page');
+  pluginPage.replaceChildren();
+  pluginPage.hidden = true;
+  document.querySelector('#dashboard-content').hidden = false;
+  document.querySelector('#page-title').textContent = 'Home';
+  document.querySelector('#page-kicker').textContent = homeKicker();
+  document.querySelector('#apps').replaceChildren();
+  document.querySelector('#widgets').replaceChildren();
+  renderNav();
+}
 function openAccountMenu() {
   if (!currentSubject) return;
   document.querySelector('#account-avatar').textContent = currentSubject.username
@@ -1313,6 +1329,7 @@ async function initialize() {
   if (response.ok) {
     const session = await response.json();
     sessionStorage.setItem(csrfKey, session.csrf_token);
+    resetWorkspaceForSession();
     setCurrentSubject(session.subject);
     await loadPasskeyAvailability();
     await loadPreferences();
@@ -1423,6 +1440,7 @@ async function establishPasskeySession(username) {
   if (!finish.ok) throw new Error('Passkey sign-in was rejected.');
   const session = await finish.json();
   sessionStorage.setItem(csrfKey, session.csrf_token);
+  resetWorkspaceForSession();
   setCurrentSubject(session.subject);
   await loadPreferences();
   await refresh();
@@ -1454,6 +1472,7 @@ async function establishBrowserSession(username, password) {
   if (!response.ok) throw new Error('Invalid username or password');
   const session = await response.json();
   sessionStorage.setItem(csrfKey, session.csrf_token);
+  resetWorkspaceForSession();
   setCurrentSubject(session.subject);
   await loadPreferences();
   await refresh();
@@ -1555,7 +1574,8 @@ async function signOut() {
     sessionStorage.removeItem(csrfKey);
     clearHostFilesystemElevation();
     preferencesLoaded = false;
-    currentSubject = null;
+    resetWorkspaceForSession();
+    setCurrentSubject(null);
     document.querySelector('#account-dialog').close();
     showLogin();
   } catch (error) {
