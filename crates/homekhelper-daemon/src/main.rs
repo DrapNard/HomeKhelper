@@ -15,6 +15,7 @@ use homekhelper_module_backup::BackupPlugin;
 use homekhelper_module_devices::DevicesPlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
+use homekhelper_module_files_host::HostFilesPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_kvm::KvmPlugin;
 #[cfg(target_os = "linux")]
@@ -541,6 +542,9 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(FilesPlugin::new("data")))
         .await?;
+    if config.host_files_runtime {
+        core.plugins.register(Arc::new(HostFilesPlugin)).await?;
+    }
     core.plugins
         .register(Arc::new(NotificationsPlugin::default()))
         .await?;

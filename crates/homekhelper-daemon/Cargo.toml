@@ -53,6 +53,7 @@ homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }
 homekhelper-wasm-runtime = { path = "../homekhelper-wasm-runtime" }
 
 homekhelper-module-files = { path = "../../modules/files" }
+homekhelper-module-files-host = { path = "../../modules/files-host" }
 
 [dev-dependencies]
 wat.workspace = true

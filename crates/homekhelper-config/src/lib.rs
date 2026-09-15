@@ -47,6 +47,8 @@ pub struct Config {
     pub macos_virtualization_runtime: bool,
     /// Apple Container is a separately installed macOS runtime. It is never enabled implicitly.
     pub apple_container_runtime: bool,
+    /// Optional privileged host-filesystem provider. It remains absent unless explicitly enabled.
+    pub host_files_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
     /// web UI until a real identity source is configured by an administrator.
     pub tailnet_policy: bool,
@@ -102,6 +104,7 @@ impl Default for Config {
             kvm_runtime: false,
             macos_virtualization_runtime: false,
             apple_container_runtime: false,
+            host_files_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
@@ -184,6 +187,9 @@ impl Config {
         if let Ok(enabled) = std::env::var("HOMEKHELPER_APPLE_CONTAINER_RUNTIME") {
             config.apple_container_runtime =
                 parse_bool("HOMEKHELPER_APPLE_CONTAINER_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_HOST_FILES_RUNTIME") {
+            config.host_files_runtime = parse_bool("HOMEKHELPER_HOST_FILES_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_TAILNET_POLICY") {
             config.tailnet_policy = parse_bool("HOMEKHELPER_TAILNET_POLICY", &enabled)?;

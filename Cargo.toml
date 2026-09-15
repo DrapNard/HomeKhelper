@@ -23,6 +23,7 @@ members = [
   "modules/system",
   "modules/apps",
   "modules/files",
+  "modules/files-host",
   "modules/notifications",
   "modules/audit",
   "modules/shares",
