@@ -9,6 +9,7 @@ let installedApps = [];
 let commandSelection = 0;
 let fileBrowserPath = '';
 let hostFileBrowserPath = '/';
+let appsUnavailable = false;
 let currentSubject = null;
 let latestDashboard = null;
 const key = 'homekhelper.bootstrap.layout';
@@ -218,6 +219,23 @@ async function optionalJson(url, fallback, options = {}) {
   }
 }
 
+async function dashboardApps() {
+  try {
+    appsUnavailable = false;
+    return await json('/api/v1/plugins/apps.core/operations/list', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+  } catch (error) {
+    if (error.status === 403 || error.status === 404) {
+      appsUnavailable = true;
+      return [];
+    }
+    throw error;
+  }
+}
+
 async function refresh() {
   try {
     const [health, plugins, performance, ui, apps] = await Promise.all([
@@ -225,11 +243,7 @@ async function refresh() {
       json('/api/v1/plugins'),
       json('/api/v1/performance'),
       optionalJson('/api/v1/ui/contributions', []),
-      optionalJson('/api/v1/plugins/apps.core/operations/list', [], {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: '{}',
-      }),
+      dashboardApps(),
     ]);
     pluginUi = ui;
     installedApps = apps.filter((app) => app.enabled);
@@ -261,16 +275,22 @@ async function refresh() {
 }
 function renderApps(apps) {
   const root = document.querySelector('#apps');
+  const add = document.querySelector('[data-action="add-app"]');
+  add.hidden = appsUnavailable;
   root.replaceChildren();
   const enabled = apps.filter((app) => app.enabled);
   if (!enabled.length) {
     const empty = document.createElement('div');
     empty.className = 'empty-app';
     const title = document.createElement('strong');
-    title.textContent = 'No applications installed yet.';
+    title.textContent = appsUnavailable
+      ? 'Applications are not available for this account.'
+      : 'No applications installed yet.';
     const description = document.createElement('div');
     description.className = 'app-sub';
-    description.textContent = 'Add an application launcher from an authorized app runtime.';
+    description.textContent = appsUnavailable
+      ? 'Ask an administrator to grant app access if you need it.'
+      : 'Add an application launcher from an authorized app runtime.';
     empty.append(title, description);
     root.append(empty);
     return;
