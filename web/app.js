@@ -2561,6 +2561,10 @@ function operationForm(example) {
       input.value = initial == null ? '' : String(initial);
       if (typeof initial === 'number') input.step = 'any';
       if (name.includes('url') || name === 'endpoint') input.inputMode = 'url';
+      if (/(password|secret|token|api_?key)$/i.test(name)) {
+        input.type = 'password';
+        input.autocomplete = 'off';
+      }
       label.append(input);
     }
     fields.push({ name, initial, input });
