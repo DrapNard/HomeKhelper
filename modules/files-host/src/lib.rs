@@ -162,6 +162,25 @@ impl Plugin for HostFilesPlugin {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct TestApplier {
+        requested: Mutex<Vec<PathBuf>>,
+    }
+
+    #[async_trait]
+    impl HostFilesystemApplier for TestApplier {
+        async fn list(&self, path: PathBuf) -> Result<Vec<HostFilesystemEntry>> {
+            self.requested.lock().unwrap().push(path);
+            Ok(vec![HostFilesystemEntry {
+                name: "home".into(),
+                path: PathBuf::from("/home"),
+                kind: homekhelper_privileged::HostFilesystemEntryKind::Directory,
+            }])
+        }
+    }
+
     #[test]
     fn host_paths_are_absolute_and_cannot_traverse() {
         assert_eq!(super::host_resource("/").unwrap(), "host-file:/");
@@ -171,5 +190,28 @@ mod tests {
         );
         assert!(super::host_resource("srv/media").is_err());
         assert!(super::host_resource("/srv/../etc").is_err());
+    }
+
+    #[tokio::test]
+    async fn list_invocation_uses_the_validated_host_path_and_returns_entries() {
+        let applier = Arc::new(TestApplier {
+            requested: Mutex::new(Vec::new()),
+        });
+        let plugin = HostFilesPlugin::with_applier(applier.clone());
+        let output = plugin
+            .invoke("list", serde_json::json!({"path":"/srv"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            applier.requested.lock().unwrap().as_slice(),
+            [PathBuf::from("/srv")]
+        );
+        assert_eq!(output["entries"][0]["name"], "home");
+        assert!(
+            plugin
+                .invoke("list", serde_json::json!({"path":"/srv/../etc"}))
+                .await
+                .is_err()
+        );
     }
 }
