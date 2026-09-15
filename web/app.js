@@ -1430,6 +1430,14 @@ async function selectPluginPage(pluginId, title) {
   page.hidden = false;
   renderNav();
   try {
+    if (pluginId === 'shares.core') {
+      await renderSharesManager(page);
+      return;
+    }
+    if (pluginId === 'backup.core') {
+      await renderBackupsManager(page);
+      return;
+    }
     await hkPluginConsole(pluginId, page);
   } catch (error) {
     renderPluginError(page, error);
@@ -1811,6 +1819,381 @@ async function renderAppsManager(root) {
     };
     controls.append(open, edit, visibility, remove);
     card.append(top, controls);
+    grid.append(card);
+  }
+  shell.append(grid);
+  root.append(shell);
+}
+
+async function pluginOperation(pluginId, operation, input) {
+  return json(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(operation)}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+function managerHeading(kicker, title, actionLabel, action) {
+  const heading = document.createElement('div');
+  heading.className = 'file-browser-heading';
+  const details = document.createElement('div');
+  const eyebrow = document.createElement('div');
+  eyebrow.className = 'eyebrow';
+  eyebrow.textContent = kicker;
+  const headingTitle = document.createElement('h2');
+  headingTitle.textContent = title;
+  details.append(eyebrow, headingTitle);
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'soft-button';
+  button.textContent = actionLabel;
+  button.onclick = action;
+  heading.append(details, button);
+  return heading;
+}
+
+function managerTextField(labelText, name, value = '', options = {}) {
+  const label = document.createElement('label');
+  label.className = 'field-label';
+  label.textContent = labelText;
+  const input = document.createElement(options.multiline ? 'textarea' : 'input');
+  input.name = name;
+  input.value = value;
+  if (!options.multiline) input.type = options.type || 'text';
+  if (options.placeholder) input.placeholder = options.placeholder;
+  if (options.required) input.required = true;
+  if (options.pattern) input.pattern = options.pattern;
+  if (options.min) input.min = options.min;
+  if (options.max) input.max = options.max;
+  label.append(input);
+  return label;
+}
+
+function shareEditor(root, existing = null) {
+  const editor = document.createElement('section');
+  editor.className = 'card manager-editor';
+  const heading = document.createElement('h3');
+  heading.textContent = existing ? `Edit ${existing.name}` : 'Create a share';
+  const help = document.createElement('p');
+  help.className = 'plugin-console-intro';
+  help.textContent =
+    'A share points to an existing folder below the managed share root. Saving a definition never deletes files.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  form.append(
+    managerTextField('Identifier', 'id', existing?.id || '', {
+      required: true,
+      pattern: '[A-Za-z0-9._-]+',
+      placeholder: 'family-media',
+    }),
+    managerTextField('Name', 'name', existing?.name || '', { required: true }),
+    managerTextField('Managed folder', 'path', existing?.path || '', {
+      required: true,
+      placeholder: 'family-media',
+    }),
+  );
+  const protocolLabel = document.createElement('label');
+  protocolLabel.className = 'field-label';
+  protocolLabel.textContent = 'Protocol';
+  const protocol = document.createElement('select');
+  protocol.name = 'protocol';
+  for (const value of ['smb', 'nfs', 'webdav']) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value.toUpperCase();
+    option.selected = (existing?.protocol || 'smb') === value;
+    protocol.append(option);
+  }
+  protocolLabel.append(protocol);
+  const readOnly = document.createElement('label');
+  readOnly.className = 'checkbox-label';
+  const readOnlyInput = document.createElement('input');
+  readOnlyInput.type = 'checkbox';
+  readOnlyInput.name = 'read_only';
+  readOnlyInput.checked = existing?.read_only ?? false;
+  readOnly.append(readOnlyInput, ' Read-only');
+  form.append(
+    protocolLabel,
+    readOnly,
+    managerTextField('Allowed clients', 'allowed_clients', (existing?.allowed_clients || []).join(', '), {
+      multiline: true,
+      placeholder: '100.64.0.0/10, 192.168.1.20',
+    }),
+  );
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link-button';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => renderSharesManager(root).catch((error) => renderPluginError(root, error));
+  const save = document.createElement('button');
+  save.type = 'submit';
+  save.className = 'soft-button';
+  save.textContent = 'Save share';
+  actions.append(cancel, save);
+  form.append(feedback, actions);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const fields = new FormData(form);
+    const allowedClients = String(fields.get('allowed_clients') || '')
+      .split(/[\s,]+/)
+      .map((client) => client.trim())
+      .filter(Boolean);
+    save.disabled = true;
+    feedback.hidden = true;
+    try {
+      await pluginOperation('shares.core', 'upsert', {
+        id: String(fields.get('id')).trim(),
+        name: String(fields.get('name')).trim(),
+        path: String(fields.get('path')).trim(),
+        protocol: fields.get('protocol'),
+        read_only: fields.get('read_only') === 'on',
+        allowed_clients: allowedClients,
+      });
+      toast('Share definition saved');
+      await renderSharesManager(root);
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'The share could not be saved.');
+      feedback.hidden = false;
+      save.disabled = false;
+    }
+  };
+  editor.append(heading, help, form);
+  root.replaceChildren(editor);
+}
+
+async function renderSharesManager(root) {
+  root.replaceChildren();
+  const shell = document.createElement('div');
+  shell.className = 'apps-manager';
+  shell.append(managerHeading('Network storage', 'Shares', '+ Create share', () => shareEditor(root)));
+  const intro = document.createElement('p');
+  intro.className = 'plugin-console-intro';
+  intro.textContent =
+    'Configure SMB, NFS, or WebDAV definitions for managed folders. A deployed privileged provider applies transport configuration; this page never writes system files directly.';
+  shell.append(intro);
+  const shares = await pluginOperation('shares.core', 'list', {});
+  const grid = document.createElement('section');
+  grid.className = 'apps-manager-grid';
+  if (!shares.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty-app';
+    empty.textContent = 'No shares are configured.';
+    grid.append(empty);
+  }
+  for (const share of shares) {
+    const card = document.createElement('article');
+    card.className = 'app-manager-card';
+    const top = document.createElement('div');
+    top.className = 'app-manager-top';
+    const icon = document.createElement('div');
+    icon.className = 'app-icon';
+    icon.textContent = String(share.protocol || '?').slice(0, 1).toUpperCase();
+    const details = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = share.name;
+    const state = document.createElement('span');
+    state.textContent = `${String(share.protocol).toUpperCase()} · ${share.read_only ? 'Read-only' : 'Read/write'} · ${share.path}`;
+    details.append(name, state);
+    top.append(icon, details);
+    const clients = document.createElement('p');
+    clients.className = 'manager-card-detail';
+    clients.textContent = share.allowed_clients?.length
+      ? `Allowed clients: ${share.allowed_clients.join(', ')}`
+      : 'No client restriction configured.';
+    const controls = document.createElement('div');
+    controls.className = 'app-manager-controls';
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'link-button';
+    edit.textContent = 'Edit';
+    edit.onclick = () => shareEditor(root, share);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'link-button danger-button';
+    remove.textContent = 'Remove';
+    remove.onclick = async () => {
+      if (!window.confirm(`Remove the ${share.name} definition? Its files are kept.`)) return;
+      remove.disabled = true;
+      try {
+        await pluginOperation('shares.core', 'remove', { id: share.id });
+        toast('Share definition removed');
+        await renderSharesManager(root);
+      } catch (error) {
+        toast(errorMessage(error, 'The share could not be removed.'));
+        remove.disabled = false;
+      }
+    };
+    controls.append(edit, remove);
+    card.append(top, clients, controls);
+    grid.append(card);
+  }
+  shell.append(grid);
+  root.append(shell);
+}
+
+function backupEditor(root, existing = null) {
+  const editor = document.createElement('section');
+  editor.className = 'card manager-editor';
+  const heading = document.createElement('h3');
+  heading.textContent = existing ? `Edit ${existing.name}` : 'Create backup job';
+  const help = document.createElement('p');
+  help.className = 'plugin-console-intro';
+  help.textContent =
+    'Backups copy an existing managed source to a versioned managed destination. The source and destination are always relative managed paths.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  form.append(
+    managerTextField('Identifier', 'id', existing?.id || '', {
+      required: true,
+      pattern: '[A-Za-z0-9._-]+',
+      placeholder: 'documents',
+    }),
+    managerTextField('Name', 'name', existing?.name || '', { required: true }),
+    managerTextField('Source folder', 'source', existing?.source || '', { required: true }),
+    managerTextField('Destination folder', 'destination', existing?.destination || '', { required: true }),
+    managerTextField('Versions to retain (optional)', 'keep_versions', existing?.keep_versions ?? '', {
+      type: 'number',
+      min: '1',
+      max: '3650',
+    }),
+  );
+  const enabled = document.createElement('label');
+  enabled.className = 'checkbox-label';
+  const enabledInput = document.createElement('input');
+  enabledInput.type = 'checkbox';
+  enabledInput.name = 'enabled';
+  enabledInput.checked = existing?.enabled ?? true;
+  enabled.append(enabledInput, ' Enabled');
+  form.append(enabled);
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link-button';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => renderBackupsManager(root).catch((error) => renderPluginError(root, error));
+  const save = document.createElement('button');
+  save.type = 'submit';
+  save.className = 'soft-button';
+  save.textContent = 'Save backup job';
+  actions.append(cancel, save);
+  form.append(feedback, actions);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const fields = new FormData(form);
+    const retention = String(fields.get('keep_versions') || '').trim();
+    save.disabled = true;
+    feedback.hidden = true;
+    try {
+      await pluginOperation('backup.core', 'upsert', {
+        id: String(fields.get('id')).trim(),
+        name: String(fields.get('name')).trim(),
+        source: String(fields.get('source')).trim(),
+        destination: String(fields.get('destination')).trim(),
+        enabled: fields.get('enabled') === 'on',
+        keep_versions: retention ? Number(retention) : null,
+      });
+      toast('Backup job saved');
+      await renderBackupsManager(root);
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'The backup job could not be saved.');
+      feedback.hidden = false;
+      save.disabled = false;
+    }
+  };
+  editor.append(heading, help, form);
+  root.replaceChildren(editor);
+}
+
+async function renderBackupsManager(root) {
+  root.replaceChildren();
+  const shell = document.createElement('div');
+  shell.className = 'apps-manager';
+  shell.append(managerHeading('Protected copies', 'Backups', '+ Create backup job', () => backupEditor(root)));
+  const intro = document.createElement('p');
+  intro.className = 'plugin-console-intro';
+  intro.textContent =
+    'Manage local versioned backup jobs. Running a job copies its selected managed source; it does not touch arbitrary host paths.';
+  shell.append(intro);
+  const jobs = await pluginOperation('backup.core', 'list', {});
+  const grid = document.createElement('section');
+  grid.className = 'apps-manager-grid';
+  if (!jobs.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty-app';
+    empty.textContent = 'No backup jobs are configured.';
+    grid.append(empty);
+  }
+  for (const job of jobs) {
+    const card = document.createElement('article');
+    card.className = 'app-manager-card' + (job.enabled ? '' : ' disabled');
+    const top = document.createElement('div');
+    top.className = 'app-manager-top';
+    const icon = document.createElement('div');
+    icon.className = 'app-icon';
+    icon.textContent = 'B';
+    const details = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = job.name;
+    const state = document.createElement('span');
+    state.textContent = job.enabled ? 'Enabled' : 'Disabled';
+    details.append(name, state);
+    top.append(icon, details);
+    const paths = document.createElement('p');
+    paths.className = 'manager-card-detail';
+    paths.textContent = `${job.source} → ${job.destination} · ${job.keep_versions ?? 'all'} version(s)`;
+    const controls = document.createElement('div');
+    controls.className = 'app-manager-controls';
+    const run = document.createElement('button');
+    run.type = 'button';
+    run.className = 'link-button';
+    run.textContent = 'Run now';
+    run.onclick = async () => {
+      if (!window.confirm(`Run ${job.name} now? This will create a backup version.`)) return;
+      run.disabled = true;
+      try {
+        await pluginOperation('backup.core', 'run', { id: job.id });
+        toast('Backup completed');
+      } catch (error) {
+        toast(errorMessage(error, 'The backup did not complete.'));
+      } finally {
+        run.disabled = false;
+      }
+    };
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'link-button';
+    edit.textContent = 'Edit';
+    edit.onclick = () => backupEditor(root, job);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'link-button danger-button';
+    remove.textContent = 'Remove';
+    remove.onclick = async () => {
+      if (!window.confirm(`Remove ${job.name}? Existing backup versions are kept.`)) return;
+      remove.disabled = true;
+      try {
+        await pluginOperation('backup.core', 'remove', { id: job.id });
+        toast('Backup job removed; stored versions were kept');
+        await renderBackupsManager(root);
+      } catch (error) {
+        toast(errorMessage(error, 'The backup job could not be removed.'));
+        remove.disabled = false;
+      }
+    };
+    controls.append(run, edit, remove);
+    card.append(top, paths, controls);
     grid.append(card);
   }
   shell.append(grid);

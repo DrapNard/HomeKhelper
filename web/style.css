@@ -731,6 +731,37 @@ dialog form {
 .apps-manager {
   max-width: 980px;
 }
+.manager-editor {
+  max-width: 760px;
+}
+.manager-editor h3 {
+  margin-top: 0;
+}
+.manager-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 18px;
+}
+.manager-form .field-label {
+  min-width: 0;
+}
+.manager-form textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+.manager-form .dialog-actions,
+.manager-form .login-error {
+  grid-column: 1 / -1;
+}
+.manager-card-detail {
+  min-height: 38px;
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
 .apps-manager-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1091,6 +1122,9 @@ dialog form {
     flex-basis: 100%;
   }
   .apps-manager-grid {
+    grid-template-columns: 1fr;
+  }
+  .manager-form {
     grid-template-columns: 1fr;
   }
 }
