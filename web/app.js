@@ -93,6 +93,12 @@ function resetWorkspaceForSession() {
   visiblePluginIds = null;
   latestDashboard = null;
   activeView = 'home';
+  prefs.nav = Object.fromEntries(navDefaults.map(([id]) => [id, true]));
+  prefs.navOrder = navDefaults.map(([id]) => id);
+  prefs.widgetOrder = ['platform', 'plugins', 'performance', 'security', 'filesystem'];
+  prefs.widgetVisibility = Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
+  prefs.theme = 'light';
+  applyTheme();
   const pluginPage = document.querySelector('#plugin-page');
   pluginPage.replaceChildren();
   pluginPage.hidden = true;
