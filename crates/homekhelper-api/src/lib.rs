@@ -220,6 +220,11 @@ struct LoginRequest {
 }
 
 #[derive(Deserialize)]
+struct HostAccessTokenRequest {
+    password: String,
+}
+
+#[derive(Deserialize)]
 struct PasskeyLoginStartRequest {
     username: String,
 }
@@ -279,6 +284,12 @@ struct SessionResponse {
 
 #[derive(Serialize)]
 struct ApiTokenResponse {
+    token: String,
+    expires_at_unix: u64,
+}
+
+#[derive(Serialize)]
+struct HostAccessTokenResponse {
     token: String,
     expires_at_unix: u64,
 }
@@ -1468,6 +1479,88 @@ async fn create_api_token(State(state): State<ApiState>, headers: HeaderMap) -> 
     }
 }
 
+/// Mint the additional, short-lived credential required by the optional host-filesystem plugin.
+/// This is intentionally browser-only: bearer/API-token authentication cannot reach this route.
+/// A fresh local-password verification protects a briefly unlocked unattended browser session.
+async fn create_host_access_token(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<HostAccessTokenRequest>,
+) -> Response {
+    let cookie = match browser_session_cookie(&headers) {
+        Ok(cookie) => cookie,
+        Err(error) => return error.into_response(),
+    };
+    let csrf = match headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(csrf) => csrf,
+        None => {
+            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required")
+                .into_response();
+        }
+    };
+    let subject = match state.core.auth.authenticate_browser_session(cookie, csrf) {
+        Ok(subject) => subject,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+                .into_response();
+        }
+    };
+    if !subject.roles.contains("administrator") {
+        let _ = state.core.audit.record(
+            &subject.username,
+            "filesystem:host",
+            "filesystem.host.elevate",
+            false,
+            "host filesystem elevation requires administrator role",
+        );
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "host filesystem elevation requires administrator role",
+        )
+        .into_response();
+    }
+    if state
+        .core
+        .auth
+        .verify_password(&subject.username, &request.password)
+        .is_err()
+    {
+        let _ = state.core.audit.record(
+            &subject.username,
+            "filesystem:host",
+            "filesystem.host.elevate",
+            false,
+            "host filesystem elevation password verification rejected",
+        );
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "password verification failed")
+            .into_response();
+    }
+    match state.core.auth.issue_host_access_token(subject.id, cookie) {
+        Ok(token) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                "filesystem:host",
+                "filesystem.host.elevate",
+                true,
+                "five-minute host filesystem elevation issued",
+            );
+            Json(HostAccessTokenResponse {
+                token: token.token,
+                expires_at_unix: token.expires_at_unix,
+            })
+            .into_response()
+        }
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create host filesystem elevation",
+        )
+        .into_response(),
+    }
+}
+
 /// Revoke the bearer credential currently presented by a CLI or automation client. This route
 /// intentionally accepts only a bearer token: browser logout remains CSRF-protected separately.
 async fn revoke_current_api_token(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -2214,6 +2307,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/tokens", post(create_api_token))
+        .route(
+            "/api/v1/auth/host-access-token",
+            post(create_host_access_token),
+        )
         .route(
             "/api/v1/auth/tokens/current",
             delete(revoke_current_api_token),

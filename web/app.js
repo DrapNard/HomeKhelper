@@ -13,6 +13,8 @@ let latestDashboard = null;
 const key = 'homekhelper.bootstrap.layout';
 const prefs = JSON.parse(localStorage.getItem(key) || '{}');
 const csrfKey = 'homekhelper.csrf';
+const hostAccessTokenKey = 'homekhelper.host-access-token';
+const hostAccessExpiryKey = 'homekhelper.host-access-expiry';
 let preferencesLoaded = false;
 let preferenceSaveTimer;
 let passkeysConfigured = false;
@@ -592,6 +594,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     const health = await json('/api/v1/health');
     root.innerHTML = `<div class="setting-row"><span>Platform</span><strong>${health.platform.os} · ${health.platform.architecture}</strong></div><div class="setting-row"><span>Secret store</span><strong>${health.platform.secret_store}</strong></div><div class="setting-row"><span>Snapshot filesystem</span><strong>${health.platform.snapshot_fs}</strong></div>`;
     await renderPasskeyRegistration(root);
+    renderHostFilesystemElevation(root);
   } catch (error) {
     root.textContent = error.message;
   }
@@ -768,6 +771,80 @@ function renderApiToken(root) {
   row.append(text, button);
   root.append(row, output, copy);
 }
+
+function clearHostFilesystemElevation() {
+  sessionStorage.removeItem(hostAccessTokenKey);
+  sessionStorage.removeItem(hostAccessExpiryKey);
+}
+
+function hostFilesystemElevationActive() {
+  const expiry = Number(sessionStorage.getItem(hostAccessExpiryKey));
+  if (!sessionStorage.getItem(hostAccessTokenKey) || !Number.isFinite(expiry) || expiry <= Date.now() / 1000) {
+    clearHostFilesystemElevation();
+    return false;
+  }
+  return true;
+}
+
+function renderHostFilesystemElevation(root) {
+  if (!currentSubject?.roles?.includes('administrator')) return;
+  root.querySelector('.host-access-row')?.remove();
+  const row = document.createElement('div');
+  row.className = 'setting-row host-access-row';
+  const text = document.createElement('div');
+  const label = document.createElement('strong');
+  label.textContent = 'Host filesystem';
+  const description = document.createElement('span');
+  description.textContent = hostFilesystemElevationActive()
+    ? 'Protected host filesystem access is temporarily unlocked in this browser.'
+    : 'Requires a fresh password confirmation before protected paths can be opened.';
+  text.append(label, description);
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = hostFilesystemElevationActive() ? 'link-button danger-button' : 'soft-button';
+  button.textContent = hostFilesystemElevationActive() ? 'Lock now' : 'Unlock protected files';
+  button.onclick = () => {
+    if (hostFilesystemElevationActive()) {
+      clearHostFilesystemElevation();
+      renderHostFilesystemElevation(root);
+      toast('Host filesystem access locked.');
+    } else {
+      document.querySelector('#host-access-error').hidden = true;
+      document.querySelector('#host-access-form').reset();
+      document.querySelector('#host-access-dialog').showModal();
+    }
+  };
+  row.append(text, button);
+  root.append(row);
+}
+
+document.querySelectorAll('[data-action="close-host-access"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#host-access-dialog').close();
+});
+document.querySelector('#host-access-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const error = document.querySelector('#host-access-error');
+  const submit = event.currentTarget.querySelector('[type="submit"]');
+  error.hidden = true;
+  submit.disabled = true;
+  try {
+    const result = await json('/api/v1/auth/host-access-token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: form.get('password') }),
+    });
+    sessionStorage.setItem(hostAccessTokenKey, result.token);
+    sessionStorage.setItem(hostAccessExpiryKey, String(result.expires_at_unix));
+    document.querySelector('#host-access-dialog').close();
+    toast('Protected host filesystem access is unlocked for five minutes.');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'Host filesystem access could not be unlocked.');
+    error.hidden = false;
+  } finally {
+    submit.disabled = false;
+  }
+};
 
 function renderServerUsers(users) {
   const root = document.querySelector('#server-users');
@@ -1390,6 +1467,7 @@ async function signOut() {
   try {
     await json('/api/v1/auth/logout', { method: 'POST' });
     sessionStorage.removeItem(csrfKey);
+    clearHostFilesystemElevation();
     preferencesLoaded = false;
     currentSubject = null;
     document.querySelector('#account-dialog').close();

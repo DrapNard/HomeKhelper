@@ -15,6 +15,7 @@ const USERS_NAMESPACE: &str = "auth.users";
 const GROUPS_NAMESPACE: &str = "auth.groups";
 const SESSIONS_NAMESPACE: &str = "auth.sessions";
 const API_TOKENS_NAMESPACE: &str = "auth.api-tokens";
+const HOST_ACCESS_TOKENS_NAMESPACE: &str = "auth.host-access-tokens";
 const EXTERNAL_IDENTITIES_NAMESPACE: &str = "auth.external-identities";
 const MIN_PASSWORD_CHARS: usize = 12;
 /// Hashing input is deliberately bounded even though the API body has its own limit. A password
@@ -29,6 +30,9 @@ const MAX_ACTIVE_SESSIONS: usize = 4_096;
 /// cannot accidentally become a bearer credential. Issuance, rather than a timer, bounds this
 /// namespace to keep the embedded state store small at idle.
 const MAX_ACTIVE_API_TOKENS: usize = 1_024;
+/// Host filesystem elevation is browser-only, scarce, and deliberately short-lived.
+const HOST_ACCESS_TOKEN_LIFETIME: Duration = Duration::from_secs(5 * 60);
+const MAX_ACTIVE_HOST_ACCESS_TOKENS: usize = 256;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Subject {
@@ -111,6 +115,15 @@ struct StoredApiToken {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+struct StoredHostAccessToken {
+    user_id: Uuid,
+    /// Hash of the browser session which minted this elevation. The raw session token remains
+    /// HttpOnly and is never persisted here.
+    session_token_hash: String,
+    expires_at_unix: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct StoredExternalIdentity {
     user_id: Uuid,
 }
@@ -129,6 +142,14 @@ pub struct Session {
 pub struct ApiToken {
     pub token: String,
     pub subject: Subject,
+    pub expires_at_unix: u64,
+}
+
+/// A short-lived opaque credential which must accompany a browser session before host filesystem
+/// operations are permitted. SQLite retains only its SHA-256 digest.
+#[derive(Clone, Debug)]
+pub struct HostAccessToken {
+    pub token: String,
     pub expires_at_unix: u64,
 }
 
@@ -367,6 +388,13 @@ impl AuthService {
     }
 
     pub fn authenticate_password(&self, username: &str, password: &str) -> Result<Session> {
+        let user = self.verify_password(username, password)?;
+        self.issue_session(&user)
+    }
+
+    /// Verify a local password without issuing another browser session. This supplies fresh user
+    /// presence for the deliberately dangerous host-filesystem elevation flow.
+    pub fn verify_password(&self, username: &str, password: &str) -> Result<UserRecord> {
         validate_password(password)?;
         let stored = self.load_user_by_username(username)?;
         if !stored.user.enabled {
@@ -377,7 +405,7 @@ impl AuthService {
         Argon2::default()
             .verify_password(password.as_bytes(), &hash)
             .map_err(|_| anyhow::anyhow!("invalid username or password"))?;
-        self.issue_session(&stored.user)
+        Ok(stored.user)
     }
 
     /// Issue the normal opaque browser session after an independently verified authentication
@@ -494,6 +522,63 @@ impl AuthService {
         self.state.delete(API_TOKENS_NAMESPACE, &key)
     }
 
+    /// Mint an elevation credential only for the browser session that requested it. The caller
+    /// must authenticate the session with CSRF and verify the local password before calling this.
+    pub fn issue_host_access_token(
+        &self,
+        user_id: Uuid,
+        browser_session_token: &str,
+    ) -> Result<HostAccessToken> {
+        let subject = self.authenticate_session(browser_session_token)?;
+        if subject.id != user_id {
+            bail!("browser session does not belong to the requested user")
+        }
+        self.prune_host_access_tokens(now_unix()?)?;
+        if self.state.list(HOST_ACCESS_TOKENS_NAMESPACE)?.len() >= MAX_ACTIVE_HOST_ACCESS_TOKENS {
+            bail!("too many active host filesystem elevation tokens")
+        }
+        let token = random_token()?;
+        let expires_at_unix = now_unix()? + HOST_ACCESS_TOKEN_LIFETIME.as_secs();
+        let stored = StoredHostAccessToken {
+            user_id,
+            session_token_hash: token_hash(browser_session_token)?,
+            expires_at_unix,
+        };
+        self.state.put(
+            HOST_ACCESS_TOKENS_NAMESPACE,
+            &token_hash(&token)?,
+            &serde_json::to_string(&stored)?,
+        )?;
+        Ok(HostAccessToken {
+            token,
+            expires_at_unix,
+        })
+    }
+
+    /// Elevation values are not bearer credentials: they work only with the exact browser
+    /// session which minted them and are rejected when expired, logged out, or copied elsewhere.
+    pub fn authenticate_host_access_token(
+        &self,
+        browser_session_token: &str,
+        token: &str,
+    ) -> Result<Subject> {
+        let subject = self.authenticate_session(browser_session_token)?;
+        let key = token_hash(token)?;
+        let Some(value) = self.state.get(HOST_ACCESS_TOKENS_NAMESPACE, &key)? else {
+            bail!("invalid or expired host filesystem elevation token")
+        };
+        let stored: StoredHostAccessToken = serde_json::from_str(&value)
+            .context("stored host filesystem elevation token is invalid")?;
+        if stored.expires_at_unix <= now_unix()?
+            || stored.user_id != subject.id
+            || stored.session_token_hash != token_hash(browser_session_token)?
+        {
+            let _ = self.state.delete(HOST_ACCESS_TOKENS_NAMESPACE, &key);
+            bail!("invalid or expired host filesystem elevation token")
+        }
+        Ok(subject)
+    }
+
     pub fn authenticate_browser_session(&self, token: &str, csrf_token: &str) -> Result<Subject> {
         let session = self.browser_session(token)?;
         if csrf_token != session.csrf_token {
@@ -530,6 +615,7 @@ impl AuthService {
                 self.state.delete(API_TOKENS_NAMESPACE, &key)?;
             }
         }
+        self.revoke_host_access_tokens_for_user(user_id)?;
         Ok(())
     }
 
@@ -538,7 +624,16 @@ impl AuthService {
         if self.state.get(SESSIONS_NAMESPACE, &key)?.is_none() {
             bail!("invalid or expired session")
         }
-        self.state.delete(SESSIONS_NAMESPACE, &key)
+        self.state.delete(SESSIONS_NAMESPACE, &key)?;
+        for (elevation_key, value) in self.state.list(HOST_ACCESS_TOKENS_NAMESPACE)? {
+            let elevation: StoredHostAccessToken = serde_json::from_str(&value)
+                .context("stored host filesystem elevation token is invalid")?;
+            if elevation.session_token_hash == key {
+                self.state
+                    .delete(HOST_ACCESS_TOKENS_NAMESPACE, &elevation_key)?;
+            }
+        }
+        Ok(())
     }
 
     fn ensure_another_enabled_administrator(&self, excluded_user_id: Uuid) -> Result<()> {
@@ -592,6 +687,40 @@ impl AuthService {
             active.sort_unstable();
             for (_, key) in active.into_iter().take(evictions) {
                 self.state.delete(SESSIONS_NAMESPACE, &key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn revoke_host_access_tokens_for_user(&self, user_id: Uuid) -> Result<()> {
+        for (key, value) in self.state.list(HOST_ACCESS_TOKENS_NAMESPACE)? {
+            let token: StoredHostAccessToken = serde_json::from_str(&value)
+                .context("stored host filesystem elevation token is invalid")?;
+            if token.user_id == user_id {
+                self.state.delete(HOST_ACCESS_TOKENS_NAMESPACE, &key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_host_access_tokens(&self, now: u64) -> Result<()> {
+        let mut active = Vec::new();
+        for (key, value) in self.state.list(HOST_ACCESS_TOKENS_NAMESPACE)? {
+            let token: StoredHostAccessToken = serde_json::from_str(&value)
+                .context("stored host filesystem elevation token is invalid")?;
+            if token.expires_at_unix <= now {
+                self.state.delete(HOST_ACCESS_TOKENS_NAMESPACE, &key)?;
+            } else {
+                active.push((token.expires_at_unix, key));
+            }
+        }
+        let evictions = active
+            .len()
+            .saturating_sub(MAX_ACTIVE_HOST_ACCESS_TOKENS - 1);
+        if evictions > 0 {
+            active.sort_unstable();
+            for (_, key) in active.into_iter().take(evictions) {
+                self.state.delete(HOST_ACCESS_TOKENS_NAMESPACE, &key)?;
             }
         }
         Ok(())
@@ -1069,6 +1198,38 @@ mod tests {
             .authenticate_password("alice", "correct horse battery staple")
             .unwrap();
         assert_eq!(session.subject.groups, BTreeSet::from(["family".into()]));
+    }
+
+    #[test]
+    fn host_filesystem_elevation_is_bound_to_its_browser_session_and_revoked_on_logout() {
+        let auth = service();
+        let administrator = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let first = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let second = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let elevation = auth
+            .issue_host_access_token(administrator.id, &first.token)
+            .unwrap();
+        assert_eq!(
+            auth.authenticate_host_access_token(&first.token, &elevation.token)
+                .unwrap()
+                .id,
+            administrator.id
+        );
+        assert!(
+            auth.authenticate_host_access_token(&second.token, &elevation.token)
+                .is_err()
+        );
+        auth.revoke_session(&first.token).unwrap();
+        assert!(
+            auth.authenticate_host_access_token(&first.token, &elevation.token)
+                .is_err()
+        );
     }
 
     #[test]

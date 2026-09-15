@@ -276,6 +276,39 @@
         </div>
       </form>
     </dialog>
+    <dialog id="host-access-dialog">
+      <form id="host-access-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Dangerous access</div>
+            <h2>Unlock host filesystem</h2>
+          </div>
+          <button class="icon-button" type="button" data-action="close-host-access">×</button>
+        </div>
+        <p class="login-error">
+          You are about to unlock access to the server’s real filesystem, including protected
+          system files. Changes can stop the server or operating system.
+        </p>
+        <p>The unlock is limited to this browser session and expires after five minutes.</p>
+        <p id="host-access-error" class="login-error" hidden></p>
+        <label class="field-label"
+          >Confirm your password<input
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            maxlength="1024"
+            required
+        /></label>
+        <label class="checkbox-label"
+          ><input name="acknowledged" type="checkbox" required /> I understand that this can
+          modify protected system files.</label
+        >
+        <div class="dialog-actions">
+          <button class="link-button" type="button" data-action="close-host-access">Cancel</button>
+          <button class="soft-button" type="submit">Unlock for 5 minutes</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="create-user-dialog">
       <form id="create-user-form">
         <div class="dialog-head">
