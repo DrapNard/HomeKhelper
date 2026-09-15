@@ -1938,9 +1938,23 @@ async function hkPluginConsole(pluginId, target) {
     run.textContent = command ? 'Run command' : 'Run query';
     const output = document.createElement('pre');
     output.hidden = true;
+    const copyOutput = document.createElement('button');
+    copyOutput.type = 'button';
+    copyOutput.className = 'link-button';
+    copyOutput.textContent = 'Copy result';
+    copyOutput.hidden = true;
+    copyOutput.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(output.textContent);
+        toast('Operation result copied');
+      } catch {
+        toast('Clipboard unavailable. Select the result manually.');
+      }
+    };
     run.onclick = async () => {
       run.disabled = true;
       output.hidden = false;
+      copyOutput.hidden = true;
       output.textContent = 'Working…';
       try {
         const input = form.read();
@@ -1953,13 +1967,14 @@ async function hkPluginConsole(pluginId, target) {
           },
         );
         output.textContent = JSON.stringify(result, null, 2);
+        copyOutput.hidden = false;
       } catch (error) {
         output.textContent = errorMessage(error, 'The operation failed.');
       } finally {
         run.disabled = false;
       }
     };
-    card.append(heading, opDescription, metadata, form.root, run, output);
+    card.append(heading, opDescription, metadata, form.root, run, output, copyOutput);
     host.append(card);
   }
   target.append(host);
