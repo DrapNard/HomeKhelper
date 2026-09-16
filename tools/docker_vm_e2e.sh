@@ -24,6 +24,7 @@ readonly admin_password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test 
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/docker-e2e.conf"
 readonly container_name='homekhelper-docker-e2e'
+readonly port_container_name='homekhelper-docker-port-e2e'
 readonly network_name='homekhelper-network-e2e'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
@@ -31,6 +32,7 @@ csrf=''
 
 cleanup() {
   docker rm --force "$container_name" >/dev/null 2>&1 || true
+  docker rm --force "$port_container_name" >/dev/null 2>&1 || true
   docker network rm "$network_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
   rmdir "$override_directory" 2>/dev/null || true
@@ -49,6 +51,7 @@ docker info >/dev/null
 # the workload itself; Docker pulls the explicitly versioned test image before it is created.
 docker image inspect "$image" >/dev/null 2>&1 || docker pull --quiet "$image"
 docker rm --force "$container_name" >/dev/null 2>&1 || true
+docker rm --force "$port_container_name" >/dev/null 2>&1 || true
 docker create --name "$container_name" --network none --restart=no "$image" sleep 600 >/dev/null
 
 admin_password=$(printf '%s' "$admin_password_base64" | base64 --decode)
@@ -107,6 +110,13 @@ invoke ensure_network "{\"id\":\"$network_name\"}" >/dev/null
 docker network inspect "$network_name" >/dev/null
 invoke remove_network "{\"id\":\"$network_name\"}" >/dev/null
 ! docker network inspect "$network_name" >/dev/null 2>&1
+
+# A typed port mapping reaches Docker as a fixed --publish argument. The test uses the image
+# already pulled above, never binds a host service, and confirms Docker received the mapping.
+image_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+test -n "$image_digest"
+invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"ports\":[{\"host_port\":18080,\"container_port\":8080,\"protocol\":\"tcp\"}]}" >/dev/null
+docker inspect --format '{{json .HostConfig.PortBindings}}' "$port_container_name" | grep --fixed-strings --quiet '8080/tcp'
 
 # The plugin rejects argument-shaped input before it crosses the privileged Unix socket.
 unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
