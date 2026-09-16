@@ -3333,27 +3333,7 @@ async function renderAppsManager(root) {
     grid.append(card);
   }
   addStack.onclick = () => renderStackEditor(root, apps);
-  importCompose.onclick = () => {
-    const chooser = document.createElement('input');
-    chooser.type = 'file';
-    chooser.accept = '.yml,.yaml,text/yaml,text/x-yaml';
-    chooser.onchange = async () => {
-      const [file] = chooser.files || [];
-      if (!file) return;
-      try {
-        if (file.size > 256 * 1024) throw new Error('Compose files are limited to 256 KiB.');
-        const imported = await pluginOperation('apps.core', 'validate_compose', {
-          document: await file.text(),
-        });
-        toast(
-          `Compose validated: ${imported.services.length} service${imported.services.length === 1 ? '' : 's'} and ${imported.networks.length} network${imported.networks.length === 1 ? '' : 's'}.`,
-        );
-      } catch (error) {
-        toast(errorMessage(error, 'Compose import was rejected.'));
-      }
-    };
-    chooser.click();
-  };
+  importCompose.onclick = () => renderComposeImportEditor(root);
   shell.append(grid);
   if (stacks.length) {
     const stackHeading = document.createElement('div');
@@ -3403,6 +3383,91 @@ async function renderAppsManager(root) {
     shell.append(stackHeading, stackGrid);
   }
   root.append(shell);
+}
+
+function renderComposeImportEditor(root) {
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'card manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = 'Import constrained Compose';
+  const help = document.createElement('p');
+  help.className = 'plugin-console-intro';
+  help.textContent =
+    'Imports immutable-image service metadata into the application catalog. It does not deploy, start, or grant extra host access to a workload.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const source = document.createElement('label');
+  source.className = 'field-label';
+  source.textContent = 'Compose file';
+  const chooser = document.createElement('input');
+  chooser.type = 'file';
+  chooser.name = 'file';
+  chooser.required = true;
+  chooser.accept = '.yml,.yaml,text/yaml,text/x-yaml';
+  source.append(chooser);
+  const runtimeLabel = document.createElement('label');
+  runtimeLabel.className = 'field-label';
+  runtimeLabel.textContent = 'Runtime';
+  const runtime = document.createElement('select');
+  runtime.name = 'runtime';
+  for (const value of ['docker', 'podman']) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value[0].toUpperCase() + value.slice(1);
+    runtime.append(option);
+  }
+  runtimeLabel.append(runtime);
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link-button';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'soft-button';
+  submit.textContent = 'Import catalog entries';
+  actions.append(cancel, submit);
+  form.append(
+    source,
+    runtimeLabel,
+    managerTextField('Identifier prefix', 'prefix', '', {
+      required: true,
+      pattern: '[A-Za-z0-9._-]+',
+      placeholder: 'media',
+    }),
+    feedback,
+    actions,
+  );
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const [file] = chooser.files || [];
+    if (!file) return;
+    submit.disabled = true;
+    feedback.hidden = true;
+    try {
+      if (file.size > 256 * 1024) throw new Error('Compose files are limited to 256 KiB.');
+      const fields = new FormData(form);
+      const entries = await pluginOperation('apps.core', 'import_compose', {
+        runtime: String(fields.get('runtime')),
+        prefix: String(fields.get('prefix')).trim(),
+        document: await file.text(),
+      });
+      toast(`Imported ${entries.length} catalog entr${entries.length === 1 ? 'y' : 'ies'}.`);
+      await renderAppsManager(root);
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Compose import was rejected.');
+      feedback.hidden = false;
+      submit.disabled = false;
+    }
+  };
+  editor.append(title, help, form);
+  root.append(editor);
 }
 
 async function pluginOperation(pluginId, operation, input) {

@@ -127,7 +127,15 @@ enum AppCommand {
 
 #[derive(Subcommand)]
 enum ComposeCommand {
-    Validate { file: PathBuf },
+    Validate {
+        file: PathBuf,
+    },
+    Import {
+        #[arg(value_enum)]
+        runtime: AppRuntime,
+        prefix: String,
+        file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -553,6 +561,40 @@ async fn main() -> Result<()> {
                     "networks": import.networks,
                 }))?
             );
+        }
+        Command::App {
+            command:
+                AppCommand::Compose {
+                    command:
+                        ComposeCommand::Import {
+                            runtime,
+                            prefix,
+                            file,
+                        },
+                },
+        } => {
+            let document = std::fs::read_to_string(&file)
+                .with_context(|| format!("read Compose document {}", file.display()))?;
+            let runtime = match runtime {
+                AppRuntime::Docker => "docker",
+                AppRuntime::Podman => "podman",
+            };
+            let value: serde_json::Value = client
+                .post(format!(
+                    "{}/api/v1/plugins/apps.core/operations/import_compose",
+                    cli.server
+                ))
+                .json(&serde_json::json!({
+                    "runtime": runtime,
+                    "prefix": prefix,
+                    "document": document,
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
         }
         Command::Recovery {
             command:

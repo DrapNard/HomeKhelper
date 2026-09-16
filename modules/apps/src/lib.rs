@@ -713,6 +713,14 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({"document":"services:\n  web:\n    image: registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
             },
             PluginOperation {
+                id: "import_compose".into(),
+                title: "Import Compose catalog entries".into(),
+                description: "Convert a restricted Compose document into versioned Docker or Podman catalog entries without deploying workloads.".into(),
+                kind: OperationKind::Command,
+                capability: "app.compose.import".into(),
+                input_example: serde_json::json!({"runtime":"docker","prefix":"media","document":"services:\n  web:\n    image: registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            },
+            PluginOperation {
                 id: "upsert".into(),
                 title: "Add or update application".into(),
                 description: "Persist an application launcher entry.".into(),
@@ -733,7 +741,7 @@ impl Plugin for AppsPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" | "list_catalog" | "list_stacks" => Ok("plugin:apps.core".into()),
-            "validate_compose" => Ok("plugin:apps.core".into()),
+            "validate_compose" | "import_compose" => Ok("plugin:apps.core".into()),
             "upsert" | "remove" | "upsert_catalog" | "remove_catalog" | "upsert_stack"
             | "remove_stack" => {
                 let id = input
@@ -828,6 +836,64 @@ impl Plugin for AppsPlugin {
                     .filter(|document| !document.is_empty() && document.len() <= 256 * 1024)
                     .ok_or_else(|| anyhow!("Compose document must contain at most 256 KiB"))?;
                 Ok(serde_json::to_value(parse_compose_subset(document)?)?)
+            }
+            "import_compose" => {
+                let document = input
+                    .get("document")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|document| !document.is_empty() && document.len() <= 256 * 1024)
+                    .ok_or_else(|| anyhow!("Compose document must contain at most 256 KiB"))?;
+                let runtime = input
+                    .get("runtime")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|runtime| matches!(*runtime, "docker" | "podman"))
+                    .ok_or_else(|| anyhow!("Compose imports require docker or podman runtime"))?;
+                let prefix = input
+                    .get("prefix")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|prefix| portable_identifier(prefix))
+                    .ok_or_else(|| anyhow!("Compose import prefix is required"))?;
+                let imported = parse_compose_subset(document)?;
+                let entries: Vec<AppCatalogEntry> = imported
+                    .services
+                    .into_iter()
+                    .map(|service| AppCatalogEntry {
+                        manifest_version: APP_MANIFEST_VERSION,
+                        id: format!("{prefix}-{}", service.id),
+                        name: service.container_name.unwrap_or(service.id),
+                        runtime: runtime.into(),
+                        description: format!("Imported Compose service in {prefix}"),
+                        package: Some(AppPackage {
+                            format_version: APP_PACKAGE_FORMAT_VERSION,
+                            image: service.image,
+                            deployment: Some(ContainerDeployment {
+                                ports: service.ports,
+                                volumes: Vec::new(),
+                                networks: service
+                                    .networks
+                                    .into_iter()
+                                    .map(|name| AppNetwork {
+                                        name,
+                                        exposure: NetworkExposure::Internal,
+                                    })
+                                    .collect(),
+                                secret_environment: Vec::new(),
+                                requested_capabilities: Vec::new(),
+                                privileged_access: Vec::new(),
+                                launcher: None,
+                            }),
+                        }),
+                    })
+                    .collect();
+                for entry in &entries {
+                    Self::validate_catalog(entry)?;
+                    self.store()?.put(
+                        CATALOG_NAMESPACE,
+                        &entry.id,
+                        &serde_json::to_string(entry)?,
+                    )?;
+                }
+                Ok(serde_json::to_value(entries)?)
             }
             _ => Err(anyhow!("unknown operation {operation}")),
         }
@@ -1060,5 +1126,21 @@ mod tests {
             .find(|operation| operation.id == "validate_compose")
             .unwrap();
         assert_eq!(operation.capability, "app.compose.import");
+    }
+
+    #[test]
+    fn compose_import_is_an_explicit_catalog_mutation() {
+        let operation = AppsPlugin::default()
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "import_compose")
+            .unwrap();
+        assert_eq!(operation.capability, "app.compose.import");
+        assert_eq!(
+            AppsPlugin::default()
+                .operation_resource("import_compose", &serde_json::json!({}))
+                .unwrap(),
+            "plugin:apps.core"
+        );
     }
 }
