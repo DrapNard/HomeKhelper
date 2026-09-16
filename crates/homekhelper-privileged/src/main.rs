@@ -112,6 +112,7 @@ impl SystemActions for LinuxActions {
         id: Option<&str>,
         image: Option<&str>,
         devices: &[ContainerDevice],
+        network: Option<&str>,
     ) -> Result<String> {
         let (binary, display_name) = match runtime {
             ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
@@ -130,6 +131,9 @@ impl SystemActions for LinuxActions {
                     "--name",
                     id.expect("validated container id"),
                 ]);
+                if let Some(network) = network {
+                    command.args(["--network", network]);
+                }
                 for device in devices {
                     let device_path = verified_device_path(&device.host_path)?;
                     let access = if device.read_only { "r" } else { "rwm" };

@@ -109,6 +109,9 @@ enum AppCommand {
         embed_url: Option<String>,
         #[arg(long)]
         icon: Option<String>,
+        /// Existing isolated Docker or Podman network to attach at creation time.
+        #[arg(long)]
+        network: Option<String>,
     },
     /// Manage named application stacks and their isolated Docker or Podman network.
     Stack {
@@ -319,6 +322,7 @@ async fn main() -> Result<()> {
                     url,
                     embed_url,
                     icon,
+                    network,
                 },
         } => {
             let plugin_id = runtime.plugin_id();
@@ -330,7 +334,7 @@ async fn main() -> Result<()> {
             );
             client
                 .post(create_url)
-                .json(&serde_json::json!({"id": id, "image": image}))
+                .json(&serde_json::json!({"id": id, "image": image, "network": network}))
                 .send()
                 .await?
                 .error_for_status()?;

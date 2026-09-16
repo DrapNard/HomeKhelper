@@ -113,6 +113,9 @@ pub enum PrivilegedRequest {
         /// request reaches the helper and are verified again by the helper.
         #[serde(default)]
         devices: Vec<ContainerDevice>,
+        /// An existing isolated runtime network, used only for workload creation.
+        #[serde(default)]
+        network: Option<String>,
     },
     /// Read-only directory discovery for the explicit host-files provider. This is intentionally
     /// not an arbitrary filesystem API: mutations and file contents use separate reviewed
@@ -193,6 +196,7 @@ pub trait SystemActions {
         id: Option<&str>,
         image: Option<&str>,
         devices: &[ContainerDevice],
+        network: Option<&str>,
     ) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
@@ -230,7 +234,14 @@ pub fn handle_request(
             id,
             image,
             devices,
-        } => match validate_container_request(action, id.as_deref(), image.as_deref(), devices) {
+            network,
+        } => match validate_container_request(
+            action,
+            id.as_deref(),
+            image.as_deref(),
+            devices,
+            network.as_deref(),
+        ) {
             Ok(()) => {
                 match actions.manage_container(
                     runtime,
@@ -238,6 +249,7 @@ pub fn handle_request(
                     id.as_deref(),
                     image.as_deref(),
                     devices,
+                    network.as_deref(),
                 ) {
                     Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
                         PrivilegedResponse::Containers { output }
@@ -346,32 +358,33 @@ fn validate_container_request(
     id: Option<&str>,
     image: Option<&str>,
     devices: &[ContainerDevice],
+    network: Option<&str>,
 ) -> Result<()> {
     if matches!(action, ContainerAction::List)
         && id.is_none()
         && image.is_none()
         && devices.is_empty()
+        && network.is_none()
     {
         return Ok(());
     }
     let Some(id) = id else {
         bail!("container id is required")
     };
-    if matches!(action, ContainerAction::List)
-        || id.len() > 128
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
+    if matches!(action, ContainerAction::List) || !valid_container_identifier(id) {
         bail!("invalid typed container request")
     }
     match action {
         ContainerAction::Create => {
             validate_container_image(image.context("container image is required")?)?;
-            validate_container_devices(devices)
+            validate_container_devices(devices)?;
+            if network.is_some_and(|network| !valid_container_identifier(network)) {
+                bail!("container network is invalid")
+            }
+            Ok(())
         }
         ContainerAction::NetworkCreate | ContainerAction::NetworkRemove
-            if image.is_none() && devices.is_empty() =>
+            if image.is_none() && devices.is_empty() && network.is_none() =>
         {
             Ok(())
         }
@@ -379,12 +392,20 @@ fn validate_container_request(
         | ContainerAction::Stop
         | ContainerAction::Restart
         | ContainerAction::Remove
-            if image.is_none() =>
+            if image.is_none() && devices.is_empty() && network.is_none() =>
         {
             Ok(())
         }
         _ => bail!("invalid typed container request"),
     }
+}
+
+fn valid_container_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn validate_container_devices(devices: &[ContainerDevice]) -> Result<()> {
@@ -968,6 +989,7 @@ mod tests {
             _: Option<&str>,
             _: Option<&str>,
             _: &[ContainerDevice],
+            _: Option<&str>,
         ) -> Result<String> {
             bail!("container runtime is unavailable")
         }
@@ -993,6 +1015,7 @@ mod tests {
                 id: None,
                 image: None,
                 devices: _,
+                network: _,
             }
         ));
         let podman = PrivilegedRequest::Container {
@@ -1001,6 +1024,7 @@ mod tests {
             id: None,
             image: None,
             devices: Vec::new(),
+            network: None,
         };
         assert!(
             serde_json::to_string(&podman)
@@ -1072,8 +1096,14 @@ mod tests {
     fn container_creation_requires_an_immutable_existing_image_reference() {
         let image = format!("registry.example/app@sha256:{}", "a".repeat(64));
         assert!(
-            validate_container_request(&ContainerAction::Create, Some("app"), Some(&image), &[])
-                .is_ok()
+            validate_container_request(
+                &ContainerAction::Create,
+                Some("app"),
+                Some(&image),
+                &[],
+                None
+            )
+            .is_ok()
         );
         assert!(
             validate_container_request(
@@ -1081,15 +1111,23 @@ mod tests {
                 Some("app"),
                 Some("registry.example/app:latest"),
                 &[],
+                None,
             )
             .is_err()
         );
         assert!(
-            validate_container_request(&ContainerAction::Create, Some("app"), None, &[]).is_err()
+            validate_container_request(&ContainerAction::Create, Some("app"), None, &[], None)
+                .is_err()
         );
         assert!(
-            validate_container_request(&ContainerAction::Start, Some("app"), Some(&image), &[])
-                .is_err()
+            validate_container_request(
+                &ContainerAction::Start,
+                Some("app"),
+                Some(&image),
+                &[],
+                None
+            )
+            .is_err()
         );
     }
 
@@ -1114,6 +1152,31 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn creation_accepts_only_a_portable_existing_network_name() {
+        let image = format!("registry.example/app@sha256:{}", "c".repeat(64));
+        assert!(
+            validate_container_request(
+                &ContainerAction::Create,
+                Some("app"),
+                Some(&image),
+                &[],
+                Some("media-private"),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_container_request(
+                &ContainerAction::Create,
+                Some("app"),
+                Some(&image),
+                &[],
+                Some("media;shutdown"),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1323,8 +1386,10 @@ mod tests {
                 id: Option<&str>,
                 image: Option<&str>,
                 devices: &[ContainerDevice],
+                network: Option<&str>,
             ) -> Result<String> {
-                self.0.manage_container(runtime, action, id, image, devices)
+                self.0
+                    .manage_container(runtime, action, id, image, devices, network)
             }
             fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
                 self.0.list_host_directory(path)
