@@ -10,8 +10,10 @@ use std::{collections::BTreeSet, sync::RwLock};
 
 const APPS_NAMESPACE: &str = "apps";
 const CATALOG_NAMESPACE: &str = "apps.catalog";
+const STACKS_NAMESPACE: &str = "apps.stacks";
 pub const APP_MANIFEST_VERSION: u32 = 1;
 pub const APP_PACKAGE_FORMAT_VERSION: u32 = 1;
+pub const APP_STACK_MANIFEST_VERSION: u32 = 1;
 const MAX_DEPLOYMENT_PORTS: usize = 16;
 const MAX_DEPLOYMENT_VOLUMES: usize = 32;
 const MAX_DEPLOYMENT_NETWORKS: usize = 16;
@@ -27,6 +29,33 @@ pub struct App {
     pub embed_url: Option<String>,
     pub icon: Option<String>,
     pub enabled: bool,
+}
+
+/// A named set of applications that share one runtime and an isolated application network.
+/// Stack persistence is runtime-neutral; Docker, Podman, and Apple Container providers decide
+/// which lifecycle features they can actually materialize.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AppStack {
+    pub manifest_version: u32,
+    pub id: String,
+    pub name: String,
+    pub runtime: AppStackRuntime,
+    pub app_ids: Vec<String>,
+    pub network: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppStackRuntime {
+    Docker,
+    Podman,
+    AppleContainer,
 }
 
 /// Metadata-only catalog record. A catalog entry is not an installed application and may never
@@ -209,6 +238,16 @@ impl AppsPlugin {
         entries.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
         Ok(entries)
     }
+    fn stacks(&self) -> Result<Vec<AppStack>> {
+        let mut stacks: Vec<AppStack> = self
+            .store()?
+            .list(STACKS_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        stacks.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
+        Ok(stacks)
+    }
     fn validate_catalog(entry: &AppCatalogEntry) -> Result<()> {
         if entry.manifest_version != APP_MANIFEST_VERSION || !portable_identifier(&entry.id) {
             return Err(anyhow!(
@@ -232,6 +271,21 @@ impl AppsPlugin {
                 ));
             }
             validate_app_package(package)?;
+        }
+        Ok(())
+    }
+    fn validate_stack(stack: &AppStack) -> Result<()> {
+        if stack.manifest_version != APP_STACK_MANIFEST_VERSION
+            || !portable_identifier(&stack.id)
+            || !portable_identifier(&stack.network)
+            || stack.name.trim().is_empty()
+            || stack.name.len() > 128
+            || stack.app_ids.is_empty()
+            || stack.app_ids.len() > 64
+            || stack.app_ids.iter().any(|id| !portable_identifier(id))
+            || stack.app_ids.iter().collect::<BTreeSet<_>>().len() != stack.app_ids.len()
+        {
+            return Err(anyhow!("application stack has invalid metadata"));
         }
         Ok(())
     }
@@ -494,6 +548,31 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({"id":"jellyfin"}),
             },
             PluginOperation {
+                id: "list_stacks".into(),
+                title: "List application stacks".into(),
+                description: "List persisted Docker, Podman, or Apple Container stack metadata."
+                    .into(),
+                kind: OperationKind::Query,
+                capability: "app.stack.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "upsert_stack".into(),
+                title: "Add or update application stack".into(),
+                description: "Persist a runtime-neutral application stack definition.".into(),
+                kind: OperationKind::Command,
+                capability: "app.stack.manage".into(),
+                input_example: serde_json::json!({"manifest_version":1,"id":"media","name":"Media","runtime":"docker","app_ids":["jellyfin"],"network":"media-private","enabled":true}),
+            },
+            PluginOperation {
+                id: "remove_stack".into(),
+                title: "Remove application stack metadata".into(),
+                description: "Remove a stack definition without changing its workloads.".into(),
+                kind: OperationKind::Command,
+                capability: "app.stack.manage".into(),
+                input_example: serde_json::json!({"id":"media"}),
+            },
+            PluginOperation {
                 id: "upsert".into(),
                 title: "Add or update application".into(),
                 description: "Persist an application launcher entry.".into(),
@@ -513,8 +592,9 @@ impl Plugin for AppsPlugin {
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "list_catalog" => Ok("plugin:apps.core".into()),
-            "upsert" | "remove" | "upsert_catalog" | "remove_catalog" => {
+            "list" | "list_catalog" | "list_stacks" => Ok("plugin:apps.core".into()),
+            "upsert" | "remove" | "upsert_catalog" | "remove_catalog" | "upsert_stack"
+            | "remove_stack" => {
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -581,6 +661,23 @@ impl Plugin for AppsPlugin {
                     .filter(|id| portable_identifier(id))
                     .ok_or_else(|| anyhow!("catalog id is required"))?;
                 self.store()?.delete(CATALOG_NAMESPACE, id)?;
+                Ok(serde_json::json!({"removed":id}))
+            }
+            "list_stacks" => Ok(serde_json::to_value(self.stacks()?)?),
+            "upsert_stack" => {
+                let stack: AppStack = serde_json::from_value(input)?;
+                Self::validate_stack(&stack)?;
+                self.store()?
+                    .put(STACKS_NAMESPACE, &stack.id, &serde_json::to_string(&stack)?)?;
+                Ok(serde_json::to_value(stack)?)
+            }
+            "remove_stack" => {
+                let id = input
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("stack id is required"))?;
+                self.store()?.delete(STACKS_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed":id}))
             }
             _ => Err(anyhow!("unknown operation {operation}")),
@@ -768,5 +865,25 @@ mod tests {
                 .operation_resource("remove_catalog", &serde_json::json!({"id":"../unsafe"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn stacks_are_versioned_runtime_neutral_and_require_unique_applications() {
+        let stack = AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: "media".into(),
+            name: "Media".into(),
+            runtime: AppStackRuntime::Podman,
+            app_ids: vec!["jellyfin".into(), "prowlarr".into()],
+            network: "media-private".into(),
+            enabled: true,
+        };
+        assert!(AppsPlugin::validate_stack(&stack).is_ok());
+        let mut duplicate = stack.clone();
+        duplicate.app_ids.push("jellyfin".into());
+        assert!(AppsPlugin::validate_stack(&duplicate).is_err());
+        let mut invalid_network = stack;
+        invalid_network.network = "../host".into();
+        assert!(AppsPlugin::validate_stack(&invalid_network).is_err());
     }
 }
