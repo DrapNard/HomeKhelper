@@ -1090,6 +1090,10 @@ dialog form {
 .file-toolbar .file-browser-actions {
   margin-left: auto;
 }
+.file-toolbar .file-view-controls {
+  flex: 0 0 auto;
+  margin: 0;
+}
 .file-browser-heading {
   justify-content: space-between;
   margin-bottom: 16px;
@@ -1329,7 +1333,7 @@ dialog form {
   display: flex;
   justify-content: flex-end;
   gap: 5px;
-  margin: -38px 0 10px;
+  margin: 0 0 10px;
 }
 .file-view-controls .active {
   border-color: color-mix(in srgb, var(--accent), transparent 42%);

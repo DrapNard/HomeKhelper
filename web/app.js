@@ -50,6 +50,7 @@ let commandSelection = 0;
 let fileBrowserPath = '';
 let fileBrowserQuery = '';
 let fileBrowserView = 'list';
+const fileTabStates = new Map();
 let fileFavorites = JSON.parse(localStorage.getItem('homekhelper.file-favorites') || '[]');
 let hostFileBrowserPath = '/';
 let appsUnavailable = false;
@@ -72,7 +73,11 @@ prefs.theme ??= 'light';
 prefs.accent ??= 'violet';
 prefs.sidebarCollapsed ??= false;
 let activeView = 'home';
-let workspaceTabs = [{ id: 'home', label: 'Home', closable: false }];
+let workspaceTabs = [{ id: 'home', route: 'home', label: 'Home', closable: false }];
+
+function activeWorkspaceRoute() {
+  return workspaceTabs.find((tab) => tab.id === activeView)?.route || activeView;
+}
 
 function renderWorkspaceTabs() {
   const root = document.querySelector('#workspace-tabs');
@@ -81,13 +86,13 @@ function renderWorkspaceTabs() {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = `workspace-tab${tab.id === activeView ? ' active' : ''}`;
-    button.append(icon(tab.id === 'files' ? 'folder' : tab.id === 'apps' ? 'grid' : 'plug'));
+    button.append(icon(tab.route === 'files' ? 'folder' : tab.route === 'apps' ? 'grid' : 'plug'));
     const label = document.createElement('span');
     label.textContent = tab.label;
     button.append(label);
     button.onclick = () => {
-      if (tab.id.startsWith('plugin:')) selectPluginPage(tab.id.slice(7), tab.label);
-      else selectView(tab.id, tab.label);
+      if (tab.route.startsWith('plugin:')) selectPluginPage(tab.route.slice(7), tab.label, tab.id);
+      else selectView(tab.route, tab.label, tab.id);
     };
     if (tab.closable) {
       const close = document.createElement('span');
@@ -97,10 +102,12 @@ function renderWorkspaceTabs() {
       close.onclick = (event) => {
         event.stopPropagation();
         workspaceTabs = workspaceTabs.filter((candidate) => candidate.id !== tab.id);
+        fileTabStates.delete(tab.id);
         if (activeView === tab.id) {
           const next = workspaceTabs.at(-1);
-          if (next.id.startsWith('plugin:')) selectPluginPage(next.id.slice(7), next.label);
-          else selectView(next.id, next.label);
+          if (next.route.startsWith('plugin:'))
+            selectPluginPage(next.route.slice(7), next.label, next.id);
+          else selectView(next.route, next.label, next.id);
         } else {
           renderWorkspaceTabs();
         }
@@ -111,10 +118,10 @@ function renderWorkspaceTabs() {
   }
 }
 
-function openWorkspaceTab(id, label) {
+function openWorkspaceTab(id, route, label) {
   const existing = workspaceTabs.find((tab) => tab.id === id);
   if (existing) existing.label = label;
-  else workspaceTabs.push({ id, label, closable: id !== 'home' });
+  else workspaceTabs.push({ id, route, label, closable: route !== 'home' });
   renderWorkspaceTabs();
 }
 function homeKicker() {
@@ -192,8 +199,9 @@ function resetWorkspaceForSession() {
   installedApps = [];
   visiblePluginIds = null;
   latestDashboard = null;
+  fileTabStates.clear();
   activeView = 'home';
-  workspaceTabs = [{ id: 'home', label: 'Home', closable: false }];
+  workspaceTabs = [{ id: 'home', route: 'home', label: 'Home', closable: false }];
   prefs.nav = Object.fromEntries(navDefaults.map(([id]) => [id, true]));
   prefs.navOrder = navDefaults.map(([id]) => id);
   prefs.widgetOrder = ['platform', 'plugins', 'performance', 'security', 'filesystem'];
@@ -233,13 +241,18 @@ function renderNav() {
   for (const [id, iconName, label] of orderedNavDefaults()) {
     if (!prefs.nav[id] || !defaultNavIsAvailable(id)) continue;
     const b = document.createElement('button');
-    b.className = 'nav-item' + (id === activeView ? ' active' : '');
+    b.className = 'nav-item' + (id === activeWorkspaceRoute() ? ' active' : '');
     const text = document.createElement('span');
     text.textContent = label;
     b.title = label;
     b.setAttribute('aria-label', label);
     b.append(icon(iconName), text);
     b.onclick = () => selectView(id, label);
+    b.onauxclick = (event) => {
+      if (event.button !== 1) return;
+      event.preventDefault();
+      selectView(id, label, `${id}:${crypto.randomUUID()}`);
+    };
     root.append(b);
   }
 }
@@ -1082,7 +1095,7 @@ document.querySelector('#host-access-form').onsubmit = async (event) => {
     sessionStorage.setItem(hostAccessExpiryKey, String(result.expires_at_unix));
     document.querySelector('#host-access-dialog').close();
     toast('Protected host filesystem access is unlocked for five minutes.');
-    if (activeView === 'plugin:files.host') {
+    if (activeWorkspaceRoute() === 'plugin:files.host') {
       renderHostFileBrowser(document.querySelector('#plugin-page')).catch((reason) =>
         renderPluginError(document.querySelector('#plugin-page'), reason),
       );
@@ -1599,9 +1612,15 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
     error.hidden = false;
   }
 };
-function selectView(id, label) {
-  activeView = id;
-  openWorkspaceTab(id, label);
+function selectView(id, label, tabId = id) {
+  activeView = tabId;
+  openWorkspaceTab(tabId, id, label);
+  if (id === 'files') {
+    const state = fileTabStates.get(tabId) || { path: '', query: '', view: 'list' };
+    fileBrowserPath = state.path;
+    fileBrowserQuery = state.query;
+    fileBrowserView = state.view;
+  }
   document.querySelector('#page-title').textContent = label;
   document.querySelector('#page-kicker').textContent =
     id === 'home' ? homeKicker() : `Workspace · ${label}`;
@@ -1975,6 +1994,11 @@ function renderPluginTools() {
       open.className = 'link-button';
       open.textContent = 'Open tool';
       open.onclick = () => selectPluginPage(plugin, item.title);
+      open.onauxclick = (event) => {
+        if (event.button !== 1) return;
+        event.preventDefault();
+        selectPluginPage(plugin, item.title, `plugin:${plugin}:${crypto.randomUUID()}`);
+      };
       card.append(iconWrap, details, open);
       pane.append(card);
     }
@@ -1983,9 +2007,9 @@ function renderPluginTools() {
   root.append(tabs, panes);
 }
 
-async function selectPluginPage(pluginId, title) {
-  activeView = `plugin:${pluginId}`;
-  openWorkspaceTab(activeView, title);
+async function selectPluginPage(pluginId, title, tabId = `plugin:${pluginId}`) {
+  activeView = tabId;
+  openWorkspaceTab(tabId, `plugin:${pluginId}`, title);
   document.querySelector('#page-title').textContent = title;
   document.querySelector('#page-kicker').textContent = 'Installed plugin';
   document.querySelector('#dashboard-content').hidden = true;
@@ -2734,6 +2758,11 @@ async function renderFileEditor(root, path, name) {
 
 async function renderFileBrowser(root) {
   root.classList.add('file-workspace-page');
+  fileTabStates.set(activeView, {
+    path: fileBrowserPath,
+    query: fileBrowserQuery,
+    view: fileBrowserView,
+  });
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'file-browser';
@@ -2807,12 +2836,6 @@ async function renderFileBrowser(root) {
     renderFileBrowser(root).catch((error) => renderPluginError(root, error));
   };
   search.append(searchInput);
-  const toolbar = document.createElement('div');
-  toolbar.className = 'file-toolbar';
-  toolbar.append(search, actions);
-  heading.append(toolbar);
-  shell.append(heading);
-  if (fileBrowserPath) shell.append(fileBreadcrumb(root, fileBrowserPath));
   const viewControls = document.createElement('div');
   viewControls.className = 'file-view-controls';
   for (const [view, label] of [
@@ -2830,6 +2853,12 @@ async function renderFileBrowser(root) {
     };
     viewControls.append(button);
   }
+  const toolbar = document.createElement('div');
+  toolbar.className = 'file-toolbar';
+  toolbar.append(search, viewControls, actions);
+  heading.append(toolbar);
+  shell.append(heading);
+  if (fileBrowserPath) shell.append(fileBreadcrumb(root, fileBrowserPath));
   shell.append(search, viewControls);
   const workspace = document.createElement('div');
   workspace.className = 'file-workspace';
