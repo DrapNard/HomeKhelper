@@ -1606,6 +1606,7 @@ function selectView(id, label) {
   renderNav();
   const dashboard = document.querySelector('#dashboard-content');
   const page = document.querySelector('#plugin-page');
+  page.classList.remove('file-workspace-page');
   if (id === 'files') {
     dashboard.hidden = true;
     page.hidden = false;
@@ -1987,6 +1988,7 @@ async function selectPluginPage(pluginId, title) {
   document.querySelector('#page-kicker').textContent = 'Installed plugin';
   document.querySelector('#dashboard-content').hidden = true;
   const page = document.querySelector('#plugin-page');
+  page.classList.remove('file-workspace-page');
   page.hidden = false;
   renderNav();
   renderWorkspaceTabs();
@@ -2729,6 +2731,7 @@ async function renderFileEditor(root, path, name) {
 }
 
 async function renderFileBrowser(root) {
+  root.classList.add('file-workspace-page');
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'file-browser';

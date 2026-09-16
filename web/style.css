@@ -154,9 +154,23 @@ body.sidebar-collapsed .nav-item {
   transform: translateX(2px);
 }
 main {
+  display: flex;
+  height: 100vh;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
   padding: 30px clamp(24px, 5vw, 70px) 70px;
   min-width: 0;
   width: 100%;
+}
+#dashboard-content,
+#plugin-page {
+  min-height: 0;
+}
+#plugin-page.file-workspace-page {
+  display: flex;
+  flex: 1;
+  overflow: hidden;
 }
 .sr-only {
   position: absolute;
@@ -830,6 +844,11 @@ dialog form {
   min-width: 0;
 }
 .file-browser {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
   width: 100%;
   min-width: 0;
 }
@@ -1200,6 +1219,8 @@ dialog form {
 }
 .file-workspace {
   display: grid;
+  min-height: 0;
+  flex: 1;
   grid-template-columns: minmax(0, 1fr) 220px;
   gap: 18px;
   min-width: 0;
@@ -1213,6 +1234,12 @@ dialog form {
   border: 1px solid var(--border);
   border-radius: 14px;
   background: color-mix(in srgb, var(--surface), white 16%);
+}
+.file-workspace .file-list {
+  min-height: 0;
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 .file-places strong {
   margin: 2px 4px 8px;
@@ -1375,6 +1402,14 @@ dialog form {
     monospace;
 }
 @media (max-width: 760px) {
+  main {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+  #plugin-page.file-workspace-page {
+    overflow: visible;
+  }
   .file-workspace {
     grid-template-columns: 1fr;
   }
