@@ -256,6 +256,25 @@ function renderNav() {
     root.append(b);
   }
 }
+function renderBottomNavigation() {
+  const root = document.querySelector('#bottom-navigation');
+  root.replaceChildren();
+  for (const [id, iconName, label] of orderedNavDefaults()) {
+    if (!prefs.nav[id] || !defaultNavIsAvailable(id)) continue;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = id === activeWorkspaceRoute() ? 'active' : '';
+    button.title = label;
+    button.append(icon(iconName));
+    button.onclick = () => selectView(id, label);
+    button.onauxclick = (event) => {
+      if (event.button !== 1) return;
+      event.preventDefault();
+      selectView(id, label, `${id}:${crypto.randomUUID()}`);
+    };
+    root.append(button);
+  }
+}
 function defaultNavIsAvailable(id) {
   if (!visiblePluginIds) return true;
   const plugin = { files: 'files.core', apps: 'apps.core' }[id];
@@ -610,6 +629,7 @@ document.querySelector('[data-action="reset-customization"]').onclick = () => {
   save();
   applyTheme();
   renderNav();
+  renderBottomNavigation();
   renderSettings();
   if (latestDashboard) {
     renderWidgets(latestDashboard.health, latestDashboard.plugins, latestDashboard.performance);
@@ -1625,6 +1645,7 @@ function selectView(id, label, tabId = id) {
   document.querySelector('#page-kicker').textContent =
     id === 'home' ? homeKicker() : `Workspace · ${label}`;
   renderNav();
+  renderBottomNavigation();
   const dashboard = document.querySelector('#dashboard-content');
   const page = document.querySelector('#plugin-page');
   page.classList.remove('file-workspace-page');
@@ -1665,6 +1686,7 @@ document.querySelector('#sidebar-collapse').onclick = () => {
 };
 document.querySelector('#page-kicker').textContent = homeKicker();
 renderNav();
+renderBottomNavigation();
 
 async function initialize() {
   const response = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
@@ -2017,6 +2039,7 @@ async function selectPluginPage(pluginId, title, tabId = `plugin:${pluginId}`) {
   page.classList.remove('file-workspace-page');
   page.hidden = false;
   renderNav();
+  renderBottomNavigation();
   renderWorkspaceTabs();
   try {
     if (pluginId === 'shares.core') {
