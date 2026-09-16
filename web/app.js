@@ -2120,7 +2120,7 @@ function renderPluginTools() {
       card.className = 'plugin-tool-card';
       const iconWrap = document.createElement('div');
       iconWrap.className = 'plugin-tool-icon';
-      iconWrap.append(icon('plug'));
+      iconWrap.append(icon(item.icon || 'plug'));
       const details = document.createElement('div');
       const title = document.createElement('h3');
       title.textContent = item.title;
