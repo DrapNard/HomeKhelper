@@ -118,6 +118,16 @@ enum AppCommand {
         #[command(subcommand)]
         command: StackCommand,
     },
+    /// Validate a constrained Compose YAML document before converting it to app manifests.
+    Compose {
+        #[command(subcommand)]
+        command: ComposeCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ComposeCommand {
+    Validate { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -520,6 +530,29 @@ async fn main() -> Result<()> {
                 .await?
                 .error_for_status()?;
             println!("stack and isolated network removed");
+        }
+        Command::App {
+            command:
+                AppCommand::Compose {
+                    command: ComposeCommand::Validate { file },
+                },
+        } => {
+            let document = std::fs::read_to_string(&file)
+                .with_context(|| format!("read Compose document {}", file.display()))?;
+            let import = homekhelper_module_apps::parse_compose_subset(&document)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "services": import.services.iter().map(|service| serde_json::json!({
+                        "id": service.id,
+                        "image": service.image,
+                        "container_name": service.container_name,
+                        "networks": service.networks,
+                        "ports": service.ports,
+                    })).collect::<Vec<_>>(),
+                    "networks": import.networks,
+                }))?
+            );
         }
         Command::Recovery {
             command:

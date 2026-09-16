@@ -6,7 +6,10 @@ use homekhelper_plugin_api::{
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::RwLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::RwLock,
+};
 
 const APPS_NAMESPACE: &str = "apps";
 const CATALOG_NAMESPACE: &str = "apps.catalog";
@@ -184,6 +187,135 @@ pub struct AppLauncher {
     pub container_port: u16,
     #[serde(default = "default_launcher_path")]
     pub path: String,
+}
+
+/// A deliberately constrained Compose import. It is an input format, not a pass-through to a
+/// Docker or Podman CLI: unsupported Compose keys are rejected before a runtime sees them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeImport {
+    pub services: Vec<ComposeService>,
+    pub networks: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeService {
+    pub id: String,
+    pub image: String,
+    pub container_name: Option<String>,
+    pub networks: Vec<String>,
+    pub ports: Vec<PublishedPort>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComposeDocument {
+    #[serde(default)]
+    version: Option<serde_yaml::Value>,
+    services: BTreeMap<String, ComposeServiceInput>,
+    #[serde(default)]
+    networks: BTreeMap<String, serde_yaml::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComposeServiceInput {
+    image: String,
+    #[serde(default)]
+    container_name: Option<String>,
+    #[serde(default)]
+    networks: Vec<String>,
+    #[serde(default)]
+    ports: Vec<String>,
+}
+
+/// Parse services, numeric TCP ports, and named networks from a safe Compose subset. Bind
+/// mounts, environment literals, command overrides, privileged mode, and extension keys are
+/// intentionally not accepted; they need typed HomeKhelper equivalents.
+pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
+    let parsed: ComposeDocument = serde_yaml::from_str(document)
+        .map_err(|error| anyhow!("Compose document is not in the supported subset: {error}"))?;
+    let _ = parsed.version;
+    if parsed.services.is_empty() || parsed.services.len() > 64 || parsed.networks.len() > 32 {
+        return Err(anyhow!(
+            "Compose document exceeds supported service or network limits"
+        ));
+    }
+    let declared_networks: BTreeSet<_> = parsed.networks.keys().cloned().collect();
+    if declared_networks
+        .iter()
+        .any(|name| !portable_identifier(name))
+    {
+        return Err(anyhow!("Compose network name is invalid"));
+    }
+    let mut services = Vec::with_capacity(parsed.services.len());
+    for (id, service) in parsed.services {
+        if !portable_identifier(&id)
+            || service
+                .container_name
+                .as_deref()
+                .is_some_and(|name| !portable_identifier(name))
+        {
+            return Err(anyhow!("Compose service identifier is invalid"));
+        }
+        validate_app_package(&AppPackage {
+            format_version: APP_PACKAGE_FORMAT_VERSION,
+            image: service.image.clone(),
+            deployment: None,
+        })?;
+        if service.networks.len() > MAX_DEPLOYMENT_NETWORKS
+            || service
+                .networks
+                .iter()
+                .any(|network| !declared_networks.contains(network))
+            || service.networks.iter().collect::<BTreeSet<_>>().len() != service.networks.len()
+        {
+            return Err(anyhow!("Compose service network assignment is invalid"));
+        }
+        let mut ports = Vec::with_capacity(service.ports.len());
+        for port in service.ports {
+            ports.push(parse_compose_port(&port)?);
+        }
+        if ports.len() > MAX_DEPLOYMENT_PORTS {
+            return Err(anyhow!("Compose service has too many ports"));
+        }
+        services.push(ComposeService {
+            id,
+            image: service.image,
+            container_name: service.container_name,
+            networks: service.networks,
+            ports,
+        });
+    }
+    Ok(ComposeImport {
+        services,
+        networks: declared_networks.into_iter().collect(),
+    })
+}
+
+fn parse_compose_port(value: &str) -> Result<PublishedPort> {
+    let (host_port, container_port) = value
+        .split_once(':')
+        .ok_or_else(|| anyhow!("Compose port must use host:container numeric syntax"))?;
+    if host_port.contains(':') || container_port.contains('/') {
+        return Err(anyhow!(
+            "Compose ports support numeric TCP host:container only"
+        ));
+    }
+    let host_port = host_port
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| anyhow!("Compose host port is invalid"))?;
+    let container_port = container_port
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| anyhow!("Compose container port is invalid"))?;
+    Ok(PublishedPort {
+        host_port: Some(host_port),
+        container_port,
+        protocol: TransportProtocol::Tcp,
+    })
 }
 
 fn default_launcher_path() -> String {
@@ -885,5 +1017,21 @@ mod tests {
         let mut invalid_network = stack;
         invalid_network.network = "../host".into();
         assert!(AppsPlugin::validate_stack(&invalid_network).is_err());
+    }
+
+    #[test]
+    fn compose_subset_rejects_privileged_escape_hatches() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let valid = format!(
+            "services:\n  web:\n    image: {image}\n    networks: [private]\n    ports: [\"8080:80\"]\nnetworks:\n  private: {{}}\n"
+        );
+        let import = parse_compose_subset(&valid).unwrap();
+        assert_eq!(import.services[0].ports[0].container_port, 80);
+        assert_eq!(import.networks, vec!["private"]);
+
+        let unsafe_document =
+            format!("services:\n  web:\n    image: {image}\n    privileged: true\n");
+        assert!(parse_compose_subset(&unsafe_document).is_err());
+        assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
     }
 }
