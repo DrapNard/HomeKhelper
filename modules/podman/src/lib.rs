@@ -130,6 +130,13 @@ impl Plugin for PodmanPlugin {
                 "containers.view",
             ),
             (
+                "logs",
+                "Read container logs",
+                "Read the latest bounded Podman logs for one container.",
+                OperationKind::Query,
+                "containers.logs.view",
+            ),
+            (
                 "ensure_network",
                 "Create isolated network",
                 "Create one named Podman network for an application stack.",
@@ -184,7 +191,7 @@ impl Plugin for PodmanPlugin {
                     serde_json::json!({})
                 } else if id == "create" {
                     serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
-                } else if matches!(id, "ensure_network" | "remove_network") {
+                } else if matches!(id, "ensure_network" | "remove_network" | "logs") {
                     serde_json::json!({"id": "media-private"})
                 } else {
                     serde_json::json!({"id": "jellyfin"})
@@ -197,7 +204,7 @@ impl Plugin for PodmanPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.podman".into()),
-            "create" | "start" | "stop" | "restart" | "remove" => {
+            "logs" | "create" | "start" | "stop" | "restart" | "remove" => {
                 Ok(format!("container:{}", container_id(input)?))
             }
             "ensure_network" | "remove_network" => {
@@ -233,6 +240,10 @@ impl Plugin for PodmanPlugin {
             }
             "create" => {
                 self.call(ContainerAction::Create, id, image, devices, network)
+                    .await
+            }
+            "logs" => {
+                self.call(ContainerAction::Logs, id, None, Vec::new(), None)
                     .await
             }
             "ensure_network" => {

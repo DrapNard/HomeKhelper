@@ -122,6 +122,14 @@ impl Plugin for AppleContainerPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "logs".into(),
+                title: "Read container logs".into(),
+                description: "Read Apple Container logs for one workload.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.logs.view".into(),
+                input_example: serde_json::json!({"id":"web"}),
+            },
+            PluginOperation {
                 id: "start".into(),
                 title: "Start container".into(),
                 description: "Start one Apple Container workload.".into(),
@@ -168,7 +176,7 @@ impl Plugin for AppleContainerPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.apple".into()),
-            "create" | "start" | "stop" | "restart" | "remove" => {
+            "logs" | "create" | "start" | "stop" | "restart" | "remove" => {
                 Ok(format!("container:{}", container_id(input)?))
             }
             _ => bail!("unknown operation {operation}"),
@@ -178,6 +186,7 @@ impl Plugin for AppleContainerPlugin {
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         let home = validated_home_directory()?;
         match operation {
+            "logs" => run(&self.executable, &home, &["logs", container_id(&input)?]).await,
             "create" => {
                 let image = input
                     .get("image")
