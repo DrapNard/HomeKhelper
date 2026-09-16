@@ -280,8 +280,11 @@ function orderedNavDefaults() {
     .map((id) => navDefaults.find(([candidate]) => candidate === id))
     .filter(Boolean);
 }
-function renderSettings() {
-  const root = document.querySelector('#nav-settings');
+function renderSettings(
+  themeOnly = false,
+  root = document.querySelector('#nav-settings'),
+  showTheme = true,
+) {
   root.innerHTML = '';
   for (const [id, , label] of orderedNavDefaults()) {
     if (!defaultNavIsAvailable(id)) continue;
@@ -314,7 +317,7 @@ function renderSettings() {
         ];
         save();
         renderNav();
-        renderSettings();
+        renderSettings(false, undefined, false);
       };
       order.append(button);
     }
@@ -350,6 +353,8 @@ function renderSettings() {
     row.append(label, input);
     root.append(row);
   }
+  if (themeOnly) root.replaceChildren();
+  if (!showTheme) return;
   const displayHeading = document.createElement('h3');
   displayHeading.className = 'customize-heading';
   displayHeading.textContent = 'Display';
@@ -661,7 +666,7 @@ function wireDrag() {
   });
 }
 document.querySelector('[data-action="customize"]').onclick = () => {
-  renderSettings();
+  renderSettings(false, undefined, false);
   document.querySelector('#customize-dialog').showModal();
 };
 document.querySelector('[data-action="reset-customization"]').onclick = () => {
@@ -677,7 +682,7 @@ document.querySelector('[data-action="reset-customization"]').onclick = () => {
   save();
   applyTheme();
   renderNav();
-  renderSettings();
+  renderSettings(false, undefined, false);
   if (latestDashboard) {
     renderWidgets(latestDashboard.health, latestDashboard.plugins, latestDashboard.performance);
   }
@@ -899,12 +904,14 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const auditRoot = document.querySelector('#server-audit');
   const tokenRoot = document.querySelector('#server-api-token');
   const pluginsRoot = document.querySelector('#server-plugins');
+  const themeRoot = document.querySelector('#server-theme');
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
   groupsRoot.replaceChildren();
   aclRoot.replaceChildren();
   auditRoot.replaceChildren();
   pluginsRoot.replaceChildren();
+  renderSettings(true, themeRoot);
   renderApiToken(tokenRoot);
   selectSettingsTab('overview');
   document.querySelector('#server-settings-dialog').showModal();
