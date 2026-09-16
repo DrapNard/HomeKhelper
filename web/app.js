@@ -182,6 +182,9 @@ function setCurrentSubject(subject) {
   const account = document.querySelector('#logout');
   account.title = subject ? `Account: ${subject.username}` : 'Account';
   account.setAttribute('aria-label', account.title);
+  account.querySelector('.account-nav-avatar').textContent = (subject?.username || '?')
+    .slice(0, 1)
+    .toUpperCase();
   account.querySelector('span:last-child').textContent = subject?.username || 'Account';
 }
 function resetWorkspaceForSession() {
@@ -2791,9 +2794,6 @@ async function renderFileBrowser(root) {
     systemFiles.onclick = () => selectPluginPage('files.host', 'System files');
     actions.append(systemFiles);
   }
-  heading.append(actions);
-  shell.append(heading);
-  if (fileBrowserPath) shell.append(fileBreadcrumb(root, fileBrowserPath));
   const search = document.createElement('label');
   search.className = 'file-search';
   search.append(icon('search'));
@@ -2807,6 +2807,12 @@ async function renderFileBrowser(root) {
     renderFileBrowser(root).catch((error) => renderPluginError(root, error));
   };
   search.append(searchInput);
+  const toolbar = document.createElement('div');
+  toolbar.className = 'file-toolbar';
+  toolbar.append(search, actions);
+  heading.append(toolbar);
+  shell.append(heading);
+  if (fileBrowserPath) shell.append(fileBreadcrumb(root, fileBrowserPath));
   const viewControls = document.createElement('div');
   viewControls.className = 'file-view-controls';
   for (const [view, label] of [
