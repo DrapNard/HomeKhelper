@@ -225,6 +225,12 @@ pub fn handle_request(
             match validate_host_directory_path(path) {
                 Ok(path) => match actions.list_host_directory(&path) {
                     Ok(entries) if entries.len() <= MAX_HOST_DIRECTORY_ENTRIES => {
+                        // Do not advertise a child that a later request must reject. Kernel
+                        // pseudo-filesystems are intentionally outside the browser surface.
+                        let entries = entries
+                            .into_iter()
+                            .filter(|entry| validate_host_directory_path(&entry.path).is_ok())
+                            .collect();
                         PrivilegedResponse::HostFilesystemEntries { entries }
                     }
                     Ok(_) => PrivilegedResponse::Rejected {
