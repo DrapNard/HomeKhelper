@@ -114,6 +114,8 @@ const MAX_LOGIN_THROTTLE_ENTRIES: usize = 1024;
 /// boundary. Keep this finite: 12 MiB payload + encoding and JSON framing fit below 17 MiB.
 const MAX_REQUEST_BODY_BYTES: usize = 17 * 1024 * 1024;
 const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
+const GLOBAL_THEMES_NAMESPACE: &str = "ui.global-themes";
+const MAX_GLOBAL_THEME_BYTES: usize = 1024 * 1024;
 // This header is stripped and rebuilt by `trusted_request_context` for every routed request. It
 // is never accepted from the network as evidence of client identity.
 const TRUSTED_SOURCE_IP_HEADER: &str = "x-homekhelper-trusted-source-ip";
@@ -325,6 +327,18 @@ struct UiPreferences {
     theme: String,
     #[serde(default = "default_accent")]
     accent: String,
+}
+
+/// Deliberately data-only global theme package. CSS, JavaScript and remote URLs are never
+/// accepted through this API; generation packages own executable/static theme assets.
+#[derive(Clone, Deserialize, Serialize)]
+struct GlobalThemePackage {
+    id: String,
+    name: String,
+    #[serde(default)]
+    colors: BTreeMap<String, String>,
+    #[serde(default)]
+    wallpaper_data_url: Option<String>,
 }
 
 fn default_accent() -> String {
@@ -824,6 +838,118 @@ async fn put_ui_preferences(
         Err(_) => ApiErrorResponse::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not save UI preferences",
+        )
+        .into_response(),
+    }
+}
+
+fn validate_global_theme(package: &GlobalThemePackage) -> Result<(), &'static str> {
+    if package.id.is_empty()
+        || package.id.len() > 64
+        || !package
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        || package.name.is_empty()
+        || package.name.len() > 128
+        || package.colors.len() > 8
+    {
+        return Err("global theme manifest is invalid");
+    }
+    if package.colors.values().any(|value| {
+        value.len() != 7
+            || !value.starts_with('#')
+            || !value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+    }) {
+        return Err("global theme colors must use #RRGGBB values");
+    }
+    if package.wallpaper_data_url.as_ref().is_some_and(|value| {
+        value.len() > MAX_GLOBAL_THEME_BYTES
+            || !(value.starts_with("data:image/png;base64,")
+                || value.starts_with("data:image/jpeg;base64,")
+                || value.starts_with("data:image/webp;base64,"))
+    }) {
+        return Err("global theme wallpaper is invalid");
+    }
+    Ok(())
+}
+
+async fn global_themes(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(error) = authorize(
+        &state,
+        &headers,
+        "ui.global-themes",
+        "ui.preferences.manage",
+    )
+    .await
+    {
+        return error.into_response();
+    }
+    match state.core.state.get(GLOBAL_THEMES_NAMESPACE, "packages") {
+        Ok(Some(value)) => match serde_json::from_str::<Vec<GlobalThemePackage>>(&value) {
+            Ok(packages) => Json(packages).into_response(),
+            Err(_) => ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stored global themes are invalid",
+            )
+            .into_response(),
+        },
+        Ok(None) => Json(Vec::<GlobalThemePackage>::new()).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not load global themes",
+        )
+        .into_response(),
+    }
+}
+
+async fn import_global_theme(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(package): Json<GlobalThemePackage>,
+) -> Response {
+    if let Err(error) = authorize_mutating(&state, &headers, "server:themes", "theme.manage").await
+    {
+        return error.into_response();
+    }
+    if let Err(error) = validate_global_theme(&package) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, error).into_response();
+    }
+    let mut packages = match state.core.state.get(GLOBAL_THEMES_NAMESPACE, "packages") {
+        Ok(Some(value)) => match serde_json::from_str::<Vec<GlobalThemePackage>>(&value) {
+            Ok(packages) => packages,
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "stored global themes are invalid",
+                )
+                .into_response();
+            }
+        },
+        Ok(None) => Vec::new(),
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not load global themes",
+            )
+            .into_response();
+        }
+    };
+    packages.retain(|existing| existing.id != package.id);
+    packages.push(package);
+    if packages.len() > 32 {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "global theme limit reached")
+            .into_response();
+    }
+    match state.core.state.put(
+        GLOBAL_THEMES_NAMESPACE,
+        "packages",
+        &serde_json::to_string(&packages).expect("global themes serialize"),
+    ) {
+        Ok(()) => Json(packages).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not save global themes",
         )
         .into_response(),
     }
@@ -2437,6 +2563,10 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/ui/preferences",
             get(get_ui_preferences).put(put_ui_preferences),
+        )
+        .route(
+            "/api/v1/themes/global",
+            get(global_themes).post(import_global_theme),
         )
         .route("/api/v1/auth/session", get(browser_session))
         .route("/api/v1/users", get(users).post(create_user))

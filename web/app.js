@@ -930,8 +930,46 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const globalThemeNotice = document.createElement('p');
   globalThemeNotice.className = 'hint';
   globalThemeNotice.textContent =
-    'Global themes are installed as verified generation packages. Local colors and wallpaper are managed in Customize → Theme.';
-  themeRoot.append(globalThemeNotice);
+    'Import a data-only JSON theme package. CSS, scripts and remote resources are intentionally rejected.';
+  const importInput = document.createElement('input');
+  importInput.type = 'file';
+  importInput.accept = 'application/json,.json,.hktheme';
+  importInput.onchange = async () => {
+    const file = importInput.files?.[0];
+    if (!file) return;
+    if (file.size > 1024 * 1024) {
+      toast('Theme package must be 1 MiB or smaller.');
+      return;
+    }
+    try {
+      const packageData = JSON.parse(await file.text());
+      await json('/api/v1/themes/global', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(packageData),
+      });
+      toast('Global theme imported');
+      document.querySelector('[data-action="settings"]').click();
+      selectSettingsTab('theme');
+    } catch (error) {
+      toast(errorMessage(error, 'Theme package could not be imported.'));
+    }
+  };
+  themeRoot.append(globalThemeNotice, importInput);
+  try {
+    const packages = await json('/api/v1/themes/global');
+    for (const packageData of packages) {
+      const row = document.createElement('div');
+      row.className = 'setting-row';
+      row.append(
+        document.createTextNode(packageData.name),
+        document.createTextNode(packageData.id),
+      );
+      themeRoot.append(row);
+    }
+  } catch (error) {
+    themeRoot.append(document.createTextNode(errorMessage(error, 'Could not load global themes.')));
+  }
   renderApiToken(tokenRoot);
   selectSettingsTab('overview');
   document.querySelector('#server-settings-dialog').showModal();
