@@ -27,6 +27,17 @@
         <button id="mobile-more" class="nav-item mobile-more" type="button">
           <span data-icon="more"></span><span>More</span>
         </button>
+        <div class="sidebar-global-controls">
+          <button class="nav-item" data-action="search" title="Search apps and pages">
+            <span data-icon="search"></span><span>Search</span>
+          </button>
+          <button class="nav-item" data-action="theme" title="Toggle dark theme">
+            <span data-icon="moon"></span><span>Theme</span>
+          </button>
+          <button id="logout" class="nav-item" title="Account" aria-label="Account">
+            <span data-icon="settings"></span><span>Account</span>
+          </button>
+        </div>
         <div class="sidebar-foot">
           <button class="nav-item" data-action="customize">
             <span data-icon="sliders"></span><span>Customize</span>
@@ -41,19 +52,6 @@
           <div>
             <div class="eyebrow" id="page-kicker">Good evening</div>
             <h1 id="page-title">Home</h1>
-          </div>
-          <div class="header-actions">
-            <button
-              class="icon-button search-button"
-              data-action="search"
-              title="Search apps and pages"
-            >
-              <span data-icon="search"></span><span>Search</span>
-            </button>
-            <button class="icon-button theme-button" data-action="theme" title="Toggle dark theme">
-              <span data-icon="moon"></span><span>Dark</span>
-            </button>
-            <button id="logout" class="avatar" title="Sign out" aria-label="Sign out">D</button>
           </div>
         </header>
         <nav id="workspace-tabs" class="workspace-tabs" aria-label="Open workspaces"></nav>

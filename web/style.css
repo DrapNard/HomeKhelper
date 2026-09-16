@@ -107,6 +107,15 @@ body.sidebar-collapsed .nav-item {
   flex-direction: column;
   gap: 4px;
 }
+.sidebar-global-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: auto;
+}
+.sidebar-global-controls + .sidebar-foot {
+  margin-top: 12px;
+}
 .mobile-more {
   display: none;
 }
@@ -1033,6 +1042,14 @@ dialog form {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+.file-browser-actions {
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  white-space: nowrap;
 }
 .file-browser-heading {
   justify-content: space-between;

@@ -169,7 +169,7 @@ async function persistPreferences() {
 function applyTheme() {
   document.documentElement.dataset.theme = prefs.theme;
   document.documentElement.dataset.accent = prefs.accent;
-  document.querySelector('[data-action="theme"]').textContent =
+  document.querySelector('[data-action="theme"] span:last-child').textContent =
     prefs.theme === 'dark' ? 'Light' : 'Dark';
 }
 function applySidebarState() {
@@ -179,11 +179,10 @@ function applySidebarState() {
 }
 function setCurrentSubject(subject) {
   currentSubject = subject;
-  const initial = (subject?.username || '?').slice(0, 1).toUpperCase();
-  const avatar = document.querySelector('#logout');
-  avatar.textContent = initial;
-  avatar.title = subject ? `Account: ${subject.username}` : 'Account';
-  avatar.setAttribute('aria-label', avatar.title);
+  const account = document.querySelector('#logout');
+  account.title = subject ? `Account: ${subject.username}` : 'Account';
+  account.setAttribute('aria-label', account.title);
+  account.querySelector('span:last-child').textContent = subject?.username || 'Account';
 }
 function resetWorkspaceForSession() {
   pluginUi = [];
