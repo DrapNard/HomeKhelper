@@ -2506,6 +2506,22 @@ async function renderFileBrowser(root) {
     };
     row.oncontextmenu = (event) => openFileContextMenu(event, root, entry, path);
     row.onkeydown = (event) => {
+      if (event.key === 'F2') {
+        event.preventDefault();
+        openFileRenameDialog(root, path, entry.name);
+        return;
+      }
+      if (event.key === 'Delete') {
+        event.preventDefault();
+        if (!window.confirm(`Delete ${entry.name}? This cannot be undone.`)) return;
+        fileOperation('remove', { path })
+          .then(() => {
+            toast('Item deleted');
+            return renderFileBrowser(root);
+          })
+          .catch((error) => toast(errorMessage(error, 'Could not delete this item.')));
+        return;
+      }
       if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
       event.preventDefault();
       const bounds = row.getBoundingClientRect();
