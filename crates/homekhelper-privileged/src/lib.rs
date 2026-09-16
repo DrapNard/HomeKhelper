@@ -84,6 +84,22 @@ pub struct ContainerDevice {
     pub read_only: bool,
 }
 
+/// A single explicit host port mapping. The helper assembles the runtime argument itself; callers
+/// never provide raw `--publish` values.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ContainerPort {
+    pub host_port: u16,
+    pub container_port: u16,
+    pub protocol: ContainerPortProtocol,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerPortProtocol {
+    Tcp,
+    Udp,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ShareDefinition {
     pub id: String,
@@ -115,6 +131,10 @@ pub enum PrivilegedRequest {
         /// request reaches the helper and are verified again by the helper.
         #[serde(default)]
         devices: Vec<ContainerDevice>,
+        /// Explicit host port mappings for `create`. A mapping has no raw address or runtime
+        /// argument field, which keeps this protocol free of argv injection.
+        #[serde(default)]
+        ports: Vec<ContainerPort>,
         /// An existing isolated runtime network, used only for workload creation.
         #[serde(default)]
         network: Option<String>,
@@ -184,6 +204,18 @@ impl Default for HelperPaths {
     }
 }
 
+/// Borrowed, fully validated container lifecycle values passed across the final helper boundary.
+/// Grouping the values makes the narrow interface less error-prone than a long positional list.
+pub struct ContainerCommand<'a> {
+    pub runtime: &'a ContainerRuntime,
+    pub action: &'a ContainerAction,
+    pub id: Option<&'a str>,
+    pub image: Option<&'a str>,
+    pub devices: &'a [ContainerDevice],
+    pub ports: &'a [ContainerPort],
+    pub network: Option<&'a str>,
+}
+
 /// The helper's narrow system boundary. Production implementations may only perform
 /// these named actions after a typed share configuration has been rendered and written.
 pub trait SystemActions {
@@ -191,15 +223,7 @@ pub trait SystemActions {
     fn reload_samba(&self) -> Result<()>;
     fn reload_nfs(&self) -> Result<()>;
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
-    fn manage_container(
-        &self,
-        runtime: &ContainerRuntime,
-        action: &ContainerAction,
-        id: Option<&str>,
-        image: Option<&str>,
-        devices: &[ContainerDevice],
-        network: Option<&str>,
-    ) -> Result<String>;
+    fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
 }
@@ -236,23 +260,26 @@ pub fn handle_request(
             id,
             image,
             devices,
+            ports,
             network,
         } => match validate_container_request(
             action,
             id.as_deref(),
             image.as_deref(),
             devices,
+            ports,
             network.as_deref(),
         ) {
             Ok(()) => {
-                match actions.manage_container(
+                match actions.manage_container(ContainerCommand {
                     runtime,
                     action,
-                    id.as_deref(),
-                    image.as_deref(),
+                    id: id.as_deref(),
+                    image: image.as_deref(),
                     devices,
-                    network.as_deref(),
-                ) {
+                    ports,
+                    network: network.as_deref(),
+                }) {
                     Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
                         PrivilegedResponse::Containers { output }
                     }
@@ -360,12 +387,14 @@ fn validate_container_request(
     id: Option<&str>,
     image: Option<&str>,
     devices: &[ContainerDevice],
+    ports: &[ContainerPort],
     network: Option<&str>,
 ) -> Result<()> {
     if matches!(action, ContainerAction::List)
         && id.is_none()
         && image.is_none()
         && devices.is_empty()
+        && ports.is_empty()
         && network.is_none()
     {
         return Ok(());
@@ -380,13 +409,14 @@ fn validate_container_request(
         ContainerAction::Create => {
             validate_container_image(image.context("container image is required")?)?;
             validate_container_devices(devices)?;
+            validate_container_ports(ports)?;
             if network.is_some_and(|network| !valid_container_identifier(network)) {
                 bail!("container network is invalid")
             }
             Ok(())
         }
         ContainerAction::NetworkCreate | ContainerAction::NetworkRemove
-            if image.is_none() && devices.is_empty() && network.is_none() =>
+            if image.is_none() && devices.is_empty() && ports.is_empty() && network.is_none() =>
         {
             Ok(())
         }
@@ -395,7 +425,7 @@ fn validate_container_request(
         | ContainerAction::Restart
         | ContainerAction::Remove
         | ContainerAction::Logs
-            if image.is_none() && devices.is_empty() && network.is_none() =>
+            if image.is_none() && devices.is_empty() && ports.is_empty() && network.is_none() =>
         {
             Ok(())
         }
@@ -432,6 +462,22 @@ fn validate_container_devices(devices: &[ContainerDevice]) -> Result<()> {
             })
         {
             bail!("container device grant is invalid")
+        }
+    }
+    Ok(())
+}
+
+fn validate_container_ports(ports: &[ContainerPort]) -> Result<()> {
+    if ports.len() > 32 {
+        bail!("too many published container ports")
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for port in ports {
+        if port.host_port == 0
+            || port.container_port == 0
+            || !seen.insert((port.host_port, &port.protocol))
+        {
+            bail!("container port mapping is invalid")
         }
     }
     Ok(())
@@ -985,15 +1031,7 @@ mod tests {
             Ok(())
         }
 
-        fn manage_container(
-            &self,
-            _: &ContainerRuntime,
-            _: &ContainerAction,
-            _: Option<&str>,
-            _: Option<&str>,
-            _: &[ContainerDevice],
-            _: Option<&str>,
-        ) -> Result<String> {
+        fn manage_container(&self, _: ContainerCommand<'_>) -> Result<String> {
             bail!("container runtime is unavailable")
         }
 
@@ -1018,6 +1056,7 @@ mod tests {
                 id: None,
                 image: None,
                 devices: _,
+                ports: _,
                 network: _,
             }
         ));
@@ -1027,6 +1066,7 @@ mod tests {
             id: None,
             image: None,
             devices: Vec::new(),
+            ports: Vec::new(),
             network: None,
         };
         assert!(
@@ -1104,6 +1144,7 @@ mod tests {
                 Some("app"),
                 Some(&image),
                 &[],
+                &[],
                 None
             )
             .is_ok()
@@ -1114,12 +1155,13 @@ mod tests {
                 Some("app"),
                 Some("registry.example/app:latest"),
                 &[],
+                &[],
                 None,
             )
             .is_err()
         );
         assert!(
-            validate_container_request(&ContainerAction::Create, Some("app"), None, &[], None)
+            validate_container_request(&ContainerAction::Create, Some("app"), None, &[], &[], None)
                 .is_err()
         );
         assert!(
@@ -1127,6 +1169,7 @@ mod tests {
                 &ContainerAction::Start,
                 Some("app"),
                 Some(&image),
+                &[],
                 &[],
                 None
             )
@@ -1158,6 +1201,25 @@ mod tests {
     }
 
     #[test]
+    fn published_ports_are_bounded_and_unique_per_protocol() {
+        let tcp = ContainerPort {
+            host_port: 8080,
+            container_port: 80,
+            protocol: ContainerPortProtocol::Tcp,
+        };
+        assert!(validate_container_ports(std::slice::from_ref(&tcp)).is_ok());
+        assert!(validate_container_ports(&[tcp.clone(), tcp]).is_err());
+        assert!(
+            validate_container_ports(&[ContainerPort {
+                host_port: 0,
+                container_port: 80,
+                protocol: ContainerPortProtocol::Tcp,
+            }])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn creation_accepts_only_a_portable_existing_network_name() {
         let image = format!("registry.example/app@sha256:{}", "c".repeat(64));
         assert!(
@@ -1165,6 +1227,7 @@ mod tests {
                 &ContainerAction::Create,
                 Some("app"),
                 Some(&image),
+                &[],
                 &[],
                 Some("media-private"),
             )
@@ -1175,6 +1238,7 @@ mod tests {
                 &ContainerAction::Create,
                 Some("app"),
                 Some(&image),
+                &[],
                 &[],
                 Some("media;shutdown"),
             )
@@ -1382,17 +1446,8 @@ mod tests {
             fn manage_webdav(&self, _: &Path) -> Result<()> {
                 bail!("WebDAV sidecar is unavailable")
             }
-            fn manage_container(
-                &self,
-                runtime: &ContainerRuntime,
-                action: &ContainerAction,
-                id: Option<&str>,
-                image: Option<&str>,
-                devices: &[ContainerDevice],
-                network: Option<&str>,
-            ) -> Result<String> {
-                self.0
-                    .manage_container(runtime, action, id, image, devices, network)
+            fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String> {
+                self.0.manage_container(command)
             }
             fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
                 self.0.list_host_directory(path)

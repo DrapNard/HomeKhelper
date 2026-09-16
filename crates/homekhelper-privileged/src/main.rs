@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
-    ContainerAction, ContainerDevice, ContainerRuntime, HelperPaths, HostFilesystemEntry,
-    HostFilesystemEntryKind, PrivilegedResponse, ShareDefinition, ShareProvider, SystemActions,
-    handle_request, plan, request_from_reader,
+    ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, HelperPaths,
+    HostFilesystemEntry, HostFilesystemEntryKind, PrivilegedResponse, ShareDefinition,
+    ShareProvider, SystemActions, handle_request, plan, request_from_reader,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -105,15 +105,16 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
-    fn manage_container(
-        &self,
-        runtime: &ContainerRuntime,
-        action: &ContainerAction,
-        id: Option<&str>,
-        image: Option<&str>,
-        devices: &[ContainerDevice],
-        network: Option<&str>,
-    ) -> Result<String> {
+    fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
+        let ContainerCommand {
+            runtime,
+            action,
+            id,
+            image,
+            devices,
+            ports,
+            network,
+        } = request;
         let (binary, display_name) = match runtime {
             ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
             ContainerRuntime::Podman => ("/usr/bin/podman", "Podman"),
@@ -141,6 +142,16 @@ impl SystemActions for LinuxActions {
                         "{}:{}:{access}",
                         device_path.display(),
                         device_path.display()
+                    ));
+                }
+                for port in ports {
+                    let protocol = match port.protocol {
+                        ContainerPortProtocol::Tcp => "",
+                        ContainerPortProtocol::Udp => "/udp",
+                    };
+                    command.arg("--publish").arg(format!(
+                        "{}:{}{protocol}",
+                        port.host_port, port.container_port
                     ));
                 }
                 command.arg(image.expect("validated container image"));

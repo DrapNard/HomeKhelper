@@ -4,7 +4,8 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use homekhelper_privileged::{
-    ContainerAction, ContainerDevice, ContainerRuntime, PrivilegedRequest, PrivilegedResponse,
+    ContainerAction, ContainerDevice, ContainerPort, ContainerRuntime, PrivilegedRequest,
+    PrivilegedResponse,
 };
 use std::{
     path::{Path, PathBuf},
@@ -38,6 +39,7 @@ impl PodmanPlugin {
         id: Option<String>,
         image: Option<String>,
         devices: Vec<ContainerDevice>,
+        ports: Vec<ContainerPort>,
         network: Option<String>,
     ) -> Result<serde_json::Value> {
         let request = serde_json::to_vec(&PrivilegedRequest::Container {
@@ -46,6 +48,7 @@ impl PodmanPlugin {
             id,
             image,
             devices,
+            ports,
             network,
         })?;
         let response = tokio::time::timeout(HELPER_TIMEOUT, async {
@@ -190,7 +193,7 @@ impl Plugin for PodmanPlugin {
                 input_example: if id == "list" {
                     serde_json::json!({})
                 } else if id == "create" {
-                    serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+                    serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]})
                 } else if matches!(id, "ensure_network" | "remove_network" | "logs") {
                     serde_json::json!({"id": "media-private"})
                 } else {
@@ -229,46 +232,108 @@ impl Plugin for PodmanPlugin {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        let ports = input
+            .get("ports")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
         let network = input
             .get("network")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         match operation {
             "list" => {
-                self.call(ContainerAction::List, None, None, Vec::new(), None)
-                    .await
+                self.call(
+                    ContainerAction::List,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
             }
             "create" => {
-                self.call(ContainerAction::Create, id, image, devices, network)
+                self.call(ContainerAction::Create, id, image, devices, ports, network)
                     .await
             }
             "logs" => {
-                self.call(ContainerAction::Logs, id, None, Vec::new(), None)
-                    .await
+                self.call(
+                    ContainerAction::Logs,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
             }
             "ensure_network" => {
-                self.call(ContainerAction::NetworkCreate, id, None, Vec::new(), None)
-                    .await
+                self.call(
+                    ContainerAction::NetworkCreate,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
             }
             "remove_network" => {
-                self.call(ContainerAction::NetworkRemove, id, None, Vec::new(), None)
-                    .await
+                self.call(
+                    ContainerAction::NetworkRemove,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
             }
             "start" => {
-                self.call(ContainerAction::Start, id, None, Vec::new(), None)
-                    .await
+                self.call(
+                    ContainerAction::Start,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
             }
             "stop" => {
-                self.call(ContainerAction::Stop, id, None, Vec::new(), None)
-                    .await
+                self.call(
+                    ContainerAction::Stop,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
             }
             "restart" => {
-                self.call(ContainerAction::Restart, id, None, Vec::new(), None)
-                    .await
+                self.call(
+                    ContainerAction::Restart,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
             }
             "remove" => {
-                self.call(ContainerAction::Remove, id, None, Vec::new(), None)
-                    .await
+                self.call(
+                    ContainerAction::Remove,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
             }
             _ => bail!("unknown operation {operation}"),
         }
