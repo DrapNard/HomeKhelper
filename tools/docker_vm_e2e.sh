@@ -97,8 +97,33 @@ invoke() {
     "http://127.0.0.1:9080/api/v1/plugins/containers.docker/operations/$1"
 }
 
+invoke_apps() {
+  curl --fail --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+    --header 'content-type: application/json' --data "$2" \
+    "http://127.0.0.1:9080/api/v1/plugins/apps.core/operations/$1"
+}
+
 list_output=$(invoke list '{}')
 printf '%s' "$list_output" | grep --fixed-strings --quiet "$container_name"
+image_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+test -n "$image_digest"
+
+# Compose is parsed by apps.core and saved only as declarative catalog metadata; it never reaches
+# a Docker command. Remove this record again so the disposable VM returns to its starting state.
+compose_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
+import json
+import os
+
+document = "services:\n  web:\n    image: " + os.environ['HOMEKHELPER_E2E_IMAGE'] + "\n    ports:\n      - '18080:8080'\n"
+print(json.dumps({'runtime': 'docker', 'prefix': 'e2e', 'document': document}))
+PY
+)
+compose_import=$(invoke_apps import_compose "$compose_payload")
+printf '%s' "$compose_import" | grep --fixed-strings --quiet 'e2e-web'
+catalog=$(invoke_apps list_catalog '{}')
+printf '%s' "$catalog" | grep --fixed-strings --quiet 'e2e-web'
+invoke_apps remove_catalog '{"id":"e2e-web"}' >/dev/null
+
 invoke start "{\"id\":\"$container_name\"}" >/dev/null
 test "$(docker inspect --format '{{.State.Running}}' "$container_name")" = true
 invoke restart "{\"id\":\"$container_name\"}" >/dev/null
@@ -113,8 +138,6 @@ invoke remove_network "{\"id\":\"$network_name\"}" >/dev/null
 
 # A typed port mapping reaches Docker as a fixed --publish argument. The test uses the image
 # already pulled above, never binds a host service, and confirms Docker received the mapping.
-image_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
-test -n "$image_digest"
 invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"ports\":[{\"host_port\":18080,\"container_port\":8080,\"protocol\":\"tcp\"}]}" >/dev/null
 docker inspect --format '{{json .HostConfig.PortBindings}}' "$port_container_name" | grep --fixed-strings --quiet '8080/tcp'
 
