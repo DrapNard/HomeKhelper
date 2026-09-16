@@ -3222,7 +3222,14 @@ async function renderAppsManager(root) {
   add.className = 'soft-button';
   add.textContent = '+ Add application';
   add.onclick = () => openAppDialog();
-  heading.append(title, add);
+  const headingActions = document.createElement('div');
+  headingActions.className = 'header-actions';
+  const addStack = document.createElement('button');
+  addStack.type = 'button';
+  addStack.className = 'link-button';
+  addStack.textContent = '+ Create stack';
+  headingActions.append(addStack, add);
+  heading.append(title, headingActions);
   const intro = document.createElement('p');
   intro.className = 'plugin-console-intro';
   intro.textContent =
@@ -3321,6 +3328,7 @@ async function renderAppsManager(root) {
     card.append(top, controls);
     grid.append(card);
   }
+  addStack.onclick = () => renderStackEditor(root, apps);
   shell.append(grid);
   if (stacks.length) {
     const stackHeading = document.createElement('div');
@@ -3357,6 +3365,111 @@ async function pluginOperation(pluginId, operation, input) {
       body: JSON.stringify(input),
     },
   );
+}
+
+function renderStackEditor(root, apps) {
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'card manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = 'Create application stack';
+  const help = document.createElement('p');
+  help.className = 'plugin-console-intro';
+  help.textContent =
+    'A stack receives one isolated Docker or Podman network. Its application IDs remain under their existing ACLs.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  form.append(
+    managerTextField('Stack identifier', 'id', '', {
+      required: true,
+      pattern: '[A-Za-z0-9._-]+',
+      placeholder: 'media',
+    }),
+    managerTextField('Name', 'name', '', { required: true, placeholder: 'Media' }),
+    managerTextField('Network name', 'network', '', {
+      required: true,
+      pattern: '[A-Za-z0-9._-]+',
+      placeholder: 'media-private',
+    }),
+  );
+  const runtimeLabel = document.createElement('label');
+  runtimeLabel.className = 'field-label';
+  runtimeLabel.textContent = 'Runtime';
+  const runtime = document.createElement('select');
+  runtime.name = 'runtime';
+  for (const value of ['docker', 'podman']) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value[0].toUpperCase() + value.slice(1);
+    runtime.append(option);
+  }
+  runtimeLabel.append(runtime);
+  const appsLabel = document.createElement('label');
+  appsLabel.className = 'field-label';
+  appsLabel.textContent = 'Applications';
+  const appIds = document.createElement('select');
+  appIds.name = 'app_ids';
+  appIds.multiple = true;
+  appIds.required = true;
+  appIds.size = Math.min(Math.max(apps.length, 2), 8);
+  for (const app of apps) {
+    const option = document.createElement('option');
+    option.value = app.id;
+    option.textContent = app.name;
+    appIds.append(option);
+  }
+  appsLabel.append(appIds);
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link-button';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+  const save = document.createElement('button');
+  save.type = 'submit';
+  save.className = 'soft-button';
+  save.textContent = 'Create stack';
+  actions.append(cancel, save);
+  form.append(runtimeLabel, appsLabel, feedback, actions);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const fields = new FormData(form);
+    const runtimeName = String(fields.get('runtime'));
+    const runtimePlugin = `containers.${runtimeName}`;
+    const network = String(fields.get('network')).trim();
+    const stack = {
+      manifest_version: 1,
+      id: String(fields.get('id')).trim(),
+      name: String(fields.get('name')).trim(),
+      runtime: runtimeName,
+      app_ids: fields.getAll('app_ids').map(String),
+      network,
+      enabled: true,
+    };
+    save.disabled = true;
+    feedback.hidden = true;
+    try {
+      await pluginOperation(runtimePlugin, 'ensure_network', { id: network });
+      try {
+        await pluginOperation('apps.core', 'upsert_stack', stack);
+      } catch (error) {
+        await pluginOperation(runtimePlugin, 'remove_network', { id: network }).catch(() => {});
+        throw error;
+      }
+      toast('Application stack created');
+      await renderAppsManager(root);
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Could not create application stack.');
+      feedback.hidden = false;
+      save.disabled = false;
+    }
+  };
+  editor.append(title, help, form);
+  root.append(editor);
 }
 
 function managerHeading(kicker, title, actionLabel, action) {
