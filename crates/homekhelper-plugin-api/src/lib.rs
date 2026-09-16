@@ -236,6 +236,26 @@ pub enum UiContribution {
         title: String,
         kind: String,
     },
+    /// Declares a file-opening action for the controlled HomeKhelper file surface. The operation
+    /// is invoked only after the host has issued an opaque, short-lived document handle; plugins
+    /// must never expect a raw host path from the browser.
+    FileOpener {
+        id: String,
+        title: String,
+        description: String,
+        targets: Vec<FileOpenTarget>,
+        extensions: Vec<String>,
+        operation: String,
+    },
+}
+
+/// The file surface on which a plugin can offer an opener. `Host` is intentionally separate from
+/// managed data because it requires the privileged helper and a fresh browser elevation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOpenTarget {
+    Managed,
+    Host,
 }
 
 #[derive(Clone)]

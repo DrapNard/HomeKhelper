@@ -625,6 +625,8 @@ impl PluginManager {
         }
         validate_plugin_package_version(&meta.version)
             .with_context(|| format!("plugin {} has an invalid package version", meta.id))?;
+        validate_ui_contributions(plugin.as_ref())
+            .with_context(|| format!("plugin {} has invalid UI contributions", meta.id))?;
         if !meta
             .platforms
             .iter()
@@ -774,6 +776,48 @@ impl PluginManager {
     }
 }
 
+fn validate_ui_contributions(plugin: &dyn Plugin) -> Result<()> {
+    let operations = plugin.operations();
+    for contribution in plugin.ui() {
+        let UiContribution::FileOpener {
+            id,
+            targets,
+            extensions,
+            operation,
+            ..
+        } = contribution
+        else {
+            continue;
+        };
+        if id.is_empty()
+            || id.len() > 96
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(anyhow!("file opener id is not portable"));
+        }
+        if targets.is_empty() || extensions.is_empty() || extensions.len() > 64 {
+            return Err(anyhow!(
+                "file opener must declare bounded targets and extensions"
+            ));
+        }
+        if extensions.iter().any(|extension| {
+            extension.is_empty()
+                || extension.len() > 32
+                || !extension
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+        }) {
+            return Err(anyhow!("file opener extension is invalid"));
+        }
+        if !operations.iter().any(|candidate| candidate.id == operation) {
+            return Err(anyhow!("file opener references an unknown operation"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Core {
     pub audit: Arc<AuditLog>,
@@ -874,6 +918,46 @@ mod tests {
                 return Err(anyhow!("test stop failure"));
             }
             Ok(())
+        }
+    }
+
+    struct FileOpenerPlugin {
+        opener_operation: String,
+    }
+
+    #[async_trait]
+    impl Plugin for FileOpenerPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "test.file-opener".into(),
+                name: "Test file opener".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: homekhelper_plugin_api::PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn ui(&self) -> Vec<UiContribution> {
+            vec![UiContribution::FileOpener {
+                id: "archive.open".into(),
+                title: "Archive viewer".into(),
+                description: "Open supported archives in a controlled workspace.".into(),
+                targets: vec![homekhelper_plugin_api::FileOpenTarget::Managed],
+                extensions: vec!["zip".into(), "tar.gz".into()],
+                operation: self.opener_operation.clone(),
+            }]
+        }
+
+        fn operations(&self) -> Vec<homekhelper_plugin_api::PluginOperation> {
+            vec![homekhelper_plugin_api::PluginOperation {
+                id: "open".into(),
+                title: "Open archive".into(),
+                description: "Test operation".into(),
+                kind: homekhelper_plugin_api::OperationKind::Query,
+                capability: "archive.read".into(),
+                input_example: serde_json::json!({}),
+            }]
         }
     }
 
@@ -1393,6 +1477,18 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].subject, "alice");
         assert!(!records[0].allowed);
+    }
+
+    #[test]
+    fn file_opener_must_reference_a_real_plugin_operation() {
+        let valid = Arc::new(FileOpenerPlugin {
+            opener_operation: "open".into(),
+        });
+        assert!(validate_ui_contributions(valid.as_ref()).is_ok());
+        let invalid = Arc::new(FileOpenerPlugin {
+            opener_operation: "not-registered".into(),
+        });
+        assert!(validate_ui_contributions(invalid.as_ref()).is_err());
     }
 
     #[test]
