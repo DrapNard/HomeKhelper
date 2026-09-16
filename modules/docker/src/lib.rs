@@ -130,6 +130,22 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
             },
             PluginOperation {
+                id: "ensure_network".into(),
+                title: "Create isolated network".into(),
+                description: "Create one named Docker network for an application stack.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.network.manage".into(),
+                input_example: serde_json::json!({"id":"media-private"}),
+            },
+            PluginOperation {
+                id: "remove_network".into(),
+                title: "Remove isolated network".into(),
+                description: "Remove one named Docker network after its stack is removed.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.network.manage".into(),
+                input_example: serde_json::json!({"id":"media-private"}),
+            },
+            PluginOperation {
                 id: "start".into(),
                 title: "Start container".into(),
                 description: "Start one Docker container.".into(),
@@ -169,6 +185,9 @@ impl Plugin for DockerPlugin {
             "create" | "start" | "stop" | "restart" | "remove" => {
                 Ok(format!("container:{}", container_id(input)?))
             }
+            "ensure_network" | "remove_network" => {
+                Ok(format!("container-network:{}", container_id(input)?))
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -190,6 +209,14 @@ impl Plugin for DockerPlugin {
                     .await
             }
             "create" => self.call(ContainerAction::Create, id, image, devices).await,
+            "ensure_network" => {
+                self.call(ContainerAction::NetworkCreate, id, None, Vec::new())
+                    .await
+            }
+            "remove_network" => {
+                self.call(ContainerAction::NetworkRemove, id, None, Vec::new())
+                    .await
+            }
             "start" => {
                 self.call(ContainerAction::Start, id, None, Vec::new())
                     .await

@@ -141,6 +141,12 @@ impl SystemActions for LinuxActions {
                 }
                 command.arg(image.expect("validated container image"));
             }
+            ContainerAction::NetworkCreate => {
+                command.args(["network", "create", id.expect("validated network id")]);
+            }
+            ContainerAction::NetworkRemove => {
+                command.args(["network", "rm", id.expect("validated network id")]);
+            }
             ContainerAction::Start => {
                 command.args(["start", id.expect("validated container id")]);
             }
