@@ -9,6 +9,7 @@ use homekhelper_core::Core;
 #[cfg(target_os = "macos")]
 use homekhelper_module_apple_container::AppleContainerPlugin;
 use homekhelper_module_apps::AppsPlugin;
+use homekhelper_module_archive::ArchivePlugin;
 use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_backup::BackupPlugin;
 #[cfg(target_os = "linux")]
@@ -541,6 +542,9 @@ async fn main() -> Result<()> {
         .await?;
     core.plugins
         .register(Arc::new(FilesPlugin::new("data")))
+        .await?;
+    core.plugins
+        .register(Arc::new(ArchivePlugin::new("data")))
         .await?;
     core.plugins
         .register(Arc::new(NotificationsPlugin::default()))

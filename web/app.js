@@ -2135,6 +2135,51 @@ function closeFileContextMenu() {
   menu.replaceChildren();
 }
 
+function managedFileOpeners(name) {
+  const extension = name.includes('.') ? name.split('.').pop().toLocaleLowerCase() : '';
+  return pluginUi.filter(
+    ([, item]) =>
+      item.type === 'file_opener' &&
+      item.targets?.includes('managed') &&
+      item.extensions?.includes(extension),
+  );
+}
+
+async function openManagedFileWith(root, path, openerPlugin, opener) {
+  const editor = root.querySelector('#file-editor');
+  editor.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = opener.title;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'link-button';
+  close.textContent = 'Close';
+  close.onclick = () => editor.replaceChildren();
+  heading.append(title, close);
+  const description = document.createElement('p');
+  description.className = 'plugin-console-intro';
+  description.textContent = opener.description;
+  const output = document.createElement('pre');
+  output.className = 'file-open-output';
+  output.textContent = 'Opening…';
+  editor.append(heading, description, output);
+  try {
+    const result = await json(
+      `/api/v1/plugins/${encodeURIComponent(openerPlugin)}/operations/${encodeURIComponent(opener.operation)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path }),
+      },
+    );
+    output.textContent = JSON.stringify(result, null, 2);
+  } catch (error) {
+    output.textContent = errorMessage(error, 'The selected file opener could not open this file.');
+  }
+}
+
 function openFileContextMenu(event, root, entry, path) {
   event.preventDefault();
   const menu = document.querySelector('#file-context-menu');
@@ -2160,6 +2205,13 @@ function openFileContextMenu(event, root, entry, path) {
     }
   });
   action('Rename', () => openFileRenameDialog(root, path, entry.name));
+  for (const [plugin, opener] of managedFileOpeners(entry.name)) {
+    action(`Open with ${opener.title}`, () =>
+      openManagedFileWith(root, path, plugin, opener).catch((error) =>
+        renderPluginError(root, error),
+      ),
+    );
+  }
   action('Properties & permissions', () => openFileProperties(path, entry));
   action(
     'Delete',

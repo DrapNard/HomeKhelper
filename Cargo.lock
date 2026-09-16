@@ -984,6 +984,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-archive"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "serde_json",
+]
+
+[[package]]
 name = "homekhelper-module-audit"
 version = "0.0.1"
 dependencies = [
@@ -1450,6 +1460,7 @@ dependencies = [
  "homekhelper-core",
  "homekhelper-module-apple-container",
  "homekhelper-module-apps",
+ "homekhelper-module-archive",
  "homekhelper-module-audit",
  "homekhelper-module-backup",
  "homekhelper-module-devices",
