@@ -1038,6 +1038,10 @@ dialog form {
   color: var(--muted);
   font-size: 12px;
 }
+.file-row .file-opener-available {
+  color: var(--accent);
+  font-weight: 650;
+}
 .file-empty {
   padding: 30px;
   margin: 0;

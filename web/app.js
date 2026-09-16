@@ -2487,7 +2487,11 @@ async function renderFileBrowser(root) {
     const label = document.createElement('span');
     label.textContent = entry.name;
     const detail = document.createElement('small');
-    detail.textContent = entry.directory ? 'Folder' : `${entry.bytes} bytes`;
+    const openers = entry.directory ? [] : managedFileOpeners(entry.name);
+    detail.textContent = entry.directory
+      ? 'Folder'
+      : `${entry.bytes} bytes${openers.length ? ` · ${openers[0][1].title} available` : ''}`;
+    if (openers.length) detail.classList.add('file-opener-available');
     row.append(iconWrap, label, detail);
     row.onclick = () => {
       if (entry.directory) {
