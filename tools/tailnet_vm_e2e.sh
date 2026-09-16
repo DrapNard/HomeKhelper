@@ -12,12 +12,15 @@ readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly artifact_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-tailnet-artifacts.XXXXXX")
 readonly artifact_name=$(basename "$artifact_root")
 readonly remote_root='/tmp/homekhelper-tailnet-e2e'
+readonly headscale_image="${HOMEKHELPER_HEADSCALE_IMAGE:-ghcr.io/juanfont/headscale:0.29.3}"
+readonly tailscale_image="${HOMEKHELPER_TAILSCALE_IMAGE:-tailscale/tailscale:v1.102.3}"
 
 cleanup() {
     rm -rf -- "$artifact_root"
     ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-        "rm -rf -- '$remote_root'" >/dev/null 2>&1 || true
+        "docker rm --force homekhelper-headscale-e2e homekhelper-tailscale-e2e >/dev/null 2>&1 || true; rm -rf -- '$remote_root'" \
+        >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -33,10 +36,14 @@ scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "bash -s -- '$remote_root'" <<'REMOTE'
+    "bash -s -- '$remote_root' '$headscale_image' '$tailscale_image'" <<'REMOTE'
 set -euo pipefail
+trap 'printf "Tailnet VM setup failed at line %s\\n" "$LINENO" >&2' ERR
 readonly root=$1
+readonly headscale_image=$2
+readonly tailscale_image=$3
 readonly port=19080
+readonly headscale_port=18080
 readonly status_json="$root/tailscale-status.json"
 readonly status_command="$root/tailscale-status"
 readonly daemon_log="$root/daemon.log"
@@ -51,6 +58,11 @@ cleanup() {
   if [ "$status" -ne 0 ] && [ -f "$daemon_log" ]; then
     sed -n '1,120p' "$daemon_log" >&2
   fi
+  if [ "$status" -ne 0 ]; then
+    docker logs --tail 80 homekhelper-headscale-e2e >&2 || true
+    docker logs --tail 80 homekhelper-tailscale-e2e >&2 || true
+  fi
+  docker rm --force homekhelper-tailscale-e2e homekhelper-headscale-e2e >/dev/null 2>&1 || true
   exit "$status"
 }
 trap cleanup EXIT
@@ -58,6 +70,88 @@ trap cleanup EXIT
 # The Headscale and Tailscale containers use host networking but bind only to the VM loopback
 # address. Capture the client CLI's authenticated status as an unprivileged-readable fixture;
 # the production daemon normally invokes the same locally installed CLI directly.
+docker rm --force homekhelper-tailscale-e2e homekhelper-headscale-e2e >/dev/null 2>&1 || true
+install --directory --mode 0700 "$root/headscale"
+cat > "$root/headscale/config.yaml" <<EOF
+server_url: http://127.0.0.1:$headscale_port
+listen_addr: 127.0.0.1:$headscale_port
+metrics_listen_addr: 127.0.0.1:19090
+grpc_listen_addr: 127.0.0.1:50443
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+dns:
+  override_local_dns: false
+  nameservers:
+    global: []
+  magic_dns: false
+  base_domain: e2e.test
+derp:
+  server:
+    enabled: false
+  urls: []
+  paths:
+    - /etc/headscale/derp.yaml
+log:
+  format: text
+  level: warn
+policy:
+  mode: file
+  path: /etc/headscale/acl.hujson
+EOF
+printf '%s\n' '{}' > "$root/headscale/acl.hujson"
+cat > "$root/headscale/derp.yaml" <<'EOF'
+regions:
+  999:
+    regionid: 999
+    regioncode: homekhelper-e2e
+    regionname: HomeKhelper E2E
+    nodes:
+      - name: 999a
+        regionid: 999
+        hostname: 127.0.0.1
+        ipv4: 127.0.0.1
+EOF
+docker run --detach --name homekhelper-headscale-e2e --network host \
+  --volume "$root/headscale/config.yaml:/etc/headscale/config.yaml:ro" \
+  --volume "$root/headscale/acl.hujson:/etc/headscale/acl.hujson:ro" \
+  --volume "$root/headscale/derp.yaml:/etc/headscale/derp.yaml:ro" \
+  --volume "$root/headscale/data:/var/lib/headscale" \
+  "$headscale_image" serve >/dev/null
+for _ in $(seq 1 30); do
+  if curl --silent --fail "http://127.0.0.1:$headscale_port/health" >/dev/null; then
+    break
+  fi
+  sleep 1
+done
+curl --silent --fail "http://127.0.0.1:$headscale_port/health" >/dev/null
+user_id=$(docker exec homekhelper-headscale-e2e headscale users create e2e --output json \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+test -n "$user_id"
+auth_key=$(docker exec homekhelper-headscale-e2e headscale preauthkeys create \
+  --user "$user_id" --reusable --expiration 1h --output json \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["key"])')
+test -n "$auth_key"
+docker run --detach --name homekhelper-tailscale-e2e --network host \
+  --volume "$root/tailscale:/var/lib/tailscale" \
+  --env TS_STATE_DIR=/var/lib/tailscale \
+  --env TS_USERSPACE=true \
+  --env "TS_AUTHKEY=$auth_key" \
+  --env "TS_EXTRA_ARGS=--login-server=http://127.0.0.1:$headscale_port" \
+  "$tailscale_image" >/dev/null
+for _ in $(seq 1 30); do
+  if docker exec homekhelper-tailscale-e2e tailscale status --json 2>/dev/null \
+    | python3 -c 'import json, sys; raise SystemExit(0 if json.load(sys.stdin).get("BackendState") == "Running" else 1)'; then
+    break
+  fi
+  sleep 1
+done
 docker inspect --format '{{.State.Running}}' homekhelper-headscale-e2e | grep --fixed-strings --quiet true
 docker inspect --format '{{.State.Running}}' homekhelper-tailscale-e2e | grep --fixed-strings --quiet true
 docker exec homekhelper-tailscale-e2e tailscale status --json > "$status_json"
