@@ -232,7 +232,11 @@ function renderNav() {
     if (!prefs.nav[id] || !defaultNavIsAvailable(id)) continue;
     const b = document.createElement('button');
     b.className = 'nav-item' + (id === activeView ? ' active' : '');
-    b.append(icon(iconName), document.createTextNode(label));
+    const text = document.createElement('span');
+    text.textContent = label;
+    b.title = label;
+    b.setAttribute('aria-label', label);
+    b.append(icon(iconName), text);
     b.onclick = () => selectView(id, label);
     root.append(b);
   }
@@ -2081,17 +2085,18 @@ function downloadManagedFile(path, name) {
 }
 
 function uploadManagedFiles(root, files) {
-  const selected = [...files];
+  const selected = [...files].map((item) =>
+    item.file ? item : { file: item, path: item.webkitRelativePath || item.name },
+  );
   if (!selected.length) return;
-  const oversized = selected.find((file) => file.size > 12 * 1024 * 1024);
+  const oversized = selected.find(({ file }) => file.size > 12 * 1024 * 1024);
   if (oversized) {
-    toast(`${oversized.name} exceeds the current 12 MiB upload limit.`);
+    toast(`${oversized.file.name} exceeds the current 12 MiB upload limit.`);
     return;
   }
   const upload = async () => {
     for (let index = 0; index < selected.length; index += 1) {
-      const file = selected[index];
-      const relative = file.webkitRelativePath || file.name;
+      const { file, path: relative } = selected[index];
       const path = filePath(fileBrowserPath, relative);
       const encoded = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -2106,6 +2111,29 @@ function uploadManagedFiles(root, files) {
     await renderFileBrowser(root);
   };
   upload().catch((error) => toast(errorMessage(error, 'Upload failed.')));
+}
+
+async function droppedManagedFiles(dataTransfer) {
+  const output = [];
+  const walk = async (entry, prefix = '') => {
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      output.push({ file, path: `${prefix}${file.name}` });
+      return;
+    }
+    if (!entry.isDirectory) return;
+    const reader = entry.createReader();
+    const children = [];
+    let batch;
+    do {
+      batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      children.push(...batch);
+    } while (batch.length);
+    await Promise.all(children.map((child) => walk(child, `${prefix}${entry.name}/`)));
+  };
+  const entries = [...dataTransfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
+  if (entries.length) await Promise.all(entries.map((entry) => walk(entry)));
+  return output.length ? output : [...dataTransfer.files];
 }
 
 async function hostFileOperation(operation, input) {
@@ -2706,13 +2734,6 @@ async function renderFileBrowser(root) {
   shell.className = 'file-browser';
   const heading = document.createElement('div');
   heading.className = 'file-browser-heading';
-  const title = document.createElement('div');
-  const eyebrow = document.createElement('div');
-  eyebrow.className = 'eyebrow';
-  eyebrow.textContent = 'Managed data';
-  const h2 = document.createElement('h2');
-  h2.textContent = 'Files';
-  title.append(eyebrow, h2);
   const actions = document.createElement('div');
   actions.className = 'file-browser-actions';
   if (fileBrowserPath) {
@@ -2768,8 +2789,9 @@ async function renderFileBrowser(root) {
     systemFiles.onclick = () => selectPluginPage('files.host', 'System files');
     actions.append(systemFiles);
   }
-  heading.append(title, actions);
-  shell.append(heading, fileBreadcrumb(root, fileBrowserPath));
+  heading.append(actions);
+  shell.append(heading);
+  if (fileBrowserPath) shell.append(fileBreadcrumb(root, fileBrowserPath));
   const search = document.createElement('label');
   search.className = 'file-search';
   search.append(icon('search'));
@@ -2805,6 +2827,20 @@ async function renderFileBrowser(root) {
   workspace.className = 'file-workspace';
   const list = document.createElement('section');
   list.className = `file-list file-view-${fileBrowserView}`;
+  list.ondragover = (event) => {
+    event.preventDefault();
+    list.classList.add('file-drop-target');
+  };
+  list.ondragleave = () => list.classList.remove('file-drop-target');
+  list.ondrop = async (event) => {
+    event.preventDefault();
+    list.classList.remove('file-drop-target');
+    try {
+      uploadManagedFiles(root, await droppedManagedFiles(event.dataTransfer));
+    } catch (error) {
+      toast(errorMessage(error, 'Could not read dropped items.'));
+    }
+  };
   const entries = await fileOperation('list', { path: fileBrowserPath });
   const query = fileBrowserQuery.trim().toLocaleLowerCase();
   const filteredEntries = query

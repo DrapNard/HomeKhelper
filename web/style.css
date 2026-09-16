@@ -1052,6 +1052,11 @@ dialog form {
   background: var(--surface);
   box-shadow: var(--shadow);
 }
+.file-list.file-drop-target {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent), transparent 78%);
+  background: color-mix(in srgb, var(--accent), transparent 94%);
+}
 .file-editor-dialog {
   width: min(900px, calc(100vw - 32px));
   min-width: min(420px, calc(100vw - 32px));
