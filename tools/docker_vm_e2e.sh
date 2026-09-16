@@ -24,12 +24,14 @@ readonly admin_password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test 
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/docker-e2e.conf"
 readonly container_name='homekhelper-docker-e2e'
+readonly network_name='homekhelper-network-e2e'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
 csrf=''
 
 cleanup() {
   docker rm --force "$container_name" >/dev/null 2>&1 || true
+  docker network rm "$network_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
   rmdir "$override_directory" 2>/dev/null || true
   systemctl daemon-reload
@@ -100,6 +102,11 @@ invoke restart "{\"id\":\"$container_name\"}" >/dev/null
 test "$(docker inspect --format '{{.State.Running}}' "$container_name")" = true
 invoke stop "{\"id\":\"$container_name\"}" >/dev/null
 test "$(docker inspect --format '{{.State.Running}}' "$container_name")" = false
+
+invoke ensure_network "{\"id\":\"$network_name\"}" >/dev/null
+docker network inspect "$network_name" >/dev/null
+invoke remove_network "{\"id\":\"$network_name\"}" >/dev/null
+! docker network inspect "$network_name" >/dev/null 2>&1
 
 # The plugin rejects argument-shaped input before it crosses the privileged Unix socket.
 unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
