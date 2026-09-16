@@ -61,13 +61,39 @@ body.sidebar-collapsed .nav-item span:last-child,
 body.sidebar-collapsed .sidebar-foot span:last-child {
   display: none;
 }
-body.sidebar-collapsed .sidebar .nav-item > span:not(.ui-icon):not(.account-nav-avatar) {
+body.sidebar-collapsed
+  .sidebar
+  .nav-item
+  > span:not(.ui-icon):not(.account-nav-avatar):not(:has(.ui-icon)) {
   display: none !important;
+}
+body.sidebar-collapsed .sidebar .nav-item > span:has(.ui-icon) {
+  display: inline-grid !important;
+  flex: 0 0 auto;
 }
 body.sidebar-collapsed .sidebar .nav-item > .ui-icon {
   display: inline-grid !important;
   visibility: visible !important;
   opacity: 1 !important;
+}
+@media (min-width: 601px) {
+  body.sidebar-collapsed .sidebar-global-controls,
+  body.sidebar-collapsed .sidebar-foot {
+    display: flex !important;
+    align-items: center;
+  }
+  body.sidebar-collapsed .sidebar-global-controls .nav-item,
+  body.sidebar-collapsed .sidebar-foot .nav-item {
+    display: flex !important;
+    width: 38px;
+    min-height: 38px;
+    padding: 0;
+  }
+  body.sidebar-collapsed .sidebar-global-controls .ui-icon,
+  body.sidebar-collapsed .sidebar-foot .ui-icon {
+    display: inline-grid !important;
+    color: inherit;
+  }
 }
 body.sidebar-collapsed .brand {
   padding-left: 4px;
