@@ -1096,6 +1096,45 @@ dialog form {
   flex: 0 0 auto;
   margin: 0;
 }
+.file-view-controls {
+  position: relative;
+}
+.file-view-controls summary {
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: var(--surface);
+  color: inherit;
+  cursor: pointer;
+  font-size: 13px;
+}
+.file-view-controls summary::-webkit-details-marker {
+  display: none;
+}
+.file-view-menu {
+  position: absolute;
+  z-index: 12;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  min-width: 170px;
+  gap: 5px;
+  padding: 7px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.file-view-menu .link-button {
+  text-align: left;
+}
+.file-hidden-toggle {
+  display: flex;
+  gap: 8px;
+  padding: 7px;
+  font-size: 12px;
+}
 @media (max-width: 760px) {
   .file-toolbar {
     grid-template-columns: minmax(150px, 1fr) max-content;

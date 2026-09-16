@@ -50,6 +50,7 @@ let commandSelection = 0;
 let fileBrowserPath = '';
 let fileBrowserQuery = '';
 let fileBrowserView = 'list';
+let fileShowHidden = false;
 const fileTabStates = new Map();
 let fileFavorites = JSON.parse(localStorage.getItem('homekhelper.file-favorites') || '[]');
 let hostFileBrowserPath = '/';
@@ -2400,6 +2401,22 @@ function fileBreadcrumb(root, path) {
     };
     nav.append(separator, crumb);
   }
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.value = path;
+  input.placeholder = 'Type a folder path…';
+  input.setAttribute('aria-label', 'Managed folder path');
+  input.onkeydown = (event) => {
+    if (event.key !== 'Enter') return;
+    const target = input.value.trim().replace(/^\/+|\/+$/g, '');
+    if (target.split('/').some((part) => part === '..')) {
+      toast('Parent-directory paths are not allowed.');
+      return;
+    }
+    fileBrowserPath = target;
+    renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+  };
+  nav.append(input);
   return nav;
 }
 
@@ -2814,17 +2831,17 @@ async function renderFileBrowser(root) {
   const folder = document.createElement('button');
   folder.type = 'button';
   folder.className = 'link-button';
-  folder.textContent = '+ Folder';
+  folder.textContent = 'Create folder';
   folder.onclick = () => actions.after(fileCreationForm(root, 'folder'));
   const file = document.createElement('button');
   file.type = 'button';
   file.className = 'soft-button';
-  file.textContent = '+ Text file';
+  file.textContent = 'Create file';
   file.onclick = () => actions.after(fileCreationForm(root, 'file'));
   const upload = document.createElement('button');
   upload.type = 'button';
   upload.className = 'link-button icon-label-button';
-  upload.append(icon('upload'), document.createTextNode('Upload'));
+  upload.append(icon('upload'), document.createTextNode('Upload files'));
   const picker = document.createElement('input');
   picker.type = 'file';
   picker.multiple = true;
@@ -2844,15 +2861,6 @@ async function renderFileBrowser(root) {
   folderPicker.onchange = () => uploadManagedFiles(root, folderPicker.files);
   folderUpload.onclick = () => folderPicker.click();
   actions.append(folder, file, upload, folderUpload, picker, folderPicker);
-  if (pluginUi.some(([pluginId]) => pluginId === 'files.host')) {
-    const systemFiles = document.createElement('button');
-    systemFiles.type = 'button';
-    systemFiles.className = 'link-button icon-label-button';
-    systemFiles.append(icon('folder'), document.createTextNode('System files'));
-    systemFiles.title = 'Browse the VM host filesystem after administrator confirmation';
-    systemFiles.onclick = () => selectPluginPage('files.host', 'System files');
-    actions.append(systemFiles);
-  }
   const search = document.createElement('label');
   search.className = 'file-search';
   search.append(icon('search'));
@@ -2866,8 +2874,13 @@ async function renderFileBrowser(root) {
     renderFileBrowser(root).catch((error) => renderPluginError(root, error));
   };
   search.append(searchInput);
-  const viewControls = document.createElement('div');
+  const viewControls = document.createElement('details');
   viewControls.className = 'file-view-controls';
+  const summary = document.createElement('summary');
+  summary.textContent = 'View options';
+  viewControls.append(summary);
+  const menu = document.createElement('div');
+  menu.className = 'file-view-menu';
   for (const [view, label] of [
     ['list', 'List'],
     ['grid', 'Grid'],
@@ -2881,8 +2894,20 @@ async function renderFileBrowser(root) {
       fileBrowserView = view;
       renderFileBrowser(root).catch((error) => renderPluginError(root, error));
     };
-    viewControls.append(button);
+    menu.append(button);
   }
+  const hidden = document.createElement('label');
+  hidden.className = 'file-hidden-toggle';
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.checked = fileShowHidden;
+  checkbox.onchange = () => {
+    fileShowHidden = checkbox.checked;
+    renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+  };
+  hidden.append(checkbox, document.createTextNode('Show hidden files'));
+  menu.append(hidden);
+  viewControls.append(menu);
   const toolbar = document.createElement('div');
   toolbar.className = 'file-toolbar';
   toolbar.append(search, viewControls, actions);
@@ -2908,9 +2933,11 @@ async function renderFileBrowser(root) {
   };
   const entries = await fileOperation('list', { path: fileBrowserPath });
   const query = fileBrowserQuery.trim().toLocaleLowerCase();
-  const filteredEntries = query
-    ? entries.filter((entry) => entry.name.toLocaleLowerCase().includes(query))
-    : entries;
+  const filteredEntries = entries.filter(
+    (entry) =>
+      (fileShowHidden || !entry.name.startsWith('.')) &&
+      (!query || entry.name.toLocaleLowerCase().includes(query)),
+  );
   filteredEntries.sort((left, right) => {
     if (left.directory !== right.directory) return left.directory ? -1 : 1;
     return left.name.localeCompare(right.name);
@@ -3006,10 +3033,6 @@ async function renderFileBrowser(root) {
     system.onclick = () => selectPluginPage('files.host', 'System files');
     places.append(system);
   }
-  const note = document.createElement('small');
-  note.textContent =
-    'Storage volumes and container data appear here only when their provider exposes an ACL-controlled file root.';
-  places.append(note);
   workspace.append(list, places);
   const pathbar = fileBreadcrumb(root, fileBrowserPath);
   pathbar.classList.add('file-pathbar');
