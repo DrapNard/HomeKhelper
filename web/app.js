@@ -3245,8 +3245,14 @@ async function renderAppsManager(root) {
     body: '{}',
   });
   let stacks = [];
+  let catalog = [];
   try {
     stacks = await pluginOperation('apps.core', 'list_stacks', {});
+  } catch (error) {
+    if (error.status !== 403) throw error;
+  }
+  try {
+    catalog = await pluginOperation('apps.core', 'list_catalog', {});
   } catch (error) {
     if (error.status !== 403) throw error;
   }
@@ -3335,6 +3341,62 @@ async function renderAppsManager(root) {
   addStack.onclick = () => renderStackEditor(root, apps);
   importCompose.onclick = () => renderComposeImportEditor(root);
   shell.append(grid);
+  if (catalog.length) {
+    const catalogHeading = document.createElement('div');
+    catalogHeading.className = 'section-title';
+    const catalogTitle = document.createElement('h2');
+    catalogTitle.textContent = 'Catalog';
+    const catalogHint = document.createElement('span');
+    catalogHint.className = 'hint';
+    catalogHint.textContent = 'Declarative, immutable workload definitions';
+    catalogHeading.append(catalogTitle, catalogHint);
+    const catalogGrid = document.createElement('section');
+    catalogGrid.className = 'apps-manager-grid';
+    for (const entry of catalog.sort((left, right) => left.name.localeCompare(right.name))) {
+      const card = document.createElement('article');
+      card.className = 'app-manager-card';
+      const name = document.createElement('strong');
+      name.textContent = entry.name;
+      const metadata = document.createElement('span');
+      metadata.textContent = entry.package
+        ? `${entry.runtime} · ${entry.package.image}`
+        : `${entry.runtime} · metadata only`;
+      const description = document.createElement('span');
+      description.textContent = entry.description;
+      const controls = document.createElement('div');
+      controls.className = 'app-manager-controls';
+      const deploy = document.createElement('button');
+      deploy.type = 'button';
+      deploy.className = 'link-button';
+      deploy.textContent = 'Deploy';
+      deploy.disabled = !['docker', 'podman'].includes(entry.runtime) || !entry.package;
+      deploy.title = deploy.disabled
+        ? 'This catalog entry has no supported local container package.'
+        : 'Review and deploy this immutable workload.';
+      deploy.onclick = () => renderCatalogDeploymentEditor(root, entry);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'link-button danger-button';
+      remove.textContent = 'Remove';
+      remove.onclick = async () => {
+        if (!window.confirm(`Remove catalog entry ${entry.name}? No workload will be deleted.`))
+          return;
+        remove.disabled = true;
+        try {
+          await pluginOperation('apps.core', 'remove_catalog', { id: entry.id });
+          toast('Catalog entry removed');
+          await renderAppsManager(root);
+        } catch (error) {
+          toast(errorMessage(error, 'Could not remove catalog entry.'));
+          remove.disabled = false;
+        }
+      };
+      controls.append(deploy, remove);
+      card.append(name, metadata, description, controls);
+      catalogGrid.append(card);
+    }
+    shell.append(catalogHeading, catalogGrid);
+  }
   if (stacks.length) {
     const stackHeading = document.createElement('div');
     stackHeading.className = 'section-title';
@@ -3383,6 +3445,128 @@ async function renderAppsManager(root) {
     shell.append(stackHeading, stackGrid);
   }
   root.append(shell);
+}
+
+function renderCatalogDeploymentEditor(root, entry) {
+  const deployment = entry.package?.deployment || {};
+  const networks = deployment.networks || [];
+  const unsupported = [
+    ...(deployment.volumes?.length ? ['managed volumes'] : []),
+    ...(deployment.secret_environment?.length ? ['secret environment'] : []),
+    ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
+    ...(networks.length > 1 ? ['multiple networks'] : []),
+  ];
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'card manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = `Deploy ${entry.name}`;
+  const help = document.createElement('p');
+  help.className = 'plugin-console-intro';
+  help.textContent =
+    'Review the immutable image and launcher before HomeKhelper creates and starts this workload.';
+  editor.append(title, help);
+  if (unsupported.length) {
+    const warning = document.createElement('p');
+    warning.className = 'login-error';
+    warning.textContent = `This definition requests ${unsupported.join(', ')}. Deployment is blocked until that typed runtime support is available; no fields will be ignored.`;
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'link-button';
+    back.textContent = 'Back to applications';
+    back.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+    editor.append(warning, back);
+    root.append(editor);
+    return;
+  }
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const image = document.createElement('p');
+  image.className = 'hint';
+  image.textContent = `Image: ${entry.package.image}`;
+  const network = networks[0]?.name || '';
+  if (network) {
+    const networkHint = document.createElement('p');
+    networkHint.className = 'hint';
+    networkHint.textContent = `Network: ${network} (created if missing)`;
+    form.append(networkHint);
+  }
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link-button';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'soft-button';
+  submit.textContent = 'Deploy and start';
+  actions.append(cancel, submit);
+  form.append(
+    image,
+    managerTextField('Launcher URL', 'url', '', {
+      required: true,
+      type: 'url',
+      placeholder: 'https://service.example',
+    }),
+    managerTextField('Embed URL (optional)', 'embed_url', '', {
+      type: 'url',
+      placeholder: 'https://service.example',
+    }),
+    feedback,
+    actions,
+  );
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const fields = new FormData(form);
+    const ports = (deployment.ports || [])
+      .filter((port) => port.host_port)
+      .map((port) => ({
+        host_port: port.host_port,
+        container_port: port.container_port,
+        protocol: port.protocol,
+      }));
+    const runtimePlugin = `containers.${entry.runtime}`;
+    submit.disabled = true;
+    feedback.hidden = true;
+    try {
+      if (network) await pluginOperation(runtimePlugin, 'ensure_network', { id: network });
+      await pluginOperation(runtimePlugin, 'create', {
+        id: entry.id,
+        image: entry.package.image,
+        ports,
+        network: network || undefined,
+      });
+      try {
+        await pluginOperation('apps.core', 'upsert', {
+          id: entry.id,
+          name: entry.name,
+          url: String(fields.get('url')).trim(),
+          embed_url: String(fields.get('embed_url')).trim() || null,
+          icon: null,
+          enabled: true,
+        });
+        await pluginOperation(runtimePlugin, 'start', { id: entry.id });
+      } catch (error) {
+        await pluginOperation('apps.core', 'remove', { id: entry.id }).catch(() => {});
+        await pluginOperation(runtimePlugin, 'remove', { id: entry.id }).catch(() => {});
+        throw error;
+      }
+      toast('Workload deployed and started');
+      await renderAppsManager(root);
+      await refresh();
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Could not deploy this workload.');
+      feedback.hidden = false;
+      submit.disabled = false;
+    }
+  };
+  editor.append(form);
+  root.append(editor);
 }
 
 function renderComposeImportEditor(root) {

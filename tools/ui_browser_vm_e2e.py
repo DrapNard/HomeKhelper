@@ -267,19 +267,34 @@ def main() -> None:
                       headers: {'content-type': 'application/json', 'x-csrf-token': csrf},
                       body: JSON.stringify({id: 'browser-e2e'})
                     });
-                    const appsPlugin = document.querySelector('[data-plugin="apps.core"]');
-                    if (!appsPlugin) throw new Error('Apps plugin navigation did not render');
-                    appsPlugin.click();
+                    const catalogEntry = {
+                      manifest_version: 1,
+                      id: 'browser-e2e-catalog',
+                      name: 'Browser E2E Catalog',
+                      runtime: 'docker',
+                      description: 'Disposable browser UI catalog entry',
+                      package: {
+                        format_version: 1,
+                        image: 'docker.io/library/busybox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                        deployment: {ports: [], volumes: [], networks: [], secret_environment: [], requested_capabilities: [], privileged_access: [], launcher: null}
+                      }
+                    };
+                    const catalogSaved = await request('/api/v1/plugins/apps.core/operations/upsert_catalog', {
+                      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(catalogEntry)
+                    });
+                    const appsNavigation = [...document.querySelectorAll('#nav button')]
+                      .find(button => button.getAttribute('aria-label') === 'Apps');
+                    if (!appsNavigation) throw new Error('Apps workspace navigation did not render');
+                    appsNavigation.click();
                     await delay(350);
-                    const listCard = [...document.querySelectorAll('#plugin-page .operation')]
-                      .find(card => card.querySelector('h3')?.textContent === 'List applications');
-                    if (!listCard) throw new Error('Apps plugin list operation did not render');
-                    listCard.querySelector('button').click();
-                    await delay(350);
-                    const pluginListOutput = listCard.querySelector('pre').textContent;
-                    const pluginConsoleWorked = pluginListOutput.startsWith('[')
-                      && !pluginListOutput.includes('415');
-                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, embedded, embedCleared, removed: removed.status, pluginConsoleWorked});
+                    const catalogCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                      .find(card => card.textContent.includes('Browser E2E Catalog'));
+                    const catalogRendered = catalogSaved.status === 200 && Boolean(catalogCard)
+                      && [...catalogCard.querySelectorAll('button')].some(button => button.textContent.trim() === 'Deploy');
+                    const catalogRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {
+                      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-catalog'})
+                    });
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status});
                 })()""",
             )
         )
@@ -294,7 +309,8 @@ def main() -> None:
             "embedded": True,
             "embedCleared": True,
             "removed": 200,
-            "pluginConsoleWorked": True,
+            "catalogRendered": True,
+            "catalogRemoved": 200,
         }
         if interaction != expected:
             raise RuntimeError(f"browser interaction flow failed: {interaction}")
