@@ -2528,6 +2528,15 @@ async function renderFileBrowser(root) {
   file.textContent = '+ Text file';
   file.onclick = () => actions.after(fileCreationForm(root, 'file'));
   actions.append(folder, file);
+  if (pluginUi.some(([pluginId]) => pluginId === 'files.host')) {
+    const systemFiles = document.createElement('button');
+    systemFiles.type = 'button';
+    systemFiles.className = 'link-button icon-label-button';
+    systemFiles.append(icon('folder'), document.createTextNode('System files'));
+    systemFiles.title = 'Browse the VM host filesystem after administrator confirmation';
+    systemFiles.onclick = () => selectPluginPage('files.host', 'System files');
+    actions.append(systemFiles);
+  }
   heading.append(title, actions);
   shell.append(heading, fileBreadcrumb(root, fileBrowserPath));
   const search = document.createElement('label');
