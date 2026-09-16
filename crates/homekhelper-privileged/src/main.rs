@@ -145,6 +145,9 @@ impl SystemActions for LinuxActions {
                 }
                 command.arg(image.expect("validated container image"));
             }
+            ContainerAction::Logs => {
+                command.args(["logs", "--tail", "200", id.expect("validated container id")]);
+            }
             ContainerAction::NetworkCreate => {
                 command.args(["network", "create", id.expect("validated network id")]);
             }

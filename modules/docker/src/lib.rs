@@ -123,6 +123,14 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "logs".into(),
+                title: "Read container logs".into(),
+                description: "Read the latest bounded Docker logs for one container.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.logs.view".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
+            PluginOperation {
                 id: "create".into(),
                 title: "Create pre-pulled container".into(),
                 description: "Create a container from an already-present immutable image digest; this operation does not pull images."
@@ -184,7 +192,7 @@ impl Plugin for DockerPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.docker".into()),
-            "create" | "start" | "stop" | "restart" | "remove" => {
+            "logs" | "create" | "start" | "stop" | "restart" | "remove" => {
                 Ok(format!("container:{}", container_id(input)?))
             }
             "ensure_network" | "remove_network" => {
@@ -216,6 +224,10 @@ impl Plugin for DockerPlugin {
             }
             "create" => {
                 self.call(ContainerAction::Create, id, image, devices, network)
+                    .await
+            }
+            "logs" => {
+                self.call(ContainerAction::Logs, id, None, Vec::new(), None)
                     .await
             }
             "ensure_network" => {

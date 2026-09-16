@@ -52,6 +52,8 @@ pub enum ContainerAction {
     List,
     /// Create from an image already present locally. The helper never pulls arbitrary images.
     Create,
+    /// Read a bounded recent log tail for one container.
+    Logs,
     /// Create one isolated, named container network.
     NetworkCreate,
     /// Remove one isolated, named container network.
@@ -392,6 +394,7 @@ fn validate_container_request(
         | ContainerAction::Stop
         | ContainerAction::Restart
         | ContainerAction::Remove
+        | ContainerAction::Logs
             if image.is_none() && devices.is_empty() && network.is_none() =>
         {
             Ok(())
