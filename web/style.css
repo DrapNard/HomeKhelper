@@ -46,6 +46,7 @@ body {
 .shell {
   display: grid;
   grid-template-columns: 220px 1fr;
+  min-width: 0;
   min-height: 100vh;
 }
 .sidebar {
@@ -135,6 +136,7 @@ body {
 }
 main {
   padding: 30px clamp(24px, 5vw, 70px) 70px;
+  min-width: 0;
   width: 100%;
 }
 header {
