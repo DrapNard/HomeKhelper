@@ -467,13 +467,16 @@
           >
             Overview
           </button>
+          <button type="button" role="tab" aria-controls="settings-users" data-settings-tab="users">
+            Users
+          </button>
           <button
             type="button"
             role="tab"
-            aria-controls="settings-accounts"
-            data-settings-tab="accounts"
+            aria-controls="settings-groups"
+            data-settings-tab="groups"
           >
-            Accounts
+            Groups
           </button>
           <button
             type="button"
@@ -505,13 +508,21 @@
           <div id="server-api-token" class="settings-list"></div>
         </section>
         <section
-          id="settings-accounts"
+          id="settings-users"
           class="settings-section"
           role="tabpanel"
-          data-settings-section="accounts"
+          data-settings-section="users"
           hidden
         >
           <div id="server-users" class="settings-list"></div>
+        </section>
+        <section
+          id="settings-groups"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="groups"
+          hidden
+        >
           <div id="server-groups" class="settings-list"></div>
         </section>
         <section
@@ -544,6 +555,21 @@
         <div class="dialog-actions"><button class="soft-button">Done</button></div>
       </form>
     </dialog>
+    <dialog id="file-properties-dialog">
+      <form method="dialog">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Managed file</div>
+            <h2 id="file-properties-title">Properties</h2>
+          </div>
+          <button class="icon-button" type="submit">×</button>
+        </div>
+        <p id="file-properties-path" class="file-properties-path"></p>
+        <div id="file-properties-rules" class="settings-list"></div>
+        <div class="dialog-actions"><button class="soft-button" type="submit">Done</button></div>
+      </form>
+    </dialog>
+    <div id="file-context-menu" class="file-context-menu" role="menu" hidden></div>
     <div id="toast" role="status" aria-live="polite"></div>
     <script type="module" src="/app.js"></script>
   </body>

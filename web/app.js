@@ -36,6 +36,7 @@ function hydrateStaticIcons() {
 }
 let pluginUi = [];
 let serverGroups = [];
+let serverUsers = [];
 let installedApps = [];
 let commandSelection = 0;
 let fileBrowserPath = '';
@@ -774,6 +775,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
       json('/api/v1/audit'),
       json('/api/v1/plugins/external'),
     ]);
+    serverUsers = users;
     serverGroups = groups;
     renderServerUsers(users);
     renderServerGroups(groups);
@@ -1165,6 +1167,14 @@ function renderServerGroups(groups) {
     name.textContent = group.display_name;
     const id = document.createElement('strong');
     id.textContent = group.name;
+    const members = serverUsers.filter((user) => user.groups.includes(group.name));
+    const memberSummary = document.createElement('small');
+    memberSummary.className = 'group-members-summary';
+    memberSummary.textContent = members.length
+      ? `${members.length} member${members.length === 1 ? '' : 's'} · ${members
+          .map((user) => user.username)
+          .join(', ')}`
+      : 'No members yet';
     const remove = document.createElement('button');
     remove.className = 'link-button';
     remove.type = 'button';
@@ -1183,7 +1193,9 @@ function renderServerGroups(groups) {
         toast(errorMessage(error, 'The group could not be deleted.'));
       }
     };
-    row.append(name, id, remove);
+    const details = document.createElement('div');
+    details.append(name, memberSummary);
+    row.append(details, id, remove);
     root.append(row);
   }
 }
@@ -1197,6 +1209,11 @@ function subjectLabel(subject) {
 function renderAclRules(rules) {
   const root = document.querySelector('#server-acl');
   root.replaceChildren();
+  const intro = document.createElement('p');
+  intro.className = 'access-intro';
+  intro.textContent =
+    'Grant access to people or groups by resource. A deny rule wins when priorities are equal; every decision is enforced by the API.';
+  root.append(intro, renderQuickAccess());
   const heading = document.createElement('div');
   heading.className = 'section-title';
   const title = document.createElement('h2');
@@ -1205,11 +1222,7 @@ function renderAclRules(rules) {
   create.className = 'link-button';
   create.type = 'button';
   create.textContent = '+ Create rule';
-  create.onclick = () => {
-    document.querySelector('#create-acl-rule-error').hidden = true;
-    document.querySelector('#create-acl-rule-form').reset();
-    document.querySelector('#create-acl-rule-dialog').showModal();
-  };
+  create.onclick = () => openRuleDialog();
   heading.append(title, create);
   root.append(heading);
   for (const rule of rules) {
@@ -1233,6 +1246,162 @@ function renderAclRules(rules) {
     row.append(description, remove);
     root.append(row);
   }
+}
+
+function accessSubjects() {
+  return [
+    ...serverGroups.map((group) => ({
+      label: `Group · ${group.display_name}`,
+      kind: 'group',
+      value: group.name,
+    })),
+    ...serverUsers.map((user) => ({
+      label: `User · ${user.display_name}`,
+      kind: 'user',
+      value: user.username,
+    })),
+  ];
+}
+
+function installedNetworkProviders() {
+  const names = {
+    'network.openvpn': 'OpenVPN',
+    'network.wireguard': 'WireGuard',
+    'network.tailnet-policy': 'Tailscale / Headscale',
+  };
+  return Object.entries(names)
+    .filter(([id]) => visiblePluginIds?.has(id))
+    .map(([id, name]) => ({ id, name }));
+}
+
+function openRuleDialog(seed = {}) {
+  const dialog = document.querySelector('#create-acl-rule-dialog');
+  const form = document.querySelector('#create-acl-rule-form');
+  form.reset();
+  form.elements.id.value = seed.id || '';
+  form.elements.priority.value = String(seed.priority ?? 100);
+  form.elements.subject_kind.value = seed.subjectKind || 'group';
+  form.elements.subject_value.value = seed.subjectValue || '';
+  form.elements.resource.value = seed.resource || '';
+  form.elements.action.value = seed.action || 'plugin.view';
+  form.elements.effect.value = seed.effect || 'allow';
+  document.querySelector('#create-acl-rule-error').hidden = true;
+  dialog.showModal();
+}
+
+function renderQuickAccess() {
+  const section = document.createElement('section');
+  section.className = 'access-catalog';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Quick access';
+  const hint = document.createElement('span');
+  hint.className = 'hint';
+  hint.textContent = 'Create a clear resource rule';
+  heading.append(title, hint);
+  section.append(heading);
+  const subject = document.createElement('select');
+  subject.className = 'access-subject';
+  for (const candidate of accessSubjects()) {
+    const option = document.createElement('option');
+    option.value = `${candidate.kind}:${candidate.value}`;
+    option.textContent = candidate.label;
+    subject.append(option);
+  }
+  if (!subject.options.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'Create a user or group before assigning access.';
+    section.append(empty);
+    return section;
+  }
+  const subjectRow = document.createElement('label');
+  subjectRow.className = 'access-subject-row';
+  subjectRow.append(document.createTextNode('Assign access to'), subject);
+  section.append(subjectRow);
+  const cards = document.createElement('div');
+  cards.className = 'access-cards';
+  const addCard = (titleText, description, resources) => {
+    if (!resources.length) return;
+    const card = document.createElement('article');
+    card.className = 'access-card';
+    const title = document.createElement('h3');
+    title.textContent = titleText;
+    const detail = document.createElement('p');
+    detail.textContent = description;
+    const resource = document.createElement('select');
+    for (const item of resources) {
+      const option = document.createElement('option');
+      option.value = JSON.stringify(item);
+      option.textContent = item.label;
+      resource.append(option);
+    }
+    const allow = document.createElement('button');
+    allow.type = 'button';
+    allow.className = 'soft-button';
+    allow.textContent = 'Allow';
+    const deny = document.createElement('button');
+    deny.type = 'button';
+    deny.className = 'link-button danger-button';
+    deny.textContent = 'Deny';
+    const open = (effect) => {
+      const separator = subject.value.indexOf(':');
+      const kind = subject.value.slice(0, separator);
+      const value = subject.value.slice(separator + 1);
+      const selected = JSON.parse(resource.value);
+      const safeId = `${kind}-${value}-${selected.id}-${effect}`.replace(/[^A-Za-z0-9._-]/g, '-');
+      openRuleDialog({
+        id: safeId.slice(0, 128),
+        subjectKind: kind,
+        subjectValue: value,
+        resource: selected.resource,
+        action: selected.action,
+        effect,
+      });
+    };
+    allow.onclick = () => open('allow');
+    deny.onclick = () => open('deny');
+    const controls = document.createElement('div');
+    controls.className = 'access-card-controls';
+    controls.append(allow, deny);
+    card.append(title, detail, resource, controls);
+    cards.append(card);
+  };
+  addCard(
+    'Apps',
+    'Visibility and opening are controlled per application.',
+    installedApps.map((app) => ({
+      id: `app-${app.id}`,
+      label: app.name,
+      resource: `app:${app.id}`,
+      action: 'app.view',
+    })),
+  );
+  addCard(
+    'VPN & mesh identity',
+    'These rules control HomeKhelper access to installed VPN and Tailnet providers. Network identity remains an additional policy context.',
+    installedNetworkProviders().map((provider) => ({
+      id: provider.id,
+      label: provider.name,
+      resource: `plugin:${provider.id}`,
+      action: 'plugin.view',
+    })),
+  );
+  addCard(
+    'Managed files',
+    'Folder-specific permissions are best set from a file or folder’s Properties menu.',
+    [
+      {
+        id: 'managed-files',
+        label: 'All managed files',
+        resource: 'file:/*',
+        action: 'files.read',
+      },
+    ],
+  );
+  section.append(cards);
+  return section;
 }
 
 document.querySelectorAll('[data-action="close-create-user"]').forEach((button) => {
@@ -1960,6 +2129,132 @@ document.querySelector('#rename-file-form').onsubmit = async (event) => {
   }
 };
 
+function closeFileContextMenu() {
+  const menu = document.querySelector('#file-context-menu');
+  menu.hidden = true;
+  menu.replaceChildren();
+}
+
+function openFileContextMenu(event, root, entry, path) {
+  event.preventDefault();
+  const menu = document.querySelector('#file-context-menu');
+  menu.replaceChildren();
+  const action = (label, callback, dangerous = false) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.role = 'menuitem';
+    button.className = dangerous ? 'danger-button' : '';
+    button.textContent = label;
+    button.onclick = () => {
+      closeFileContextMenu();
+      callback();
+    };
+    menu.append(button);
+  };
+  action(entry.directory ? 'Open folder' : 'Open file', () => {
+    if (entry.directory) {
+      fileBrowserPath = path;
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    } else {
+      renderFileEditor(root, path, entry.name).catch((error) => renderPluginError(root, error));
+    }
+  });
+  action('Rename', () => openFileRenameDialog(root, path, entry.name));
+  action('Properties & permissions', () => openFileProperties(path, entry));
+  action(
+    'Delete',
+    async () => {
+      if (!window.confirm(`Delete ${entry.name}? This cannot be undone.`)) return;
+      try {
+        await fileOperation('remove', { path });
+        toast('Item deleted');
+        await renderFileBrowser(root);
+      } catch (error) {
+        toast(errorMessage(error, 'Could not delete this item.'));
+      }
+    },
+    true,
+  );
+  const maxX = window.innerWidth - 220;
+  const maxY = window.innerHeight - 230;
+  menu.style.left = `${Math.max(8, Math.min(event.clientX, maxX))}px`;
+  menu.style.top = `${Math.max(8, Math.min(event.clientY, maxY))}px`;
+  menu.hidden = false;
+  menu.querySelector('button')?.focus();
+}
+
+async function openFileProperties(path, entry) {
+  const dialog = document.querySelector('#file-properties-dialog');
+  const title = document.querySelector('#file-properties-title');
+  const resource = `file:/${path}`;
+  const scopedResource = entry.directory ? `${resource}/*` : resource;
+  title.textContent = entry.name;
+  document.querySelector('#file-properties-path').textContent =
+    `${entry.directory ? 'Folder' : 'File'} · /${path}`;
+  const root = document.querySelector('#file-properties-rules');
+  root.textContent = 'Loading applicable access rules…';
+  dialog.showModal();
+  try {
+    const rules = await json('/api/v1/policy/rules');
+    root.replaceChildren();
+    const applicable = rules.filter(
+      (rule) =>
+        rule.resource === resource ||
+        rule.resource === scopedResource ||
+        rule.resource === 'file:/*',
+    );
+    if (!applicable.length) {
+      const empty = document.createElement('p');
+      empty.className = 'hint';
+      empty.textContent = 'No exact or inherited managed-file rules are configured.';
+      root.append(empty);
+    }
+    for (const rule of applicable) {
+      const row = document.createElement('div');
+      row.className = 'setting-row';
+      const text = document.createElement('span');
+      text.textContent = `${rule.effect} · ${subjectLabel(rule.subject)} · ${rule.action}`;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'link-button';
+      remove.textContent = 'Remove';
+      remove.onclick = async () => {
+        await json(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' });
+        dialog.close();
+        await openFileProperties(path, entry);
+        toast('Permission rule removed');
+      };
+      row.append(text, remove);
+      root.append(row);
+    }
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'soft-button';
+    add.textContent = 'Add permission rule';
+    add.onclick = () => {
+      dialog.close();
+      openRuleDialog({
+        id: `file-${path.replace(/[^A-Za-z0-9._-]/g, '-')}`,
+        resource: scopedResource,
+        action: entry.directory ? 'files.read' : 'files.read',
+      });
+    };
+    root.append(add);
+  } catch (error) {
+    root.textContent =
+      error.status === 403
+        ? 'You can view this item, but only administrators can inspect or change its permission rules.'
+        : errorMessage(error, 'Could not load access rules.');
+  }
+}
+
+document.addEventListener('click', (event) => {
+  if (!event.target.closest('#file-context-menu')) closeFileContextMenu();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeFileContextMenu();
+});
+
 async function renderFileEditor(root, path, name) {
   const editor = root.querySelector('#file-editor');
   editor.replaceChildren();
@@ -1972,10 +2267,21 @@ async function renderFileEditor(root, path, name) {
   close.className = 'link-button';
   close.textContent = 'Close editor';
   close.onclick = () => editor.replaceChildren();
-  heading.append(title, close);
   const content = document.createElement('textarea');
   content.className = 'file-editor-content';
   content.spellcheck = false;
+  content.setAttribute('aria-label', `Editor for ${name}`);
+  const language = name.includes('.') ? name.split('.').pop().toUpperCase() : 'TEXT';
+  const editorMeta = document.createElement('span');
+  editorMeta.className = 'editor-language';
+  editorMeta.textContent = language;
+  heading.append(title, editorMeta, close);
+  const lineNumbers = document.createElement('pre');
+  lineNumbers.className = 'file-editor-lines';
+  lineNumbers.setAttribute('aria-hidden', 'true');
+  const surface = document.createElement('div');
+  surface.className = 'file-editor-surface';
+  surface.append(lineNumbers, content);
   const actions = document.createElement('div');
   actions.className = 'file-editor-actions';
   const save = document.createElement('button');
@@ -1994,10 +2300,22 @@ async function renderFileEditor(root, path, name) {
   const status = document.createElement('span');
   status.className = 'hint';
   actions.append(status, rename, remove, save);
-  editor.append(heading, content, actions);
+  editor.append(heading, surface, actions);
+  const renderLineNumbers = () => {
+    const count = Math.max(1, content.value.split('\n').length);
+    lineNumbers.textContent = Array.from({ length: count }, (_, index) => index + 1).join('\n');
+  };
+  content.oninput = () => {
+    renderLineNumbers();
+    status.textContent = 'Unsaved changes';
+  };
+  content.onscroll = () => {
+    lineNumbers.scrollTop = content.scrollTop;
+  };
   try {
     const result = await fileOperation('read_text', { path });
     content.value = result.content;
+    renderLineNumbers();
     status.textContent = 'Loaded from the managed data root';
   } catch (error) {
     content.disabled = true;
@@ -2014,6 +2332,12 @@ async function renderFileEditor(root, path, name) {
       status.textContent = errorMessage(error, 'Could not save this file.');
     } finally {
       save.disabled = false;
+    }
+  };
+  content.onkeydown = (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      save.click();
     }
   };
   remove.onclick = async () => {
@@ -2121,6 +2445,7 @@ async function renderFileBrowser(root) {
         renderFileEditor(root, path, entry.name).catch((error) => renderPluginError(root, error));
       }
     };
+    row.oncontextmenu = (event) => openFileContextMenu(event, root, entry, path);
     list.append(row);
   }
   const editor = document.createElement('section');
