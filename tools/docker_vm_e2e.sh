@@ -26,6 +26,7 @@ readonly override_file="$override_directory/docker-e2e.conf"
 readonly container_name='homekhelper-docker-e2e'
 readonly port_container_name='homekhelper-docker-port-e2e'
 readonly network_name='homekhelper-network-e2e'
+readonly secondary_network_name='homekhelper-network-e2e-secondary'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
 csrf=''
@@ -34,6 +35,7 @@ cleanup() {
   docker rm --force "$container_name" >/dev/null 2>&1 || true
   docker rm --force "$port_container_name" >/dev/null 2>&1 || true
   docker network rm "$network_name" >/dev/null 2>&1 || true
+  docker network rm "$secondary_network_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
   rmdir "$override_directory" 2>/dev/null || true
   systemctl daemon-reload
@@ -137,9 +139,14 @@ invoke remove_network "{\"id\":\"$network_name\"}" >/dev/null
 ! docker network inspect "$network_name" >/dev/null 2>&1
 
 # A typed port mapping reaches Docker as a fixed --publish argument. The test uses the image
-# already pulled above, never binds a host service, and confirms Docker received the mapping.
-invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"ports\":[{\"host_port\":18080,\"container_port\":8080,\"protocol\":\"tcp\"}]}" >/dev/null
+# already pulled above and confirms Docker received both the mapping and an explicit second
+# isolated network attachment.
+invoke ensure_network "{\"id\":\"$network_name\"}" >/dev/null
+invoke ensure_network "{\"id\":\"$secondary_network_name\"}" >/dev/null
+invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"network\":\"$network_name\",\"ports\":[{\"host_port\":18080,\"container_port\":8080,\"protocol\":\"tcp\"}]}" >/dev/null
+invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 docker inspect --format '{{json .HostConfig.PortBindings}}' "$port_container_name" | grep --fixed-strings --quiet '8080/tcp'
+docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
 
 # The plugin rejects argument-shaped input before it crosses the privileged Unix socket.
 unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \

@@ -154,6 +154,20 @@ impl Plugin for PodmanPlugin {
                 "containers.network.manage",
             ),
             (
+                "connect_network",
+                "Attach container to network",
+                "Attach one Podman container to one existing named network.",
+                OperationKind::Command,
+                "containers.network.manage",
+            ),
+            (
+                "disconnect_network",
+                "Detach container from network",
+                "Detach one Podman container from one existing named network.",
+                OperationKind::Command,
+                "containers.network.manage",
+            ),
+            (
                 "start",
                 "Start container",
                 "Start one Podman container.",
@@ -196,6 +210,8 @@ impl Plugin for PodmanPlugin {
                     serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]})
                 } else if matches!(id, "ensure_network" | "remove_network" | "logs") {
                     serde_json::json!({"id": "media-private"})
+                } else if matches!(id, "connect_network" | "disconnect_network") {
+                    serde_json::json!({"id":"jellyfin","network":"media-private"})
                 } else {
                     serde_json::json!({"id": "jellyfin"})
                 },
@@ -207,9 +223,8 @@ impl Plugin for PodmanPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.podman".into()),
-            "logs" | "create" | "start" | "stop" | "restart" | "remove" => {
-                Ok(format!("container:{}", container_id(input)?))
-            }
+            "logs" | "create" | "start" | "stop" | "restart" | "remove" | "connect_network"
+            | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
                 Ok(format!("container-network:{}", container_id(input)?))
             }
@@ -288,6 +303,28 @@ impl Plugin for PodmanPlugin {
                     Vec::new(),
                     Vec::new(),
                     None,
+                )
+                .await
+            }
+            "connect_network" => {
+                self.call(
+                    ContainerAction::NetworkConnect,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    network,
+                )
+                .await
+            }
+            "disconnect_network" => {
+                self.call(
+                    ContainerAction::NetworkDisconnect,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    network,
                 )
                 .await
             }

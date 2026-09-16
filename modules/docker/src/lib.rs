@@ -159,6 +159,22 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({"id":"media-private"}),
             },
             PluginOperation {
+                id: "connect_network".into(),
+                title: "Attach container to network".into(),
+                description: "Attach one Docker container to one existing named network.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.network.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin","network":"media-private"}),
+            },
+            PluginOperation {
+                id: "disconnect_network".into(),
+                title: "Detach container from network".into(),
+                description: "Detach one Docker container from one existing named network.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.network.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin","network":"media-private"}),
+            },
+            PluginOperation {
                 id: "start".into(),
                 title: "Start container".into(),
                 description: "Start one Docker container.".into(),
@@ -195,9 +211,8 @@ impl Plugin for DockerPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.docker".into()),
-            "logs" | "create" | "start" | "stop" | "restart" | "remove" => {
-                Ok(format!("container:{}", container_id(input)?))
-            }
+            "logs" | "create" | "start" | "stop" | "restart" | "remove" | "connect_network"
+            | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
                 Ok(format!("container-network:{}", container_id(input)?))
             }
@@ -272,6 +287,28 @@ impl Plugin for DockerPlugin {
                     Vec::new(),
                     Vec::new(),
                     None,
+                )
+                .await
+            }
+            "connect_network" => {
+                self.call(
+                    ContainerAction::NetworkConnect,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    network,
+                )
+                .await
+            }
+            "disconnect_network" => {
+                self.call(
+                    ContainerAction::NetworkDisconnect,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    network,
                 )
                 .await
             }

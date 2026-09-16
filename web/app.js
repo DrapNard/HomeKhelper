@@ -3454,7 +3454,6 @@ function renderCatalogDeploymentEditor(root, entry) {
     ...(deployment.volumes?.length ? ['managed volumes'] : []),
     ...(deployment.secret_environment?.length ? ['secret environment'] : []),
     ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
-    ...(networks.length > 1 ? ['multiple networks'] : []),
   ];
   root.replaceChildren();
   const editor = document.createElement('section');
@@ -3484,11 +3483,11 @@ function renderCatalogDeploymentEditor(root, entry) {
   const image = document.createElement('p');
   image.className = 'hint';
   image.textContent = `Image: ${entry.package.image}`;
-  const network = networks[0]?.name || '';
-  if (network) {
+  const primaryNetwork = networks[0]?.name || '';
+  if (networks.length) {
     const networkHint = document.createElement('p');
     networkHint.className = 'hint';
-    networkHint.textContent = `Network: ${network} (created if missing)`;
+    networkHint.textContent = `Networks: ${networks.map((item) => item.name).join(', ')} (created if missing)`;
     form.append(networkHint);
   }
   const feedback = document.createElement('p');
@@ -3534,14 +3533,22 @@ function renderCatalogDeploymentEditor(root, entry) {
     submit.disabled = true;
     feedback.hidden = true;
     try {
-      if (network) await pluginOperation(runtimePlugin, 'ensure_network', { id: network });
+      for (const network of networks) {
+        await pluginOperation(runtimePlugin, 'ensure_network', { id: network.name });
+      }
       await pluginOperation(runtimePlugin, 'create', {
         id: entry.id,
         image: entry.package.image,
         ports,
-        network: network || undefined,
+        network: primaryNetwork || undefined,
       });
       try {
+        for (const network of networks.slice(1)) {
+          await pluginOperation(runtimePlugin, 'connect_network', {
+            id: entry.id,
+            network: network.name,
+          });
+        }
         await pluginOperation('apps.core', 'upsert', {
           id: entry.id,
           name: entry.name,

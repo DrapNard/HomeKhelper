@@ -58,6 +58,10 @@ pub enum ContainerAction {
     NetworkCreate,
     /// Remove one isolated, named container network.
     NetworkRemove,
+    /// Attach one existing container to one existing, named runtime network.
+    NetworkConnect,
+    /// Detach one container from one existing, named runtime network.
+    NetworkDisconnect,
     Start,
     Stop,
     Restart,
@@ -417,6 +421,14 @@ fn validate_container_request(
         }
         ContainerAction::NetworkCreate | ContainerAction::NetworkRemove
             if image.is_none() && devices.is_empty() && ports.is_empty() && network.is_none() =>
+        {
+            Ok(())
+        }
+        ContainerAction::NetworkConnect | ContainerAction::NetworkDisconnect
+            if image.is_none()
+                && devices.is_empty()
+                && ports.is_empty()
+                && network.is_some_and(valid_container_identifier) =>
         {
             Ok(())
         }
@@ -1238,6 +1250,43 @@ mod tests {
                 &ContainerAction::Create,
                 Some("app"),
                 Some(&image),
+                &[],
+                &[],
+                Some("media;shutdown"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn network_attachment_requires_a_valid_container_and_network() {
+        assert!(
+            validate_container_request(
+                &ContainerAction::NetworkConnect,
+                Some("app"),
+                None,
+                &[],
+                &[],
+                Some("media-private"),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_container_request(
+                &ContainerAction::NetworkDisconnect,
+                Some("app;shutdown"),
+                None,
+                &[],
+                &[],
+                Some("media-private"),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_container_request(
+                &ContainerAction::NetworkConnect,
+                Some("app"),
+                None,
                 &[],
                 &[],
                 Some("media;shutdown"),

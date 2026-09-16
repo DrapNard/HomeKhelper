@@ -165,6 +165,22 @@ impl SystemActions for LinuxActions {
             ContainerAction::NetworkRemove => {
                 command.args(["network", "rm", id.expect("validated network id")]);
             }
+            ContainerAction::NetworkConnect => {
+                command.args([
+                    "network",
+                    "connect",
+                    network.expect("validated network id"),
+                    id.expect("validated container id"),
+                ]);
+            }
+            ContainerAction::NetworkDisconnect => {
+                command.args([
+                    "network",
+                    "disconnect",
+                    network.expect("validated network id"),
+                    id.expect("validated container id"),
+                ]);
+            }
             ContainerAction::Start => {
                 command.args(["start", id.expect("validated container id")]);
             }
