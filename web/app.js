@@ -3228,7 +3228,11 @@ async function renderAppsManager(root) {
   addStack.type = 'button';
   addStack.className = 'link-button';
   addStack.textContent = '+ Create stack';
-  headingActions.append(addStack, add);
+  const importCompose = document.createElement('button');
+  importCompose.type = 'button';
+  importCompose.className = 'link-button';
+  importCompose.textContent = 'Import Compose';
+  headingActions.append(importCompose, addStack, add);
   heading.append(title, headingActions);
   const intro = document.createElement('p');
   intro.className = 'plugin-console-intro';
@@ -3329,6 +3333,27 @@ async function renderAppsManager(root) {
     grid.append(card);
   }
   addStack.onclick = () => renderStackEditor(root, apps);
+  importCompose.onclick = () => {
+    const chooser = document.createElement('input');
+    chooser.type = 'file';
+    chooser.accept = '.yml,.yaml,text/yaml,text/x-yaml';
+    chooser.onchange = async () => {
+      const [file] = chooser.files || [];
+      if (!file) return;
+      try {
+        if (file.size > 256 * 1024) throw new Error('Compose files are limited to 256 KiB.');
+        const imported = await pluginOperation('apps.core', 'validate_compose', {
+          document: await file.text(),
+        });
+        toast(
+          `Compose validated: ${imported.services.length} service${imported.services.length === 1 ? '' : 's'} and ${imported.networks.length} network${imported.networks.length === 1 ? '' : 's'}.`,
+        );
+      } catch (error) {
+        toast(errorMessage(error, 'Compose import was rejected.'));
+      }
+    };
+    chooser.click();
+  };
   shell.append(grid);
   if (stacks.length) {
     const stackHeading = document.createElement('div');

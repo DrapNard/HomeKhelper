@@ -191,13 +191,13 @@ pub struct AppLauncher {
 
 /// A deliberately constrained Compose import. It is an input format, not a pass-through to a
 /// Docker or Podman CLI: unsupported Compose keys are rejected before a runtime sees them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ComposeImport {
     pub services: Vec<ComposeService>,
     pub networks: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ComposeService {
     pub id: String,
     pub image: String,
@@ -705,6 +705,14 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({"id":"media"}),
             },
             PluginOperation {
+                id: "validate_compose".into(),
+                title: "Validate Compose import".into(),
+                description: "Validate a restricted Compose YAML document without invoking a container runtime.".into(),
+                kind: OperationKind::Command,
+                capability: "app.compose.import".into(),
+                input_example: serde_json::json!({"document":"services:\n  web:\n    image: registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            },
+            PluginOperation {
                 id: "upsert".into(),
                 title: "Add or update application".into(),
                 description: "Persist an application launcher entry.".into(),
@@ -725,6 +733,7 @@ impl Plugin for AppsPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" | "list_catalog" | "list_stacks" => Ok("plugin:apps.core".into()),
+            "validate_compose" => Ok("plugin:apps.core".into()),
             "upsert" | "remove" | "upsert_catalog" | "remove_catalog" | "upsert_stack"
             | "remove_stack" => {
                 let id = input
@@ -811,6 +820,14 @@ impl Plugin for AppsPlugin {
                     .ok_or_else(|| anyhow!("stack id is required"))?;
                 self.store()?.delete(STACKS_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed":id}))
+            }
+            "validate_compose" => {
+                let document = input
+                    .get("document")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|document| !document.is_empty() && document.len() <= 256 * 1024)
+                    .ok_or_else(|| anyhow!("Compose document must contain at most 256 KiB"))?;
+                Ok(serde_json::to_value(parse_compose_subset(document)?)?)
             }
             _ => Err(anyhow!("unknown operation {operation}")),
         }
@@ -1033,5 +1050,15 @@ mod tests {
             format!("services:\n  web:\n    image: {image}\n    privileged: true\n");
         assert!(parse_compose_subset(&unsafe_document).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_validation_is_an_explicit_import_capability() {
+        let operation = AppsPlugin::default()
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "validate_compose")
+            .unwrap();
+        assert_eq!(operation.capability, "app.compose.import");
     }
 }
