@@ -69,6 +69,15 @@ pub enum ContainerRuntime {
     Podman,
 }
 
+/// A single device explicitly granted to one container. This is intentionally not a host bind
+/// mount: the helper rejects `/dev` itself, traversal, and paths outside the device namespace.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ContainerDevice {
+    pub host_path: PathBuf,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ShareDefinition {
     pub id: String,
@@ -96,6 +105,10 @@ pub enum PrivilegedRequest {
         /// Required only for `create`; it must be an immutable `@sha256:` image reference.
         #[serde(default)]
         image: Option<String>,
+        /// Explicit per-device grants for `create`. They are approved by the API before this
+        /// request reaches the helper and are verified again by the helper.
+        #[serde(default)]
+        devices: Vec<ContainerDevice>,
     },
     /// Read-only directory discovery for the explicit host-files provider. This is intentionally
     /// not an arbitrary filesystem API: mutations and file contents use separate reviewed
@@ -175,6 +188,7 @@ pub trait SystemActions {
         action: &ContainerAction,
         id: Option<&str>,
         image: Option<&str>,
+        devices: &[ContainerDevice],
     ) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
@@ -211,9 +225,16 @@ pub fn handle_request(
             action,
             id,
             image,
-        } => match validate_container_request(action, id.as_deref(), image.as_deref()) {
+            devices,
+        } => match validate_container_request(action, id.as_deref(), image.as_deref(), devices) {
             Ok(()) => {
-                match actions.manage_container(runtime, action, id.as_deref(), image.as_deref()) {
+                match actions.manage_container(
+                    runtime,
+                    action,
+                    id.as_deref(),
+                    image.as_deref(),
+                    devices,
+                ) {
                     Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
                         PrivilegedResponse::Containers { output }
                     }
@@ -320,8 +341,13 @@ fn validate_container_request(
     action: &ContainerAction,
     id: Option<&str>,
     image: Option<&str>,
+    devices: &[ContainerDevice],
 ) -> Result<()> {
-    if matches!(action, ContainerAction::List) && id.is_none() && image.is_none() {
+    if matches!(action, ContainerAction::List)
+        && id.is_none()
+        && image.is_none()
+        && devices.is_empty()
+    {
         return Ok(());
     }
     let Some(id) = id else {
@@ -337,7 +363,8 @@ fn validate_container_request(
     }
     match action {
         ContainerAction::Create => {
-            validate_container_image(image.context("container image is required")?)
+            validate_container_image(image.context("container image is required")?)?;
+            validate_container_devices(devices)
         }
         ContainerAction::Start
         | ContainerAction::Stop
@@ -349,6 +376,32 @@ fn validate_container_request(
         }
         _ => bail!("invalid typed container request"),
     }
+}
+
+fn validate_container_devices(devices: &[ContainerDevice]) -> Result<()> {
+    if devices.len() > 16 {
+        bail!("too many container device grants")
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for device in devices {
+        let path = &device.host_path;
+        if !path.starts_with("/dev/")
+            || path == Path::new("/dev")
+            || !(3..=4).contains(&path.components().count())
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+            || !seen.insert(path)
+            || !path.file_name().is_some_and(|name| {
+                name.as_encoded_bytes()
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            })
+        {
+            bail!("container device grant is invalid")
+        }
+    }
+    Ok(())
 }
 
 fn validate_container_image(image: &str) -> Result<()> {
@@ -905,6 +958,7 @@ mod tests {
             _: &ContainerAction,
             _: Option<&str>,
             _: Option<&str>,
+            _: &[ContainerDevice],
         ) -> Result<String> {
             bail!("container runtime is unavailable")
         }
@@ -929,6 +983,7 @@ mod tests {
                 action: ContainerAction::List,
                 id: None,
                 image: None,
+                devices: _,
             }
         ));
         let podman = PrivilegedRequest::Container {
@@ -936,6 +991,7 @@ mod tests {
             action: ContainerAction::List,
             id: None,
             image: None,
+            devices: Vec::new(),
         };
         assert!(
             serde_json::to_string(&podman)
@@ -1007,7 +1063,7 @@ mod tests {
     fn container_creation_requires_an_immutable_existing_image_reference() {
         let image = format!("registry.example/app@sha256:{}", "a".repeat(64));
         assert!(
-            validate_container_request(&ContainerAction::Create, Some("app"), Some(&image),)
+            validate_container_request(&ContainerAction::Create, Some("app"), Some(&image), &[])
                 .is_ok()
         );
         assert!(
@@ -1015,14 +1071,40 @@ mod tests {
                 &ContainerAction::Create,
                 Some("app"),
                 Some("registry.example/app:latest"),
+                &[],
             )
             .is_err()
         );
-        assert!(validate_container_request(&ContainerAction::Create, Some("app"), None).is_err());
         assert!(
-            validate_container_request(&ContainerAction::Start, Some("app"), Some(&image),)
+            validate_container_request(&ContainerAction::Create, Some("app"), None, &[]).is_err()
+        );
+        assert!(
+            validate_container_request(&ContainerAction::Start, Some("app"), Some(&image), &[])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn container_devices_are_explicit_and_never_grant_all_of_dev() {
+        let allowed_shape = [ContainerDevice {
+            host_path: PathBuf::from("/dev/dri/renderD128"),
+            read_only: false,
+        }];
+        assert!(validate_container_devices(&allowed_shape).is_ok());
+        for path in [
+            "/dev",
+            "/dev/../etc/passwd",
+            "/etc/shadow",
+            "/dev/dri/renderD128/extra",
+        ] {
+            assert!(
+                validate_container_devices(&[ContainerDevice {
+                    host_path: PathBuf::from(path),
+                    read_only: false,
+                }])
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1231,8 +1313,9 @@ mod tests {
                 action: &ContainerAction,
                 id: Option<&str>,
                 image: Option<&str>,
+                devices: &[ContainerDevice],
             ) -> Result<String> {
-                self.0.manage_container(runtime, action, id, image)
+                self.0.manage_container(runtime, action, id, image, devices)
             }
             fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
                 self.0.list_host_directory(path)

@@ -4,7 +4,7 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use homekhelper_privileged::{
-    ContainerAction, ContainerRuntime, PrivilegedRequest, PrivilegedResponse,
+    ContainerAction, ContainerDevice, ContainerRuntime, PrivilegedRequest, PrivilegedResponse,
 };
 use std::{
     path::{Path, PathBuf},
@@ -37,12 +37,14 @@ impl PodmanPlugin {
         action: ContainerAction,
         id: Option<String>,
         image: Option<String>,
+        devices: Vec<ContainerDevice>,
     ) -> Result<serde_json::Value> {
         let request = serde_json::to_vec(&PrivilegedRequest::Container {
             runtime: ContainerRuntime::Podman,
             action,
             id,
             image,
+            devices,
         })?;
         let response = tokio::time::timeout(HELPER_TIMEOUT, async {
             let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
@@ -193,13 +195,31 @@ impl Plugin for PodmanPlugin {
             .get("image")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
+        let devices = input
+            .get("devices")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
         match operation {
-            "list" => self.call(ContainerAction::List, None, None).await,
-            "create" => self.call(ContainerAction::Create, id, image).await,
-            "start" => self.call(ContainerAction::Start, id, None).await,
-            "stop" => self.call(ContainerAction::Stop, id, None).await,
-            "restart" => self.call(ContainerAction::Restart, id, None).await,
-            "remove" => self.call(ContainerAction::Remove, id, None).await,
+            "list" => {
+                self.call(ContainerAction::List, None, None, Vec::new())
+                    .await
+            }
+            "create" => self.call(ContainerAction::Create, id, image, devices).await,
+            "start" => {
+                self.call(ContainerAction::Start, id, None, Vec::new())
+                    .await
+            }
+            "stop" => self.call(ContainerAction::Stop, id, None, Vec::new()).await,
+            "restart" => {
+                self.call(ContainerAction::Restart, id, None, Vec::new())
+                    .await
+            }
+            "remove" => {
+                self.call(ContainerAction::Remove, id, None, Vec::new())
+                    .await
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }

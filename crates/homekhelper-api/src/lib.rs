@@ -2376,7 +2376,7 @@ async fn plugin_invoke(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
-    if plugin_id == "files.host" {
+    if operation_requires_administrator_elevation(&plugin_id, &input) {
         let cookie = match browser_session_cookie(&headers) {
             Ok(cookie) => cookie,
             Err(error) => return error.into_response(),
@@ -2387,7 +2387,7 @@ async fn plugin_invoke(
         else {
             return ApiErrorResponse::new(
                 StatusCode::FORBIDDEN,
-                "host filesystem elevation token required",
+                "administrator elevation token required for protected operation",
             )
             .into_response();
         };
@@ -2400,7 +2400,7 @@ async fn plugin_invoke(
             _ => {
                 return ApiErrorResponse::new(
                     StatusCode::FORBIDDEN,
-                    "valid administrator host filesystem elevation required",
+                    "valid administrator elevation required for protected operation",
                 )
                 .into_response();
             }
@@ -2408,7 +2408,7 @@ async fn plugin_invoke(
         if elevated.id != subject.id {
             return ApiErrorResponse::new(
                 StatusCode::FORBIDDEN,
-                "host filesystem elevation belongs to a different session",
+                "administrator elevation belongs to a different session",
             )
             .into_response();
         }
@@ -2451,6 +2451,15 @@ async fn plugin_invoke(
                 .into_response()
         }
     }
+}
+
+fn operation_requires_administrator_elevation(plugin_id: &str, input: &serde_json::Value) -> bool {
+    plugin_id == "files.host"
+        || (matches!(plugin_id, "containers.docker" | "containers.podman")
+            && input
+                .get("devices")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|devices| !devices.is_empty()))
 }
 
 async fn policy_check(
@@ -3265,5 +3274,25 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
+    }
+
+    #[test]
+    fn device_grants_require_fresh_administrator_elevation() {
+        assert!(operation_requires_administrator_elevation(
+            "containers.docker",
+            &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128"}]})
+        ));
+        assert!(operation_requires_administrator_elevation(
+            "containers.podman",
+            &serde_json::json!({"devices":[{"host_path":"/dev/ttyUSB0"}]})
+        ));
+        assert!(!operation_requires_administrator_elevation(
+            "containers.docker",
+            &serde_json::json!({"devices":[]})
+        ));
+        assert!(!operation_requires_administrator_elevation(
+            "apps.core",
+            &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128"}]})
+        ));
     }
 }

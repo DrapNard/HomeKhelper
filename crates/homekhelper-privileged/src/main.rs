@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
-    ContainerAction, ContainerRuntime, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
-    PrivilegedResponse, ShareDefinition, ShareProvider, SystemActions, handle_request, plan,
-    request_from_reader,
+    ContainerAction, ContainerDevice, ContainerRuntime, HelperPaths, HostFilesystemEntry,
+    HostFilesystemEntryKind, PrivilegedResponse, ShareDefinition, ShareProvider, SystemActions,
+    handle_request, plan, request_from_reader,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -111,6 +111,7 @@ impl SystemActions for LinuxActions {
         action: &ContainerAction,
         id: Option<&str>,
         image: Option<&str>,
+        devices: &[ContainerDevice],
     ) -> Result<String> {
         let (binary, display_name) = match runtime {
             ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
@@ -128,8 +129,17 @@ impl SystemActions for LinuxActions {
                     "never",
                     "--name",
                     id.expect("validated container id"),
-                    image.expect("validated container image"),
                 ]);
+                for device in devices {
+                    let device_path = verified_device_path(&device.host_path)?;
+                    let access = if device.read_only { "r" } else { "rwm" };
+                    command.arg("--device").arg(format!(
+                        "{}:{}:{access}",
+                        device_path.display(),
+                        device_path.display()
+                    ));
+                }
+                command.arg(image.expect("validated container image"));
             }
             ContainerAction::Start => {
                 command.args(["start", id.expect("validated container id")]);
@@ -207,10 +217,10 @@ impl SystemActions for LinuxActions {
         }
         let name = path.file_name().context("host file has no name")?;
         let target = parent.join(name);
-        if let Ok(metadata) = fs::symlink_metadata(&target) {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                bail!("host write target must be a regular file")
-            }
+        if let Ok(metadata) = fs::symlink_metadata(&target)
+            && (metadata.file_type().is_symlink() || !metadata.is_file())
+        {
+            bail!("host write target must be a regular file")
         }
         let mut file = OpenOptions::new()
             .write(true)
@@ -224,6 +234,18 @@ impl SystemActions for LinuxActions {
         file.sync_data()?;
         Ok(content.len())
     }
+}
+
+fn verified_device_path(path: &Path) -> Result<PathBuf> {
+    let resolved = fs::canonicalize(path).context("resolve requested container device")?;
+    if !resolved.starts_with("/dev/") {
+        bail!("resolved container device escapes /dev")
+    }
+    let file_type = fs::metadata(&resolved)?.file_type();
+    if !file_type.is_char_device() && !file_type.is_block_device() {
+        bail!("requested container path is not a device")
+    }
+    Ok(resolved)
 }
 
 /// The privileged helper, not the daemon, decides whether the optional service should run. This
