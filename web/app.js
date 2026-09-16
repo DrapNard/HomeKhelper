@@ -3373,7 +3373,31 @@ async function renderAppsManager(root) {
       name.textContent = stack.name;
       const metadata = document.createElement('span');
       metadata.textContent = `${stack.runtime.replaceAll('_', ' ')} · ${stack.network} · ${stack.app_ids.length} app${stack.app_ids.length === 1 ? '' : 's'}`;
-      card.append(name, metadata);
+      const controls = document.createElement('div');
+      controls.className = 'app-manager-controls';
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'link-button danger-button';
+      remove.textContent = 'Remove stack';
+      remove.onclick = async () => {
+        if (!window.confirm(`Remove stack ${stack.name}? Workloads are left unchanged.`)) return;
+        remove.disabled = true;
+        try {
+          if (stack.runtime === 'docker' || stack.runtime === 'podman') {
+            await pluginOperation(`containers.${stack.runtime}`, 'remove_network', {
+              id: stack.network,
+            });
+          }
+          await pluginOperation('apps.core', 'remove_stack', { id: stack.id });
+          toast('Application stack removed');
+          await renderAppsManager(root);
+        } catch (error) {
+          toast(errorMessage(error, 'Could not remove application stack.'));
+          remove.disabled = false;
+        }
+      };
+      controls.append(remove);
+      card.append(name, metadata, controls);
       stackGrid.append(card);
     }
     shell.append(stackHeading, stackGrid);

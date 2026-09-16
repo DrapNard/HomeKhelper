@@ -513,19 +513,19 @@ async fn main() -> Result<()> {
                 url::form_urlencoded::byte_serialize(plugin_id.as_bytes()).collect::<String>();
             client
                 .post(format!(
-                    "{}/api/v1/plugins/apps.core/operations/remove_stack",
-                    cli.server
+                    "{}/api/v1/plugins/{encoded_plugin}/operations/remove_network",
+                    cli.server,
                 ))
-                .json(&serde_json::json!({"id": id}))
+                .json(&serde_json::json!({"id": network}))
                 .send()
                 .await?
                 .error_for_status()?;
             client
                 .post(format!(
-                    "{}/api/v1/plugins/{encoded_plugin}/operations/remove_network",
+                    "{}/api/v1/plugins/apps.core/operations/remove_stack",
                     cli.server
                 ))
-                .json(&serde_json::json!({"id": network}))
+                .json(&serde_json::json!({"id": id}))
                 .send()
                 .await?
                 .error_for_status()?;
