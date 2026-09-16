@@ -6,12 +6,17 @@ use homekhelper_plugin_api::{
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
-use std::sync::RwLock;
+use std::{collections::BTreeSet, sync::RwLock};
 
 const APPS_NAMESPACE: &str = "apps";
 const CATALOG_NAMESPACE: &str = "apps.catalog";
 pub const APP_MANIFEST_VERSION: u32 = 1;
 pub const APP_PACKAGE_FORMAT_VERSION: u32 = 1;
+const MAX_DEPLOYMENT_PORTS: usize = 16;
+const MAX_DEPLOYMENT_VOLUMES: usize = 32;
+const MAX_DEPLOYMENT_NETWORKS: usize = 16;
+const MAX_DEPLOYMENT_SECRETS: usize = 32;
+const MAX_REQUESTED_CAPABILITIES: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct App {
@@ -45,6 +50,97 @@ pub struct AppPackage {
     pub format_version: u32,
     /// OCI image reference pinned to a SHA-256 digest, never a mutable tag.
     pub image: String,
+    /// Declarative, provider-neutral workload configuration. This intentionally is not a raw
+    /// Compose document: a runtime provider maps these bounded fields to Docker or Podman.
+    #[serde(default)]
+    pub deployment: Option<ContainerDeployment>,
+}
+
+/// Declarative workload details accepted by the HomeKhelper app CLI and catalog. The format is
+/// deliberately narrow so it cannot become an arbitrary runtime-command escape hatch.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ContainerDeployment {
+    #[serde(default)]
+    pub ports: Vec<PublishedPort>,
+    #[serde(default)]
+    pub volumes: Vec<ManagedVolume>,
+    #[serde(default)]
+    pub networks: Vec<AppNetwork>,
+    #[serde(default)]
+    pub secret_environment: Vec<SecretEnvironment>,
+    #[serde(default)]
+    pub requested_capabilities: Vec<String>,
+    #[serde(default)]
+    pub launcher: Option<AppLauncher>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PublishedPort {
+    /// `None` keeps a port private to the selected application network.
+    #[serde(default)]
+    pub host_port: Option<u16>,
+    pub container_port: u16,
+    pub protocol: TransportProtocol,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportProtocol {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ManagedVolume {
+    pub name: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub read_only: bool,
+    /// Requested only for a managed Btrfs subvolume. A provider must reject it when the storage
+    /// root is not Btrfs; it must never silently apply a host-wide compression setting.
+    #[serde(default)]
+    pub btrfs_compression: Option<BtrfsCompression>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BtrfsCompression {
+    Zstd,
+    Lzo,
+    Zlib,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AppNetwork {
+    pub name: String,
+    pub exposure: NetworkExposure,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkExposure {
+    Internal,
+    Lan,
+    Tailnet,
+    External,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecretEnvironment {
+    pub environment: String,
+    /// An opaque SecretStore key, never a secret value.
+    pub secret_ref: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AppLauncher {
+    pub container_port: u16,
+    #[serde(default = "default_launcher_path")]
+    pub path: String,
+}
+
+fn default_launcher_path() -> String {
+    "/".into()
 }
 
 #[derive(Default)]
@@ -145,7 +241,123 @@ fn validate_app_package(package: &AppPackage) -> Result<()> {
     {
         return Err(anyhow!("app package image reference is invalid"));
     }
+    if let Some(deployment) = &package.deployment {
+        validate_container_deployment(deployment)?;
+    }
     Ok(())
+}
+
+fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()> {
+    if deployment.ports.len() > MAX_DEPLOYMENT_PORTS
+        || deployment.volumes.len() > MAX_DEPLOYMENT_VOLUMES
+        || deployment.networks.len() > MAX_DEPLOYMENT_NETWORKS
+        || deployment.secret_environment.len() > MAX_DEPLOYMENT_SECRETS
+        || deployment.requested_capabilities.len() > MAX_REQUESTED_CAPABILITIES
+    {
+        return Err(anyhow!("container deployment exceeds a manifest limit"));
+    }
+
+    let mut published_ports = BTreeSet::new();
+    for port in &deployment.ports {
+        if port.container_port == 0 || port.host_port == Some(0) {
+            return Err(anyhow!("container ports must be between 1 and 65535"));
+        }
+        if let Some(host_port) = port.host_port
+            && !published_ports.insert((host_port, &port.protocol))
+        {
+            return Err(anyhow!(
+                "a host port may only be published once per protocol"
+            ));
+        }
+    }
+
+    let mut volume_names = BTreeSet::new();
+    for volume in &deployment.volumes {
+        if !portable_identifier(&volume.name)
+            || !volume_names.insert(&volume.name)
+            || !valid_container_path(&volume.mount_path)
+        {
+            return Err(anyhow!("managed volume has an invalid name or mount path"));
+        }
+    }
+
+    let mut network_names = BTreeSet::new();
+    for network in &deployment.networks {
+        if !portable_identifier(&network.name) || !network_names.insert(&network.name) {
+            return Err(anyhow!(
+                "application network names must be unique identifiers"
+            ));
+        }
+    }
+
+    let mut environment_names = BTreeSet::new();
+    for secret in &deployment.secret_environment {
+        if !valid_environment_name(&secret.environment)
+            || !portable_identifier(&secret.secret_ref)
+            || !environment_names.insert(&secret.environment)
+        {
+            return Err(anyhow!("secret environment mappings are invalid"));
+        }
+    }
+
+    if deployment
+        .requested_capabilities
+        .iter()
+        .any(|capability| !valid_capability(capability))
+    {
+        return Err(anyhow!("requested application capability is invalid"));
+    }
+    if deployment
+        .requested_capabilities
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .len()
+        != deployment.requested_capabilities.len()
+    {
+        return Err(anyhow!("requested application capabilities must be unique"));
+    }
+
+    if let Some(launcher) = &deployment.launcher
+        && (launcher.container_port == 0 || !valid_launcher_path(&launcher.path))
+    {
+        return Err(anyhow!("application launcher is invalid"));
+    }
+    Ok(())
+}
+
+fn valid_container_path(value: &str) -> bool {
+    value.len() > 1
+        && value.len() <= 512
+        && value.starts_with('/')
+        && !value.contains('\0')
+        && !value.split('/').any(|segment| segment == "..")
+        && !matches!(
+            value,
+            "/proc" | "/proc/" | "/sys" | "/sys/" | "/dev" | "/dev/"
+        )
+}
+
+fn valid_environment_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_' || byte.is_ascii_uppercase() || (index > 0 && byte.is_ascii_digit())
+        })
+}
+
+fn valid_capability(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
+}
+
+fn valid_launcher_path(value: &str) -> bool {
+    value.len() <= 512
+        && value.starts_with('/')
+        && !value.contains('\0')
+        && !value.split('/').any(|segment| segment == "..")
 }
 
 fn portable_identifier(value: &str) -> bool {
@@ -416,6 +628,7 @@ mod tests {
         let package = AppPackage {
             format_version: APP_PACKAGE_FORMAT_VERSION,
             image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
+            deployment: None,
         };
         assert!(validate_app_package(&package).is_ok());
         let mut mutable = package.clone();
@@ -424,6 +637,54 @@ mod tests {
         let mut incompatible = package;
         incompatible.format_version += 1;
         assert!(validate_app_package(&incompatible).is_err());
+    }
+
+    #[test]
+    fn deployment_is_declarative_and_rejects_unsafe_mounts_or_secret_values() {
+        let package = AppPackage {
+            format_version: APP_PACKAGE_FORMAT_VERSION,
+            image: format!("registry.example/app@sha256:{}", "b".repeat(64)),
+            deployment: Some(ContainerDeployment {
+                ports: vec![PublishedPort {
+                    host_port: Some(8080),
+                    container_port: 8080,
+                    protocol: TransportProtocol::Tcp,
+                }],
+                volumes: vec![ManagedVolume {
+                    name: "app-data".into(),
+                    mount_path: "/var/lib/app".into(),
+                    read_only: false,
+                    btrfs_compression: Some(BtrfsCompression::Zstd),
+                }],
+                networks: vec![AppNetwork {
+                    name: "private".into(),
+                    exposure: NetworkExposure::Internal,
+                }],
+                secret_environment: vec![SecretEnvironment {
+                    environment: "DATABASE_PASSWORD".into(),
+                    secret_ref: "app-db-password".into(),
+                }],
+                requested_capabilities: vec!["files.read".into()],
+                launcher: Some(AppLauncher {
+                    container_port: 8080,
+                    path: "/".into(),
+                }),
+            }),
+        };
+        assert!(validate_app_package(&package).is_ok());
+
+        let mut unsafe_package = package.clone();
+        unsafe_package.deployment.as_mut().unwrap().volumes[0].mount_path = "/proc".into();
+        assert!(validate_app_package(&unsafe_package).is_err());
+
+        unsafe_package = package;
+        unsafe_package
+            .deployment
+            .as_mut()
+            .unwrap()
+            .secret_environment[0]
+            .environment = "password=plaintext".into();
+        assert!(validate_app_package(&unsafe_package).is_err());
     }
 
     #[test]
