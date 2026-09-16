@@ -135,7 +135,6 @@ body {
 }
 main {
   padding: 30px clamp(24px, 5vw, 70px) 70px;
-  max-width: 1500px;
   width: 100%;
 }
 header {
@@ -831,6 +830,28 @@ dialog form {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 12px;
+}
+.plugin-tool-tabs {
+  display: flex;
+  gap: 7px;
+  margin: 0 0 12px;
+  overflow-x: auto;
+}
+.plugin-tool-tab {
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  padding: 7px 11px;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+.plugin-tool-tab.active {
+  border-color: transparent;
+  background: var(--accent);
+  color: #fff;
 }
 .plugin-tool-card {
   display: grid;

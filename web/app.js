@@ -1840,26 +1840,65 @@ function renderPluginTools() {
   root.replaceChildren();
   const pages = pluginUi.filter(([, item]) => item.type === 'page');
   section.hidden = !pages.length;
-  for (const [plugin, item] of pages) {
-    const card = document.createElement('article');
-    card.className = 'plugin-tool-card';
-    const iconWrap = document.createElement('div');
-    iconWrap.className = 'plugin-tool-icon';
-    iconWrap.append(icon('plug'));
-    const details = document.createElement('div');
-    const title = document.createElement('h3');
-    title.textContent = item.title;
-    const description = document.createElement('p');
-    description.textContent = `Provided by ${plugin}`;
-    details.append(title, description);
-    const open = document.createElement('button');
-    open.type = 'button';
-    open.className = 'link-button';
-    open.textContent = 'Open tool';
-    open.onclick = () => selectPluginPage(plugin, item.title);
-    card.append(iconWrap, details, open);
-    root.append(card);
+  const categoryFor = (plugin) => {
+    if (plugin.startsWith('network.')) return 'Network & VPN';
+    if (plugin.startsWith('storage.') || plugin === 'files.host') return 'Storage & files';
+    if (plugin.startsWith('apps.') || plugin.includes('docker') || plugin.includes('podman'))
+      return 'Apps & runtimes';
+    if (plugin.includes('backup') || plugin.includes('sync')) return 'Data protection';
+    return 'Server tools';
+  };
+  const groups = new Map();
+  for (const page of pages) {
+    const category = categoryFor(page[0]);
+    groups.set(category, [...(groups.get(category) || []), page]);
   }
+  const tabs = document.createElement('div');
+  tabs.className = 'plugin-tool-tabs';
+  const panes = document.createElement('div');
+  panes.className = 'plugin-tool-panes';
+  let first = true;
+  for (const [category, entries] of groups) {
+    const tab = document.createElement('button');
+    tab.type = 'button';
+    tab.className = 'plugin-tool-tab' + (first ? ' active' : '');
+    tab.textContent = category;
+    const pane = document.createElement('div');
+    pane.className = 'plugin-tools-grid';
+    pane.hidden = !first;
+    tab.onclick = () => {
+      tabs
+        .querySelectorAll('button')
+        .forEach((button) => button.classList.toggle('active', button === tab));
+      panes
+        .querySelectorAll(':scope > div')
+        .forEach((candidate) => (candidate.hidden = candidate !== pane));
+    };
+    tabs.append(tab);
+    panes.append(pane);
+    for (const [plugin, item] of entries) {
+      const card = document.createElement('article');
+      card.className = 'plugin-tool-card';
+      const iconWrap = document.createElement('div');
+      iconWrap.className = 'plugin-tool-icon';
+      iconWrap.append(icon('plug'));
+      const details = document.createElement('div');
+      const title = document.createElement('h3');
+      title.textContent = item.title;
+      const description = document.createElement('p');
+      description.textContent = `Provided by ${plugin}`;
+      details.append(title, description);
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'link-button';
+      open.textContent = 'Open tool';
+      open.onclick = () => selectPluginPage(plugin, item.title);
+      card.append(iconWrap, details, open);
+      pane.append(card);
+    }
+    first = false;
+  }
+  root.append(tabs, panes);
 }
 
 async function selectPluginPage(pluginId, title) {
