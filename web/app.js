@@ -190,6 +190,11 @@ function applyTheme() {
     : '';
   document.body.style.backgroundSize = prefs.wallpaper ? 'cover' : '';
   document.body.style.backgroundAttachment = prefs.wallpaper ? 'fixed' : '';
+  const themeIcon = document.querySelector('#theme-toggle-icon');
+  if (themeIcon) {
+    themeIcon.replaceWith(icon(prefs.theme === 'dark' ? 'sun' : 'moon'));
+    document.querySelector('[data-action="theme"] .ui-icon').id = 'theme-toggle-icon';
+  }
   document.querySelector('[data-action="theme"] span:last-child').textContent =
     prefs.theme === 'dark' ? 'Light' : 'Dark';
 }

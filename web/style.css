@@ -64,6 +64,11 @@ body.sidebar-collapsed .sidebar-foot span:last-child {
 body.sidebar-collapsed .sidebar .nav-item > span:not(.ui-icon):not(.account-nav-avatar) {
   display: none !important;
 }
+body.sidebar-collapsed .sidebar .nav-item > .ui-icon {
+  display: inline-grid !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+}
 body.sidebar-collapsed .brand {
   padding-left: 4px;
 }
