@@ -1150,11 +1150,11 @@ dialog form {
   font: inherit;
 }
 main.file-mode > header {
-  display: none;
+  margin-bottom: 10px;
 }
 main.file-mode .workspace-tabs {
-  margin-top: 0;
-  margin-bottom: 10px;
+  margin-top: -4px;
+  margin-bottom: 12px;
 }
 .file-breadcrumb button {
   border: 0;
