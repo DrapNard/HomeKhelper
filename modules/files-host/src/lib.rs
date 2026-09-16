@@ -15,6 +15,7 @@ const HELPER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 #[async_trait]
 pub trait HostFilesystemApplier: Send + Sync {
     async fn list(&self, path: PathBuf) -> Result<Vec<HostFilesystemEntry>>;
+    async fn write_text(&self, path: PathBuf, content: String) -> Result<usize>;
 }
 
 pub struct UnixSocketHostFilesystemApplier {
@@ -56,6 +57,37 @@ impl HostFilesystemApplier for UnixSocketHostFilesystemApplier {
                 .map_err(|error| anyhow!("invalid privileged helper response: {error}"))?
             {
                 PrivilegedResponse::HostFilesystemEntries { entries } => Ok(entries),
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged host filesystem request rejected: {message}")
+                }
+                _ => bail!("privileged helper returned an unexpected response"),
+            }
+        })
+        .await
+        .context("privileged host filesystem helper did not respond within five seconds")?
+    }
+
+    async fn write_text(&self, path: PathBuf, content: String) -> Result<usize> {
+        let request =
+            serde_json::to_vec(&PrivilegedRequest::HostFilesystemWriteText { path, content })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("host filesystem request exceeds the privileged helper limit")
+        }
+        tokio::time::timeout(HELPER_REQUEST_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|error| {
+                    anyhow!("connect to privileged host filesystem helper: {error}")
+                })?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            match serde_json::from_slice(&response)? {
+                PrivilegedResponse::HostFilesystemWritten { bytes } => Ok(bytes),
                 PrivilegedResponse::Rejected { message } => {
                     bail!("privileged host filesystem request rejected: {message}")
                 }
@@ -121,18 +153,30 @@ impl Plugin for HostFilesPlugin {
         }]
     }
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![PluginOperation {
-            id: "list".into(),
-            title: "List host directory".into(),
-            description:
-                "Read-only host directory listing protected by the central filesystem ACL.".into(),
-            kind: OperationKind::Query,
-            capability: "filesystem.host.read".into(),
-            input_example: serde_json::json!({"path":"/"}),
-        }]
+        vec![
+            PluginOperation {
+                id: "list".into(),
+                title: "List host directory".into(),
+                description:
+                    "Read-only host directory listing protected by the central filesystem ACL."
+                        .into(),
+                kind: OperationKind::Query,
+                capability: "filesystem.host.read".into(),
+                input_example: serde_json::json!({"path":"/"}),
+            },
+            PluginOperation {
+                id: "write_text".into(),
+                title: "Write host text file".into(),
+                description: "Create or replace a bounded text file after administrator elevation."
+                    .into(),
+                kind: OperationKind::Command,
+                capability: "filesystem.host.write".into(),
+                input_example: serde_json::json!({"path":"/root/example.txt","content":"Hello from HomeKhelper"}),
+            },
+        ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
-        if operation != "list" {
+        if operation != "list" && operation != "write_text" {
             bail!("unknown host filesystem operation")
         }
         let path = input
@@ -145,7 +189,7 @@ impl Plugin for HostFilesPlugin {
         host_resource(path)
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-        if operation != "list" {
+        if operation != "list" && operation != "write_text" {
             bail!("unknown host filesystem operation")
         }
         let path = input
@@ -156,7 +200,21 @@ impl Plugin for HostFilesPlugin {
         let path = resource
             .strip_prefix("host-file:")
             .expect("constructed host resource");
-        Ok(serde_json::json!({ "entries": self.applier.list(PathBuf::from(path)).await? }))
+        match operation {
+            "list" => {
+                Ok(serde_json::json!({ "entries": self.applier.list(PathBuf::from(path)).await? }))
+            }
+            "write_text" => {
+                let content = input
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("content is required"))?;
+                Ok(
+                    serde_json::json!({ "bytes": self.applier.write_text(PathBuf::from(path), content.to_owned()).await? }),
+                )
+            }
+            _ => unreachable!("validated host operation"),
+        }
     }
 }
 
@@ -178,6 +236,11 @@ mod tests {
                 path: PathBuf::from("/home"),
                 kind: homekhelper_privileged::HostFilesystemEntryKind::Directory,
             }])
+        }
+
+        async fn write_text(&self, path: PathBuf, _: String) -> Result<usize> {
+            self.requested.lock().unwrap().push(path);
+            Ok(1)
         }
     }
 
@@ -210,6 +273,41 @@ mod tests {
         assert!(
             plugin
                 .invoke("list", serde_json::json!({"path":"/srv/../etc"}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn text_write_uses_the_validated_host_path() {
+        let applier = Arc::new(TestApplier {
+            requested: Mutex::new(Vec::new()),
+        });
+        let plugin = HostFilesPlugin::with_applier(applier.clone());
+        let output = plugin
+            .invoke(
+                "write_text",
+                serde_json::json!({"path":"/tmp/note.txt", "content":"hello"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            applier.requested.lock().unwrap().as_slice(),
+            [PathBuf::from("/tmp/note.txt")]
+        );
+        assert_eq!(output["bytes"], 1);
+        assert!(
+            plugin
+                .invoke(
+                    "write_text",
+                    serde_json::json!({"path":"/tmp/../etc/passwd", "content":"no"}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke("write_text", serde_json::json!({"path":"/tmp/note.txt"}))
                 .await
                 .is_err()
         );

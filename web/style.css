@@ -1086,7 +1086,8 @@ dialog form {
   border-radius: 13px;
   background: color-mix(in srgb, var(--accent), transparent 93%);
 }
-.file-create-form input {
+.file-create-form input,
+.file-create-form textarea {
   min-width: 0;
   flex: 1;
   padding: 9px 10px;
@@ -1095,6 +1096,10 @@ dialog form {
   background: var(--surface);
   color: inherit;
   font: inherit;
+}
+.file-create-form textarea {
+  min-height: 72px;
+  resize: vertical;
 }
 .file-editor {
   padding: 16px;

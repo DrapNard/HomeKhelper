@@ -2022,15 +2022,23 @@ async function renderHostFileBrowser(root) {
   const title = document.createElement('div');
   const eyebrow = document.createElement('div');
   eyebrow.className = 'eyebrow';
-  eyebrow.textContent = 'Privileged provider · read only';
+  eyebrow.textContent = 'Privileged provider · elevated writes';
   const h2 = document.createElement('h2');
   h2.textContent = 'System files';
   const warning = document.createElement('p');
   warning.className = 'hint';
   warning.textContent =
-    'Only directories authorized by the server ACL are visible. Kernel pseudo-filesystems are intentionally unavailable.';
+    'Only directories authorized by the server ACL are visible. Text-file writes require administrator elevation; kernel pseudo-filesystems are intentionally unavailable.';
   title.append(eyebrow, h2, warning);
-  heading.append(title);
+  const actions = document.createElement('div');
+  actions.className = 'file-browser-actions';
+  const file = document.createElement('button');
+  file.type = 'button';
+  file.className = 'soft-button';
+  file.textContent = '+ Text file';
+  file.onclick = () => actions.after(hostTextFileCreationForm(root));
+  actions.append(file);
+  heading.append(title, actions);
   shell.append(heading, hostFileBreadcrumb(root, hostFileBrowserPath));
   if (!hostFilesystemElevationActive()) {
     const locked = document.createElement('section');
@@ -2092,6 +2100,49 @@ async function renderHostFileBrowser(root) {
   }
   shell.append(list);
   root.append(shell);
+}
+
+function hostTextFileCreationForm(root) {
+  const form = document.createElement('form');
+  form.className = 'file-create-form';
+  const name = document.createElement('input');
+  name.required = true;
+  name.maxLength = 255;
+  name.placeholder = 'File name';
+  const content = document.createElement('textarea');
+  content.required = true;
+  content.maxLength = 512 * 1024;
+  content.placeholder = 'Text file contents';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link-button';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => form.remove();
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'soft-button';
+  submit.textContent = 'Write file';
+  form.append(name, content, cancel, submit);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const filename = name.value.trim();
+    if (!filename || filename.includes('/') || filename === '.' || filename === '..') {
+      toast('Choose a single safe file name.');
+      return;
+    }
+    submit.disabled = true;
+    const path =
+      hostFileBrowserPath === '/' ? `/${filename}` : `${hostFileBrowserPath}/${filename}`;
+    try {
+      const result = await hostFileOperation('write_text', { path, content: content.value });
+      toast(`${result.bytes} bytes written to ${path}`);
+      await renderHostFileBrowser(root);
+    } catch (error) {
+      toast(errorMessage(error, 'Could not write this system file.'));
+      submit.disabled = false;
+    }
+  };
+  return form;
 }
 
 function filePath(parent, name) {

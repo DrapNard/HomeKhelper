@@ -16,6 +16,7 @@ pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 256 * 1024;
 /// Host directory listings are deliberately bounded so a privileged request cannot turn into an
 /// unbounded memory transfer through the daemon.
 pub const MAX_HOST_DIRECTORY_ENTRIES: usize = 512;
+pub const MAX_HOST_TEXT_WRITE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HostFilesystemEntry {
@@ -102,6 +103,11 @@ pub enum PrivilegedRequest {
     HostFilesystemList {
         path: PathBuf,
     },
+    /// Write a bounded UTF-8 text file after the helper has rejected unsafe host paths.
+    HostFilesystemWriteText {
+        path: PathBuf,
+        content: String,
+    },
 }
 
 /// The only response accepted by the daemon-side transport. Errors are descriptive but do not
@@ -112,6 +118,7 @@ pub enum PrivilegedResponse {
     Applied,
     Containers { output: String },
     HostFilesystemEntries { entries: Vec<HostFilesystemEntry> },
+    HostFilesystemWritten { bytes: usize },
     Rejected { message: String },
 }
 
@@ -170,6 +177,7 @@ pub trait SystemActions {
         image: Option<&str>,
     ) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
+    fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
 }
 
 /// Decode exactly one bounded JSON request. Both stdin mode and the Unix-socket service use this
@@ -245,6 +253,29 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::HostFilesystemWriteText { path, content } => {
+            if content.len() > MAX_HOST_TEXT_WRITE_BYTES {
+                return PrivilegedResponse::Rejected {
+                    message: "host text content exceeds its limit".into(),
+                };
+            }
+            match validate_host_file_path(path) {
+                Ok(path) => match actions.write_host_text_file(&path, content) {
+                    Ok(bytes) if bytes <= MAX_HOST_TEXT_WRITE_BYTES => {
+                        PrivilegedResponse::HostFilesystemWritten { bytes }
+                    }
+                    Ok(_) => PrivilegedResponse::Rejected {
+                        message: "host text write exceeds its limit".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
     }
 }
 
@@ -262,6 +293,24 @@ fn validate_host_directory_path(path: &Path) -> Result<PathBuf> {
     for prohibited in ["/dev", "/proc", "/sys", "/run"] {
         if path == Path::new(prohibited) || path.starts_with(prohibited) {
             bail!("host filesystem path is not browseable")
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+fn validate_host_file_path(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute()
+        || path.as_os_str().is_empty()
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!("host filesystem path is invalid")
+    }
+    for prohibited in ["/dev", "/proc", "/sys", "/run"] {
+        if path == Path::new(prohibited) || path.starts_with(prohibited) {
+            bail!("host filesystem path is not writeable")
         }
     }
     Ok(path.to_path_buf())
@@ -863,6 +912,10 @@ mod tests {
         fn list_host_directory(&self, _: &Path) -> Result<Vec<HostFilesystemEntry>> {
             Ok(Vec::new())
         }
+
+        fn write_host_text_file(&self, _: &Path, content: &str) -> Result<usize> {
+            Ok(content.len())
+        }
     }
 
     #[test]
@@ -902,13 +955,52 @@ mod tests {
         ] {
             assert!(matches!(
                 handle_request(
-                    &PrivilegedRequest::HostFilesystemList { path },
+                    &PrivilegedRequest::HostFilesystemList { path: path.clone() },
+                    &paths,
+                    &actions,
+                ),
+                PrivilegedResponse::Rejected { .. }
+            ));
+            assert!(matches!(
+                handle_request(
+                    &PrivilegedRequest::HostFilesystemWriteText {
+                        path,
+                        content: "test".into(),
+                    },
                     &paths,
                     &actions,
                 ),
                 PrivilegedResponse::Rejected { .. }
             ));
         }
+    }
+
+    #[test]
+    fn host_filesystem_text_write_is_bounded_and_returns_written_bytes() {
+        let actions = TestActions::stable();
+        let paths = paths("host-filesystem-write");
+        assert_eq!(
+            handle_request(
+                &PrivilegedRequest::HostFilesystemWriteText {
+                    path: PathBuf::from("/tmp/example.txt"),
+                    content: "hello".into(),
+                },
+                &paths,
+                &actions,
+            ),
+            PrivilegedResponse::HostFilesystemWritten { bytes: 5 }
+        );
+        assert!(matches!(
+            handle_request(
+                &PrivilegedRequest::HostFilesystemWriteText {
+                    path: PathBuf::from("/tmp/example.txt"),
+                    content: "a".repeat(MAX_HOST_TEXT_WRITE_BYTES + 1),
+                },
+                &paths,
+                &actions,
+            ),
+            PrivilegedResponse::Rejected { .. }
+        ));
     }
 
     #[test]
@@ -1144,6 +1236,10 @@ mod tests {
             }
             fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
                 self.0.list_host_directory(path)
+            }
+
+            fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize> {
+                self.0.write_host_text_file(path, content)
             }
         }
 

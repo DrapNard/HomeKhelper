@@ -126,6 +126,9 @@ impl ShareApplier for UnixSocketShareApplier {
                 PrivilegedResponse::HostFilesystemEntries { .. } => {
                     bail!("privileged share helper returned an unexpected host filesystem response")
                 }
+                PrivilegedResponse::HostFilesystemWritten { .. } => {
+                    bail!("privileged share helper returned an unexpected host filesystem response")
+                }
                 PrivilegedResponse::Rejected { message } => {
                     bail!("privileged share apply rejected: {message}")
                 }
