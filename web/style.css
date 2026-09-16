@@ -1096,37 +1096,6 @@ dialog form {
   flex: 0 0 auto;
   margin: 0;
 }
-.bottom-navigation {
-  position: fixed;
-  z-index: 20;
-  bottom: 16px;
-  left: 50%;
-  display: flex;
-  gap: 5px;
-  padding: 6px;
-  transform: translateX(-50%);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--surface), transparent 5%);
-  box-shadow: var(--shadow);
-  backdrop-filter: blur(18px);
-}
-.bottom-navigation button {
-  display: grid;
-  width: 36px;
-  height: 34px;
-  place-items: center;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-.bottom-navigation button:hover,
-.bottom-navigation button.active {
-  background: color-mix(in srgb, var(--accent), transparent 82%);
-  color: var(--accent);
-}
 @media (max-width: 760px) {
   .file-toolbar {
     grid-template-columns: minmax(150px, 1fr) max-content;
@@ -1152,6 +1121,14 @@ dialog form {
   overflow-x: auto;
   color: var(--muted);
   white-space: nowrap;
+}
+.file-pathbar {
+  flex: 0 0 auto;
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
 }
 .file-breadcrumb button {
   border: 0;
