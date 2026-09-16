@@ -16,14 +16,17 @@ Restart=on-failure
 RestartSec=2s
 
 # The helper deliberately has a small typed protocol, rather than an administrator-controlled
-# command line. It still needs to write only its three provider configuration files and its
-# backups; deployments must install the managed share root before enabling this unit.
+# command line. Host-file support is intentionally constrained in the helper itself: it accepts
+# only bounded text writes, refuses kernel pseudo-filesystems and symlink targets, and the API
+# requires an ACL decision plus a short-lived administrator elevation. These protections need the
+# helper to see the real host namespace; do not re-enable filesystem namespacing here without
+# providing a separate, explicitly enabled host-files helper service.
 NoNewPrivileges=yes
 RemoveIPC=yes
-PrivateTmp=yes
+PrivateTmp=no
 PrivateDevices=yes
-ProtectSystem=full
-ProtectHome=yes
+ProtectSystem=no
+ProtectHome=no
 ProtectClock=yes
 ProtectControlGroups=yes
 ProtectKernelLogs=yes
@@ -39,7 +42,6 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX
 SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
-ReadWritePaths=/etc/samba/smb.conf.d /etc/exports.d /etc/homekhelper /var/lib/homekhelper /srv/homekhelper/shares
 
 [Install]
 WantedBy=multi-user.target

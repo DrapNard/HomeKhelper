@@ -71,7 +71,10 @@ import subprocess
 
 limits = {
     'homekhelperd.service': 2.0,
-    'homekhelper-privileged.service': 4.0,
+    # The privileged helper deliberately sees the host filesystem for the separately gated
+    # files.host provider. Its typed protocol, peer-credential check, ACL and session elevation
+    # are the confinement boundary; a namespace sandbox would make the advertised host view lie.
+    'homekhelper-privileged.service': 6.0,
     'homekhelper-webdav.service': 4.0,
 }
 for unit, maximum in limits.items():
