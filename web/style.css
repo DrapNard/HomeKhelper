@@ -1020,6 +1020,11 @@ dialog form {
 .file-row:hover {
   background: color-mix(in srgb, var(--accent), transparent 92%);
 }
+.file-row:hover::after {
+  content: '⋮';
+  color: var(--muted);
+  font-size: 18px;
+}
 .file-row:focus-visible {
   position: relative;
   outline: 3px solid color-mix(in srgb, var(--accent), transparent 45%);
