@@ -1068,6 +1068,7 @@ dialog form {
   min-height: 48vh;
 }
 .file-row {
+  position: relative;
   display: grid;
   grid-template-columns: 32px minmax(0, 1fr) auto;
   align-items: center;
@@ -1089,9 +1090,59 @@ dialog form {
   background: color-mix(in srgb, var(--accent), transparent 92%);
 }
 .file-row:hover::after {
+  position: absolute;
+  right: 14px;
+  top: 50%;
+  transform: translateY(-50%);
   content: '⋮';
   color: var(--muted);
   font-size: 18px;
+}
+.workspace-tabs {
+  display: flex;
+  min-width: 0;
+  gap: 5px;
+  margin: -15px 0 20px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.workspace-tab {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 190px;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  padding: 7px 9px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+.workspace-tab > span:not(.ui-icon):not(.workspace-tab-close) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-tab:hover,
+.workspace-tab.active {
+  border-color: var(--border);
+  background: var(--surface);
+  color: inherit;
+}
+.workspace-tab-close {
+  display: grid;
+  width: 17px;
+  height: 17px;
+  place-items: center;
+  border-radius: 5px;
+  font-size: 16px;
+  line-height: 1;
+}
+.workspace-tab-close:hover {
+  background: color-mix(in srgb, var(--accent), transparent 80%);
 }
 .file-row:focus-visible {
   position: relative;

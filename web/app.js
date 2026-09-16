@@ -72,6 +72,51 @@ prefs.theme ??= 'light';
 prefs.accent ??= 'violet';
 prefs.sidebarCollapsed ??= false;
 let activeView = 'home';
+let workspaceTabs = [{ id: 'home', label: 'Home', closable: false }];
+
+function renderWorkspaceTabs() {
+  const root = document.querySelector('#workspace-tabs');
+  root.replaceChildren();
+  for (const tab of workspaceTabs) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `workspace-tab${tab.id === activeView ? ' active' : ''}`;
+    button.append(icon(tab.id === 'files' ? 'folder' : tab.id === 'apps' ? 'grid' : 'plug'));
+    const label = document.createElement('span');
+    label.textContent = tab.label;
+    button.append(label);
+    button.onclick = () => {
+      if (tab.id.startsWith('plugin:')) selectPluginPage(tab.id.slice(7), tab.label);
+      else selectView(tab.id, tab.label);
+    };
+    if (tab.closable) {
+      const close = document.createElement('span');
+      close.className = 'workspace-tab-close';
+      close.textContent = '×';
+      close.title = `Close ${tab.label}`;
+      close.onclick = (event) => {
+        event.stopPropagation();
+        workspaceTabs = workspaceTabs.filter((candidate) => candidate.id !== tab.id);
+        if (activeView === tab.id) {
+          const next = workspaceTabs.at(-1);
+          if (next.id.startsWith('plugin:')) selectPluginPage(next.id.slice(7), next.label);
+          else selectView(next.id, next.label);
+        } else {
+          renderWorkspaceTabs();
+        }
+      };
+      button.append(close);
+    }
+    root.append(button);
+  }
+}
+
+function openWorkspaceTab(id, label) {
+  const existing = workspaceTabs.find((tab) => tab.id === id);
+  if (existing) existing.label = label;
+  else workspaceTabs.push({ id, label, closable: id !== 'home' });
+  renderWorkspaceTabs();
+}
 function homeKicker() {
   const now = new Date();
   const hour = now.getHours();
@@ -146,6 +191,7 @@ function resetWorkspaceForSession() {
   visiblePluginIds = null;
   latestDashboard = null;
   activeView = 'home';
+  workspaceTabs = [{ id: 'home', label: 'Home', closable: false }];
   prefs.nav = Object.fromEntries(navDefaults.map(([id]) => [id, true]));
   prefs.navOrder = navDefaults.map(([id]) => id);
   prefs.widgetOrder = ['platform', 'plugins', 'performance', 'security', 'filesystem'];
@@ -164,6 +210,7 @@ function resetWorkspaceForSession() {
   document.querySelector('#plugin-tools').replaceChildren();
   document.querySelector('#plugin-tools-section').hidden = true;
   renderNav();
+  renderWorkspaceTabs();
 }
 function openAccountMenu() {
   if (!currentSubject) return;
@@ -1548,6 +1595,7 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
 };
 function selectView(id, label) {
   activeView = id;
+  openWorkspaceTab(id, label);
   document.querySelector('#page-title').textContent = label;
   document.querySelector('#page-kicker').textContent =
     id === 'home' ? homeKicker() : `Workspace · ${label}`;
@@ -1930,12 +1978,14 @@ function renderPluginTools() {
 
 async function selectPluginPage(pluginId, title) {
   activeView = `plugin:${pluginId}`;
+  openWorkspaceTab(activeView, title);
   document.querySelector('#page-title').textContent = title;
   document.querySelector('#page-kicker').textContent = 'Installed plugin';
   document.querySelector('#dashboard-content').hidden = true;
   const page = document.querySelector('#plugin-page');
   page.hidden = false;
   renderNav();
+  renderWorkspaceTabs();
   try {
     if (pluginId === 'shares.core') {
       await renderSharesManager(page);
