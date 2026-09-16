@@ -17,6 +17,7 @@ const MAX_DEPLOYMENT_VOLUMES: usize = 32;
 const MAX_DEPLOYMENT_NETWORKS: usize = 16;
 const MAX_DEPLOYMENT_SECRETS: usize = 32;
 const MAX_REQUESTED_CAPABILITIES: usize = 32;
+const MAX_PRIVILEGED_ACCESS_REQUESTS: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct App {
@@ -70,6 +71,11 @@ pub struct ContainerDeployment {
     pub secret_environment: Vec<SecretEnvironment>,
     #[serde(default)]
     pub requested_capabilities: Vec<String>,
+    /// Requests that cross the ordinary workload isolation boundary. They are visible to an
+    /// administrator before deployment and require a fresh browser elevation; this is never an
+    /// implicit property of an OCI image.
+    #[serde(default)]
+    pub privileged_access: Vec<PrivilegedContainerAccess>,
     #[serde(default)]
     pub launcher: Option<AppLauncher>,
 }
@@ -123,6 +129,18 @@ pub enum NetworkExposure {
     Lan,
     Tailnet,
     External,
+}
+
+/// High-risk runtime access that must be approved through the same fresh-password flow used for
+/// other protected host actions. Arbitrary host paths and arbitrary Linux capabilities are not
+/// representable here on purpose.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivilegedContainerAccess {
+    ContainerRuntimeSocket,
+    HostNetwork,
+    HostPidNamespace,
+    ManagedDeviceAccess,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -253,6 +271,7 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         || deployment.networks.len() > MAX_DEPLOYMENT_NETWORKS
         || deployment.secret_environment.len() > MAX_DEPLOYMENT_SECRETS
         || deployment.requested_capabilities.len() > MAX_REQUESTED_CAPABILITIES
+        || deployment.privileged_access.len() > MAX_PRIVILEGED_ACCESS_REQUESTS
     {
         return Err(anyhow!("container deployment exceeds a manifest limit"));
     }
@@ -316,6 +335,17 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
     {
         return Err(anyhow!("requested application capabilities must be unique"));
     }
+    if deployment
+        .privileged_access
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .len()
+        != deployment.privileged_access.len()
+    {
+        return Err(anyhow!(
+            "privileged container access requests must be unique"
+        ));
+    }
 
     if let Some(launcher) = &deployment.launcher
         && (launcher.container_port == 0 || !valid_launcher_path(&launcher.path))
@@ -323,6 +353,16 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         return Err(anyhow!("application launcher is invalid"));
     }
     Ok(())
+}
+
+/// Whether deploying this package must prompt for fresh administrator confirmation. Runtime
+/// providers must also enforce this server-side; this helper only lets UIs present a precise
+/// warning before they submit a deployment request.
+pub fn package_requires_administrator_elevation(package: &AppPackage) -> bool {
+    package
+        .deployment
+        .as_ref()
+        .is_some_and(|deployment| !deployment.privileged_access.is_empty())
 }
 
 fn valid_container_path(value: &str) -> bool {
@@ -665,6 +705,7 @@ mod tests {
                     secret_ref: "app-db-password".into(),
                 }],
                 requested_capabilities: vec!["files.read".into()],
+                privileged_access: vec![PrivilegedContainerAccess::ManagedDeviceAccess],
                 launcher: Some(AppLauncher {
                     container_port: 8080,
                     path: "/".into(),
@@ -672,6 +713,7 @@ mod tests {
             }),
         };
         assert!(validate_app_package(&package).is_ok());
+        assert!(package_requires_administrator_elevation(&package));
 
         let mut unsafe_package = package.clone();
         unsafe_package.deployment.as_mut().unwrap().volumes[0].mount_path = "/proc".into();
@@ -685,6 +727,25 @@ mod tests {
             .secret_environment[0]
             .environment = "password=plaintext".into();
         assert!(validate_app_package(&unsafe_package).is_err());
+    }
+
+    #[test]
+    fn ordinary_deployments_do_not_require_administrator_elevation() {
+        let package = AppPackage {
+            format_version: APP_PACKAGE_FORMAT_VERSION,
+            image: format!("registry.example/app@sha256:{}", "c".repeat(64)),
+            deployment: Some(ContainerDeployment {
+                ports: Vec::new(),
+                volumes: Vec::new(),
+                networks: Vec::new(),
+                secret_environment: Vec::new(),
+                requested_capabilities: Vec::new(),
+                privileged_access: Vec::new(),
+                launcher: None,
+            }),
+        };
+        assert!(validate_app_package(&package).is_ok());
+        assert!(!package_requires_administrator_elevation(&package));
     }
 
     #[test]
