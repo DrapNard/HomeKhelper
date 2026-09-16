@@ -1999,6 +1999,9 @@ async function renderHostFileBrowser(root) {
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'file-row';
+    row.title = entry.directory
+      ? `Open folder ${entry.name}`
+      : `Open ${entry.name}; right-click for file actions`;
     row.disabled = entry.kind !== 'directory';
     const iconWrap = document.createElement('span');
     iconWrap.className = 'file-row-icon';
@@ -2502,6 +2505,21 @@ async function renderFileBrowser(root) {
       }
     };
     row.oncontextmenu = (event) => openFileContextMenu(event, root, entry, path);
+    row.onkeydown = (event) => {
+      if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+      event.preventDefault();
+      const bounds = row.getBoundingClientRect();
+      openFileContextMenu(
+        {
+          preventDefault() {},
+          clientX: bounds.left + Math.min(bounds.width, 120),
+          clientY: bounds.top + Math.min(bounds.height, 28),
+        },
+        root,
+        entry,
+        path,
+      );
+    };
     list.append(row);
   }
   const editor = document.createElement('section');
