@@ -103,6 +103,22 @@ body {
   cursor: pointer;
   text-align: left;
 }
+.ui-icon {
+  display: inline-grid;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  place-items: center;
+}
+.ui-icon svg {
+  width: 100%;
+  height: 100%;
+}
+.icon-label-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .nav-item:hover,
 .nav-item.active {
   background: #fff;
@@ -754,6 +770,73 @@ dialog form {
 .file-browser {
   max-width: 980px;
 }
+.file-search {
+  display: flex;
+  max-width: 420px;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface);
+  color: var(--muted);
+}
+.file-search input {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  padding: 10px 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.plugin-tools-section {
+  margin-top: 36px;
+}
+.plugin-tools-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.plugin-tool-card {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.plugin-tool-card h3,
+.plugin-tool-card p {
+  margin: 0;
+}
+.plugin-tool-card h3 {
+  font-size: 14px;
+}
+.plugin-tool-card p {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.plugin-tool-card .link-button {
+  grid-column: 2;
+  justify-self: start;
+  margin-top: 4px;
+}
+.plugin-tool-icon {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  grid-row: span 2;
+  place-items: center;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent), transparent 84%);
+  color: var(--accent);
+}
 .apps-manager {
   max-width: 980px;
 }
@@ -1096,6 +1179,9 @@ dialog form {
 [data-theme='dark'] .field-label input {
   background: #1d1e27;
   color: #f3f3f8;
+}
+[data-theme='dark'] .file-search {
+  background: #1d1e27;
 }
 [data-theme='dark'] .setting-row select {
   background: #1d1e27;

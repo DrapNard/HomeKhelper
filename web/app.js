@@ -1,13 +1,45 @@
 const navDefaults = [
-  ['home', '⌂', 'Home'],
-  ['files', '▤', 'Files'],
-  ['apps', '▦', 'Apps'],
+  ['home', 'home', 'Home'],
+  ['files', 'folder', 'Files'],
+  ['apps', 'grid', 'Apps'],
 ];
+const icons = {
+  home: '<path d="m3 11 9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  folder: '<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  file: '<path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/>',
+  grid: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>',
+  search: '<circle cx="11" cy="11" r="6"/><path d="m20 20-4-4"/>',
+  moon: '<path d="M20 15.5A8.5 8.5 0 0 1 8.5 4 8.5 8.5 0 1 0 20 15.5z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  settings:
+    '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.1 2.1-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5v.2h-3v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1-2.1-2.1.1-.1A1.7 1.7 0 0 0 7 15a1.7 1.7 0 0 0-1.5-1H5.3v-3h.2A1.7 1.7 0 0 0 7 10a1.7 1.7 0 0 0-.3-1.9l-.1-.1 2.1-2.1.1.1a1.7 1.7 0 0 0 1.9.3 1.7 1.7 0 0 0 1-1.5v-.2h3v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1 2.1 2.1-.1.1A1.7 1.7 0 0 0 19.4 10a1.7 1.7 0 0 0 1.5 1h.2v3h-.2a1.7 1.7 0 0 0-1.5 1z"/>',
+  sliders:
+    '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h10M18 18h2"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  arrowUp: '<path d="m5 12 7-7 7 7M12 5v14"/>',
+  plug: '<path d="M8 3v6M16 3v6M7 9h10v3a5 5 0 0 1-10 0zM12 17v4"/>',
+};
+
+function icon(name, label = '') {
+  const node = document.createElement('span');
+  node.className = 'ui-icon';
+  if (label) node.setAttribute('aria-label', label);
+  else node.setAttribute('aria-hidden', 'true');
+  node.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${icons[name] || icons.grid}</svg>`;
+  return node;
+}
+
+function hydrateStaticIcons() {
+  document.querySelectorAll('[data-icon]').forEach((node) => {
+    node.replaceChildren(icon(node.dataset.icon));
+  });
+}
 let pluginUi = [];
 let serverGroups = [];
 let installedApps = [];
 let commandSelection = 0;
 let fileBrowserPath = '';
+let fileBrowserQuery = '';
 let hostFileBrowserPath = '/';
 let appsUnavailable = false;
 let visiblePluginIds = null;
@@ -112,6 +144,8 @@ function resetWorkspaceForSession() {
   document.querySelector('#page-kicker').textContent = homeKicker();
   document.querySelector('#apps').replaceChildren();
   document.querySelector('#widgets').replaceChildren();
+  document.querySelector('#plugin-tools').replaceChildren();
+  document.querySelector('#plugin-tools-section').hidden = true;
   renderNav();
 }
 function openAccountMenu() {
@@ -130,15 +164,14 @@ function openAccountMenu() {
 function renderNav() {
   const root = document.querySelector('#nav');
   root.innerHTML = '';
-  for (const [id, icon, label] of orderedNavDefaults()) {
+  for (const [id, iconName, label] of orderedNavDefaults()) {
     if (!prefs.nav[id] || !defaultNavIsAvailable(id)) continue;
     const b = document.createElement('button');
     b.className = 'nav-item' + (id === activeView ? ' active' : '');
-    b.innerHTML = `<span>${icon}</span><span>${label}</span>`;
+    b.append(icon(iconName), document.createTextNode(label));
     b.onclick = () => selectView(id, label);
     root.append(b);
   }
-  renderPluginNav();
 }
 function defaultNavIsAvailable(id) {
   if (!visiblePluginIds) return true;
@@ -335,7 +368,7 @@ async function refresh() {
       `${health.platform.os} · ${health.platform.architecture} · ${plugins.length} plugin${plugins.length === 1 ? '' : 's'}`;
     renderApps(apps);
     renderWidgets(health, plugins, performance);
-    renderPluginNav();
+    renderPluginTools();
   } catch (e) {
     document.querySelector('#server-status').textContent = 'Daemon unavailable';
     document.querySelector('#server-meta').textContent = e.message;
@@ -510,9 +543,9 @@ document.querySelector('[data-action="theme"]').onclick = () => {
 function commandEntries() {
   const entries = orderedNavDefaults()
     .filter(([id]) => prefs.nav[id] && defaultNavIsAvailable(id))
-    .map(([id, icon, label]) => ({
+    .map(([id, iconName, label]) => ({
       kind: 'Page',
-      icon,
+      icon: iconName,
       label,
       detail: 'HomeKhelper workspace',
       open: () => selectView(id, label),
@@ -533,7 +566,7 @@ function commandEntries() {
     if (item.type !== 'page') continue;
     entries.push({
       kind: 'Plugin',
-      icon: '◇',
+      icon: 'plug',
       label: item.title,
       detail: plugin,
       open: () => selectPluginPage(plugin, item.title),
@@ -568,16 +601,17 @@ function renderCommandResults() {
     button.className = 'command-result' + (index === commandSelection ? ' selected' : '');
     button.setAttribute('role', 'option');
     button.setAttribute('aria-selected', String(index === commandSelection));
-    const icon = document.createElement('span');
-    icon.className = 'command-icon';
-    icon.textContent = entry.icon;
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'command-icon';
+    if (icons[entry.icon]) iconWrap.append(icon(entry.icon));
+    else iconWrap.textContent = entry.icon;
     const text = document.createElement('span');
     const label = document.createElement('strong');
     label.textContent = entry.label;
     const detail = document.createElement('small');
     detail.textContent = `${entry.kind} · ${entry.detail}`;
     text.append(label, detail);
-    button.append(icon, text);
+    button.append(iconWrap, text);
     button.onclick = () => openCommandEntry(entry);
     button.onmousemove = () => {
       if (commandSelection !== index) {
@@ -1358,6 +1392,7 @@ function errorMessage(reason, fallback) {
   return message.replace(/^\"|\"$/g, '');
 }
 applyTheme();
+hydrateStaticIcons();
 document.querySelector('#page-kicker').textContent = homeKicker();
 renderNav();
 
@@ -1625,21 +1660,36 @@ document.querySelector('#account-close').onclick = () =>
 document.querySelector('#account-logout').onclick = signOut;
 
 function renderPluginNav() {
-  const root = document.querySelector('#nav');
-  for (const [plugin, item] of pluginUi) {
-    if (item.type !== 'page') continue;
-    if (root.querySelector(`[data-plugin="${plugin}"]`)) continue;
-    const b = document.createElement('button');
-    b.className = 'nav-item' + (activeView === `plugin:${plugin}` ? ' active' : '');
-    b.dataset.plugin = plugin;
-    const icon = document.createElement('span');
-    icon.textContent = '▧';
-    const title = document.createElement('span');
+  // Kept as a harmless compatibility shim for older callers. Plugin contributions are cards,
+  // commands, or detachable pages — never permanent sidebar entries.
+  renderPluginTools();
+}
+
+function renderPluginTools() {
+  const section = document.querySelector('#plugin-tools-section');
+  const root = document.querySelector('#plugin-tools');
+  root.replaceChildren();
+  const pages = pluginUi.filter(([, item]) => item.type === 'page');
+  section.hidden = !pages.length;
+  for (const [plugin, item] of pages) {
+    const card = document.createElement('article');
+    card.className = 'plugin-tool-card';
+    const iconWrap = document.createElement('div');
+    iconWrap.className = 'plugin-tool-icon';
+    iconWrap.append(icon('plug'));
+    const details = document.createElement('div');
+    const title = document.createElement('h3');
     title.textContent = item.title;
-    b.append(icon, title);
-    b.title = item.route;
-    b.onclick = () => selectPluginPage(plugin, item.title);
-    root.append(b);
+    const description = document.createElement('p');
+    description.textContent = `Provided by ${plugin}`;
+    details.append(title, description);
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'link-button';
+    open.textContent = 'Open tool';
+    open.onclick = () => selectPluginPage(plugin, item.title);
+    card.append(iconWrap, details, open);
+    root.append(card);
   }
 }
 
@@ -1781,14 +1831,14 @@ async function renderHostFileBrowser(root) {
     row.type = 'button';
     row.className = 'file-row';
     row.disabled = entry.kind !== 'directory';
-    const icon = document.createElement('span');
-    icon.className = 'file-row-icon';
-    icon.textContent = entry.kind === 'directory' ? '▣' : entry.kind === 'symlink' ? '↗' : '≡';
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'file-row-icon';
+    iconWrap.append(icon(entry.kind === 'directory' ? 'folder' : 'file'));
     const label = document.createElement('span');
     label.textContent = entry.name;
     const detail = document.createElement('small');
     detail.textContent = entry.kind === 'directory' ? 'Folder' : entry.kind;
-    row.append(icon, label, detail);
+    row.append(iconWrap, label, detail);
     row.onclick = () => {
       hostFileBrowserPath = entry.path;
       renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
@@ -1995,6 +2045,17 @@ async function renderFileBrowser(root) {
   title.append(eyebrow, h2);
   const actions = document.createElement('div');
   actions.className = 'file-browser-actions';
+  if (fileBrowserPath) {
+    const up = document.createElement('button');
+    up.type = 'button';
+    up.className = 'link-button icon-label-button';
+    up.append(icon('arrowUp'), document.createTextNode('Up'));
+    up.onclick = () => {
+      fileBrowserPath = fileBrowserPath.split('/').slice(0, -1).join('/');
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    };
+    actions.append(up);
+  }
   const folder = document.createElement('button');
   folder.type = 'button';
   folder.className = 'link-button';
@@ -2008,32 +2069,50 @@ async function renderFileBrowser(root) {
   actions.append(folder, file);
   heading.append(title, actions);
   shell.append(heading, fileBreadcrumb(root, fileBrowserPath));
+  const search = document.createElement('label');
+  search.className = 'file-search';
+  search.append(icon('search'));
+  const searchInput = document.createElement('input');
+  searchInput.type = 'search';
+  searchInput.placeholder = 'Filter this folder';
+  searchInput.value = fileBrowserQuery;
+  searchInput.setAttribute('aria-label', 'Filter files in this folder');
+  searchInput.oninput = () => {
+    fileBrowserQuery = searchInput.value;
+    renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+  };
+  search.append(searchInput);
+  shell.append(search);
   const list = document.createElement('section');
   list.className = 'file-list';
   const entries = await fileOperation('list', { path: fileBrowserPath });
-  entries.sort((left, right) => {
+  const query = fileBrowserQuery.trim().toLocaleLowerCase();
+  const filteredEntries = query
+    ? entries.filter((entry) => entry.name.toLocaleLowerCase().includes(query))
+    : entries;
+  filteredEntries.sort((left, right) => {
     if (left.directory !== right.directory) return left.directory ? -1 : 1;
     return left.name.localeCompare(right.name);
   });
-  if (!entries.length) {
+  if (!filteredEntries.length) {
     const empty = document.createElement('p');
     empty.className = 'file-empty';
-    empty.textContent = 'This folder is empty.';
+    empty.textContent = query ? 'No files match this filter.' : 'This folder is empty.';
     list.append(empty);
   }
-  for (const entry of entries) {
+  for (const entry of filteredEntries) {
     const path = filePath(fileBrowserPath, entry.name);
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'file-row';
-    const icon = document.createElement('span');
-    icon.className = 'file-row-icon';
-    icon.textContent = entry.directory ? '▣' : '≡';
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'file-row-icon';
+    iconWrap.append(icon(entry.directory ? 'folder' : 'file'));
     const label = document.createElement('span');
     label.textContent = entry.name;
     const detail = document.createElement('small');
     detail.textContent = entry.directory ? 'Folder' : `${entry.bytes} bytes`;
-    row.append(icon, label, detail);
+    row.append(iconWrap, label, detail);
     row.onclick = () => {
       if (entry.directory) {
         fileBrowserPath = path;

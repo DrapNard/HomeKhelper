@@ -17,14 +17,14 @@
         </div>
         <nav id="nav"></nav>
         <button id="mobile-more" class="nav-item mobile-more" type="button">
-          <span>•••</span><span>More</span>
+          <span data-icon="more"></span><span>More</span>
         </button>
         <div class="sidebar-foot">
           <button class="nav-item" data-action="customize">
-            <span>✦</span><span>Customize</span>
+            <span data-icon="sliders"></span><span>Customize</span>
           </button>
           <button class="nav-item" data-action="settings">
-            <span>⚙</span><span>Server settings</span>
+            <span data-icon="settings"></span><span>Server settings</span>
           </button>
         </div>
       </aside>
@@ -40,10 +40,10 @@
               data-action="search"
               title="Search apps and pages"
             >
-              Search
+              <span data-icon="search"></span><span>Search</span>
             </button>
             <button class="icon-button theme-button" data-action="theme" title="Toggle dark theme">
-              Dark
+              <span data-icon="moon"></span><span>Dark</span>
             </button>
             <button id="logout" class="avatar" title="Sign out" aria-label="Sign out">D</button>
           </div>
@@ -72,6 +72,13 @@
             <div class="loading-card widget-loading"><span></span><span></span></div>
             <div class="loading-card widget-loading"><span></span><span></span></div>
             <div class="loading-card widget-loading"><span></span><span></span></div>
+          </section>
+          <section id="plugin-tools-section" class="plugin-tools-section" hidden>
+            <div class="section-title">
+              <h2>Tools & integrations</h2>
+              <span class="hint">Available through your access policy</span>
+            </div>
+            <div id="plugin-tools" class="plugin-tools-grid"></div>
           </section>
         </div>
         <section id="plugin-page" hidden></section>
