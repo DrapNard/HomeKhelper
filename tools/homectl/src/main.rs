@@ -110,6 +110,32 @@ enum AppCommand {
         #[arg(long)]
         icon: Option<String>,
     },
+    /// Manage named application stacks and their isolated Docker or Podman network.
+    Stack {
+        #[command(subcommand)]
+        command: StackCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum StackCommand {
+    Create {
+        #[arg(value_enum)]
+        runtime: AppRuntime,
+        id: String,
+        name: String,
+        network: String,
+        /// Comma-separated application identifiers already managed by HomeKhelper.
+        #[arg(long, value_delimiter = ',', required = true)]
+        apps: Vec<String>,
+    },
+    List,
+    Remove {
+        #[arg(value_enum)]
+        runtime: AppRuntime,
+        id: String,
+        network: String,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -379,6 +405,117 @@ async fn main() -> Result<()> {
                     return Err(error.into());
                 }
             }
+        }
+        Command::App {
+            command:
+                AppCommand::Stack {
+                    command:
+                        StackCommand::Create {
+                            runtime,
+                            id,
+                            name,
+                            network,
+                            apps,
+                        },
+                },
+        } => {
+            let plugin_id = runtime.plugin_id();
+            let encoded_plugin =
+                url::form_urlencoded::byte_serialize(plugin_id.as_bytes()).collect::<String>();
+            client
+                .post(format!(
+                    "{}/api/v1/plugins/{encoded_plugin}/operations/ensure_network",
+                    cli.server
+                ))
+                .json(&serde_json::json!({"id": network}))
+                .send()
+                .await?
+                .error_for_status()?;
+            let runtime_name = match runtime {
+                AppRuntime::Docker => "docker",
+                AppRuntime::Podman => "podman",
+            };
+            let stack = serde_json::json!({
+                "manifest_version": 1,
+                "id": id,
+                "name": name,
+                "runtime": runtime_name,
+                "app_ids": apps,
+                "network": network,
+                "enabled": true,
+            });
+            let response = client
+                .post(format!(
+                    "{}/api/v1/plugins/apps.core/operations/upsert_stack",
+                    cli.server
+                ))
+                .json(&stack)
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                let _ = client
+                    .post(format!(
+                        "{}/api/v1/plugins/{encoded_plugin}/operations/remove_network",
+                        cli.server
+                    ))
+                    .json(&serde_json::json!({"id": stack["network"]}))
+                    .send()
+                    .await;
+                anyhow::bail!("stack metadata was rejected: {}", response.status());
+            }
+            println!("{}", serde_json::to_string_pretty(&stack)?);
+        }
+        Command::App {
+            command: AppCommand::Stack {
+                command: StackCommand::List,
+            },
+        } => {
+            let value: serde_json::Value = client
+                .post(format!(
+                    "{}/api/v1/plugins/apps.core/operations/list_stacks",
+                    cli.server
+                ))
+                .json(&serde_json::json!({}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Command::App {
+            command:
+                AppCommand::Stack {
+                    command:
+                        StackCommand::Remove {
+                            runtime,
+                            id,
+                            network,
+                        },
+                },
+        } => {
+            let plugin_id = runtime.plugin_id();
+            let encoded_plugin =
+                url::form_urlencoded::byte_serialize(plugin_id.as_bytes()).collect::<String>();
+            client
+                .post(format!(
+                    "{}/api/v1/plugins/apps.core/operations/remove_stack",
+                    cli.server
+                ))
+                .json(&serde_json::json!({"id": id}))
+                .send()
+                .await?
+                .error_for_status()?;
+            client
+                .post(format!(
+                    "{}/api/v1/plugins/{encoded_plugin}/operations/remove_network",
+                    cli.server
+                ))
+                .json(&serde_json::json!({"id": network}))
+                .send()
+                .await?
+                .error_for_status()?;
+            println!("stack and isolated network removed");
         }
         Command::Recovery {
             command:
