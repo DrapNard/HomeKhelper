@@ -49,6 +49,9 @@ pub struct Config {
     pub apple_container_runtime: bool,
     /// Optional privileged host-filesystem provider. It remains absent unless explicitly enabled.
     pub host_files_runtime: bool,
+    /// Optional OpenVSCode sidecar. It remains absent until explicitly enabled and requires a
+    /// container runtime plus the restricted privileged-helper socket.
+    pub openvscode_runtime: bool,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
     /// web UI until a real identity source is configured by an administrator.
     pub tailnet_policy: bool,
@@ -105,6 +108,7 @@ impl Default for Config {
             macos_virtualization_runtime: false,
             apple_container_runtime: false,
             host_files_runtime: false,
+            openvscode_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
@@ -190,6 +194,9 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_HOST_FILES_RUNTIME") {
             config.host_files_runtime = parse_bool("HOMEKHELPER_HOST_FILES_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_OPENVSCODE_RUNTIME") {
+            config.openvscode_runtime = parse_bool("HOMEKHELPER_OPENVSCODE_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_TAILNET_POLICY") {
             config.tailnet_policy = parse_bool("HOMEKHELPER_TAILNET_POLICY", &enabled)?;
@@ -356,6 +363,13 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.host_files_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_HOST_FILES_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
+    if config.openvscode_runtime
+        && (!config.docker_runtime && !config.podman_runtime || config.privileged_socket.is_none())
+    {
+        bail!(
+            "HOMEKHELPER_OPENVSCODE_RUNTIME requires Docker or Podman and HOMEKHELPER_PRIVILEGED_SOCKET"
+        )
+    }
     if config.apple_container_runtime && !cfg!(target_os = "macos") {
         bail!("HOMEKHELPER_APPLE_CONTAINER_RUNTIME is supported only on macOS")
     }
@@ -452,6 +466,7 @@ mod tests {
             macos_virtualization_runtime: false,
             apple_container_runtime: false,
             host_files_runtime: false,
+            openvscode_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
@@ -488,6 +503,7 @@ mod tests {
             macos_virtualization_runtime: false,
             apple_container_runtime: false,
             host_files_runtime: false,
+            openvscode_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
@@ -495,6 +511,18 @@ mod tests {
         };
         assert!(validate_security(&config).is_err());
         config.external_tls = true;
+        assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn openvscode_requires_an_explicit_container_runtime_and_helper() {
+        let mut config = Config {
+            openvscode_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.docker_runtime = true;
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
         assert!(validate_security(&config).is_ok());
     }
 
