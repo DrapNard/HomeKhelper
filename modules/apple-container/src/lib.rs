@@ -130,9 +130,34 @@ impl Plugin for AppleContainerPlugin {
                 input_example: serde_json::json!({"id": "web"}),
             },
             PluginOperation {
+                id: "create".into(),
+                title: "Create container".into(),
+                description: "Create an Apple Container workload from an immutable OCI image."
+                    .into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"web","image":"registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            },
+            PluginOperation {
                 id: "stop".into(),
                 title: "Stop container".into(),
                 description: "Stop one Apple Container workload.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id": "web"}),
+            },
+            PluginOperation {
+                id: "restart".into(),
+                title: "Restart container".into(),
+                description: "Stop then start one Apple Container workload.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id": "web"}),
+            },
+            PluginOperation {
+                id: "remove".into(),
+                title: "Remove container".into(),
+                description: "Delete one Apple Container workload.".into(),
                 kind: OperationKind::Command,
                 capability: "containers.manage".into(),
                 input_example: serde_json::json!({"id": "web"}),
@@ -143,7 +168,9 @@ impl Plugin for AppleContainerPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:containers.apple".into()),
-            "start" | "stop" => Ok(format!("container:{}", container_id(input)?)),
+            "create" | "start" | "stop" | "restart" | "remove" => {
+                Ok(format!("container:{}", container_id(input)?))
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -151,6 +178,19 @@ impl Plugin for AppleContainerPlugin {
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         let home = validated_home_directory()?;
         match operation {
+            "create" => {
+                let image = input
+                    .get("image")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|image| valid_immutable_image(image))
+                    .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
+                run(
+                    &self.executable,
+                    &home,
+                    &["create", "--name", container_id(&input)?, image],
+                )
+                .await
+            }
             "list" => {
                 run(
                     &self.executable,
@@ -168,9 +208,29 @@ impl Plugin for AppleContainerPlugin {
                 )
                 .await
             }
+            "restart" => {
+                let id = container_id(&input)?;
+                run(&self.executable, &home, &["stop", id]).await?;
+                run(&self.executable, &home, &["start", id]).await
+            }
+            "remove" => run(&self.executable, &home, &["delete", container_id(&input)?]).await,
             _ => bail!("unknown operation {operation}"),
         }
     }
+}
+
+fn valid_immutable_image(value: &str) -> bool {
+    let Some((repository, digest)) = value.split_once("@sha256:") else {
+        return false;
+    };
+    !repository.is_empty()
+        && repository.len() <= 512
+        && !repository.contains("..")
+        && repository.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':')
+        })
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 impl AppleContainerPlugin {
@@ -242,6 +302,18 @@ mod tests {
             OsString::from("/Users/homekhelper")
         );
         assert!(validate_home_path(OsString::from("relative-home")).is_err());
+    }
+
+    #[test]
+    fn create_requires_an_immutable_oci_image() {
+        assert!(valid_immutable_image(&format!(
+            "registry.example/web@sha256:{}",
+            "a".repeat(64)
+        )));
+        assert!(!valid_immutable_image("alpine:latest"));
+        assert!(!valid_immutable_image(
+            "../bad@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
     }
 
     #[tokio::test]
