@@ -74,6 +74,8 @@ prefs.widgetVisibility ??= Object.fromEntries(prefs.widgetOrder.map((id) => [id,
 prefs.theme ??= 'light';
 prefs.accent ??= 'violet';
 prefs.sidebarCollapsed ??= false;
+prefs.colors ??= {};
+prefs.wallpaper ??= '';
 let activeView = 'home';
 let workspaceTabs = [{ id: 'home', route: 'home', label: 'Home', closable: false }];
 
@@ -178,6 +180,16 @@ async function persistPreferences() {
 function applyTheme() {
   document.documentElement.dataset.theme = prefs.theme;
   document.documentElement.dataset.accent = prefs.accent;
+  if (prefs.colors.accent)
+    document.documentElement.style.setProperty('--accent', prefs.colors.accent);
+  if (prefs.colors.surface)
+    document.documentElement.style.setProperty('--surface', prefs.colors.surface);
+  document.body.style.backgroundColor = prefs.colors.background || '';
+  document.body.style.backgroundImage = prefs.wallpaper
+    ? `linear-gradient(rgba(20, 21, 31, 0.72), rgba(20, 21, 31, 0.78)), url("${prefs.wallpaper}")`
+    : '';
+  document.body.style.backgroundSize = prefs.wallpaper ? 'cover' : '';
+  document.body.style.backgroundAttachment = prefs.wallpaper ? 'fixed' : '';
   document.querySelector('[data-action="theme"] span:last-child').textContent =
     prefs.theme === 'dark' ? 'Light' : 'Dark';
 }
@@ -389,6 +401,59 @@ function renderSettings() {
   };
   accentRow.append(accentLabel, accent);
   root.append(accentRow);
+  const colors = [
+    ['accent', 'Accent color', prefs.colors.accent || '#6e6be8'],
+    ['surface', 'Surface color', prefs.colors.surface || '#1d1f2a'],
+    ['background', 'Background color', prefs.colors.background || '#15161e'],
+  ];
+  for (const [key, label, value] of colors) {
+    const row = document.createElement('label');
+    row.className = 'setting-row';
+    const text = document.createElement('span');
+    text.textContent = label;
+    const input = document.createElement('input');
+    input.type = 'color';
+    input.value = value;
+    input.oninput = () => {
+      prefs.colors[key] = input.value;
+      save();
+      applyTheme();
+    };
+    row.append(text, input);
+    root.append(row);
+  }
+  const wallpaperRow = document.createElement('label');
+  wallpaperRow.className = 'setting-row';
+  wallpaperRow.append(document.createTextNode('Wallpaper'));
+  const wallpaper = document.createElement('input');
+  wallpaper.type = 'file';
+  wallpaper.accept = 'image/png,image/jpeg,image/webp';
+  wallpaper.onchange = () => {
+    const image = wallpaper.files?.[0];
+    if (!image) return;
+    if (image.size > 1024 * 1024) {
+      toast('Wallpaper must be 1 MiB or smaller.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      prefs.wallpaper = String(reader.result);
+      save();
+      applyTheme();
+    };
+    reader.readAsDataURL(image);
+  };
+  const clearWallpaper = document.createElement('button');
+  clearWallpaper.type = 'button';
+  clearWallpaper.className = 'link-button';
+  clearWallpaper.textContent = 'Clear';
+  clearWallpaper.onclick = () => {
+    prefs.wallpaper = '';
+    save();
+    applyTheme();
+  };
+  wallpaperRow.append(wallpaper, clearWallpaper);
+  root.append(wallpaperRow);
 }
 async function json(url, options = {}) {
   const headers = new Headers(options.headers || {});
