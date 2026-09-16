@@ -3233,6 +3233,12 @@ async function renderAppsManager(root) {
     headers: { 'content-type': 'application/json' },
     body: '{}',
   });
+  let stacks = [];
+  try {
+    stacks = await pluginOperation('apps.core', 'list_stacks', {});
+  } catch (error) {
+    if (error.status !== 403) throw error;
+  }
   const grid = document.createElement('section');
   grid.className = 'apps-manager-grid';
   if (!apps.length) {
@@ -3316,6 +3322,29 @@ async function renderAppsManager(root) {
     grid.append(card);
   }
   shell.append(grid);
+  if (stacks.length) {
+    const stackHeading = document.createElement('div');
+    stackHeading.className = 'section-title';
+    const stackTitle = document.createElement('h2');
+    stackTitle.textContent = 'Stacks';
+    const stackHint = document.createElement('span');
+    stackHint.className = 'hint';
+    stackHint.textContent = 'Runtime and network boundaries';
+    stackHeading.append(stackTitle, stackHint);
+    const stackGrid = document.createElement('section');
+    stackGrid.className = 'apps-manager-grid';
+    for (const stack of stacks) {
+      const card = document.createElement('article');
+      card.className = 'app-manager-card' + (stack.enabled ? '' : ' disabled');
+      const name = document.createElement('strong');
+      name.textContent = stack.name;
+      const metadata = document.createElement('span');
+      metadata.textContent = `${stack.runtime.replaceAll('_', ' ')} · ${stack.network} · ${stack.app_ids.length} app${stack.app_ids.length === 1 ? '' : 's'}`;
+      card.append(name, metadata);
+      stackGrid.append(card);
+    }
+    shell.append(stackHeading, stackGrid);
+  }
   root.append(shell);
 }
 
