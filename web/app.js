@@ -17,6 +17,14 @@ const icons = {
     '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h10M18 18h2"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   arrowUp: '<path d="m5 12 7-7 7 7M12 5v14"/>',
+  upload: '<path d="m12 16V3M7 8l5-5 5 5M5 21h14a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2"/>',
+  download: '<path d="M12 3v13M7 11l5 5 5-5M5 21h14a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2"/>',
+  image:
+    '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m21 15-5-5L5 20"/>',
+  code: '<path d="m8 9-3 3 3 3M16 9l3 3-3 3M14 5l-4 14"/>',
+  archive: '<path d="M4 4h16v4H4zM6 8h12v12H6zM10 12h4"/>',
+  document: '<path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM14 3v5h5M8 13h8M8 17h6"/>',
+  panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
   plug: '<path d="M8 3v6M16 3v6M7 9h10v3a5 5 0 0 1-10 0zM12 17v4"/>',
 };
 
@@ -41,6 +49,8 @@ let installedApps = [];
 let commandSelection = 0;
 let fileBrowserPath = '';
 let fileBrowserQuery = '';
+let fileBrowserView = 'list';
+let fileFavorites = JSON.parse(localStorage.getItem('homekhelper.file-favorites') || '[]');
 let hostFileBrowserPath = '/';
 let appsUnavailable = false;
 let visiblePluginIds = null;
@@ -60,6 +70,7 @@ prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesy
 prefs.widgetVisibility ??= Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
 prefs.theme ??= 'light';
 prefs.accent ??= 'violet';
+prefs.sidebarCollapsed ??= false;
 let activeView = 'home';
 function homeKicker() {
   const now = new Date();
@@ -115,6 +126,11 @@ function applyTheme() {
   document.documentElement.dataset.accent = prefs.accent;
   document.querySelector('[data-action="theme"]').textContent =
     prefs.theme === 'dark' ? 'Light' : 'Dark';
+}
+function applySidebarState() {
+  document.body.classList.toggle('sidebar-collapsed', prefs.sidebarCollapsed);
+  const button = document.querySelector('#sidebar-collapse');
+  if (button) button.title = prefs.sidebarCollapsed ? 'Expand navigation' : 'Collapse navigation';
 }
 function setCurrentSubject(subject) {
   currentSubject = subject;
@@ -1566,7 +1582,13 @@ function errorMessage(reason, fallback) {
   return message.replace(/^\"|\"$/g, '');
 }
 applyTheme();
+applySidebarState();
 hydrateStaticIcons();
+document.querySelector('#sidebar-collapse').onclick = () => {
+  prefs.sidebarCollapsed = !prefs.sidebarCollapsed;
+  applySidebarState();
+  save();
+};
 document.querySelector('#page-kicker').textContent = homeKicker();
 renderNav();
 
@@ -1969,6 +1991,73 @@ async function fileOperation(operation, input) {
   });
 }
 
+function fileIconName(entry) {
+  if (entry.directory) return 'folder';
+  const extension = entry.name.split('.').pop()?.toLocaleLowerCase();
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'].includes(extension)) return 'image';
+  if (['zip', 'gz', 'xz', 'tar', '7z'].includes(extension)) return 'archive';
+  if (
+    ['rs', 'js', 'ts', 'json', 'toml', 'yaml', 'yml', 'html', 'css', 'py', 'sh'].includes(extension)
+  )
+    return 'code';
+  if (['txt', 'md', 'pdf', 'doc', 'docx'].includes(extension)) return 'document';
+  return 'file';
+}
+
+function displayBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes || 0} B`;
+  const units = ['KiB', 'MiB', 'GiB'];
+  let value = bytes;
+  let unit = -1;
+  do {
+    value /= 1024;
+    unit += 1;
+  } while (value >= 1024 && unit < units.length - 1);
+  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`;
+}
+
+function downloadManagedFile(path, name) {
+  return fileOperation('read_binary', { path }).then((result) => {
+    const binary = atob(result.base64);
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes]));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    URL.revokeObjectURL(url);
+    toast(`Downloading ${name}`);
+  });
+}
+
+function uploadManagedFiles(root, files) {
+  const selected = [...files];
+  if (!selected.length) return;
+  const oversized = selected.find((file) => file.size > 12 * 1024 * 1024);
+  if (oversized) {
+    toast(`${oversized.name} exceeds the current 12 MiB upload limit.`);
+    return;
+  }
+  const upload = async () => {
+    for (let index = 0; index < selected.length; index += 1) {
+      const file = selected[index];
+      const relative = file.webkitRelativePath || file.name;
+      const path = filePath(fileBrowserPath, relative);
+      const encoded = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(reader.error || new Error('Could not read upload.'));
+        reader.onload = () => resolve(String(reader.result).split(',')[1]);
+        reader.readAsDataURL(file);
+      });
+      await fileOperation('write_binary', { path, base64: encoded });
+      toast(`Uploading ${index + 1}/${selected.length}: ${relative}`);
+    }
+    toast(`${selected.length} file${selected.length === 1 ? '' : 's'} uploaded`);
+    await renderFileBrowser(root);
+  };
+  upload().catch((error) => toast(errorMessage(error, 'Upload failed.')));
+}
+
 async function hostFileOperation(operation, input) {
   const elevation = sessionStorage.getItem(hostAccessTokenKey);
   if (!hostFilesystemElevationActive() || !elevation) {
@@ -2332,6 +2421,24 @@ function openFileContextMenu(event, root, entry, path) {
     }
   });
   action('Rename', () => openFileRenameDialog(root, path, entry.name));
+  if (!entry.directory) {
+    action('Download', () =>
+      downloadManagedFile(path, entry.name).catch((error) =>
+        toast(errorMessage(error, 'Could not download this file.')),
+      ),
+    );
+  }
+  if (entry.directory) {
+    const favorite = fileFavorites.includes(path);
+    action(favorite ? 'Remove from favorites' : 'Add to favorites', () => {
+      fileFavorites = favorite
+        ? fileFavorites.filter((candidate) => candidate !== path)
+        : [...fileFavorites, path];
+      localStorage.setItem('homekhelper.file-favorites', JSON.stringify(fileFavorites));
+      toast(favorite ? 'Removed from favorites' : 'Added to favorites');
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    });
+  }
   action('Copy managed path', async () => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
@@ -2378,7 +2485,7 @@ async function openFileProperties(path, entry) {
   const scopedResource = entry.directory ? `${resource}/*` : resource;
   title.textContent = entry.name;
   document.querySelector('#file-properties-path').textContent =
-    `${entry.directory ? 'Folder' : 'File'} · /${path}`;
+    `${entry.directory ? 'Folder' : 'File'} · /${path} · ${entry.directory ? '—' : displayBytes(entry.bytes)} · ${entry.modified_unix ? new Date(entry.modified_unix * 1000).toLocaleString() : 'modified date unavailable'}${entry.readonly ? ' · read-only' : ''}`;
   const root = document.querySelector('#file-properties-rules');
   root.textContent = 'Loading applicable access rules…';
   dialog.showModal();
@@ -2444,8 +2551,9 @@ document.addEventListener('keydown', (event) => {
 });
 
 async function renderFileEditor(root, path, name) {
-  const editor = root.querySelector('#file-editor');
+  const editor = document.querySelector('#file-editor-dialog');
   editor.replaceChildren();
+  editor.showModal();
   const heading = document.createElement('div');
   heading.className = 'section-title';
   const title = document.createElement('h2');
@@ -2454,7 +2562,7 @@ async function renderFileEditor(root, path, name) {
   close.type = 'button';
   close.className = 'link-button';
   close.textContent = 'Close editor';
-  close.onclick = () => editor.replaceChildren();
+  close.onclick = () => editor.close();
   const content = document.createElement('textarea');
   content.className = 'file-editor-content';
   content.spellcheck = false;
@@ -2578,7 +2686,29 @@ async function renderFileBrowser(root) {
   file.className = 'soft-button';
   file.textContent = '+ Text file';
   file.onclick = () => actions.after(fileCreationForm(root, 'file'));
-  actions.append(folder, file);
+  const upload = document.createElement('button');
+  upload.type = 'button';
+  upload.className = 'link-button icon-label-button';
+  upload.append(icon('upload'), document.createTextNode('Upload'));
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.multiple = true;
+  picker.hidden = true;
+  picker.onchange = () => uploadManagedFiles(root, picker.files);
+  upload.onclick = () => picker.click();
+  const folderUpload = document.createElement('button');
+  folderUpload.type = 'button';
+  folderUpload.className = 'link-button';
+  folderUpload.textContent = 'Upload folder';
+  const folderPicker = document.createElement('input');
+  folderPicker.type = 'file';
+  folderPicker.multiple = true;
+  folderPicker.hidden = true;
+  folderPicker.setAttribute('webkitdirectory', '');
+  folderPicker.setAttribute('directory', '');
+  folderPicker.onchange = () => uploadManagedFiles(root, folderPicker.files);
+  folderUpload.onclick = () => folderPicker.click();
+  actions.append(folder, file, upload, folderUpload, picker, folderPicker);
   if (pluginUi.some(([pluginId]) => pluginId === 'files.host')) {
     const systemFiles = document.createElement('button');
     systemFiles.type = 'button';
@@ -2603,9 +2733,28 @@ async function renderFileBrowser(root) {
     renderFileBrowser(root).catch((error) => renderPluginError(root, error));
   };
   search.append(searchInput);
-  shell.append(search);
+  const viewControls = document.createElement('div');
+  viewControls.className = 'file-view-controls';
+  for (const [view, label] of [
+    ['list', 'List'],
+    ['grid', 'Grid'],
+    ['compact', 'Compact'],
+  ]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `link-button${fileBrowserView === view ? ' active' : ''}`;
+    button.textContent = label;
+    button.onclick = () => {
+      fileBrowserView = view;
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    };
+    viewControls.append(button);
+  }
+  shell.append(search, viewControls);
+  const workspace = document.createElement('div');
+  workspace.className = 'file-workspace';
   const list = document.createElement('section');
-  list.className = 'file-list';
+  list.className = `file-list file-view-${fileBrowserView}`;
   const entries = await fileOperation('list', { path: fileBrowserPath });
   const query = fileBrowserQuery.trim().toLocaleLowerCase();
   const filteredEntries = query
@@ -2628,14 +2777,14 @@ async function renderFileBrowser(root) {
     row.className = 'file-row';
     const iconWrap = document.createElement('span');
     iconWrap.className = 'file-row-icon';
-    iconWrap.append(icon(entry.directory ? 'folder' : 'file'));
+    iconWrap.append(icon(fileIconName(entry)));
     const label = document.createElement('span');
     label.textContent = entry.name;
     const detail = document.createElement('small');
     const openers = entry.directory ? [] : managedFileOpeners(entry.name);
     detail.textContent = entry.directory
       ? 'Folder'
-      : `${entry.bytes} bytes${openers.length ? ` · ${openers[0][1].title} available` : ''}`;
+      : `${displayBytes(entry.bytes)} · ${entry.modified_unix ? new Date(entry.modified_unix * 1000).toLocaleDateString() : 'Unknown date'}${openers.length ? ` · ${openers[0][1].title} available` : ''}`;
     if (openers.length) detail.classList.add('file-opener-available');
     row.append(iconWrap, label, detail);
     row.onclick = () => {
@@ -2680,10 +2829,38 @@ async function renderFileBrowser(root) {
     };
     list.append(row);
   }
-  const editor = document.createElement('section');
-  editor.id = 'file-editor';
-  editor.className = 'file-editor';
-  shell.append(list, editor);
+  const places = document.createElement('aside');
+  places.className = 'file-places';
+  const placesTitle = document.createElement('strong');
+  placesTitle.textContent = 'Places';
+  places.append(placesTitle);
+  const place = (label, destination, iconName = 'folder') => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'file-place';
+    button.append(icon(iconName), document.createTextNode(label));
+    button.onclick = () => {
+      fileBrowserPath = destination;
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    };
+    places.append(button);
+  };
+  place('Managed data', '', 'folder');
+  for (const favorite of fileFavorites) place(favorite, favorite, 'folder');
+  if (pluginUi.some(([pluginId]) => pluginId === 'files.host')) {
+    const system = document.createElement('button');
+    system.type = 'button';
+    system.className = 'file-place';
+    system.append(icon('document'), document.createTextNode('System files'));
+    system.onclick = () => selectPluginPage('files.host', 'System files');
+    places.append(system);
+  }
+  const note = document.createElement('small');
+  note.textContent =
+    'Storage volumes and container data appear here only when their provider exposes an ACL-controlled file root.';
+  places.append(note);
+  workspace.append(list, places);
+  shell.append(workspace);
   root.append(shell);
 }
 

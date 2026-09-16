@@ -1,12 +1,16 @@
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use std::{
     fs,
     path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
 };
+
+const MAX_BINARY_TRANSFER_BYTES: usize = 12 * 1024 * 1024;
 
 pub struct FilesPlugin {
     root: PathBuf,
@@ -118,12 +122,28 @@ impl Plugin for FilesPlugin {
                 input_example: serde_json::json!({"path":"notes/hello.txt"}),
             },
             PluginOperation {
+                id: "read_binary".into(),
+                title: "Download file".into(),
+                description: "Read a bounded binary file for a browser download.".into(),
+                kind: OperationKind::Query,
+                capability: "files.read".into(),
+                input_example: serde_json::json!({"path":"photos/image.jpg"}),
+            },
+            PluginOperation {
                 id: "write_text".into(),
                 title: "Write text".into(),
                 description: "Write a UTF-8 text file.".into(),
                 kind: OperationKind::Command,
                 capability: "files.write".into(),
                 input_example: serde_json::json!({"path":"notes/hello.txt","content":"Hello from HomeKhelper!"}),
+            },
+            PluginOperation {
+                id: "write_binary".into(),
+                title: "Upload file".into(),
+                description: "Write a bounded base64-encoded binary file.".into(),
+                kind: OperationKind::Command,
+                capability: "files.write".into(),
+                input_example: serde_json::json!({"path":"uploads/photo.jpg","base64":"..."}),
             },
             PluginOperation {
                 id: "mkdir".into(),
@@ -175,12 +195,30 @@ impl Plugin for FilesPlugin {
                 for e in fs::read_dir(p)? {
                     let e = e?;
                     let m = e.metadata()?;
-                    out.push(serde_json::json!({"name":e.file_name().to_string_lossy(),"directory":m.is_dir(),"bytes":m.len()}));
+                    let modified_unix = m
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |duration| duration.as_secs());
+                    out.push(serde_json::json!({
+                        "name": e.file_name().to_string_lossy(),
+                        "directory": m.is_dir(),
+                        "bytes": m.len(),
+                        "modified_unix": modified_unix,
+                        "readonly": m.permissions().readonly(),
+                    }));
                 }
                 Ok(serde_json::Value::Array(out))
             }
             "read_text" => {
                 Ok(serde_json::json!({"content":fs::read_to_string(self.path(rel,false)?)?}))
+            }
+            "read_binary" => {
+                let bytes = fs::read(self.path(rel, false)?)?;
+                if bytes.len() > MAX_BINARY_TRANSFER_BYTES {
+                    return Err(anyhow!("file exceeds the 12 MiB browser transfer limit"));
+                }
+                Ok(serde_json::json!({"base64": STANDARD.encode(bytes)}))
             }
             "write_text" => {
                 let p = self.path(rel, true)?;
@@ -190,6 +228,21 @@ impl Plugin for FilesPlugin {
                     .ok_or_else(|| anyhow!("content required"))?;
                 fs::write(&p, content)?;
                 Ok(serde_json::json!({"written":rel,"bytes":content.len()}))
+            }
+            "write_binary" => {
+                let encoded = input
+                    .get("base64")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow!("base64 required"))?;
+                let bytes = STANDARD
+                    .decode(encoded)
+                    .map_err(|_| anyhow!("invalid base64 upload"))?;
+                if bytes.len() > MAX_BINARY_TRANSFER_BYTES {
+                    return Err(anyhow!("upload exceeds the 12 MiB browser transfer limit"));
+                }
+                let path = self.path(rel, true)?;
+                fs::write(path, &bytes)?;
+                Ok(serde_json::json!({"written":rel,"bytes":bytes.len()}))
             }
             "mkdir" => {
                 fs::create_dir_all(self.path(rel, true)?)?;
@@ -281,6 +334,38 @@ mod tests {
             .await
             .unwrap();
         assert!(!root.join("notes/hello.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn binary_transfer_is_bounded_and_stays_under_managed_root() {
+        let (plugin, root) = plugin();
+        plugin
+            .invoke(
+                "write_binary",
+                serde_json::json!({"path":"uploads/data.bin", "base64":"AAEC/w=="}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plugin
+                .invoke(
+                    "read_binary",
+                    serde_json::json!({"path":"uploads/data.bin"})
+                )
+                .await
+                .unwrap()["base64"],
+            "AAEC/w=="
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "write_binary",
+                    serde_json::json!({"path":"../outside.bin", "base64":"AA=="}),
+                )
+                .await
+                .is_err()
+        );
         let _ = fs::remove_dir_all(root);
     }
 

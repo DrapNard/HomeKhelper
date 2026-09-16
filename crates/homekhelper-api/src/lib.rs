@@ -110,7 +110,9 @@ const LOGIN_THROTTLE_DELAY: Duration = Duration::from_secs(30);
 const MAX_LOGIN_THROTTLE_ENTRIES: usize = 1024;
 /// JSON APIs are intentionally small. Larger transfer protocols belong in dedicated,
 /// capability-scoped plugin endpoints rather than the always-on control-plane router.
-const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+/// Browser binary uploads are base64-encoded through the generic, ACL-aware plugin operation
+/// boundary. Keep this finite: 12 MiB payload + encoding and JSON framing fit below 17 MiB.
+const MAX_REQUEST_BODY_BYTES: usize = 17 * 1024 * 1024;
 const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
 // This header is stripped and rebuilt by `trusted_request_context` for every routed request. It
 // is never accepted from the network as evidence of client identity.
