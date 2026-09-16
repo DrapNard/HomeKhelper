@@ -1624,6 +1624,7 @@ function selectView(id, label, tabId = id) {
   document.querySelector('#page-title').textContent = label;
   document.querySelector('#page-kicker').textContent =
     id === 'home' ? homeKicker() : `Workspace · ${label}`;
+  document.querySelector('#main-content').classList.toggle('file-mode', id === 'files');
   renderNav();
   const dashboard = document.querySelector('#dashboard-content');
   const page = document.querySelector('#plugin-page');
@@ -2012,6 +2013,7 @@ async function selectPluginPage(pluginId, title, tabId = `plugin:${pluginId}`) {
   openWorkspaceTab(tabId, `plugin:${pluginId}`, title);
   document.querySelector('#page-title').textContent = title;
   document.querySelector('#page-kicker').textContent = 'Installed plugin';
+  document.querySelector('#main-content').classList.remove('file-mode');
   document.querySelector('#dashboard-content').hidden = true;
   const page = document.querySelector('#plugin-page');
   page.classList.remove('file-workspace-page');
@@ -2205,6 +2207,34 @@ function hostFileBreadcrumb(root, path) {
     };
     nav.append(separator, crumb);
   }
+  const edit = document.createElement('button');
+  edit.type = 'button';
+  edit.className = 'file-path-edit';
+  edit.textContent = 'Edit path';
+  edit.onclick = () => {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = path;
+    input.placeholder = 'Folder path, e.g. documents/projects';
+    input.setAttribute('aria-label', 'Managed folder path');
+    const apply = () => {
+      const target = input.value.trim().replace(/^\/+|\/+$/g, '');
+      if (target.split('/').some((part) => part === '..')) {
+        toast('Parent-directory paths are not allowed.');
+        return;
+      }
+      fileBrowserPath = target;
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    };
+    input.onkeydown = (event) => {
+      if (event.key === 'Enter') apply();
+      if (event.key === 'Escape') renderFileBrowser(root);
+    };
+    nav.replaceChildren(input);
+    input.focus();
+    input.select();
+  };
+  nav.append(edit);
   return nav;
 }
 
