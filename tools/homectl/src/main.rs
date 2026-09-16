@@ -112,6 +112,10 @@ enum AppCommand {
         /// Existing isolated Docker or Podman network to attach at creation time.
         #[arg(long)]
         network: Option<String>,
+        /// Publish a TCP port as HOST:CONTAINER, or a UDP port as HOST:CONTAINER/udp.
+        /// May be repeated. The runtime helper validates the parsed mapping again.
+        #[arg(long = "publish")]
+        published_ports: Vec<String>,
     },
     /// Manage named application stacks and their isolated Docker or Podman network.
     Stack {
@@ -172,6 +176,33 @@ impl AppRuntime {
             Self::Podman => "containers.podman",
         }
     }
+}
+
+fn parse_published_port(value: &str) -> Result<serde_json::Value> {
+    let (mapping, protocol) = value
+        .strip_suffix("/udp")
+        .map_or((value, "tcp"), |mapping| (mapping, "udp"));
+    let (host_port, container_port) = mapping
+        .split_once(':')
+        .context("published port must use HOST:CONTAINER or HOST:CONTAINER/udp")?;
+    if host_port.is_empty()
+        || container_port.is_empty()
+        || container_port.contains(':')
+        || !host_port.bytes().all(|byte| byte.is_ascii_digit())
+        || !container_port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        anyhow::bail!("published port must use numeric HOST:CONTAINER")
+    }
+    let host_port: u16 = host_port.parse().context("invalid published host port")?;
+    let container_port: u16 = container_port.parse().context("invalid container port")?;
+    if host_port == 0 || container_port == 0 {
+        anyhow::bail!("published ports must be greater than zero")
+    }
+    Ok(serde_json::json!({
+        "host_port": host_port,
+        "container_port": container_port,
+        "protocol": protocol,
+    }))
 }
 
 fn read_secret_stdin() -> Result<Vec<u8>> {
@@ -341,6 +372,7 @@ async fn main() -> Result<()> {
                     embed_url,
                     icon,
                     network,
+                    published_ports,
                 },
         } => {
             let plugin_id = runtime.plugin_id();
@@ -350,9 +382,18 @@ async fn main() -> Result<()> {
                 "{}/api/v1/plugins/{encoded_plugin}/operations/create",
                 cli.server
             );
+            let ports = published_ports
+                .iter()
+                .map(|value| parse_published_port(value))
+                .collect::<Result<Vec<_>>>()?;
             client
                 .post(create_url)
-                .json(&serde_json::json!({"id": id, "image": image, "network": network}))
+                .json(&serde_json::json!({
+                    "id": id,
+                    "image": image,
+                    "network": network,
+                    "ports": ports,
+                }))
                 .send()
                 .await?
                 .error_for_status()?;
@@ -659,5 +700,20 @@ mod tests {
             PathBuf::from("/var/lib/homekhelper/homekhelper.db")
         );
         assert!(i_understand_this_resets_local_access);
+    }
+
+    #[test]
+    fn published_ports_are_parsed_without_forwarding_runtime_syntax() {
+        assert_eq!(
+            parse_published_port("8096:8096").unwrap(),
+            serde_json::json!({"host_port":8096,"container_port":8096,"protocol":"tcp"})
+        );
+        assert_eq!(
+            parse_published_port("5353:5353/udp").unwrap(),
+            serde_json::json!({"host_port":5353,"container_port":5353,"protocol":"udp"})
+        );
+        for value in ["0:80", "80:0", "127.0.0.1:80:80", "80:80/tcp", "80;rm:80"] {
+            assert!(parse_published_port(value).is_err(), "{value}");
+        }
     }
 }
