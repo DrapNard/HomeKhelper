@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use homekhelper_auth::{AuthService, UserUpdate};
 use homekhelper_secrets::platform_default;
 use homekhelper_state::StateStore;
@@ -48,6 +48,11 @@ enum Command {
         #[command(subcommand)]
         command: RecoveryCommand,
     },
+    /// Deploy a minimal, immutable-image application through a selected container runtime.
+    App {
+        #[command(subcommand)]
+        command: AppCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -88,6 +93,38 @@ enum RecoveryCommand {
 enum PluginCommand {
     Enable { id: String },
     Disable { id: String },
+}
+
+#[derive(Subcommand)]
+enum AppCommand {
+    /// Create a container from a pre-pulled digest-pinned image, then add its Apps launcher.
+    Deploy {
+        #[arg(value_enum)]
+        runtime: AppRuntime,
+        id: String,
+        name: String,
+        image: String,
+        url: String,
+        #[arg(long)]
+        embed_url: Option<String>,
+        #[arg(long)]
+        icon: Option<String>,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum AppRuntime {
+    Docker,
+    Podman,
+}
+
+impl AppRuntime {
+    fn plugin_id(&self) -> &'static str {
+        match self {
+            Self::Docker => "containers.docker",
+            Self::Podman => "containers.podman",
+        }
+    }
 }
 
 fn read_secret_stdin() -> Result<Vec<u8>> {
@@ -245,6 +282,103 @@ async fn main() -> Result<()> {
             let store = platform_default(secret_store_root(&state_path));
             store.rotate(&namespace, &key, &value).await?;
             eprintln!("rotated secret {namespace}/{key}");
+        }
+        Command::App {
+            command:
+                AppCommand::Deploy {
+                    runtime,
+                    id,
+                    name,
+                    image,
+                    url,
+                    embed_url,
+                    icon,
+                },
+        } => {
+            let plugin_id = runtime.plugin_id();
+            let encoded_plugin =
+                url::form_urlencoded::byte_serialize(plugin_id.as_bytes()).collect::<String>();
+            let create_url = format!(
+                "{}/api/v1/plugins/{encoded_plugin}/operations/create",
+                cli.server
+            );
+            client
+                .post(create_url)
+                .json(&serde_json::json!({"id": id, "image": image}))
+                .send()
+                .await?
+                .error_for_status()?;
+
+            let launcher = serde_json::json!({
+                "id": id,
+                "name": name,
+                "url": url,
+                "embed_url": embed_url,
+                "icon": icon,
+                "enabled": true,
+            });
+            let launcher_url = format!("{}/api/v1/plugins/apps.core/operations/upsert", cli.server);
+            match client.post(launcher_url).json(&launcher).send().await {
+                Ok(response) if response.status().is_success() => {
+                    let start_url = format!(
+                        "{}/api/v1/plugins/{encoded_plugin}/operations/start",
+                        cli.server
+                    );
+                    if let Err(error) = client
+                        .post(start_url)
+                        .json(&serde_json::json!({"id": launcher["id"]}))
+                        .send()
+                        .await?
+                        .error_for_status()
+                    {
+                        let _ = client
+                            .post(format!(
+                                "{}/api/v1/plugins/apps.core/operations/remove",
+                                cli.server
+                            ))
+                            .json(&serde_json::json!({"id": launcher["id"]}))
+                            .send()
+                            .await;
+                        let _ = client
+                            .post(format!(
+                                "{}/api/v1/plugins/{encoded_plugin}/operations/remove",
+                                cli.server
+                            ))
+                            .json(&serde_json::json!({"id": launcher["id"]}))
+                            .send()
+                            .await;
+                        return Err(error.into());
+                    }
+                    println!("{}", serde_json::to_string_pretty(&launcher)?);
+                }
+                Ok(response) => {
+                    let remove_url = format!(
+                        "{}/api/v1/plugins/{encoded_plugin}/operations/remove",
+                        cli.server
+                    );
+                    let _ = client
+                        .post(remove_url)
+                        .json(&serde_json::json!({"id": launcher["id"]}))
+                        .send()
+                        .await;
+                    anyhow::bail!(
+                        "container created but launcher was rejected: {}",
+                        response.status()
+                    )
+                }
+                Err(error) => {
+                    let remove_url = format!(
+                        "{}/api/v1/plugins/{encoded_plugin}/operations/remove",
+                        cli.server
+                    );
+                    let _ = client
+                        .post(remove_url)
+                        .json(&serde_json::json!({"id": launcher["id"]}))
+                        .send()
+                        .await;
+                    return Err(error.into());
+                }
+            }
         }
         Command::Recovery {
             command:
