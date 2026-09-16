@@ -1,5 +1,5 @@
-//! Optional host-filesystem integration. Privileged transport is intentionally not enabled until
-//! its typed helper protocol and browser elevation validation are connected.
+//! Optional host-filesystem integration. Its typed helper transport is enabled only after the API
+//! has verified a short-lived, browser-session-bound administrator elevation credential.
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;

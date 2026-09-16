@@ -2248,6 +2248,43 @@ async fn plugin_invoke(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    if plugin_id == "files.host" {
+        let cookie = match browser_session_cookie(&headers) {
+            Ok(cookie) => cookie,
+            Err(error) => return error.into_response(),
+        };
+        let Some(token) = headers
+            .get("x-homekhelper-host-access-token")
+            .and_then(|value| value.to_str().ok())
+        else {
+            return ApiErrorResponse::new(
+                StatusCode::FORBIDDEN,
+                "host filesystem elevation token required",
+            )
+            .into_response();
+        };
+        let elevated = match state
+            .core
+            .auth
+            .authenticate_host_access_token(cookie, token)
+        {
+            Ok(elevated) if elevated.roles.contains("administrator") => elevated,
+            _ => {
+                return ApiErrorResponse::new(
+                    StatusCode::FORBIDDEN,
+                    "valid administrator host filesystem elevation required",
+                )
+                .into_response();
+            }
+        };
+        if elevated.id != subject.id {
+            return ApiErrorResponse::new(
+                StatusCode::FORBIDDEN,
+                "host filesystem elevation belongs to a different session",
+            )
+            .into_response();
+        }
+    }
     let context = InvocationContext::new(
         subject.clone(),
         Arc::new(ApiInvocationAuthorizer {

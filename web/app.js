@@ -1013,6 +1013,11 @@ document.querySelector('#host-access-form').onsubmit = async (event) => {
     sessionStorage.setItem(hostAccessExpiryKey, String(result.expires_at_unix));
     document.querySelector('#host-access-dialog').close();
     toast('Protected host filesystem access is unlocked for five minutes.');
+    if (activeView === 'plugin:files.host') {
+      renderHostFileBrowser(document.querySelector('#plugin-page')).catch((reason) =>
+        renderPluginError(document.querySelector('#plugin-page'), reason),
+      );
+    }
   } catch (reason) {
     error.textContent = errorMessage(reason, 'Host filesystem access could not be unlocked.');
     error.hidden = false;
@@ -1965,9 +1970,16 @@ async function fileOperation(operation, input) {
 }
 
 async function hostFileOperation(operation, input) {
+  const elevation = sessionStorage.getItem(hostAccessTokenKey);
+  if (!hostFilesystemElevationActive() || !elevation) {
+    throw new Error('Unlock protected host filesystem access first.');
+  }
   return json(`/api/v1/plugins/files.host/operations/${operation}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      'x-homekhelper-host-access-token': elevation,
+    },
     body: JSON.stringify(input),
   });
 }
@@ -2020,6 +2032,28 @@ async function renderHostFileBrowser(root) {
   title.append(eyebrow, h2, warning);
   heading.append(title);
   shell.append(heading, hostFileBreadcrumb(root, hostFileBrowserPath));
+  if (!hostFilesystemElevationActive()) {
+    const locked = document.createElement('section');
+    locked.className = 'access-restricted';
+    const heading = document.createElement('h3');
+    heading.textContent = 'Protected system files are locked';
+    const detail = document.createElement('p');
+    detail.textContent =
+      'Confirm your administrator password to browse the host filesystem for five minutes.';
+    const unlock = document.createElement('button');
+    unlock.type = 'button';
+    unlock.className = 'soft-button';
+    unlock.textContent = 'Unlock system files';
+    unlock.onclick = () => {
+      document.querySelector('#host-access-error').hidden = true;
+      document.querySelector('#host-access-form').reset();
+      document.querySelector('#host-access-dialog').showModal();
+    };
+    locked.append(heading, detail, unlock);
+    shell.append(locked);
+    root.append(shell);
+    return;
+  }
   const list = document.createElement('section');
   list.className = 'file-list';
   const result = await hostFileOperation('list', { path: hostFileBrowserPath });
