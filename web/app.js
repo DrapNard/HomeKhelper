@@ -51,6 +51,7 @@ let fileBrowserPath = '';
 let fileBrowserQuery = '';
 let fileBrowserView = 'list';
 let fileShowHidden = false;
+let fileSort = { field: 'name', ascending: true };
 const fileTabStates = new Map();
 let fileFavorites = JSON.parse(localStorage.getItem('homekhelper.file-favorites') || '[]');
 let hostFileBrowserPath = '/';
@@ -2940,8 +2941,36 @@ async function renderFileBrowser(root) {
   );
   filteredEntries.sort((left, right) => {
     if (left.directory !== right.directory) return left.directory ? -1 : 1;
-    return left.name.localeCompare(right.name);
+    const direction = fileSort.ascending ? 1 : -1;
+    if (fileSort.field === 'date')
+      return direction * ((left.modified_unix || 0) - (right.modified_unix || 0));
+    if (fileSort.field === 'size') return direction * ((left.bytes || 0) - (right.bytes || 0));
+    if (fileSort.field === 'type') {
+      const type = (entry) => (entry.directory ? 'folder' : entry.name.split('.').pop() || 'file');
+      return direction * type(left).localeCompare(type(right));
+    }
+    return direction * left.name.localeCompare(right.name);
   });
+  if (fileBrowserView === 'compact') {
+    const columns = document.createElement('div');
+    columns.className = 'file-compact-columns';
+    for (const [field, label] of [
+      ['name', 'Name'],
+      ['date', 'Date'],
+      ['type', 'Type'],
+      ['size', 'Size'],
+    ]) {
+      const sort = document.createElement('button');
+      sort.type = 'button';
+      sort.textContent = `${label}${fileSort.field === field ? (fileSort.ascending ? ' ↑' : ' ↓') : ''}`;
+      sort.onclick = () => {
+        fileSort = { field, ascending: fileSort.field === field ? !fileSort.ascending : true };
+        renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+      };
+      columns.append(sort);
+    }
+    list.append(columns);
+  }
   if (!filteredEntries.length) {
     const empty = document.createElement('p');
     empty.className = 'file-empty';

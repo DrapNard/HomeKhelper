@@ -1076,6 +1076,18 @@ dialog form {
   scrollbar-width: thin;
   white-space: nowrap;
 }
+.file-browser-actions > button {
+  min-height: 38px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0 11px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+.file-browser-actions > button:hover {
+  border-color: color-mix(in srgb, var(--accent), transparent 50%);
+}
 .file-toolbar {
   display: grid;
   grid-template-columns: minmax(180px, 420px) max-content minmax(0, 1fr);
@@ -1163,7 +1175,7 @@ dialog form {
 }
 .file-pathbar {
   flex: 0 0 auto;
-  margin-top: 10px;
+  margin-top: 16px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);
@@ -1371,6 +1383,7 @@ main.file-mode .workspace-tabs {
 }
 .file-places {
   display: grid;
+  align-self: start;
   align-content: start;
   gap: 6px;
   min-width: 0;
@@ -1440,6 +1453,25 @@ main.file-mode .workspace-tabs {
 .file-view-compact .file-row {
   min-height: 36px;
   padding-block: 4px;
+}
+.file-compact-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 130px 110px 100px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent), transparent 94%);
+}
+.file-compact-columns button {
+  border: 0;
+  padding: 8px 11px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+}
+.file-compact-columns button:hover {
+  color: var(--accent);
 }
 .file-view-compact .file-row-icon {
   width: 22px;
