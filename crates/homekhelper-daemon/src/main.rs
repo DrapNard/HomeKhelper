@@ -69,6 +69,16 @@ use tracing::{error, info};
 const GENERATION_ROOT: &str = "/var/lib/homekhelper-generations";
 const EXTERNAL_PLUGIN_API_VERSION: u32 = 1;
 
+/// Managed files must live beside the daemon state. A relative `data` directory may resolve to
+/// `/data` under systemd, which is deliberately read-only for the unprivileged daemon.
+fn managed_files_root(state_path: &Path) -> PathBuf {
+    state_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join("files"))
+        .unwrap_or_else(|| PathBuf::from("files"))
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct UnsignedGenerationManifest {
     id: uuid::Uuid,
@@ -520,6 +530,7 @@ async fn main() -> Result<()> {
         .with_max_level(tracing::Level::INFO)
         .init();
     let config = Config::from_environment()?;
+    let managed_files_root = managed_files_root(&config.state_path);
     let generation = verified_current_generation(
         &std::env::var_os("HOMEKHELPER_GENERATION_ROOT")
             .map(PathBuf::from)
@@ -541,10 +552,10 @@ async fn main() -> Result<()> {
         .register(Arc::new(AppsPlugin::default()))
         .await?;
     core.plugins
-        .register(Arc::new(FilesPlugin::new("data")))
+        .register(Arc::new(FilesPlugin::new(&managed_files_root)))
         .await?;
     core.plugins
-        .register(Arc::new(ArchivePlugin::new("data")))
+        .register(Arc::new(ArchivePlugin::new(&managed_files_root)))
         .await?;
     core.plugins
         .register(Arc::new(NotificationsPlugin::default()))
@@ -765,6 +776,18 @@ mod tests {
             "homekhelper-daemon-generation-{}",
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[test]
+    fn managed_files_root_stays_inside_the_state_directory() {
+        assert_eq!(
+            managed_files_root(Path::new("/var/lib/homekhelper/homekhelper.db")),
+            PathBuf::from("/var/lib/homekhelper/files")
+        );
+        assert_eq!(
+            managed_files_root(Path::new("homekhelper.db")),
+            PathBuf::from("files")
+        );
     }
 
     #[cfg(unix)]
