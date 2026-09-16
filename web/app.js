@@ -667,8 +667,23 @@ function wireDrag() {
 }
 document.querySelector('[data-action="customize"]').onclick = () => {
   renderSettings(false, undefined, false);
+  renderSettings(true, document.querySelector('#customize-theme'));
+  selectCustomizeTab('layout');
   document.querySelector('#customize-dialog').showModal();
 };
+function selectCustomizeTab(name) {
+  document.querySelectorAll('[data-customize-tab]').forEach((tab) => {
+    const selected = tab.dataset.customizeTab === name;
+    tab.classList.toggle('active', selected);
+    tab.setAttribute('aria-selected', String(selected));
+  });
+  document.querySelectorAll('[data-customize-section]').forEach((section) => {
+    section.hidden = section.dataset.customizeSection !== name;
+  });
+}
+document.querySelectorAll('[data-customize-tab]').forEach((tab) => {
+  tab.onclick = () => selectCustomizeTab(tab.dataset.customizeTab);
+});
 document.querySelector('[data-action="reset-customization"]').onclick = () => {
   if (!window.confirm('Reset your navigation, dashboard widgets, and theme to their defaults?')) {
     return;
@@ -911,7 +926,12 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   aclRoot.replaceChildren();
   auditRoot.replaceChildren();
   pluginsRoot.replaceChildren();
-  renderSettings(true, themeRoot);
+  themeRoot.replaceChildren();
+  const globalThemeNotice = document.createElement('p');
+  globalThemeNotice.className = 'hint';
+  globalThemeNotice.textContent =
+    'Global themes are installed as verified generation packages. Local colors and wallpaper are managed in Customize → Theme.';
+  themeRoot.append(globalThemeNotice);
   renderApiToken(tokenRoot);
   selectSettingsTab('overview');
   document.querySelector('#server-settings-dialog').showModal();

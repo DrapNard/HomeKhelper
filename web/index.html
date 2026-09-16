@@ -101,15 +101,22 @@
         <div class="dialog-head">
           <div>
             <div class="eyebrow">Personalize</div>
-            <h2>Navigation</h2>
+            <h2>Customize</h2>
           </div>
           <button class="icon-button">×</button>
         </div>
-        <p>
-          Choose which permitted tabs appear in your sidebar. Server policy defines what you are
-          allowed to expose.
-        </p>
-        <div id="nav-settings" class="settings-list"></div>
+        <div class="settings-tabs" role="tablist" aria-label="Customize sections">
+          <button type="button" role="tab" data-customize-tab="layout">Layout</button>
+          <button type="button" role="tab" data-customize-tab="theme">Theme</button>
+        </div>
+        <section class="settings-section" role="tabpanel" data-customize-section="layout">
+          <p>Choose permitted navigation and dashboard content for your workspace.</p>
+          <div id="nav-settings" class="settings-list"></div>
+        </section>
+        <section class="settings-section" role="tabpanel" data-customize-section="theme" hidden>
+          <p>These colors and wallpaper apply only to your personal workspace.</p>
+          <div id="customize-theme" class="settings-list"></div>
+        </section>
         <div class="dialog-actions">
           <button class="link-button" type="button" data-action="reset-customization">
             Reset personalization
