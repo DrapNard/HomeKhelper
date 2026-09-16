@@ -2208,6 +2208,15 @@ function openFileContextMenu(event, root, entry, path) {
     }
   });
   action('Rename', () => openFileRenameDialog(root, path, entry.name));
+  action('Copy managed path', async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(`/${path}`);
+      toast('Managed path copied');
+    } catch {
+      toast(`Managed path: /${path}`);
+    }
+  });
   for (const [plugin, opener] of managedFileOpeners(entry.name)) {
     action(`Open with ${opener.title}`, () =>
       openManagedFileWith(root, path, plugin, opener).catch((error) =>
