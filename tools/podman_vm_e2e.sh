@@ -21,12 +21,22 @@ set -euo pipefail
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/podman-e2e.conf"
 readonly container_name='homekhelper-podman-e2e'
+readonly port_container_name='homekhelper-podman-port-e2e'
+readonly volume_container_name='homekhelper-podman-volume-e2e'
+readonly network_name='homekhelper-podman-network-e2e'
+readonly secondary_network_name='homekhelper-podman-network-e2e-secondary'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
 readonly password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
 
 cleanup() {
   podman rm --force "$container_name" >/dev/null 2>&1 || true
+  podman rm --force "$port_container_name" >/dev/null 2>&1 || true
+  podman rm --force "$volume_container_name" >/dev/null 2>&1 || true
+  podman network rm "$network_name" >/dev/null 2>&1 || true
+  podman network rm "$secondary_network_name" >/dev/null 2>&1 || true
+  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data" >/dev/null 2>&1 || true
+  rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
   rmdir "$override_directory" 2>/dev/null || true
   systemctl daemon-reload
@@ -39,7 +49,11 @@ apt-get update --quiet
 apt-get install --yes --quiet podman
 podman info >/dev/null
 podman image inspect "$image" >/dev/null 2>&1 || podman pull --quiet "$image"
+image_digest=$(podman image inspect --format '{{index .RepoDigests 0}}' "$image")
+test -n "$image_digest"
 podman rm --force "$container_name" >/dev/null 2>&1 || true
+podman rm --force "$port_container_name" >/dev/null 2>&1 || true
+podman rm --force "$volume_container_name" >/dev/null 2>&1 || true
 podman create --name "$container_name" --network none --restart=no "$image" sleep 600 >/dev/null
 
 password=$(printf '%s' "$password_base64" | base64 --decode)
@@ -61,13 +75,18 @@ printf '[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\n' > "$override_f
 systemctl daemon-reload
 systemctl restart homekhelperd.service
 systemctl is-active --quiet homekhelperd.service
+for attempt in 1 2 3 4 5; do
+  curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null && break
+  sleep 1
+done
+curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
 
 rm -f -- "$cookie_jar"
 touch "$cookie_jar"
 csrf=$(login | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "$csrf"
 invoke() {
-  curl --fail --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+  curl --fail-with-body --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
     --header 'content-type: application/json' --data "$2" \
     "http://127.0.0.1:9080/api/v1/plugins/containers.podman/operations/$1"
 }
@@ -80,6 +99,23 @@ test "$(podman inspect --format '{{.State.Running}}' "$container_name")" = true
 invoke restart "{\"id\":\"$container_name\"}" >/dev/null
 invoke stop "{\"id\":\"$container_name\"}" >/dev/null
 test "$(podman inspect --format '{{.State.Running}}' "$container_name")" = false
+
+# Network creation is an idempotent ensure operation. Typed port and volume fields must reach
+# Podman without the browser or daemon selecting a host source directory.
+invoke ensure_network "{\"id\":\"$network_name\"}" >/dev/null
+invoke ensure_network "{\"id\":\"$network_name\"}" >/dev/null
+invoke ensure_network "{\"id\":\"$secondary_network_name\"}" >/dev/null
+podman network inspect "$network_name" >/dev/null
+invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"network\":\"$network_name\",\"ports\":[{\"host_port\":18081,\"container_port\":8080,\"protocol\":\"tcp\"}]}" >/dev/null
+invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
+podman inspect "$port_container_name" | grep --fixed-strings --quiet '18081'
+podman inspect "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
+
+invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null
+volume_path="/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data"
+btrfs subvolume show "$volume_path" >/dev/null
+btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=zstd'
+podman inspect "$volume_container_name" | grep --fixed-strings --quiet "$volume_path"
 
 unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
   --header "x-csrf-token: $csrf" --header 'content-type: application/json' \

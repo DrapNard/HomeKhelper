@@ -21,26 +21,39 @@ RestartSec=2s
 # requires an ACL decision plus a short-lived administrator elevation. These protections need the
 # helper to see the real host namespace; do not re-enable filesystem namespacing here without
 # providing a separate, explicitly enabled host-files helper service.
-NoNewPrivileges=yes
+# runc applies the ordinary capability set inside each newly created, isolated workload. The
+# helper's protocol—not this systemd switch—remains the boundary that prevents arbitrary host
+# commands or capability grants.
+NoNewPrivileges=no
 RemoveIPC=yes
 PrivateTmp=no
 PrivateDevices=yes
 ProtectSystem=no
 ProtectHome=no
 ProtectClock=yes
-ProtectControlGroups=yes
+# Rootful Podman configures the cgroup of each reviewed workload through runc. It cannot start a
+# container with the cgroup hierarchy mounted read-only; the helper still accepts no raw cgroup
+# or command requests from the daemon.
+ProtectControlGroups=no
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
-ProtectHostname=yes
+# OCI runtimes set an isolated hostname while creating a reviewed Podman workload. Keeping this
+# sandbox feature enabled makes runc fail before the container starts.
+ProtectHostname=no
 ProtectProc=invisible
 RestrictSUIDSGID=yes
-RestrictNamespaces=yes
+# Podman launches OCI workloads through runc, which must create their PID/mount/network
+# namespaces. The helper protocol remains typed and does not expose a namespace or command API.
+RestrictNamespaces=no
 RestrictRealtime=yes
 SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-RestrictAddressFamilies=AF_UNIX
+# Docker uses its daemon socket, while Podman directly creates reviewed workloads below this
+# helper. Their contained processes need ordinary Internet sockets and netlink; the helper still
+# exposes only the typed lifecycle protocol and never an arbitrary command operation.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
 
 [Install]

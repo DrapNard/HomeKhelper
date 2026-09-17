@@ -219,7 +219,15 @@ impl SystemActions for LinuxActions {
             .output()
             .with_context(|| format!("run {display_name} lifecycle command"))?;
         if !output.status.success() {
-            bail!("{display_name} lifecycle command failed")
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                bail!("{display_name} lifecycle command failed")
+            }
+            // This response crosses back to an authorized container administrator. Bound it so
+            // a malicious image/runtime cannot turn an error into an unbounded helper response.
+            let detail: String = detail.chars().take(1024).collect();
+            bail!("{display_name} lifecycle command failed: {detail}")
         }
         if output.stdout.len() > homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES {
             bail!("{display_name} lifecycle command output exceeds its limit")
