@@ -146,6 +146,21 @@ invoke_apps() {
     --header 'content-type: application/json' --data "$2" \
     "http://127.0.0.1:9080/api/v1/plugins/apps.core/operations/$1"
 }
+# Compose is interpreted only as bounded catalog metadata; it never executes a Compose CLI or
+# forwards YAML fields as runtime arguments. Exercise the Podman flavor explicitly.
+compose_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
+import json
+import os
+
+document = "services:\n  web:\n    image: " + os.environ['HOMEKHELPER_E2E_IMAGE'] + "\n    ports:\n      - '18082:8080'\n    volumes:\n      - app-data:/var/lib/web:ro\nvolumes:\n  app-data: {}\n"
+print(json.dumps({'runtime': 'podman', 'prefix': 'podman-e2e', 'document': document}))
+PY
+)
+compose_import=$(invoke_apps import_compose "$compose_payload")
+printf '%s' "$compose_import" | grep --fixed-strings --quiet 'podman-e2e-web'
+podman_catalog=$(invoke_apps list_catalog '{}')
+printf '%s' "$podman_catalog" | grep --fixed-strings --quiet 'podman-e2e-web'
+invoke_apps remove_catalog '{"id":"podman-e2e-web"}' >/dev/null
 invoke_apps upsert_catalog "$stack_catalog_payload" >/dev/null
 invoke_apps upsert '{"id":"homekhelper-podman-port-e2e","name":"Podman stack member","url":"https://stack.example","embed_url":null,"icon":null,"enabled":true}' >/dev/null
 invoke ensure_network "{\"id\":\"$stack_network_name\"}" >/dev/null
