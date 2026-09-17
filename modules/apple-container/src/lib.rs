@@ -10,7 +10,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::process::Command;
+use tokio::{io::AsyncReadExt, process::Command};
 
 // This is the installation path documented by Apple's Container project. Keeping it fixed avoids
 // turning a plugin setting into arbitrary host command execution.
@@ -73,7 +73,7 @@ fn container_id(input: &serde_json::Value) -> Result<&str> {
 }
 
 async fn run(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<serde_json::Value> {
-    let output = tokio::time::timeout(COMMAND_TIMEOUT, async {
+    let (status, stdout) = tokio::time::timeout(COMMAND_TIMEOUT, async {
         let mut command = Command::new(executable);
         command
             .args(arguments)
@@ -85,26 +85,41 @@ async fn run(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<s
             .kill_on_drop(true)
             // Apple Container keeps its per-user state below HOME. Preserve only that one
             // validated value rather than inheriting the daemon's entire environment.
-            .env("HOME", home);
-        Ok::<_, anyhow::Error>(command.output().await?)
+            .env("HOME", home)
+            .stdout(Stdio::piped())
+            // Errors are intentionally not returned to callers; the operation metadata and
+            // status already identify the failed runtime action. Keeping stderr closed also
+            // prevents an untrusted image/runtime from consuming daemon memory through it.
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("Apple Container stdout was not captured"))?;
+        let mut bytes = Vec::new();
+        stdout
+            .take(MAX_OUTPUT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > MAX_OUTPUT_BYTES {
+            bail!("Apple Container output exceeds its limit")
+        }
+        Ok::<_, anyhow::Error>((child.wait().await?, bytes))
     })
     .await
     .map_err(|_| anyhow!("Apple Container command timed out"))??;
 
-    if !output.status.success() {
+    if !status.success() {
         bail!("Apple Container command failed")
-    }
-    if output.stdout.len() > MAX_OUTPUT_BYTES {
-        bail!("Apple Container output exceeds its limit")
     }
 
     if arguments.first() == Some(&"list") {
-        return serde_json::from_slice(&output.stdout)
+        return serde_json::from_slice(&stdout)
             .map_err(|_| anyhow!("Apple Container returned invalid JSON"));
     }
 
     Ok(serde_json::json!({
-        "output": String::from_utf8(output.stdout)?,
+        "output": String::from_utf8(stdout)?,
     }))
 }
 
@@ -696,6 +711,28 @@ mod tests {
             serde_json::json!({"output":"created"})
         );
         fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_output_is_bounded_while_it_is_read() {
+        let executable = test_executable(
+            "#!/bin/sh\n\\
+             head -c 262145 /dev/zero | tr '\\0' x\n",
+        );
+        let result = run(
+            &executable,
+            &OsString::from("/tmp/homekhelper-apple-container-home"),
+            &["logs", "web"],
+        )
+        .await;
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("output exceeds its limit")
+        );
     }
 
     #[tokio::test]
