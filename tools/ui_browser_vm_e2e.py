@@ -21,6 +21,7 @@ BASE_URL = os.environ.get("HOMEKHELPER_UI_BASE_URL", "http://127.0.0.1:9080")
 USERNAME = os.environ.get("HOMEKHELPER_UI_USERNAME", "integration-admin")
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
 DEBUG_PORT = int(os.environ.get("HOMEKHELPER_UI_DEBUG_PORT", "0"))
+CONTAINER_IMAGE = os.environ.get("HOMEKHELPER_UI_CONTAINER_IMAGE")
 
 
 class DevTools:
@@ -342,6 +343,80 @@ def main() -> None:
         }
         if interaction != expected:
             raise RuntimeError(f"browser interaction flow failed: {interaction}")
+        if CONTAINER_IMAGE:
+            container_flow = json.loads(
+                evaluate(
+                    devtools,
+                    f"""(async () => {{
+                        const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                        const csrf = sessionStorage.getItem('homekhelper.csrf');
+                        const request = (url, options = {{}}) => fetch(url, {{
+                          ...options, credentials: 'same-origin',
+                          headers: {{'x-csrf-token': csrf, ...(options.headers || {{}})}}
+                        }});
+                        const appId = 'browser-ui-container-e2e';
+                        const network = 'browser-ui-container-network-e2e';
+                        const catalog = {{
+                          manifest_version: 1, id: appId, name: 'Browser UI container E2E', runtime: 'docker',
+                          description: 'Disposable Docker UI test workload',
+                          package: {{
+                            format_version: 1, image: {json.dumps(CONTAINER_IMAGE)},
+                            deployment: {{ports: [], volumes: [], networks: [], secret_environment: [], requested_capabilities: [], privileged_access: [], launcher: null}}
+                          }}
+                        }};
+                        const saved = await request('/api/v1/plugins/apps.core/operations/upsert_catalog', {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify(catalog)
+                        }});
+                        if (saved.status !== 200) throw new Error('Could not save Docker UI catalog fixture');
+                        const appsNavigation = [...document.querySelectorAll('#nav button')]
+                          .find(button => button.getAttribute('aria-label') === 'Apps');
+                        appsNavigation.click();
+                        await delay(350);
+                        const deploy = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                          .find(card => card.textContent.includes('Browser UI container E2E'))
+                          ?.querySelector('button');
+                        if (!deploy || deploy.textContent.trim() !== 'Deploy') throw new Error('Docker catalog deployment action did not render');
+                        deploy.click();
+                        await delay(100);
+                        const deployForm = document.querySelector('#plugin-page form.manager-form');
+                        deployForm.elements.url.value = 'https://container.example.test/';
+                        deployForm.requestSubmit();
+                        await delay(900);
+                        const deployed = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                          .some(card => card.textContent.includes('Browser UI container E2E'));
+                        const createStack = [...document.querySelectorAll('#plugin-page button')]
+                          .find(button => button.textContent.trim() === '+ Create stack');
+                        if (!deployed || !createStack) throw new Error('Deployment did not return to the Apps manager');
+                        createStack.click();
+                        await delay(100);
+                        const stackForm = document.querySelector('#plugin-page form.manager-form');
+                        stackForm.elements.id.value = 'browser-ui-container-stack-e2e';
+                        stackForm.elements.name.value = 'Browser UI container stack';
+                        stackForm.elements.network.value = network;
+                        stackForm.elements.network.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        stackForm.elements.app_ids.options[0].selected = true;
+                        stackForm.requestSubmit();
+                        await delay(900);
+                        const stackCreated = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                          .some(card => card.textContent.includes('Browser UI container stack'));
+                        const cleanup = await Promise.all([
+                          request('/api/v1/plugins/apps.core/operations/remove_stack', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: 'browser-ui-container-stack-e2e'}})}}),
+                          request('/api/v1/plugins/containers.docker/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}}),
+                          request('/api/v1/plugins/apps.core/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}}),
+                          request('/api/v1/plugins/apps.core/operations/remove_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}}),
+                          request('/api/v1/plugins/containers.docker/operations/remove_network', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: network}})}}),
+                        ]);
+                        return JSON.stringify({{deployed, stackCreated, cleanup: cleanup.map(response => response.status)}});
+                    }})()""",
+                )
+            )
+            expected_container_flow = {
+                "deployed": True,
+                "stackCreated": True,
+                "cleanup": [200, 200, 200, 200, 200],
+            }
+            if container_flow != expected_container_flow:
+                raise RuntimeError(f"container browser flow failed: {container_flow}")
         print("Browser UI VM integration test passed.")
     finally:
         if devtools is not None:
