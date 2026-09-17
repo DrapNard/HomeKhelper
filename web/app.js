@@ -3564,9 +3564,15 @@ function renderCatalogDeploymentEditor(root, entry) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
   const runtime = entry.runtime;
+  const unsupportedExposures = networks
+    .filter((network) => network.exposure && network.exposure !== 'internal')
+    .map((network) => `${network.name} (${network.exposure})`);
   const unsupported = [
     ...(deployment.secret_environment?.length ? ['secret environment'] : []),
     ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
+    ...(unsupportedExposures.length
+      ? [`network exposure not yet materialized: ${unsupportedExposures.join(', ')}`]
+      : []),
   ];
   root.replaceChildren();
   const editor = document.createElement('section');
