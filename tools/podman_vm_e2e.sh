@@ -25,6 +25,7 @@ readonly port_container_name='homekhelper-podman-port-e2e'
 readonly volume_container_name='homekhelper-podman-volume-e2e'
 readonly network_name='homekhelper-podman-network-e2e'
 readonly secondary_network_name='homekhelper-podman-network-e2e-secondary'
+readonly removable_network_name='homekhelper-podman-network-e2e-removable'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
 readonly password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
@@ -35,6 +36,7 @@ cleanup() {
   podman rm --force "$volume_container_name" >/dev/null 2>&1 || true
   podman network rm "$network_name" >/dev/null 2>&1 || true
   podman network rm "$secondary_network_name" >/dev/null 2>&1 || true
+  podman network rm "$removable_network_name" >/dev/null 2>&1 || true
   btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data" >/dev/null 2>&1 || true
   rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
@@ -109,10 +111,15 @@ invoke ensure_network "{\"id\":\"$network_name\"}" >/dev/null
 invoke ensure_network "{\"id\":\"$secondary_network_name\"}" >/dev/null
 podman network inspect "$network_name" >/dev/null
 invoke list_networks '{}' | grep --fixed-strings --quiet "$network_name"
+invoke ensure_network "{\"id\":\"$removable_network_name\"}" >/dev/null
+invoke remove_network "{\"id\":\"$removable_network_name\"}" >/dev/null
+! podman network inspect "$removable_network_name" >/dev/null 2>&1
 invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"network\":\"$network_name\",\"ports\":[{\"host_port\":18081,\"container_port\":8080,\"protocol\":\"tcp\"}]}" >/dev/null
 invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 podman inspect "$port_container_name" | grep --fixed-strings --quiet '18081'
 podman inspect "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
+invoke disconnect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
+! podman inspect "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
 
 invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null
 volume_path="/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data"

@@ -171,6 +171,8 @@ invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"ne
 invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 docker inspect --format '{{json .HostConfig.PortBindings}}' "$port_container_name" | grep --fixed-strings --quiet '8080/tcp'
 docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
+invoke disconnect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
+! docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
 
 # The helper derives the source itself below a root-only directory. On the Btrfs-backed test VM,
 # the data path is a real subvolume and its requested per-volume compression is visible.
