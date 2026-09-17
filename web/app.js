@@ -3370,9 +3370,11 @@ async function renderAppsManager(root) {
       deploy.className = 'link-button';
       deploy.textContent = 'Deploy';
       deploy.disabled =
-        !['docker', 'podman', 'apple_container'].includes(entry.runtime) || !entry.package;
+        !['docker', 'podman', 'apple_container'].includes(entry.runtime) ||
+        !entry.package ||
+        !runtimePluginAvailable(entry.runtime);
       deploy.title = deploy.disabled
-        ? 'This catalog entry has no supported local container package.'
+        ? 'This catalog entry has no installed local runtime provider or supported container package.'
         : 'Review and deploy this immutable workload.';
       deploy.onclick = () => renderCatalogDeploymentEditor(root, entry);
       const remove = document.createElement('button');
@@ -3637,7 +3639,7 @@ function renderComposeImportEditor(root) {
   runtimeLabel.textContent = 'Runtime';
   const runtime = document.createElement('select');
   runtime.name = 'runtime';
-  for (const value of ['docker', 'podman']) {
+  for (const value of ['docker', 'podman'].filter(runtimePluginAvailable)) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent = value[0].toUpperCase() + value.slice(1);
@@ -3659,6 +3661,13 @@ function renderComposeImportEditor(root) {
   submit.className = 'soft-button';
   submit.textContent = 'Import catalog entries';
   actions.append(cancel, submit);
+  if (!runtime.options.length) {
+    const unavailable = document.createElement('p');
+    unavailable.className = 'login-error';
+    unavailable.textContent =
+      'Install Docker or Podman before importing deployable Compose metadata.';
+    form.append(unavailable);
+  }
   form.append(
     source,
     runtimeLabel,
@@ -3711,6 +3720,10 @@ function runtimePluginId(runtime) {
   return runtime === 'apple_container' ? 'containers.apple' : `containers.${runtime}`;
 }
 
+function runtimePluginAvailable(runtime) {
+  return visiblePluginIds?.has(runtimePluginId(runtime)) ?? false;
+}
+
 function renderStackEditor(root, apps, catalog) {
   root.replaceChildren();
   const editor = document.createElement('section');
@@ -3741,7 +3754,7 @@ function renderStackEditor(root, apps, catalog) {
   runtimeLabel.textContent = 'Runtime';
   const runtime = document.createElement('select');
   runtime.name = 'runtime';
-  for (const value of ['docker', 'podman', 'apple_container']) {
+  for (const value of ['docker', 'podman', 'apple_container'].filter(runtimePluginAvailable)) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent = value[0].toUpperCase() + value.slice(1);
@@ -3788,6 +3801,7 @@ function renderStackEditor(root, apps, catalog) {
   save.type = 'submit';
   save.className = 'soft-button';
   save.textContent = 'Create stack';
+  save.disabled = runtime.options.length === 0;
   actions.append(cancel, save);
   form.append(runtimeLabel, appsLabel, feedback, actions);
   form.onsubmit = async (event) => {
