@@ -3251,6 +3251,7 @@ async function renderAppsManager(root) {
   });
   let stacks = [];
   let catalog = [];
+  const runtimeNetworks = [];
   try {
     stacks = await pluginOperation('apps.core', 'list_stacks', {});
   } catch (error) {
@@ -3260,6 +3261,20 @@ async function renderAppsManager(root) {
     catalog = await pluginOperation('apps.core', 'list_catalog', {});
   } catch (error) {
     if (error.status !== 403) throw error;
+  }
+  for (const runtime of ['docker', 'podman', 'apple_container'].filter(runtimePluginAvailable)) {
+    try {
+      runtimeNetworks.push({
+        runtime,
+        networks: parseRuntimeNetworkNames(
+          await pluginOperation(runtimePluginId(runtime), 'list_networks', {}),
+        ),
+      });
+    } catch (error) {
+      // Network inventory has its own capability. Do not leak it just because this user may
+      // manage a launcher, and do not make the rest of Apps unusable when it is denied.
+      if (error.status !== 403) throw error;
+    }
   }
   const grid = document.createElement('section');
   grid.className = 'apps-manager-grid';
@@ -3461,6 +3476,46 @@ async function renderAppsManager(root) {
       stackGrid.append(card);
     }
     shell.append(stackHeading, stackGrid);
+  }
+  if (runtimeNetworks.length) {
+    const networksHeading = document.createElement('div');
+    networksHeading.className = 'section-title';
+    const networksTitle = document.createElement('h2');
+    networksTitle.textContent = 'Runtime networks';
+    const networksHint = document.createElement('span');
+    networksHint.className = 'hint';
+    networksHint.textContent =
+      'On-demand inventory; network details stay with the runtime provider';
+    networksHeading.append(networksTitle, networksHint);
+    const networksGrid = document.createElement('section');
+    networksGrid.className = 'apps-manager-grid';
+    for (const { runtime, networks } of runtimeNetworks) {
+      const card = document.createElement('article');
+      card.className = 'app-manager-card';
+      const name = document.createElement('strong');
+      name.textContent =
+        runtime === 'apple_container'
+          ? 'Apple Container'
+          : runtime[0].toUpperCase() + runtime.slice(1);
+      const detail = document.createElement('span');
+      detail.textContent = networks.length
+        ? `${networks.length} network${networks.length === 1 ? '' : 's'} · ${networks.join(', ')}`
+        : 'No user-defined networks';
+      const controls = document.createElement('div');
+      controls.className = 'app-manager-controls';
+      const manage = document.createElement('button');
+      manage.type = 'button';
+      manage.className = 'link-button';
+      manage.textContent = 'Network tools';
+      manage.onclick = () =>
+        renderPluginTools(root, runtimePluginId(runtime)).catch((error) =>
+          renderPluginError(root, error),
+        );
+      controls.append(manage);
+      card.append(name, detail, controls);
+      networksGrid.append(card);
+    }
+    shell.append(networksHeading, networksGrid);
   }
   root.append(shell);
 }
@@ -3726,6 +3781,37 @@ async function pluginOperation(pluginId, operation, input) {
 
 function runtimePluginId(runtime) {
   return runtime === 'apple_container' ? 'containers.apple' : `containers.${runtime}`;
+}
+
+// Docker and Podman emit one JSON object per line with Go-template JSON formatting, while Apple
+// Container returns a JSON list. Normalize only the portable display name and deliberately ignore
+// provider-specific inspection fields.
+function parseRuntimeNetworkNames(result) {
+  const output = typeof result?.output === 'string' ? result.output : '';
+  if (!output.trim()) return [];
+  let records;
+  try {
+    records = JSON.parse(output);
+  } catch {
+    records = output
+      .split('\n')
+      .filter(Boolean)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line)];
+        } catch {
+          return [];
+        }
+      });
+  }
+  const values = Array.isArray(records) ? records : [records];
+  return [
+    ...new Set(
+      values
+        .map((network) => network?.name || network?.Name)
+        .filter((name) => typeof name === 'string' && name.length > 0 && name.length <= 128),
+    ),
+  ].sort((left, right) => left.localeCompare(right));
 }
 
 function runtimePluginAvailable(runtime) {
