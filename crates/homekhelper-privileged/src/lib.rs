@@ -50,6 +50,8 @@ pub enum ShareProvider {
 #[serde(rename_all = "snake_case")]
 pub enum ContainerAction {
     List,
+    /// List runtime networks without returning their potentially large inspection metadata.
+    NetworkList,
     /// Pull one immutable OCI image reference. Tags and arbitrary runtime arguments are refused.
     PullImage,
     /// Create from an image already present locally.
@@ -425,7 +427,7 @@ fn validate_container_request(
     volumes: &[ContainerVolume],
     network: Option<&str>,
 ) -> Result<()> {
-    if matches!(action, ContainerAction::List)
+    if matches!(action, ContainerAction::List | ContainerAction::NetworkList)
         && id.is_none()
         && image.is_none()
         && devices.is_empty()
@@ -448,7 +450,9 @@ fn validate_container_request(
     let Some(id) = id else {
         bail!("container id is required")
     };
-    if matches!(action, ContainerAction::List) || !valid_container_identifier(id) {
+    if matches!(action, ContainerAction::List | ContainerAction::NetworkList)
+        || !valid_container_identifier(id)
+    {
         bail!("invalid typed container request")
     }
     match action {
@@ -1306,6 +1310,34 @@ mod tests {
                 &ContainerAction::PullImage,
                 Some("not-allowed"),
                 Some(&image),
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn network_listing_has_no_identifier_or_runtime_argument_surface() {
+        assert!(
+            validate_container_request(
+                &ContainerAction::NetworkList,
+                None,
+                None,
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_container_request(
+                &ContainerAction::NetworkList,
+                Some("not-allowed"),
+                None,
                 &[],
                 &[],
                 &[],

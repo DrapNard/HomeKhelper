@@ -368,6 +368,16 @@ impl Plugin for AppleContainerPlugin {
         if self.network_supported {
             operations.extend([
                 PluginOperation {
+                    id: "list_networks".into(),
+                    title: "List networks".into(),
+                    description:
+                        "List Apple Container user-defined networks on demand (macOS 26 or later)."
+                            .into(),
+                    kind: OperationKind::Query,
+                    capability: "containers.network.view".into(),
+                    input_example: serde_json::json!({}),
+                },
+                PluginOperation {
                     id: "ensure_network".into(),
                     title: "Create isolated network".into(),
                     description: "Create one named Apple Container network (macOS 26 or later)."
@@ -396,6 +406,7 @@ impl Plugin for AppleContainerPlugin {
             "logs" | "create" | "start" | "stop" | "restart" | "remove" => {
                 Ok(format!("container:{}", container_id(input)?))
             }
+            "list_networks" if self.network_supported => Ok("plugin:containers.apple".into()),
             "ensure_network" | "remove_network" if self.network_supported => {
                 Ok(format!("container-network:{}", container_id(input)?))
             }
@@ -472,6 +483,14 @@ impl Plugin for AppleContainerPlugin {
                 )
                 .await
             }
+            "list_networks" if self.network_supported => {
+                run(
+                    &self.executable,
+                    &home,
+                    &["network", "list", "--format", "json"],
+                )
+                .await
+            }
             "start" => run(&self.executable, &home, &["start", container_id(&input)?]).await,
             "stop" => {
                 run(
@@ -533,16 +552,19 @@ impl AppleContainerPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, time::SystemTime};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static TEST_EXECUTABLE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     fn test_executable(contents: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let sequence = TEST_EXECUTABLE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let directory = std::env::temp_dir().join(format!(
-            "homekhelper-apple-container-test-{}-{nanos}",
-            std::process::id()
+            "homekhelper-apple-container-test-{}-{sequence}",
+            std::process::id(),
         ));
         fs::create_dir_all(&directory).unwrap();
         let executable = directory.join("container");
@@ -620,10 +642,10 @@ mod tests {
             network_supported: false,
         };
         assert!(
-            plugin
-                .operations()
-                .iter()
-                .all(|operation| operation.id != "ensure_network")
+            plugin.operations().iter().all(|operation| !matches!(
+                operation.id.as_str(),
+                "ensure_network" | "list_networks"
+            ))
         );
         assert!(
             plugin
@@ -789,6 +811,29 @@ mod tests {
             serde_json::json!({"output":"created"})
         );
         fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_listing_uses_only_documented_json_output() {
+        let executable = test_executable(
+            "#!/bin/sh\n\\
+             test \"$#\" = 4\n\\
+             test \"$1\" = network\n\\
+             test \"$2\" = list\n\\
+             test \"$3\" = --format\n\\
+             test \"$4\" = json\n\\
+             printf '%s' '[{\"name\":\"private\"}]'\n",
+        );
+        let plugin = AppleContainerPlugin {
+            executable: executable.clone(),
+            network_supported: true,
+        };
+        let result = plugin.invoke("list_networks", serde_json::json!({})).await;
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+        assert_eq!(
+            result.unwrap(),
+            serde_json::json!({"output":"[{\"name\":\"private\"}]"})
+        );
     }
 
     #[tokio::test]

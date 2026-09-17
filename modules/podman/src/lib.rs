@@ -145,6 +145,13 @@ impl Plugin for PodmanPlugin {
                 "containers.view",
             ),
             (
+                "list_networks",
+                "List networks",
+                "List Podman networks on demand without inspecting containers.",
+                OperationKind::Query,
+                "containers.network.view",
+            ),
+            (
                 "logs",
                 "Read container logs",
                 "Read the latest bounded Podman logs for one container.",
@@ -216,7 +223,7 @@ impl Plugin for PodmanPlugin {
                 description: description.into(),
                 kind,
                 capability: capability.into(),
-                input_example: if id == "list" {
+                input_example: if matches!(id, "list" | "list_networks") {
                     serde_json::json!({})
                 } else if id == "pull_image" {
                     serde_json::json!({"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
@@ -236,7 +243,7 @@ impl Plugin for PodmanPlugin {
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "pull_image" => Ok("plugin:containers.podman".into()),
+            "list" | "list_networks" | "pull_image" => Ok("plugin:containers.podman".into()),
             "logs" | "create" | "start" | "stop" | "restart" | "remove" | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
@@ -281,6 +288,18 @@ impl Plugin for PodmanPlugin {
             "list" => {
                 self.call(
                     ContainerAction::List,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
+            }
+            "list_networks" => {
+                self.call(
+                    ContainerAction::NetworkList,
                     None,
                     None,
                     Vec::new(),

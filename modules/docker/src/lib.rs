@@ -131,6 +131,15 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "list_networks".into(),
+                title: "List networks".into(),
+                description: "List Docker networks on demand without inspecting containers."
+                    .into(),
+                kind: OperationKind::Query,
+                capability: "containers.network.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
                 id: "logs".into(),
                 title: "Read container logs".into(),
                 description: "Read the latest bounded Docker logs for one container.".into(),
@@ -225,7 +234,7 @@ impl Plugin for DockerPlugin {
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "pull_image" => Ok("plugin:containers.docker".into()),
+            "list" | "list_networks" | "pull_image" => Ok("plugin:containers.docker".into()),
             "logs" | "create" | "start" | "stop" | "restart" | "remove" | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
@@ -266,6 +275,18 @@ impl Plugin for DockerPlugin {
             "list" => {
                 self.call(
                     ContainerAction::List,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
+            }
+            "list_networks" => {
+                self.call(
+                    ContainerAction::NetworkList,
                     None,
                     None,
                     Vec::new(),

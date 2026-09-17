@@ -160,6 +160,9 @@ impl SystemActions for LinuxActions {
             ContainerAction::List => {
                 command.args(["ps", "--all", "--format", "{{json .}}"]);
             }
+            ContainerAction::NetworkList => {
+                command.args(["network", "ls", "--format", "{{json .}}"]);
+            }
             ContainerAction::PullImage => {
                 command.args(["image", "pull", image.expect("validated container image")]);
             }
