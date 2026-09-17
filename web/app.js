@@ -3866,8 +3866,14 @@ function renderStackEditor(root, apps, catalog) {
   const appsById = new Map(apps.map((app) => [app.id, app]));
   const updateEligibleApps = () => {
     appIds.replaceChildren();
+    const stackNetwork = String(form.elements.network?.value || '').trim();
     const eligible = catalog.filter(
-      (entry) => entry.runtime === runtime.value && entry.package && appsById.has(entry.id),
+      (entry) =>
+        entry.runtime === runtime.value &&
+        entry.package &&
+        appsById.has(entry.id) &&
+        (runtime.value !== 'apple_container' ||
+          entry.package.deployment?.networks?.some((network) => network.name === stackNetwork)),
     );
     for (const entry of eligible) {
       const option = document.createElement('option');
@@ -3879,6 +3885,7 @@ function renderStackEditor(root, apps, catalog) {
     appIds.disabled = eligible.length === 0;
   };
   runtime.onchange = updateEligibleApps;
+  form.elements.network.oninput = updateEligibleApps;
   updateEligibleApps();
   appsLabel.append(appIds);
   const feedback = document.createElement('p');
@@ -3917,10 +3924,21 @@ function renderStackEditor(root, apps, catalog) {
     feedback.hidden = true;
     try {
       await pluginOperation(runtimePlugin, 'ensure_network', { id: network });
+      const attached = [];
       try {
+        if (runtimeName !== 'apple_container') {
+          for (const id of stack.app_ids) {
+            await pluginOperation(runtimePlugin, 'connect_network', { id, network });
+            attached.push(id);
+          }
+        }
         await pluginOperation('apps.core', 'upsert_stack', stack);
       } catch (error) {
-        await pluginOperation(runtimePlugin, 'remove_network', { id: network }).catch(() => {});
+        for (const id of attached.reverse()) {
+          await pluginOperation(runtimePlugin, 'disconnect_network', { id, network }).catch(
+            () => {},
+          );
+        }
         throw error;
       }
       toast('Application stack created');

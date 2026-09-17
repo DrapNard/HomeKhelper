@@ -657,7 +657,7 @@ async fn main() -> Result<()> {
                 .send()
                 .await?
                 .error_for_status()?;
-            let runtime_name = match runtime {
+            let runtime_name = match &runtime {
                 AppRuntime::Docker => "docker",
                 AppRuntime::Podman => "podman",
                 AppRuntime::AppleContainer => "apple_container",
@@ -667,10 +667,38 @@ async fn main() -> Result<()> {
                 "id": id,
                 "name": name,
                 "runtime": runtime_name,
-                "app_ids": apps,
+                "app_ids": apps.clone(),
                 "network": network,
                 "enabled": true,
             });
+            let mut attached = Vec::new();
+            if !matches!(runtime, AppRuntime::AppleContainer) {
+                let connect_url = format!(
+                    "{}/api/v1/plugins/{encoded_plugin}/operations/connect_network",
+                    cli.server
+                );
+                for app_id in &apps {
+                    let response = client
+                        .post(&connect_url)
+                        .json(&serde_json::json!({"id": app_id, "network": stack["network"]}))
+                        .send()
+                        .await?;
+                    if let Err(error) = response.error_for_status() {
+                        for attached_id in attached.iter().rev() {
+                            let _ = client
+                                .post(format!(
+                                    "{}/api/v1/plugins/{encoded_plugin}/operations/disconnect_network",
+                                    cli.server
+                                ))
+                                .json(&serde_json::json!({"id": attached_id, "network": stack["network"]}))
+                                .send()
+                                .await;
+                        }
+                        return Err(error.into());
+                    }
+                    attached.push(app_id);
+                }
+            }
             let response = client
                 .post(format!(
                     "{}/api/v1/plugins/apps.core/operations/upsert_stack",
@@ -680,14 +708,16 @@ async fn main() -> Result<()> {
                 .send()
                 .await?;
             if !response.status().is_success() {
-                let _ = client
-                    .post(format!(
-                        "{}/api/v1/plugins/{encoded_plugin}/operations/remove_network",
-                        cli.server
-                    ))
-                    .json(&serde_json::json!({"id": stack["network"]}))
-                    .send()
-                    .await;
+                for attached_id in attached.iter().rev() {
+                    let _ = client
+                        .post(format!(
+                            "{}/api/v1/plugins/{encoded_plugin}/operations/disconnect_network",
+                            cli.server
+                        ))
+                        .json(&serde_json::json!({"id": attached_id, "network": stack["network"]}))
+                        .send()
+                        .await;
+                }
                 anyhow::bail!("stack metadata was rejected: {}", response.status());
             }
             println!("{}", serde_json::to_string_pretty(&stack)?);

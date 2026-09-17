@@ -499,13 +499,26 @@ impl AppsPlugin {
             AppStackRuntime::AppleContainer => "apple_container",
         };
         if stack.app_ids.iter().any(|id| {
+            let Some(entry) = catalog.iter().find(|entry| {
+                entry.id == *id && entry.runtime == runtime && entry.package.is_some()
+            }) else {
+                return true;
+            };
             !apps.iter().any(|app| app.id == *id)
-                || !catalog.iter().any(|entry| {
-                    entry.id == *id && entry.runtime == runtime && entry.package.is_some()
-                })
+                || matches!(stack.runtime, AppStackRuntime::AppleContainer)
+                    && !entry
+                        .package
+                        .as_ref()
+                        .and_then(|package| package.deployment.as_ref())
+                        .is_some_and(|deployment| {
+                            deployment
+                                .networks
+                                .iter()
+                                .any(|network| network.name == stack.network)
+                        })
         }) {
             return Err(anyhow!(
-                "every stack workload must be deployed and have a catalog package for the selected runtime"
+                "every stack workload must be deployed and have a catalog package for the selected runtime; Apple Container workloads must declare the stack network before creation"
             ));
         }
         Ok(())
@@ -1220,6 +1233,68 @@ mod tests {
             }),
         }];
         assert!(AppsPlugin::validate_stack_members(&stack, &[], &catalog).is_err());
+    }
+
+    #[test]
+    fn apple_stacks_require_workloads_created_on_the_declared_network() {
+        let stack = AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: "media".into(),
+            name: "Media".into(),
+            runtime: AppStackRuntime::AppleContainer,
+            app_ids: vec!["jellyfin".into()],
+            network: "media-private".into(),
+            enabled: true,
+        };
+        let app = App {
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            url: "https://media.example".into(),
+            embed_url: None,
+            icon: None,
+            enabled: true,
+        };
+        let mut entry = AppCatalogEntry {
+            manifest_version: APP_MANIFEST_VERSION,
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            runtime: "apple_container".into(),
+            description: "Media".into(),
+            package: Some(AppPackage {
+                format_version: APP_PACKAGE_FORMAT_VERSION,
+                image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
+                deployment: Some(ContainerDeployment {
+                    ports: Vec::new(),
+                    volumes: Vec::new(),
+                    networks: Vec::new(),
+                    secret_environment: Vec::new(),
+                    requested_capabilities: Vec::new(),
+                    privileged_access: Vec::new(),
+                    launcher: None,
+                }),
+            }),
+        };
+        assert!(
+            AppsPlugin::validate_stack_members(
+                &stack,
+                std::slice::from_ref(&app),
+                std::slice::from_ref(&entry),
+            )
+            .is_err()
+        );
+        entry
+            .package
+            .as_mut()
+            .unwrap()
+            .deployment
+            .as_mut()
+            .unwrap()
+            .networks
+            .push(AppNetwork {
+                name: "media-private".into(),
+                exposure: NetworkExposure::Internal,
+            });
+        assert!(AppsPlugin::validate_stack_members(&stack, &[app], &[entry]).is_ok());
     }
 
     #[test]
