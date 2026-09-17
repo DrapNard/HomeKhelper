@@ -121,7 +121,7 @@ compose_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
 import json
 import os
 
-document = "services:\n  web:\n    image: " + os.environ['HOMEKHELPER_E2E_IMAGE'] + "\n    ports:\n      - '18080:8080'\n"
+document = "services:\n  web:\n    image: " + os.environ['HOMEKHELPER_E2E_IMAGE'] + "\n    ports:\n      - '18080:8080'\n    volumes:\n      - app-data:/var/lib/web:ro\nvolumes:\n  app-data: {}\n"
 print(json.dumps({'runtime': 'docker', 'prefix': 'e2e', 'document': document}))
 PY
 )
@@ -129,6 +129,7 @@ compose_import=$(invoke_apps import_compose "$compose_payload")
 printf '%s' "$compose_import" | grep --fixed-strings --quiet 'e2e-web'
 catalog=$(invoke_apps list_catalog '{}')
 printf '%s' "$catalog" | grep --fixed-strings --quiet 'e2e-web'
+printf '%s' "$catalog" | grep --fixed-strings --quiet 'app-data'
 invoke_apps remove_catalog '{"id":"e2e-web"}' >/dev/null
 
 invoke start "{\"id\":\"$container_name\"}" >/dev/null
