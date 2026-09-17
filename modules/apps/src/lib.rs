@@ -204,6 +204,7 @@ pub struct ComposeService {
     pub container_name: Option<String>,
     pub networks: Vec<String>,
     pub ports: Vec<PublishedPort>,
+    pub volumes: Vec<ManagedVolume>,
 }
 
 #[derive(Deserialize)]
@@ -214,6 +215,8 @@ struct ComposeDocument {
     services: BTreeMap<String, ComposeServiceInput>,
     #[serde(default)]
     networks: BTreeMap<String, serde_yaml::Value>,
+    #[serde(default)]
+    volumes: BTreeMap<String, serde_yaml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -226,16 +229,22 @@ struct ComposeServiceInput {
     networks: Vec<String>,
     #[serde(default)]
     ports: Vec<String>,
+    #[serde(default)]
+    volumes: Vec<String>,
 }
 
-/// Parse services, numeric TCP ports, and named networks from a safe Compose subset. Bind
-/// mounts, environment literals, command overrides, privileged mode, and extension keys are
-/// intentionally not accepted; they need typed HomeKhelper equivalents.
+/// Parse services, numeric TCP ports, named networks, and declared managed volumes from a safe
+/// Compose subset. Host bind mounts, environment literals, command overrides, privileged mode,
+/// and extension keys are intentionally not accepted; they need typed HomeKhelper equivalents.
 pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
     let parsed: ComposeDocument = serde_yaml::from_str(document)
         .map_err(|error| anyhow!("Compose document is not in the supported subset: {error}"))?;
     let _ = parsed.version;
-    if parsed.services.is_empty() || parsed.services.len() > 64 || parsed.networks.len() > 32 {
+    if parsed.services.is_empty()
+        || parsed.services.len() > 64
+        || parsed.networks.len() > 32
+        || parsed.volumes.len() > MAX_DEPLOYMENT_VOLUMES
+    {
         return Err(anyhow!(
             "Compose document exceeds supported service or network limits"
         ));
@@ -246,6 +255,13 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
         .any(|name| !portable_identifier(name))
     {
         return Err(anyhow!("Compose network name is invalid"));
+    }
+    let declared_volumes: BTreeSet<_> = parsed.volumes.keys().cloned().collect();
+    if declared_volumes
+        .iter()
+        .any(|name| !portable_identifier(name))
+    {
+        return Err(anyhow!("Compose managed volume name is invalid"));
     }
     let mut services = Vec::with_capacity(parsed.services.len());
     for (id, service) in parsed.services {
@@ -278,12 +294,33 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
         if ports.len() > MAX_DEPLOYMENT_PORTS {
             return Err(anyhow!("Compose service has too many ports"));
         }
+        let mut volumes = Vec::with_capacity(service.volumes.len());
+        for volume in service.volumes {
+            let volume = parse_compose_managed_volume(&volume)?;
+            if !declared_volumes.contains(&volume.name) {
+                return Err(anyhow!(
+                    "Compose service references an undeclared managed volume"
+                ));
+            }
+            volumes.push(volume);
+        }
+        if volumes.len() > MAX_DEPLOYMENT_VOLUMES
+            || volumes
+                .iter()
+                .map(|volume| &volume.name)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != volumes.len()
+        {
+            return Err(anyhow!("Compose service managed volumes are invalid"));
+        }
         services.push(ComposeService {
             id,
             image: service.image,
             container_name: service.container_name,
             networks: service.networks,
             ports,
+            volumes,
         });
     }
     Ok(ComposeImport {
@@ -315,6 +352,26 @@ fn parse_compose_port(value: &str) -> Result<PublishedPort> {
         host_port: Some(host_port),
         container_port,
         protocol: TransportProtocol::Tcp,
+    })
+}
+
+fn parse_compose_managed_volume(value: &str) -> Result<ManagedVolume> {
+    let (mapping, read_only) = value
+        .strip_suffix(":ro")
+        .map_or((value, false), |mapping| (mapping, true));
+    let (name, mount_path) = mapping
+        .split_once(':')
+        .ok_or_else(|| anyhow!("Compose managed volume must use NAME:/container/path[:ro]"))?;
+    if !portable_identifier(name) || !valid_container_path(mount_path) {
+        return Err(anyhow!("Compose managed volume is invalid"));
+    }
+    Ok(ManagedVolume {
+        name: name.into(),
+        mount_path: mount_path.into(),
+        read_only,
+        // Compose has no safe portable spelling for a Btrfs storage request. It is configured
+        // through HomeKhelper's typed app manifest instead.
+        btrfs_compression: None,
     })
 }
 
@@ -871,7 +928,7 @@ impl Plugin for AppsPlugin {
                             image: service.image,
                             deployment: Some(ContainerDeployment {
                                 ports: service.ports,
-                                volumes: Vec::new(),
+                                volumes: service.volumes,
                                 networks: service
                                     .networks
                                     .into_iter()
@@ -1114,6 +1171,15 @@ mod tests {
         let import = parse_compose_subset(&valid).unwrap();
         assert_eq!(import.services[0].ports[0].container_port, 80);
         assert_eq!(import.networks, vec!["private"]);
+
+        let managed_volume = format!(
+            "services:\n  web:\n    image: {image}\n    volumes: [\"app-data:/var/lib/web:ro\"]\nvolumes:\n  app-data: {{}}\n"
+        );
+        let import = parse_compose_subset(&managed_volume).unwrap();
+        assert_eq!(import.services[0].volumes[0].name, "app-data");
+        assert!(import.services[0].volumes[0].read_only);
+        let undeclared = managed_volume.replace("volumes:\n  app-data: {}\n", "");
+        assert!(parse_compose_subset(&undeclared).is_err());
 
         let unsafe_document =
             format!("services:\n  web:\n    image: {image}\n    privileged: true\n");

@@ -116,6 +116,10 @@ enum AppCommand {
         /// May be repeated. The runtime helper validates the parsed mapping again.
         #[arg(long = "publish")]
         published_ports: Vec<String>,
+        /// Create a helper-managed data volume as NAME:/absolute/container/path[:ro]. This is
+        /// never a host bind-mount path.
+        #[arg(long = "volume")]
+        managed_volumes: Vec<String>,
     },
     /// Manage named application stacks and their isolated Docker or Podman network.
     Stack {
@@ -216,6 +220,32 @@ fn parse_published_port(value: &str) -> Result<serde_json::Value> {
         "host_port": host_port,
         "container_port": container_port,
         "protocol": protocol,
+    }))
+}
+
+fn parse_managed_volume(value: &str) -> Result<serde_json::Value> {
+    let (mapping, read_only) = value
+        .strip_suffix(":ro")
+        .map_or((value, false), |mapping| (mapping, true));
+    let (name, mount_path) = mapping
+        .split_once(':')
+        .context("managed volume must use NAME:/container/path[:ro]")?;
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || !mount_path.starts_with('/')
+        || mount_path == "/"
+        || mount_path.contains("//")
+        || mount_path.split('/').any(|part| part == "..")
+    {
+        anyhow::bail!("managed volume is invalid")
+    }
+    Ok(serde_json::json!({
+        "name": name,
+        "mount_path": mount_path,
+        "read_only": read_only,
     }))
 }
 
@@ -444,6 +474,7 @@ async fn main() -> Result<()> {
                     icon,
                     network,
                     published_ports,
+                    managed_volumes,
                 },
         } => {
             let plugin_id = runtime.plugin_id();
@@ -457,18 +488,30 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|value| parse_published_port(value))
                 .collect::<Result<Vec<_>>>()?;
+            let volumes = managed_volumes
+                .iter()
+                .map(|value| parse_managed_volume(value))
+                .collect::<Result<Vec<_>>>()?;
             let create_input = match runtime {
-                AppRuntime::AppleContainer => serde_json::json!({
-                    "id": id,
-                    "image": image,
-                    "networks": network.map(|network| vec![network]),
-                    "ports": ports,
-                }),
+                AppRuntime::AppleContainer => {
+                    if !volumes.is_empty() {
+                        anyhow::bail!(
+                            "managed volumes are not yet supported by Apple Container; refusing to ignore them"
+                        )
+                    }
+                    serde_json::json!({
+                        "id": id,
+                        "image": image,
+                        "networks": network.map(|network| vec![network]),
+                        "ports": ports,
+                    })
+                }
                 AppRuntime::Docker | AppRuntime::Podman => serde_json::json!({
                     "id": id,
                     "image": image,
                     "network": network,
                     "ports": ports,
+                    "volumes": volumes,
                 }),
             };
             client
@@ -816,6 +859,22 @@ mod tests {
         );
         for value in ["0:80", "80:0", "127.0.0.1:80:80", "80:80/tcp", "80;rm:80"] {
             assert!(parse_published_port(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn managed_volumes_are_typed_and_never_accept_host_source_syntax() {
+        assert_eq!(
+            parse_managed_volume("app-data:/var/lib/app:ro").unwrap(),
+            serde_json::json!({"name":"app-data","mount_path":"/var/lib/app","read_only":true})
+        );
+        for value in [
+            "/host:/container",
+            "data:relative",
+            "data:/",
+            "data:/var/../etc",
+        ] {
+            assert!(parse_managed_volume(value).is_err(), "{value}");
         }
     }
 
