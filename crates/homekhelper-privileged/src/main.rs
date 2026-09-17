@@ -172,7 +172,11 @@ impl SystemActions for LinuxActions {
                 command.args(["logs", "--tail", "200", id.expect("validated container id")]);
             }
             ContainerAction::NetworkCreate => {
-                command.args(["network", "create", id.expect("validated network id")]);
+                let network = id.expect("validated network id");
+                if container_network_exists(binary, network)? {
+                    return Ok(String::new());
+                }
+                command.args(["network", "create", network]);
             }
             ContainerAction::NetworkRemove => {
                 command.args(["network", "rm", id.expect("validated network id")]);
@@ -286,6 +290,17 @@ impl SystemActions for LinuxActions {
         file.sync_data()?;
         Ok(content.len())
     }
+}
+
+/// Network creation is an `ensure` operation at the plugin API. Check through the fixed runtime
+/// command first so a retry or another workload in the same stack never fails merely because the
+/// named network already exists.
+fn container_network_exists(binary: &str, network: &str) -> Result<bool> {
+    let status = system_command(binary)
+        .args(["network", "inspect", network])
+        .status()
+        .with_context(|| format!("inspect container network {network}"))?;
+    Ok(status.success())
 }
 
 fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<PathBuf> {

@@ -140,6 +140,9 @@ test "$(docker inspect --format '{{.State.Running}}' "$container_name")" = false
 
 invoke ensure_network "{\"id\":\"$network_name\"}" >/dev/null
 docker network inspect "$network_name" >/dev/null
+# Stack/application deployment may retry this operation. It must remain an idempotent ensure,
+# not surface Docker's "already exists" error to the browser.
+invoke ensure_network "{\"id\":\"$network_name\"}" >/dev/null
 invoke remove_network "{\"id\":\"$network_name\"}" >/dev/null
 ! docker network inspect "$network_name" >/dev/null 2>&1
 
