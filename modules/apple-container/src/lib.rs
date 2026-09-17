@@ -38,6 +38,18 @@ struct ApplePublishedPort {
     protocol: ApplePortProtocol,
 }
 
+#[derive(serde::Deserialize)]
+struct AppleManagedVolume {
+    name: String,
+    mount_path: String,
+    #[serde(default)]
+    read_only: bool,
+    /// Apple Container native volumes use their own ext4 image format. Btrfs-specific policy
+    /// therefore cannot be meaningfully applied on macOS and must fail explicitly.
+    #[serde(default)]
+    btrfs_compression: Option<serde_json::Value>,
+}
+
 #[derive(serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 enum ApplePortProtocol {
@@ -181,6 +193,48 @@ fn parse_networks(input: &serde_json::Value, supported: bool) -> Result<Vec<Stri
         bail!("Apple Container user-defined networks require macOS 26 or later")
     }
     Ok(networks)
+}
+
+fn parse_managed_volumes(
+    input: &serde_json::Value,
+    container: &str,
+) -> Result<Vec<(String, AppleManagedVolume)>> {
+    let volumes: Vec<AppleManagedVolume> = input
+        .get("volumes")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    if volumes.len() > 32 {
+        bail!("too many managed volumes")
+    }
+    let mut names = BTreeSet::new();
+    let mut result = Vec::with_capacity(volumes.len());
+    for volume in volumes {
+        if !valid_network_name(&volume.name)
+            || !names.insert(volume.name.clone())
+            || !valid_container_mount_path(&volume.mount_path)
+        {
+            bail!("managed volume is invalid")
+        }
+        if volume.btrfs_compression.is_some() {
+            bail!("Btrfs compression is unsupported for Apple Container native volumes")
+        }
+        let name = format!("hk-{container}-{}", volume.name);
+        if name.len() > 128 {
+            bail!("managed Apple Container volume name is too long")
+        }
+        result.push((name, volume));
+    }
+    Ok(result)
+}
+
+fn valid_container_mount_path(value: &str) -> bool {
+    value.starts_with('/')
+        && value != "/"
+        && value.len() <= 512
+        && !value.contains("//")
+        && !value.split('/').any(|part| part == "..")
 }
 
 #[async_trait]
@@ -329,6 +383,14 @@ impl Plugin for AppleContainerPlugin {
                         "--publish".to_owned(),
                         format!("{}:{}{protocol}", port.host_port, port.container_port),
                     ]);
+                }
+                for (name, volume) in parse_managed_volumes(&input, container_id(&input)?)? {
+                    let mut mount =
+                        format!("type=volume,source={name},target={}", volume.mount_path);
+                    if volume.read_only {
+                        mount.push_str(",readonly");
+                    }
+                    arguments.extend(["--mount".to_owned(), mount]);
                 }
                 arguments.push(image.to_owned());
                 run_owned(&self.executable, &home, arguments).await
@@ -539,6 +601,45 @@ mod tests {
             .await;
         fs::remove_dir_all(executable.parent().unwrap()).unwrap();
         assert_eq!(result.unwrap(), serde_json::json!({"output":"created"}));
+    }
+
+    #[tokio::test]
+    async fn create_uses_a_namespaced_native_volume_without_host_paths() {
+        let executable = test_executable(
+            "#!/bin/sh\n\\
+             test \"$1\" = create\n\\
+             test \"$2\" = --name\n\\
+             test \"$3\" = web\n\\
+             test \"$4\" = --mount\n\\
+             test \"$5\" = type=volume,source=hk-web-app-data,target=/var/lib/app,readonly\n\\
+             printf '%s' created\n",
+        );
+        let plugin = AppleContainerPlugin {
+            executable: executable.clone(),
+            network_supported: true,
+        };
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let result = plugin
+            .invoke(
+                "create",
+                serde_json::json!({
+                    "id":"web",
+                    "image":image,
+                    "volumes":[{"name":"app-data","mount_path":"/var/lib/app","read_only":true}]
+                }),
+            )
+            .await;
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+        assert_eq!(result.unwrap(), serde_json::json!({"output":"created"}));
+    }
+
+    #[test]
+    fn apple_native_volumes_refuse_btrfs_specific_metadata() {
+        assert!(parse_managed_volumes(
+            &serde_json::json!({"volumes":[{"name":"data","mount_path":"/data","btrfs_compression":"zstd"}]}),
+            "web",
+        )
+        .is_err());
     }
 
     #[tokio::test]

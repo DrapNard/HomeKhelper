@@ -493,19 +493,13 @@ async fn main() -> Result<()> {
                 .map(|value| parse_managed_volume(value))
                 .collect::<Result<Vec<_>>>()?;
             let create_input = match runtime {
-                AppRuntime::AppleContainer => {
-                    if !volumes.is_empty() {
-                        anyhow::bail!(
-                            "managed volumes are not yet supported by Apple Container; refusing to ignore them"
-                        )
-                    }
-                    serde_json::json!({
-                        "id": id,
-                        "image": image,
-                        "networks": network.map(|network| vec![network]),
-                        "ports": ports,
-                    })
-                }
+                AppRuntime::AppleContainer => serde_json::json!({
+                    "id": id,
+                    "image": image,
+                    "networks": network.map(|network| vec![network]),
+                    "ports": ports,
+                    "volumes": volumes,
+                }),
                 AppRuntime::Docker | AppRuntime::Podman => serde_json::json!({
                     "id": id,
                     "image": image,

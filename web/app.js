@@ -3481,9 +3481,6 @@ function renderCatalogDeploymentEditor(root, entry) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
   const unsupported = [
-    ...(entry.runtime === 'apple_container' && deployment.volumes?.length
-      ? ['managed volumes for Apple Container']
-      : []),
     ...(deployment.secret_environment?.length ? ['secret environment'] : []),
     ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
   ];
