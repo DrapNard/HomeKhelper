@@ -81,6 +81,7 @@ pull/deploy/network/stack/remove flow:
 ```bash
 HOMEKHELPER_APPLE_CONTAINER_E2E=true \
 HOMEKHELPER_UI_PASSWORD='temporary test password' \
+HOMEKHELPER_UI_CONTAINER_IMAGE='registry.example/service@sha256:<64-hex-digest>' \
 tools/apple_container_ui_e2e.sh
 ```
 

@@ -5,6 +5,7 @@ set -euo pipefail
 
 : "${HOMEKHELPER_APPLE_CONTAINER_E2E:?set this to true to acknowledge a real macOS Container test}"
 : "${HOMEKHELPER_UI_PASSWORD:?set the disposable HomeKhelper administrator password}"
+: "${HOMEKHELPER_UI_CONTAINER_IMAGE:?set a SHA-256-pinned OCI image for the disposable test}"
 
 if test "$HOMEKHELPER_APPLE_CONTAINER_E2E" != true; then
     printf '%s\n' 'HOMEKHELPER_APPLE_CONTAINER_E2E must be true' >&2
@@ -16,6 +17,10 @@ if test "$(/usr/bin/sw_vers -productVersion | cut -d. -f1)" -lt 26; then
 fi
 if ! test -x /usr/local/bin/container; then
     printf '%s\n' 'Apple Container is not installed at /usr/local/bin/container' >&2
+    exit 2
+fi
+if ! [[ "$HOMEKHELPER_UI_CONTAINER_IMAGE" =~ ^[A-Za-z0-9._/:@-]+@sha256:[A-Fa-f0-9]{64}$ ]]; then
+    printf '%s\n' 'HOMEKHELPER_UI_CONTAINER_IMAGE must be an OCI image pinned with @sha256:<64 hex>' >&2
     exit 2
 fi
 
