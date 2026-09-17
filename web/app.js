@@ -3252,6 +3252,7 @@ async function renderAppsManager(root) {
   let stacks = [];
   let catalog = [];
   const runtimeNetworks = [];
+  const runtimeOperations = await loadRuntimeOperationSets();
   try {
     stacks = await pluginOperation('apps.core', 'list_stacks', {});
   } catch (error) {
@@ -3262,7 +3263,9 @@ async function renderAppsManager(root) {
   } catch (error) {
     if (error.status !== 403) throw error;
   }
-  for (const runtime of ['docker', 'podman', 'apple_container'].filter(runtimePluginAvailable)) {
+  for (const runtime of ['docker', 'podman', 'apple_container'].filter((runtime) =>
+    runtimeSupports(runtimeOperations, runtime, 'list_networks'),
+  )) {
     try {
       runtimeNetworks.push({
         runtime,
@@ -3358,7 +3361,13 @@ async function renderAppsManager(root) {
     card.append(top, controls);
     grid.append(card);
   }
-  addStack.onclick = () => renderStackEditor(root, apps, catalog);
+  addStack.disabled = !['docker', 'podman', 'apple_container'].some((runtime) =>
+    runtimeSupportsStack(runtimeOperations, runtime),
+  );
+  addStack.title = addStack.disabled
+    ? 'No installed runtime supports the required network and lifecycle operations.'
+    : 'Create an isolated application stack.';
+  addStack.onclick = () => renderStackEditor(root, apps, catalog, runtimeOperations);
   importCompose.onclick = () => renderComposeImportEditor(root);
   shell.append(grid);
   if (catalog.length) {
@@ -3389,12 +3398,18 @@ async function renderAppsManager(root) {
       deploy.type = 'button';
       deploy.className = 'link-button';
       deploy.textContent = 'Deploy';
+      const deploymentOperations = [
+        'pull_image',
+        'create',
+        'start',
+        ...(entry.package?.deployment?.networks?.length ? ['ensure_network'] : []),
+      ];
       deploy.disabled =
         !['docker', 'podman', 'apple_container'].includes(entry.runtime) ||
         !entry.package ||
-        !runtimePluginAvailable(entry.runtime);
+        !runtimeSupports(runtimeOperations, entry.runtime, ...deploymentOperations);
       deploy.title = deploy.disabled
-        ? 'This catalog entry has no installed local runtime provider or supported container package.'
+        ? 'This catalog entry needs a runtime operation unsupported by the installed platform.'
         : 'Review and deploy this immutable workload.';
       deploy.onclick = () => renderCatalogDeploymentEditor(root, entry);
       const remove = document.createElement('button');
@@ -3449,6 +3464,10 @@ async function renderAppsManager(root) {
         lifecycle.type = 'button';
         lifecycle.className = 'link-button';
         lifecycle.textContent = label;
+        lifecycle.disabled = !runtimeSupports(runtimeOperations, stack.runtime, action);
+        lifecycle.title = lifecycle.disabled
+          ? 'This lifecycle operation is unsupported by the installed runtime.'
+          : '';
         lifecycle.onclick = () => runStackLifecycle(root, stack, action, lifecycle);
         controls.append(lifecycle);
       }
@@ -3540,6 +3559,7 @@ async function runStackLifecycle(root, stack, action, trigger) {
 function renderCatalogDeploymentEditor(root, entry) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
+  const runtime = entry.runtime;
   const unsupported = [
     ...(deployment.secret_environment?.length ? ['secret environment'] : []),
     ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
@@ -3618,7 +3638,7 @@ function renderCatalogDeploymentEditor(root, entry) {
         container_port: port.container_port,
         protocol: port.protocol,
       }));
-    const runtimePlugin = runtimePluginId(entry.runtime);
+    const runtimePlugin = runtimePluginId(runtime);
     submit.disabled = true;
     feedback.hidden = true;
     try {
@@ -3632,14 +3652,14 @@ function renderCatalogDeploymentEditor(root, entry) {
         ports,
         volumes: deployment.volumes || [],
       };
-      if (entry.runtime === 'apple_container') {
+      if (runtime === 'apple_container') {
         createInput.networks = networks.map((network) => network.name);
       } else {
         createInput.network = primaryNetwork || undefined;
       }
       await pluginOperation(runtimePlugin, 'create', createInput);
       try {
-        if (entry.runtime !== 'apple_container') {
+        if (runtime !== 'apple_container') {
           for (const network of networks.slice(1)) {
             await pluginOperation(runtimePlugin, 'connect_network', {
               id: entry.id,
@@ -3818,7 +3838,40 @@ function runtimePluginAvailable(runtime) {
   return visiblePluginIds?.has(runtimePluginId(runtime)) ?? false;
 }
 
-function renderStackEditor(root, apps, catalog) {
+async function loadRuntimeOperationSets() {
+  const runtimes = ['docker', 'podman', 'apple_container'].filter(runtimePluginAvailable);
+  const results = await Promise.all(
+    runtimes.map(async (runtime) => {
+      try {
+        const operations = await json(
+          `/api/v1/plugins/${encodeURIComponent(runtimePluginId(runtime))}/operations`,
+        );
+        return [runtime, new Set(operations.map((operation) => operation.id))];
+      } catch (error) {
+        // A user who cannot discover a provider receives no operational hints about it. The
+        // runtime itself remains hidden by the central plugin-visibility policy.
+        if (error.status === 403) return [runtime, new Set()];
+        throw error;
+      }
+    }),
+  );
+  return new Map(results);
+}
+
+function runtimeSupports(runtimeOperations, runtime, ...operations) {
+  const available = runtimeOperations.get(runtime);
+  return Boolean(available) && operations.every((operation) => available.has(operation));
+}
+
+function runtimeSupportsStack(runtimeOperations, runtime) {
+  return (
+    runtimeSupports(runtimeOperations, runtime, 'ensure_network', 'start', 'stop', 'restart') &&
+    (runtime === 'apple_container' ||
+      runtimeSupports(runtimeOperations, runtime, 'connect_network'))
+  );
+}
+
+function renderStackEditor(root, apps, catalog, runtimeOperations) {
   root.replaceChildren();
   const editor = document.createElement('section');
   editor.className = 'card manager-editor';
@@ -3848,7 +3901,9 @@ function renderStackEditor(root, apps, catalog) {
   runtimeLabel.textContent = 'Runtime';
   const runtime = document.createElement('select');
   runtime.name = 'runtime';
-  for (const value of ['docker', 'podman', 'apple_container'].filter(runtimePluginAvailable)) {
+  for (const value of ['docker', 'podman', 'apple_container'].filter((runtime) =>
+    runtimeSupportsStack(runtimeOperations, runtime),
+  )) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent = value[0].toUpperCase() + value.slice(1);
