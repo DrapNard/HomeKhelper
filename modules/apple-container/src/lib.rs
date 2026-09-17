@@ -421,7 +421,14 @@ impl Plugin for AppleContainerPlugin {
                 )
                 .await
             }
-            "logs" => run(&self.executable, &home, &["logs", container_id(&input)?]).await,
+            "logs" => {
+                run(
+                    &self.executable,
+                    &home,
+                    &["logs", "-n", "200", container_id(&input)?],
+                )
+                .await
+            }
             "create" => {
                 let image = input
                     .get("image")
@@ -720,6 +727,26 @@ mod tests {
             .await;
         fs::remove_dir_all(executable.parent().unwrap()).unwrap();
         assert_eq!(result.unwrap(), serde_json::json!({"output":"pulled"}));
+    }
+
+    #[tokio::test]
+    async fn logs_use_a_fixed_bounded_tail() {
+        let executable = test_executable(
+            "#!/bin/sh\n\\
+             test \"$#\" = 4\n\\
+             test \"$1\" = logs\n\\
+             test \"$2\" = -n\n\\
+             test \"$3\" = 200\n\\
+             test \"$4\" = web\n\\
+             printf '%s' log\n",
+        );
+        let plugin = AppleContainerPlugin {
+            executable: executable.clone(),
+            network_supported: true,
+        };
+        let result = plugin.invoke("logs", serde_json::json!({"id":"web"})).await;
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+        assert_eq!(result.unwrap(), serde_json::json!({"output":"log"}));
     }
 
     #[test]
