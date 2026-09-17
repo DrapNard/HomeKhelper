@@ -3402,7 +3402,11 @@ async function renderAppsManager(root) {
         'pull_image',
         'create',
         'start',
+        'remove',
         ...(entry.package?.deployment?.networks?.length ? ['ensure_network'] : []),
+        ...(entry.runtime !== 'apple_container' && entry.package?.deployment?.networks?.length > 1
+          ? ['connect_network']
+          : []),
       ];
       deploy.disabled =
         !['docker', 'podman', 'apple_container'].includes(entry.runtime) ||
