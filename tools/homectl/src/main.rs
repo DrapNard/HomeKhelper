@@ -160,11 +160,10 @@ enum StackCommand {
         apps: Vec<String>,
     },
     List,
+    /// Remove only persisted stack metadata. Workloads and their network stay untouched; remove
+    /// a network separately through its runtime provider after it has no attachments.
     Remove {
-        #[arg(value_enum)]
-        runtime: AppRuntime,
         id: String,
-        network: String,
     },
     /// Start every workload declared by one persisted stack.
     Start {
@@ -732,26 +731,9 @@ async fn main() -> Result<()> {
         Command::App {
             command:
                 AppCommand::Stack {
-                    command:
-                        StackCommand::Remove {
-                            runtime,
-                            id,
-                            network,
-                        },
+                    command: StackCommand::Remove { id },
                 },
         } => {
-            let plugin_id = runtime.plugin_id();
-            let encoded_plugin =
-                url::form_urlencoded::byte_serialize(plugin_id.as_bytes()).collect::<String>();
-            client
-                .post(format!(
-                    "{}/api/v1/plugins/{encoded_plugin}/operations/remove_network",
-                    cli.server,
-                ))
-                .json(&serde_json::json!({"id": network}))
-                .send()
-                .await?
-                .error_for_status()?;
             client
                 .post(format!(
                     "{}/api/v1/plugins/apps.core/operations/remove_stack",
@@ -761,7 +743,7 @@ async fn main() -> Result<()> {
                 .send()
                 .await?
                 .error_for_status()?;
-            println!("stack and isolated network removed");
+            println!("stack metadata removed; workloads and runtime network were retained");
         }
         Command::App {
             command:
@@ -965,6 +947,20 @@ mod tests {
             Command::App {
                 command: AppCommand::Stack {
                     command: StackCommand::Restart { id }
+                }
+            } if id == "media"
+        ));
+    }
+
+    #[test]
+    fn stack_removal_only_accepts_the_stack_identifier() {
+        assert!(matches!(
+            Cli::try_parse_from(["homectl", "app", "stack", "remove", "media"])
+                .unwrap()
+                .command,
+            Command::App {
+                command: AppCommand::Stack {
+                    command: StackCommand::Remove { id }
                 }
             } if id == "media"
         ));
