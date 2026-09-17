@@ -37,7 +37,11 @@ ProtectClock=yes
 ProtectControlGroups=no
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
-ProtectKernelTunables=yes
+# Rootful Podman uses Netavark while creating a reviewed network namespace. With this sandbox
+# switch enabled, `/proc/sys` remains read-only inside that namespace and Podman cannot start a
+# networked workload. The typed helper protocol still exposes neither host sysctl writes nor an
+# arbitrary command surface; its container lifecycle operation is the only path to this runtime.
+ProtectKernelTunables=no
 # OCI runtimes set an isolated hostname while creating a reviewed Podman workload. Keeping this
 # sandbox feature enabled makes runc fail before the container starts.
 ProtectHostname=no

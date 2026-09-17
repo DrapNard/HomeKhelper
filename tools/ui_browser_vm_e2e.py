@@ -22,6 +22,10 @@ USERNAME = os.environ.get("HOMEKHELPER_UI_USERNAME", "integration-admin")
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
 DEBUG_PORT = int(os.environ.get("HOMEKHELPER_UI_DEBUG_PORT", "0"))
 CONTAINER_IMAGE = os.environ.get("HOMEKHELPER_UI_CONTAINER_IMAGE")
+CONTAINER_RUNTIME = os.environ.get("HOMEKHELPER_UI_CONTAINER_RUNTIME", "docker")
+
+if CONTAINER_RUNTIME not in {"docker", "podman"}:
+    raise RuntimeError("container UI test runtime must be docker or podman")
 
 
 class DevTools:
@@ -30,6 +34,9 @@ class DevTools:
         authority, _, path = authority_and_path.partition("/")
         host, port = authority.rsplit(":", 1)
         self.socket = socket.create_connection((host, int(port)), timeout=5)
+        # A typed runtime action may wait for a bounded privileged-helper call. Keep the initial
+        # connection quick, but allow the browser evaluation to observe that normal operation.
+        self.socket.settimeout(35)
         nonce = base64.b64encode(secrets.token_bytes(16)).decode()
         request = (
             f"GET /{path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\n"
@@ -356,8 +363,10 @@ def main() -> None:
                         }});
                         const appId = 'browser-ui-container-e2e';
                         const network = 'browser-ui-container-network-e2e';
+                        const runtime = {json.dumps(CONTAINER_RUNTIME)};
+                        const runtimePlugin = `containers.${{runtime}}`;
                         const catalog = {{
-                          manifest_version: 1, id: appId, name: 'Browser UI container E2E', runtime: 'docker',
+                          manifest_version: 1, id: appId, name: 'Browser UI container E2E', runtime,
                           description: 'Disposable Docker UI test workload',
                           package: {{
                             format_version: 1, image: {json.dumps(CONTAINER_IMAGE)},
@@ -381,12 +390,19 @@ def main() -> None:
                         const deployForm = document.querySelector('#plugin-page form.manager-form');
                         deployForm.elements.url.value = 'https://container.example.test/';
                         deployForm.requestSubmit();
-                        await delay(900);
-                        const deployed = [...document.querySelectorAll('#plugin-page .app-manager-card')]
-                          .some(card => card.textContent.includes('Browser UI container E2E'));
+                        let deployed = false;
+                        for (let attempt = 0; attempt < 20; attempt += 1) {{
+                          await delay(250);
+                          deployed = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .some(card => card.textContent.includes('Browser UI container E2E'));
+                          if (deployed) break;
+                        }}
                         const createStack = [...document.querySelectorAll('#plugin-page button')]
                           .find(button => button.textContent.trim() === '+ Create stack');
-                        if (!deployed || !createStack) throw new Error('Deployment did not return to the Apps manager');
+                        if (!deployed || !createStack) {{
+                          const feedback = document.querySelector('#plugin-page .login-error:not([hidden])');
+                          throw new Error(`Deployment did not return to the Apps manager: ${{feedback?.textContent || 'no UI error'}}`);
+                        }}
                         createStack.click();
                         await delay(100);
                         const stackForm = document.querySelector('#plugin-page form.manager-form');
@@ -396,15 +412,19 @@ def main() -> None:
                         stackForm.elements.network.dispatchEvent(new Event('input', {{bubbles: true}}));
                         stackForm.elements.app_ids.options[0].selected = true;
                         stackForm.requestSubmit();
-                        await delay(900);
-                        const stackCreated = [...document.querySelectorAll('#plugin-page .app-manager-card')]
-                          .some(card => card.textContent.includes('Browser UI container stack'));
+                        let stackCreated = false;
+                        for (let attempt = 0; attempt < 20; attempt += 1) {{
+                          await delay(250);
+                          stackCreated = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .some(card => card.textContent.includes('Browser UI container stack'));
+                          if (stackCreated) break;
+                        }}
                         const cleanup = [];
                         cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove_stack', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: 'browser-ui-container-stack-e2e'}})}})).status);
-                        cleanup.push((await request('/api/v1/plugins/containers.docker/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
+                        cleanup.push((await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove`, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
                         cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
                         cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
-                        cleanup.push((await request('/api/v1/plugins/containers.docker/operations/remove_network', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: network}})}})).status);
+                        cleanup.push((await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove_network`, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: network}})}})).status);
                         return JSON.stringify({{deployed, stackCreated, cleanup}});
                     }})()""",
                 )
