@@ -4,6 +4,7 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
@@ -18,14 +19,30 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 pub struct AppleContainerPlugin {
     executable: PathBuf,
+    network_supported: bool,
 }
 
 impl Default for AppleContainerPlugin {
     fn default() -> Self {
         Self {
             executable: PathBuf::from(APPLE_CONTAINER),
+            network_supported: apple_networking_is_available(),
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct ApplePublishedPort {
+    host_port: u16,
+    container_port: u16,
+    protocol: ApplePortProtocol,
+}
+
+#[derive(serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum ApplePortProtocol {
+    Tcp,
+    Udp,
 }
 
 fn container_id(input: &serde_json::Value) -> Result<&str> {
@@ -78,6 +95,15 @@ async fn run(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<s
     }))
 }
 
+async fn run_owned(
+    executable: &Path,
+    home: &OsString,
+    arguments: Vec<String>,
+) -> Result<serde_json::Value> {
+    let references: Vec<_> = arguments.iter().map(String::as_str).collect();
+    run(executable, home, &references).await
+}
+
 fn validated_home_directory() -> Result<OsString> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not configured"))?;
     validate_home_path(home)
@@ -88,6 +114,73 @@ fn validate_home_path(home: OsString) -> Result<OsString> {
         bail!("HOME must be an absolute path")
     }
     Ok(home)
+}
+
+fn valid_network_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn parse_macos_major_version(value: &str) -> Option<u32> {
+    value.trim().split('.').next()?.parse().ok()
+}
+
+fn apple_networking_is_available() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    std::process::Command::new("/usr/bin/sw_vers")
+        .args(["-productVersion"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|version| parse_macos_major_version(&version))
+        .is_some_and(|major| major >= 26)
+}
+
+fn parse_published_ports(input: &serde_json::Value) -> Result<Vec<ApplePublishedPort>> {
+    let ports: Vec<ApplePublishedPort> = input
+        .get("ports")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    if ports.len() > 16 {
+        bail!("too many published ports")
+    }
+    let mut seen = BTreeSet::new();
+    for port in &ports {
+        if port.host_port == 0
+            || port.container_port == 0
+            || !seen.insert((port.host_port, &port.protocol))
+        {
+            bail!("published port is invalid")
+        }
+    }
+    Ok(ports)
+}
+
+fn parse_networks(input: &serde_json::Value, supported: bool) -> Result<Vec<String>> {
+    let networks: Vec<String> = input
+        .get("networks")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    if networks.len() > 16 || networks.iter().any(|network| !valid_network_name(network)) {
+        bail!("container network is invalid")
+    }
+    if networks.len() != networks.iter().collect::<BTreeSet<_>>().len() {
+        bail!("container network is duplicated")
+    }
+    if !supported && !networks.is_empty() {
+        bail!("Apple Container user-defined networks require macOS 26 or later")
+    }
+    Ok(networks)
 }
 
 #[async_trait]
@@ -112,7 +205,7 @@ impl Plugin for AppleContainerPlugin {
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![
+        let mut operations = vec![
             PluginOperation {
                 id: "list".into(),
                 title: "List containers".into(),
@@ -144,7 +237,7 @@ impl Plugin for AppleContainerPlugin {
                     .into(),
                 kind: OperationKind::Command,
                 capability: "containers.manage".into(),
-                input_example: serde_json::json!({"id":"web","image":"registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+                input_example: serde_json::json!({"id":"web","image":"registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ports":[{"host_port":8080,"container_port":80,"protocol":"tcp"}]}),
             },
             PluginOperation {
                 id: "stop".into(),
@@ -170,7 +263,30 @@ impl Plugin for AppleContainerPlugin {
                 capability: "containers.manage".into(),
                 input_example: serde_json::json!({"id": "web"}),
             },
-        ]
+        ];
+        if self.network_supported {
+            operations.extend([
+                PluginOperation {
+                    id: "ensure_network".into(),
+                    title: "Create isolated network".into(),
+                    description: "Create one named Apple Container network (macOS 26 or later)."
+                        .into(),
+                    kind: OperationKind::Command,
+                    capability: "containers.network.manage".into(),
+                    input_example: serde_json::json!({"id":"media-private"}),
+                },
+                PluginOperation {
+                    id: "remove_network".into(),
+                    title: "Remove isolated network".into(),
+                    description: "Remove one named Apple Container network (macOS 26 or later)."
+                        .into(),
+                    kind: OperationKind::Command,
+                    capability: "containers.network.manage".into(),
+                    input_example: serde_json::json!({"id":"media-private"}),
+                },
+            ]);
+        }
+        operations
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
@@ -178,6 +294,9 @@ impl Plugin for AppleContainerPlugin {
             "list" => Ok("plugin:containers.apple".into()),
             "logs" | "create" | "start" | "stop" | "restart" | "remove" => {
                 Ok(format!("container:{}", container_id(input)?))
+            }
+            "ensure_network" | "remove_network" if self.network_supported => {
+                Ok(format!("container-network:{}", container_id(input)?))
             }
             _ => bail!("unknown operation {operation}"),
         }
@@ -193,12 +312,26 @@ impl Plugin for AppleContainerPlugin {
                     .and_then(serde_json::Value::as_str)
                     .filter(|image| valid_immutable_image(image))
                     .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
-                run(
-                    &self.executable,
-                    &home,
-                    &["create", "--name", container_id(&input)?, image],
-                )
-                .await
+                let mut arguments = vec![
+                    "create".to_owned(),
+                    "--name".to_owned(),
+                    container_id(&input)?.to_owned(),
+                ];
+                for network in parse_networks(&input, self.network_supported)? {
+                    arguments.extend(["--network".to_owned(), network]);
+                }
+                for port in parse_published_ports(&input)? {
+                    let protocol = match port.protocol {
+                        ApplePortProtocol::Tcp => "",
+                        ApplePortProtocol::Udp => "/udp",
+                    };
+                    arguments.extend([
+                        "--publish".to_owned(),
+                        format!("{}:{}{protocol}", port.host_port, port.container_port),
+                    ]);
+                }
+                arguments.push(image.to_owned());
+                run_owned(&self.executable, &home, arguments).await
             }
             "list" => {
                 run(
@@ -223,6 +356,22 @@ impl Plugin for AppleContainerPlugin {
                 run(&self.executable, &home, &["start", id]).await
             }
             "remove" => run(&self.executable, &home, &["delete", container_id(&input)?]).await,
+            "ensure_network" if self.network_supported => {
+                run(
+                    &self.executable,
+                    &home,
+                    &["network", "create", container_id(&input)?],
+                )
+                .await
+            }
+            "remove_network" if self.network_supported => {
+                run(
+                    &self.executable,
+                    &home,
+                    &["network", "delete", container_id(&input)?],
+                )
+                .await
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -323,6 +472,73 @@ mod tests {
         assert!(!valid_immutable_image(
             "../bad@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         ));
+    }
+
+    #[test]
+    fn macos_network_capability_requires_version_twenty_six() {
+        assert_eq!(parse_macos_major_version("26.0\n"), Some(26));
+        assert_eq!(parse_macos_major_version("15.7.1"), Some(15));
+        assert_eq!(parse_macos_major_version("not-a-version"), None);
+    }
+
+    #[test]
+    fn network_operations_are_not_advertised_without_macos_twenty_six_support() {
+        let plugin = AppleContainerPlugin {
+            executable: PathBuf::from("/tmp/container"),
+            network_supported: false,
+        };
+        assert!(
+            plugin
+                .operations()
+                .iter()
+                .all(|operation| operation.id != "ensure_network")
+        );
+        assert!(
+            plugin
+                .operation_resource("ensure_network", &serde_json::json!({"id":"private"}))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn create_uses_only_typed_ports_and_networks() {
+        let executable = test_executable(
+            "#!/bin/sh\n\
+             test \"$#\" = 12\n\
+             test \"$1\" = create\n\
+             test \"$2\" = --name\n\
+             test \"$3\" = web\n\
+             test \"$4\" = --network\n\
+             test \"$5\" = frontend\n\
+             test \"$6\" = --network\n\
+             test \"$7\" = backend\n\
+             test \"$8\" = --publish\n\
+             test \"$9\" = 8080:80\n\
+             test \"${10}\" = --publish\n\
+             test \"${11}\" = 5353:5353/udp\n\
+             printf '%s' created\n",
+        );
+        let plugin = AppleContainerPlugin {
+            executable: executable.clone(),
+            network_supported: true,
+        };
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let result = plugin
+            .invoke(
+                "create",
+                serde_json::json!({
+                    "id":"web",
+                    "image":image,
+                    "networks":["frontend","backend"],
+                    "ports":[
+                        {"host_port":8080,"container_port":80,"protocol":"tcp"},
+                        {"host_port":5353,"container_port":5353,"protocol":"udp"}
+                    ]
+                }),
+            )
+            .await;
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+        assert_eq!(result.unwrap(), serde_json::json!({"output":"created"}));
     }
 
     #[tokio::test]

@@ -167,6 +167,7 @@ enum StackCommand {
 enum AppRuntime {
     Docker,
     Podman,
+    AppleContainer,
 }
 
 impl AppRuntime {
@@ -174,6 +175,7 @@ impl AppRuntime {
         match self {
             Self::Docker => "containers.docker",
             Self::Podman => "containers.podman",
+            Self::AppleContainer => "containers.apple",
         }
     }
 }
@@ -386,14 +388,23 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|value| parse_published_port(value))
                 .collect::<Result<Vec<_>>>()?;
-            client
-                .post(create_url)
-                .json(&serde_json::json!({
+            let create_input = match runtime {
+                AppRuntime::AppleContainer => serde_json::json!({
+                    "id": id,
+                    "image": image,
+                    "networks": network.map(|network| vec![network]),
+                    "ports": ports,
+                }),
+                AppRuntime::Docker | AppRuntime::Podman => serde_json::json!({
                     "id": id,
                     "image": image,
                     "network": network,
                     "ports": ports,
-                }))
+                }),
+            };
+            client
+                .post(create_url)
+                .json(&create_input)
                 .send()
                 .await?
                 .error_for_status()?;
@@ -497,6 +508,7 @@ async fn main() -> Result<()> {
             let runtime_name = match runtime {
                 AppRuntime::Docker => "docker",
                 AppRuntime::Podman => "podman",
+                AppRuntime::AppleContainer => "apple_container",
             };
             let stack = serde_json::json!({
                 "manifest_version": 1,
@@ -619,6 +631,9 @@ async fn main() -> Result<()> {
             let runtime = match runtime {
                 AppRuntime::Docker => "docker",
                 AppRuntime::Podman => "podman",
+                AppRuntime::AppleContainer => {
+                    anyhow::bail!("Compose imports currently target Docker or Podman only")
+                }
             };
             let value: serde_json::Value = client
                 .post(format!(

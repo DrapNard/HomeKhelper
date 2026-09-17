@@ -3369,7 +3369,8 @@ async function renderAppsManager(root) {
       deploy.type = 'button';
       deploy.className = 'link-button';
       deploy.textContent = 'Deploy';
-      deploy.disabled = !['docker', 'podman'].includes(entry.runtime) || !entry.package;
+      deploy.disabled =
+        !['docker', 'podman', 'apple_container'].includes(entry.runtime) || !entry.package;
       deploy.title = deploy.disabled
         ? 'This catalog entry has no supported local container package.'
         : 'Review and deploy this immutable workload.';
@@ -3425,8 +3426,8 @@ async function renderAppsManager(root) {
         if (!window.confirm(`Remove stack ${stack.name}? Workloads are left unchanged.`)) return;
         remove.disabled = true;
         try {
-          if (stack.runtime === 'docker' || stack.runtime === 'podman') {
-            await pluginOperation(`containers.${stack.runtime}`, 'remove_network', {
+          if (['docker', 'podman', 'apple_container'].includes(stack.runtime)) {
+            await pluginOperation(runtimePluginId(stack.runtime), 'remove_network', {
               id: stack.network,
             });
           }
@@ -3529,25 +3530,32 @@ function renderCatalogDeploymentEditor(root, entry) {
         container_port: port.container_port,
         protocol: port.protocol,
       }));
-    const runtimePlugin = `containers.${entry.runtime}`;
+    const runtimePlugin = runtimePluginId(entry.runtime);
     submit.disabled = true;
     feedback.hidden = true;
     try {
       for (const network of networks) {
         await pluginOperation(runtimePlugin, 'ensure_network', { id: network.name });
       }
-      await pluginOperation(runtimePlugin, 'create', {
+      const createInput = {
         id: entry.id,
         image: entry.package.image,
         ports,
-        network: primaryNetwork || undefined,
-      });
+      };
+      if (entry.runtime === 'apple_container') {
+        createInput.networks = networks.map((network) => network.name);
+      } else {
+        createInput.network = primaryNetwork || undefined;
+      }
+      await pluginOperation(runtimePlugin, 'create', createInput);
       try {
-        for (const network of networks.slice(1)) {
-          await pluginOperation(runtimePlugin, 'connect_network', {
-            id: entry.id,
-            network: network.name,
-          });
+        if (entry.runtime !== 'apple_container') {
+          for (const network of networks.slice(1)) {
+            await pluginOperation(runtimePlugin, 'connect_network', {
+              id: entry.id,
+              network: network.name,
+            });
+          }
         }
         await pluginOperation('apps.core', 'upsert', {
           id: entry.id,
@@ -3672,6 +3680,10 @@ async function pluginOperation(pluginId, operation, input) {
   );
 }
 
+function runtimePluginId(runtime) {
+  return runtime === 'apple_container' ? 'containers.apple' : `containers.${runtime}`;
+}
+
 function renderStackEditor(root, apps) {
   root.replaceChildren();
   const editor = document.createElement('section');
@@ -3681,7 +3693,7 @@ function renderStackEditor(root, apps) {
   const help = document.createElement('p');
   help.className = 'plugin-console-intro';
   help.textContent =
-    'A stack receives one isolated Docker or Podman network. Its application IDs remain under their existing ACLs.';
+    'A stack receives one isolated runtime network. Apple Container networking requires macOS 26 or later. Its application IDs remain under their existing ACLs.';
   const form = document.createElement('form');
   form.className = 'manager-form';
   form.append(
@@ -3702,7 +3714,7 @@ function renderStackEditor(root, apps) {
   runtimeLabel.textContent = 'Runtime';
   const runtime = document.createElement('select');
   runtime.name = 'runtime';
-  for (const value of ['docker', 'podman']) {
+  for (const value of ['docker', 'podman', 'apple_container']) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent = value[0].toUpperCase() + value.slice(1);
@@ -3744,7 +3756,7 @@ function renderStackEditor(root, apps) {
     event.preventDefault();
     const fields = new FormData(form);
     const runtimeName = String(fields.get('runtime'));
-    const runtimePlugin = `containers.${runtimeName}`;
+    const runtimePlugin = runtimePluginId(runtimeName);
     const network = String(fields.get('network')).trim();
     const stack = {
       manifest_version: 1,

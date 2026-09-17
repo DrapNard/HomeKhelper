@@ -391,13 +391,16 @@ impl AppsPlugin {
             || entry.description.len() > 2048
             || !matches!(
                 entry.runtime.as_str(),
-                "docker" | "podman" | "native" | "system_service" | "vm"
+                "docker" | "podman" | "apple_container" | "native" | "system_service" | "vm"
             )
         {
             return Err(anyhow!("app catalog entry has invalid metadata"));
         }
         if let Some(package) = &entry.package {
-            if !matches!(entry.runtime.as_str(), "docker" | "podman") {
+            if !matches!(
+                entry.runtime.as_str(),
+                "docker" | "podman" | "apple_container"
+            ) {
                 return Err(anyhow!(
                     "only container runtime catalog entries may declare an image package"
                 ));
