@@ -109,9 +109,10 @@ enum AppCommand {
         embed_url: Option<String>,
         #[arg(long)]
         icon: Option<String>,
-        /// Existing isolated Docker or Podman network to attach at creation time.
-        #[arg(long)]
-        network: Option<String>,
+        /// Isolated runtime network to ensure and attach. May be repeated; Docker and Podman
+        /// create on the first network then attach the remaining ones.
+        #[arg(long = "network")]
+        networks: Vec<String>,
         /// Publish a TCP port as HOST:CONTAINER, or a UDP port as HOST:CONTAINER/udp.
         /// May be repeated. The runtime helper validates the parsed mapping again.
         #[arg(long = "publish")]
@@ -472,7 +473,7 @@ async fn main() -> Result<()> {
                     url,
                     embed_url,
                     icon,
-                    network,
+                    networks,
                     published_ports,
                     managed_volumes,
                 },
@@ -492,18 +493,30 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|value| parse_managed_volume(value))
                 .collect::<Result<Vec<_>>>()?;
-            let create_input = match runtime {
+            let ensure_network_url = format!(
+                "{}/api/v1/plugins/{encoded_plugin}/operations/ensure_network",
+                cli.server
+            );
+            for network in &networks {
+                client
+                    .post(&ensure_network_url)
+                    .json(&serde_json::json!({"id": network}))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+            }
+            let create_input = match &runtime {
                 AppRuntime::AppleContainer => serde_json::json!({
                     "id": id,
                     "image": image,
-                    "networks": network.map(|network| vec![network]),
+                    "networks": networks,
                     "ports": ports,
                     "volumes": volumes,
                 }),
                 AppRuntime::Docker | AppRuntime::Podman => serde_json::json!({
                     "id": id,
                     "image": image,
-                    "network": network,
+                    "network": networks.first(),
                     "ports": ports,
                     "volumes": volumes,
                 }),
@@ -514,6 +527,31 @@ async fn main() -> Result<()> {
                 .send()
                 .await?
                 .error_for_status()?;
+
+            if !matches!(&runtime, AppRuntime::AppleContainer) {
+                let connect_url = format!(
+                    "{}/api/v1/plugins/{encoded_plugin}/operations/connect_network",
+                    cli.server
+                );
+                for network in networks.iter().skip(1) {
+                    let response = client
+                        .post(&connect_url)
+                        .json(&serde_json::json!({"id": id, "network": network}))
+                        .send()
+                        .await?;
+                    if let Err(error) = response.error_for_status() {
+                        let _ = client
+                            .post(format!(
+                                "{}/api/v1/plugins/{encoded_plugin}/operations/remove",
+                                cli.server
+                            ))
+                            .json(&serde_json::json!({"id": id}))
+                            .send()
+                            .await;
+                        return Err(error.into());
+                    }
+                }
+            }
 
             let launcher = serde_json::json!({
                 "id": id,
@@ -870,6 +908,32 @@ mod tests {
         ] {
             assert!(parse_managed_volume(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn app_deploy_accepts_multiple_typed_networks() {
+        let digest = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let parsed = Cli::try_parse_from([
+            "homectl",
+            "app",
+            "deploy",
+            "docker",
+            "web",
+            "Web",
+            &digest,
+            "https://web.example",
+            "--network",
+            "frontend",
+            "--network",
+            "backend",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::App {
+                command: AppCommand::Deploy { networks, .. }
+            } if networks == ["frontend", "backend"]
+        ));
     }
 
     #[test]
