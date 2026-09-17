@@ -63,7 +63,9 @@ immutable source only; it still does not cause a pull, container creation, or ru
 The Linux Docker and Podman providers can create a named workload only from an already present,
 digest-pinned package image. Their typed privileged request uses `--pull never`; image retrieval,
 network policy, ports, volumes, secrets, and lifecycle composition remain separate reviewed
-runtime responsibilities.
+runtime responsibilities. The same constrained Compose catalog import can target Apple Container
+on macOS: it remains metadata-only until the Apple provider validates the platform capability and
+materializes typed ports, native volumes, and (on macOS 26+) networks.
 
 ## App store
 

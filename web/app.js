@@ -3644,10 +3644,11 @@ function renderComposeImportEditor(root) {
   runtimeLabel.textContent = 'Runtime';
   const runtime = document.createElement('select');
   runtime.name = 'runtime';
-  for (const value of ['docker', 'podman'].filter(runtimePluginAvailable)) {
+  for (const value of ['docker', 'podman', 'apple_container'].filter(runtimePluginAvailable)) {
     const option = document.createElement('option');
     option.value = value;
-    option.textContent = value[0].toUpperCase() + value.slice(1);
+    option.textContent =
+      value === 'apple_container' ? 'Apple Container' : value[0].toUpperCase() + value.slice(1);
     runtime.append(option);
   }
   runtimeLabel.append(runtime);
@@ -3671,7 +3672,7 @@ function renderComposeImportEditor(root) {
     const unavailable = document.createElement('p');
     unavailable.className = 'login-error';
     unavailable.textContent =
-      'Install Docker or Podman before importing deployable Compose metadata.';
+      'Install Docker, Podman, or Apple Container before importing deployable Compose metadata.';
     form.append(unavailable);
   }
   form.append(

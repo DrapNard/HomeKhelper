@@ -379,6 +379,12 @@ fn default_launcher_path() -> String {
     "/".into()
 }
 
+/// Compose is imported as catalog metadata only. Every runtime below consumes the same bounded,
+/// provider-neutral deployment fields; platform-specific materialization happens later.
+fn supported_compose_runtime(runtime: &str) -> bool {
+    matches!(runtime, "docker" | "podman" | "apple_container")
+}
+
 #[derive(Default)]
 pub struct AppsPlugin {
     state: RwLock<Option<StateStore>>,
@@ -798,7 +804,7 @@ impl Plugin for AppsPlugin {
             PluginOperation {
                 id: "import_compose".into(),
                 title: "Import Compose catalog entries".into(),
-                description: "Convert a restricted Compose document into versioned Docker or Podman catalog entries without deploying workloads.".into(),
+                description: "Convert a restricted Compose document into versioned Docker, Podman, or Apple Container catalog entries without deploying workloads.".into(),
                 kind: OperationKind::Command,
                 capability: "app.compose.import".into(),
                 input_example: serde_json::json!({"runtime":"docker","prefix":"media","document":"services:\n  web:\n    image: registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
@@ -930,8 +936,12 @@ impl Plugin for AppsPlugin {
                 let runtime = input
                     .get("runtime")
                     .and_then(serde_json::Value::as_str)
-                    .filter(|runtime| matches!(*runtime, "docker" | "podman"))
-                    .ok_or_else(|| anyhow!("Compose imports require docker or podman runtime"))?;
+                    .filter(|runtime| supported_compose_runtime(runtime))
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Compose imports require docker, podman, or apple_container runtime"
+                        )
+                    })?;
                 let prefix = input
                     .get("prefix")
                     .and_then(serde_json::Value::as_str)
@@ -1235,6 +1245,15 @@ mod tests {
             format!("services:\n  web:\n    image: {image}\n    privileged: true\n");
         assert!(parse_compose_subset(&unsafe_document).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_catalog_import_supports_each_typed_container_runtime() {
+        assert!(supported_compose_runtime("docker"));
+        assert!(supported_compose_runtime("podman"));
+        assert!(supported_compose_runtime("apple_container"));
+        assert!(!supported_compose_runtime("native"));
+        assert!(!supported_compose_runtime("shell"));
     }
 
     #[test]

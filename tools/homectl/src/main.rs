@@ -793,9 +793,7 @@ async fn main() -> Result<()> {
             let runtime = match runtime {
                 AppRuntime::Docker => "docker",
                 AppRuntime::Podman => "podman",
-                AppRuntime::AppleContainer => {
-                    anyhow::bail!("Compose imports currently target Docker or Podman only")
-                }
+                AppRuntime::AppleContainer => "apple_container",
             };
             let value: serde_json::Value = client
                 .post(format!(

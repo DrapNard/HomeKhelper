@@ -116,7 +116,8 @@ image_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image"
 test -n "$image_digest"
 
 # Compose is parsed by apps.core and saved only as declarative catalog metadata; it never reaches
-# a Docker command. Remove this record again so the disposable VM returns to its starting state.
+# a Docker command. The same bounded contract is accepted for Apple Container catalog entries,
+# despite this being a Linux-only VM. Remove both records so the VM returns to its starting state.
 compose_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
 import json
 import os
@@ -131,6 +132,17 @@ catalog=$(invoke_apps list_catalog '{}')
 printf '%s' "$catalog" | grep --fixed-strings --quiet 'e2e-web'
 printf '%s' "$catalog" | grep --fixed-strings --quiet 'app-data'
 invoke_apps remove_catalog '{"id":"e2e-web"}' >/dev/null
+apple_compose_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
+import json
+import os
+
+document = "services:\n  web:\n    image: " + os.environ['HOMEKHELPER_E2E_IMAGE'] + "\n"
+print(json.dumps({'runtime': 'apple_container', 'prefix': 'e2e-apple', 'document': document}))
+PY
+)
+apple_compose_import=$(invoke_apps import_compose "$apple_compose_payload")
+printf '%s' "$apple_compose_import" | grep --fixed-strings --quiet 'e2e-apple-web'
+invoke_apps remove_catalog '{"id":"e2e-apple-web"}' >/dev/null
 
 invoke start "{\"id\":\"$container_name\"}" >/dev/null
 test "$(docker inspect --format '{{.State.Running}}' "$container_name")" = true
