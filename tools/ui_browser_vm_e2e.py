@@ -24,8 +24,8 @@ DEBUG_PORT = int(os.environ.get("HOMEKHELPER_UI_DEBUG_PORT", "0"))
 CONTAINER_IMAGE = os.environ.get("HOMEKHELPER_UI_CONTAINER_IMAGE")
 CONTAINER_RUNTIME = os.environ.get("HOMEKHELPER_UI_CONTAINER_RUNTIME", "docker")
 
-if CONTAINER_RUNTIME not in {"docker", "podman"}:
-    raise RuntimeError("container UI test runtime must be docker or podman")
+if CONTAINER_RUNTIME not in {"docker", "podman", "apple_container"}:
+    raise RuntimeError("container UI test runtime must be docker, podman, or apple_container")
 
 
 class DevTools:
@@ -364,13 +364,13 @@ def main() -> None:
                         const appId = 'browser-ui-container-e2e';
                         const network = 'browser-ui-container-network-e2e';
                         const runtime = {json.dumps(CONTAINER_RUNTIME)};
-                        const runtimePlugin = `containers.${{runtime}}`;
+                        const runtimePlugin = runtime === 'apple_container' ? 'containers.apple' : `containers.${{runtime}}`;
                         const catalog = {{
                           manifest_version: 1, id: appId, name: 'Browser UI container E2E', runtime,
                           description: 'Disposable Docker UI test workload',
                           package: {{
                             format_version: 1, image: {json.dumps(CONTAINER_IMAGE)},
-                            deployment: {{ports: [], volumes: [], networks: [], secret_environment: [], requested_capabilities: [], privileged_access: [], launcher: null}}
+                            deployment: {{ports: [], volumes: [], networks: runtime === 'apple_container' ? [{{name: network, exposure: 'internal'}}] : [], secret_environment: [], requested_capabilities: [], privileged_access: [], launcher: null}}
                           }}
                         }};
                         const saved = await request('/api/v1/plugins/apps.core/operations/upsert_catalog', {{

@@ -74,6 +74,19 @@ missing.
 This adapter has unit coverage but has not yet been validated on supported
 Apple hardware; it is not a production-support claim.
 
+On a disposable HomeKhelper installation with the runtime already enabled and a local test
+administrator, the repository includes a real browser/API verification for the complete
+pull/deploy/network/stack/remove flow:
+
+```bash
+HOMEKHELPER_APPLE_CONTAINER_E2E=true \
+HOMEKHELPER_UI_PASSWORD='temporary test password' \
+tools/apple_container_ui_e2e.sh
+```
+
+It refuses to run below macOS 26, requires the documented fixed Container executable, and removes
+its temporary workload and network. It does not format disks or alter host network configuration.
+
 ## Feature discovery
 
 The UI must hide or clearly mark functionality that cannot exist on the
