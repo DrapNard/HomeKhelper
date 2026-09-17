@@ -8,7 +8,7 @@ use homekhelper_privileged::{
 };
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     os::unix::{
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
@@ -18,6 +18,40 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+
+struct BoundedCapture {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+/// Drain a child pipe completely while retaining only a bounded prefix. Draining after the limit
+/// is essential: stopping the reader would leave the child blocked on a full pipe.
+fn drain_bounded<R: Read>(mut reader: R, limit: usize) -> std::io::Result<BoundedCapture> {
+    let mut capture = BoundedCapture {
+        bytes: Vec::with_capacity(limit.min(8192)),
+        exceeded: false,
+    };
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(capture);
+        }
+        let remaining = limit.saturating_sub(capture.bytes.len());
+        let retained = remaining.min(count);
+        capture.bytes.extend_from_slice(&buffer[..retained]);
+        capture.exceeded |= retained != count;
+    }
+}
+
+fn join_capture(
+    capture: std::thread::JoinHandle<std::io::Result<BoundedCapture>>,
+    name: &str,
+) -> Result<BoundedCapture> {
+    Ok(capture
+        .join()
+        .map_err(|_| anyhow::anyhow!("{name} capture thread panicked"))??)
+}
 
 #[derive(Parser)]
 #[command(
@@ -215,11 +249,34 @@ impl SystemActions for LinuxActions {
                 command.args(["rm", "--force", id.expect("validated container id")]);
             }
         };
-        let output = command
-            .output()
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
             .with_context(|| format!("run {display_name} lifecycle command"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = child
+            .stdout
+            .take()
+            .context("container runtime stdout was not captured")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("container runtime stderr was not captured")?;
+        let stdout_capture = std::thread::spawn(move || {
+            drain_bounded(stdout, homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES)
+        });
+        // Error details are useful for an authorized administrator, but only a small prefix is
+        // retained. The rest is still drained to avoid deadlocking a noisy runtime process.
+        let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
+        let status = child
+            .wait()
+            .with_context(|| format!("wait for {display_name} lifecycle command"))?;
+        let stdout = join_capture(stdout_capture, "container runtime stdout")?;
+        let stderr = join_capture(stderr_capture, "container runtime stderr")?;
+        if stdout.exceeded {
+            bail!("{display_name} lifecycle command output exceeds its limit")
+        }
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr.bytes);
             let detail = stderr.trim();
             if detail.is_empty() {
                 bail!("{display_name} lifecycle command failed")
@@ -229,10 +286,7 @@ impl SystemActions for LinuxActions {
             let detail: String = detail.chars().take(1024).collect();
             bail!("{display_name} lifecycle command failed: {detail}")
         }
-        if output.stdout.len() > homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES {
-            bail!("{display_name} lifecycle command output exceeds its limit")
-        }
-        String::from_utf8(output.stdout)
+        String::from_utf8(stdout.bytes)
             .with_context(|| format!("{display_name} lifecycle output is not UTF-8"))
     }
 
@@ -614,6 +668,17 @@ mod tests {
                 ("PATH".into(), Some("/usr/sbin:/usr/bin:/sbin:/bin".into())),
             ]
         );
+    }
+
+    #[test]
+    fn bounded_capture_drains_without_retaining_unbounded_runtime_output() {
+        let output = drain_bounded(std::io::Cursor::new(vec![b'x'; 32]), 8).unwrap();
+        assert!(output.exceeded);
+        assert_eq!(output.bytes, vec![b'x'; 8]);
+
+        let exact = drain_bounded(std::io::Cursor::new(vec![b'y'; 8]), 8).unwrap();
+        assert!(!exact.exceeded);
+        assert_eq!(exact.bytes, vec![b'y'; 8]);
     }
 
     #[test]
