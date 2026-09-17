@@ -3665,6 +3665,7 @@ function renderComposeImportEditor(root) {
   submit.type = 'submit';
   submit.className = 'soft-button';
   submit.textContent = 'Import catalog entries';
+  submit.disabled = runtime.options.length === 0;
   actions.append(cancel, submit);
   if (!runtime.options.length) {
     const unavailable = document.createElement('p');

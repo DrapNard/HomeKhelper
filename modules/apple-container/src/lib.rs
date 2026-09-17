@@ -7,6 +7,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     path::{Path, PathBuf},
+    process::Stdio,
     time::Duration,
 };
 use tokio::process::Command;
@@ -114,6 +115,27 @@ async fn run_owned(
 ) -> Result<serde_json::Value> {
     let references: Vec<_> = arguments.iter().map(String::as_str).collect();
     run(executable, home, &references).await
+}
+
+/// `ensure_network` is idempotent. Network inspection needs only an exit status, never runtime
+/// output, so it neither buffers potentially large metadata nor exposes it through the API.
+async fn command_succeeds(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<bool> {
+    let status = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        let mut command = Command::new(executable);
+        command
+            .args(arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C")
+            .env("HOME", home)
+            .kill_on_drop(true)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok::<_, anyhow::Error>(command.status().await?)
+    })
+    .await
+    .map_err(|_| anyhow!("Apple Container command timed out"))??;
+    Ok(status.success())
 }
 
 fn validated_home_directory() -> Result<OsString> {
@@ -419,12 +441,13 @@ impl Plugin for AppleContainerPlugin {
             }
             "remove" => run(&self.executable, &home, &["delete", container_id(&input)?]).await,
             "ensure_network" if self.network_supported => {
-                run(
-                    &self.executable,
-                    &home,
-                    &["network", "create", container_id(&input)?],
-                )
-                .await
+                let network = container_id(&input)?;
+                if command_succeeds(&self.executable, &home, &["network", "inspect", network])
+                    .await?
+                {
+                    return Ok(serde_json::json!({"output":""}));
+                }
+                run(&self.executable, &home, &["network", "create", network]).await
             }
             "remove_network" if self.network_supported => {
                 run(
@@ -640,6 +663,39 @@ mod tests {
             "web",
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn ensure_network_checks_before_creating() {
+        let executable = test_executable(
+            "#!/bin/sh\n\\
+             if test \"$1\" = network && test \"$2\" = inspect && test \"$3\" = existing; then exit 0; fi\n\\
+             test \"$1\" = network\n\\
+             test \"$2\" = inspect || true\n\\
+             if test \"$2\" = inspect; then exit 1; fi\n\\
+             test \"$2\" = create\n\\
+             test \"$3\" = new\n\\
+             printf '%s' created\n",
+        );
+        let plugin = AppleContainerPlugin {
+            executable: executable.clone(),
+            network_supported: true,
+        };
+        assert_eq!(
+            plugin
+                .invoke("ensure_network", serde_json::json!({"id":"existing"}))
+                .await
+                .unwrap(),
+            serde_json::json!({"output":""})
+        );
+        assert_eq!(
+            plugin
+                .invoke("ensure_network", serde_json::json!({"id":"new"}))
+                .await
+                .unwrap(),
+            serde_json::json!({"output":"created"})
+        );
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]
