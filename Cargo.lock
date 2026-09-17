@@ -1230,6 +1230,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-storage-format"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "homekhelper-privileged",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "homekhelper-module-sync"
 version = "0.0.1"
 dependencies = [
@@ -1483,6 +1495,7 @@ dependencies = [
  "homekhelper-module-shares",
  "homekhelper-module-smart",
  "homekhelper-module-storage",
+ "homekhelper-module-storage-format",
  "homekhelper-module-sync",
  "homekhelper-module-system",
  "homekhelper-module-tailnet-policy",

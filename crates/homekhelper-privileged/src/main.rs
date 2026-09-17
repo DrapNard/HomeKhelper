@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, ContainerVolume,
     ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
-    PrivilegedResponse, ShareDefinition, ShareProvider, SystemActions, handle_request, plan,
-    request_from_reader,
+    PrivilegedResponse, ShareDefinition, ShareProvider, StorageFilesystemFormat,
+    StorageFormatCommand, SystemActions, handle_request, plan, request_from_reader,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -296,6 +296,30 @@ impl SystemActions for LinuxActions {
             .with_context(|| format!("{display_name} lifecycle output is not UTF-8"))
     }
 
+    fn format_storage(&self, command: &StorageFormatCommand) -> Result<()> {
+        let metadata = fs::metadata(&command.device)
+            .with_context(|| format!("inspect storage device {}", command.device.display()))?;
+        if !metadata.file_type().is_block_device() {
+            bail!("storage format target is not a block device")
+        }
+        ensure_storage_device_is_unmounted(&command.device)?;
+        let (program, force) = match command.filesystem {
+            StorageFilesystemFormat::Btrfs => ("/usr/sbin/mkfs.btrfs", "-f"),
+            StorageFilesystemFormat::Ext4 => ("/usr/sbin/mkfs.ext4", "-F"),
+            StorageFilesystemFormat::Ntfs => ("/usr/sbin/mkfs.ntfs", "-F"),
+        };
+        let mut format = system_command(program);
+        format.arg(force);
+        if let Some(label) = &command.label {
+            format.args(["-L", label]);
+        }
+        let status = format.arg(&command.device).status()?;
+        if !status.success() {
+            bail!("storage formatting command failed")
+        }
+        Ok(())
+    }
+
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
         let metadata = fs::symlink_metadata(path)
             .with_context(|| format!("inspect host directory {}", path.display()))?;
@@ -357,6 +381,49 @@ impl SystemActions for LinuxActions {
         file.write_all(content.as_bytes())?;
         file.sync_data()?;
         Ok(content.len())
+    }
+}
+
+/// `lsblk` is used only as a preflight check, never as a source of an argument. We fail closed
+/// if it cannot prove that neither the selected device nor one of its children is mounted.
+fn ensure_storage_device_is_unmounted(device: &Path) -> Result<()> {
+    let output = system_command("/usr/bin/lsblk")
+        .args([
+            "--json",
+            "--output",
+            "PATH,MOUNTPOINTS",
+            "--",
+            &device.display().to_string(),
+        ])
+        .output()?;
+    if !output.status.success() {
+        bail!("could not inspect storage device mounts")
+    }
+    if output.stdout.len() > 256 * 1024 {
+        bail!("storage mount inspection output exceeds its limit")
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .context("storage mount inspection returned invalid JSON")?;
+    if storage_mounts_present(&value) {
+        bail!("refusing to format a mounted storage device")
+    }
+    Ok(())
+}
+
+fn storage_mounts_present(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.get("mountpoints").is_some_and(|mounts| match mounts {
+                serde_json::Value::String(path) => !path.is_empty(),
+                serde_json::Value::Array(paths) => paths
+                    .iter()
+                    .any(|path| path.as_str().is_some_and(|path| !path.is_empty())),
+                serde_json::Value::Null => false,
+                _ => true,
+            }) || map.values().any(storage_mounts_present)
+        }
+        serde_json::Value::Array(values) => values.iter().any(storage_mounts_present),
+        _ => false,
     }
 }
 
@@ -682,6 +749,13 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string(&entries)?);
                 }
                 PrivilegedResponse::HostFilesystemWritten { bytes } => println!("{bytes}"),
+                PrivilegedResponse::StorageFormatted { device, filesystem } => {
+                    println!(
+                        "{} {}",
+                        device.display(),
+                        serde_json::to_string(&filesystem)?
+                    );
+                }
                 PrivilegedResponse::Rejected { message } => bail!(message),
             }
         }
@@ -717,6 +791,18 @@ mod tests {
                 ("PATH".into(), Some("/usr/sbin:/usr/bin:/sbin:/bin".into())),
             ]
         );
+    }
+
+    #[test]
+    fn storage_format_preflight_detects_mounted_children() {
+        let unmounted = serde_json::json!({
+            "blockdevices": [{"path":"/dev/vdb", "mountpoints":[null], "children":[{"path":"/dev/vdb1", "mountpoints":[null]}]}]
+        });
+        let mounted_child = serde_json::json!({
+            "blockdevices": [{"path":"/dev/vdb", "mountpoints":[null], "children":[{"path":"/dev/vdb1", "mountpoints":["/"]}]}]
+        });
+        assert!(!storage_mounts_present(&unmounted));
+        assert!(storage_mounts_present(&mounted_child));
     }
 
     #[test]

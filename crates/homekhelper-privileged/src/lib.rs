@@ -129,6 +129,29 @@ pub enum ContainerPortProtocol {
     Udp,
 }
 
+/// Filesystems the reviewed Linux formatting provider can create. This deliberately is not an
+/// arbitrary `mkfs` command selector: every supported format has a fixed executable and argv
+/// shape in the privileged helper.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageFilesystemFormat {
+    Btrfs,
+    Ext4,
+    Ntfs,
+}
+
+/// A destructive request for one direct block device. The confirmation is repeated and checked
+/// in the privileged helper so a compromised daemon cannot turn a generic storage request into a
+/// silent erase.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct StorageFormatCommand {
+    pub device: PathBuf,
+    pub filesystem: StorageFilesystemFormat,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub confirmation: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ShareDefinition {
     pub id: String,
@@ -182,6 +205,11 @@ pub enum PrivilegedRequest {
         path: PathBuf,
         content: String,
     },
+    /// Format exactly one unmounted direct block device after the helper has repeated all
+    /// preflight checks. It is intentionally separate from inventory and mount management.
+    FormatStorage {
+        command: StorageFormatCommand,
+    },
 }
 
 /// The only response accepted by the daemon-side transport. Errors are descriptive but do not
@@ -190,10 +218,22 @@ pub enum PrivilegedRequest {
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedResponse {
     Applied,
-    Containers { output: String },
-    HostFilesystemEntries { entries: Vec<HostFilesystemEntry> },
-    HostFilesystemWritten { bytes: usize },
-    Rejected { message: String },
+    Containers {
+        output: String,
+    },
+    HostFilesystemEntries {
+        entries: Vec<HostFilesystemEntry>,
+    },
+    HostFilesystemWritten {
+        bytes: usize,
+    },
+    StorageFormatted {
+        device: PathBuf,
+        filesystem: StorageFilesystemFormat,
+    },
+    Rejected {
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,6 +299,7 @@ pub trait SystemActions {
     fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
+    fn format_storage(&self, command: &StorageFormatCommand) -> Result<()>;
 }
 
 /// Decode exactly one bounded JSON request. Both stdin mode and the Unix-socket service use this
@@ -378,7 +419,50 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::FormatStorage { command } => match validate_storage_format(command) {
+            Ok(()) => match actions.format_storage(command) {
+                Ok(()) => PrivilegedResponse::StorageFormatted {
+                    device: command.device.clone(),
+                    filesystem: command.filesystem.clone(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
     }
+}
+
+fn validate_storage_format(command: &StorageFormatCommand) -> Result<()> {
+    let name = command.device.file_name().and_then(|part| part.to_str());
+    if !command.device.is_absolute()
+        || command.device.parent() != Some(Path::new("/dev"))
+        || !name.is_some_and(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+    {
+        bail!("storage format target must be one direct portable /dev device path")
+    }
+    if command.confirmation != format!("ERASE {}", command.device.display()) {
+        bail!("storage format confirmation does not match the selected device")
+    }
+    if let Some(label) = &command.label
+        && (label.is_empty()
+            || label.len() > 63
+            || !label.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'_' | b'-' | b'.')
+            }))
+    {
+        bail!("storage format label is invalid")
+    }
+    Ok(())
 }
 
 fn validate_host_directory_path(path: &Path) -> Result<PathBuf> {
@@ -1130,6 +1214,10 @@ mod tests {
         fn write_host_text_file(&self, _: &Path, content: &str) -> Result<usize> {
             Ok(content.len())
         }
+
+        fn format_storage(&self, _: &StorageFormatCommand) -> Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -1163,6 +1251,47 @@ mod tests {
             serde_json::to_string(&podman)
                 .unwrap()
                 .contains(r#""runtime":"podman""#)
+        );
+    }
+
+    #[test]
+    fn formatting_requires_a_direct_device_and_matching_erase_confirmation() {
+        let command = StorageFormatCommand {
+            device: PathBuf::from("/dev/vdb"),
+            filesystem: StorageFilesystemFormat::Btrfs,
+            label: Some("HomeKhelper data".into()),
+            confirmation: "ERASE /dev/vdb".into(),
+        };
+        assert!(validate_storage_format(&command).is_ok());
+        let mut unsafe_path = command.clone();
+        unsafe_path.device = PathBuf::from("/dev/disk/by-id/unsafe");
+        assert!(validate_storage_format(&unsafe_path).is_err());
+        let mut bad_confirmation = command.clone();
+        bad_confirmation.confirmation = "ERASE /dev/vda".into();
+        assert!(validate_storage_format(&bad_confirmation).is_err());
+        let mut unsafe_label = command;
+        unsafe_label.label = Some("label\nargument".into());
+        assert!(validate_storage_format(&unsafe_label).is_err());
+    }
+
+    #[test]
+    fn formatting_request_is_dispatched_only_after_validation() {
+        let command = StorageFormatCommand {
+            device: PathBuf::from("/dev/vdb"),
+            filesystem: StorageFilesystemFormat::Ext4,
+            label: None,
+            confirmation: "ERASE /dev/vdb".into(),
+        };
+        assert_eq!(
+            handle_request(
+                &PrivilegedRequest::FormatStorage { command },
+                &paths("format-storage"),
+                &TestActions::stable(),
+            ),
+            PrivilegedResponse::StorageFormatted {
+                device: PathBuf::from("/dev/vdb"),
+                filesystem: StorageFilesystemFormat::Ext4,
+            }
         );
     }
 
@@ -1688,6 +1817,10 @@ mod tests {
 
             fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize> {
                 self.0.write_host_text_file(path, content)
+            }
+
+            fn format_storage(&self, command: &StorageFormatCommand) -> Result<()> {
+                self.0.format_storage(command)
             }
         }
 

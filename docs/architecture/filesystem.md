@@ -104,5 +104,21 @@ presence from SQLite.
 Creating a managed workload volume is a separate, privileged operation. On
 Linux it may only create a child subvolume inside an administrator-declared
 managed Btrfs root; on macOS it may only create a managed APFS volume in an
-administrator-declared APFS container. It must never repartition, format, or
-mount an arbitrary host disk.
+administrator-declared APFS container. It must never repartition or mount an
+arbitrary host disk.
+
+## Explicit removable-disk formatting
+
+`storage.format` is an optional Linux provider, not a capability of
+`storage.core`. It is disabled unless an administrator configures both it and
+the restricted privileged-helper socket. It can create Btrfs, ext4, or NTFS on
+one direct `/dev` block device only after all of these checks:
+
+- the browser session has a fresh administrator-elevation token;
+- the caller repeats the exact `ERASE /dev/device` confirmation;
+- the helper verifies the target is a block device; and
+- the helper's fixed `lsblk` preflight finds neither the device nor any child
+  mounted.
+
+The helper owns the fixed `mkfs` executable and arguments. The daemon never
+gets arbitrary command execution, partitioning, or mount operations.

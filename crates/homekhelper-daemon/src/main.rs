@@ -38,6 +38,8 @@ use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 use homekhelper_module_smart::SmartPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_storage::StoragePlugin;
+#[cfg(target_os = "linux")]
+use homekhelper_module_storage_format::{StorageFormatPlugin, UnixSocketStorageFormatter};
 use homekhelper_module_sync::SyncPlugin;
 use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
@@ -595,6 +597,19 @@ async fn main() -> Result<()> {
         .await?;
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(StoragePlugin)).await?;
+    #[cfg(target_os = "linux")]
+    if config.storage_format_runtime {
+        core.plugins
+            .register(Arc::new(StorageFormatPlugin::with_formatter(Arc::new(
+                UnixSocketStorageFormatter::new(
+                    config
+                        .privileged_socket
+                        .as_ref()
+                        .expect("validated storage format socket"),
+                ),
+            ))))
+            .await?;
+    }
     #[cfg(target_os = "linux")]
     if !config.smart_devices.is_empty() && SmartPlugin::is_available() {
         core.plugins

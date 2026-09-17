@@ -19,8 +19,12 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 - `sync.core` — local one-way synchronization jobs confined to managed roots. The initial
   provider only creates or replaces regular destination files and never deletes destination data;
   remote transports and destructive mirror mode require separate reviewed providers.
-- `storage.core` — Linux live block-device inventory collected only on request; it performs no
-  storage mutation and does not infer live hardware from SQLite.
+- `storage.core` — Linux live block-device inventory collected only on request; it does not infer
+  live hardware from SQLite.
+- `storage.format` — optional Linux destructive formatting provider. It accepts only direct
+  `/dev` block-device paths, an exact repeated `ERASE /dev/...` confirmation, fresh browser
+  administrator elevation, and a typed Btrfs/ext4/NTFS format request. The privileged helper
+  refuses mounted devices (including mounted children) before invoking a fixed `mkfs` binary.
 - `storage.smart` — optional Linux SMART health snapshots for explicitly configured direct
   `/dev` devices, using a fixed read-only command only when queried.
 - `monitoring.core` — Linux load, memory, and uptime snapshots collected only when an authorized

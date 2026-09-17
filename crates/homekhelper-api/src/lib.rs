@@ -2454,7 +2454,7 @@ async fn plugin_invoke(
 }
 
 fn operation_requires_administrator_elevation(plugin_id: &str, input: &serde_json::Value) -> bool {
-    plugin_id == "files.host"
+    matches!(plugin_id, "files.host" | "storage.format")
         || (matches!(plugin_id, "containers.docker" | "containers.podman")
             && input
                 .get("devices")
@@ -3289,6 +3289,10 @@ mod tests {
         assert!(!operation_requires_administrator_elevation(
             "containers.docker",
             &serde_json::json!({"devices":[]})
+        ));
+        assert!(operation_requires_administrator_elevation(
+            "storage.format",
+            &serde_json::json!({"device":"/dev/vdb"})
         ));
         assert!(!operation_requires_administrator_elevation(
             "apps.core",
