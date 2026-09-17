@@ -6,6 +6,7 @@ use homekhelper_plugin_api::{
 use std::{
     collections::BTreeSet,
     ffi::OsString,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -17,6 +18,26 @@ use tokio::{io::AsyncReadExt, process::Command};
 const APPLE_CONTAINER: &str = "/usr/local/bin/container";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const EXECUTABLE_BUSY_RETRIES: usize = 3;
+
+/// A package manager may briefly replace the `container` executable while an administrator
+/// enables this optional runtime. Retry that specific transient OS condition a bounded number of
+/// times; every other process-start error is returned immediately.
+async fn spawn_container_command(command: &mut Command) -> Result<tokio::process::Child> {
+    for attempt in 0..=EXECUTABLE_BUSY_RETRIES {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == ErrorKind::ExecutableFileBusy
+                    && attempt < EXECUTABLE_BUSY_RETRIES =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!("bounded executable-busy retry must return or spawn")
+}
 
 pub struct AppleContainerPlugin {
     executable: PathBuf,
@@ -91,7 +112,7 @@ async fn run(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<s
             // status already identify the failed runtime action. Keeping stderr closed also
             // prevents an untrusted image/runtime from consuming daemon memory through it.
             .stderr(Stdio::null());
-        let mut child = command.spawn()?;
+        let mut child = spawn_container_command(&mut command).await?;
         let stdout = child
             .stdout
             .take()
@@ -146,7 +167,8 @@ async fn command_succeeds(executable: &Path, home: &OsString, arguments: &[&str]
             .kill_on_drop(true)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        Ok::<_, anyhow::Error>(command.status().await?)
+        let mut child = spawn_container_command(&mut command).await?;
+        Ok::<_, anyhow::Error>(child.wait().await?)
     })
     .await
     .map_err(|_| anyhow!("Apple Container command timed out"))??;
@@ -554,6 +576,7 @@ mod tests {
     use super::*;
     use std::{
         fs,
+        io::Write,
         os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -568,7 +591,13 @@ mod tests {
         ));
         fs::create_dir_all(&directory).unwrap();
         let executable = directory.join("container");
-        fs::write(&executable, contents).unwrap();
+        // Close and sync the script before Tokio's child process executes it. Some temporary
+        // filesystems report ETXTBSY when a just-written shell script is executed concurrently
+        // with the test harness retaining its write descriptor.
+        let mut file = fs::File::create(&executable).unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
         let mut permissions = fs::metadata(&executable).unwrap().permissions();
         permissions.set_mode(0o700);
         fs::set_permissions(&executable, permissions).unwrap();
