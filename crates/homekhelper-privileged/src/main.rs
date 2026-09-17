@@ -15,7 +15,7 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -306,6 +306,10 @@ impl SystemActions for LinuxActions {
 fn container_network_exists(binary: &str, network: &str) -> Result<bool> {
     let status = system_command(binary)
         .args(["network", "inspect", network])
+        // Runtime network inspection may include arbitrary container metadata. This check only
+        // needs the exit status, so never stream it to the helper journal or buffer it in memory.
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .with_context(|| format!("inspect container network {network}"))?;
     Ok(status.success())
