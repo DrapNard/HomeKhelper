@@ -222,20 +222,20 @@ impl SystemActions for LinuxActions {
                 command.args(["network", "rm", id.expect("validated network id")]);
             }
             ContainerAction::NetworkConnect => {
-                command.args([
-                    "network",
-                    "connect",
-                    network.expect("validated network id"),
-                    id.expect("validated container id"),
-                ]);
+                let container = id.expect("validated container id");
+                let network = network.expect("validated network id");
+                if container_network_is_attached(binary, container, network)? {
+                    return Ok(String::new());
+                }
+                command.args(["network", "connect", network, container]);
             }
             ContainerAction::NetworkDisconnect => {
-                command.args([
-                    "network",
-                    "disconnect",
-                    network.expect("validated network id"),
-                    id.expect("validated container id"),
-                ]);
+                let container = id.expect("validated container id");
+                let network = network.expect("validated network id");
+                if !container_network_is_attached(binary, container, network)? {
+                    return Ok(String::new());
+                }
+                command.args(["network", "disconnect", network, container]);
             }
             ContainerAction::Start => {
                 command.args(["start", id.expect("validated container id")]);
@@ -373,6 +373,49 @@ fn container_network_exists(binary: &str, network: &str) -> Result<bool> {
         .status()
         .with_context(|| format!("inspect container network {network}"))?;
     Ok(status.success())
+}
+
+/// Inspect only the runtime's compact network map before connecting or disconnecting a workload.
+/// This makes the typed attachment operations retry-safe without exposing full container inspect
+/// data or accepting caller-provided runtime arguments.
+fn container_network_is_attached(binary: &str, container: &str, network: &str) -> Result<bool> {
+    let mut command = system_command(binary);
+    command
+        .args([
+            "inspect",
+            "--format",
+            "{{json .NetworkSettings.Networks}}",
+            container,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("inspect container network attachment for {container}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("container network inspection stdout was not captured")?;
+    let stdout_capture = std::thread::spawn(move || drain_bounded(stdout, 32 * 1024));
+    let status = child
+        .wait()
+        .with_context(|| format!("wait for container network inspection for {container}"))?;
+    let stdout = join_capture(stdout_capture, "container network inspection")?;
+    if stdout.exceeded {
+        bail!("container network inspection output exceeds its limit")
+    }
+    if !status.success() {
+        bail!("container network inspection failed")
+    }
+    network_map_contains(&stdout.bytes, network)
+}
+
+fn network_map_contains(output: &[u8], network: &str) -> Result<bool> {
+    let networks: serde_json::Value = serde_json::from_slice(output)
+        .context("container runtime returned invalid network inspection JSON")?;
+    Ok(networks
+        .as_object()
+        .is_some_and(|networks| networks.contains_key(network)))
 }
 
 fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<PathBuf> {
@@ -685,6 +728,14 @@ mod tests {
         let exact = drain_bounded(std::io::Cursor::new(vec![b'y'; 8]), 8).unwrap();
         assert!(!exact.exceeded);
         assert_eq!(exact.bytes, vec![b'y'; 8]);
+    }
+
+    #[test]
+    fn network_attachment_inspection_accepts_only_a_runtime_network_map() {
+        assert!(network_map_contains(br#"{"private": {"NetworkID": "id"}}"#, "private").unwrap());
+        assert!(!network_map_contains(br#"{"private": null}"#, "other").unwrap());
+        assert!(network_map_contains(br#"[]"#, "private").is_ok());
+        assert!(network_map_contains(b"not JSON", "private").is_err());
     }
 
     #[test]

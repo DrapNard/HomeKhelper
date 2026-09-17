@@ -194,6 +194,48 @@ impl AppRuntime {
             Self::AppleContainer => "containers.apple",
         }
     }
+
+    fn catalog_runtime(&self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+            Self::AppleContainer => "apple_container",
+        }
+    }
+}
+
+fn deployment_catalog_entry(
+    runtime: &AppRuntime,
+    id: &str,
+    name: &str,
+    image: &str,
+    ports: Vec<serde_json::Value>,
+    volumes: Vec<serde_json::Value>,
+    networks: &[String],
+) -> serde_json::Value {
+    serde_json::json!({
+        "manifest_version": 1,
+        "id": id,
+        "name": name,
+        "runtime": runtime.catalog_runtime(),
+        "description": "Installed with homectl.",
+        "package": {
+            "format_version": 1,
+            "image": image,
+            "deployment": {
+                "ports": ports,
+                "volumes": volumes,
+                "networks": networks.iter().map(|name| serde_json::json!({
+                    "name": name,
+                    "exposure": "internal",
+                })).collect::<Vec<_>>(),
+                "secret_environment": [],
+                "requested_capabilities": [],
+                "privileged_access": [],
+                "launcher": null,
+            }
+        }
+    })
 }
 
 fn parse_published_port(value: &str) -> Result<serde_json::Value> {
@@ -247,6 +289,18 @@ fn parse_managed_volume(value: &str) -> Result<serde_json::Value> {
         "mount_path": mount_path,
         "read_only": read_only,
     }))
+}
+
+/// A failed deployment must not leave an installable-but-nonexistent catalog record behind.
+/// This is best effort because the original runtime error remains the useful error for callers.
+async fn remove_deployment_catalog(client: &reqwest::Client, server: &str, id: &str) {
+    let _ = client
+        .post(format!(
+            "{server}/api/v1/plugins/apps.core/operations/remove_catalog"
+        ))
+        .json(&serde_json::json!({"id": id}))
+        .send()
+        .await;
 }
 
 fn stack_runtime_plugin_id(runtime: &str) -> Result<&'static str> {
@@ -480,19 +534,6 @@ async fn main() -> Result<()> {
             let plugin_id = runtime.plugin_id();
             let encoded_plugin =
                 url::form_urlencoded::byte_serialize(plugin_id.as_bytes()).collect::<String>();
-            client
-                .post(format!(
-                    "{}/api/v1/plugins/{encoded_plugin}/operations/pull_image",
-                    cli.server
-                ))
-                .json(&serde_json::json!({"image": image.as_str()}))
-                .send()
-                .await?
-                .error_for_status()?;
-            let create_url = format!(
-                "{}/api/v1/plugins/{encoded_plugin}/operations/create",
-                cli.server
-            );
             let ports = published_ports
                 .iter()
                 .map(|value| parse_published_port(value))
@@ -501,17 +542,73 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|value| parse_managed_volume(value))
                 .collect::<Result<Vec<_>>>()?;
+            // A deployment must leave a catalog record behind. Stack validation uses this
+            // versioned declaration to ensure every member belongs to its selected runtime;
+            // otherwise `homectl app deploy` would create an un-stackable workload.
+            let catalog = deployment_catalog_entry(
+                &runtime,
+                &id,
+                &name,
+                &image,
+                ports.clone(),
+                volumes.clone(),
+                &networks,
+            );
+            client
+                .post(format!(
+                    "{}/api/v1/plugins/apps.core/operations/upsert_catalog",
+                    cli.server
+                ))
+                .json(&catalog)
+                .send()
+                .await?
+                .error_for_status()?;
+            let pull = client
+                .post(format!(
+                    "{}/api/v1/plugins/{encoded_plugin}/operations/pull_image",
+                    cli.server
+                ))
+                .json(&serde_json::json!({"image": image.as_str()}))
+                .send()
+                .await;
+            match pull {
+                Ok(response) => {
+                    if let Err(error) = response.error_for_status() {
+                        remove_deployment_catalog(&client, &cli.server, &id).await;
+                        return Err(error.into());
+                    }
+                }
+                Err(error) => {
+                    remove_deployment_catalog(&client, &cli.server, &id).await;
+                    return Err(error.into());
+                }
+            }
+            let create_url = format!(
+                "{}/api/v1/plugins/{encoded_plugin}/operations/create",
+                cli.server
+            );
             let ensure_network_url = format!(
                 "{}/api/v1/plugins/{encoded_plugin}/operations/ensure_network",
                 cli.server
             );
             for network in &networks {
-                client
+                let ensured = client
                     .post(&ensure_network_url)
                     .json(&serde_json::json!({"id": network}))
                     .send()
-                    .await?
-                    .error_for_status()?;
+                    .await;
+                match ensured {
+                    Ok(response) => {
+                        if let Err(error) = response.error_for_status() {
+                            remove_deployment_catalog(&client, &cli.server, &id).await;
+                            return Err(error.into());
+                        }
+                    }
+                    Err(error) => {
+                        remove_deployment_catalog(&client, &cli.server, &id).await;
+                        return Err(error.into());
+                    }
+                }
             }
             let create_input = match &runtime {
                 AppRuntime::AppleContainer => serde_json::json!({
@@ -529,12 +626,19 @@ async fn main() -> Result<()> {
                     "volumes": volumes,
                 }),
             };
-            client
-                .post(create_url)
-                .json(&create_input)
-                .send()
-                .await?
-                .error_for_status()?;
+            let created = client.post(create_url).json(&create_input).send().await;
+            match created {
+                Ok(response) => {
+                    if let Err(error) = response.error_for_status() {
+                        remove_deployment_catalog(&client, &cli.server, &id).await;
+                        return Err(error.into());
+                    }
+                }
+                Err(error) => {
+                    remove_deployment_catalog(&client, &cli.server, &id).await;
+                    return Err(error.into());
+                }
+            }
 
             if !matches!(&runtime, AppRuntime::AppleContainer) {
                 let connect_url = format!(
@@ -542,11 +646,26 @@ async fn main() -> Result<()> {
                     cli.server
                 );
                 for network in networks.iter().skip(1) {
-                    let response = client
+                    let response = match client
                         .post(&connect_url)
                         .json(&serde_json::json!({"id": id, "network": network}))
                         .send()
-                        .await?;
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let _ = client
+                                .post(format!(
+                                    "{}/api/v1/plugins/{encoded_plugin}/operations/remove",
+                                    cli.server
+                                ))
+                                .json(&serde_json::json!({"id": id}))
+                                .send()
+                                .await;
+                            remove_deployment_catalog(&client, &cli.server, &id).await;
+                            return Err(error.into());
+                        }
+                    };
                     if let Err(error) = response.error_for_status() {
                         let _ = client
                             .post(format!(
@@ -556,6 +675,7 @@ async fn main() -> Result<()> {
                             .json(&serde_json::json!({"id": id}))
                             .send()
                             .await;
+                        remove_deployment_catalog(&client, &cli.server, &id).await;
                         return Err(error.into());
                     }
                 }
@@ -576,13 +696,16 @@ async fn main() -> Result<()> {
                         "{}/api/v1/plugins/{encoded_plugin}/operations/start",
                         cli.server
                     );
-                    if let Err(error) = client
+                    let started = client
                         .post(start_url)
                         .json(&serde_json::json!({"id": launcher["id"]}))
                         .send()
-                        .await?
-                        .error_for_status()
-                    {
+                        .await;
+                    let start_error = match started {
+                        Ok(response) => response.error_for_status().err(),
+                        Err(error) => Some(error),
+                    };
+                    if let Some(error) = start_error {
                         let _ = client
                             .post(format!(
                                 "{}/api/v1/plugins/apps.core/operations/remove",
@@ -599,6 +722,7 @@ async fn main() -> Result<()> {
                             .json(&serde_json::json!({"id": launcher["id"]}))
                             .send()
                             .await;
+                        remove_deployment_catalog(&client, &cli.server, &id).await;
                         return Err(error.into());
                     }
                     println!("{}", serde_json::to_string_pretty(&launcher)?);
@@ -613,6 +737,7 @@ async fn main() -> Result<()> {
                         .json(&serde_json::json!({"id": launcher["id"]}))
                         .send()
                         .await;
+                    remove_deployment_catalog(&client, &cli.server, &id).await;
                     anyhow::bail!(
                         "container created but launcher was rejected: {}",
                         response.status()
@@ -628,6 +753,7 @@ async fn main() -> Result<()> {
                         .json(&serde_json::json!({"id": launcher["id"]}))
                         .send()
                         .await;
+                    remove_deployment_catalog(&client, &cli.server, &id).await;
                     return Err(error.into());
                 }
             }
@@ -953,6 +1079,38 @@ mod tests {
                 command: AppCommand::Deploy { networks, .. }
             } if networks == ["frontend", "backend"]
         ));
+    }
+
+    #[test]
+    fn deployment_persists_a_stack_compatible_catalog_package() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let entry = deployment_catalog_entry(
+            &AppRuntime::AppleContainer,
+            "web",
+            "Web",
+            &image,
+            vec![serde_json::json!({
+                "host_port": 8080,
+                "container_port": 80,
+                "protocol": "tcp",
+            })],
+            vec![serde_json::json!({
+                "name": "data",
+                "mount_path": "/var/lib/web",
+                "read_only": false,
+            })],
+            &["private".into()],
+        );
+        assert_eq!(entry["runtime"], "apple_container");
+        assert_eq!(entry["package"]["image"], image);
+        assert_eq!(
+            entry["package"]["deployment"]["networks"],
+            serde_json::json!([{ "name": "private", "exposure": "internal" }])
+        );
+        assert_eq!(
+            entry["package"]["deployment"]["volumes"][0]["mount_path"],
+            "/var/lib/web"
+        );
     }
 
     #[test]

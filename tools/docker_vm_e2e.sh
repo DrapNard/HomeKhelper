@@ -29,19 +29,30 @@ readonly volume_container_name='homekhelper-docker-volume-e2e'
 readonly network_name='homekhelper-network-e2e'
 readonly secondary_network_name='homekhelper-network-e2e-secondary'
 readonly stack_network_name='homekhelper-stack-network-e2e'
+readonly cli_container_name='homekhelper-cli-deploy-e2e'
+readonly cli_network_name='homekhelper-cli-stack-network-e2e'
+readonly cli_stack_id='homekhelper-cli-stack-e2e'
+readonly cli_failed_deploy_id='homekhelper-cli-failed-deploy-e2e'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
 csrf=''
+api_token=''
 
 cleanup() {
   docker rm --force "$container_name" >/dev/null 2>&1 || true
   docker rm --force "$port_container_name" >/dev/null 2>&1 || true
   docker rm --force "$volume_container_name" >/dev/null 2>&1 || true
+  docker rm --force "$cli_container_name" >/dev/null 2>&1 || true
   btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data" >/dev/null 2>&1 || true
   rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
   docker network rm "$network_name" >/dev/null 2>&1 || true
   docker network rm "$secondary_network_name" >/dev/null 2>&1 || true
   docker network rm "$stack_network_name" >/dev/null 2>&1 || true
+  docker network rm "$cli_network_name" >/dev/null 2>&1 || true
+  if [ -n "$api_token" ]; then
+    curl --silent --output /dev/null --request DELETE --header "authorization: Bearer $api_token" \
+      http://127.0.0.1:9080/api/v1/auth/tokens/current || true
+  fi
   rm -f -- "$override_file" "$cookie_jar"
   rmdir "$override_directory" 2>/dev/null || true
   systemctl daemon-reload
@@ -101,15 +112,25 @@ csrf=$(printf '%s' "$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "$csrf"
 
 invoke() {
-  curl --fail --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+  local response
+  if ! response=$(curl --fail-with-body --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
     --header 'content-type: application/json' --data "$2" \
-    "http://127.0.0.1:9080/api/v1/plugins/containers.docker/operations/$1"
+    "http://127.0.0.1:9080/api/v1/plugins/containers.docker/operations/$1"); then
+    printf 'Docker operation failed: %s: %s\n' "$1" "$response" >&2
+    return 1
+  fi
+  printf '%s' "$response"
 }
 
 invoke_apps() {
-  curl --fail --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+  local response
+  if ! response=$(curl --fail-with-body --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
     --header 'content-type: application/json' --data "$2" \
-    "http://127.0.0.1:9080/api/v1/plugins/apps.core/operations/$1"
+    "http://127.0.0.1:9080/api/v1/plugins/apps.core/operations/$1"); then
+    printf 'Apps operation failed: %s: %s\n' "$1" "$response" >&2
+    return 1
+  fi
+  printf '%s' "$response"
 }
 
 list_output=$(invoke list '{}')
@@ -171,8 +192,12 @@ invoke ensure_network "{\"id\":\"$network_name\"}" >/dev/null
 invoke ensure_network "{\"id\":\"$secondary_network_name\"}" >/dev/null
 invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"network\":\"$network_name\",\"ports\":[{\"host_port\":18080,\"container_port\":8080,\"protocol\":\"tcp\"}]}" >/dev/null
 invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
+# Stack creation may be retried after a response loss. The typed helper must treat an already
+# attached runtime network as success rather than forwarding Docker's duplicate error.
+invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 docker inspect --format '{{json .HostConfig.PortBindings}}' "$port_container_name" | grep --fixed-strings --quiet '8080/tcp'
 docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
+invoke disconnect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 invoke disconnect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 ! docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
 
@@ -202,6 +227,39 @@ invoke_apps remove_stack '{"id":"homekhelper-stack-e2e"}' >/dev/null
 docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$stack_network_name"
 invoke_apps remove '{"id":"homekhelper-docker-port-e2e"}' >/dev/null
 invoke_apps remove_catalog '{"id":"homekhelper-docker-port-e2e"}' >/dev/null
+
+# A `homectl app deploy` is a complete declarative deployment, rather than merely a runtime
+# container creation: it must persist stack-compatible package metadata. Reusing the requested
+# network for the subsequent stack also verifies that typed network attachment is retry-safe.
+token_response=$(curl --fail --silent --show-error --cookie "$cookie_jar" \
+  --header "x-csrf-token: $csrf" --header 'content-type: application/json' --data '{}' \
+  http://127.0.0.1:9080/api/v1/auth/tokens)
+api_token=$(printf '%s' "$token_response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+test -n "$api_token"
+# A catalog record is staged before a runtime pull so stack validation sees the full deployment.
+# The CLI must remove that record when the typed pull rejects a digest that cannot exist.
+missing_digest="${image_digest%@*}@sha256:$(printf '%064d' 0)"
+if HOMEKHELPER_API_TOKEN="$api_token" /usr/bin/homectl app deploy docker "$cli_failed_deploy_id" \
+  'CLI failed deploy E2E' "$missing_digest" 'https://cli-deploy.example' >/dev/null 2>&1; then
+  printf '%s\n' 'CLI deployment unexpectedly accepted a nonexistent digest' >&2
+  exit 1
+fi
+! invoke_apps list_catalog '{}' | grep --fixed-strings --quiet "$cli_failed_deploy_id"
+HOMEKHELPER_API_TOKEN="$api_token" /usr/bin/homectl app deploy docker "$cli_container_name" \
+  'CLI deploy E2E' "$image_digest" 'https://cli-deploy.example' --network "$cli_network_name" >/dev/null
+invoke_apps list_catalog '{}' | grep --fixed-strings --quiet "$cli_container_name"
+HOMEKHELPER_API_TOKEN="$api_token" /usr/bin/homectl app stack create docker "$cli_stack_id" \
+  'CLI stack E2E' "$cli_network_name" --apps "$cli_container_name" >/dev/null
+invoke_apps list_stacks '{}' | grep --fixed-strings --quiet "$cli_stack_id"
+docker inspect --format '{{json .NetworkSettings.Networks}}' "$cli_container_name" \
+  | grep --fixed-strings --quiet "$cli_network_name"
+HOMEKHELPER_API_TOKEN="$api_token" /usr/bin/homectl app stack remove "$cli_stack_id" >/dev/null
+invoke_apps remove "{\"id\":\"$cli_container_name\"}" >/dev/null
+invoke_apps remove_catalog "{\"id\":\"$cli_container_name\"}" >/dev/null
+invoke remove "{\"id\":\"$cli_container_name\"}" >/dev/null
+invoke remove_network "{\"id\":\"$cli_network_name\"}" >/dev/null
+HOMEKHELPER_API_TOKEN="$api_token" /usr/bin/homectl logout >/dev/null
+api_token=''
 
 # The helper derives the source itself below a root-only directory. On the Btrfs-backed test VM,
 # the data path is a real subvolume and its requested per-volume compression is visible.

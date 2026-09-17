@@ -116,8 +116,10 @@ invoke remove_network "{\"id\":\"$removable_network_name\"}" >/dev/null
 ! podman network inspect "$removable_network_name" >/dev/null 2>&1
 invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"network\":\"$network_name\",\"ports\":[{\"host_port\":18081,\"container_port\":8080,\"protocol\":\"tcp\"}]}" >/dev/null
 invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
+invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 podman inspect "$port_container_name" | grep --fixed-strings --quiet '18081'
 podman inspect "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
+invoke disconnect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 invoke disconnect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 ! podman inspect "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
 
