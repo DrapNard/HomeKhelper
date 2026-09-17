@@ -35,6 +35,7 @@ members = [
   "modules/sync",
   "modules/storage",
   "modules/storage-format",
+  "modules/reverse-proxy",
   "modules/smart",
   "modules/monitoring",
   "modules/network",

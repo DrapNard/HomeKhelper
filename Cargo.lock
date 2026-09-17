@@ -1190,6 +1190,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-reverse-proxy"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-events",
+ "homekhelper-plugin-api",
+ "homekhelper-state",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "homekhelper-module-shares"
 version = "0.0.1"
 dependencies = [
