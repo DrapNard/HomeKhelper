@@ -2082,7 +2082,12 @@ function renderPluginTools() {
   const categoryFor = (plugin) => {
     if (plugin.startsWith('network.')) return 'Network & VPN';
     if (plugin.startsWith('storage.') || plugin === 'files.host') return 'Storage & files';
-    if (plugin.startsWith('apps.') || plugin.includes('docker') || plugin.includes('podman'))
+    if (
+      plugin.startsWith('apps.') ||
+      plugin.includes('docker') ||
+      plugin.includes('podman') ||
+      plugin.includes('container')
+    )
       return 'Apps & runtimes';
     if (plugin.includes('backup') || plugin.includes('sync')) return 'Data protection';
     return 'Server tools';
