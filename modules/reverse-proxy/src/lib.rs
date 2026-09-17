@@ -48,6 +48,7 @@ fn portable_id(value: &str) -> bool {
 fn valid_hostname(value: &str) -> bool {
     value.len() <= 253
         && value.contains('.')
+        && value.parse::<std::net::IpAddr>().is_err()
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
@@ -208,6 +209,9 @@ mod tests {
         assert!(validate(&p).is_err());
         p.hostname = "safe.example".into();
         p.bind_address = "8.8.8.8".into();
+        assert!(validate(&p).is_err());
+        p.bind_address = "100.64.0.2".into();
+        p.hostname = "127.0.0.1".into();
         assert!(validate(&p).is_err());
     }
     #[tokio::test]
