@@ -282,6 +282,12 @@ def main() -> None:
                     const catalogSaved = await request('/api/v1/plugins/apps.core/operations/upsert_catalog', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(catalogEntry)
                     });
+                    const stackSaved = await request('/api/v1/plugins/apps.core/operations/upsert_stack', {
+                      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({
+                        manifest_version: 1, id: 'browser-e2e-stack', name: 'Browser E2E Stack',
+                        runtime: 'docker', app_ids: ['browser-e2e-catalog'], network: 'browser-e2e-private', enabled: true
+                      })
+                    });
                     const appsNavigation = [...document.querySelectorAll('#nav button')]
                       .find(button => button.getAttribute('aria-label') === 'Apps');
                     if (!appsNavigation) throw new Error('Apps workspace navigation did not render');
@@ -291,10 +297,18 @@ def main() -> None:
                       .find(card => card.textContent.includes('Browser E2E Catalog'));
                     const catalogRendered = catalogSaved.status === 200 && Boolean(catalogCard)
                       && [...catalogCard.querySelectorAll('button')].some(button => button.textContent.trim() === 'Deploy');
+                    const stackCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                      .find(card => card.textContent.includes('Browser E2E Stack'));
+                    const stackRendered = stackSaved.status === 200 && Boolean(stackCard)
+                      && ['Start', 'Stop', 'Restart'].every(label => [...stackCard.querySelectorAll('button')]
+                        .some(button => button.textContent.trim() === label));
+                    const stackRemoved = await request('/api/v1/plugins/apps.core/operations/remove_stack', {
+                      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-stack'})
+                    });
                     const catalogRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-catalog'})
                     });
-                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status});
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackRendered, stackRemoved: stackRemoved.status});
                 })()""",
             )
         )
@@ -311,6 +325,8 @@ def main() -> None:
             "removed": 200,
             "catalogRendered": True,
             "catalogRemoved": 200,
+            "stackRendered": True,
+            "stackRemoved": 200,
         }
         if interaction != expected:
             raise RuntimeError(f"browser interaction flow failed: {interaction}")

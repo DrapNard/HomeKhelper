@@ -3418,6 +3418,18 @@ async function renderAppsManager(root) {
       metadata.textContent = `${stack.runtime.replaceAll('_', ' ')} · ${stack.network} · ${stack.app_ids.length} app${stack.app_ids.length === 1 ? '' : 's'}`;
       const controls = document.createElement('div');
       controls.className = 'app-manager-controls';
+      for (const [action, label] of [
+        ['start', 'Start'],
+        ['stop', 'Stop'],
+        ['restart', 'Restart'],
+      ]) {
+        const lifecycle = document.createElement('button');
+        lifecycle.type = 'button';
+        lifecycle.className = 'link-button';
+        lifecycle.textContent = label;
+        lifecycle.onclick = () => runStackLifecycle(root, stack, action, lifecycle);
+        controls.append(lifecycle);
+      }
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'link-button danger-button';
@@ -3446,6 +3458,23 @@ async function renderAppsManager(root) {
     shell.append(stackHeading, stackGrid);
   }
   root.append(shell);
+}
+
+async function runStackLifecycle(root, stack, action, trigger) {
+  trigger.disabled = true;
+  const runtimePlugin = runtimePluginId(stack.runtime);
+  try {
+    for (const id of stack.app_ids) {
+      await pluginOperation(runtimePlugin, action, { id });
+    }
+    toast(
+      `${stack.name}: ${action} completed for ${stack.app_ids.length} workload${stack.app_ids.length === 1 ? '' : 's'}`,
+    );
+  } catch (error) {
+    toast(errorMessage(error, `${stack.name}: could not ${action} all workloads.`));
+  } finally {
+    trigger.disabled = false;
+  }
 }
 
 function renderCatalogDeploymentEditor(root, entry) {

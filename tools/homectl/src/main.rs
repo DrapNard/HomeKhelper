@@ -161,6 +161,18 @@ enum StackCommand {
         id: String,
         network: String,
     },
+    /// Start every workload declared by one persisted stack.
+    Start {
+        id: String,
+    },
+    /// Stop every workload declared by one persisted stack.
+    Stop {
+        id: String,
+    },
+    /// Restart every workload declared by one persisted stack.
+    Restart {
+        id: String,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -205,6 +217,63 @@ fn parse_published_port(value: &str) -> Result<serde_json::Value> {
         "container_port": container_port,
         "protocol": protocol,
     }))
+}
+
+fn stack_runtime_plugin_id(runtime: &str) -> Result<&'static str> {
+    match runtime {
+        "docker" => Ok("containers.docker"),
+        "podman" => Ok("containers.podman"),
+        "apple_container" => Ok("containers.apple"),
+        _ => anyhow::bail!("stack has an unsupported runtime"),
+    }
+}
+
+async fn invoke_stack_lifecycle(
+    client: &reqwest::Client,
+    server: &str,
+    id: &str,
+    action: &str,
+) -> Result<()> {
+    let stacks: Vec<serde_json::Value> = client
+        .post(format!(
+            "{server}/api/v1/plugins/apps.core/operations/list_stacks"
+        ))
+        .json(&serde_json::json!({}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let stack = stacks
+        .iter()
+        .find(|stack| stack.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        .context("application stack was not found")?;
+    let plugin_id = stack_runtime_plugin_id(
+        stack
+            .get("runtime")
+            .and_then(serde_json::Value::as_str)
+            .context("application stack runtime is missing")?,
+    )?;
+    let apps = stack
+        .get("app_ids")
+        .and_then(serde_json::Value::as_array)
+        .context("application stack workload list is missing")?;
+    for app in apps {
+        let app = app
+            .as_str()
+            .context("application stack has an invalid workload id")?;
+        client
+            .post(format!(
+                "{server}/api/v1/plugins/{}/operations/{action}",
+                url::form_urlencoded::byte_serialize(plugin_id.as_bytes()).collect::<String>()
+            ))
+            .json(&serde_json::json!({"id":app}))
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    println!("{action} completed for stack {id}");
+    Ok(())
 }
 
 fn read_secret_stdin() -> Result<Vec<u8>> {
@@ -561,6 +630,24 @@ async fn main() -> Result<()> {
         Command::App {
             command:
                 AppCommand::Stack {
+                    command: StackCommand::Start { id },
+                },
+        } => invoke_stack_lifecycle(&client, &cli.server, &id, "start").await?,
+        Command::App {
+            command:
+                AppCommand::Stack {
+                    command: StackCommand::Stop { id },
+                },
+        } => invoke_stack_lifecycle(&client, &cli.server, &id, "stop").await?,
+        Command::App {
+            command:
+                AppCommand::Stack {
+                    command: StackCommand::Restart { id },
+                },
+        } => invoke_stack_lifecycle(&client, &cli.server, &id, "restart").await?,
+        Command::App {
+            command:
+                AppCommand::Stack {
                     command:
                         StackCommand::Remove {
                             runtime,
@@ -730,5 +817,32 @@ mod tests {
         for value in ["0:80", "80:0", "127.0.0.1:80:80", "80:80/tcp", "80;rm:80"] {
             assert!(parse_published_port(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn stack_lifecycle_uses_only_known_runtime_plugin_ids() {
+        assert_eq!(
+            stack_runtime_plugin_id("docker").unwrap(),
+            "containers.docker"
+        );
+        assert_eq!(
+            stack_runtime_plugin_id("podman").unwrap(),
+            "containers.podman"
+        );
+        assert_eq!(
+            stack_runtime_plugin_id("apple_container").unwrap(),
+            "containers.apple"
+        );
+        assert!(stack_runtime_plugin_id("shell").is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["homectl", "app", "stack", "restart", "media"])
+                .unwrap()
+                .command,
+            Command::App {
+                command: AppCommand::Stack {
+                    command: StackCommand::Restart { id }
+                }
+            } if id == "media"
+        ));
     }
 }
