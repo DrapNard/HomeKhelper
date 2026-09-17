@@ -26,6 +26,7 @@ readonly volume_container_name='homekhelper-podman-volume-e2e'
 readonly network_name='homekhelper-podman-network-e2e'
 readonly secondary_network_name='homekhelper-podman-network-e2e-secondary'
 readonly removable_network_name='homekhelper-podman-network-e2e-removable'
+readonly stack_network_name='homekhelper-podman-stack-network-e2e'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
 readonly password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
@@ -37,6 +38,7 @@ cleanup() {
   podman network rm "$network_name" >/dev/null 2>&1 || true
   podman network rm "$secondary_network_name" >/dev/null 2>&1 || true
   podman network rm "$removable_network_name" >/dev/null 2>&1 || true
+  podman network rm "$stack_network_name" >/dev/null 2>&1 || true
   btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data" >/dev/null 2>&1 || true
   rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
@@ -122,6 +124,38 @@ podman inspect "$port_container_name" | grep --fixed-strings --quiet "$secondary
 invoke disconnect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 invoke disconnect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 ! podman inspect "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
+
+# A persisted Podman stack owns declarative metadata while retaining its running workload and
+# runtime network when only that metadata is removed.
+stack_catalog_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'manifest_version': 1,
+    'id': 'homekhelper-podman-port-e2e',
+    'name': 'Podman stack member',
+    'runtime': 'podman',
+    'description': 'Disposable stack member',
+    'package': {'format_version': 1, 'image': os.environ['HOMEKHELPER_E2E_IMAGE']},
+}))
+PY
+)
+invoke_apps() {
+  curl --fail-with-body --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+    --header 'content-type: application/json' --data "$2" \
+    "http://127.0.0.1:9080/api/v1/plugins/apps.core/operations/$1"
+}
+invoke_apps upsert_catalog "$stack_catalog_payload" >/dev/null
+invoke_apps upsert '{"id":"homekhelper-podman-port-e2e","name":"Podman stack member","url":"https://stack.example","embed_url":null,"icon":null,"enabled":true}' >/dev/null
+invoke ensure_network "{\"id\":\"$stack_network_name\"}" >/dev/null
+invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$stack_network_name\"}" >/dev/null
+invoke_apps upsert_stack '{"manifest_version":1,"id":"homekhelper-podman-stack-e2e","name":"Podman E2E stack","runtime":"podman","app_ids":["homekhelper-podman-port-e2e"],"network":"homekhelper-podman-stack-network-e2e","enabled":true}' >/dev/null
+podman inspect "$port_container_name" | grep --fixed-strings --quiet "$stack_network_name"
+invoke_apps remove_stack '{"id":"homekhelper-podman-stack-e2e"}' >/dev/null
+podman inspect "$port_container_name" | grep --fixed-strings --quiet "$stack_network_name"
+invoke_apps remove '{"id":"homekhelper-podman-port-e2e"}' >/dev/null
+invoke_apps remove_catalog '{"id":"homekhelper-podman-port-e2e"}' >/dev/null
 
 invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null
 volume_path="/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data"
