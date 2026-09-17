@@ -51,7 +51,6 @@ podman info >/dev/null
 podman image inspect "$image" >/dev/null 2>&1 || podman pull --quiet "$image"
 image_digest=$(podman image inspect --format '{{index .RepoDigests 0}}' "$image")
 test -n "$image_digest"
-invoke pull_image "{\"image\":\"$image_digest\"}" >/dev/null
 podman rm --force "$container_name" >/dev/null 2>&1 || true
 podman rm --force "$port_container_name" >/dev/null 2>&1 || true
 podman rm --force "$volume_container_name" >/dev/null 2>&1 || true
@@ -95,6 +94,8 @@ invoke() {
 plugins=$(curl --fail --silent --cookie "$cookie_jar" http://127.0.0.1:9080/api/v1/plugins)
 printf '%s' "$plugins" | grep --fixed-strings --quiet 'containers.podman'
 printf '%s' "$(invoke list '{}')" | grep --fixed-strings --quiet "$container_name"
+# Image acquisition is a dedicated typed operation; `create` itself never pulls implicitly.
+invoke pull_image "{\"image\":\"$image_digest\"}" >/dev/null
 invoke start "{\"id\":\"$container_name\"}" >/dev/null
 test "$(podman inspect --format '{{.State.Running}}' "$container_name")" = true
 invoke restart "{\"id\":\"$container_name\"}" >/dev/null
