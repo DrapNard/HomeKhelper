@@ -425,7 +425,38 @@ def main() -> None:
                         cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
                         cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
                         cleanup.push((await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove_network`, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: network}})}})).status);
-                        return JSON.stringify({{deployed, stackCreated, cleanup}});
+                        const exposureId = 'browser-ui-container-exposure-e2e';
+                        const exposureCatalog = {{
+                          manifest_version: 1, id: exposureId, name: 'Browser UI external exposure', runtime,
+                          description: 'Must be rejected until a publication provider exists',
+                          package: {{
+                            format_version: 1, image: {json.dumps(CONTAINER_IMAGE)},
+                            deployment: {{ports: [], volumes: [], networks: [{{name: 'external-e2e', exposure: 'external'}}], secret_environment: [], requested_capabilities: [], privileged_access: [], launcher: null}}
+                          }}
+                        }};
+                        const exposureSaved = await request('/api/v1/plugins/apps.core/operations/upsert_catalog', {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify(exposureCatalog)
+                        }});
+                        const homeNavigation = [...document.querySelectorAll('#nav button')]
+                          .find(button => button.getAttribute('aria-label') === 'Home');
+                        homeNavigation?.click();
+                        await delay(100);
+                        appsNavigation.click();
+                        await delay(350);
+                        const exposureCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                          .find(card => card.textContent.includes('Browser UI external exposure'));
+                        const exposureDeploy = exposureCard
+                          ? [...exposureCard.querySelectorAll('button')]
+                            .find(button => button.textContent.trim() === 'Deploy')
+                          : null;
+                        exposureDeploy?.click();
+                        await delay(100);
+                        const exposureBlocked = exposureSaved.status === 200 && Boolean(exposureDeploy)
+                          && document.querySelector('#plugin-page')?.textContent.includes('network exposure not yet materialized: external-e2e (external)');
+                        const exposureRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: exposureId}})
+                        }});
+                        return JSON.stringify({{deployed, stackCreated, cleanup, exposureBlocked, exposureRemoved: exposureRemoved.status}});
                     }})()""",
                 )
             )
@@ -433,6 +464,8 @@ def main() -> None:
                 "deployed": True,
                 "stackCreated": True,
                 "cleanup": [200, 200, 200, 200, 200],
+                "exposureBlocked": True,
+                "exposureRemoved": 200,
             }
             if container_flow != expected_container_flow:
                 raise RuntimeError(f"container browser flow failed: {container_flow}")
