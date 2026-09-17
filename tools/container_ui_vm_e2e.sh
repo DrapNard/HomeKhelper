@@ -43,10 +43,8 @@ for attempt in 1 2 3 4 5; do
 done
 curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
 
-cat > /tmp/homekhelper-ui-container-input <<EOF
-$cookie_password
-$image_digest
-EOF
+install --mode 0600 /dev/null /tmp/homekhelper-ui-container-input
+printf '%s\n%s\n' "$cookie_password" "$image_digest" > /tmp/homekhelper-ui-container-input
 REMOTE
 
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \

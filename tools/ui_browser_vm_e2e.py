@@ -399,14 +399,13 @@ def main() -> None:
                         await delay(900);
                         const stackCreated = [...document.querySelectorAll('#plugin-page .app-manager-card')]
                           .some(card => card.textContent.includes('Browser UI container stack'));
-                        const cleanup = await Promise.all([
-                          request('/api/v1/plugins/apps.core/operations/remove_stack', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: 'browser-ui-container-stack-e2e'}})}}),
-                          request('/api/v1/plugins/containers.docker/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}}),
-                          request('/api/v1/plugins/apps.core/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}}),
-                          request('/api/v1/plugins/apps.core/operations/remove_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}}),
-                          request('/api/v1/plugins/containers.docker/operations/remove_network', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: network}})}}),
-                        ]);
-                        return JSON.stringify({{deployed, stackCreated, cleanup: cleanup.map(response => response.status)}});
+                        const cleanup = [];
+                        cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove_stack', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: 'browser-ui-container-stack-e2e'}})}})).status);
+                        cleanup.push((await request('/api/v1/plugins/containers.docker/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
+                        cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
+                        cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
+                        cleanup.push((await request('/api/v1/plugins/containers.docker/operations/remove_network', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: network}})}})).status);
+                        return JSON.stringify({{deployed, stackCreated, cleanup}});
                     }})()""",
                 )
             )
