@@ -3438,13 +3438,11 @@ async function renderAppsManager(root) {
         if (!window.confirm(`Remove stack ${stack.name}? Workloads are left unchanged.`)) return;
         remove.disabled = true;
         try {
-          if (['docker', 'podman', 'apple_container'].includes(stack.runtime)) {
-            await pluginOperation(runtimePluginId(stack.runtime), 'remove_network', {
-              id: stack.network,
-            });
-          }
+          // A stack may be removed as metadata while its workloads keep running. Their shared
+          // network is therefore intentionally retained; deleting it here would either fail for
+          // active containers or sever those workloads from each other.
           await pluginOperation('apps.core', 'remove_stack', { id: stack.id });
-          toast('Application stack removed');
+          toast('Application stack metadata removed; workloads and network were retained');
           await renderAppsManager(root);
         } catch (error) {
           toast(errorMessage(error, 'Could not remove application stack.'));
