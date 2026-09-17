@@ -114,6 +114,8 @@ list_output=$(invoke list '{}')
 printf '%s' "$list_output" | grep --fixed-strings --quiet "$container_name"
 image_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
 test -n "$image_digest"
+# Image acquisition is a dedicated typed operation; `create` itself remains `--pull never`.
+invoke pull_image "{\"image\":\"$image_digest\"}" >/dev/null
 
 # Compose is parsed by apps.core and saved only as declarative catalog metadata; it never reaches
 # a Docker command. The same bounded contract is accepted for Apple Container catalog entries,

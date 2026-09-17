@@ -51,6 +51,7 @@ podman info >/dev/null
 podman image inspect "$image" >/dev/null 2>&1 || podman pull --quiet "$image"
 image_digest=$(podman image inspect --format '{{index .RepoDigests 0}}' "$image")
 test -n "$image_digest"
+invoke pull_image "{\"image\":\"$image_digest\"}" >/dev/null
 podman rm --force "$container_name" >/dev/null 2>&1 || true
 podman rm --force "$port_container_name" >/dev/null 2>&1 || true
 podman rm --force "$volume_container_name" >/dev/null 2>&1 || true

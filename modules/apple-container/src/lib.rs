@@ -314,6 +314,16 @@ impl Plugin for AppleContainerPlugin {
                 input_example: serde_json::json!({"id":"web"}),
             },
             PluginOperation {
+                id: "pull_image".into(),
+                title: "Pull immutable image".into(),
+                description:
+                    "Download one SHA-256-pinned OCI image before creating an Apple Container workload."
+                        .into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"image":"registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            },
+            PluginOperation {
                 id: "start".into(),
                 title: "Start container".into(),
                 description: "Start one Apple Container workload.".into(),
@@ -382,7 +392,7 @@ impl Plugin for AppleContainerPlugin {
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" => Ok("plugin:containers.apple".into()),
+            "list" | "pull_image" => Ok("plugin:containers.apple".into()),
             "logs" | "create" | "start" | "stop" | "restart" | "remove" => {
                 Ok(format!("container:{}", container_id(input)?))
             }
@@ -396,6 +406,21 @@ impl Plugin for AppleContainerPlugin {
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         let home = validated_home_directory()?;
         match operation {
+            "pull_image" => {
+                let image = input
+                    .get("image")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|image| valid_immutable_image(image))
+                    .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
+                // `--progress none` is a fixed argument from Apple Container's documented image
+                // pull command. It avoids a terminal-oriented progress stream in the daemon.
+                run(
+                    &self.executable,
+                    &home,
+                    &["image", "pull", "--progress", "none", image],
+                )
+                .await
+            }
             "logs" => run(&self.executable, &home, &["logs", container_id(&input)?]).await,
             "create" => {
                 let image = input
@@ -669,6 +694,32 @@ mod tests {
             .await;
         fs::remove_dir_all(executable.parent().unwrap()).unwrap();
         assert_eq!(result.unwrap(), serde_json::json!({"output":"created"}));
+    }
+
+    #[tokio::test]
+    async fn image_pull_uses_only_the_documented_fixed_progress_arguments() {
+        let executable = test_executable(
+            "#!/bin/sh\n\\
+             test \"$#\" = 5\n\\
+             test \"$1\" = image\n\\
+             test \"$2\" = pull\n\\
+             test \"$3\" = --progress\n\\
+             test \"$4\" = none\n\\
+             test \"$5\" = registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\\
+             printf '%s' pulled\n",
+        );
+        let plugin = AppleContainerPlugin {
+            executable: executable.clone(),
+            network_supported: true,
+        };
+        let result = plugin
+            .invoke(
+                "pull_image",
+                serde_json::json!({"image":format!("registry.example/web@sha256:{}", "a".repeat(64))}),
+            )
+            .await;
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+        assert_eq!(result.unwrap(), serde_json::json!({"output":"pulled"}));
     }
 
     #[test]

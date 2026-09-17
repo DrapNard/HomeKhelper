@@ -60,12 +60,14 @@ Container catalog records may additionally carry `package.format_version: 1` and
 reference pinned to `@sha256:<digest>`. Mutable tags are rejected. The package describes an
 immutable source only; it still does not cause a pull, container creation, or runtime action.
 
-The Linux Docker and Podman providers can create a named workload only from an already present,
-digest-pinned package image. Their typed privileged request uses `--pull never`; image retrieval,
-network policy, ports, volumes, secrets, and lifecycle composition remain separate reviewed
-runtime responsibilities. The same constrained Compose catalog import can target Apple Container
-on macOS: it remains metadata-only until the Apple provider validates the platform capability and
-materializes typed ports, native volumes, and (on macOS 26+) networks.
+The Linux Docker and Podman providers create a named workload only from an already present,
+digest-pinned package image and use `--pull never` during creation. A separate typed image-pull
+operation retrieves only an immutable `@sha256:` reference before installation; it has no
+caller-provided runtime arguments. Network policy, ports, volumes, secrets, and lifecycle
+composition remain separate reviewed runtime responsibilities. The same constrained Compose
+catalog import can target Apple Container on macOS: it remains metadata-only until the Apple
+provider validates the platform capability and materializes typed ports, native volumes, and (on
+macOS 26+) networks.
 
 ## App store
 

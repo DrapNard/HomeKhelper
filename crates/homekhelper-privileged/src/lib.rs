@@ -50,7 +50,9 @@ pub enum ShareProvider {
 #[serde(rename_all = "snake_case")]
 pub enum ContainerAction {
     List,
-    /// Create from an image already present locally. The helper never pulls arbitrary images.
+    /// Pull one immutable OCI image reference. Tags and arbitrary runtime arguments are refused.
+    PullImage,
+    /// Create from an image already present locally.
     Create,
     /// Read a bounded recent log tail for one container.
     Logs,
@@ -149,7 +151,8 @@ pub enum PrivilegedRequest {
         action: ContainerAction,
         #[serde(default)]
         id: Option<String>,
-        /// Required only for `create`; it must be an immutable `@sha256:` image reference.
+        /// Required for `pull_image` and `create`; it must be an immutable `@sha256:` image
+        /// reference.
         #[serde(default)]
         image: Option<String>,
         /// Explicit per-device grants for `create`. They are approved by the API before this
@@ -425,6 +428,16 @@ fn validate_container_request(
     if matches!(action, ContainerAction::List)
         && id.is_none()
         && image.is_none()
+        && devices.is_empty()
+        && ports.is_empty()
+        && volumes.is_empty()
+        && network.is_none()
+    {
+        return Ok(());
+    }
+    if matches!(action, ContainerAction::PullImage)
+        && id.is_none()
+        && image.is_some_and(|image| validate_container_image(image).is_ok())
         && devices.is_empty()
         && ports.is_empty()
         && volumes.is_empty()
@@ -1256,6 +1269,47 @@ mod tests {
                 &[],
                 &[],
                 None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn image_pull_accepts_only_a_digest_without_any_runtime_arguments() {
+        let image = format!("registry.example/app@sha256:{}", "b".repeat(64));
+        assert!(
+            validate_container_request(
+                &ContainerAction::PullImage,
+                None,
+                Some(&image),
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_container_request(
+                &ContainerAction::PullImage,
+                None,
+                Some("registry.example/app:latest"),
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_container_request(
+                &ContainerAction::PullImage,
+                Some("not-allowed"),
+                Some(&image),
+                &[],
+                &[],
+                &[],
+                None,
             )
             .is_err()
         );

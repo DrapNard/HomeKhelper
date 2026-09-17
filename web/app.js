@@ -3567,6 +3567,7 @@ function renderCatalogDeploymentEditor(root, entry) {
     submit.disabled = true;
     feedback.hidden = true;
     try {
+      await pluginOperation(runtimePlugin, 'pull_image', { image: entry.package.image });
       for (const network of networks) {
         await pluginOperation(runtimePlugin, 'ensure_network', { id: network.name });
       }

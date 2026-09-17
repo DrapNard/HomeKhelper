@@ -124,6 +124,13 @@ impl Plugin for PodmanPlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         [
             (
+                "pull_image",
+                "Pull immutable image",
+                "Download one SHA-256-pinned OCI image before creating a Podman workload.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
+            (
                 "create",
                 "Create pre-pulled container",
                 "Create from an already-present immutable image digest without pulling it.",
@@ -211,6 +218,8 @@ impl Plugin for PodmanPlugin {
                 capability: capability.into(),
                 input_example: if id == "list" {
                     serde_json::json!({})
+                } else if id == "pull_image" {
+                    serde_json::json!({"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
                 } else if id == "create" {
                     serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]})
                 } else if matches!(id, "ensure_network" | "remove_network" | "logs") {
@@ -227,7 +236,7 @@ impl Plugin for PodmanPlugin {
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" => Ok("plugin:containers.podman".into()),
+            "list" | "pull_image" => Ok("plugin:containers.podman".into()),
             "logs" | "create" | "start" | "stop" | "restart" | "remove" | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
@@ -274,6 +283,18 @@ impl Plugin for PodmanPlugin {
                     ContainerAction::List,
                     None,
                     None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
+            }
+            "pull_image" => {
+                self.call(
+                    ContainerAction::PullImage,
+                    None,
+                    image,
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),

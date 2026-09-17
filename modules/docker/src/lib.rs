@@ -139,6 +139,16 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({"id":"jellyfin"}),
             },
             PluginOperation {
+                id: "pull_image".into(),
+                title: "Pull immutable image".into(),
+                description:
+                    "Download one SHA-256-pinned OCI image before creating a Docker workload."
+                        .into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            },
+            PluginOperation {
                 id: "create".into(),
                 title: "Create pre-pulled container".into(),
                 description: "Create a container from an already-present immutable image digest; this operation does not pull images."
@@ -215,7 +225,7 @@ impl Plugin for DockerPlugin {
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" => Ok("plugin:containers.docker".into()),
+            "list" | "pull_image" => Ok("plugin:containers.docker".into()),
             "logs" | "create" | "start" | "stop" | "restart" | "remove" | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
@@ -258,6 +268,18 @@ impl Plugin for DockerPlugin {
                     ContainerAction::List,
                     None,
                     None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
+            }
+            "pull_image" => {
+                self.call(
+                    ContainerAction::PullImage,
+                    None,
+                    image,
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),

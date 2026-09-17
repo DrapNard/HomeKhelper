@@ -481,6 +481,15 @@ async fn main() -> Result<()> {
             let plugin_id = runtime.plugin_id();
             let encoded_plugin =
                 url::form_urlencoded::byte_serialize(plugin_id.as_bytes()).collect::<String>();
+            client
+                .post(format!(
+                    "{}/api/v1/plugins/{encoded_plugin}/operations/pull_image",
+                    cli.server
+                ))
+                .json(&serde_json::json!({"image": image.as_str()}))
+                .send()
+                .await?
+                .error_for_status()?;
             let create_url = format!(
                 "{}/api/v1/plugins/{encoded_plugin}/operations/create",
                 cli.server
