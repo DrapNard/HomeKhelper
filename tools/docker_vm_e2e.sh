@@ -28,6 +28,7 @@ readonly port_container_name='homekhelper-docker-port-e2e'
 readonly volume_container_name='homekhelper-docker-volume-e2e'
 readonly network_name='homekhelper-network-e2e'
 readonly secondary_network_name='homekhelper-network-e2e-secondary'
+readonly stack_network_name='homekhelper-stack-network-e2e'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
 csrf=''
@@ -40,6 +41,7 @@ cleanup() {
   rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
   docker network rm "$network_name" >/dev/null 2>&1 || true
   docker network rm "$secondary_network_name" >/dev/null 2>&1 || true
+  docker network rm "$stack_network_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
   rmdir "$override_directory" 2>/dev/null || true
   systemctl daemon-reload
@@ -173,6 +175,33 @@ docker inspect --format '{{json .HostConfig.PortBindings}}' "$port_container_nam
 docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
 invoke disconnect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 ! docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
+
+# A persisted stack is more than a label: its member is attached to the shared typed network.
+# Removing only its metadata must not sever a workload that remains managed by the runtime.
+stack_catalog_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'manifest_version': 1,
+    'id': 'homekhelper-docker-port-e2e',
+    'name': 'Docker stack member',
+    'runtime': 'docker',
+    'description': 'Disposable stack member',
+    'package': {'format_version': 1, 'image': os.environ['HOMEKHELPER_E2E_IMAGE']},
+}))
+PY
+)
+invoke_apps upsert_catalog "$stack_catalog_payload" >/dev/null
+invoke_apps upsert '{"id":"homekhelper-docker-port-e2e","name":"Docker stack member","url":"https://stack.example","embed_url":null,"icon":null,"enabled":true}' >/dev/null
+invoke ensure_network "{\"id\":\"$stack_network_name\"}" >/dev/null
+invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$stack_network_name\"}" >/dev/null
+invoke_apps upsert_stack '{"manifest_version":1,"id":"homekhelper-stack-e2e","name":"Docker E2E stack","runtime":"docker","app_ids":["homekhelper-docker-port-e2e"],"network":"homekhelper-stack-network-e2e","enabled":true}' >/dev/null
+docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$stack_network_name"
+invoke_apps remove_stack '{"id":"homekhelper-stack-e2e"}' >/dev/null
+docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$stack_network_name"
+invoke_apps remove '{"id":"homekhelper-docker-port-e2e"}' >/dev/null
+invoke_apps remove_catalog '{"id":"homekhelper-docker-port-e2e"}' >/dev/null
 
 # The helper derives the source itself below a root-only directory. On the Btrfs-backed test VM,
 # the data path is a real subvolume and its requested per-volume compression is visible.
