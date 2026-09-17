@@ -97,6 +97,27 @@ pub struct ContainerPort {
     pub protocol: ContainerPortProtocol,
 }
 
+/// A named data directory whose host path is derived exclusively by the privileged helper.
+/// Callers cannot choose a host source path.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ContainerVolume {
+    pub name: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub read_only: bool,
+    /// Applied only to managed Btrfs subvolumes. A request on another filesystem is rejected.
+    #[serde(default)]
+    pub btrfs_compression: Option<ContainerVolumeBtrfsCompression>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerVolumeBtrfsCompression {
+    Zstd,
+    Lzo,
+    Zlib,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum ContainerPortProtocol {
@@ -139,6 +160,8 @@ pub enum PrivilegedRequest {
         /// argument field, which keeps this protocol free of argv injection.
         #[serde(default)]
         ports: Vec<ContainerPort>,
+        #[serde(default)]
+        volumes: Vec<ContainerVolume>,
         /// An existing isolated runtime network, used only for workload creation.
         #[serde(default)]
         network: Option<String>,
@@ -217,6 +240,7 @@ pub struct ContainerCommand<'a> {
     pub image: Option<&'a str>,
     pub devices: &'a [ContainerDevice],
     pub ports: &'a [ContainerPort],
+    pub volumes: &'a [ContainerVolume],
     pub network: Option<&'a str>,
 }
 
@@ -265,6 +289,7 @@ pub fn handle_request(
             image,
             devices,
             ports,
+            volumes,
             network,
         } => match validate_container_request(
             action,
@@ -272,6 +297,7 @@ pub fn handle_request(
             image.as_deref(),
             devices,
             ports,
+            volumes,
             network.as_deref(),
         ) {
             Ok(()) => {
@@ -282,6 +308,7 @@ pub fn handle_request(
                     image: image.as_deref(),
                     devices,
                     ports,
+                    volumes,
                     network: network.as_deref(),
                 }) {
                     Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
@@ -392,6 +419,7 @@ fn validate_container_request(
     image: Option<&str>,
     devices: &[ContainerDevice],
     ports: &[ContainerPort],
+    volumes: &[ContainerVolume],
     network: Option<&str>,
 ) -> Result<()> {
     if matches!(action, ContainerAction::List)
@@ -399,6 +427,7 @@ fn validate_container_request(
         && image.is_none()
         && devices.is_empty()
         && ports.is_empty()
+        && volumes.is_empty()
         && network.is_none()
     {
         return Ok(());
@@ -414,13 +443,18 @@ fn validate_container_request(
             validate_container_image(image.context("container image is required")?)?;
             validate_container_devices(devices)?;
             validate_container_ports(ports)?;
+            validate_container_volumes(volumes)?;
             if network.is_some_and(|network| !valid_container_identifier(network)) {
                 bail!("container network is invalid")
             }
             Ok(())
         }
         ContainerAction::NetworkCreate | ContainerAction::NetworkRemove
-            if image.is_none() && devices.is_empty() && ports.is_empty() && network.is_none() =>
+            if image.is_none()
+                && devices.is_empty()
+                && ports.is_empty()
+                && volumes.is_empty()
+                && network.is_none() =>
         {
             Ok(())
         }
@@ -428,6 +462,7 @@ fn validate_container_request(
             if image.is_none()
                 && devices.is_empty()
                 && ports.is_empty()
+                && volumes.is_empty()
                 && network.is_some_and(valid_container_identifier) =>
         {
             Ok(())
@@ -437,7 +472,11 @@ fn validate_container_request(
         | ContainerAction::Restart
         | ContainerAction::Remove
         | ContainerAction::Logs
-            if image.is_none() && devices.is_empty() && ports.is_empty() && network.is_none() =>
+            if image.is_none()
+                && devices.is_empty()
+                && ports.is_empty()
+                && volumes.is_empty()
+                && network.is_none() =>
         {
             Ok(())
         }
@@ -490,6 +529,26 @@ fn validate_container_ports(ports: &[ContainerPort]) -> Result<()> {
             || !seen.insert((port.host_port, &port.protocol))
         {
             bail!("container port mapping is invalid")
+        }
+    }
+    Ok(())
+}
+
+fn validate_container_volumes(volumes: &[ContainerVolume]) -> Result<()> {
+    if volumes.len() > 32 {
+        bail!("too many managed container volumes")
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for volume in volumes {
+        if !valid_container_identifier(&volume.name)
+            || !names.insert(&volume.name)
+            || !volume.mount_path.starts_with('/')
+            || volume.mount_path == "/"
+            || volume.mount_path.len() > 512
+            || volume.mount_path.contains("//")
+            || volume.mount_path.split('/').any(|part| part == "..")
+        {
+            bail!("managed container volume is invalid")
         }
     }
     Ok(())
@@ -1069,6 +1128,7 @@ mod tests {
                 image: None,
                 devices: _,
                 ports: _,
+                volumes: _,
                 network: _,
             }
         ));
@@ -1079,6 +1139,7 @@ mod tests {
             image: None,
             devices: Vec::new(),
             ports: Vec::new(),
+            volumes: Vec::new(),
             network: None,
         };
         assert!(
@@ -1157,6 +1218,7 @@ mod tests {
                 Some(&image),
                 &[],
                 &[],
+                &[],
                 None
             )
             .is_ok()
@@ -1168,19 +1230,29 @@ mod tests {
                 Some("registry.example/app:latest"),
                 &[],
                 &[],
+                &[],
                 None,
             )
             .is_err()
         );
         assert!(
-            validate_container_request(&ContainerAction::Create, Some("app"), None, &[], &[], None)
-                .is_err()
+            validate_container_request(
+                &ContainerAction::Create,
+                Some("app"),
+                None,
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .is_err()
         );
         assert!(
             validate_container_request(
                 &ContainerAction::Start,
                 Some("app"),
                 Some(&image),
+                &[],
                 &[],
                 &[],
                 None
@@ -1232,6 +1304,27 @@ mod tests {
     }
 
     #[test]
+    fn managed_volumes_reject_unsafe_mount_targets_and_duplicates() {
+        let safe = ContainerVolume {
+            name: "app-data".into(),
+            mount_path: "/var/lib/app".into(),
+            read_only: false,
+            btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
+        };
+        assert!(validate_container_volumes(std::slice::from_ref(&safe)).is_ok());
+        assert!(validate_container_volumes(&[safe.clone(), safe]).is_err());
+        assert!(
+            validate_container_volumes(&[ContainerVolume {
+                name: "app-data".into(),
+                mount_path: "/var/../etc".into(),
+                read_only: false,
+                btrfs_compression: None,
+            }])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn creation_accepts_only_a_portable_existing_network_name() {
         let image = format!("registry.example/app@sha256:{}", "c".repeat(64));
         assert!(
@@ -1239,6 +1332,7 @@ mod tests {
                 &ContainerAction::Create,
                 Some("app"),
                 Some(&image),
+                &[],
                 &[],
                 &[],
                 Some("media-private"),
@@ -1250,6 +1344,7 @@ mod tests {
                 &ContainerAction::Create,
                 Some("app"),
                 Some(&image),
+                &[],
                 &[],
                 &[],
                 Some("media;shutdown"),
@@ -1267,6 +1362,7 @@ mod tests {
                 None,
                 &[],
                 &[],
+                &[],
                 Some("media-private"),
             )
             .is_ok()
@@ -1278,6 +1374,7 @@ mod tests {
                 None,
                 &[],
                 &[],
+                &[],
                 Some("media-private"),
             )
             .is_err()
@@ -1287,6 +1384,7 @@ mod tests {
                 &ContainerAction::NetworkConnect,
                 Some("app"),
                 None,
+                &[],
                 &[],
                 &[],
                 Some("media;shutdown"),

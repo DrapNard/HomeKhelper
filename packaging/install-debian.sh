@@ -83,6 +83,10 @@ if [[ $filesystem == btrfs ]]; then
 fi
 install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory"
 install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory/files"
+# This directory is deliberately outside the daemon's write surface. The privileged helper
+# derives all container bind-mount sources below it, so a compromised daemon cannot replace a
+# managed volume with a symlink to an arbitrary host path.
+install --directory --owner root --group root --mode 0700 "$state_directory/privileged-containers"
 install --directory --owner root --group root --mode 0755 "$generation_directory"
 install --directory --owner "$service_user" --group "$service_group" --mode 0750 "$share_directory"
 install --directory --owner root --group "$service_group" --mode 0750 /etc/homekhelper

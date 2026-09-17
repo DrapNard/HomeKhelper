@@ -25,6 +25,7 @@ readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/docker-e2e.conf"
 readonly container_name='homekhelper-docker-e2e'
 readonly port_container_name='homekhelper-docker-port-e2e'
+readonly volume_container_name='homekhelper-docker-volume-e2e'
 readonly network_name='homekhelper-network-e2e'
 readonly secondary_network_name='homekhelper-network-e2e-secondary'
 readonly image='docker.io/library/busybox:1.36.1'
@@ -34,6 +35,9 @@ csrf=''
 cleanup() {
   docker rm --force "$container_name" >/dev/null 2>&1 || true
   docker rm --force "$port_container_name" >/dev/null 2>&1 || true
+  docker rm --force "$volume_container_name" >/dev/null 2>&1 || true
+  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data" >/dev/null 2>&1 || true
+  rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
   docker network rm "$network_name" >/dev/null 2>&1 || true
   docker network rm "$secondary_network_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
@@ -54,6 +58,7 @@ docker info >/dev/null
 docker image inspect "$image" >/dev/null 2>&1 || docker pull --quiet "$image"
 docker rm --force "$container_name" >/dev/null 2>&1 || true
 docker rm --force "$port_container_name" >/dev/null 2>&1 || true
+docker rm --force "$volume_container_name" >/dev/null 2>&1 || true
 docker create --name "$container_name" --network none --restart=no "$image" sleep 600 >/dev/null
 
 admin_password=$(printf '%s' "$admin_password_base64" | base64 --decode)
@@ -147,6 +152,14 @@ invoke create "{\"id\":\"$port_container_name\",\"image\":\"$image_digest\",\"ne
 invoke connect_network "{\"id\":\"$port_container_name\",\"network\":\"$secondary_network_name\"}" >/dev/null
 docker inspect --format '{{json .HostConfig.PortBindings}}' "$port_container_name" | grep --fixed-strings --quiet '8080/tcp'
 docker inspect --format '{{json .NetworkSettings.Networks}}' "$port_container_name" | grep --fixed-strings --quiet "$secondary_network_name"
+
+# The helper derives the source itself below a root-only directory. On the Btrfs-backed test VM,
+# the data path is a real subvolume and its requested per-volume compression is visible.
+invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null
+volume_path="/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data"
+btrfs subvolume show "$volume_path" >/dev/null
+btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=zstd'
+docker inspect --format '{{json .Mounts}}' "$volume_container_name" | grep --fixed-strings --quiet "$volume_path"
 
 # The plugin rejects argument-shaped input before it crosses the privileged Unix socket.
 unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \

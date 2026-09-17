@@ -4,8 +4,8 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use homekhelper_privileged::{
-    ContainerAction, ContainerDevice, ContainerPort, ContainerRuntime, PrivilegedRequest,
-    PrivilegedResponse,
+    ContainerAction, ContainerDevice, ContainerPort, ContainerRuntime, ContainerVolume,
+    PrivilegedRequest, PrivilegedResponse,
 };
 use std::{
     path::{Path, PathBuf},
@@ -34,6 +34,9 @@ impl DockerPlugin {
             socket: socket.into(),
         }
     }
+    // This mirrors the fixed typed helper schema exactly. Keep these fields separate rather than
+    // accepting an argv-like blob; the lint exception is intentionally local to this boundary.
+    #[allow(clippy::too_many_arguments)]
     async fn call(
         &self,
         action: ContainerAction,
@@ -41,6 +44,7 @@ impl DockerPlugin {
         image: Option<String>,
         devices: Vec<ContainerDevice>,
         ports: Vec<ContainerPort>,
+        volumes: Vec<ContainerVolume>,
         network: Option<String>,
     ) -> Result<serde_json::Value> {
         let request = serde_json::to_vec(&PrivilegedRequest::Container {
@@ -50,6 +54,7 @@ impl DockerPlugin {
             image,
             devices,
             ports,
+            volumes,
             network,
         })?;
         let response = tokio::time::timeout(HELPER_TIMEOUT, async {
@@ -237,6 +242,12 @@ impl Plugin for DockerPlugin {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        let volumes = input
+            .get("volumes")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
         let network = input
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -249,19 +260,29 @@ impl Plugin for DockerPlugin {
                     None,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                     None,
                 )
                 .await
             }
             "create" => {
-                self.call(ContainerAction::Create, id, image, devices, ports, network)
-                    .await
+                self.call(
+                    ContainerAction::Create,
+                    id,
+                    image,
+                    devices,
+                    ports,
+                    volumes,
+                    network,
+                )
+                .await
             }
             "logs" => {
                 self.call(
                     ContainerAction::Logs,
                     id,
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     None,
@@ -275,6 +296,7 @@ impl Plugin for DockerPlugin {
                     None,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                     None,
                 )
                 .await
@@ -284,6 +306,7 @@ impl Plugin for DockerPlugin {
                     ContainerAction::NetworkRemove,
                     id,
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     None,
@@ -297,6 +320,7 @@ impl Plugin for DockerPlugin {
                     None,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                     network,
                 )
                 .await
@@ -306,6 +330,7 @@ impl Plugin for DockerPlugin {
                     ContainerAction::NetworkDisconnect,
                     id,
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     network,
@@ -319,6 +344,7 @@ impl Plugin for DockerPlugin {
                     None,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                     None,
                 )
                 .await
@@ -328,6 +354,7 @@ impl Plugin for DockerPlugin {
                     ContainerAction::Stop,
                     id,
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     None,
@@ -341,6 +368,7 @@ impl Plugin for DockerPlugin {
                     None,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                     None,
                 )
                 .await
@@ -350,6 +378,7 @@ impl Plugin for DockerPlugin {
                     ContainerAction::Remove,
                     id,
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     None,

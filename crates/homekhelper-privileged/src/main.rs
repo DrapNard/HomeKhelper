@@ -1,15 +1,16 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
-    ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, HelperPaths,
-    HostFilesystemEntry, HostFilesystemEntryKind, PrivilegedResponse, ShareDefinition,
-    ShareProvider, SystemActions, handle_request, plan, request_from_reader,
+    ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, ContainerVolume,
+    ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
+    PrivilegedResponse, ShareDefinition, ShareProvider, SystemActions, handle_request, plan,
+    request_from_reader,
 };
 use std::{
     fs::{self, OpenOptions},
     io::Write,
     os::unix::{
-        fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
@@ -113,6 +114,7 @@ impl SystemActions for LinuxActions {
             image,
             devices,
             ports,
+            volumes,
             network,
         } = request;
         let (binary, display_name) = match runtime {
@@ -152,6 +154,16 @@ impl SystemActions for LinuxActions {
                     command.arg("--publish").arg(format!(
                         "{}:{}{protocol}",
                         port.host_port, port.container_port
+                    ));
+                }
+                for volume in volumes {
+                    let source = managed_volume_path(id.expect("validated container id"), volume)?;
+                    let mode = if volume.read_only { ",readonly" } else { "" };
+                    command.arg("--mount").arg(format!(
+                        "type=bind,src={},dst={}{}",
+                        source.display(),
+                        volume.mount_path,
+                        mode
                     ));
                 }
                 command.arg(image.expect("validated container image"));
@@ -274,6 +286,96 @@ impl SystemActions for LinuxActions {
         file.sync_data()?;
         Ok(content.len())
     }
+}
+
+fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<PathBuf> {
+    // Installed by the root-only Debian installer. Unlike /var/lib/homekhelper itself, this
+    // child is not daemon writable, so the helper never follows a daemon-supplied symlink.
+    let root = Path::new("/var/lib/homekhelper/privileged-containers");
+    let metadata = fs::symlink_metadata(root)
+        .context("inspect managed container volume root; rerun the HomeKhelper installer")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("managed container volume root is not securely owned")
+    }
+    let root = fs::canonicalize(root)?;
+    let container_root = root.join(container);
+    fs::create_dir(&container_root).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })?;
+    let container_metadata = fs::symlink_metadata(&container_root)?;
+    if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
+        bail!("managed container root is not a real directory")
+    }
+    let path = container_root.join(&volume.name);
+    let btrfs = filesystem_is_btrfs(&root)?;
+    if !path.exists() {
+        if btrfs {
+            run_btrfs([
+                "subvolume",
+                "create",
+                path.to_str().context("managed volume path")?,
+            ])?;
+        } else {
+            fs::create_dir(&path)?;
+        }
+    }
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed container volume is not a real directory")
+    }
+    let path = fs::canonicalize(path)?;
+    if !path.starts_with(root) {
+        bail!("managed container volume escaped its root")
+    }
+    if let Some(compression) = &volume.btrfs_compression {
+        if !btrfs {
+            bail!("Btrfs compression was requested for a non-Btrfs managed volume root")
+        }
+        let algorithm = match compression {
+            ContainerVolumeBtrfsCompression::Zstd => "zstd",
+            ContainerVolumeBtrfsCompression::Lzo => "lzo",
+            ContainerVolumeBtrfsCompression::Zlib => "zlib",
+        };
+        run_btrfs([
+            "property",
+            "set",
+            path.to_str().context("managed volume path")?,
+            "compression",
+            algorithm,
+        ])?;
+    }
+    Ok(path)
+}
+
+fn filesystem_is_btrfs(path: &Path) -> Result<bool> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .context("managed volume path contains a NUL byte")?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // `path` is NUL-terminated and `stat` supplies enough writable memory for libc to
+    // initialize. Neither pointer escapes this call.
+    let result = unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("inspect managed volume filesystem");
+    }
+    // Linux's BTRFS_SUPER_MAGIC from <linux/magic.h>.
+    const BTRFS_SUPER_MAGIC: libc::c_long = 0x9123_683e_u32 as libc::c_long;
+    Ok(unsafe { stat.assume_init() }.f_type == BTRFS_SUPER_MAGIC)
+}
+
+fn run_btrfs<const N: usize>(arguments: [&str; N]) -> Result<()> {
+    let status = system_command("/usr/bin/btrfs").args(arguments).status()?;
+    if !status.success() {
+        bail!("Btrfs managed-volume operation failed")
+    }
+    Ok(())
 }
 
 fn verified_device_path(path: &Path) -> Result<PathBuf> {

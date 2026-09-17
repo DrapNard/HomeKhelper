@@ -3481,7 +3481,9 @@ function renderCatalogDeploymentEditor(root, entry) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
   const unsupported = [
-    ...(deployment.volumes?.length ? ['managed volumes'] : []),
+    ...(entry.runtime === 'apple_container' && deployment.volumes?.length
+      ? ['managed volumes for Apple Container']
+      : []),
     ...(deployment.secret_environment?.length ? ['secret environment'] : []),
     ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
   ];
@@ -3570,6 +3572,7 @@ function renderCatalogDeploymentEditor(root, entry) {
         id: entry.id,
         image: entry.package.image,
         ports,
+        volumes: deployment.volumes || [],
       };
       if (entry.runtime === 'apple_container') {
         createInput.networks = networks.map((network) => network.name);
