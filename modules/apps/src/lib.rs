@@ -481,6 +481,29 @@ impl AppsPlugin {
         }
         Ok(())
     }
+
+    fn validate_stack_members(
+        stack: &AppStack,
+        apps: &[App],
+        catalog: &[AppCatalogEntry],
+    ) -> Result<()> {
+        let runtime = match stack.runtime {
+            AppStackRuntime::Docker => "docker",
+            AppStackRuntime::Podman => "podman",
+            AppStackRuntime::AppleContainer => "apple_container",
+        };
+        if stack.app_ids.iter().any(|id| {
+            !apps.iter().any(|app| app.id == *id)
+                || !catalog.iter().any(|entry| {
+                    entry.id == *id && entry.runtime == runtime && entry.package.is_some()
+                })
+        }) {
+            return Err(anyhow!(
+                "every stack workload must be deployed and have a catalog package for the selected runtime"
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn validate_app_package(package: &AppPackage) -> Result<()> {
@@ -876,6 +899,7 @@ impl Plugin for AppsPlugin {
             "upsert_stack" => {
                 let stack: AppStack = serde_json::from_value(input)?;
                 Self::validate_stack(&stack)?;
+                Self::validate_stack_members(&stack, &self.list()?, &self.catalog()?)?;
                 self.store()?
                     .put(STACKS_NAMESPACE, &stack.id, &serde_json::to_string(&stack)?)?;
                 Ok(serde_json::to_value(stack)?)
@@ -1160,6 +1184,32 @@ mod tests {
         let mut invalid_network = stack;
         invalid_network.network = "../host".into();
         assert!(AppsPlugin::validate_stack(&invalid_network).is_err());
+    }
+
+    #[test]
+    fn stacks_cannot_assign_a_workload_to_the_wrong_runtime() {
+        let stack = AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: "media".into(),
+            name: "Media".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["jellyfin".into()],
+            network: "media-private".into(),
+            enabled: true,
+        };
+        let catalog = vec![AppCatalogEntry {
+            manifest_version: APP_MANIFEST_VERSION,
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            runtime: "podman".into(),
+            description: "Media".into(),
+            package: Some(AppPackage {
+                format_version: APP_PACKAGE_FORMAT_VERSION,
+                image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
+                deployment: None,
+            }),
+        }];
+        assert!(AppsPlugin::validate_stack_members(&stack, &[], &catalog).is_err());
     }
 
     #[test]

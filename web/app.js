@@ -3338,7 +3338,7 @@ async function renderAppsManager(root) {
     card.append(top, controls);
     grid.append(card);
   }
-  addStack.onclick = () => renderStackEditor(root, apps);
+  addStack.onclick = () => renderStackEditor(root, apps, catalog);
   importCompose.onclick = () => renderComposeImportEditor(root);
   shell.append(grid);
   if (catalog.length) {
@@ -3713,7 +3713,7 @@ function runtimePluginId(runtime) {
   return runtime === 'apple_container' ? 'containers.apple' : `containers.${runtime}`;
 }
 
-function renderStackEditor(root, apps) {
+function renderStackEditor(root, apps, catalog) {
   root.replaceChildren();
   const editor = document.createElement('section');
   editor.className = 'card manager-editor';
@@ -3758,12 +3758,23 @@ function renderStackEditor(root, apps) {
   appIds.multiple = true;
   appIds.required = true;
   appIds.size = Math.min(Math.max(apps.length, 2), 8);
-  for (const app of apps) {
-    const option = document.createElement('option');
-    option.value = app.id;
-    option.textContent = app.name;
-    appIds.append(option);
-  }
+  const appsById = new Map(apps.map((app) => [app.id, app]));
+  const updateEligibleApps = () => {
+    appIds.replaceChildren();
+    const eligible = catalog.filter(
+      (entry) => entry.runtime === runtime.value && entry.package && appsById.has(entry.id),
+    );
+    for (const entry of eligible) {
+      const option = document.createElement('option');
+      option.value = entry.id;
+      option.textContent = appsById.get(entry.id).name;
+      appIds.append(option);
+    }
+    appIds.required = eligible.length > 0;
+    appIds.disabled = eligible.length === 0;
+  };
+  runtime.onchange = updateEligibleApps;
+  updateEligibleApps();
   appsLabel.append(appIds);
   const feedback = document.createElement('p');
   feedback.className = 'login-error';

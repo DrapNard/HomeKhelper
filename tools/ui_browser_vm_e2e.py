@@ -282,6 +282,12 @@ def main() -> None:
                     const catalogSaved = await request('/api/v1/plugins/apps.core/operations/upsert_catalog', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(catalogEntry)
                     });
+                    const stackAppSaved = await request('/api/v1/plugins/apps.core/operations/upsert', {
+                      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({
+                        id: 'browser-e2e-catalog', name: 'Browser E2E Catalog', url: 'https://example.test/',
+                        embed_url: null, icon: null, enabled: true
+                      })
+                    });
                     const stackSaved = await request('/api/v1/plugins/apps.core/operations/upsert_stack', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({
                         manifest_version: 1, id: 'browser-e2e-stack', name: 'Browser E2E Stack',
@@ -294,7 +300,8 @@ def main() -> None:
                     appsNavigation.click();
                     await delay(350);
                     const catalogCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
-                      .find(card => card.textContent.includes('Browser E2E Catalog'));
+                      .find(card => card.textContent.includes('Browser E2E Catalog')
+                        && [...card.querySelectorAll('button')].some(button => button.textContent.trim() === 'Deploy'));
                     const catalogRendered = catalogSaved.status === 200 && Boolean(catalogCard)
                       && [...catalogCard.querySelectorAll('button')].some(button => button.textContent.trim() === 'Deploy');
                     const stackCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
@@ -305,10 +312,13 @@ def main() -> None:
                     const stackRemoved = await request('/api/v1/plugins/apps.core/operations/remove_stack', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-stack'})
                     });
+                    const stackAppRemoved = await request('/api/v1/plugins/apps.core/operations/remove', {
+                      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-catalog'})
+                    });
                     const catalogRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-catalog'})
                     });
-                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackRendered, stackRemoved: stackRemoved.status});
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackRemoved: stackRemoved.status});
                 })()""",
             )
         )
@@ -325,6 +335,8 @@ def main() -> None:
             "removed": 200,
             "catalogRendered": True,
             "catalogRemoved": 200,
+            "stackAppSaved": 200,
+            "stackAppRemoved": 200,
             "stackRendered": True,
             "stackRemoved": 200,
         }
