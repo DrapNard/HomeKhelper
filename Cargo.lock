@@ -1376,6 +1376,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-vpn-dns"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-events",
+ "homekhelper-plugin-api",
+ "homekhelper-state",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "homekhelper-module-wireguard"
 version = "0.0.1"
 dependencies = [
@@ -1588,6 +1602,7 @@ dependencies = [
  "homekhelper-module-tailnet-policy",
  "homekhelper-module-ups",
  "homekhelper-module-vpn-core",
+ "homekhelper-module-vpn-dns",
  "homekhelper-module-wireguard",
  "homekhelper-module-zfs",
  "homekhelper-oidc",
