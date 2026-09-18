@@ -46,7 +46,9 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   the lowest advertised latency among valid peers, but remains only a routing hint: it does not
   establish a network or grant resource access until a transport provider is installed.
 - `vpn.wireguard` — optional Linux, secret-free WireGuard status provider. It reads only
-  interface names and peer handshake times; future typed privileged operations own configuration.
+  interface names and peer handshake times, and persists strictly validated interface plans with
+  opaque SecretStore key references rather than private keys. A plan has no live network effect;
+  future typed privileged operations own activation and rollback.
 - `vpn.openvpn` — optional local OpenVPN management-socket status provider. It is activated
   only with an absolute socket path and can only issue the fixed read-only `status 3` query.
 - `virtualization.kvm` — optional Linux KVM capability discovery. It is absent unless enabled and
