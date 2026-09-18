@@ -10,7 +10,7 @@ use homekhelper_plugin_api::{
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, sync::RwLock};
+use std::{collections::BTreeSet, net::IpAddr, sync::RwLock};
 
 const NAMESPACE: &str = "vpn.dns.assignments";
 const MAX_ASSIGNMENTS: usize = 256;
@@ -74,11 +74,9 @@ pub fn validate_assignment(assignment: &VpnDnsAssignment) -> Result<()> {
     if assignment.resolvers.is_empty() || assignment.resolvers.len() > MAX_RESOLVERS {
         bail!("VPN DNS assignments require between one and {MAX_RESOLVERS} resolvers")
     }
+    let resolvers: BTreeSet<_> = assignment.resolvers.iter().copied().collect();
     if assignment.resolvers.iter().any(IpAddr::is_unspecified)
-        || assignment
-            .resolvers
-            .windows(2)
-            .any(|pair| pair[0] == pair[1])
+        || resolvers.len() != assignment.resolvers.len()
     {
         bail!("VPN DNS resolvers must be unique concrete addresses")
     }
@@ -223,6 +221,12 @@ mod tests {
         assert!(validate_assignment(&value).is_err());
         let mut value = assignment();
         value.resolvers.push("100.64.0.53".parse().unwrap());
+        assert!(validate_assignment(&value).is_err());
+        let mut value = assignment();
+        value.resolvers.extend([
+            "100.64.0.54".parse::<IpAddr>().unwrap(),
+            "100.64.0.53".parse::<IpAddr>().unwrap(),
+        ]);
         assert!(validate_assignment(&value).is_err());
     }
 
