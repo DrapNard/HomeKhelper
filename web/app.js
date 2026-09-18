@@ -1489,9 +1489,9 @@ function accessSubjects() {
 
 function installedNetworkProviders() {
   const names = {
-    'network.openvpn': 'OpenVPN',
-    'network.wireguard': 'WireGuard',
-    'network.tailnet-policy': 'Tailscale / Headscale',
+    'vpn.openvpn': 'OpenVPN',
+    'vpn.wireguard': 'WireGuard',
+    'vpn.tailnet': 'Tailscale / Headscale',
   };
   return Object.entries(names)
     .filter(([id]) => visiblePluginIds?.has(id))

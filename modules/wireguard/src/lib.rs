@@ -139,7 +139,7 @@ async fn inventory() -> Result<Vec<WireGuardInterface>> {
 impl Plugin for WireGuardPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
-            id: "network.wireguard".into(),
+            id: "vpn.wireguard".into(),
             name: "WireGuard".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
@@ -163,14 +163,14 @@ impl Plugin for WireGuardPlugin {
             description: "Read WireGuard interface and handshake state on demand without reading private keys or changing interfaces."
                 .into(),
             kind: OperationKind::Query,
-            capability: "network.wireguard.view".into(),
+            capability: "vpn.wireguard.view".into(),
             input_example: serde_json::json!({}),
         }]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         if operation == "list_interfaces" && (input.is_null() || input == &serde_json::json!({})) {
-            Ok("plugin:network.wireguard".into())
+            Ok("plugin:vpn.wireguard".into())
         } else {
             bail!("unknown WireGuard operation or invalid input")
         }

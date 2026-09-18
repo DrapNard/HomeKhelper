@@ -114,7 +114,7 @@ async fn clients(socket: &Path) -> Result<Vec<OpenVpnClient>> {
 impl Plugin for OpenVpnPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
-            id: "network.openvpn".into(),
+            id: "vpn.openvpn".into(),
             name: "OpenVPN".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
@@ -138,14 +138,14 @@ impl Plugin for OpenVpnPlugin {
             description:
                 "Read connected OpenVPN clients from the configured local management socket.".into(),
             kind: OperationKind::Query,
-            capability: "network.openvpn.view".into(),
+            capability: "vpn.openvpn.view".into(),
             input_example: serde_json::json!({}),
         }]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         if operation == "list_clients" && (input.is_null() || input == &serde_json::json!({})) {
-            Ok("plugin:network.openvpn".into())
+            Ok("plugin:vpn.openvpn".into())
         } else {
             bail!("unknown OpenVPN operation or invalid input")
         }

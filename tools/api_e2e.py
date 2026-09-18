@@ -332,7 +332,7 @@ def main() -> int:
                 plugins = json.load(response)
                 if not plugins:
                     raise RuntimeError("authenticated browser session cannot discover plugins")
-                if any(plugin["id"] == "network.tailnet-policy" for plugin in plugins):
+                if any(plugin["id"] == "vpn.tailnet" for plugin in plugins):
                     raise RuntimeError("disabled Tailnet policy bridge appeared as an installed plugin")
             expect_status(
                 lambda: request(
@@ -349,7 +349,7 @@ def main() -> int:
                     raise RuntimeError("daemon without a signed generation exposed external plugins")
             with request(opener, "/api/v1/ui/contributions", csrf=restored["csrf_token"]) as response:
                 contributions = json.load(response)
-                if any(plugin_id == "network.tailnet-policy" for plugin_id, _ in contributions):
+                if any(plugin_id == "vpn.tailnet" for plugin_id, _ in contributions):
                     raise RuntimeError("disabled Tailnet policy bridge appeared in the web UI")
             browser_cookie = next(
                 (item.value for item in cookies if item.name == "homekhelper_session"),

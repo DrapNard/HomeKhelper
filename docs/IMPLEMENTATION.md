@@ -45,19 +45,19 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   revocation, and peer-signed short-lived HTTPS endpoint advertisements. Endpoint selection prefers
   the lowest advertised latency among valid peers, but remains only a routing hint: it does not
   establish a network or grant resource access until a transport provider is installed.
-- `network.wireguard` — optional Linux, secret-free WireGuard status provider. It reads only
+- `vpn.wireguard` — optional Linux, secret-free WireGuard status provider. It reads only
   interface names and peer handshake times; future typed privileged operations own configuration.
-- `network.openvpn` — optional local OpenVPN management-socket status provider. It is activated
+- `vpn.openvpn` — optional local OpenVPN management-socket status provider. It is activated
   only with an absolute socket path and can only issue the fixed read-only `status 3` query.
 - `virtualization.kvm` — optional Linux KVM capability discovery. It is absent unless enabled and
   `/dev/kvm` is a character device; VM lifecycle remains a future typed privileged provider.
 - `virtualization.macos` — optional macOS discovery of Apple's documented Virtualization
   framework. It is independent from Apple Container and remains capability-only until a typed,
   reviewed VM lifecycle provider is implemented.
-- `network.tailnet-policy` — optional Headscale/Tailscale-style ACL policy bridge. It resolves
+- `vpn.tailnet` — optional Headscale/Tailscale-style ACL policy bridge. It resolves
   authenticated local client status on demand with a short cache and exposes only a safe routing
   summary; Tailnet context enriches central ACL evaluation but never replaces it.
-- `reverse-proxy.core` — validated persisted records for independently revocable VPN-only and
+- `vpn.reverse-proxy` — validated persisted records for independently revocable VPN-only and
   external-TLS publications. The Caddy privileged apply provider is not registered yet, so it
   opens no listener and never changes firewall, DNS, or application reachability.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.

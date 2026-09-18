@@ -217,7 +217,7 @@ impl TailnetPolicyPlugin {
 #[async_trait]
 impl PolicyProvider for TailnetPolicyPlugin {
     fn id(&self) -> &str {
-        "network.tailnet-policy"
+        "vpn.tailnet"
     }
     async fn enrich_context(&self, _: &Subject, request: &mut PolicyRequest) -> Result<()> {
         let Some(source_ip) = request
@@ -252,7 +252,7 @@ impl PolicyProvider for TailnetPolicyPlugin {
 impl Plugin for TailnetPolicyPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
-            id: "network.tailnet-policy".into(),
+            id: "vpn.tailnet".into(),
             name: "Tailnet policy bridge".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
@@ -280,7 +280,7 @@ impl Plugin for TailnetPolicyPlugin {
     }
     fn operation_resource(&self, operation: &str, _: &serde_json::Value) -> Result<String> {
         if operation == "status" {
-            Ok("plugin:network.tailnet-policy".into())
+            Ok("plugin:vpn.tailnet".into())
         } else {
             anyhow::bail!("unknown tailnet operation")
         }

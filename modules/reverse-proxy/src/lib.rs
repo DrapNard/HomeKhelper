@@ -114,8 +114,8 @@ impl ReverseProxyPlugin {
 impl Plugin for ReverseProxyPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
-            id: "reverse-proxy.core".into(),
-            name: "Reverse proxy core".into(),
+            id: "vpn.reverse-proxy".into(),
+            name: "VPN reverse proxy core".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
             tier: PluginTier::CompileTime,
@@ -145,7 +145,7 @@ impl Plugin for ReverseProxyPlugin {
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" if input == &serde_json::json!({}) => Ok("plugin:reverse-proxy.core".into()),
+            "list" if input == &serde_json::json!({}) => Ok("plugin:vpn.reverse-proxy".into()),
             "upsert" => {
                 let p: Publication = serde_json::from_value(input.clone())?;
                 validate(&p)?;
