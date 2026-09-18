@@ -46,6 +46,8 @@ members = [
   "modules/raid",
   "modules/devices",
   "modules/nodes",
+  "modules/nodes-mesh",
+  "modules/nodes-primary-secondary",
   "modules/wireguard",
   "modules/openvpn",
   "modules/kvm",

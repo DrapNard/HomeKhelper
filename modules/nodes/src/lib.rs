@@ -12,10 +12,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const CONFIG_NAMESPACE: &str = "nodes.config";
+pub const CONFIG_NAMESPACE: &str = "nodes.config";
 const PEERS_NAMESPACE: &str = "nodes.peers";
 const ENDPOINTS_NAMESPACE: &str = "nodes.endpoints";
-const CONFIG_KEY: &str = "current";
+pub const CONFIG_KEY: &str = "current";
 pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 1;
 const MAX_ENDPOINT_LIFETIME_SECONDS: u64 = 300;
 
@@ -41,6 +41,15 @@ pub struct NodePeer {
     /// belongs in this SQLite-backed configuration model.
     pub identity_public_key: String,
     pub revoked: bool,
+}
+
+/// Read the core-owned mode configuration for a provider without duplicating its storage schema.
+/// Providers may act only when this returns their expected mode.
+pub fn configured_mode(state: &StateStore) -> Result<Option<NodeConfiguration>> {
+    state
+        .get(CONFIG_NAMESPACE, CONFIG_KEY)?
+        .map(|value| serde_json::from_str(&value).map_err(Into::into))
+        .transpose()
 }
 
 /// A signed, short-lived hint for routing a client to a healthy node. It is never a grant of
@@ -72,10 +81,7 @@ impl NodesPlugin {
     }
 
     fn configuration(&self) -> Result<Option<NodeConfiguration>> {
-        self.store()?
-            .get(CONFIG_NAMESPACE, CONFIG_KEY)?
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .transpose()
+        configured_mode(&self.store()?)
     }
 
     fn peers(&self) -> Result<Vec<NodePeer>> {

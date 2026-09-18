@@ -29,6 +29,8 @@ use homekhelper_module_monitoring::MonitoringPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_network::NetworkPlugin;
 use homekhelper_module_nodes::NodesPlugin;
+use homekhelper_module_nodes_mesh::NodesMeshPlugin;
+use homekhelper_module_nodes_primary_secondary::NodesPrimarySecondaryPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
 use homekhelper_module_openvpn::OpenVpnPlugin;
 use homekhelper_module_podman::PodmanPlugin;
@@ -578,6 +580,12 @@ async fn main() -> Result<()> {
     if config.nodes_enabled {
         core.plugins
             .register(Arc::new(NodesPlugin::default()))
+            .await?;
+        core.plugins
+            .register(Arc::new(NodesMeshPlugin::default()))
+            .await?;
+        core.plugins
+            .register(Arc::new(NodesPrimarySecondaryPlugin::default()))
             .await?;
     }
     #[cfg(target_os = "linux")]

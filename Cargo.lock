@@ -1155,6 +1155,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-nodes-mesh"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-module-nodes",
+ "homekhelper-plugin-api",
+ "homekhelper-state",
+ "serde_json",
+]
+
+[[package]]
+name = "homekhelper-module-nodes-primary-secondary"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-module-nodes",
+ "homekhelper-plugin-api",
+ "homekhelper-state",
+ "serde_json",
+]
+
+[[package]]
 name = "homekhelper-module-notifications"
 version = "0.0.1"
 dependencies = [
@@ -1517,6 +1541,8 @@ dependencies = [
  "homekhelper-module-monitoring",
  "homekhelper-module-network",
  "homekhelper-module-nodes",
+ "homekhelper-module-nodes-mesh",
+ "homekhelper-module-nodes-primary-secondary",
  "homekhelper-module-notifications",
  "homekhelper-module-openvpn",
  "homekhelper-module-podman",

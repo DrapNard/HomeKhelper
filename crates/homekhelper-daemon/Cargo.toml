@@ -45,6 +45,8 @@ homekhelper-module-ups = { path = "../../modules/ups" }
 homekhelper-module-raid = { path = "../../modules/raid" }
 homekhelper-module-devices = { path = "../../modules/devices" }
 homekhelper-module-nodes = { path = "../../modules/nodes" }
+homekhelper-module-nodes-mesh = { path = "../../modules/nodes-mesh" }
+homekhelper-module-nodes-primary-secondary = { path = "../../modules/nodes-primary-secondary" }
 homekhelper-module-wireguard = { path = "../../modules/wireguard" }
 homekhelper-module-openvpn = { path = "../../modules/openvpn" }
 homekhelper-module-reverse-proxy = { path = "../../modules/reverse-proxy" }
