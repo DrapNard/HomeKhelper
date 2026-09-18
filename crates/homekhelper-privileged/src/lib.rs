@@ -163,11 +163,27 @@ pub struct ShareDefinition {
     pub allowed_clients: Vec<String>,
 }
 
+/// One fully validated reverse-proxy site. The helper renders this narrow representation itself;
+/// callers never provide Caddyfile text, command arguments, certificate paths, or shell input.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CaddyPublication {
+    pub id: String,
+    pub hostname: String,
+    pub bind_address: IpAddr,
+    pub upstream_port: u16,
+    pub external_tls: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedRequest {
     ApplyShares {
         shares: Vec<ShareDefinition>,
+    },
+    /// Atomically render, validate, and reload the helper-owned Caddy include. Caddy must be
+    /// explicitly configured by its administrator to import that include.
+    ApplyCaddy {
+        publications: Vec<CaddyPublication>,
     },
     /// Container management is opt-in and restricted to a portable container identifier.
     Container {
@@ -260,6 +276,9 @@ pub struct HelperPaths {
     pub samba_main: PathBuf,
     pub nfs_exports: PathBuf,
     pub webdav_config: PathBuf,
+    pub caddy_include: PathBuf,
+    /// Administrator-owned main configuration. It is only inspected for an `import` directive.
+    pub caddy_main: PathBuf,
     pub backup_directory: PathBuf,
 }
 
@@ -271,6 +290,8 @@ impl Default for HelperPaths {
             samba_main: PathBuf::from("/etc/samba/smb.conf"),
             nfs_exports: PathBuf::from("/etc/exports.d/homekhelper.exports"),
             webdav_config: PathBuf::from("/etc/homekhelper/webdav.json"),
+            caddy_include: PathBuf::from("/etc/caddy/Caddyfile.d/homekhelper.caddy"),
+            caddy_main: PathBuf::from("/etc/caddy/Caddyfile"),
             backup_directory: PathBuf::from("/var/lib/homekhelper/privileged-backups"),
         }
     }
@@ -296,6 +317,8 @@ pub trait SystemActions {
     fn reload_samba(&self) -> Result<()>;
     fn reload_nfs(&self) -> Result<()>;
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
+    fn validate_caddy(&self, configuration: &Path) -> Result<()>;
+    fn reload_caddy(&self) -> Result<()>;
     fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
@@ -328,6 +351,14 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::ApplyCaddy { publications } => {
+            match apply_caddy(publications, paths, actions) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::Container {
             runtime,
             action,
@@ -835,6 +866,131 @@ pub fn apply(
     Ok(())
 }
 
+/// Apply the generated Caddy include with the same atomic replacement and rollback discipline as
+/// shares. It is deliberately separate from `ApplyShares`: enabling a reverse proxy must never
+/// make Samba, NFS, or WebDAV configuration mutable as a side effect.
+pub fn apply_caddy(
+    publications: &[CaddyPublication],
+    paths: &HelperPaths,
+    actions: &dyn SystemActions,
+) -> Result<()> {
+    for publication in publications {
+        validate_caddy_publication(publication)?;
+    }
+    let mut ordered = publications.to_vec();
+    ordered.sort_by(|left, right| left.id.cmp(&right.id));
+    if ordered.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        bail!("Caddy publication identifiers must be unique")
+    }
+    verify_caddy_include(paths)?;
+    let content = render_caddy(&ordered);
+    if !file_needs_update(&RenderedFile {
+        target: paths.caddy_include.clone(),
+        content: content.clone(),
+    })? {
+        return Ok(());
+    }
+    let temporary = temporary_path(&paths.caddy_include)?;
+    write_file_atomic(&temporary, content.as_bytes())?;
+    let validation = actions.validate_caddy(&temporary);
+    let _ = fs::remove_file(&temporary);
+    validation?;
+    let backup = backup_file(&paths.caddy_include, &paths.backup_directory)?;
+    if let Err(error) = write_file_atomic(&paths.caddy_include, content.as_bytes()) {
+        let _ = restore_backups(&[(paths.caddy_include.clone(), backup)]);
+        return Err(error);
+    }
+    if let Err(error) = actions.reload_caddy() {
+        restore_backups(&[(paths.caddy_include.clone(), backup)])
+            .context("restore Caddy include after failed reload")?;
+        actions
+            .reload_caddy()
+            .context("reload Caddy after restored configuration")?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn verify_caddy_include(paths: &HelperPaths) -> Result<()> {
+    let main = fs::read_to_string(&paths.caddy_main).with_context(|| {
+        format!(
+            "read administrator-owned Caddy configuration {}",
+            paths.caddy_main.display()
+        )
+    })?;
+    let expected = paths.caddy_include.to_string_lossy();
+    let included = main.lines().any(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        fields.len() == 2 && fields[0] == "import" && fields[1] == expected
+    });
+    if !included {
+        bail!(
+            "Caddy configuration {} must explicitly import {} before HomeKhelper can apply publications",
+            paths.caddy_main.display(),
+            paths.caddy_include.display()
+        )
+    }
+    Ok(())
+}
+
+fn valid_proxy_hostname(value: &str) -> bool {
+    value.len() <= 253
+        && value.contains('.')
+        && value.parse::<IpAddr>().is_err()
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+fn validate_caddy_publication(publication: &CaddyPublication) -> Result<()> {
+    if !portable_identifier(&publication.id) || !valid_proxy_hostname(&publication.hostname) {
+        bail!("Caddy publication identity or hostname is invalid")
+    }
+    if publication.upstream_port == 0 {
+        bail!("Caddy upstream port is invalid")
+    }
+    if !publication.external_tls {
+        let private_or_loopback = match publication.bind_address {
+            IpAddr::V4(address) => {
+                address.is_private()
+                    || address.is_loopback()
+                    || (address.octets()[0] == 100 && (64..=127).contains(&address.octets()[1]))
+            }
+            IpAddr::V6(address) => address.is_unique_local() || address.is_loopback(),
+        };
+        if !private_or_loopback {
+            bail!("VPN-only Caddy publication bind address must be private")
+        }
+    } else if publication.bind_address.is_loopback() {
+        bail!("external Caddy publication cannot bind loopback")
+    }
+    Ok(())
+}
+
+fn render_caddy(publications: &[CaddyPublication]) -> String {
+    let mut output = String::from("# Managed by HomeKhelper. Do not edit.\n");
+    for publication in publications {
+        output.push_str(&format!(
+            "\n# publication: {}\nhttps://{} {{\n",
+            publication.id, publication.hostname
+        ));
+        output.push_str(&format!("\tbind {}\n", publication.bind_address));
+        if !publication.external_tls {
+            // VPN routes use Caddy's local CA. They never request a public certificate merely
+            // because a Tailnet hostname appears in the desired state.
+            output.push_str("\ttls internal\n");
+        }
+        output.push_str(&format!(
+            "\treverse_proxy 127.0.0.1:{}\n}}\n",
+            publication.upstream_port
+        ));
+    }
+    output
+}
+
 fn verify_samba_include(paths: &HelperPaths) -> Result<()> {
     let main = fs::read_to_string(&paths.samba_main).with_context(|| {
         format!(
@@ -1134,11 +1290,14 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let samba_include = root.join("samba.conf");
         let samba_main = root.join("smb.conf");
+        let caddy_include = root.join("homekhelper.caddy");
+        let caddy_main = root.join("Caddyfile");
         fs::write(
             &samba_main,
             format!("[global]\ninclude = {}\n", samba_include.display()),
         )
         .unwrap();
+        fs::write(&caddy_main, format!("import {}\n", caddy_include.display())).unwrap();
         HelperPaths {
             // The fixtures only render/apply temporary configuration files; `/tmp` is an
             // existing managed-root stand-in and no share service is started by these tests.
@@ -1147,6 +1306,8 @@ mod tests {
             samba_main,
             nfs_exports: root.join("exports"),
             webdav_config: root.join("webdav.json"),
+            caddy_include,
+            caddy_main,
             backup_directory: root.join("backups"),
         }
     }
@@ -1159,6 +1320,20 @@ mod tests {
             provider,
             read_only: false,
             allowed_clients: vec!["192.168.1.0/24".into()],
+        }
+    }
+
+    fn caddy_publication(external_tls: bool) -> CaddyPublication {
+        CaddyPublication {
+            id: "jellyfin".into(),
+            hostname: "jellyfin.example.test".into(),
+            bind_address: if external_tls {
+                "192.168.1.10".parse().unwrap()
+            } else {
+                "100.64.0.2".parse().unwrap()
+            },
+            upstream_port: 8096,
+            external_tls,
         }
     }
 
@@ -1203,6 +1378,14 @@ mod tests {
             Ok(())
         }
 
+        fn validate_caddy(&self, _: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn reload_caddy(&self) -> Result<()> {
+            Ok(())
+        }
+
         fn manage_container(&self, _: ContainerCommand<'_>) -> Result<String> {
             bail!("container runtime is unavailable")
         }
@@ -1218,6 +1401,20 @@ mod tests {
         fn format_storage(&self, _: &StorageFormatCommand) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn caddy_apply_requires_explicit_import_and_renders_internal_vpn_tls() {
+        let paths = paths("caddy-apply");
+        let actions = TestActions::stable();
+        apply_caddy(&[caddy_publication(false)], &paths, &actions).unwrap();
+        let rendered = fs::read_to_string(&paths.caddy_include).unwrap();
+        assert!(rendered.contains("https://jellyfin.example.test"));
+        assert!(rendered.contains("bind 100.64.0.2"));
+        assert!(rendered.contains("tls internal"));
+        fs::write(&paths.caddy_main, "# no import\n").unwrap();
+        assert!(apply_caddy(&[caddy_publication(true)], &paths, &actions).is_err());
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1807,6 +2004,12 @@ mod tests {
             }
             fn manage_webdav(&self, _: &Path) -> Result<()> {
                 bail!("WebDAV sidecar is unavailable")
+            }
+            fn validate_caddy(&self, path: &Path) -> Result<()> {
+                self.0.validate_caddy(path)
+            }
+            fn reload_caddy(&self) -> Result<()> {
+                self.0.reload_caddy()
             }
             fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String> {
                 self.0.manage_container(command)

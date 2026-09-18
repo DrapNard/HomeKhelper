@@ -37,6 +37,9 @@ use homekhelper_module_podman::PodmanPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_raid::RaidPlugin;
 use homekhelper_module_reverse_proxy::ReverseProxyPlugin;
+use homekhelper_module_reverse_proxy_caddy::{
+    CaddyPlugin, UnixSocketCaddyApplier, caddy_available,
+};
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 #[cfg(target_os = "linux")]
 use homekhelper_module_smart::SmartPlugin;
@@ -577,6 +580,23 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(ReverseProxyPlugin::default()))
         .await?;
+    #[cfg(target_os = "linux")]
+    if config.caddy_runtime {
+        if caddy_available() {
+            core.plugins
+                .register(Arc::new(CaddyPlugin::new(Arc::new(
+                    UnixSocketCaddyApplier::new(
+                        config
+                            .privileged_socket
+                            .as_ref()
+                            .expect("validated Caddy socket"),
+                    ),
+                ))))
+                .await?;
+        } else {
+            tracing::warn!("Caddy runtime was requested but /usr/bin/caddy is unavailable");
+        }
+    }
     if config.nodes_enabled {
         core.plugins
             .register(Arc::new(NodesPlugin::default()))

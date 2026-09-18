@@ -140,6 +140,32 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
+    fn validate_caddy(&self, configuration: &Path) -> Result<()> {
+        let status = system_command("caddy")
+            .args([
+                "validate",
+                "--config",
+                configuration.to_str().context("Caddy configuration path")?,
+                "--adapter",
+                "caddyfile",
+            ])
+            .status()?;
+        if !status.success() {
+            bail!("Caddy configuration validation failed")
+        }
+        Ok(())
+    }
+
+    fn reload_caddy(&self) -> Result<()> {
+        let status = system_command("systemctl")
+            .args(["reload", "caddy"])
+            .status()?;
+        if !status.success() {
+            bail!("Caddy reload failed")
+        }
+        Ok(())
+    }
+
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
         let ContainerCommand {
             runtime,

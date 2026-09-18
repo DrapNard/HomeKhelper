@@ -58,8 +58,12 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   authenticated local client status on demand with a short cache and exposes only a safe routing
   summary; Tailnet context enriches central ACL evaluation but never replaces it.
 - `vpn.reverse-proxy` — validated persisted records for independently revocable VPN-only and
-  external-TLS publications. The Caddy privileged apply provider is not registered yet, so it
-  opens no listener and never changes firewall, DNS, or application reachability.
+  external-TLS publications. It has no listener or network side effect by itself.
+- `vpn.reverse-proxy.caddy` — optional Linux Caddy provider. It is registered only when
+  `HOMEKHELPER_CADDY_RUNTIME=true`, a restricted helper socket, and `/usr/bin/caddy` are present.
+  The helper requires an administrator-owned Caddyfile to import its dedicated include, validates
+  each candidate with the fixed Caddy binary, reloads Caddy, and restores the prior include after
+  a failed reload. It never opens firewall/NAT ports or configures DNS.
 - `dns.core` — cross-platform, provider-neutral desired DNS records with strict A/AAAA/CNAME/TXT
   validation. It persists no provider secret and does not contact a resolver or DNS API by itself.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.

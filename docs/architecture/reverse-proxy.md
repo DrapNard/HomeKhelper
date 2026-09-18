@@ -66,8 +66,16 @@ without an explicit future provider for those actions.
 
 ## Provider selection
 
-The first concrete Linux provider should target one reviewed reverse-proxy
-engine with fixed executable paths and a typed configuration format. Caddy is
-the preferred default because it can manage HTTPS certificates without adding a
-second certificate daemon; Nginx/Traefik adapters can be independent plugins.
-The selected engine remains absent until explicitly installed and enabled.
+`vpn.reverse-proxy.caddy` is the first concrete Linux provider. It accepts only
+the validated publication model, renders an isolated include, validates it with
+`/usr/bin/caddy`, reloads the named `caddy` service, and rolls back both the
+file and live service state if reload fails. The administrator must explicitly
+import `/etc/caddy/Caddyfile.d/homekhelper.caddy` from `/etc/caddy/Caddyfile`.
+The provider remains absent until Caddy is installed and
+`HOMEKHELPER_CADDY_RUNTIME=true` is set with the restricted helper socket.
+
+VPN-only publications use Caddy's internal CA and a private/Tailnet bind. An
+external-TLS publication is delegated to Caddy's normal certificate behavior;
+it never implies firewall, NAT, DNS, or domain-ownership automation. Nginx and
+Traefik adapters can therefore remain independent providers consuming the same
+core desired state.

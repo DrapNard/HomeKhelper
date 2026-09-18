@@ -11,7 +11,7 @@ use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
 
-const NAMESPACE: &str = "reverse-proxy.publications";
+pub const NAMESPACE: &str = "reverse-proxy.publications";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -57,7 +57,7 @@ fn valid_hostname(value: &str) -> bool {
         && !value.contains("..")
 }
 
-fn validate(publication: &Publication) -> Result<()> {
+pub fn validate(publication: &Publication) -> Result<()> {
     if !portable_id(&publication.id) || !portable_id(&publication.app_id) {
         bail!("proxy publication identifier is invalid")
     }
@@ -99,15 +99,23 @@ impl ReverseProxyPlugin {
             .ok_or_else(|| anyhow!("reverse proxy plugin is not initialized"))
     }
     fn list(&self) -> Result<Vec<Publication>> {
-        let mut publications: Vec<Publication> = self
-            .store()?
-            .list(NAMESPACE)?
-            .into_iter()
-            .map(|(_, v)| serde_json::from_str(&v).map_err(Into::into))
-            .collect::<Result<_>>()?;
-        publications.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(publications)
+        load_publications(&self.store()?)
     }
+}
+
+/// Read complete desired state for a provider. The provider still validates every field again at
+/// its own boundary; this function intentionally has no socket, process, or filesystem effect.
+pub fn load_publications(state: &StateStore) -> Result<Vec<Publication>> {
+    let mut publications: Vec<Publication> = state
+        .list(NAMESPACE)?
+        .into_iter()
+        .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+        .collect::<Result<_>>()?;
+    for publication in &publications {
+        validate(publication)?;
+    }
+    publications.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(publications)
 }
 
 #[async_trait]

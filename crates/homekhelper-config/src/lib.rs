@@ -52,6 +52,9 @@ pub struct Config {
     /// Destructive disk formatting remains an explicit optional provider. It requires the same
     /// restricted helper socket as other system mutations and is disabled by default.
     pub storage_format_runtime: bool,
+    /// Optional Caddy provider for validated reverse-proxy publications. It requires the narrow
+    /// privileged helper socket and remains absent until explicitly enabled.
+    pub caddy_runtime: bool,
     /// Optional OpenVSCode sidecar. It remains absent until explicitly enabled and requires a
     /// container runtime plus the restricted privileged-helper socket.
     pub openvscode_runtime: bool,
@@ -112,6 +115,7 @@ impl Default for Config {
             apple_container_runtime: false,
             host_files_runtime: false,
             storage_format_runtime: false,
+            caddy_runtime: false,
             openvscode_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -202,6 +206,9 @@ impl Config {
         if let Ok(enabled) = std::env::var("HOMEKHELPER_STORAGE_FORMAT_RUNTIME") {
             config.storage_format_runtime =
                 parse_bool("HOMEKHELPER_STORAGE_FORMAT_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_CADDY_RUNTIME") {
+            config.caddy_runtime = parse_bool("HOMEKHELPER_CADDY_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_OPENVSCODE_RUNTIME") {
             config.openvscode_runtime = parse_bool("HOMEKHELPER_OPENVSCODE_RUNTIME", &enabled)?;
@@ -374,6 +381,9 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.storage_format_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_STORAGE_FORMAT_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
+    if config.caddy_runtime && config.privileged_socket.is_none() {
+        bail!("HOMEKHELPER_CADDY_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
     if config.openvscode_runtime
         && (!config.docker_runtime && !config.podman_runtime || config.privileged_socket.is_none())
     {
@@ -425,6 +435,7 @@ fn linux_only_runtimes_requested(config: &Config) -> bool {
         || config.wireguard_runtime
         || config.kvm_runtime
         || config.storage_format_runtime
+        || config.caddy_runtime
 }
 
 fn parse_listen(value: &str) -> Result<SocketAddr> {
@@ -479,6 +490,7 @@ mod tests {
             apple_container_runtime: false,
             host_files_runtime: false,
             storage_format_runtime: false,
+            caddy_runtime: false,
             openvscode_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -517,6 +529,7 @@ mod tests {
             apple_container_runtime: false,
             host_files_runtime: false,
             storage_format_runtime: false,
+            caddy_runtime: false,
             openvscode_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,

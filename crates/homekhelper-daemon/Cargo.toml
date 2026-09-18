@@ -50,6 +50,7 @@ homekhelper-module-nodes-primary-secondary = { path = "../../modules/nodes-prima
 homekhelper-module-wireguard = { path = "../../modules/wireguard" }
 homekhelper-module-openvpn = { path = "../../modules/openvpn" }
 homekhelper-module-reverse-proxy = { path = "../../modules/reverse-proxy" }
+homekhelper-module-reverse-proxy-caddy = { path = "../../modules/reverse-proxy-caddy" }
 homekhelper-module-dns-core = { path = "../../modules/dns-core" }
 homekhelper-module-kvm = { path = "../../modules/kvm" }
 homekhelper-module-apple-container = { path = "../../modules/apple-container" }
