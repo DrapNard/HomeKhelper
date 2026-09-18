@@ -52,6 +52,7 @@ use homekhelper_module_system::SystemPlugin;
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_ups::UpsPlugin;
+use homekhelper_module_vpn_core::VpnCorePlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_wireguard::WireGuardPlugin;
 #[cfg(target_os = "linux")]
@@ -580,6 +581,7 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(ReverseProxyPlugin::default()))
         .await?;
+    core.plugins.register(Arc::new(VpnCorePlugin)).await?;
     #[cfg(target_os = "linux")]
     if config.caddy_runtime {
         if caddy_available() {

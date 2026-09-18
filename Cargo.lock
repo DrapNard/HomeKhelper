@@ -1361,6 +1361,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-vpn-core"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "homekhelper-module-wireguard"
 version = "0.0.1"
 dependencies = [
@@ -1572,6 +1583,7 @@ dependencies = [
  "homekhelper-module-system",
  "homekhelper-module-tailnet-policy",
  "homekhelper-module-ups",
+ "homekhelper-module-vpn-core",
  "homekhelper-module-wireguard",
  "homekhelper-module-zfs",
  "homekhelper-oidc",

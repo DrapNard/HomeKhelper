@@ -30,6 +30,7 @@ homekhelper-module-notifications = { path = "../../modules/notifications" }
 homekhelper-module-audit = { path = "../../modules/audit" }
 homekhelper-module-shares = { path = "../../modules/shares" }
 homekhelper-module-tailnet-policy = { path = "../../modules/tailnet-policy" }
+homekhelper-module-vpn-core = { path = "../../modules/vpn-core" }
 homekhelper-module-docker = { path = "../../modules/docker" }
 homekhelper-module-podman = { path = "../../modules/podman" }
 homekhelper-module-backup = { path = "../../modules/backup" }
