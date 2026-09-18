@@ -1,153 +1,168 @@
 # Roadmap
 
-The roadmap is intentionally staged to avoid rebuilding an entire NAS
-ecosystem before the architecture is proven.
+HomeKhelper is **pre-alpha**. This document reports implementation reality, not product promises.
+A feature is only marked done when it has the intended security boundary and automated coverage.
 
-## Phase 0 --- Foundation
+Status: **Done** = implemented and tested; **Partial** = useful foundation but an essential
+vertical path is absent; **Planned** = agreed direction, not implemented.
 
--   Rust workspace
--   `homekhelperd`
--   configuration system
--   SQLite state
--   event bus
--   service registry
--   scheduler
--   structured logging
--   platform detection
--   basic Linux backend
--   basic macOS backend
--   Windows platform contract and capability discovery (future target; unsupported system
-    mutations must remain absent rather than emulated)
--   initial API
--   initial CLI
+## Current baseline
 
-## Phase 1 --- Security and plugins
+- **Done:** single-thread Tokio daemon, SQLite state, central event bus/scheduler/logging,
+  generic plugin operations, API/CLI, platform discovery and per-plugin platform filtering.
+- **Done:** release checks currently measure about 12 MiB RSS, 8–40 ms startup and 47 KiB gzip
+  web shell. Disabled optional providers are absent from the registry.
+- **Done:** disposable Debian 13 baseline covers installation, browser UI, ACLs, SMB/NFS,
+  WebDAV, Caddy, VPN DNS and WireGuard planning. It never formats a disk by default.
+- **Partial:** production packaging, upgrades, recovery UX and supported-host testing remain.
 
--   local authentication
--   sessions and RBAC
--   SecretStore abstraction
--   macOS Keychain backend
--   Linux encrypted vault
--   Linux TPM2 integration
--   capability manager
--   compile-time module model
--   native plugin model
--   WASM backend runtime
--   plugin manifests
--   signing/provenance
+## Phase 1 — identity, policy and secrets
 
-## Phase 2 --- Snapshot-safe system
+### Done
 
--   Btrfs SnapshotFS backend
--   APFS SnapshotFS backend
--   generation format
--   `corec`
--   generation activation
--   health checks
--   rollback
--   configuration migrations
+- Local users, groups, roles, administrator protection, Argon2id passwords, hashed opaque
+  browser sessions and hashed API tokens.
+- Persistent resource ACLs with priority and deny precedence; all API/plugin operations have
+  server-side resource checks.
+- HttpOnly/SameSite browser sessions, CSRF, login throttling, security headers and bounded audit.
+- OIDC discovery, Authorization Code + PKCE, state/nonce, signed ID-token validation,
+  non-administrator external provisioning and namespaced groups.
+- Real TLS browser-flow VM tests for Keycloak and Kanidm; WebAuthn/passkey foundation with a
+  Chromium virtual-authenticator test.
+- XChaCha20-Poly1305 vault fallback, recovery envelope, rotation, systemd-creds fail-closed path
+  and direct macOS Keychain backend.
 
-## Phase 3 --- Extensible UI
+### Remaining
 
--   web shell
--   plugin UI WASM runtime
--   UI SDK
--   plugin pages
--   widgets
--   settings contributions
--   typed frontend/backend RPC
+- **Planned:** real Authentik OIDC integration test, including group mapping.
+- **Partial:** TPM2/systemd-creds recovery/export policy and real TPM host coverage.
+- **Planned:** local-account recovery UX, passkey management UI and full elevation/2FA policy.
+- **Planned:** broader TLS proxy, rate-limit and session deployment testing.
 
-## Phase 4 --- Home-server essentials
+## Phase 2 — plugin and generation trust
 
--   storage module
--   file manager
--   network module
--   monitoring
--   notifications
--   application abstraction
--   Docker/Podman plugin
--   application store
--   SMB/NFS plugins
--   backup framework
+### Done
 
-## Phase 5 --- Advanced server features
+- Compile-time module lifecycle, declarative plugin pages and generic typed operations.
+- Versioned C-compatible native descriptor; unsigned native plugins refused by default and
+  declared payload digests verified.
+- Lazy Wasmi runtime with bounded module size, memory and fuel; ambient WASI/imports rejected and
+  host capabilities explicit.
+- Immutable signed generation manifests, payload digests, platform checks, staged activation,
+  health gate and rollback tests.
 
--   RAID/storage plugins
--   ZFS plugin where supported
--   cloud backup providers
--   synchronization
--   remote access
--   Linux virtualization
--   macOS virtualization
--   UPS integration
--   richer device management
+### Remaining
 
-## Phase 6 --- Optional multi-node networking
+- **Partial:** native ABI has trusted lifecycle support; rich versioned host tables and SDK
+  ergonomics remain.
+- **Partial:** WASM runtime is secure/lazy, but WIT guest SDK and controlled custom UI component
+  trees are incomplete.
+- **Planned:** package registry, dependency solver, remote builders and reproducible releases.
+- **Partial:** migrations are rejected instead of guessed; reviewed migration/recovery flow needed.
 
-HomeKhelper nodes remain independently useful. Multi-node support must be an optional module
-layer: disabling it must add no persistent network control plane or background work to
-`homekhelperd`.
+## Phase 3 — filesystem, storage and recovery
 
--   stable node identities and mutually authenticated enrollment
--   explicit node membership, revocation, and audit records
--   optional `network.wireguard` and `network.openvpn` provider plugins; neither protocol is
-    built into the core daemon
--   peer health based on event-driven tunnel/link state, not continuous polling
--   client endpoint selection that prefers the closest healthy node using explicit policy and
-    measured/advertised reachability; endpoint advertisements must be signed, expire quickly,
-    and be authorized for the requested resource. It must fail over rather than silently proxy
-    arbitrary traffic through a distant node
+### Done
 
-The initial `nodes.core` implementation stores public identities and validates peer-signed,
-short-lived HTTPS endpoint advertisements locally. It can select the lowest advertised latency
-from a non-revoked peer, but does not yet perform enrollment, peer health measurement, transport
-configuration, policy replication, or remote forwarding.
+- Btrfs managed subvolume snapshots, restore clone/swap and deletion; opt-in tests use only a
+  disposable Btrfs VM disk.
+- APFS capability model and safe snapshot-create boundary; unsupported mutation is not faked.
+- Managed-root files API with traversal/symlink protection, ACLs, uploads/downloads and host-file
+  elevation.
+- On-demand Linux block, SMART, RAID, LVM and ZFS inventory providers.
+- Typed Btrfs/ext4/NTFS formatting provider: exact erase confirmation, fresh elevation and helper
+  mounted-device checks.
 
-### Mesh mode
+### Remaining
 
--   no master and no slave nodes
--   all enrolled nodes are peers and may form direct encrypted links
--   each node keeps its own local policy and administrative authority
--   a node never treats a peer's local ACL as its own without an explicit shared-policy rule
--   shared resources and policy replication, if enabled later, require conflict handling,
-    signatures, and revocation semantics rather than last-writer-wins configuration
+- **Partial:** container/app subvolume lifecycle, compression policy, disk migration and
+  backup-aware storage moves.
+- **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM.
+- **Planned:** encrypted volume, mount and volume-management providers via the helper.
+- **Deferred:** APFS rollback/delete only with a safe public implementation and real macOS tests.
 
-### Master/slave mode
+## Phase 4 — apps, containers, files and UI
 
--   one explicitly elected/configured master and enrolled slave nodes
--   all enrolled nodes are interconnected through the configured encrypted network provider
--   the master is the authority for enrollment, shared policy, and replicated node configuration
--   slaves fail closed for master-governed actions when the master policy cannot be verified;
-    their independently configured local recovery access remains available
--   clients use the nearest healthy slave or master endpoint, while authorization is evaluated
-    against the master-governed policy for replicated resources; node proximity is routing
-    preference only and never grants access or bypasses the master policy
+### Done
 
-## Later possibilities
+- Persisted app catalog/launcher, typed app stacks and safe HTTP(S) launcher URLs.
+- Docker/Podman adapters through the narrow helper: typed images, ports, networks, volumes and
+  explicit device grants; sensitive device access requires fresh elevation.
+- File-explorer foundation: managed/host roots, layout modes, contextual permissions, tabs,
+  upload/download, archive opener hooks and controlled editor integration.
+- App-first shell with light/dark mode, user customization, dashboard/sidebar preferences, mobile
+  interactions and declarative plugin pages.
 
--   distributed storage integrations
--   GPU resource management
--   local AI integrations
--   remote builders
--   reproducible public generation infrastructure
+### Remaining
 
-No phase is a release promise. Priorities should follow architecture
-maturity and real-world testing.
+- **Partial:** compose-compatible CLI/import exists; dedicated HomeKhelper compose UX, Docker app
+  store catalog and full managed lifecycle UX remain.
+- **Partial:** users/groups/admin UI needs full end-to-end visibility, app, VPN and filesystem
+  permission usability testing.
+- **Planned:** component SDK and sandboxed custom WASM UI component trees.
+- **Planned:** complete editor/opener providers: OpenVSCode lifecycle, archive creation and
+  media/document viewers using only controlled file handles.
 
-## Windows preparation
+## Phase 5 — shares, backups and reverse proxy
 
-Windows is a future first-class platform target, not a compatibility claim today. Generic core,
-state, policy, plugin manifest, API, UI, and generation formats must remain OS-neutral. Plugins
-must declare supported platforms and HomeKhelper must not expose a Linux/macOS-only operation on
-Windows. Future Windows integrations belong in optional modules, for example a Windows container
-runtime, Storage Spaces, SMB service management, Hyper-V, DPAPI/Windows Credential Manager, and
-VSS snapshot support. Until each capability has a reviewed implementation and integration tests,
-the platform layer reports it as unsupported and the UI hides it.
+### Done
 
-CI also compiles the OS-neutral core and explicitly portable modules on a Windows runner. This is
-a portability regression gate only: it does not claim a Windows service, privileged helper, VSS,
-or host-management provider exists yet.
+- Generic shares with validated SMB, NFS and WebDAV providers.
+- Root helper safely renders, validates, backs up, reloads and rolls back SMB/NFS; WebDAV is an
+  optional sidecar.
+- Caddy adapter consumes provider-neutral publications via typed helper calls, validates/reloads/
+  rolls back a dedicated include and never changes firewall, NAT or DNS.
+- Local versioned backup and one-way sync foundations confined to managed roots.
 
-The configuration loader also rejects Linux-only provider settings on non-Linux builds. This
-prevents an administrator from believing that Docker, Podman, KVM, LVM, SMART, ZFS, NUT, or
-WireGuard support has silently been enabled on Windows or macOS.
+### Remaining
+
+- **Partial:** Samba account provisioning plus broader share authentication/failure testing.
+- **Planned:** S3, SFTP, SMB, cloud and removable-media backups; restore UX and retention UI.
+- **Planned:** Traefik and other independent reverse-proxy adapters consuming the same model.
+- **Planned:** explicit firewall/NAT/DNS providers; reverse proxy never implies public exposure.
+
+## Phase 6 — VPN, DNS and nodes
+
+### Done
+
+- `vpn.core` contract and on-demand `vpn.tailnet` Headscale/Tailscale policy enrichment;
+  Tailnet identity augments central ACL but never replaces local policy.
+- Isolated Headscale/Tailscale VM coverage, including authenticated identity and spoof rejection.
+- `vpn.dns` private/split-DNS intent with strict resolver validation; no resolver or system-DNS
+  mutation.
+- `vpn.wireguard` secret-free status plus persistent validated plans. Plans have opaque
+  SecretStore references and create neither interfaces nor system configuration.
+- `vpn.openvpn` bounded, status-only management-socket provider.
+- `nodes.core`, `nodes.mesh`, `nodes.primary-secondary`: membership, revocation, signed endpoint
+  advertisements and mode boundaries. Routing is a hint and never an authorization decision.
+
+### Remaining
+
+- **Planned:** WireGuard typed apply/rollback, SecretStore key injection, peer enrollment and
+  live tunnel tests.
+- **Planned:** OpenVPN server/client provisioning with typed config, secret storage and rollback.
+- **Planned:** providers deliberately applying `dns.core`/`vpn.dns` intent.
+- **Partial:** node data/policy model exists; mutual enrollment, transport config, policy
+  replication, conflict handling, forwarding and event-driven health are not implemented.
+- **Planned:** nearest-node routing with signed discovery and failover.
+
+## Phase 7 — V0 release gates
+
+V0 needs all of the following:
+
+1. Supported Linux install/upgrade/recovery tests on Btrfs, including snapshot rollback.
+2. OIDC browser coverage for Keycloak, Kanidm **and Authentik**; passkey and local recovery.
+3. Complete helper failure/rollback/audit coverage for shares, storage and VPN.
+4. No plaintext-secret path, bounded resource behavior and enforced performance CI.
+5. Production installation, diagnostics, backup/restore runbooks and security review of every
+   root-helper operation.
+6. End-to-end UI accessibility/mobile verification for normal users and administrators.
+
+## Deferred platforms
+
+- **macOS:** keep portable interfaces; resume APFS/Keychain/Apple Container work after Linux V0
+  paths stabilize. No APFS rollback, launchd management or VM lifecycle claim before real tests.
+- **Windows:** portable formats may compile, but host management is not a current target;
+  unsupported providers remain absent rather than emulated.
+
+Prioritization follows complete, safe vertical paths — never the number of visible pages/modules.
