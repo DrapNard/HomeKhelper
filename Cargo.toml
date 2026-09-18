@@ -36,6 +36,7 @@ members = [
   "modules/storage",
   "modules/storage-format",
   "modules/reverse-proxy",
+  "modules/dns-core",
   "modules/smart",
   "modules/monitoring",
   "modules/network",

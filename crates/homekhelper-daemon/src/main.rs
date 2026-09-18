@@ -14,6 +14,7 @@ use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_backup::BackupPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_devices::DevicesPlugin;
+use homekhelper_module_dns_core::DnsCorePlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_files_host::{HostFilesPlugin, UnixSocketHostFilesystemApplier};
@@ -33,6 +34,7 @@ use homekhelper_module_openvpn::OpenVpnPlugin;
 use homekhelper_module_podman::PodmanPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_raid::RaidPlugin;
+use homekhelper_module_reverse_proxy::ReverseProxyPlugin;
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 #[cfg(target_os = "linux")]
 use homekhelper_module_smart::SmartPlugin;
@@ -564,6 +566,14 @@ async fn main() -> Result<()> {
         .await?;
     core.plugins
         .register(Arc::new(AuditPlugin::default()))
+        .await?;
+    // Both are desired-state cores only. Enabling either cannot create a listener, alter a
+    // resolver, or contact a remote provider; those effects belong to explicit provider plugins.
+    core.plugins
+        .register(Arc::new(DnsCorePlugin::default()))
+        .await?;
+    core.plugins
+        .register(Arc::new(ReverseProxyPlugin::default()))
         .await?;
     if config.nodes_enabled {
         core.plugins
