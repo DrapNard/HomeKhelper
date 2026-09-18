@@ -896,19 +896,41 @@ pub fn apply_caddy(
     let _ = fs::remove_file(&temporary);
     validation?;
     let backup = backup_file(&paths.caddy_include, &paths.backup_directory)?;
-    if let Err(error) = write_file_atomic(&paths.caddy_include, content.as_bytes()) {
+    if let Err(error) = write_caddy_include(&paths.caddy_include, content.as_bytes()) {
         let _ = restore_backups(&[(paths.caddy_include.clone(), backup)]);
         return Err(error);
     }
     if let Err(error) = actions.reload_caddy() {
         restore_backups(&[(paths.caddy_include.clone(), backup)])
             .context("restore Caddy include after failed reload")?;
+        set_caddy_include_readable(&paths.caddy_include)?;
         actions
             .reload_caddy()
             .context("reload Caddy after restored configuration")?;
         return Err(error);
     }
     Ok(())
+}
+
+/// Caddy runs as its own unprivileged service account, so its generated include is explicitly
+/// world-readable. It contains only the already validated public hostname, bind address, and
+/// loopback port — never credentials, private keys, upstream headers, or arbitrary snippets.
+fn write_caddy_include(target: &Path, content: &[u8]) -> Result<()> {
+    write_file_atomic(target, content)?;
+    set_caddy_include_readable(target)
+}
+
+#[cfg(unix)]
+fn set_caddy_include_readable(target: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    reject_symlink(target)?;
+    fs::set_permissions(target, fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_caddy_include_readable(_: &Path) -> Result<()> {
+    bail!("Caddy include permissions are unsupported on this platform")
 }
 
 fn verify_caddy_include(paths: &HelperPaths) -> Result<()> {
@@ -1420,6 +1442,18 @@ mod tests {
         assert!(rendered.contains("https://jellyfin.example.test"));
         assert!(rendered.contains("bind 100.64.0.2"));
         assert!(rendered.contains("tls internal"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&paths.caddy_include)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+        }
         fs::write(&paths.caddy_main, "# no import\n").unwrap();
         assert!(apply_caddy(&[caddy_publication(true)], &paths, &actions).is_err());
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
