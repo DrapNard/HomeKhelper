@@ -54,7 +54,12 @@ HomeKhelper API
    ├── Secret Store
    ├── State Store
    ├── SnapshotFS
-   ├── Reverse-proxy provider (optional)
+   ├── vpn.core (policy and shared VPN resources)
+   │   ├── vpn.tailnet
+   │   ├── vpn.wireguard
+   │   ├── vpn.openvpn
+   │   └── vpn.reverse-proxy providers (Caddy, Traefik, ...)
+   ├── dns.core (zone and record policy)
    └── Platform API
             │
             ├── Linux backend
