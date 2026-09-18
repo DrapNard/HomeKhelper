@@ -616,7 +616,9 @@ async fn main() -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     if config.wireguard_runtime && WireGuardPlugin::is_available() {
-        core.plugins.register(Arc::new(WireGuardPlugin)).await?;
+        core.plugins
+            .register(Arc::new(WireGuardPlugin::default()))
+            .await?;
     }
     if let Some(socket) = config.openvpn_management_socket.as_ref() {
         core.plugins

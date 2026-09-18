@@ -1,15 +1,26 @@
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
+    UiContribution,
 };
-use serde::Serialize;
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use homekhelper_state::StateStore;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    path::Path,
+    sync::RwLock,
+    time::Duration,
+};
 use tokio::process::Command;
 
 const WG_BINARY: &str = "/usr/bin/wg";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const CONFIG_NAMESPACE: &str = "vpn.wireguard.interfaces";
+const MAX_INTERFACES: usize = 32;
+const MAX_PEERS_PER_INTERFACE: usize = 512;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct WireGuardPeer {
@@ -23,11 +34,54 @@ pub struct WireGuardInterface {
     pub peers: Vec<WireGuardPeer>,
 }
 
-pub struct WireGuardPlugin;
+/// A declarative WireGuard interface. `private_key_secret_key` is an opaque SecretStore key;
+/// the private key value is never accepted by this plugin or persisted in SQLite.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WireGuardInterfacePlan {
+    pub name: String,
+    pub listen_port: u16,
+    pub private_key_secret_key: String,
+    pub peers: Vec<WireGuardPeerPlan>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WireGuardPeerPlan {
+    pub id: String,
+    pub public_key: String,
+    /// CIDRs allowed through this peer. The future privileged apply provider must render these
+    /// values directly from this validated representation, never from arbitrary `wg` arguments.
+    pub allowed_ips: Vec<String>,
+    /// Optional `host:port` endpoint. Its absence permits a roaming/listen-only peer.
+    pub endpoint: Option<String>,
+}
+
+#[derive(Default)]
+pub struct WireGuardPlugin {
+    state: RwLock<Option<StateStore>>,
+}
 
 impl WireGuardPlugin {
     pub fn is_available() -> bool {
         Path::new(WG_BINARY).is_file()
+    }
+
+    fn store(&self) -> Result<StateStore> {
+        self.state
+            .read()
+            .map_err(|_| anyhow!("WireGuard state lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("WireGuard plugin is not initialized"))
+    }
+
+    fn list_plans(&self) -> Result<Vec<WireGuardInterfacePlan>> {
+        let mut plans: Vec<WireGuardInterfacePlan> = self
+            .store()?
+            .list(CONFIG_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        plans.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(plans)
     }
 }
 
@@ -53,6 +107,86 @@ fn public_key(value: &str) -> Result<&str> {
         bail!("WireGuard returned an invalid public key")
     }
     Ok(value)
+}
+
+fn portable_id(value: &str, maximum_length: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= maximum_length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_secret_key_reference(value: &str) -> bool {
+    portable_id(value, 128)
+}
+
+fn valid_cidr(value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    if address.parse::<IpAddr>().is_err()
+        || prefix.is_empty()
+        || !prefix.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => prefix <= 32,
+        Ok(IpAddr::V6(_)) => prefix <= 128,
+        Err(_) => false,
+    }
+}
+
+fn valid_endpoint(value: &str) -> bool {
+    let Some((host, port)) = value.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+        })
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+pub fn validate_plan(plan: &WireGuardInterfacePlan) -> Result<()> {
+    interface_name(&plan.name)?;
+    if plan.listen_port == 0 || !valid_secret_key_reference(&plan.private_key_secret_key) {
+        bail!("WireGuard interface listen port or secret reference is invalid")
+    }
+    if plan.peers.len() > MAX_PEERS_PER_INTERFACE {
+        bail!("WireGuard interface has too many peers")
+    }
+    let mut peer_ids = BTreeSet::new();
+    let mut peer_keys = BTreeSet::new();
+    for peer in &plan.peers {
+        if !portable_id(&peer.id, 96) || public_key(&peer.public_key).is_err() {
+            bail!("WireGuard peer identifier or public key is invalid")
+        }
+        if !peer_ids.insert(&peer.id) || !peer_keys.insert(&peer.public_key) {
+            bail!("WireGuard peer identifiers and public keys must be unique")
+        }
+        if peer.allowed_ips.is_empty()
+            || peer.allowed_ips.len() > 64
+            || peer.allowed_ips.iter().any(|cidr| !valid_cidr(cidr))
+        {
+            bail!("WireGuard peer allowed IPs are invalid")
+        }
+        let unique_ips: BTreeSet<_> = peer.allowed_ips.iter().collect();
+        if unique_ips.len() != peer.allowed_ips.len()
+            || peer
+                .endpoint
+                .as_deref()
+                .is_some_and(|endpoint| !valid_endpoint(endpoint))
+        {
+            bail!("WireGuard peer endpoint or allowed IPs are duplicated or invalid")
+        }
+    }
+    Ok(())
 }
 
 fn parse_interfaces(output: &str) -> Result<BTreeMap<String, Vec<WireGuardPeer>>> {
@@ -148,6 +282,14 @@ impl Plugin for WireGuardPlugin {
         }
     }
 
+    async fn init(&self, context: PluginContext) -> Result<()> {
+        *self
+            .state
+            .write()
+            .map_err(|_| anyhow!("WireGuard state lock poisoned"))? = Some(context.state);
+        Ok(())
+    }
+
     fn ui(&self) -> Vec<UiContribution> {
         vec![UiContribution::Page {
             route: "/network/wireguard".into(),
@@ -157,34 +299,90 @@ impl Plugin for WireGuardPlugin {
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![PluginOperation {
-            id: "list_interfaces".into(),
-            title: "List WireGuard interfaces".into(),
-            description: "Read WireGuard interface and handshake state on demand without reading private keys or changing interfaces."
-                .into(),
-            kind: OperationKind::Query,
-            capability: "vpn.wireguard.view".into(),
-            input_example: serde_json::json!({}),
-        }]
+        vec![
+            PluginOperation { id: "list_interfaces".into(), title: "List WireGuard interfaces".into(), description: "Read WireGuard interface and handshake state on demand without reading private keys or changing interfaces.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.view".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "list_plans".into(), title: "List WireGuard interface plans".into(), description: "List validated desired WireGuard configurations. Private keys are represented only by SecretStore references; this operation does not apply a network change.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.view".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "upsert_plan".into(), title: "Create or update WireGuard interface plan".into(), description: "Persist a validated configuration plan with a SecretStore key reference. Applying it requires the future explicit privileged WireGuard provider.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home","listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-home.private-key","peers":[{"id":"laptop","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.7.0.2/32"],"endpoint":null}]}) },
+            PluginOperation { id: "remove_plan".into(), title: "Remove WireGuard interface plan".into(), description: "Remove one desired plan. This does not alter a live interface.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
+        ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
-        if operation == "list_interfaces" && (input.is_null() || input == &serde_json::json!({})) {
-            Ok("plugin:vpn.wireguard".into())
-        } else {
-            bail!("unknown WireGuard operation or invalid input")
+        match operation {
+            "list_interfaces" | "list_plans" if input == &serde_json::json!({}) => {
+                Ok("plugin:vpn.wireguard".into())
+            }
+            "upsert_plan" => {
+                let plan: WireGuardInterfacePlan = serde_json::from_value(input.clone())?;
+                validate_plan(&plan)?;
+                Ok(format!("vpn:wireguard:{}", plan.name))
+            }
+            "remove_plan" => {
+                let name = input
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow!("name is required"))?;
+                interface_name(name)?;
+                Ok(format!("vpn:wireguard:{name}"))
+            }
+            _ => bail!("unknown WireGuard operation or invalid input"),
         }
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-        self.operation_resource(operation, &input)?;
-        Ok(serde_json::to_value(inventory().await?)?)
+        match operation {
+            "list_interfaces" if input == serde_json::json!({}) => {
+                Ok(serde_json::to_value(inventory().await?)?)
+            }
+            "list_plans" if input == serde_json::json!({}) => {
+                Ok(serde_json::to_value(self.list_plans()?)?)
+            }
+            "upsert_plan" => {
+                let plan: WireGuardInterfacePlan = serde_json::from_value(input)?;
+                validate_plan(&plan)?;
+                if self.list_plans()?.len() >= MAX_INTERFACES
+                    && self.store()?.get(CONFIG_NAMESPACE, &plan.name)?.is_none()
+                {
+                    bail!("WireGuard interface plan limit reached")
+                }
+                self.store()?
+                    .put(CONFIG_NAMESPACE, &plan.name, &serde_json::to_string(&plan)?)?;
+                Ok(serde_json::to_value(plan)?)
+            }
+            "remove_plan" => {
+                let name = input
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow!("name is required"))?;
+                interface_name(name)?;
+                self.store()?.delete(CONFIG_NAMESPACE, name)?;
+                Ok(serde_json::json!({"removed": name}))
+            }
+            _ => bail!("unknown WireGuard operation or invalid input"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use homekhelper_events::EventBus;
+
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn plan() -> WireGuardInterfacePlan {
+        WireGuardInterfacePlan {
+            name: "wg-home".into(),
+            listen_port: 51820,
+            private_key_secret_key: "vpn.wireguard.wg-home.private-key".into(),
+            peers: vec![WireGuardPeerPlan {
+                id: "laptop".into(),
+                public_key: KEY.into(),
+                allowed_ips: vec!["10.7.0.2/32".into()],
+                endpoint: None,
+            }],
+        }
+    }
 
     #[test]
     fn secret_free_wireguard_status_is_strictly_parsed() {
@@ -194,5 +392,44 @@ mod tests {
         assert!(super::parse_interfaces("wg0 wg0").is_err());
         assert!(super::add_handshakes(&mut interfaces, "wg0 private-key 1\n").is_err());
         assert!(super::add_handshakes(&mut interfaces, &format!("unknown {KEY} 1\n")).is_err());
+    }
+
+    #[test]
+    fn interface_plans_keep_private_keys_as_references_and_validate_routes() {
+        validate_plan(&plan()).unwrap();
+        let mut invalid = plan();
+        invalid.private_key_secret_key = "../../private-key".into();
+        assert!(validate_plan(&invalid).is_err());
+        let mut invalid = plan();
+        invalid.peers[0].allowed_ips = vec!["10.7.0.2/99".into()];
+        assert!(validate_plan(&invalid).is_err());
+        let mut invalid = plan();
+        invalid.peers.push(invalid.peers[0].clone());
+        assert!(validate_plan(&invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn persists_validated_interface_plans_without_a_live_apply() {
+        let plugin = WireGuardPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert_plan", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+        let plans = plugin
+            .invoke("list_plans", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(plans[0]["name"], "wg-home");
+        assert_eq!(
+            plans[0]["private_key_secret_key"],
+            "vpn.wireguard.wg-home.private-key"
+        );
     }
 }
