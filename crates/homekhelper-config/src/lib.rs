@@ -620,12 +620,26 @@ mod tests {
     }
 
     #[test]
+    fn caddy_runtime_requires_the_privileged_helper() {
+        let mut config = Config {
+            caddy_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
+        assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
     fn linux_only_runtime_detection_covers_every_linux_provider() {
         let mut config = Config::default();
         assert!(!linux_only_runtimes_requested(&config));
         config.lvm_runtime = true;
         assert!(linux_only_runtimes_requested(&config));
         config.lvm_runtime = false;
+        config.caddy_runtime = true;
+        assert!(linux_only_runtimes_requested(&config));
+        config.caddy_runtime = false;
         config.smart_devices = vec![PathBuf::from("/dev/sda")];
         assert!(linux_only_runtimes_requested(&config));
         config.smart_devices.clear();
