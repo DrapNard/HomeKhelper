@@ -60,6 +60,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 - `vpn.reverse-proxy` — validated persisted records for independently revocable VPN-only and
   external-TLS publications. The Caddy privileged apply provider is not registered yet, so it
   opens no listener and never changes firewall, DNS, or application reachability.
+- `dns.core` — cross-platform, provider-neutral desired DNS records with strict A/AAAA/CNAME/TXT
+  validation. It persists no provider secret and does not contact a resolver or DNS API by itself.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.
 - `containers.podman` — optional Linux Podman adapter through the same typed privileged helper.
 - `containers.apple` — optional macOS adapter for Apple's Container runtime.
@@ -90,3 +92,7 @@ integration coverage remain required before a stable release.
 - `apps.core` now persists application entries in SQLite state.
 - `files.core` provides managed-root file operations with traversal and symlink escape protection.
 - The web shell includes a generic operation console foundation so declarative plugins can be usable without a custom frontend.
+- `nodes.mesh` — optional mesh-mode view/provider. It can operate only when `nodes.core` is
+  configured for mesh mode; tunnel enrollment is deliberately delegated to a VPN provider.
+- `nodes.primary-secondary` — optional view/provider for an explicitly configured policy
+  authority. It never promotes a secondary node implicitly.
