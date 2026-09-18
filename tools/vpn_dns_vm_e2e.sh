@@ -47,6 +47,12 @@ if post 'vpn.dns/operations/upsert' \
   echo 'unsafe VPN DNS assignment was accepted' >&2
   exit 1
 fi
+if post 'vpn.dns/operations/upsert' \
+  '{"id":"duplicate","domain":"duplicate.home.example.test","resolvers":["100.64.0.53","100.64.0.54","100.64.0.53"],"transport":"wireguard"}' \
+  >/dev/null 2>&1; then
+  echo 'duplicate VPN DNS resolvers were accepted' >&2
+  exit 1
+fi
 REMOTE
 
 printf '%s\n' 'VPN DNS VM integration test passed.'
