@@ -1341,7 +1341,9 @@ mod tests {
         samba_reloads: Cell<u8>,
         nfs_reloads: Cell<u8>,
         webdav_updates: Cell<u8>,
+        caddy_reloads: Cell<u8>,
         fail_first_nfs_reload: Cell<bool>,
+        fail_first_caddy_reload: Cell<bool>,
     }
 
     impl TestActions {
@@ -1350,7 +1352,9 @@ mod tests {
                 samba_reloads: Cell::new(0),
                 nfs_reloads: Cell::new(0),
                 webdav_updates: Cell::new(0),
+                caddy_reloads: Cell::new(0),
                 fail_first_nfs_reload: Cell::new(false),
+                fail_first_caddy_reload: Cell::new(false),
             }
         }
     }
@@ -1383,6 +1387,10 @@ mod tests {
         }
 
         fn reload_caddy(&self) -> Result<()> {
+            self.caddy_reloads.set(self.caddy_reloads.get() + 1);
+            if self.fail_first_caddy_reload.replace(false) {
+                bail!("intentional Caddy reload failure")
+            }
             Ok(())
         }
 
@@ -1414,6 +1422,21 @@ mod tests {
         assert!(rendered.contains("tls internal"));
         fs::write(&paths.caddy_main, "# no import\n").unwrap();
         assert!(apply_caddy(&[caddy_publication(true)], &paths, &actions).is_err());
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn caddy_reload_failure_restores_the_previous_include_and_live_state() {
+        let paths = paths("caddy-rollback");
+        fs::write(&paths.caddy_include, "# prior include\n").unwrap();
+        let actions = TestActions::stable();
+        actions.fail_first_caddy_reload.set(true);
+        assert!(apply_caddy(&[caddy_publication(false)], &paths, &actions).is_err());
+        assert_eq!(
+            fs::read_to_string(&paths.caddy_include).unwrap(),
+            "# prior include\n"
+        );
+        assert_eq!(actions.caddy_reloads.get(), 2);
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
