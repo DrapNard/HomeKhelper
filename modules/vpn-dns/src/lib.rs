@@ -244,6 +244,11 @@ mod tests {
             plugin.invoke("list", serde_json::json!({})).await.unwrap()[0]["id"],
             "home"
         );
-        assert_eq!(plugin.operation_resource("upsert", &serde_json::json!({"id":"bad value","domain":"home.example.test","resolvers":["100.64.0.53"],"transport":"tailnet"})).is_err(), true);
+        assert!(plugin
+            .operation_resource(
+                "upsert",
+                &serde_json::json!({"id":"bad value","domain":"home.example.test","resolvers":["100.64.0.53"],"transport":"tailnet"}),
+            )
+            .is_err());
     }
 }
