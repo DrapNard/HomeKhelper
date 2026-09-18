@@ -47,6 +47,14 @@ grep --fixed-strings --quiet 'vm-caddy.example.test' /etc/caddy/Caddyfile.d/home
 grep --fixed-strings --quiet 'tls internal' /etc/caddy/Caddyfile.d/homekhelper.caddy
 test "$(stat --format=%a /etc/caddy/Caddyfile.d/homekhelper.caddy)" = 644
 systemctl is-active --quiet caddy
+
+# A prior restrictive helper service umask must not leave an unchanged include unreadable to the
+# Caddy service. Re-applying identical desired state repairs only its mode; no new publication is
+# needed for recovery.
+chmod 600 /etc/caddy/Caddyfile.d/homekhelper.caddy
+post 'vpn.reverse-proxy.caddy/operations/apply' '{}' >/dev/null
+test "$(stat --format=%a /etc/caddy/Caddyfile.d/homekhelper.caddy)" = 644
+systemctl is-active --quiet caddy
 REMOTE
 
 printf '%s\n' 'Caddy VM integration test passed.'
