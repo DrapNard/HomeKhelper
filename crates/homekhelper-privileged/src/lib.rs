@@ -888,7 +888,10 @@ pub fn apply_caddy(
         target: paths.caddy_include.clone(),
         content: content.clone(),
     })? {
-        return Ok(());
+        // The helper may previously have written this exact include under a restrictive
+        // service umask. Keeping the content avoids an unnecessary reload, but Caddy still
+        // needs to be able to read the generated file.
+        return set_caddy_include_readable(&paths.caddy_include);
     }
     let temporary = temporary_path(&paths.caddy_include)?;
     write_file_atomic(&temporary, content.as_bytes())?;
@@ -1471,6 +1474,30 @@ mod tests {
             "# prior include\n"
         );
         assert_eq!(actions.caddy_reloads.get(), 2);
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn caddy_apply_repairs_permissions_when_the_include_is_already_current() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let paths = paths("caddy-permissions");
+        let actions = TestActions::stable();
+        apply_caddy(&[caddy_publication(false)], &paths, &actions).unwrap();
+        fs::set_permissions(&paths.caddy_include, fs::Permissions::from_mode(0o600)).unwrap();
+
+        apply_caddy(&[caddy_publication(false)], &paths, &actions).unwrap();
+
+        assert_eq!(
+            fs::metadata(&paths.caddy_include)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(actions.caddy_reloads.get(), 1);
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
