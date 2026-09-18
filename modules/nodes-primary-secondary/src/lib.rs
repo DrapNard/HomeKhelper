@@ -82,3 +82,52 @@ impl Plugin for NodesPrimarySecondaryPlugin {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use homekhelper_events::EventBus;
+    use homekhelper_module_nodes::NodesPlugin;
+
+    #[tokio::test]
+    async fn requires_an_explicit_primary_authority() {
+        let state = StateStore::open(":memory:").unwrap();
+        let nodes = NodesPlugin::default();
+        nodes
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let provider = NodesPrimarySecondaryPlugin::default();
+        provider
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+        nodes
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"mesh","local_node_id":"node-a","master_node_id":null}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !provider
+                .invoke("status", serde_json::json!({}))
+                .await
+                .unwrap()["configured"]
+                .as_bool()
+                .unwrap()
+        );
+        nodes.invoke("configure", serde_json::json!({"mode":"master_slave","local_node_id":"node-b","master_node_id":"node-a"})).await.unwrap();
+        let status = provider
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["primary_node_id"], "node-a");
+    }
+}

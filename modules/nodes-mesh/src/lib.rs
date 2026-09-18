@@ -82,3 +82,47 @@ impl Plugin for NodesMeshPlugin {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use homekhelper_events::EventBus;
+    use homekhelper_module_nodes::NodesPlugin;
+
+    #[tokio::test]
+    async fn reports_only_the_mesh_configuration_as_active() {
+        let state = StateStore::open(":memory:").unwrap();
+        let nodes = NodesPlugin::default();
+        nodes
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let mesh = NodesMeshPlugin::default();
+        mesh.init(PluginContext {
+            events: EventBus::default(),
+            state,
+        })
+        .await
+        .unwrap();
+        assert!(
+            !mesh.invoke("status", serde_json::json!({})).await.unwrap()["configured"]
+                .as_bool()
+                .unwrap()
+        );
+        nodes
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"mesh","local_node_id":"node-a","master_node_id":null}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            mesh.invoke("status", serde_json::json!({})).await.unwrap()["configured"]
+                .as_bool()
+                .unwrap()
+        );
+    }
+}
