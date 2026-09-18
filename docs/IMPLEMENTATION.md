@@ -64,6 +64,9 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   The helper requires an administrator-owned Caddyfile to import its dedicated include, validates
   each candidate with the fixed Caddy binary, reloads Caddy, and restores the prior include after
   a failed reload. It never opens firewall/NAT ports or configures DNS.
+- `vpn.dns` — cross-platform, provider-neutral private/split-DNS intent. It stores validated
+  domain-to-resolver assignments scoped to Tailnet, WireGuard, OpenVPN, or any future transport;
+  it neither starts a resolver nor mutates host resolver configuration by itself.
 - `dns.core` — cross-platform, provider-neutral desired DNS records with strict A/AAAA/CNAME/TXT
   validation. It persists no provider secret and does not contact a resolver or DNS API by itself.
 - `containers.docker` — optional Linux Docker adapter through the typed privileged helper.

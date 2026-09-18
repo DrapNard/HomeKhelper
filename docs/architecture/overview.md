@@ -58,6 +58,7 @@ HomeKhelper API
    │   ├── vpn.tailnet
    │   ├── vpn.wireguard
    │   ├── vpn.openvpn
+   │   ├── vpn.dns
    │   └── vpn.reverse-proxy providers (Caddy, Traefik, ...)
    ├── dns.core (zone and record policy)
    └── Platform API
