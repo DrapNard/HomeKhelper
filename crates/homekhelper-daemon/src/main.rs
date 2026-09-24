@@ -55,7 +55,7 @@ use homekhelper_module_ups::UpsPlugin;
 use homekhelper_module_vpn_core::VpnCorePlugin;
 use homekhelper_module_vpn_dns::VpnDnsPlugin;
 #[cfg(target_os = "linux")]
-use homekhelper_module_wireguard::WireGuardPlugin;
+use homekhelper_module_wireguard::{UnixSocketWireGuardApplier, WireGuardPlugin};
 #[cfg(target_os = "linux")]
 use homekhelper_module_zfs::ZfsPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
@@ -622,9 +622,15 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("secrets");
         core.plugins
-            .register(Arc::new(WireGuardPlugin::with_secret_store(Arc::from(
-                platform_default(secrets_root),
-            ))))
+            .register(Arc::new(WireGuardPlugin::with_secret_store_and_applier(
+                Arc::from(platform_default(secrets_root)),
+                Arc::new(UnixSocketWireGuardApplier::new(
+                    config
+                        .privileged_socket
+                        .as_ref()
+                        .expect("validated WireGuard socket"),
+                )),
+            )))
             .await?;
     }
     if let Some(socket) = config.openvpn_management_socket.as_ref() {

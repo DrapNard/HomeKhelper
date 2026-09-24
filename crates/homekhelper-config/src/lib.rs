@@ -384,6 +384,9 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.caddy_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_CADDY_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
+    if config.wireguard_runtime && config.privileged_socket.is_none() {
+        bail!("HOMEKHELPER_WIREGUARD_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
     if config.openvscode_runtime
         && (!config.docker_runtime && !config.podman_runtime || config.privileged_socket.is_none())
     {

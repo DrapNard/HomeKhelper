@@ -4,6 +4,9 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
 };
+use homekhelper_privileged::{
+    PrivilegedRequest, PrivilegedResponse, WireGuardInterfaceApply, WireGuardPeerApply,
+};
 use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,7 @@ use std::{
     sync::{Arc, RwLock},
     time::Duration,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const WG_BINARY: &str = "/usr/bin/wg";
@@ -67,6 +71,56 @@ pub struct WireGuardPlugin {
     /// Available only to this trusted provider. It is intentionally not part of PluginContext,
     /// so native/WASM/community plugins cannot acquire ambient secret access.
     secrets: Option<Arc<dyn SecretStore>>,
+    applier: Option<Arc<dyn WireGuardApplier>>,
+}
+
+#[async_trait]
+pub trait WireGuardApplier: Send + Sync {
+    async fn apply(&self, interface: WireGuardInterfaceApply) -> Result<()>;
+}
+
+pub struct UnixSocketWireGuardApplier {
+    socket: std::path::PathBuf,
+}
+
+impl UnixSocketWireGuardApplier {
+    pub fn new(socket: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl WireGuardApplier for UnixSocketWireGuardApplier {
+    async fn apply(&self, interface: WireGuardInterfaceApply) -> Result<()> {
+        let request = serde_json::to_vec(&PrivilegedRequest::ApplyWireGuard {
+            interfaces: vec![interface],
+        })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("WireGuard apply request exceeds the privileged helper limit")
+        }
+        let mut stream = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            tokio::net::UnixStream::connect(&self.socket),
+        )
+        .await
+        .map_err(|_| anyhow!("connect to privileged WireGuard helper timed out"))??;
+        stream.write_all(&request).await?;
+        stream.shutdown().await?;
+        let mut response = Vec::new();
+        stream
+            .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+            .read_to_end(&mut response)
+            .await?;
+        match serde_json::from_slice(&response)? {
+            PrivilegedResponse::Applied => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged WireGuard apply rejected: {message}")
+            }
+            _ => bail!("privileged WireGuard helper returned an unexpected response"),
+        }
+    }
 }
 
 impl WireGuardPlugin {
@@ -74,6 +128,17 @@ impl WireGuardPlugin {
         Self {
             state: RwLock::default(),
             secrets: Some(secrets),
+            applier: None,
+        }
+    }
+    pub fn with_secret_store_and_applier(
+        secrets: Arc<dyn SecretStore>,
+        applier: Arc<dyn WireGuardApplier>,
+    ) -> Self {
+        Self {
+            state: RwLock::default(),
+            secrets: Some(secrets),
+            applier: Some(applier),
         }
     }
     pub fn is_available() -> bool {
@@ -113,6 +178,47 @@ impl WireGuardPlugin {
             .get("vpn.wireguard", &plan.private_key_secret_key)
             .await?
             .is_some())
+    }
+
+    async fn apply_plan(&self, name: &str) -> Result<()> {
+        interface_name(name)?;
+        let plan: WireGuardInterfacePlan = self
+            .store()?
+            .get(CONFIG_NAMESPACE, name)?
+            .ok_or_else(|| anyhow!("WireGuard interface plan does not exist"))
+            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
+        validate_plan(&plan)?;
+        let secrets = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| anyhow!("WireGuard secret access is unavailable"))?;
+        let private_key = secrets
+            .get("vpn.wireguard", &plan.private_key_secret_key)
+            .await?
+            .ok_or_else(|| anyhow!("WireGuard private key is not present in SecretStore"))?;
+        let private_key = String::from_utf8(private_key)
+            .map_err(|_| anyhow!("WireGuard private key is not valid UTF-8"))?;
+        let applier = self
+            .applier
+            .as_ref()
+            .ok_or_else(|| anyhow!("WireGuard privileged apply is unavailable"))?;
+        applier
+            .apply(WireGuardInterfaceApply {
+                name: plan.name,
+                addresses: plan.addresses,
+                listen_port: plan.listen_port,
+                private_key,
+                peers: plan
+                    .peers
+                    .into_iter()
+                    .map(|peer| WireGuardPeerApply {
+                        public_key: peer.public_key,
+                        allowed_ips: peer.allowed_ips,
+                        endpoint: peer.endpoint,
+                    })
+                    .collect(),
+            })
+            .await
     }
 }
 
@@ -345,6 +451,7 @@ impl Plugin for WireGuardPlugin {
             PluginOperation { id: "list_plans".into(), title: "List WireGuard interface plans".into(), description: "List validated desired WireGuard configurations. Private keys are represented only by SecretStore references; this operation does not apply a network change.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "upsert_plan".into(), title: "Create or update WireGuard interface plan".into(), description: "Persist a validated configuration plan with local interface CIDRs and a SecretStore key reference. Applying it requires the future explicit privileged WireGuard provider.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home","addresses":["10.7.0.1/24"],"listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-home.private-key","peers":[{"id":"laptop","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.7.0.2/32"],"endpoint":null}]}) },
             PluginOperation { id: "private_key_ready".into(), title: "Check WireGuard private key readiness".into(), description: "Check only whether the planned SecretStore key exists. It never returns, logs, or persists private-key material.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
+            PluginOperation { id: "apply_plan".into(), title: "Apply WireGuard interface plan".into(), description: "Create a new helper-owned WireGuard interface from a validated plan. Existing interfaces are never taken over.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
             PluginOperation { id: "remove_plan".into(), title: "Remove WireGuard interface plan".into(), description: "Remove one desired plan. This does not alter a live interface.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
         ]
     }
@@ -359,7 +466,7 @@ impl Plugin for WireGuardPlugin {
                 validate_plan(&plan)?;
                 Ok(format!("vpn:wireguard:{}", plan.name))
             }
-            "remove_plan" => {
+            "remove_plan" | "apply_plan" => {
                 let name = input
                     .get("name")
                     .and_then(|value| value.as_str())
@@ -414,6 +521,14 @@ impl Plugin for WireGuardPlugin {
                     .and_then(|value| value.as_str())
                     .ok_or_else(|| anyhow!("name is required"))?;
                 Ok(serde_json::json!({"ready": self.private_key_ready(name).await?}))
+            }
+            "apply_plan" => {
+                let name = input
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow!("name is required"))?;
+                self.apply_plan(name).await?;
+                Ok(serde_json::json!({"applied": name}))
             }
             _ => bail!("unknown WireGuard operation or invalid input"),
         }

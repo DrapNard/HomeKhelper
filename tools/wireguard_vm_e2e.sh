@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Exercise WireGuard plan persistence in the disposable VM. This test intentionally verifies
-# that planning alone creates neither a live interface nor an /etc/wireguard configuration.
+# Exercise WireGuard plan persistence and the daemon-to-helper apply path in the disposable VM.
 set -euo pipefail
 
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13-v4}"
@@ -19,6 +18,7 @@ readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/wireguard-e2e.conf"
 jar=''
 cleanup() {
+  /usr/sbin/ip link delete dev wg-e2e 2>/dev/null || true
   rm -f -- /var/lib/homekhelper/secrets/vpn.wireguard/vpn.wireguard.wg-e2e.private-key.secret
   rmdir /var/lib/homekhelper/secrets/vpn.wireguard 2>/dev/null || true
   if [ -n "$jar" ]; then
@@ -74,9 +74,12 @@ printf '%s' "$private_key" | runuser -u homekhelper -- /usr/bin/homectl secret p
   vpn.wireguard.wg-e2e.private-key --state-path /var/lib/homekhelper/homekhelper.db >/dev/null
 post 'vpn.wireguard/operations/private_key_ready' '{"name":"wg-e2e"}' \
   | grep --quiet '"ready":true'
+post 'vpn.wireguard/operations/apply_plan' '{"name":"wg-e2e"}' \
+  | grep --quiet '"applied":"wg-e2e"'
+/usr/bin/wg show wg-e2e >/dev/null
+/usr/sbin/ip -brief address show dev wg-e2e | grep --quiet '10.77.0.1/24'
 
 test ! -e /etc/wireguard/wg-e2e.conf
-! wg show interfaces | grep --fixed-strings --quiet 'wg-e2e'
 REMOTE
 
 printf '%s\n' 'WireGuard plan VM integration test passed.'
