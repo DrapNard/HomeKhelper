@@ -11,15 +11,17 @@ readonly root_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13-v4}"
 run_containers=false
 run_tailnet=false
+run_caddy=false
 
 usage() {
-  printf '%s\n' 'usage: tools/linux_vm_e2e.sh [--containers] [--tailnet]'
+  printf '%s\n' 'usage: tools/linux_vm_e2e.sh [--containers] [--tailnet] [--caddy]'
 }
 
 while (($#)); do
   case "$1" in
     --containers) run_containers=true ;;
     --tailnet) run_tailnet=true ;;
+    --caddy) run_caddy=true ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -36,7 +38,6 @@ run install_vm_e2e.sh
 run policy_vm_e2e.sh
 run shares_vm_e2e.sh
 run webdav_vm_e2e.sh
-run caddy_vm_e2e.sh
 run vpn_dns_vm_e2e.sh
 run wireguard_vm_e2e.sh
 run wireguard_apply_vm_e2e.sh
@@ -49,6 +50,9 @@ if "$run_containers"; then
 fi
 if "$run_tailnet"; then
   run tailnet_vm_e2e.sh
+fi
+if "$run_caddy"; then
+  run caddy_vm_e2e.sh
 fi
 
 printf '%s\n' 'Linux VM integration baseline passed.'
