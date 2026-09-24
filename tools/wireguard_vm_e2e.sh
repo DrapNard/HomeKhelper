@@ -19,6 +19,8 @@ readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/wireguard-e2e.conf"
 jar=''
 cleanup() {
+  rm -f -- /var/lib/homekhelper/secrets/vpn.wireguard/vpn.wireguard.wg-e2e.private-key.secret
+  rmdir /var/lib/homekhelper/secrets/vpn.wireguard 2>/dev/null || true
   if [ -n "$jar" ]; then
     rm -f -- "$jar"
   fi
@@ -67,6 +69,11 @@ post 'vpn.wireguard/operations/upsert_plan' \
 post 'vpn.wireguard/operations/list_plans' '{}' | grep --quiet 'vpn.wireguard.wg-e2e.private-key'
 post 'vpn.wireguard/operations/private_key_ready' '{"name":"wg-e2e"}' \
   | grep --quiet '"ready":false'
+private_key=$(wg genkey)
+printf '%s' "$private_key" | runuser -u homekhelper -- /usr/bin/homectl secret put vpn.wireguard \
+  vpn.wireguard.wg-e2e.private-key --state-path /var/lib/homekhelper/homekhelper.db >/dev/null
+post 'vpn.wireguard/operations/private_key_ready' '{"name":"wg-e2e"}' \
+  | grep --quiet '"ready":true'
 
 test ! -e /etc/wireguard/wg-e2e.conf
 ! wg show interfaces | grep --fixed-strings --quiet 'wg-e2e'
