@@ -15,6 +15,7 @@ set -euo pipefail
 readonly interface='wg-hkh-e2e'
 cleanup() {
   /usr/sbin/ip link delete dev "$interface" 2>/dev/null || true
+  sed -i "/^${interface}$/d" /var/lib/homekhelper/privileged-wireguard-interfaces 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -30,6 +31,12 @@ printf '%s' "$request" | /usr/bin/homekhelper-privileged apply
 # An existing interface is never taken over or reconfigured by HomeKhelper.
 if printf '%s' "$request" | /usr/bin/homekhelper-privileged apply; then
   echo 'WireGuard helper unexpectedly took over an existing interface' >&2
+  exit 1
+fi
+
+# The removal request cannot target an interface which this helper did not create.
+if printf '%s' '{"remove_wire_guard":{"names":["lo"]}}' | /usr/bin/homekhelper-privileged apply; then
+  echo 'WireGuard helper unexpectedly accepted removal of an external interface' >&2
   exit 1
 fi
 REMOTE

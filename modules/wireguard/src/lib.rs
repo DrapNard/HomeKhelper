@@ -77,6 +77,7 @@ pub struct WireGuardPlugin {
 #[async_trait]
 pub trait WireGuardApplier: Send + Sync {
     async fn apply(&self, interface: WireGuardInterfaceApply) -> Result<()>;
+    async fn remove(&self, name: String) -> Result<()>;
 }
 
 pub struct UnixSocketWireGuardApplier {
@@ -117,6 +118,34 @@ impl WireGuardApplier for UnixSocketWireGuardApplier {
             PrivilegedResponse::Applied => Ok(()),
             PrivilegedResponse::Rejected { message } => {
                 bail!("privileged WireGuard apply rejected: {message}")
+            }
+            _ => bail!("privileged WireGuard helper returned an unexpected response"),
+        }
+    }
+
+    async fn remove(&self, name: String) -> Result<()> {
+        let request =
+            serde_json::to_vec(&PrivilegedRequest::RemoveWireGuard { names: vec![name] })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("WireGuard removal request exceeds the privileged helper limit")
+        }
+        let mut stream = tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            tokio::net::UnixStream::connect(&self.socket),
+        )
+        .await
+        .map_err(|_| anyhow!("connect to privileged WireGuard helper timed out"))??;
+        stream.write_all(&request).await?;
+        stream.shutdown().await?;
+        let mut response = Vec::new();
+        stream
+            .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+            .read_to_end(&mut response)
+            .await?;
+        match serde_json::from_slice(&response)? {
+            PrivilegedResponse::Applied => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged WireGuard removal rejected: {message}")
             }
             _ => bail!("privileged WireGuard helper returned an unexpected response"),
         }
@@ -453,9 +482,10 @@ impl Plugin for WireGuardPlugin {
         vec![
             PluginOperation { id: "list_interfaces".into(), title: "List WireGuard interfaces".into(), description: "Read WireGuard interface and handshake state on demand without reading private keys or changing interfaces.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "list_plans".into(), title: "List WireGuard interface plans".into(), description: "List validated desired WireGuard configurations. Private keys are represented only by SecretStore references; this operation does not apply a network change.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.view".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "upsert_plan".into(), title: "Create or update WireGuard interface plan".into(), description: "Persist a validated configuration plan with local interface CIDRs and a SecretStore key reference. Applying it requires the future explicit privileged WireGuard provider.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home","addresses":["10.7.0.1/24"],"listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-home.private-key","peers":[{"id":"laptop","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.7.0.2/32"],"endpoint":null}]}) },
+            PluginOperation { id: "upsert_plan".into(), title: "Create or update WireGuard interface plan".into(), description: "Persist a validated configuration plan with local interface CIDRs and a SecretStore key reference. Apply it later through the explicit privileged provider.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home","addresses":["10.7.0.1/24"],"listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-home.private-key","peers":[{"id":"laptop","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.7.0.2/32"],"endpoint":null}]}) },
             PluginOperation { id: "private_key_ready".into(), title: "Check WireGuard private key readiness".into(), description: "Check only whether the planned SecretStore key exists. It never returns, logs, or persists private-key material.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
             PluginOperation { id: "apply_plan".into(), title: "Apply WireGuard interface plan".into(), description: "Create a new helper-owned WireGuard interface from a validated plan. Existing interfaces are never taken over.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
+            PluginOperation { id: "stop_interface".into(), title: "Stop WireGuard interface".into(), description: "Stop and remove a live interface only when it was created and recorded by the privileged HomeKhelper helper. The desired plan is retained.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
             PluginOperation { id: "remove_plan".into(), title: "Remove WireGuard interface plan".into(), description: "Remove one desired plan. This does not alter a live interface.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
         ]
     }
@@ -470,7 +500,7 @@ impl Plugin for WireGuardPlugin {
                 validate_plan(&plan)?;
                 Ok(format!("vpn:wireguard:{}", plan.name))
             }
-            "remove_plan" | "apply_plan" => {
+            "remove_plan" | "apply_plan" | "stop_interface" => {
                 let name = input
                     .get("name")
                     .and_then(|value| value.as_str())
@@ -534,6 +564,19 @@ impl Plugin for WireGuardPlugin {
                 self.apply_plan(name).await?;
                 Ok(serde_json::json!({"applied": name}))
             }
+            "stop_interface" => {
+                let name = input
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow!("name is required"))?;
+                interface_name(name)?;
+                self.applier
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("WireGuard runtime apply is not configured"))?
+                    .remove(name.to_owned())
+                    .await?;
+                Ok(serde_json::json!({"stopped": name}))
+            }
             _ => bail!("unknown WireGuard operation or invalid input"),
         }
     }
@@ -580,6 +623,25 @@ mod tests {
     }
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    #[derive(Default)]
+    struct TestApplier(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl WireGuardApplier for TestApplier {
+        async fn apply(&self, interface: WireGuardInterfaceApply) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("apply:{}", interface.name));
+            Ok(())
+        }
+
+        async fn remove(&self, name: String) -> Result<()> {
+            self.0.lock().unwrap().push(format!("remove:{name}"));
+            Ok(())
+        }
+    }
 
     fn plan() -> WireGuardInterfacePlan {
         WireGuardInterfacePlan {
@@ -690,5 +752,29 @@ mod tests {
                 .as_bool()
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn stopping_a_plan_uses_the_typed_helper_removal_without_deleting_the_plan() {
+        let secrets = Arc::new(TestSecrets::default());
+        let applier = Arc::new(TestApplier::default());
+        let plugin = WireGuardPlugin::with_secret_store_and_applier(secrets, applier.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert_plan", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+        plugin
+            .invoke("stop_interface", serde_json::json!({"name":"wg-home"}))
+            .await
+            .unwrap();
+        assert_eq!(applier.0.lock().unwrap().as_slice(), ["remove:wg-home"]);
+        assert_eq!(plugin.list_plans().unwrap().len(), 1);
     }
 }

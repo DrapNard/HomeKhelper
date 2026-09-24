@@ -8,6 +8,7 @@ use homekhelper_privileged::{
     request_from_reader,
 };
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::{
@@ -19,6 +20,11 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+
+/// Root-owned inventory of interfaces the helper itself created. It is intentionally separate
+/// from daemon state: losing daemon state must never turn an administrator interface into a
+/// deletable one.
+const WIREGUARD_OWNERSHIP_FILE: &str = "/var/lib/homekhelper/privileged-wireguard-interfaces";
 
 struct BoundedCapture {
     bytes: Vec<u8>,
@@ -121,10 +127,72 @@ fn run_wireguard_status(command: &mut Command, action: &str) -> Result<()> {
 }
 
 fn delete_wireguard_interface(name: &str) -> Result<()> {
+    let inspection = system_command("/usr/sbin/ip")
+        .args(["link", "show", "dev", name])
+        .output()
+        .context("inspect WireGuard interface before removal")?;
+    if !inspection.status.success()
+        && String::from_utf8_lossy(&inspection.stderr).contains("does not exist")
+    {
+        return Ok(());
+    }
     run_wireguard_status(
         system_command("/usr/sbin/ip").args(["link", "delete", "dev", name]),
         "rollback",
     )
+}
+
+fn owned_wireguard_interfaces() -> Result<BTreeSet<String>> {
+    match fs::read_to_string(WIREGUARD_OWNERSHIP_FILE) {
+        Ok(contents) => contents
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                if line.len() > 15
+                    || !line
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+                {
+                    bail!("helper-owned WireGuard interface inventory is invalid")
+                }
+                Ok(line.to_owned())
+            })
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error).context("read helper-owned WireGuard interface inventory"),
+    }
+}
+
+fn write_owned_wireguard_interfaces(names: &BTreeSet<String>) -> Result<()> {
+    let path = Path::new(WIREGUARD_OWNERSHIP_FILE);
+    fs::create_dir_all(path.parent().context("WireGuard inventory parent")?)?;
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .context("create helper-owned WireGuard interface inventory")?;
+    for name in names {
+        writeln!(file, "{name}")?;
+    }
+    file.sync_all()?;
+    fs::rename(&temporary, path).context("atomically update WireGuard interface inventory")?;
+    Ok(())
+}
+
+fn record_owned_wireguard_interface(name: &str) -> Result<()> {
+    let mut names = owned_wireguard_interfaces()?;
+    names.insert(name.to_owned());
+    write_owned_wireguard_interfaces(&names)
+}
+
+fn forget_owned_wireguard_interfaces(remove: &[String]) -> Result<()> {
+    let mut names = owned_wireguard_interfaces()?;
+    for name in remove {
+        names.remove(name);
+    }
+    write_owned_wireguard_interfaces(&names)
 }
 
 /// Create only a previously absent interface. A pre-existing interface could belong to an
@@ -283,12 +351,32 @@ impl SystemActions for LinuxActions {
             if let Err(error) = apply_new_wireguard_interface(interface) {
                 for name in created.iter().rev() {
                     let _ = delete_wireguard_interface(name);
+                    let _ = forget_owned_wireguard_interfaces(&[(*name).to_owned()]);
+                }
+                return Err(error);
+            }
+            if let Err(error) = record_owned_wireguard_interface(&interface.name) {
+                let _ = delete_wireguard_interface(&interface.name);
+                for name in created.iter().rev() {
+                    let _ = delete_wireguard_interface(name);
+                    let _ = forget_owned_wireguard_interfaces(&[(*name).to_owned()]);
                 }
                 return Err(error);
             }
             created.push(interface.name.as_str());
         }
         Ok(())
+    }
+
+    fn remove_wireguard(&self, names: &[String]) -> Result<()> {
+        let owned = owned_wireguard_interfaces()?;
+        if names.iter().any(|name| !owned.contains(name)) {
+            bail!("WireGuard interface is not owned by the privileged helper")
+        }
+        for name in names {
+            delete_wireguard_interface(name)?;
+        }
+        forget_owned_wireguard_interfaces(names)
     }
 
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {

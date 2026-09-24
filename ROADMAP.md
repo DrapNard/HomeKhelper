@@ -130,20 +130,23 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - Isolated Headscale/Tailscale VM coverage, including authenticated identity and spoof rejection.
 - `vpn.dns` private/split-DNS intent with strict resolver validation; no resolver or system-DNS
   mutation.
-- `vpn.wireguard` secret-free status, persistent validated plans and an explicit `apply_plan`
-  operation. The daemon resolves the opaque SecretStore reference only transiently, then sends a
-  typed request to the privileged helper; the helper creates only absent interfaces, configures
-  `wg` through stdin (no key file), assigns validated CIDRs/routes, and removes newly created
-  interfaces on failure. Existing interfaces and default routes are refused.
+- `vpn.wireguard` secret-free status, persistent validated plans and explicit `apply_plan` /
+  `stop_interface` operations. The helper maintains a root-only inventory of interfaces it
+  created, so stopping an interface cannot delete an administrator-managed device. The daemon
+  resolves the opaque SecretStore reference only transiently, then sends a typed request to the
+  privileged helper; the helper creates only absent interfaces, configures `wg` through stdin
+  (no key file), assigns validated CIDRs/routes, and removes newly created interfaces on failure.
+  Existing interfaces and default routes are refused. Debian integration coverage proves API
+  apply, typed stop and retained desired plans.
 - `vpn.openvpn` bounded, status-only management-socket provider.
 - `nodes.core`, `nodes.mesh`, `nodes.primary-secondary`: membership, revocation, signed endpoint
   advertisements and mode boundaries. Routing is a hint and never an authorization decision.
 
 ### Remaining
 
-- **Partial:** WireGuard typed apply, SecretStore key injection and isolated Debian VM coverage
-  are implemented. Updating/removing helper-owned live interfaces, peer enrollment and a
-  two-node tunnel test remain.
+- **Partial:** WireGuard typed apply/stop, SecretStore key injection and isolated Debian VM
+  coverage are implemented. Safe replacement updates, peer enrollment and a two-node tunnel
+  test remain.
 - **Planned:** OpenVPN server/client provisioning with typed config, secret storage and rollback.
 - **Planned:** providers deliberately applying `dns.core`/`vpn.dns` intent.
 - **Partial:** node data/policy model exists; mutual enrollment, transport config, policy

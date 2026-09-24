@@ -221,6 +221,12 @@ pub enum PrivilegedRequest {
     ApplyWireGuard {
         interfaces: Vec<WireGuardInterfaceApply>,
     },
+    /// Stop and delete only WireGuard interfaces previously recorded as helper-owned. This is
+    /// deliberately separate from plan deletion: a caller cannot use this protocol to remove
+    /// an administrator-managed interface.
+    RemoveWireGuard {
+        names: Vec<String>,
+    },
     /// Container management is opt-in and restricted to a portable container identifier.
     Container {
         #[serde(default)]
@@ -356,6 +362,7 @@ pub trait SystemActions {
     fn validate_caddy(&self, configuration: &Path) -> Result<()>;
     fn reload_caddy(&self) -> Result<()>;
     fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()>;
+    fn remove_wireguard(&self, names: &[String]) -> Result<()>;
     fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
@@ -409,6 +416,17 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::RemoveWireGuard { names } => match validate_wireguard_remove(names) {
+            Ok(()) => match actions.remove_wireguard(names) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
         PrivilegedRequest::Container {
             runtime,
             action,
@@ -1100,6 +1118,19 @@ fn validate_wireguard_apply(interfaces: &[WireGuardInterfaceApply]) -> Result<()
     Ok(())
 }
 
+fn validate_wireguard_remove(names: &[String]) -> Result<()> {
+    if names.is_empty() || names.len() > 16 {
+        bail!("WireGuard removal requires between one and sixteen interface names")
+    }
+    let mut unique = std::collections::BTreeSet::new();
+    for name in names {
+        if !valid_wireguard_name(name) || !unique.insert(name) {
+            bail!("invalid or duplicate WireGuard interface name")
+        }
+    }
+    Ok(())
+}
+
 fn valid_wireguard_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 15
@@ -1569,6 +1600,10 @@ mod tests {
             Ok(())
         }
 
+        fn remove_wireguard(&self, _: &[String]) -> Result<()> {
+            Ok(())
+        }
+
         fn manage_container(&self, _: ContainerCommand<'_>) -> Result<String> {
             bail!("container runtime is unavailable")
         }
@@ -1600,6 +1635,14 @@ mod tests {
         let mut invalid = wireguard_interface();
         invalid.peers[0].allowed_ips = vec!["0.0.0.0/0".into()];
         assert!(validate_wireguard_apply(&[invalid]).is_err());
+    }
+
+    #[test]
+    fn wireguard_removal_protocol_rejects_empty_duplicate_and_invalid_names() {
+        validate_wireguard_remove(&["wg-home".into()]).unwrap();
+        assert!(validate_wireguard_remove(&[]).is_err());
+        assert!(validate_wireguard_remove(&["wg-home".into(), "wg-home".into()]).is_err());
+        assert!(validate_wireguard_remove(&["../../eth0".into()]).is_err());
     }
 
     #[test]
@@ -2263,6 +2306,9 @@ mod tests {
             }
             fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
                 self.0.apply_wireguard(interfaces)
+            }
+            fn remove_wireguard(&self, names: &[String]) -> Result<()> {
+                self.0.remove_wireguard(names)
             }
             fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String> {
                 self.0.manage_container(command)

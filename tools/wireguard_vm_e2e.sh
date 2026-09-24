@@ -19,6 +19,7 @@ readonly override_file="$override_directory/wireguard-e2e.conf"
 jar=''
 cleanup() {
   /usr/sbin/ip link delete dev wg-e2e 2>/dev/null || true
+  sed -i '/^wg-e2e$/d' /var/lib/homekhelper/privileged-wireguard-interfaces 2>/dev/null || true
   rm -f -- /var/lib/homekhelper/secrets/vpn.wireguard/vpn.wireguard.wg-e2e.private-key.secret
   rmdir /var/lib/homekhelper/secrets/vpn.wireguard 2>/dev/null || true
   if [ -n "$jar" ]; then
@@ -78,6 +79,16 @@ post 'vpn.wireguard/operations/apply_plan' '{"name":"wg-e2e"}' \
   | grep --quiet '"applied":"wg-e2e"'
 /usr/bin/wg show wg-e2e >/dev/null
 /usr/sbin/ip -brief address show dev wg-e2e | grep --quiet '10.77.0.1/24'
+
+# A live interface can be stopped only through the typed helper path; the plan remains available
+# for a later explicit re-apply.
+post 'vpn.wireguard/operations/stop_interface' '{"name":"wg-e2e"}' \
+  | grep --quiet '"stopped":"wg-e2e"'
+if /usr/bin/wg show wg-e2e >/dev/null 2>&1; then
+  echo 'WireGuard interface remained after typed stop request' >&2
+  exit 1
+fi
+post 'vpn.wireguard/operations/list_plans' '{}' | grep --quiet '"name":"wg-e2e"'
 
 test ! -e /etc/wireguard/wg-e2e.conf
 REMOTE
