@@ -376,6 +376,43 @@ fn secret_store_root(state_path: &Path) -> PathBuf {
         .join("secrets")
 }
 
+/// A root-operated CLI must not accidentally create a vault that the unprivileged daemon cannot
+/// later read. This is especially easy to do during WireGuard setup: the plan stores only a
+/// reference, so the failure would otherwise surface much later as an apparently missing key.
+#[cfg(unix)]
+fn require_secret_store_owner(state_path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let current_uid = std::process::Command::new("id")
+        .arg("--user")
+        .output()
+        .context("determine the current Unix user for SecretStore access")?;
+    if !current_uid.status.success() || current_uid.stdout != b"0\n" {
+        return Ok(());
+    }
+    let owner = state_path
+        .metadata()
+        .or_else(|_| {
+            state_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .metadata()
+        })
+        .context("inspect daemon state ownership before writing a secret")?
+        .uid();
+    if owner != 0 {
+        anyhow::bail!(
+            "refusing to write a daemon-owned SecretStore as root; run homectl as UID {owner} so the daemon can read the secret"
+        )
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn require_secret_store_owner(_: &Path) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(unix)]
 fn require_root_recovery() -> Result<()> {
     let output = std::process::Command::new("id")
@@ -498,6 +535,7 @@ async fn main() -> Result<()> {
                     state_path,
                 },
         } => {
+            require_secret_store_owner(&state_path)?;
             let value = read_secret_stdin()?;
             let store = platform_default(secret_store_root(&state_path));
             store.put(&namespace, &key, &value).await?;
@@ -511,6 +549,7 @@ async fn main() -> Result<()> {
                     state_path,
                 },
         } => {
+            require_secret_store_owner(&state_path)?;
             let value = read_secret_stdin()?;
             let store = platform_default(secret_store_root(&state_path));
             store.rotate(&namespace, &key, &value).await?;
