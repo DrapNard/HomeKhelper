@@ -64,7 +64,7 @@ post() {
 plugins=$(curl --fail --silent --show-error --cookie "$jar" http://127.0.0.1:9080/api/v1/plugins)
 printf '%s' "$plugins" | grep --quiet 'vpn.wireguard'
 post 'vpn.wireguard/operations/upsert_plan' \
-  '{"name":"wg-e2e","listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-e2e.private-key","peers":[{"id":"client","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.77.0.2/32"],"endpoint":null}]}' \
+  '{"name":"wg-e2e","addresses":["10.77.0.1/24"],"listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-e2e.private-key","peers":[{"id":"client","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.77.0.2/32"],"endpoint":null}]}' \
   | grep --quiet 'wg-e2e'
 post 'vpn.wireguard/operations/list_plans' '{}' | grep --quiet 'vpn.wireguard.wg-e2e.private-key'
 post 'vpn.wireguard/operations/private_key_ready' '{"name":"wg-e2e"}' \

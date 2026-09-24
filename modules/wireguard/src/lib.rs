@@ -40,6 +40,11 @@ pub struct WireGuardInterface {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct WireGuardInterfacePlan {
     pub name: String,
+    /// CIDRs assigned to the local WireGuard interface. They are required because WireGuard's
+    /// cryptographic configuration alone does not assign an address or make the interface useful
+    /// as a VPN endpoint.
+    #[serde(default)]
+    pub addresses: Vec<String>,
     pub listen_port: u16,
     pub private_key_secret_key: String,
     pub peers: Vec<WireGuardPeerPlan>,
@@ -183,6 +188,16 @@ pub fn validate_plan(plan: &WireGuardInterfacePlan) -> Result<()> {
     interface_name(&plan.name)?;
     if plan.listen_port == 0 || !valid_secret_key_reference(&plan.private_key_secret_key) {
         bail!("WireGuard interface listen port or secret reference is invalid")
+    }
+    if plan.addresses.is_empty()
+        || plan.addresses.len() > 16
+        || plan.addresses.iter().any(|cidr| !valid_cidr(cidr))
+    {
+        bail!("WireGuard interface addresses are invalid")
+    }
+    let unique_addresses: BTreeSet<_> = plan.addresses.iter().collect();
+    if unique_addresses.len() != plan.addresses.len() {
+        bail!("WireGuard interface addresses must be unique")
     }
     if plan.peers.len() > MAX_PEERS_PER_INTERFACE {
         bail!("WireGuard interface has too many peers")
@@ -328,7 +343,7 @@ impl Plugin for WireGuardPlugin {
         vec![
             PluginOperation { id: "list_interfaces".into(), title: "List WireGuard interfaces".into(), description: "Read WireGuard interface and handshake state on demand without reading private keys or changing interfaces.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "list_plans".into(), title: "List WireGuard interface plans".into(), description: "List validated desired WireGuard configurations. Private keys are represented only by SecretStore references; this operation does not apply a network change.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.view".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "upsert_plan".into(), title: "Create or update WireGuard interface plan".into(), description: "Persist a validated configuration plan with a SecretStore key reference. Applying it requires the future explicit privileged WireGuard provider.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home","listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-home.private-key","peers":[{"id":"laptop","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.7.0.2/32"],"endpoint":null}]}) },
+            PluginOperation { id: "upsert_plan".into(), title: "Create or update WireGuard interface plan".into(), description: "Persist a validated configuration plan with local interface CIDRs and a SecretStore key reference. Applying it requires the future explicit privileged WireGuard provider.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home","addresses":["10.7.0.1/24"],"listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-home.private-key","peers":[{"id":"laptop","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.7.0.2/32"],"endpoint":null}]}) },
             PluginOperation { id: "private_key_ready".into(), title: "Check WireGuard private key readiness".into(), description: "Check only whether the planned SecretStore key exists. It never returns, logs, or persists private-key material.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
             PluginOperation { id: "remove_plan".into(), title: "Remove WireGuard interface plan".into(), description: "Remove one desired plan. This does not alter a live interface.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
         ]
@@ -450,6 +465,7 @@ mod tests {
     fn plan() -> WireGuardInterfacePlan {
         WireGuardInterfacePlan {
             name: "wg-home".into(),
+            addresses: vec!["10.7.0.1/24".into()],
             listen_port: 51820,
             private_key_secret_key: "vpn.wireguard.wg-home.private-key".into(),
             peers: vec![WireGuardPeerPlan {
@@ -479,6 +495,9 @@ mod tests {
         assert!(validate_plan(&invalid).is_err());
         let mut invalid = plan();
         invalid.peers[0].allowed_ips = vec!["10.7.0.2/99".into()];
+        assert!(validate_plan(&invalid).is_err());
+        let mut invalid = plan();
+        invalid.addresses = vec!["10.7.0.1/24".into(), "10.7.0.1/24".into()];
         assert!(validate_plan(&invalid).is_err());
         let mut invalid = plan();
         invalid.peers.push(invalid.peers[0].clone());
