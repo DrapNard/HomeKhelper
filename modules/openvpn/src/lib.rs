@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -16,6 +16,56 @@ use tokio::{
 
 const MANAGEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MANAGEMENT_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Desired OpenVPN endpoint. Secret material is always an opaque SecretStore reference; this
+/// model is intentionally useful before a privileged provider is enabled.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OpenVpnServerPlan {
+    pub id: String,
+    pub bind_address: String,
+    pub port: u16,
+    pub network: String,
+    pub ca_secret_key: String,
+    pub certificate_secret_key: String,
+    pub private_key_secret_key: String,
+}
+
+pub fn validate_server_plan(plan: &OpenVpnServerPlan) -> Result<()> {
+    if plan.id.is_empty()
+        || plan.id.len() > 63
+        || !plan
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        bail!("OpenVPN server identifier is invalid")
+    }
+    if plan.port == 0 || plan.bind_address.parse::<std::net::IpAddr>().is_err() {
+        bail!("OpenVPN bind address or port is invalid")
+    }
+    let network = plan
+        .network
+        .parse::<ipnet::IpNet>()
+        .map_err(|_| anyhow!("OpenVPN network is invalid"))?;
+    if network.prefix_len() > 30 || !network.addr().is_ipv4() {
+        bail!("OpenVPN server network must be an IPv4 network no smaller than /30")
+    }
+    for key in [
+        &plan.ca_secret_key,
+        &plan.certificate_secret_key,
+        &plan.private_key_secret_key,
+    ] {
+        if key.is_empty()
+            || key.len() > 128
+            || !key.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-' || byte == b'_'
+            })
+        {
+            bail!("OpenVPN secret reference is invalid")
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct OpenVpnClient {
@@ -177,5 +227,22 @@ mod tests {
     fn management_socket_must_be_absolute() {
         assert!(super::OpenVpnPlugin::new("run/openvpn.sock").is_err());
         assert!(super::OpenVpnPlugin::new("/run/openvpn.sock").is_ok());
+    }
+
+    #[test]
+    fn server_plans_reject_unsafe_networks_and_secret_references() {
+        let plan = super::OpenVpnServerPlan {
+            id: "home".into(),
+            bind_address: "127.0.0.1".into(),
+            port: 1194,
+            network: "10.8.0.0/24".into(),
+            ca_secret_key: "ca".into(),
+            certificate_secret_key: "certificate".into(),
+            private_key_secret_key: "private-key".into(),
+        };
+        super::validate_server_plan(&plan).unwrap();
+        let mut invalid = plan;
+        invalid.private_key_secret_key = "../key".into();
+        assert!(super::validate_server_plan(&invalid).is_err());
     }
 }
