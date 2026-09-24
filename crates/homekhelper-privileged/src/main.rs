@@ -4,7 +4,8 @@ use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, ContainerVolume,
     ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
     PrivilegedResponse, ShareDefinition, ShareProvider, StorageFilesystemFormat,
-    StorageFormatCommand, SystemActions, handle_request, plan, request_from_reader,
+    StorageFormatCommand, SystemActions, WireGuardInterfaceApply, handle_request, plan,
+    request_from_reader,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -93,6 +94,116 @@ fn system_command(program: &str) -> Command {
     command
 }
 
+fn wireguard_config(interface: &WireGuardInterfaceApply) -> String {
+    let mut config = format!(
+        "[Interface]\nPrivateKey = {}\nListenPort = {}\n",
+        interface.private_key, interface.listen_port
+    );
+    for peer in &interface.peers {
+        config.push_str("\n[Peer]\n");
+        config.push_str(&format!("PublicKey = {}\n", peer.public_key));
+        config.push_str(&format!("AllowedIPs = {}\n", peer.allowed_ips.join(", ")));
+        if let Some(endpoint) = &peer.endpoint {
+            config.push_str(&format!("Endpoint = {endpoint}\n"));
+        }
+    }
+    config
+}
+
+fn run_wireguard_status(command: &mut Command, action: &str) -> Result<()> {
+    let status = command
+        .status()
+        .with_context(|| format!("run WireGuard {action}"))?;
+    if !status.success() {
+        bail!("WireGuard {action} failed")
+    }
+    Ok(())
+}
+
+fn delete_wireguard_interface(name: &str) -> Result<()> {
+    run_wireguard_status(
+        system_command("/usr/sbin/ip").args(["link", "delete", "dev", name]),
+        "rollback",
+    )
+}
+
+/// Create only a previously absent interface. A pre-existing interface could belong to an
+/// administrator or another provider, and mutating it would make a failed apply impossible to
+/// restore safely without retaining its private key.
+fn apply_new_wireguard_interface(interface: &WireGuardInterfaceApply) -> Result<()> {
+    let inspection = system_command("/usr/sbin/ip")
+        .args(["link", "show", "dev", &interface.name])
+        .output()
+        .context("inspect WireGuard interface ownership")?;
+    if inspection.status.success() {
+        bail!("WireGuard interface already exists and is not helper-owned")
+    }
+    if !String::from_utf8_lossy(&inspection.stderr).contains("does not exist") {
+        bail!("could not determine whether WireGuard interface exists")
+    }
+    run_wireguard_status(
+        system_command("/usr/sbin/ip").args([
+            "link",
+            "add",
+            "dev",
+            &interface.name,
+            "type",
+            "wireguard",
+        ]),
+        "interface creation",
+    )?;
+    let result = (|| {
+        let mut command = system_command("/usr/bin/wg");
+        command.args(["setconf", &interface.name, "/dev/stdin"]);
+        command.stdin(Stdio::piped());
+        let mut child = command.spawn().context("start WireGuard configuration")?;
+        child
+            .stdin
+            .take()
+            .context("open WireGuard configuration input")?
+            .write_all(wireguard_config(interface).as_bytes())
+            .context("write WireGuard configuration")?;
+        if !child.wait()?.success() {
+            bail!("WireGuard configuration failed")
+        }
+        for address in &interface.addresses {
+            run_wireguard_status(
+                system_command("/usr/sbin/ip").args([
+                    "address",
+                    "add",
+                    address,
+                    "dev",
+                    &interface.name,
+                ]),
+                "address configuration",
+            )?;
+        }
+        run_wireguard_status(
+            system_command("/usr/sbin/ip").args(["link", "set", "up", "dev", &interface.name]),
+            "interface activation",
+        )?;
+        for peer in &interface.peers {
+            for route in &peer.allowed_ips {
+                run_wireguard_status(
+                    system_command("/usr/sbin/ip").args([
+                        "route",
+                        "add",
+                        route,
+                        "dev",
+                        &interface.name,
+                    ]),
+                    "route configuration",
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = delete_wireguard_interface(&interface.name);
+    }
+    result
+}
+
 impl SystemActions for LinuxActions {
     fn validate_samba(&self, configuration: &Path) -> Result<()> {
         let status = system_command("testparm")
@@ -166,10 +277,18 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
-    fn apply_wireguard(&self, _: &[homekhelper_privileged::WireGuardInterfaceApply]) -> Result<()> {
-        // The typed helper boundary exists before the Linux runtime implementation so no caller
-        // can fall back to arbitrary `wg` or `ip` execution while that implementation is built.
-        bail!("WireGuard runtime apply is not implemented")
+    fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
+        let mut created: Vec<&str> = Vec::new();
+        for interface in interfaces {
+            if let Err(error) = apply_new_wireguard_interface(interface) {
+                for name in created.iter().rev() {
+                    let _ = delete_wireguard_interface(name);
+                }
+                return Err(error);
+            }
+            created.push(interface.name.as_str());
+        }
+        Ok(())
     }
 
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
