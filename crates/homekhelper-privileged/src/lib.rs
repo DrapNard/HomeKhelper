@@ -1088,6 +1088,13 @@ fn validate_wireguard_apply(interfaces: &[WireGuardInterfaceApply]) -> Result<()
             if unique_allowed_ips.len() != peer.allowed_ips.len() {
                 bail!("WireGuard peer allowed IPs must be unique")
             }
+            if peer
+                .allowed_ips
+                .iter()
+                .any(|cidr| matches!(cidr.as_str(), "0.0.0.0/0" | "::/0"))
+            {
+                bail!("WireGuard default routes require a dedicated future gateway provider")
+            }
         }
     }
     Ok(())
@@ -1589,6 +1596,9 @@ mod tests {
 
         let mut invalid = interface;
         invalid.addresses = vec!["10.7.0.1/99".into()];
+        assert!(validate_wireguard_apply(&[invalid]).is_err());
+        let mut invalid = wireguard_interface();
+        invalid.peers[0].allowed_ips = vec!["0.0.0.0/0".into()];
         assert!(validate_wireguard_apply(&[invalid]).is_err());
     }
 

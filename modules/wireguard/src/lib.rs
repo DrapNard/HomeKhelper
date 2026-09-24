@@ -320,6 +320,10 @@ pub fn validate_plan(plan: &WireGuardInterfacePlan) -> Result<()> {
         if peer.allowed_ips.is_empty()
             || peer.allowed_ips.len() > 64
             || peer.allowed_ips.iter().any(|cidr| !valid_cidr(cidr))
+            || peer
+                .allowed_ips
+                .iter()
+                .any(|cidr| matches!(cidr.as_str(), "0.0.0.0/0" | "::/0"))
         {
             bail!("WireGuard peer allowed IPs are invalid")
         }
@@ -610,6 +614,9 @@ mod tests {
         assert!(validate_plan(&invalid).is_err());
         let mut invalid = plan();
         invalid.peers[0].allowed_ips = vec!["10.7.0.2/99".into()];
+        assert!(validate_plan(&invalid).is_err());
+        let mut invalid = plan();
+        invalid.peers[0].allowed_ips = vec!["0.0.0.0/0".into()];
         assert!(validate_plan(&invalid).is_err());
         let mut invalid = plan();
         invalid.addresses = vec!["10.7.0.1/24".into(), "10.7.0.1/24".into()];
