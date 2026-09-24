@@ -19,6 +19,7 @@ readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/caddy-e2e.conf"
 readonly caddyfile='/etc/caddy/Caddyfile'
 readonly caddy_import='import /etc/caddy/Caddyfile.d/homekhelper.caddy'
+installed_caddy=false
 backup=$(mktemp)
 cp --preserve=mode,ownership,timestamps "$caddyfile" "$backup" 2>/dev/null || true
 
@@ -34,11 +35,17 @@ cleanup() {
   systemctl daemon-reload
   systemctl restart caddy 2>/dev/null || true
   systemctl restart homekhelperd.service || true
+  if [ "$installed_caddy" = true ]; then
+    apt-get purge --yes --quiet caddy libnss3-tools || true
+  fi
 }
 trap cleanup EXIT
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --quiet
+if ! dpkg-query --show --showformat='${db:Status-Status}' caddy 2>/dev/null | grep --quiet '^installed$'; then
+  installed_caddy=true
+fi
 apt-get install --yes --quiet caddy
 install --directory --mode 0755 /etc/caddy/Caddyfile.d "$override_directory"
 printf '# HomeKhelper managed include\n' > /etc/caddy/Caddyfile.d/homekhelper.caddy
