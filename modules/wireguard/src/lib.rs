@@ -4,13 +4,14 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
 };
+use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     path::Path,
-    sync::RwLock,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::process::Command;
@@ -58,9 +59,18 @@ pub struct WireGuardPeerPlan {
 #[derive(Default)]
 pub struct WireGuardPlugin {
     state: RwLock<Option<StateStore>>,
+    /// Available only to this trusted provider. It is intentionally not part of PluginContext,
+    /// so native/WASM/community plugins cannot acquire ambient secret access.
+    secrets: Option<Arc<dyn SecretStore>>,
 }
 
 impl WireGuardPlugin {
+    pub fn with_secret_store(secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            state: RwLock::default(),
+            secrets: Some(secrets),
+        }
+    }
     pub fn is_available() -> bool {
         Path::new(WG_BINARY).is_file()
     }
@@ -82,6 +92,22 @@ impl WireGuardPlugin {
             .collect::<Result<_>>()?;
         plans.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(plans)
+    }
+
+    async fn private_key_ready(&self, name: &str) -> Result<bool> {
+        interface_name(name)?;
+        let plan: WireGuardInterfacePlan = self
+            .store()?
+            .get(CONFIG_NAMESPACE, name)?
+            .ok_or_else(|| anyhow!("WireGuard interface plan does not exist"))
+            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
+        let secrets = self.secrets.as_ref().ok_or_else(|| anyhow!(
+            "WireGuard secret access is unavailable; configure the trusted provider at daemon startup"
+        ))?;
+        Ok(secrets
+            .get("vpn.wireguard", &plan.private_key_secret_key)
+            .await?
+            .is_some())
     }
 }
 
@@ -303,6 +329,7 @@ impl Plugin for WireGuardPlugin {
             PluginOperation { id: "list_interfaces".into(), title: "List WireGuard interfaces".into(), description: "Read WireGuard interface and handshake state on demand without reading private keys or changing interfaces.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "list_plans".into(), title: "List WireGuard interface plans".into(), description: "List validated desired WireGuard configurations. Private keys are represented only by SecretStore references; this operation does not apply a network change.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "upsert_plan".into(), title: "Create or update WireGuard interface plan".into(), description: "Persist a validated configuration plan with a SecretStore key reference. Applying it requires the future explicit privileged WireGuard provider.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home","listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-home.private-key","peers":[{"id":"laptop","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.7.0.2/32"],"endpoint":null}]}) },
+            PluginOperation { id: "private_key_ready".into(), title: "Check WireGuard private key readiness".into(), description: "Check only whether the planned SecretStore key exists. It never returns, logs, or persists private-key material.".into(), kind: OperationKind::Query, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
             PluginOperation { id: "remove_plan".into(), title: "Remove WireGuard interface plan".into(), description: "Remove one desired plan. This does not alter a live interface.".into(), kind: OperationKind::Command, capability: "vpn.wireguard.manage".into(), input_example: serde_json::json!({"name":"wg-home"}) },
         ]
     }
@@ -318,6 +345,14 @@ impl Plugin for WireGuardPlugin {
                 Ok(format!("vpn:wireguard:{}", plan.name))
             }
             "remove_plan" => {
+                let name = input
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow!("name is required"))?;
+                interface_name(name)?;
+                Ok(format!("vpn:wireguard:{name}"))
+            }
+            "private_key_ready" => {
                 let name = input
                     .get("name")
                     .and_then(|value| value.as_str())
@@ -358,6 +393,13 @@ impl Plugin for WireGuardPlugin {
                 self.store()?.delete(CONFIG_NAMESPACE, name)?;
                 Ok(serde_json::json!({"removed": name}))
             }
+            "private_key_ready" => {
+                let name = input
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow!("name is required"))?;
+                Ok(serde_json::json!({"ready": self.private_key_ready(name).await?}))
+            }
             _ => bail!("unknown WireGuard operation or invalid input"),
         }
     }
@@ -366,7 +408,42 @@ impl Plugin for WireGuardPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use homekhelper_events::EventBus;
+    use homekhelper_secrets::SecretBackendKind;
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    #[derive(Default)]
+    struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>);
+
+    #[async_trait]
+    impl SecretStore for TestSecrets {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::EncryptedVault
+        }
+        async fn put(&self, namespace: &str, key: &str, value: &[u8]) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert((namespace.into(), key.into()), value.into());
+            Ok(())
+        }
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(namespace.into(), key.into()))
+                .cloned())
+        }
+        async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(namespace.into(), key.into()));
+            Ok(())
+        }
+    }
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
@@ -430,6 +507,47 @@ mod tests {
         assert_eq!(
             plans[0]["private_key_secret_key"],
             "vpn.wireguard.wg-home.private-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn key_readiness_exposes_only_presence_not_private_material() {
+        let secrets = Arc::new(TestSecrets::default());
+        let plugin = WireGuardPlugin::with_secret_store(secrets.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert_plan", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            !plugin
+                .invoke("private_key_ready", serde_json::json!({"name":"wg-home"}))
+                .await
+                .unwrap()["ready"]
+                .as_bool()
+                .unwrap()
+        );
+        secrets
+            .put(
+                "vpn.wireguard",
+                "vpn.wireguard.wg-home.private-key",
+                b"private-key",
+            )
+            .await
+            .unwrap();
+        assert!(
+            plugin
+                .invoke("private_key_ready", serde_json::json!({"name":"wg-home"}))
+                .await
+                .unwrap()["ready"]
+                .as_bool()
+                .unwrap()
         );
     }
 }

@@ -616,8 +616,15 @@ async fn main() -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     if config.wireguard_runtime && WireGuardPlugin::is_available() {
+        let secrets_root = config
+            .state_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("secrets");
         core.plugins
-            .register(Arc::new(WireGuardPlugin::default()))
+            .register(Arc::new(WireGuardPlugin::with_secret_store(Arc::from(
+                platform_default(secrets_root),
+            ))))
             .await?;
     }
     if let Some(socket) = config.openvpn_management_socket.as_ref() {
