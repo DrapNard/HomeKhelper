@@ -130,16 +130,20 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - Isolated Headscale/Tailscale VM coverage, including authenticated identity and spoof rejection.
 - `vpn.dns` private/split-DNS intent with strict resolver validation; no resolver or system-DNS
   mutation.
-- `vpn.wireguard` secret-free status plus persistent validated plans. Plans have opaque
-  SecretStore references and create neither interfaces nor system configuration.
+- `vpn.wireguard` secret-free status, persistent validated plans and an explicit `apply_plan`
+  operation. The daemon resolves the opaque SecretStore reference only transiently, then sends a
+  typed request to the privileged helper; the helper creates only absent interfaces, configures
+  `wg` through stdin (no key file), assigns validated CIDRs/routes, and removes newly created
+  interfaces on failure. Existing interfaces and default routes are refused.
 - `vpn.openvpn` bounded, status-only management-socket provider.
 - `nodes.core`, `nodes.mesh`, `nodes.primary-secondary`: membership, revocation, signed endpoint
   advertisements and mode boundaries. Routing is a hint and never an authorization decision.
 
 ### Remaining
 
-- **Planned:** WireGuard typed apply/rollback, SecretStore key injection, peer enrollment and
-  live tunnel tests.
+- **Partial:** WireGuard typed apply, SecretStore key injection and isolated Debian VM coverage
+  are implemented. Updating/removing helper-owned live interfaces, peer enrollment and a
+  two-node tunnel test remain.
 - **Planned:** OpenVPN server/client provisioning with typed config, secret storage and rollback.
 - **Planned:** providers deliberately applying `dns.core`/`vpn.dns` intent.
 - **Partial:** node data/policy model exists; mutual enrollment, transport config, policy
