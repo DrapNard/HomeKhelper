@@ -111,7 +111,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - Root helper safely renders, validates, backs up, reloads and rolls back SMB/NFS; WebDAV is an
   optional sidecar.
 - Caddy adapter consumes provider-neutral publications via typed helper calls, validates/reloads/
-  rolls back a dedicated include and never changes firewall, NAT or DNS.
+  rolls back a dedicated include and never changes firewall, NAT or DNS. Its dedicated Debian VM
+  test provisions Caddy, verifies the explicit import and exercises recovery from unreadable
+  include permissions.
 - Local versioned backup and one-way sync foundations confined to managed roots.
 
 ### Remaining

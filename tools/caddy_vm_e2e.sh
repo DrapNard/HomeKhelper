@@ -15,17 +15,57 @@ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     "HOMEKHELPER_VM_ADMIN_PASSWORD=$(printf '%q' "$administrator_password") bash -s" <<'REMOTE'
 set -euo pipefail
 
-test -x /usr/bin/caddy
-test -S /run/homekhelper/privileged.sock
-systemctl is-active --quiet homekhelperd
-systemctl is-active --quiet caddy
-grep -Fqx 'import /etc/caddy/Caddyfile.d/homekhelper.caddy' /etc/caddy/Caddyfile
+readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
+readonly override_file="$override_directory/caddy-e2e.conf"
+readonly caddyfile='/etc/caddy/Caddyfile'
+readonly caddy_import='import /etc/caddy/Caddyfile.d/homekhelper.caddy'
+backup=$(mktemp)
+cp --preserve=mode,ownership,timestamps "$caddyfile" "$backup" 2>/dev/null || true
 
 jar=$(mktemp)
 cleanup() {
   rm -f -- "$jar"
+  rm -f -- "$override_file"
+  rmdir "$override_directory" 2>/dev/null || true
+  if [ -s "$backup" ]; then
+    cp --preserve=mode,ownership,timestamps "$backup" "$caddyfile"
+  fi
+  rm -f -- "$backup" /etc/caddy/Caddyfile.d/homekhelper.caddy
+  systemctl daemon-reload
+  systemctl restart caddy 2>/dev/null || true
+  systemctl restart homekhelperd.service || true
 }
 trap cleanup EXIT
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update --quiet
+apt-get install --yes --quiet caddy
+install --directory --mode 0755 /etc/caddy/Caddyfile.d "$override_directory"
+printf '# HomeKhelper managed include\n' > /etc/caddy/Caddyfile.d/homekhelper.caddy
+chmod 0644 /etc/caddy/Caddyfile.d/homekhelper.caddy
+if ! grep -Fqx "$caddy_import" "$caddyfile"; then
+  printf '\n%s\n' "$caddy_import" >> "$caddyfile"
+fi
+/usr/bin/caddy validate --config "$caddyfile" --adapter caddyfile
+systemctl restart caddy
+install --directory --mode 0755 "$override_directory"
+printf '[Service]\nEnvironment=HOMEKHELPER_CADDY_RUNTIME=true\n' > "$override_file"
+systemctl daemon-reload
+systemctl restart homekhelperd.service
+for attempt in 1 2 3 4 5; do
+  curl --silent --fail http://127.0.0.1:9080/api/v1/health >/dev/null && break
+  if [ "$attempt" = 5 ]; then
+    echo 'HomeKhelper did not become ready after enabling Caddy' >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+test -x /usr/bin/caddy
+test -S /run/homekhelper/privileged.sock
+systemctl is-active --quiet homekhelperd
+systemctl is-active --quiet caddy
+grep -Fqx "$caddy_import" "$caddyfile"
 login=$(curl --fail --silent --show-error --cookie-jar "$jar" \
   --header 'content-type: application/json' \
   --data "{\"username\":\"integration-admin\",\"password\":\"${HOMEKHELPER_VM_ADMIN_PASSWORD}\"}" \
