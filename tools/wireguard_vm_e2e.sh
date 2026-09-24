@@ -65,6 +65,8 @@ post 'vpn.wireguard/operations/upsert_plan' \
   '{"name":"wg-e2e","listen_port":51820,"private_key_secret_key":"vpn.wireguard.wg-e2e.private-key","peers":[{"id":"client","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.77.0.2/32"],"endpoint":null}]}' \
   | grep --quiet 'wg-e2e'
 post 'vpn.wireguard/operations/list_plans' '{}' | grep --quiet 'vpn.wireguard.wg-e2e.private-key'
+post 'vpn.wireguard/operations/private_key_ready' '{"name":"wg-e2e"}' \
+  | grep --quiet '"ready":false'
 
 test ! -e /etc/wireguard/wg-e2e.conf
 ! wg show interfaces | grep --fixed-strings --quiet 'wg-e2e'
