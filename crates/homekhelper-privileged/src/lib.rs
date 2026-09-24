@@ -174,6 +174,37 @@ pub struct CaddyPublication {
     pub external_tls: bool,
 }
 
+/// One transient, helper-only WireGuard interface configuration. Private key material is never
+/// persisted by this protocol and its Debug implementation is deliberately redacted.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WireGuardInterfaceApply {
+    pub name: String,
+    pub addresses: Vec<String>,
+    pub listen_port: u16,
+    pub private_key: String,
+    pub peers: Vec<WireGuardPeerApply>,
+}
+
+impl std::fmt::Debug for WireGuardInterfaceApply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WireGuardInterfaceApply")
+            .field("name", &self.name)
+            .field("addresses", &self.addresses)
+            .field("listen_port", &self.listen_port)
+            .field("private_key", &"[REDACTED]")
+            .field("peers", &self.peers)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WireGuardPeerApply {
+    pub public_key: String,
+    pub allowed_ips: Vec<String>,
+    pub endpoint: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedRequest {
@@ -184,6 +215,11 @@ pub enum PrivilegedRequest {
     /// explicitly configured by its administrator to import that include.
     ApplyCaddy {
         publications: Vec<CaddyPublication>,
+    },
+    /// Apply a complete, validated WireGuard runtime configuration. It is intentionally typed:
+    /// callers cannot provide `wg`, `ip`, systemd, or shell arguments.
+    ApplyWireGuard {
+        interfaces: Vec<WireGuardInterfaceApply>,
     },
     /// Container management is opt-in and restricted to a portable container identifier.
     Container {
@@ -319,6 +355,7 @@ pub trait SystemActions {
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
     fn validate_caddy(&self, configuration: &Path) -> Result<()>;
     fn reload_caddy(&self) -> Result<()>;
+    fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()>;
     fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
@@ -354,6 +391,19 @@ pub fn handle_request(
         PrivilegedRequest::ApplyCaddy { publications } => {
             match apply_caddy(publications, paths, actions) {
                 Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ApplyWireGuard { interfaces } => {
+            match validate_wireguard_apply(interfaces) {
+                Ok(()) => match actions.apply_wireguard(interfaces) {
+                    Ok(()) => PrivilegedResponse::Applied,
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
                 },
@@ -995,6 +1045,81 @@ fn validate_caddy_publication(publication: &CaddyPublication) -> Result<()> {
     Ok(())
 }
 
+fn validate_wireguard_apply(interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
+    if interfaces.is_empty() || interfaces.len() > 32 {
+        bail!("WireGuard interface count is invalid")
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for interface in interfaces {
+        if !valid_wireguard_name(&interface.name)
+            || interface.listen_port == 0
+            || !valid_wireguard_key(&interface.private_key)
+            || interface.addresses.is_empty()
+            || interface.addresses.len() > 16
+            || interface
+                .addresses
+                .iter()
+                .any(|address| !ip_or_cidr(address))
+            || interface.peers.len() > 512
+            || !names.insert(&interface.name)
+        {
+            bail!("WireGuard interface configuration is invalid")
+        }
+        let unique_addresses: std::collections::BTreeSet<_> = interface.addresses.iter().collect();
+        if unique_addresses.len() != interface.addresses.len() {
+            bail!("WireGuard interface addresses must be unique")
+        }
+        let mut peer_keys = std::collections::BTreeSet::new();
+        for peer in &interface.peers {
+            if !valid_wireguard_key(&peer.public_key)
+                || peer.allowed_ips.is_empty()
+                || peer.allowed_ips.len() > 64
+                || peer.allowed_ips.iter().any(|cidr| !ip_or_cidr(cidr))
+                || !peer_keys.insert(&peer.public_key)
+                || peer
+                    .endpoint
+                    .as_deref()
+                    .is_some_and(|endpoint| !valid_wireguard_endpoint(endpoint))
+            {
+                bail!("WireGuard peer configuration is invalid")
+            }
+            let unique_allowed_ips: std::collections::BTreeSet<_> =
+                peer.allowed_ips.iter().collect();
+            if unique_allowed_ips.len() != peer.allowed_ips.len() {
+                bail!("WireGuard peer allowed IPs must be unique")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_wireguard_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 15
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_wireguard_key(value: &str) -> bool {
+    value.len() == 44
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
+fn valid_wireguard_endpoint(value: &str) -> bool {
+    let Some((host, port)) = value.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+        })
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
 fn render_caddy(publications: &[CaddyPublication]) -> String {
     let mut output = String::from("# Managed by HomeKhelper. Do not edit.\n");
     for publication in publications {
@@ -1362,6 +1487,20 @@ mod tests {
         }
     }
 
+    fn wireguard_interface() -> WireGuardInterfaceApply {
+        WireGuardInterfaceApply {
+            name: "wg-home".into(),
+            addresses: vec!["10.7.0.1/24".into()],
+            listen_port: 51820,
+            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            peers: vec![WireGuardPeerApply {
+                public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+                allowed_ips: vec!["10.7.0.2/32".into()],
+                endpoint: Some("peer.example.test:51820".into()),
+            }],
+        }
+    }
+
     struct TestActions {
         samba_reloads: Cell<u8>,
         nfs_reloads: Cell<u8>,
@@ -1419,6 +1558,10 @@ mod tests {
             Ok(())
         }
 
+        fn apply_wireguard(&self, _: &[WireGuardInterfaceApply]) -> Result<()> {
+            Ok(())
+        }
+
         fn manage_container(&self, _: ContainerCommand<'_>) -> Result<String> {
             bail!("container runtime is unavailable")
         }
@@ -1434,6 +1577,19 @@ mod tests {
         fn format_storage(&self, _: &StorageFormatCommand) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn wireguard_apply_protocol_validates_and_redacts_private_keys() {
+        let interface = wireguard_interface();
+        validate_wireguard_apply(std::slice::from_ref(&interface)).unwrap();
+        let debug = format!("{interface:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+
+        let mut invalid = interface;
+        invalid.addresses = vec!["10.7.0.1/99".into()];
+        assert!(validate_wireguard_apply(&[invalid]).is_err());
     }
 
     #[test]
@@ -2094,6 +2250,9 @@ mod tests {
             }
             fn reload_caddy(&self) -> Result<()> {
                 self.0.reload_caddy()
+            }
+            fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
+                self.0.apply_wireguard(interfaces)
             }
             fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String> {
                 self.0.manage_container(command)

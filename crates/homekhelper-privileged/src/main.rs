@@ -166,6 +166,12 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
+    fn apply_wireguard(&self, _: &[homekhelper_privileged::WireGuardInterfaceApply]) -> Result<()> {
+        // The typed helper boundary exists before the Linux runtime implementation so no caller
+        // can fall back to arbitrary `wg` or `ip` execution while that implementation is built.
+        bail!("WireGuard runtime apply is not implemented")
+    }
+
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
         let ContainerCommand {
             runtime,
