@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, ContainerVolume,
     ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
-    OpenVpnServerApply, PrivilegedResponse, ShareDefinition, ShareProvider,
+    OpenVpnClientApply, OpenVpnServerApply, PrivilegedResponse, ShareDefinition, ShareProvider,
     StorageFilesystemFormat, StorageFormatCommand, SystemActions, WireGuardInterfaceApply,
     handle_request, plan, request_from_reader,
 };
@@ -298,10 +298,18 @@ fn openvpn_server_config(server: &OpenVpnServerApply, directory: &Path) -> Strin
 /// Store transient root-only OpenVPN inputs, validate the staged configuration, then hand it to
 /// an administrator-provisioned template unit.  The old directory is retained until the new
 /// service is up and is restored if either validation or restart fails.
-fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<()> {
-    let live = runtime.join(&server.id);
-    let staged = runtime.join(format!(".{}-{}.new", server.id, std::process::id()));
-    let backup = runtime.join(format!(".{}-{}.old", server.id, std::process::id()));
+fn apply_openvpn_runtime(
+    id: &str,
+    config: String,
+    ca_certificate: &str,
+    certificate: &str,
+    private_key: &str,
+    runtime: &Path,
+    unit: &str,
+) -> Result<()> {
+    let live = runtime.join(id);
+    let staged = runtime.join(format!(".{id}-{}.new", std::process::id()));
+    let backup = runtime.join(format!(".{id}-{}.old", std::process::id()));
     fs::create_dir_all(runtime).context("create OpenVPN runtime directory")?;
     if staged.exists() || backup.exists() {
         bail!("OpenVPN staging path already exists")
@@ -319,13 +327,10 @@ fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<(
         Ok(())
     };
     let result = (|| {
-        write("ca.crt", server.ca_certificate.as_bytes())?;
-        write("server.crt", server.certificate.as_bytes())?;
-        write("server.key", server.private_key.as_bytes())?;
-        write(
-            "server.conf",
-            openvpn_server_config(server, runtime).as_bytes(),
-        )?;
+        write("ca.crt", ca_certificate.as_bytes())?;
+        write("server.crt", certificate.as_bytes())?;
+        write("server.key", private_key.as_bytes())?;
+        write("server.conf", config.as_bytes())?;
         let config = staged.join("server.conf");
         run_wireguard_status(
             system_command("/usr/sbin/openvpn").args([
@@ -342,10 +347,7 @@ fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<(
         }
         fs::rename(&staged, &live).context("activate OpenVPN runtime")?;
         let status = system_command("/usr/bin/systemctl")
-            .args([
-                "restart",
-                &format!("homekhelper-openvpn@{}.service", server.id),
-            ])
+            .args(["restart", unit])
             .status()
             .context("restart OpenVPN service")?;
         if !status.success() {
@@ -358,29 +360,82 @@ fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<(
     })();
     if let Err(error) = result {
         if live.exists() && backup.exists() {
-            let failed = runtime.join(format!(".{}-{}.failed", server.id, std::process::id()));
+            let failed = runtime.join(format!(".{id}-{}.failed", std::process::id()));
             let _ = fs::rename(&live, &failed);
             let _ = fs::rename(&backup, &live);
             let _ = system_command("/usr/bin/systemctl")
-                .args([
-                    "restart",
-                    &format!("homekhelper-openvpn@{}.service", server.id),
-                ])
+                .args(["restart", unit])
                 .status();
             let _ = fs::remove_dir_all(failed);
         } else if live.exists() {
             // A first activation has no previous runtime to restore.  Do not leave its failed
             // credential material on disk or let systemd retry a configuration we rejected.
             let _ = system_command("/usr/bin/systemctl")
-                .args([
-                    "stop",
-                    &format!("homekhelper-openvpn@{}.service", server.id),
-                ])
+                .args(["stop", unit])
                 .status();
             let _ = fs::remove_dir_all(&live);
         }
         let _ = fs::remove_dir_all(&staged);
         return Err(error);
+    }
+    Ok(())
+}
+
+fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<()> {
+    apply_openvpn_runtime(
+        &server.id,
+        openvpn_server_config(server, runtime),
+        &server.ca_certificate,
+        &server.certificate,
+        &server.private_key,
+        runtime,
+        &format!("homekhelper-openvpn@{}.service", server.id),
+    )
+}
+
+fn openvpn_client_config(client: &OpenVpnClientApply, directory: &Path) -> String {
+    let prefix = directory.join(&client.id);
+    format!(
+        "client\nnobind\nproto udp\nremote {} {}\ndev tun-client-{}\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
+        client.remote_host,
+        client.remote_port,
+        client.id,
+        prefix.join("ca.crt").display(),
+        prefix.join("server.crt").display(),
+        prefix.join("server.key").display(),
+    )
+}
+
+fn apply_openvpn_client(client: &OpenVpnClientApply, runtime: &Path) -> Result<()> {
+    apply_openvpn_runtime(
+        &client.id,
+        openvpn_client_config(client, runtime),
+        &client.ca_certificate,
+        &client.certificate,
+        &client.private_key,
+        runtime,
+        &format!("homekhelper-openvpn-client@{}.service", client.id),
+    )
+}
+
+fn remove_openvpn_runtime(
+    ids: &[String],
+    runtime_directory: &Path,
+    unit_prefix: &str,
+) -> Result<()> {
+    for id in ids {
+        let live = runtime_directory.join(id);
+        if !live.is_dir() {
+            bail!("OpenVPN runtime is not owned by the privileged helper")
+        }
+        let status = system_command("/usr/bin/systemctl")
+            .args(["stop", &format!("{unit_prefix}@{id}.service")])
+            .status()
+            .context("stop OpenVPN service")?;
+        if !status.success() {
+            bail!("OpenVPN service stop failed")
+        }
+        fs::remove_dir_all(&live).context("remove OpenVPN runtime material")?;
     }
     Ok(())
 }
@@ -506,21 +561,22 @@ impl SystemActions for LinuxActions {
     }
 
     fn remove_openvpn(&self, ids: &[String], runtime_directory: &Path) -> Result<()> {
-        for id in ids {
-            let live = runtime_directory.join(id);
-            if !live.is_dir() {
-                bail!("OpenVPN runtime is not owned by the privileged helper")
-            }
-            let status = system_command("/usr/bin/systemctl")
-                .args(["stop", &format!("homekhelper-openvpn@{id}.service")])
-                .status()
-                .context("stop OpenVPN service")?;
-            if !status.success() {
-                bail!("OpenVPN service stop failed")
-            }
-            fs::remove_dir_all(&live).context("remove OpenVPN runtime material")?;
+        remove_openvpn_runtime(ids, runtime_directory, "homekhelper-openvpn")
+    }
+
+    fn apply_openvpn_clients(
+        &self,
+        clients: &[OpenVpnClientApply],
+        runtime_directory: &Path,
+    ) -> Result<()> {
+        for client in clients {
+            apply_openvpn_client(client, runtime_directory)?;
         }
         Ok(())
+    }
+
+    fn remove_openvpn_clients(&self, ids: &[String], runtime_directory: &Path) -> Result<()> {
+        remove_openvpn_runtime(ids, runtime_directory, "homekhelper-openvpn-client")
     }
 
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {

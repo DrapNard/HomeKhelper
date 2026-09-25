@@ -235,6 +235,33 @@ impl std::fmt::Debug for OpenVpnServerApply {
     }
 }
 
+/// Transient client endpoint material.  A client has the same credential boundary as a server:
+/// opaque SecretStore references are resolved only by the trusted daemon immediately before the
+/// typed helper request.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OpenVpnClientApply {
+    pub id: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub ca_certificate: String,
+    pub certificate: String,
+    pub private_key: String,
+}
+
+impl std::fmt::Debug for OpenVpnClientApply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenVpnClientApply")
+            .field("id", &self.id)
+            .field("remote_host", &self.remote_host)
+            .field("remote_port", &self.remote_port)
+            .field("ca_certificate", &"[REDACTED]")
+            .field("certificate", &"[REDACTED]")
+            .field("private_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedRequest {
@@ -265,6 +292,12 @@ pub enum PrivilegedRequest {
     },
     /// Stop only a server with helper-owned runtime material.
     RemoveOpenVpn {
+        ids: Vec<String>,
+    },
+    ApplyOpenVpnClients {
+        clients: Vec<OpenVpnClientApply>,
+    },
+    RemoveOpenVpnClients {
         ids: Vec<String>,
     },
     /// Container management is opt-in and restricted to a portable container identifier.
@@ -411,6 +444,12 @@ pub trait SystemActions {
     fn apply_openvpn(&self, servers: &[OpenVpnServerApply], runtime_directory: &Path)
     -> Result<()>;
     fn remove_openvpn(&self, ids: &[String], runtime_directory: &Path) -> Result<()>;
+    fn apply_openvpn_clients(
+        &self,
+        clients: &[OpenVpnClientApply],
+        runtime_directory: &Path,
+    ) -> Result<()>;
+    fn remove_openvpn_clients(&self, ids: &[String], runtime_directory: &Path) -> Result<()>;
     fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
@@ -488,6 +527,32 @@ pub fn handle_request(
         },
         PrivilegedRequest::RemoveOpenVpn { ids } => match validate_openvpn_remove(ids) {
             Ok(()) => match actions.remove_openvpn(ids, &paths.openvpn_runtime_directory) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::ApplyOpenVpnClients { clients } => {
+            match validate_openvpn_clients(clients) {
+                Ok(()) => {
+                    match actions.apply_openvpn_clients(clients, &paths.openvpn_runtime_directory) {
+                        Ok(()) => PrivilegedResponse::Applied,
+                        Err(error) => PrivilegedResponse::Rejected {
+                            message: bounded_response_message(error.to_string()),
+                        },
+                    }
+                }
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::RemoveOpenVpnClients { ids } => match validate_openvpn_remove(ids) {
+            Ok(()) => match actions.remove_openvpn_clients(ids, &paths.openvpn_runtime_directory) {
                 Ok(()) => PrivilegedResponse::Applied,
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
@@ -1244,6 +1309,34 @@ fn validate_openvpn_remove(ids: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn validate_openvpn_clients(clients: &[OpenVpnClientApply]) -> Result<()> {
+    if clients.is_empty() || clients.len() > 16 {
+        bail!("OpenVPN apply requires between one and sixteen clients")
+    }
+    let mut ids = BTreeSet::new();
+    for client in clients {
+        let hostname = client.remote_host.as_bytes();
+        if !portable_identifier(&client.id)
+            || client.remote_port == 0
+            || client.remote_host.is_empty()
+            || client.remote_host.len() > 253
+            || !hostname
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':'))
+            || client.ca_certificate.is_empty()
+            || client.certificate.is_empty()
+            || client.private_key.is_empty()
+            || client.ca_certificate.len() > 128 * 1024
+            || client.certificate.len() > 128 * 1024
+            || client.private_key.len() > 128 * 1024
+            || !ids.insert(&client.id)
+        {
+            bail!("OpenVPN client configuration is invalid")
+        }
+    }
+    Ok(())
+}
+
 fn valid_wireguard_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 15
@@ -1726,6 +1819,14 @@ mod tests {
             Ok(())
         }
 
+        fn apply_openvpn_clients(&self, _: &[OpenVpnClientApply], _: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn remove_openvpn_clients(&self, _: &[String], _: &Path) -> Result<()> {
+            Ok(())
+        }
+
         fn manage_container(&self, _: ContainerCommand<'_>) -> Result<String> {
             bail!("container runtime is unavailable")
         }
@@ -1791,6 +1892,23 @@ mod tests {
         assert!(validate_openvpn_apply(&[invalid]).is_err());
         assert!(validate_openvpn_remove(&["home".into()]).is_ok());
         assert!(validate_openvpn_remove(&["home".into(), "home".into()]).is_err());
+    }
+
+    #[test]
+    fn openvpn_client_protocol_rejects_unsafe_remote_and_redacts_credentials() {
+        let client = OpenVpnClientApply {
+            id: "laptop".into(),
+            remote_host: "vpn.example.test".into(),
+            remote_port: 1194,
+            ca_certificate: "CA".into(),
+            certificate: "CERT".into(),
+            private_key: "PRIVATE".into(),
+        };
+        validate_openvpn_clients(std::slice::from_ref(&client)).unwrap();
+        assert!(!format!("{client:?}").contains("PRIVATE"));
+        let mut invalid = client;
+        invalid.remote_host = "host;inject".into();
+        assert!(validate_openvpn_clients(&[invalid]).is_err());
     }
 
     #[test]
@@ -2463,6 +2581,16 @@ mod tests {
             }
             fn remove_openvpn(&self, ids: &[String], runtime: &Path) -> Result<()> {
                 self.0.remove_openvpn(ids, runtime)
+            }
+            fn apply_openvpn_clients(
+                &self,
+                clients: &[OpenVpnClientApply],
+                runtime: &Path,
+            ) -> Result<()> {
+                self.0.apply_openvpn_clients(clients, runtime)
+            }
+            fn remove_openvpn_clients(&self, ids: &[String], runtime: &Path) -> Result<()> {
+                self.0.remove_openvpn_clients(ids, runtime)
             }
             fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String> {
                 self.0.manage_container(command)

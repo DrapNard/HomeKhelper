@@ -66,7 +66,7 @@ for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper
 done
 
 template_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-openvpn@.service; do
+for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-openvpn@.service homekhelper-openvpn-client@.service; do
     [[ -f "$template_directory/systemd/$unit" && ! -L "$template_directory/systemd/$unit" ]] || fail "missing service template: $unit"
 done
 
@@ -96,11 +96,11 @@ install --directory --owner root --group root --mode 0755 /etc/samba/smb.conf.d 
 for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl; do
     install --owner root --group root --mode 0755 "$artifacts/$binary" "$binary_directory/$binary"
 done
-for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-openvpn@.service; do
+for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-openvpn@.service homekhelper-openvpn-client@.service; do
     install --owner root --group root --mode 0644 "$template_directory/systemd/$unit" "$unit_directory/$unit"
 done
 
-systemd-analyze verify "$unit_directory/homekhelperd.service" "$unit_directory/homekhelper-privileged.service" "$unit_directory/homekhelper-webdav.service" "$unit_directory/homekhelper-openvpn@.service"
+systemd-analyze verify "$unit_directory/homekhelperd.service" "$unit_directory/homekhelper-privileged.service" "$unit_directory/homekhelper-webdav.service" "$unit_directory/homekhelper-openvpn@.service" "$unit_directory/homekhelper-openvpn-client@.service"
 systemctl daemon-reload
 if [[ $enable_services == true ]]; then
     # `enable --now` starts an inactive unit but does not replace an already running process.
