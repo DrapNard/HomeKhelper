@@ -1203,6 +1203,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "homekhelper-plugin-api",
+ "homekhelper-state",
  "ipnet",
  "serde",
  "serde_json",

@@ -1,11 +1,14 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
+    UiContribution,
 };
+use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
+    sync::RwLock,
     time::Duration,
 };
 use tokio::{
@@ -16,6 +19,7 @@ use tokio::{
 
 const MANAGEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MANAGEMENT_RESPONSE_BYTES: usize = 256 * 1024;
+const PLAN_NAMESPACE: &str = "vpn.openvpn.servers";
 
 /// Desired OpenVPN endpoint. Secret material is always an opaque SecretStore reference; this
 /// model is intentionally useful before a privileged provider is enabled.
@@ -76,6 +80,7 @@ pub struct OpenVpnClient {
 
 pub struct OpenVpnPlugin {
     socket: PathBuf,
+    state: RwLock<Option<StateStore>>,
 }
 
 impl OpenVpnPlugin {
@@ -84,7 +89,18 @@ impl OpenVpnPlugin {
         if !socket.is_absolute() {
             bail!("OpenVPN management socket must be absolute")
         }
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            state: RwLock::new(None),
+        })
+    }
+
+    fn store(&self) -> Result<StateStore> {
+        self.state
+            .read()
+            .map_err(|_| anyhow!("OpenVPN state lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("OpenVPN plugin is not initialized"))
     }
 }
 
@@ -162,6 +178,13 @@ async fn clients(socket: &Path) -> Result<Vec<OpenVpnClient>> {
 
 #[async_trait]
 impl Plugin for OpenVpnPlugin {
+    async fn init(&self, context: PluginContext) -> Result<()> {
+        *self
+            .state
+            .write()
+            .map_err(|_| anyhow!("OpenVPN state lock poisoned"))? = Some(context.state);
+        Ok(())
+    }
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
             id: "vpn.openvpn".into(),
@@ -190,12 +213,16 @@ impl Plugin for OpenVpnPlugin {
             kind: OperationKind::Query,
             capability: "vpn.openvpn.view".into(),
             input_example: serde_json::json!({}),
-        }]
+        }, PluginOperation { id: "upsert_server_plan".into(), title: "Create or update OpenVPN server plan".into(), description: "Persist a validated OpenVPN server plan with SecretStore references; this does not start OpenVPN.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"home","bind_address":"127.0.0.1","port":1194,"network":"10.8.0.0/24","ca_secret_key":"ca","certificate_secret_key":"cert","private_key_secret_key":"key"}) }]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         if operation == "list_clients" && (input.is_null() || input == &serde_json::json!({})) {
             Ok("plugin:vpn.openvpn".into())
+        } else if operation == "upsert_server_plan" {
+            let plan: OpenVpnServerPlan = serde_json::from_value(input.clone())?;
+            validate_server_plan(&plan)?;
+            Ok(format!("vpn:openvpn:{}", plan.id))
         } else {
             bail!("unknown OpenVPN operation or invalid input")
         }
@@ -203,7 +230,16 @@ impl Plugin for OpenVpnPlugin {
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         self.operation_resource(operation, &input)?;
-        Ok(serde_json::to_value(clients(&self.socket).await?)?)
+        match operation {
+            "list_clients" => Ok(serde_json::to_value(clients(&self.socket).await?)?),
+            "upsert_server_plan" => {
+                let plan: OpenVpnServerPlan = serde_json::from_value(input)?;
+                self.store()?
+                    .put(PLAN_NAMESPACE, &plan.id, &serde_json::to_string(&plan)?)?;
+                Ok(serde_json::to_value(plan)?)
+            }
+            _ => bail!("unknown OpenVPN operation"),
+        }
     }
 }
 
