@@ -1,12 +1,14 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use homekhelper_core::{AclRule, PolicyEngine};
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     sync::RwLock,
     time::{SystemTime, UNIX_EPOCH},
@@ -15,9 +17,16 @@ use std::{
 pub const CONFIG_NAMESPACE: &str = "nodes.config";
 const PEERS_NAMESPACE: &str = "nodes.peers";
 const ENDPOINTS_NAMESPACE: &str = "nodes.endpoints";
+const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
+const POLICY_SYNC_RULES_NAMESPACE: &str = "nodes.policy-sync.rules";
 pub const CONFIG_KEY: &str = "current";
 pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 1;
+pub const ENROLLMENT_REQUEST_VERSION: u32 = 1;
+pub const POLICY_SNAPSHOT_VERSION: u32 = 1;
 const MAX_ENDPOINT_LIFETIME_SECONDS: u64 = 300;
+const MAX_ENROLLMENT_LIFETIME_SECONDS: u64 = 600;
+const MAX_POLICY_SNAPSHOT_LIFETIME_SECONDS: u64 = 300;
+const MAX_POLICY_SNAPSHOT_RULES: usize = 4_096;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +50,36 @@ pub struct NodePeer {
     /// belongs in this SQLite-backed configuration model.
     pub identity_public_key: String,
     pub revoked: bool,
+}
+
+/// A self-signed enrollment request. It can be transported over any authenticated channel
+/// (Tailnet, WireGuard, a USB transfer, or a future nodes transport), but is not itself a grant.
+/// An administrator on the receiving node must accept it through the centrally authorized
+/// `accept_enrollment` operation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NodeEnrollmentRequest {
+    pub version: u32,
+    pub node_id: String,
+    pub identity_public_key: String,
+    pub issued_at_unix_seconds: u64,
+    pub expires_at_unix_seconds: u64,
+    /// A 32-byte random nonce encoded as lowercase hexadecimal, preventing accidental request
+    /// reuse from being confused with a fresh enrollment ceremony.
+    pub nonce: String,
+    pub signature: String,
+}
+
+/// A complete, signed policy snapshot issued by the configured primary node. Secondary nodes
+/// import it under an isolated namespace; local break-glass rules are never deleted.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NodePolicySnapshot {
+    pub version: u32,
+    pub authority_node_id: String,
+    pub sequence: u64,
+    pub issued_at_unix_seconds: u64,
+    pub expires_at_unix_seconds: u64,
+    pub rules: Vec<AclRule>,
+    pub signature: String,
 }
 
 /// Read the core-owned mode configuration for a provider without duplicating its storage schema.
@@ -175,6 +214,81 @@ impl NodesPlugin {
         });
         Ok(candidates.into_iter().next())
     }
+
+    fn validate_enrollment_target(&self, request: &NodeEnrollmentRequest) -> Result<()> {
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before accepting enrollment")?;
+        if configuration.local_node_id == request.node_id {
+            bail!("local node cannot enroll itself")
+        }
+        if configuration.mode == NodeMode::MasterSlave
+            && configuration.master_node_id.as_deref() != Some(&configuration.local_node_id)
+            && configuration.master_node_id.as_deref() != Some(&request.node_id)
+        {
+            bail!("a secondary may only enroll its configured primary node")
+        }
+        Ok(())
+    }
+
+    fn apply_policy_snapshot(&self, snapshot: NodePolicySnapshot, now: u64) -> Result<()> {
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before synchronizing policy")?;
+        if configuration.mode != NodeMode::MasterSlave {
+            bail!("policy snapshots are only valid in primary-secondary mode")
+        }
+        if configuration.master_node_id.as_deref() == Some(&configuration.local_node_id) {
+            bail!("the primary node must not import a remote policy snapshot")
+        }
+        if configuration.master_node_id.as_deref() != Some(&snapshot.authority_node_id) {
+            bail!("policy snapshot authority is not the configured primary node")
+        }
+        let peer = self.peer(&snapshot.authority_node_id)?;
+        validate_policy_snapshot(&snapshot, &peer, now)?;
+
+        let previous_sequence = self
+            .store()?
+            .get(POLICY_SYNC_NAMESPACE, &snapshot.authority_node_id)?
+            .map(|value| value.parse::<u64>().map_err(anyhow::Error::from))
+            .transpose()?
+            .unwrap_or(0);
+        if snapshot.sequence <= previous_sequence {
+            bail!("policy snapshot sequence is not newer than the applied snapshot")
+        }
+
+        let policy = PolicyEngine::new(self.store()?);
+        let mut imported_ids = Vec::with_capacity(snapshot.rules.len());
+        for rule in &snapshot.rules {
+            let mut imported = rule.clone();
+            imported.id = replicated_rule_id(&snapshot.authority_node_id, &rule.id);
+            policy.upsert_rule(&imported)?;
+            imported_ids.push(imported.id);
+        }
+
+        let store = self.store()?;
+        let previous_ids: Vec<String> = store
+            .get(POLICY_SYNC_RULES_NAMESPACE, &snapshot.authority_node_id)?
+            .map(|value| serde_json::from_str(&value).map_err(anyhow::Error::from))
+            .transpose()?
+            .unwrap_or_default();
+        for id in previous_ids {
+            if !imported_ids.contains(&id) {
+                policy.remove_rule(&id)?;
+            }
+        }
+        store.put(
+            POLICY_SYNC_RULES_NAMESPACE,
+            &snapshot.authority_node_id,
+            &serde_json::to_string(&imported_ids)?,
+        )?;
+        store.put(
+            POLICY_SYNC_NAMESPACE,
+            &snapshot.authority_node_id,
+            &snapshot.sequence.to_string(),
+        )?;
+        Ok(())
+    }
 }
 
 fn validate_node_id(value: &str) -> Result<()> {
@@ -219,6 +333,111 @@ fn advertisement_signing_bytes(advertisement: &NodeEndpointAdvertisement) -> Vec
         advertisement.expires_at_unix_seconds,
     )
     .into_bytes()
+}
+
+/// Canonical bytes used by a joining node to sign its enrollment request. This is public so
+/// optional transports can construct the request without importing a private Rust API.
+pub fn enrollment_request_signing_bytes(request: &NodeEnrollmentRequest) -> Vec<u8> {
+    format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        request.version,
+        request.node_id,
+        request.identity_public_key,
+        request.issued_at_unix_seconds,
+        request.expires_at_unix_seconds,
+        request.nonce,
+    )
+    .into_bytes()
+}
+
+/// Canonical bytes used by the configured primary to sign a policy snapshot. Rules are encoded
+/// as JSON after sorting by their original id, making the signature independent of input order.
+pub fn policy_snapshot_signing_bytes(snapshot: &NodePolicySnapshot) -> Result<Vec<u8>> {
+    let mut rules = snapshot.rules.clone();
+    rules.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        snapshot.version,
+        snapshot.authority_node_id,
+        snapshot.sequence,
+        snapshot.issued_at_unix_seconds,
+        snapshot.expires_at_unix_seconds,
+        serde_json::to_string(&rules)?,
+    )
+    .into_bytes())
+}
+
+/// Verify a self-signed request before it is presented to an administrator for acceptance.
+pub fn validate_enrollment_request(request: &NodeEnrollmentRequest, now: u64) -> Result<()> {
+    if request.version != ENROLLMENT_REQUEST_VERSION {
+        bail!("node enrollment request has an incompatible version")
+    }
+    validate_node_id(&request.node_id)?;
+    validate_public_key(&request.identity_public_key)?;
+    if request.nonce.len() != 64 || !request.nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("node enrollment nonce must be a 32-byte hexadecimal value")
+    }
+    if request.expires_at_unix_seconds <= now
+        || request.expires_at_unix_seconds <= request.issued_at_unix_seconds
+        || request.expires_at_unix_seconds > now + MAX_ENROLLMENT_LIFETIME_SECONDS
+    {
+        bail!("node enrollment request expiry is invalid")
+    }
+    let key = decode_hex::<32>(&request.identity_public_key, "node enrollment public key")?;
+    let signature = decode_hex::<64>(&request.signature, "node enrollment signature")?;
+    VerifyingKey::from_bytes(&key)
+        .map_err(|_| anyhow!("node enrollment public key is invalid"))?
+        .verify(
+            &enrollment_request_signing_bytes(request),
+            &Signature::from_bytes(&signature),
+        )
+        .map_err(|_| anyhow!("node enrollment signature does not match identity"))
+}
+
+fn validate_policy_snapshot(
+    snapshot: &NodePolicySnapshot,
+    peer: &NodePeer,
+    now: u64,
+) -> Result<()> {
+    if peer.revoked {
+        bail!("revoked nodes cannot synchronize policy")
+    }
+    if snapshot.version != POLICY_SNAPSHOT_VERSION || snapshot.authority_node_id != peer.node_id {
+        bail!("policy snapshot has an incompatible authority or version")
+    }
+    if snapshot.sequence == 0 || snapshot.rules.len() > MAX_POLICY_SNAPSHOT_RULES {
+        bail!("policy snapshot has an invalid sequence or rule count")
+    }
+    if snapshot.expires_at_unix_seconds <= now
+        || snapshot.expires_at_unix_seconds <= snapshot.issued_at_unix_seconds
+        || snapshot.expires_at_unix_seconds > now + MAX_POLICY_SNAPSHOT_LIFETIME_SECONDS
+    {
+        bail!("policy snapshot expiry is invalid")
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for rule in &snapshot.rules {
+        if !ids.insert(&rule.id) {
+            bail!("policy snapshot contains duplicate rule ids")
+        }
+    }
+    let key = decode_hex::<32>(&peer.identity_public_key, "policy authority public key")?;
+    let signature = decode_hex::<64>(&snapshot.signature, "policy snapshot signature")?;
+    VerifyingKey::from_bytes(&key)
+        .map_err(|_| anyhow!("policy authority public key is invalid"))?
+        .verify(
+            &policy_snapshot_signing_bytes(snapshot)?,
+            &Signature::from_bytes(&signature),
+        )
+        .map_err(|_| anyhow!("policy snapshot signature does not match authority"))
+}
+
+fn replicated_rule_id(authority_node_id: &str, source_rule_id: &str) -> String {
+    let digest = Sha256::digest(format!("{authority_node_id}\n{source_rule_id}").as_bytes());
+    let suffix: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("node-policy.{suffix}")
 }
 
 fn now_unix_seconds() -> Result<u64> {
@@ -339,6 +558,14 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"node_id":"home-b","identity_public_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","revoked":false}),
             },
             PluginOperation {
+                id: "accept_enrollment".into(),
+                title: "Accept node enrollment".into(),
+                description: "Verify and accept a self-signed peer enrollment request. This is a local, authorized approval; transports only carry the request.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.manage".into(),
+                input_example: serde_json::json!({"version":1,"node_id":"home-b","identity_public_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000300,"nonce":"<64 hex characters>","signature":"<128 hex characters>"}),
+            },
+            PluginOperation {
                 id: "revoke_peer".into(),
                 title: "Revoke node peer".into(),
                 description: "Mark a peer revoked. Future transport plugins must fail closed for revoked peers."
@@ -374,13 +601,21 @@ impl Plugin for NodesPlugin {
                 capability: "nodes.endpoints.view".into(),
                 input_example: serde_json::json!({"resource":"app:jellyfin"}),
             },
+            PluginOperation {
+                id: "apply_policy_snapshot".into(),
+                title: "Apply primary policy snapshot".into(),
+                description: "Verify and import a monotonic, signed policy snapshot from the configured primary. Local break-glass ACL rules remain untouched.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.policy.sync".into(),
+                input_example: serde_json::json!({"version":1,"authority_node_id":"home-primary","sequence":1,"issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000300,"rules":[],"signature":"<128 hex characters>"}),
+            },
         ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "status" | "configure" => Ok("plugin:nodes.core".into()),
-            "upsert_peer" | "revoke_peer" | "remove_peer" => {
+            "upsert_peer" | "revoke_peer" | "remove_peer" | "accept_enrollment" => {
                 let id = input
                     .get("node_id")
                     .and_then(serde_json::Value::as_str)
@@ -403,6 +638,14 @@ impl Plugin for NodesPlugin {
                     .ok_or_else(|| anyhow!("resource is required"))?;
                 validate_resource(resource)?;
                 Ok(format!("node-endpoint:{resource}"))
+            }
+            "apply_policy_snapshot" => {
+                let authority = input
+                    .get("authority_node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("authority_node_id is required"))?;
+                validate_node_id(authority)?;
+                Ok(format!("node-policy:{authority}"))
             }
             _ => bail!("unknown nodes operation"),
         }
@@ -428,6 +671,22 @@ impl Plugin for NodesPlugin {
                 let mut peer: NodePeer = serde_json::from_value(input)?;
                 self.validate_peer(&peer)?;
                 peer.identity_public_key.make_ascii_lowercase();
+                self.store()?.put(
+                    PEERS_NAMESPACE,
+                    &peer.node_id,
+                    &serde_json::to_string(&peer)?,
+                )?;
+                Ok(serde_json::to_value(peer)?)
+            }
+            "accept_enrollment" => {
+                let request: NodeEnrollmentRequest = serde_json::from_value(input)?;
+                validate_enrollment_request(&request, now_unix_seconds()?)?;
+                self.validate_enrollment_target(&request)?;
+                let peer = NodePeer {
+                    node_id: request.node_id,
+                    identity_public_key: request.identity_public_key.to_ascii_lowercase(),
+                    revoked: false,
+                };
                 self.store()?.put(
                     PEERS_NAMESPACE,
                     &peer.node_id,
@@ -476,6 +735,15 @@ impl Plugin for NodesPlugin {
                     self.select_endpoint(resource, now_unix_seconds()?)?,
                 )?)
             }
+            "apply_policy_snapshot" => {
+                let snapshot: NodePolicySnapshot = serde_json::from_value(input)?;
+                self.apply_policy_snapshot(snapshot.clone(), now_unix_seconds()?)?;
+                Ok(serde_json::json!({
+                    "authority_node_id": snapshot.authority_node_id,
+                    "sequence": snapshot.sequence,
+                    "applied_rules": snapshot.rules.len(),
+                }))
+            }
             _ => bail!("unknown nodes operation"),
         }
     }
@@ -485,6 +753,7 @@ impl Plugin for NodesPlugin {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use homekhelper_core::{AclEffect, AclSubject};
     use homekhelper_events::EventBus;
 
     fn hex_encode(bytes: &[u8]) -> String {
@@ -514,6 +783,52 @@ mod tests {
                 .to_bytes(),
         );
         advertisement
+    }
+
+    fn enrollment_request(
+        signing_key: &SigningKey,
+        node_id: &str,
+        now: u64,
+    ) -> NodeEnrollmentRequest {
+        let mut request = NodeEnrollmentRequest {
+            version: ENROLLMENT_REQUEST_VERSION,
+            node_id: node_id.into(),
+            identity_public_key: hex_encode(&signing_key.verifying_key().to_bytes()),
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + 120,
+            nonce: "1a".repeat(32),
+            signature: String::new(),
+        };
+        request.signature = hex_encode(
+            &signing_key
+                .sign(&enrollment_request_signing_bytes(&request))
+                .to_bytes(),
+        );
+        request
+    }
+
+    fn policy_snapshot(
+        signing_key: &SigningKey,
+        authority: &str,
+        sequence: u64,
+        now: u64,
+        rules: Vec<AclRule>,
+    ) -> NodePolicySnapshot {
+        let mut snapshot = NodePolicySnapshot {
+            version: POLICY_SNAPSHOT_VERSION,
+            authority_node_id: authority.into(),
+            sequence,
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + 120,
+            rules,
+            signature: String::new(),
+        };
+        snapshot.signature = hex_encode(
+            &signing_key
+                .sign(&policy_snapshot_signing_bytes(&snapshot).unwrap())
+                .to_bytes(),
+        );
+        snapshot
     }
 
     #[test]
@@ -712,5 +1027,150 @@ mod tests {
         unsafe_url.endpoint = "http://home-b.example.test".into();
         unsafe_url.signature = "00".repeat(64);
         assert!(validate_advertisement(&unsafe_url, &peer, now).is_err());
+    }
+
+    #[tokio::test]
+    async fn mutually_signed_requests_can_be_accepted_only_by_allowed_nodes() {
+        let now = now_unix_seconds().unwrap();
+        let primary_key = SigningKey::from_bytes(&[17; 32]);
+        let secondary_key = SigningKey::from_bytes(&[18; 32]);
+        let primary = NodesPlugin::default();
+        let secondary = NodesPlugin::default();
+        for plugin in [&primary, &secondary] {
+            plugin
+                .init(PluginContext {
+                    events: EventBus::default(),
+                    state: StateStore::open(":memory:").unwrap(),
+                })
+                .await
+                .unwrap();
+        }
+        primary
+            .invoke("configure", serde_json::json!({"mode":"master_slave","local_node_id":"primary","master_node_id":"primary"}))
+            .await
+            .unwrap();
+        secondary
+            .invoke("configure", serde_json::json!({"mode":"master_slave","local_node_id":"secondary","master_node_id":"primary"}))
+            .await
+            .unwrap();
+        let secondary_request = enrollment_request(&secondary_key, "secondary", now);
+        let primary_request = enrollment_request(&primary_key, "primary", now);
+        primary
+            .invoke(
+                "accept_enrollment",
+                serde_json::to_value(secondary_request).unwrap(),
+            )
+            .await
+            .unwrap();
+        secondary
+            .invoke(
+                "accept_enrollment",
+                serde_json::to_value(primary_request).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(primary.peers().unwrap()[0].node_id, "secondary");
+        assert_eq!(secondary.peers().unwrap()[0].node_id, "primary");
+
+        let stranger = enrollment_request(&SigningKey::from_bytes(&[19; 32]), "stranger", now);
+        assert!(
+            secondary
+                .invoke("accept_enrollment", serde_json::to_value(stranger).unwrap())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn secondary_imports_only_new_signed_primary_policy_without_deleting_local_rules() {
+        let now = now_unix_seconds().unwrap();
+        let primary_key = SigningKey::from_bytes(&[21; 32]);
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("configure", serde_json::json!({"mode":"master_slave","local_node_id":"secondary","master_node_id":"primary"}))
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"primary",
+                    "identity_public_key":hex_encode(&primary_key.verifying_key().to_bytes()),
+                    "revoked":false
+                }),
+            )
+            .await
+            .unwrap();
+        let policy = PolicyEngine::new(state.clone());
+        policy
+            .upsert_rule(&AclRule {
+                id: "local-break-glass".into(),
+                priority: 1000,
+                subject: AclSubject::Role("admin".into()),
+                resource: "*".into(),
+                action: "*".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        let source_rule = AclRule {
+            id: "family-files".into(),
+            priority: 10,
+            subject: AclSubject::Group("family".into()),
+            resource: "file:photos/*".into(),
+            action: "file.read".into(),
+            effect: AclEffect::Allow,
+        };
+        let snapshot = policy_snapshot(&primary_key, "primary", 1, now, vec![source_rule.clone()]);
+        plugin
+            .invoke(
+                "apply_policy_snapshot",
+                serde_json::to_value(snapshot.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+        let rules = policy.rules().unwrap();
+        assert!(rules.iter().any(|rule| rule.id == "local-break-glass"));
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.id == replicated_rule_id("primary", "family-files"))
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "apply_policy_snapshot",
+                    serde_json::to_value(snapshot).unwrap()
+                )
+                .await
+                .is_err()
+        );
+
+        let next = policy_snapshot(&primary_key, "primary", 2, now, vec![]);
+        plugin
+            .invoke("apply_policy_snapshot", serde_json::to_value(next).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            policy
+                .rules()
+                .unwrap()
+                .iter()
+                .all(|rule| rule.id != replicated_rule_id("primary", "family-files"))
+        );
+        assert!(
+            policy
+                .rules()
+                .unwrap()
+                .iter()
+                .any(|rule| rule.id == "local-break-glass")
+        );
     }
 }

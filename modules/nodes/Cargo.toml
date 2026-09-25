@@ -14,6 +14,8 @@ serde_json.workspace = true
 url.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
+homekhelper-core = { path = "../../crates/homekhelper-core" }
+sha2.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
