@@ -271,13 +271,25 @@ impl NodesPlugin {
             bail!("policy snapshot sequence is not newer than the applied snapshot")
         }
 
-        let policy = PolicyEngine::new(self.store()?);
-        let mut imported_ids = Vec::with_capacity(snapshot.rules.len());
+        // Validate the complete replacement set off-line before changing the active policy.
+        // A malformed rule must never leave a half-imported remote policy behind.
+        let validator = PolicyEngine::new(StateStore::open(":memory:")?);
+        let mut imported_rules = Vec::with_capacity(snapshot.rules.len());
         for rule in &snapshot.rules {
+            // Validate the authority's original rule too. Its id is not used locally, but
+            // accepting malformed source records would make the signed protocol ambiguous.
+            validator.upsert_rule(rule)?;
             let mut imported = rule.clone();
             imported.id = replicated_rule_id(&snapshot.authority_node_id, &rule.id);
-            policy.upsert_rule(&imported)?;
-            imported_ids.push(imported.id);
+            validator.upsert_rule(&imported)?;
+            imported_rules.push(imported);
+        }
+
+        let policy = PolicyEngine::new(self.store()?);
+        let mut imported_ids = Vec::with_capacity(imported_rules.len());
+        for rule in imported_rules {
+            imported_ids.push(rule.id.clone());
+            policy.upsert_rule(&rule)?;
         }
 
         let store = self.store()?;
@@ -1343,6 +1355,37 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|rule| rule.id == "local-break-glass")
+        );
+
+        let invalid = policy_snapshot(
+            &primary_key,
+            "primary",
+            3,
+            now,
+            vec![AclRule {
+                id: "invalid rule id".into(),
+                priority: 1,
+                subject: AclSubject::Everyone,
+                resource: "app:example".into(),
+                action: "app.open".into(),
+                effect: AclEffect::Allow,
+            }],
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "apply_policy_snapshot",
+                    serde_json::to_value(invalid).unwrap()
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            policy
+                .rules()
+                .unwrap()
+                .iter()
+                .all(|rule| !rule.id.starts_with("node-policy."))
         );
     }
 
