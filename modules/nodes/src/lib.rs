@@ -6,11 +6,12 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
 };
+use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    sync::RwLock,
+    sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -19,6 +20,8 @@ const PEERS_NAMESPACE: &str = "nodes.peers";
 const ENDPOINTS_NAMESPACE: &str = "nodes.endpoints";
 const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
 const POLICY_SYNC_RULES_NAMESPACE: &str = "nodes.policy-sync.rules";
+const IDENTITY_SECRET_NAMESPACE: &str = "nodes.core";
+const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
 pub const CONFIG_KEY: &str = "current";
 pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 1;
 pub const ENROLLMENT_REQUEST_VERSION: u32 = 1;
@@ -108,9 +111,20 @@ pub struct NodeEndpointAdvertisement {
 #[derive(Default)]
 pub struct NodesPlugin {
     state: RwLock<Option<StateStore>>,
+    secrets: Option<Arc<dyn SecretStore>>,
 }
 
 impl NodesPlugin {
+    /// Enable signing operations using a daemon-owned SecretStore. Nodes without this optional
+    /// dependency can still verify/accept externally generated requests, but cannot generate
+    /// identity-bound enrollment requests or primary policy snapshots themselves.
+    pub fn with_secret_store(secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            state: RwLock::new(None),
+            secrets: Some(secrets),
+        }
+    }
+
     fn store(&self) -> Result<StateStore> {
         self.state
             .read()
@@ -288,6 +302,93 @@ impl NodesPlugin {
             &snapshot.sequence.to_string(),
         )?;
         Ok(())
+    }
+
+    async fn identity_signing_key(&self) -> Result<ed25519_dalek::SigningKey> {
+        let secrets = self
+            .secrets
+            .as_ref()
+            .context("nodes signing requires a configured SecretStore")?;
+        if let Some(bytes) = secrets
+            .get(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY)
+            .await?
+        {
+            let bytes: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("nodes identity secret has an invalid length"))?;
+            return Ok(ed25519_dalek::SigningKey::from_bytes(&bytes));
+        }
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|error| anyhow!("generate node identity: {error}"))?;
+        secrets
+            .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &bytes)
+            .await?;
+        Ok(ed25519_dalek::SigningKey::from_bytes(&bytes))
+    }
+
+    async fn create_enrollment_request(&self) -> Result<NodeEnrollmentRequest> {
+        use ed25519_dalek::Signer;
+
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before creating enrollment")?;
+        let now = now_unix_seconds()?;
+        let key = self.identity_signing_key().await?;
+        let mut nonce = [0_u8; 32];
+        getrandom::fill(&mut nonce)
+            .map_err(|error| anyhow!("generate enrollment nonce: {error}"))?;
+        let mut request = NodeEnrollmentRequest {
+            version: ENROLLMENT_REQUEST_VERSION,
+            node_id: configuration.local_node_id,
+            identity_public_key: hex_encode(&key.verifying_key().to_bytes()),
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_ENROLLMENT_LIFETIME_SECONDS,
+            nonce: hex_encode(&nonce),
+            signature: String::new(),
+        };
+        request.signature = hex_encode(
+            &key.sign(&enrollment_request_signing_bytes(&request))
+                .to_bytes(),
+        );
+        Ok(request)
+    }
+
+    async fn create_policy_snapshot(&self, sequence: u64) -> Result<NodePolicySnapshot> {
+        use ed25519_dalek::Signer;
+
+        if sequence == 0 {
+            bail!("policy snapshot sequence must be greater than zero")
+        }
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before exporting policy")?;
+        if configuration.mode != NodeMode::MasterSlave
+            || configuration.master_node_id.as_deref() != Some(&configuration.local_node_id)
+        {
+            bail!("only the configured primary node may export a policy snapshot")
+        }
+        let now = now_unix_seconds()?;
+        let key = self.identity_signing_key().await?;
+        let rules = PolicyEngine::new(self.store()?)
+            .rules()?
+            .into_iter()
+            .filter(|rule| !rule.id.starts_with("node-policy."))
+            .collect();
+        let mut snapshot = NodePolicySnapshot {
+            version: POLICY_SNAPSHOT_VERSION,
+            authority_node_id: configuration.local_node_id,
+            sequence,
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_POLICY_SNAPSHOT_LIFETIME_SECONDS,
+            rules,
+            signature: String::new(),
+        };
+        snapshot.signature = hex_encode(
+            &key.sign(&policy_snapshot_signing_bytes(&snapshot)?)
+                .to_bytes(),
+        );
+        Ok(snapshot)
     }
 }
 
@@ -499,6 +600,10 @@ fn decode_hex<const N: usize>(value: &str, label: &str) -> Result<[u8; N]> {
     Ok(output)
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 #[async_trait]
 impl Plugin for NodesPlugin {
     fn metadata(&self) -> PluginMetadata {
@@ -566,6 +671,14 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"version":1,"node_id":"home-b","identity_public_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000300,"nonce":"<64 hex characters>","signature":"<128 hex characters>"}),
             },
             PluginOperation {
+                id: "create_enrollment_request".into(),
+                title: "Create enrollment request".into(),
+                description: "Create a short-lived self-signed request using the daemon SecretStore. Send it through a separately authenticated transport for administrator approval on the peer.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.enroll".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
                 id: "revoke_peer".into(),
                 title: "Revoke node peer".into(),
                 description: "Mark a peer revoked. Future transport plugins must fail closed for revoked peers."
@@ -609,12 +722,20 @@ impl Plugin for NodesPlugin {
                 capability: "nodes.policy.sync".into(),
                 input_example: serde_json::json!({"version":1,"authority_node_id":"home-primary","sequence":1,"issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000300,"rules":[],"signature":"<128 hex characters>"}),
             },
+            PluginOperation {
+                id: "create_policy_snapshot".into(),
+                title: "Create primary policy snapshot".into(),
+                description: "Export the current primary ACL set as a signed, short-lived snapshot. Only the configured primary can perform this operation.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.policy.sync".into(),
+                input_example: serde_json::json!({"sequence":1}),
+            },
         ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "status" | "configure" => Ok("plugin:nodes.core".into()),
+            "status" | "configure" | "create_enrollment_request" => Ok("plugin:nodes.core".into()),
             "upsert_peer" | "revoke_peer" | "remove_peer" | "accept_enrollment" => {
                 let id = input
                     .get("node_id")
@@ -647,6 +768,7 @@ impl Plugin for NodesPlugin {
                 validate_node_id(authority)?;
                 Ok(format!("node-policy:{authority}"))
             }
+            "create_policy_snapshot" => Ok("node-policy:primary".into()),
             _ => bail!("unknown nodes operation"),
         }
     }
@@ -693,6 +815,14 @@ impl Plugin for NodesPlugin {
                     &serde_json::to_string(&peer)?,
                 )?;
                 Ok(serde_json::to_value(peer)?)
+            }
+            "create_enrollment_request" => {
+                if input != serde_json::json!({}) {
+                    bail!("create_enrollment_request does not accept input")
+                }
+                Ok(serde_json::to_value(
+                    self.create_enrollment_request().await?,
+                )?)
             }
             "revoke_peer" => {
                 let id = input
@@ -744,6 +874,15 @@ impl Plugin for NodesPlugin {
                     "applied_rules": snapshot.rules.len(),
                 }))
             }
+            "create_policy_snapshot" => {
+                let sequence = input
+                    .get("sequence")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| anyhow!("sequence is required"))?;
+                Ok(serde_json::to_value(
+                    self.create_policy_snapshot(sequence).await?,
+                )?)
+            }
             _ => bail!("unknown nodes operation"),
         }
     }
@@ -755,9 +894,42 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use homekhelper_core::{AclEffect, AclSubject};
     use homekhelper_events::EventBus;
+    use homekhelper_secrets::SecretBackendKind;
+    use std::{collections::BTreeMap, sync::Mutex};
 
-    fn hex_encode(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    #[derive(Default)]
+    struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>);
+
+    #[async_trait]
+    impl SecretStore for TestSecrets {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::EncryptedVault
+        }
+
+        async fn put(&self, namespace: &str, key: &str, value: &[u8]) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert((namespace.into(), key.into()), value.into());
+            Ok(())
+        }
+
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(namespace.into(), key.into()))
+                .cloned())
+        }
+
+        async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(namespace.into(), key.into()));
+            Ok(())
+        }
     }
 
     fn advertisement(
@@ -1172,5 +1344,76 @@ mod tests {
                 .iter()
                 .any(|rule| rule.id == "local-break-glass")
         );
+    }
+
+    #[tokio::test]
+    async fn secret_backed_primary_creates_stable_signed_enrollment_and_policy_exports() {
+        let secrets = Arc::new(TestSecrets::default());
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::with_secret_store(secrets.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"master_slave","local_node_id":"primary","master_node_id":"primary"}),
+            )
+            .await
+            .unwrap();
+        let first: NodeEnrollmentRequest = serde_json::from_value(
+            plugin
+                .invoke("create_enrollment_request", serde_json::json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let second: NodeEnrollmentRequest = serde_json::from_value(
+            plugin
+                .invoke("create_enrollment_request", serde_json::json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        validate_enrollment_request(&first, now_unix_seconds().unwrap()).unwrap();
+        assert_eq!(first.identity_public_key, second.identity_public_key);
+        assert_ne!(first.nonce, second.nonce);
+        assert_eq!(
+            secrets
+                .get(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY)
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+            32
+        );
+
+        PolicyEngine::new(state)
+            .upsert_rule(&AclRule {
+                id: "family".into(),
+                priority: 1,
+                subject: AclSubject::Group("family".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        let snapshot: NodePolicySnapshot = serde_json::from_value(
+            plugin
+                .invoke("create_policy_snapshot", serde_json::json!({"sequence":1}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let peer = NodePeer {
+            node_id: "primary".into(),
+            identity_public_key: first.identity_public_key,
+            revoked: false,
+        };
+        validate_policy_snapshot(&snapshot, &peer, now_unix_seconds().unwrap()).unwrap();
     }
 }

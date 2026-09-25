@@ -15,6 +15,8 @@ url.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
 homekhelper-core = { path = "../../crates/homekhelper-core" }
+homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
+getrandom.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
