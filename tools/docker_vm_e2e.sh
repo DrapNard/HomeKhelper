@@ -26,6 +26,7 @@ readonly override_file="$override_directory/docker-e2e.conf"
 readonly container_name='homekhelper-docker-e2e'
 readonly port_container_name='homekhelper-docker-port-e2e'
 readonly volume_container_name='homekhelper-docker-volume-e2e'
+readonly rollback_volume_container_name='homekhelper-docker-volume-rollback-e2e'
 readonly network_name='homekhelper-network-e2e'
 readonly secondary_network_name='homekhelper-network-e2e-secondary'
 readonly stack_network_name='homekhelper-stack-network-e2e'
@@ -42,9 +43,12 @@ cleanup() {
   docker rm --force "$container_name" >/dev/null 2>&1 || true
   docker rm --force "$port_container_name" >/dev/null 2>&1 || true
   docker rm --force "$volume_container_name" >/dev/null 2>&1 || true
+  docker rm --force "$rollback_volume_container_name" >/dev/null 2>&1 || true
   docker rm --force "$cli_container_name" >/dev/null 2>&1 || true
   btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data" >/dev/null 2>&1 || true
-  rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
+  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
+  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
+  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name" >/dev/null 2>&1 || true
   docker network rm "$network_name" >/dev/null 2>&1 || true
   docker network rm "$secondary_network_name" >/dev/null 2>&1 || true
   docker network rm "$stack_network_name" >/dev/null 2>&1 || true
@@ -72,6 +76,7 @@ docker image inspect "$image" >/dev/null 2>&1 || docker pull --quiet "$image"
 docker rm --force "$container_name" >/dev/null 2>&1 || true
 docker rm --force "$port_container_name" >/dev/null 2>&1 || true
 docker rm --force "$volume_container_name" >/dev/null 2>&1 || true
+docker rm --force "$rollback_volume_container_name" >/dev/null 2>&1 || true
 docker create --name "$container_name" --network none --restart=no "$image" sleep 600 >/dev/null
 
 admin_password=$(printf '%s' "$admin_password_base64" | base64 --decode)
@@ -268,6 +273,16 @@ volume_path="/var/lib/homekhelper/privileged-containers/$volume_container_name/a
 btrfs subvolume show "$volume_path" >/dev/null
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=zstd'
 docker inspect --format '{{json .Mounts}}' "$volume_container_name" | grep --fixed-strings --quiet "$volume_path"
+
+# The runtime create itself can still fail after the helper has created a bind-mount source.
+# That source is a transaction participant: a failed request must remove only the newly-created
+# Btrfs subvolume, without touching already-existing application data.
+docker create --name "$rollback_volume_container_name" --network none --restart=no "$image" sleep 600 >/dev/null
+if invoke create "{\"id\":\"$rollback_volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null 2>&1; then
+  printf '%s\n' 'duplicate Docker create unexpectedly succeeded' >&2
+  exit 1
+fi
+! test -e "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name/app-data"
 
 # The plugin rejects argument-shaped input before it crosses the privileged Unix socket.
 unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \

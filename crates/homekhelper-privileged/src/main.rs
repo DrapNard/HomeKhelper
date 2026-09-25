@@ -31,6 +31,15 @@ struct BoundedCapture {
     exceeded: bool,
 }
 
+/// A directory created while preparing a container.  Container runtimes do not have a
+/// transaction spanning `create` and the helper-created bind mounts, so this small record lets
+/// us roll back only paths made by the failing request.  Existing application data is never
+/// included here.
+struct NewlyCreatedManagedVolume {
+    path: PathBuf,
+    is_btrfs_subvolume: bool,
+}
+
 /// Drain a child pipe completely while retaining only a bounded prefix. Draining after the limit
 /// is essential: stopping the reader would leave the child blocked on a full pipe.
 fn drain_bounded<R: Read>(mut reader: R, limit: usize) -> std::io::Result<BoundedCapture> {
@@ -394,145 +403,155 @@ impl SystemActions for LinuxActions {
             ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
             ContainerRuntime::Podman => ("/usr/bin/podman", "Podman"),
         };
-        let mut command = system_command(binary);
-        match action {
-            ContainerAction::List => {
-                command.args(["ps", "--all", "--format", "{{json .}}"]);
-            }
-            ContainerAction::NetworkList => {
-                command.args(["network", "ls", "--format", "{{json .}}"]);
-            }
-            ContainerAction::PullImage => {
-                command.args(["image", "pull", image.expect("validated container image")]);
-            }
-            ContainerAction::Create => {
-                command.args([
-                    "create",
-                    "--pull",
-                    "never",
-                    "--name",
-                    id.expect("validated container id"),
-                ]);
-                if let Some(network) = network {
-                    command.args(["--network", network]);
+        let rollback_after_failure = matches!(action, ContainerAction::Create);
+        let mut newly_created_volumes = Vec::new();
+        let result = (|| -> Result<String> {
+            let mut command = system_command(binary);
+            match action {
+                ContainerAction::List => {
+                    command.args(["ps", "--all", "--format", "{{json .}}"]);
                 }
-                for device in devices {
-                    let device_path = verified_device_path(&device.host_path)?;
-                    let access = if device.read_only { "r" } else { "rwm" };
-                    command.arg("--device").arg(format!(
-                        "{}:{}:{access}",
-                        device_path.display(),
-                        device_path.display()
-                    ));
+                ContainerAction::NetworkList => {
+                    command.args(["network", "ls", "--format", "{{json .}}"]);
                 }
-                for port in ports {
-                    let protocol = match port.protocol {
-                        ContainerPortProtocol::Tcp => "",
-                        ContainerPortProtocol::Udp => "/udp",
-                    };
-                    command.arg("--publish").arg(format!(
-                        "{}:{}{protocol}",
-                        port.host_port, port.container_port
-                    ));
+                ContainerAction::PullImage => {
+                    command.args(["image", "pull", image.expect("validated container image")]);
                 }
-                for volume in volumes {
-                    let source = managed_volume_path(id.expect("validated container id"), volume)?;
-                    let mode = if volume.read_only { ",readonly" } else { "" };
-                    command.arg("--mount").arg(format!(
-                        "type=bind,src={},dst={}{}",
-                        source.display(),
-                        volume.mount_path,
-                        mode
-                    ));
+                ContainerAction::Create => {
+                    command.args([
+                        "create",
+                        "--pull",
+                        "never",
+                        "--name",
+                        id.expect("validated container id"),
+                    ]);
+                    if let Some(network) = network {
+                        command.args(["--network", network]);
+                    }
+                    for device in devices {
+                        let device_path = verified_device_path(&device.host_path)?;
+                        let access = if device.read_only { "r" } else { "rwm" };
+                        command.arg("--device").arg(format!(
+                            "{}:{}:{access}",
+                            device_path.display(),
+                            device_path.display()
+                        ));
+                    }
+                    for port in ports {
+                        let protocol = match port.protocol {
+                            ContainerPortProtocol::Tcp => "",
+                            ContainerPortProtocol::Udp => "/udp",
+                        };
+                        command.arg("--publish").arg(format!(
+                            "{}:{}{protocol}",
+                            port.host_port, port.container_port
+                        ));
+                    }
+                    for volume in volumes {
+                        let source =
+                            managed_volume_path(id.expect("validated container id"), volume)?;
+                        newly_created_volumes.extend(source.created);
+                        let mode = if volume.read_only { ",readonly" } else { "" };
+                        command.arg("--mount").arg(format!(
+                            "type=bind,src={},dst={}{}",
+                            source.path.display(),
+                            volume.mount_path,
+                            mode
+                        ));
+                    }
+                    command.arg(image.expect("validated container image"));
                 }
-                command.arg(image.expect("validated container image"));
-            }
-            ContainerAction::Logs => {
-                command.args(["logs", "--tail", "200", id.expect("validated container id")]);
-            }
-            ContainerAction::NetworkCreate => {
-                let network = id.expect("validated network id");
-                if container_network_exists(binary, network)? {
-                    return Ok(String::new());
+                ContainerAction::Logs => {
+                    command.args(["logs", "--tail", "200", id.expect("validated container id")]);
                 }
-                command.args(["network", "create", network]);
-            }
-            ContainerAction::NetworkRemove => {
-                command.args(["network", "rm", id.expect("validated network id")]);
-            }
-            ContainerAction::NetworkConnect => {
-                let container = id.expect("validated container id");
-                let network = network.expect("validated network id");
-                if container_network_is_attached(binary, container, network)? {
-                    return Ok(String::new());
+                ContainerAction::NetworkCreate => {
+                    let network = id.expect("validated network id");
+                    if container_network_exists(binary, network)? {
+                        return Ok(String::new());
+                    }
+                    command.args(["network", "create", network]);
                 }
-                command.args(["network", "connect", network, container]);
-            }
-            ContainerAction::NetworkDisconnect => {
-                let container = id.expect("validated container id");
-                let network = network.expect("validated network id");
-                if !container_network_is_attached(binary, container, network)? {
-                    return Ok(String::new());
+                ContainerAction::NetworkRemove => {
+                    command.args(["network", "rm", id.expect("validated network id")]);
                 }
-                command.args(["network", "disconnect", network, container]);
+                ContainerAction::NetworkConnect => {
+                    let container = id.expect("validated container id");
+                    let network = network.expect("validated network id");
+                    if container_network_is_attached(binary, container, network)? {
+                        return Ok(String::new());
+                    }
+                    command.args(["network", "connect", network, container]);
+                }
+                ContainerAction::NetworkDisconnect => {
+                    let container = id.expect("validated container id");
+                    let network = network.expect("validated network id");
+                    if !container_network_is_attached(binary, container, network)? {
+                        return Ok(String::new());
+                    }
+                    command.args(["network", "disconnect", network, container]);
+                }
+                ContainerAction::Start => {
+                    command.args(["start", id.expect("validated container id")]);
+                }
+                ContainerAction::Stop => {
+                    command.args(["stop", "--time", "10", id.expect("validated container id")]);
+                }
+                ContainerAction::Restart => {
+                    command.args([
+                        "restart",
+                        "--time",
+                        "10",
+                        id.expect("validated container id"),
+                    ]);
+                }
+                ContainerAction::Remove => {
+                    command.args(["rm", "--force", id.expect("validated container id")]);
+                }
+            };
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = command
+                .spawn()
+                .with_context(|| format!("run {display_name} lifecycle command"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .context("container runtime stdout was not captured")?;
+            let stderr = child
+                .stderr
+                .take()
+                .context("container runtime stderr was not captured")?;
+            let stdout_capture = std::thread::spawn(move || {
+                drain_bounded(stdout, homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES)
+            });
+            // Error details are useful for an authorized administrator, but only a small prefix is
+            // retained. The rest is still drained to avoid deadlocking a noisy runtime process.
+            let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
+            let status = child
+                .wait()
+                .with_context(|| format!("wait for {display_name} lifecycle command"))?;
+            let stdout = join_capture(stdout_capture, "container runtime stdout")?;
+            let stderr = join_capture(stderr_capture, "container runtime stderr")?;
+            if stdout.exceeded {
+                bail!("{display_name} lifecycle command output exceeds its limit")
             }
-            ContainerAction::Start => {
-                command.args(["start", id.expect("validated container id")]);
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&stderr.bytes);
+                let detail = stderr.trim();
+                if detail.is_empty() {
+                    bail!("{display_name} lifecycle command failed")
+                }
+                // This response crosses back to an authorized container administrator. Bound it so
+                // a malicious image/runtime cannot turn an error into an unbounded helper response.
+                let detail: String = detail.chars().take(1024).collect();
+                bail!("{display_name} lifecycle command failed: {detail}")
             }
-            ContainerAction::Stop => {
-                command.args(["stop", "--time", "10", id.expect("validated container id")]);
-            }
-            ContainerAction::Restart => {
-                command.args([
-                    "restart",
-                    "--time",
-                    "10",
-                    id.expect("validated container id"),
-                ]);
-            }
-            ContainerAction::Remove => {
-                command.args(["rm", "--force", id.expect("validated container id")]);
-            }
-        };
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("run {display_name} lifecycle command"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("container runtime stdout was not captured")?;
-        let stderr = child
-            .stderr
-            .take()
-            .context("container runtime stderr was not captured")?;
-        let stdout_capture = std::thread::spawn(move || {
-            drain_bounded(stdout, homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES)
-        });
-        // Error details are useful for an authorized administrator, but only a small prefix is
-        // retained. The rest is still drained to avoid deadlocking a noisy runtime process.
-        let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
-        let status = child
-            .wait()
-            .with_context(|| format!("wait for {display_name} lifecycle command"))?;
-        let stdout = join_capture(stdout_capture, "container runtime stdout")?;
-        let stderr = join_capture(stderr_capture, "container runtime stderr")?;
-        if stdout.exceeded {
-            bail!("{display_name} lifecycle command output exceeds its limit")
+            String::from_utf8(stdout.bytes)
+                .with_context(|| format!("{display_name} lifecycle output is not UTF-8"))
+        })();
+        if rollback_after_failure && result.is_err() {
+            rollback_newly_created_managed_volumes(&newly_created_volumes);
         }
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr.bytes);
-            let detail = stderr.trim();
-            if detail.is_empty() {
-                bail!("{display_name} lifecycle command failed")
-            }
-            // This response crosses back to an authorized container administrator. Bound it so
-            // a malicious image/runtime cannot turn an error into an unbounded helper response.
-            let detail: String = detail.chars().take(1024).collect();
-            bail!("{display_name} lifecycle command failed: {detail}")
-        }
-        String::from_utf8(stdout.bytes)
-            .with_context(|| format!("{display_name} lifecycle output is not UTF-8"))
+        result
     }
 
     fn format_storage(&self, command: &StorageFormatCommand) -> Result<()> {
@@ -724,7 +743,12 @@ fn network_map_contains(output: &[u8], network: &str) -> Result<bool> {
         .is_some_and(|networks| networks.contains_key(network)))
 }
 
-fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<PathBuf> {
+struct ManagedVolumePath {
+    path: PathBuf,
+    created: Vec<NewlyCreatedManagedVolume>,
+}
+
+fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<ManagedVolumePath> {
     // Installed by the root-only Debian installer. Unlike /var/lib/homekhelper itself, this
     // child is not daemon writable, so the helper never follows a daemon-supplied symlink.
     let root = Path::new("/var/lib/homekhelper/privileged-containers");
@@ -738,30 +762,49 @@ fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<Path
         bail!("managed container volume root is not securely owned")
     }
     let root = fs::canonicalize(root)?;
+    let btrfs = filesystem_is_btrfs(&root)?;
     let container_root = root.join(container);
-    fs::create_dir(&container_root).or_else(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            Ok(())
+    let mut created = Vec::new();
+    if !container_root.exists() {
+        if btrfs {
+            run_btrfs([
+                "subvolume",
+                "create",
+                container_root
+                    .to_str()
+                    .context("managed container root path")?,
+            ])?;
         } else {
-            Err(error)
+            fs::create_dir(&container_root)?;
         }
-    })?;
+        created.push(NewlyCreatedManagedVolume {
+            path: container_root.clone(),
+            is_btrfs_subvolume: btrfs,
+        });
+    }
     let container_metadata = fs::symlink_metadata(&container_root)?;
     if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
         bail!("managed container root is not a real directory")
     }
     let path = container_root.join(&volume.name);
-    let btrfs = filesystem_is_btrfs(&root)?;
     if !path.exists() {
-        if btrfs {
+        let create = if btrfs {
             run_btrfs([
                 "subvolume",
                 "create",
                 path.to_str().context("managed volume path")?,
-            ])?;
+            ])
         } else {
-            fs::create_dir(&path)?;
+            fs::create_dir(&path).map_err(Into::into)
+        };
+        if let Err(error) = create {
+            rollback_newly_created_managed_volumes(&created);
+            return Err(error);
         }
+        created.push(NewlyCreatedManagedVolume {
+            path: path.clone(),
+            is_btrfs_subvolume: btrfs,
+        });
     }
     let metadata = fs::symlink_metadata(&path)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -788,7 +831,31 @@ fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<Path
             algorithm,
         ])?;
     }
-    Ok(path)
+    Ok(ManagedVolumePath { path, created })
+}
+
+/// Best-effort compensation for a failed container creation.  The paths were freshly created
+/// by this request, live below a root-owned helper directory, and are deleted in reverse order
+/// so a future nested layout remains safe.  We intentionally preserve the original runtime
+/// error: a cleanup failure must not make the browser believe the workload was created.
+fn rollback_newly_created_managed_volumes(volumes: &[NewlyCreatedManagedVolume]) {
+    for volume in volumes.iter().rev() {
+        let result = if volume.is_btrfs_subvolume {
+            run_btrfs([
+                "subvolume",
+                "delete",
+                volume.path.to_string_lossy().as_ref(),
+            ])
+        } else {
+            fs::remove_dir(&volume.path).map_err(Into::into)
+        };
+        if result.is_err() {
+            eprintln!(
+                "homekhelper-privileged: could not roll back newly created managed volume {}",
+                volume.path.display()
+            );
+        }
+    }
 }
 
 fn filesystem_is_btrfs(path: &Path) -> Result<bool> {
@@ -1103,6 +1170,34 @@ mod tests {
         fs::write(&path, "not a socket").unwrap();
         assert!(bind_socket(&path).is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_container_cleanup_removes_only_new_directory_volumes() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-volume-rollback-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let new_volume = root.join("new");
+        let existing_volume = root.join("existing");
+        fs::create_dir_all(&new_volume).unwrap();
+        fs::create_dir_all(&existing_volume).unwrap();
+        fs::write(existing_volume.join("keep"), "application data").unwrap();
+
+        rollback_newly_created_managed_volumes(&[NewlyCreatedManagedVolume {
+            path: new_volume.clone(),
+            is_btrfs_subvolume: false,
+        }]);
+
+        assert!(!new_volume.exists());
+        assert_eq!(
+            fs::read_to_string(existing_volume.join("keep")).unwrap(),
+            "application data"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]
