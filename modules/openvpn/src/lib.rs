@@ -4,11 +4,13 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
 };
+use homekhelper_privileged::{OpenVpnServerApply, PrivilegedRequest, PrivilegedResponse};
+use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::RwLock,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::{
@@ -81,6 +83,66 @@ pub struct OpenVpnClient {
 pub struct OpenVpnPlugin {
     socket: PathBuf,
     state: RwLock<Option<StateStore>>,
+    secrets: Option<Arc<dyn SecretStore>>,
+    applier: Option<Arc<dyn OpenVpnApplier>>,
+}
+
+#[async_trait]
+pub trait OpenVpnApplier: Send + Sync {
+    async fn apply(&self, server: OpenVpnServerApply) -> Result<()>;
+    async fn remove(&self, id: String) -> Result<()>;
+}
+
+pub struct UnixSocketOpenVpnApplier {
+    socket: PathBuf,
+}
+
+impl UnixSocketOpenVpnApplier {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+    async fn request(&self, request: PrivilegedRequest) -> Result<()> {
+        let request = serde_json::to_vec(&request)?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("OpenVPN request exceeds the privileged helper limit")
+        }
+        let mut stream = timeout(MANAGEMENT_TIMEOUT, UnixStream::connect(&self.socket))
+            .await
+            .map_err(|_| anyhow!("connect to privileged OpenVPN helper timed out"))??;
+        stream.write_all(&request).await?;
+        stream.shutdown().await?;
+        let mut response = Vec::new();
+        stream
+            .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+            .read_to_end(&mut response)
+            .await?;
+        if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("privileged OpenVPN response exceeds its limit")
+        }
+        match serde_json::from_slice(&response)? {
+            PrivilegedResponse::Applied => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged OpenVPN apply rejected: {message}")
+            }
+            _ => bail!("privileged OpenVPN helper returned an unexpected response"),
+        }
+    }
+}
+
+#[async_trait]
+impl OpenVpnApplier for UnixSocketOpenVpnApplier {
+    async fn apply(&self, server: OpenVpnServerApply) -> Result<()> {
+        self.request(PrivilegedRequest::ApplyOpenVpn {
+            servers: vec![server],
+        })
+        .await
+    }
+    async fn remove(&self, id: String) -> Result<()> {
+        self.request(PrivilegedRequest::RemoveOpenVpn { ids: vec![id] })
+            .await
+    }
 }
 
 impl OpenVpnPlugin {
@@ -92,7 +154,20 @@ impl OpenVpnPlugin {
         Ok(Self {
             socket,
             state: RwLock::new(None),
+            secrets: None,
+            applier: None,
         })
+    }
+
+    pub fn with_secret_store_and_applier(
+        socket: impl Into<PathBuf>,
+        secrets: Arc<dyn SecretStore>,
+        applier: Arc<dyn OpenVpnApplier>,
+    ) -> Result<Self> {
+        let mut plugin = Self::new(socket)?;
+        plugin.secrets = Some(secrets);
+        plugin.applier = Some(applier);
+        Ok(plugin)
     }
 
     fn store(&self) -> Result<StateStore> {
@@ -102,6 +177,75 @@ impl OpenVpnPlugin {
             .clone()
             .ok_or_else(|| anyhow!("OpenVPN plugin is not initialized"))
     }
+
+    fn plan(&self, id: &str) -> Result<OpenVpnServerPlan> {
+        validate_id(id)?;
+        self.store()?
+            .get(PLAN_NAMESPACE, id)?
+            .ok_or_else(|| anyhow!("OpenVPN server plan does not exist"))
+            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))
+    }
+
+    async fn apply_plan(&self, id: &str) -> Result<()> {
+        let plan = self.plan(id)?;
+        validate_server_plan(&plan)?;
+        let secrets = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| anyhow!("OpenVPN secret access is unavailable"))?;
+        let ca_certificate = secrets
+            .get("vpn.openvpn", &plan.ca_secret_key)
+            .await?
+            .ok_or_else(|| anyhow!("OpenVPN CA certificate is not present in SecretStore"))?;
+        let certificate = secrets
+            .get("vpn.openvpn", &plan.certificate_secret_key)
+            .await?
+            .ok_or_else(|| anyhow!("OpenVPN certificate is not present in SecretStore"))?;
+        let private_key = secrets
+            .get("vpn.openvpn", &plan.private_key_secret_key)
+            .await?
+            .ok_or_else(|| anyhow!("OpenVPN private key is not present in SecretStore"))?;
+        self.applier
+            .as_ref()
+            .ok_or_else(|| anyhow!("OpenVPN privileged apply is unavailable"))?
+            .apply(OpenVpnServerApply {
+                id: plan.id,
+                bind_address: plan
+                    .bind_address
+                    .parse()
+                    .map_err(|_| anyhow!("OpenVPN bind address is invalid"))?,
+                port: plan.port,
+                network: plan.network,
+                ca_certificate: String::from_utf8(ca_certificate)
+                    .map_err(|_| anyhow!("OpenVPN CA certificate is not valid UTF-8"))?,
+                certificate: String::from_utf8(certificate)
+                    .map_err(|_| anyhow!("OpenVPN certificate is not valid UTF-8"))?,
+                private_key: String::from_utf8(private_key)
+                    .map_err(|_| anyhow!("OpenVPN private key is not valid UTF-8"))?,
+            })
+            .await
+    }
+
+    async fn stop_server(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        self.applier
+            .as_ref()
+            .ok_or_else(|| anyhow!("OpenVPN privileged apply is unavailable"))?
+            .remove(id.into())
+            .await
+    }
+}
+
+fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 63
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        bail!("OpenVPN server identifier is invalid")
+    }
+    Ok(())
 }
 
 fn display_field(value: &str, label: &str) -> Result<String> {
@@ -213,7 +357,7 @@ impl Plugin for OpenVpnPlugin {
             kind: OperationKind::Query,
             capability: "vpn.openvpn.view".into(),
             input_example: serde_json::json!({}),
-        }, PluginOperation { id: "upsert_server_plan".into(), title: "Create or update OpenVPN server plan".into(), description: "Persist a validated OpenVPN server plan with SecretStore references; this does not start OpenVPN.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"home","bind_address":"127.0.0.1","port":1194,"network":"10.8.0.0/24","ca_secret_key":"ca","certificate_secret_key":"cert","private_key_secret_key":"key"}) }]
+        }, PluginOperation { id: "upsert_server_plan".into(), title: "Create or update OpenVPN server plan".into(), description: "Persist a validated OpenVPN server plan with SecretStore references; this does not start OpenVPN.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"home","bind_address":"127.0.0.1","port":1194,"network":"10.8.0.0/24","ca_secret_key":"ca","certificate_secret_key":"cert","private_key_secret_key":"key"}) }, PluginOperation { id: "apply_server_plan".into(), title: "Apply OpenVPN server plan".into(), description: "Read credentials transiently from SecretStore and activate the typed OpenVPN server through the privileged helper.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"home"}) }, PluginOperation { id: "stop_server".into(), title: "Stop OpenVPN server".into(), description: "Stop only a helper-managed OpenVPN server and erase its volatile credentials.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"home"}) }]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
@@ -223,6 +367,13 @@ impl Plugin for OpenVpnPlugin {
             let plan: OpenVpnServerPlan = serde_json::from_value(input.clone())?;
             validate_server_plan(&plan)?;
             Ok(format!("vpn:openvpn:{}", plan.id))
+        } else if matches!(operation, "apply_server_plan" | "stop_server") {
+            let id = input
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("OpenVPN server id is required"))?;
+            validate_id(id)?;
+            Ok(format!("vpn:openvpn:{id}"))
         } else {
             bail!("unknown OpenVPN operation or invalid input")
         }
@@ -238,6 +389,22 @@ impl Plugin for OpenVpnPlugin {
                     .put(PLAN_NAMESPACE, &plan.id, &serde_json::to_string(&plan)?)?;
                 Ok(serde_json::to_value(plan)?)
             }
+            "apply_server_plan" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("validated OpenVPN server id");
+                self.apply_plan(id).await?;
+                Ok(serde_json::json!({"applied": true}))
+            }
+            "stop_server" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("validated OpenVPN server id");
+                self.stop_server(id).await?;
+                Ok(serde_json::json!({"stopped": true}))
+            }
             _ => bail!("unknown OpenVPN operation"),
         }
     }
@@ -245,6 +412,67 @@ impl Plugin for OpenVpnPlugin {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use homekhelper_events::EventBus;
+    use homekhelper_secrets::SecretBackendKind;
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    #[derive(Default)]
+    struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>);
+
+    #[async_trait]
+    impl SecretStore for TestSecrets {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::EncryptedVault
+        }
+        async fn put(&self, namespace: &str, key: &str, value: &[u8]) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert((namespace.into(), key.into()), value.into());
+            Ok(())
+        }
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(namespace.into(), key.into()))
+                .cloned())
+        }
+        async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(namespace.into(), key.into()));
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TestApplier(Mutex<Vec<OpenVpnServerApply>>);
+    #[async_trait]
+    impl OpenVpnApplier for TestApplier {
+        async fn apply(&self, server: OpenVpnServerApply) -> Result<()> {
+            self.0.lock().unwrap().push(server);
+            Ok(())
+        }
+        async fn remove(&self, _: String) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn plan() -> OpenVpnServerPlan {
+        OpenVpnServerPlan {
+            id: "home".into(),
+            bind_address: "127.0.0.1".into(),
+            port: 1194,
+            network: "10.8.0.0/24".into(),
+            ca_secret_key: "ca".into(),
+            certificate_secret_key: "certificate".into(),
+            private_key_secret_key: "private-key".into(),
+        }
+    }
     #[test]
     fn openvpn_status_rows_are_bounded_and_complete() {
         let clients = super::parse_clients(
@@ -267,18 +495,55 @@ mod tests {
 
     #[test]
     fn server_plans_reject_unsafe_networks_and_secret_references() {
-        let plan = super::OpenVpnServerPlan {
-            id: "home".into(),
-            bind_address: "127.0.0.1".into(),
-            port: 1194,
-            network: "10.8.0.0/24".into(),
-            ca_secret_key: "ca".into(),
-            certificate_secret_key: "certificate".into(),
-            private_key_secret_key: "private-key".into(),
-        };
-        super::validate_server_plan(&plan).unwrap();
+        let plan = plan();
+        validate_server_plan(&plan).unwrap();
         let mut invalid = plan;
         invalid.private_key_secret_key = "../key".into();
-        assert!(super::validate_server_plan(&invalid).is_err());
+        assert!(validate_server_plan(&invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_reads_secrets_only_transiently_and_never_persists_them() {
+        let secrets = Arc::new(TestSecrets::default());
+        let applier = Arc::new(TestApplier::default());
+        let plugin = OpenVpnPlugin::with_secret_store_and_applier(
+            "/run/openvpn.sock",
+            secrets.clone(),
+            applier.clone(),
+        )
+        .unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert_server_plan", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("ca", b"ca-pem".as_slice()),
+            ("certificate", b"certificate-pem"),
+            ("private-key", b"private-pem"),
+        ] {
+            secrets.put("vpn.openvpn", key, value).await.unwrap();
+        }
+        plugin
+            .invoke("apply_server_plan", serde_json::json!({"id":"home"}))
+            .await
+            .unwrap();
+        let applied = applier.0.lock().unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].private_key, "private-pem");
+        let persisted = plugin
+            .store()
+            .unwrap()
+            .get(PLAN_NAMESPACE, "home")
+            .unwrap()
+            .unwrap();
+        assert!(!persisted.contains("private-pem"));
+        assert!(!persisted.contains("certificate-pem"));
     }
 }

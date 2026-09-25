@@ -1206,7 +1206,10 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "homekhelper-events",
  "homekhelper-plugin-api",
+ "homekhelper-privileged",
+ "homekhelper-secrets",
  "homekhelper-state",
  "ipnet",
  "serde",
@@ -1481,6 +1484,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "ipnet",
  "libc",
  "serde",
  "serde_json",

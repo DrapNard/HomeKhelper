@@ -3,9 +3,9 @@ use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, ContainerVolume,
     ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
-    PrivilegedResponse, ShareDefinition, ShareProvider, StorageFilesystemFormat,
-    StorageFormatCommand, SystemActions, WireGuardInterfaceApply, handle_request, plan,
-    request_from_reader,
+    OpenVpnServerApply, PrivilegedResponse, ShareDefinition, ShareProvider,
+    StorageFilesystemFormat, StorageFormatCommand, SystemActions, WireGuardInterfaceApply,
+    handle_request, plan, request_from_reader,
 };
 use std::{
     collections::BTreeSet,
@@ -281,6 +281,110 @@ fn apply_new_wireguard_interface(interface: &WireGuardInterfaceApply) -> Result<
     result
 }
 
+fn openvpn_server_config(server: &OpenVpnServerApply, directory: &Path) -> String {
+    let prefix = directory.join(&server.id);
+    format!(
+        "mode server\nproto udp\nlocal {}\nport {}\ndev tun-{}\ntopology subnet\nserver {}\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
+        server.bind_address,
+        server.port,
+        server.id,
+        server.network,
+        prefix.join("ca.crt").display(),
+        prefix.join("server.crt").display(),
+        prefix.join("server.key").display(),
+    )
+}
+
+/// Store transient root-only OpenVPN inputs, validate the staged configuration, then hand it to
+/// an administrator-provisioned template unit.  The old directory is retained until the new
+/// service is up and is restored if either validation or restart fails.
+fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<()> {
+    let live = runtime.join(&server.id);
+    let staged = runtime.join(format!(".{}-{}.new", server.id, std::process::id()));
+    let backup = runtime.join(format!(".{}-{}.old", server.id, std::process::id()));
+    fs::create_dir_all(runtime).context("create OpenVPN runtime directory")?;
+    if staged.exists() || backup.exists() {
+        bail!("OpenVPN staging path already exists")
+    }
+    fs::create_dir(&staged).context("create OpenVPN staging directory")?;
+    let write = |name: &str, value: &[u8]| -> Result<()> {
+        let path = staged.join(name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(value)?;
+        file.sync_all()?;
+        Ok(())
+    };
+    let result = (|| {
+        write("ca.crt", server.ca_certificate.as_bytes())?;
+        write("server.crt", server.certificate.as_bytes())?;
+        write("server.key", server.private_key.as_bytes())?;
+        write(
+            "server.conf",
+            openvpn_server_config(server, runtime).as_bytes(),
+        )?;
+        let config = staged.join("server.conf");
+        run_wireguard_status(
+            system_command("/usr/sbin/openvpn").args([
+                "--config",
+                config
+                    .to_str()
+                    .context("OpenVPN staged configuration path")?,
+                "--test-crypto",
+            ]),
+            "configuration validation",
+        )?;
+        if live.exists() {
+            fs::rename(&live, &backup).context("backup active OpenVPN runtime")?;
+        }
+        fs::rename(&staged, &live).context("activate OpenVPN runtime")?;
+        let status = system_command("/usr/bin/systemctl")
+            .args([
+                "restart",
+                &format!("homekhelper-openvpn@{}.service", server.id),
+            ])
+            .status()
+            .context("restart OpenVPN service")?;
+        if !status.success() {
+            bail!("OpenVPN service restart failed")
+        }
+        if backup.exists() {
+            fs::remove_dir_all(&backup).context("remove OpenVPN runtime backup")?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if live.exists() && backup.exists() {
+            let failed = runtime.join(format!(".{}-{}.failed", server.id, std::process::id()));
+            let _ = fs::rename(&live, &failed);
+            let _ = fs::rename(&backup, &live);
+            let _ = system_command("/usr/bin/systemctl")
+                .args([
+                    "restart",
+                    &format!("homekhelper-openvpn@{}.service", server.id),
+                ])
+                .status();
+            let _ = fs::remove_dir_all(failed);
+        } else if live.exists() {
+            // A first activation has no previous runtime to restore.  Do not leave its failed
+            // credential material on disk or let systemd retry a configuration we rejected.
+            let _ = system_command("/usr/bin/systemctl")
+                .args([
+                    "stop",
+                    &format!("homekhelper-openvpn@{}.service", server.id),
+                ])
+                .status();
+            let _ = fs::remove_dir_all(&live);
+        }
+        let _ = fs::remove_dir_all(&staged);
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl SystemActions for LinuxActions {
     fn validate_samba(&self, configuration: &Path) -> Result<()> {
         let status = system_command("testparm")
@@ -386,6 +490,37 @@ impl SystemActions for LinuxActions {
             delete_wireguard_interface(name)?;
         }
         forget_owned_wireguard_interfaces(names)
+    }
+
+    fn apply_openvpn(
+        &self,
+        servers: &[OpenVpnServerApply],
+        runtime_directory: &Path,
+    ) -> Result<()> {
+        for server in servers {
+            // Each server retains its prior runtime directory until its own restart completes.
+            // Independently managed VPNs are not interrupted because another endpoint is bad.
+            apply_openvpn_server(server, runtime_directory)?;
+        }
+        Ok(())
+    }
+
+    fn remove_openvpn(&self, ids: &[String], runtime_directory: &Path) -> Result<()> {
+        for id in ids {
+            let live = runtime_directory.join(id);
+            if !live.is_dir() {
+                bail!("OpenVPN runtime is not owned by the privileged helper")
+            }
+            let status = system_command("/usr/bin/systemctl")
+                .args(["stop", &format!("homekhelper-openvpn@{id}.service")])
+                .status()
+                .context("stop OpenVPN service")?;
+            if !status.success() {
+                bail!("OpenVPN service stop failed")
+            }
+            fs::remove_dir_all(&live).context("remove OpenVPN runtime material")?;
+        }
+        Ok(())
     }
 
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {

@@ -32,7 +32,7 @@ use homekhelper_module_nodes::NodesPlugin;
 use homekhelper_module_nodes_mesh::NodesMeshPlugin;
 use homekhelper_module_nodes_primary_secondary::NodesPrimarySecondaryPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
-use homekhelper_module_openvpn::OpenVpnPlugin;
+use homekhelper_module_openvpn::{OpenVpnPlugin, UnixSocketOpenVpnApplier};
 use homekhelper_module_podman::PodmanPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_raid::RaidPlugin;
@@ -604,8 +604,15 @@ async fn main() -> Result<()> {
         }
     }
     if config.nodes_enabled {
+        let secrets_root = config
+            .state_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("secrets");
         core.plugins
-            .register(Arc::new(NodesPlugin::default()))
+            .register(Arc::new(NodesPlugin::with_secret_store(Arc::from(
+                platform_default(secrets_root),
+            ))))
             .await?;
         core.plugins
             .register(Arc::new(NodesMeshPlugin::default()))
@@ -634,9 +641,22 @@ async fn main() -> Result<()> {
             .await?;
     }
     if let Some(socket) = config.openvpn_management_socket.as_ref() {
-        core.plugins
-            .register(Arc::new(OpenVpnPlugin::new(socket)?))
-            .await?;
+        let secrets_root = config
+            .state_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("secrets");
+        let openvpn: Arc<dyn Plugin> =
+            if let Some(helper_socket) = config.privileged_socket.as_ref() {
+                Arc::new(OpenVpnPlugin::with_secret_store_and_applier(
+                    socket,
+                    Arc::from(platform_default(secrets_root)),
+                    Arc::new(UnixSocketOpenVpnApplier::new(helper_socket)),
+                )?)
+            } else {
+                Arc::new(OpenVpnPlugin::new(socket)?)
+            };
+        core.plugins.register(openvpn).await?;
     }
     #[cfg(target_os = "linux")]
     if config.kvm_runtime && KvmPlugin::is_available() {

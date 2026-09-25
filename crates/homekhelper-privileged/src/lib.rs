@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{Read, Write},
     net::IpAddr,
@@ -205,6 +206,35 @@ pub struct WireGuardPeerApply {
     pub endpoint: Option<String>,
 }
 
+/// A transient OpenVPN server configuration.  Certificate and key values come from the daemon's
+/// SecretStore immediately before this request is sent; they are never part of a persisted plan
+/// or logged through `Debug`.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OpenVpnServerApply {
+    pub id: String,
+    pub bind_address: IpAddr,
+    pub port: u16,
+    pub network: String,
+    pub ca_certificate: String,
+    pub certificate: String,
+    pub private_key: String,
+}
+
+impl std::fmt::Debug for OpenVpnServerApply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenVpnServerApply")
+            .field("id", &self.id)
+            .field("bind_address", &self.bind_address)
+            .field("port", &self.port)
+            .field("network", &self.network)
+            .field("ca_certificate", &"[REDACTED]")
+            .field("certificate", &"[REDACTED]")
+            .field("private_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedRequest {
@@ -226,6 +256,16 @@ pub enum PrivilegedRequest {
     /// an administrator-managed interface.
     RemoveWireGuard {
         names: Vec<String>,
+    },
+    /// Render and activate a server using the administrator-installed
+    /// `homekhelper-openvpn@.service` unit.  No argv, config fragments, or credential paths are
+    /// supplied by the daemon.
+    ApplyOpenVpn {
+        servers: Vec<OpenVpnServerApply>,
+    },
+    /// Stop only a server with helper-owned runtime material.
+    RemoveOpenVpn {
+        ids: Vec<String>,
     },
     /// Container management is opt-in and restricted to a portable container identifier.
     Container {
@@ -321,6 +361,10 @@ pub struct HelperPaths {
     pub caddy_include: PathBuf,
     /// Administrator-owned main configuration. It is only inspected for an `import` directive.
     pub caddy_main: PathBuf,
+    /// Root-only volatile OpenVPN configuration and credentials.  `/run` prevents OpenVPN
+    /// private keys from becoming durable plaintext state; the unit must be explicitly enabled
+    /// by the administrator before it can consume this tree.
+    pub openvpn_runtime_directory: PathBuf,
     pub backup_directory: PathBuf,
 }
 
@@ -334,6 +378,7 @@ impl Default for HelperPaths {
             webdav_config: PathBuf::from("/etc/homekhelper/webdav.json"),
             caddy_include: PathBuf::from("/etc/caddy/Caddyfile.d/homekhelper.caddy"),
             caddy_main: PathBuf::from("/etc/caddy/Caddyfile"),
+            openvpn_runtime_directory: PathBuf::from("/run/homekhelper/openvpn"),
             backup_directory: PathBuf::from("/var/lib/homekhelper/privileged-backups"),
         }
     }
@@ -363,6 +408,9 @@ pub trait SystemActions {
     fn reload_caddy(&self) -> Result<()>;
     fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()>;
     fn remove_wireguard(&self, names: &[String]) -> Result<()>;
+    fn apply_openvpn(&self, servers: &[OpenVpnServerApply], runtime_directory: &Path)
+    -> Result<()>;
+    fn remove_openvpn(&self, ids: &[String], runtime_directory: &Path) -> Result<()>;
     fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
@@ -418,6 +466,28 @@ pub fn handle_request(
         }
         PrivilegedRequest::RemoveWireGuard { names } => match validate_wireguard_remove(names) {
             Ok(()) => match actions.remove_wireguard(names) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::ApplyOpenVpn { servers } => match validate_openvpn_apply(servers) {
+            Ok(()) => match actions.apply_openvpn(servers, &paths.openvpn_runtime_directory) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::RemoveOpenVpn { ids } => match validate_openvpn_remove(ids) {
+            Ok(()) => match actions.remove_openvpn(ids, &paths.openvpn_runtime_directory) {
                 Ok(()) => PrivilegedResponse::Applied,
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
@@ -1131,6 +1201,49 @@ fn validate_wireguard_remove(names: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn validate_openvpn_apply(servers: &[OpenVpnServerApply]) -> Result<()> {
+    if servers.is_empty() || servers.len() > 16 {
+        bail!("OpenVPN apply requires between one and sixteen servers")
+    }
+    let mut ids = BTreeSet::new();
+    let mut bindings = BTreeSet::new();
+    for server in servers {
+        if !portable_identifier(&server.id)
+            || server.port == 0
+            || server.network.parse::<ipnet::Ipv4Net>().is_err()
+            || server.ca_certificate.is_empty()
+            || server.certificate.is_empty()
+            || server.private_key.is_empty()
+            || server.ca_certificate.len() > 128 * 1024
+            || server.certificate.len() > 128 * 1024
+            || server.private_key.len() > 128 * 1024
+        {
+            bail!("OpenVPN server configuration is invalid")
+        }
+        let network = server.network.parse::<ipnet::Ipv4Net>()?;
+        if network.prefix_len() > 30 {
+            bail!("OpenVPN server network is too small")
+        }
+        if !ids.insert(&server.id) || !bindings.insert((server.bind_address, server.port)) {
+            bail!("OpenVPN server identifiers and bind addresses must be unique")
+        }
+    }
+    Ok(())
+}
+
+fn validate_openvpn_remove(ids: &[String]) -> Result<()> {
+    if ids.is_empty() || ids.len() > 16 {
+        bail!("OpenVPN removal requires between one and sixteen server identifiers")
+    }
+    let mut unique = BTreeSet::new();
+    for id in ids {
+        if !portable_identifier(id) || !unique.insert(id) {
+            bail!("OpenVPN server identifier is invalid")
+        }
+    }
+    Ok(())
+}
+
 fn valid_wireguard_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 15
@@ -1496,6 +1609,7 @@ mod tests {
             webdav_config: root.join("webdav.json"),
             caddy_include,
             caddy_main,
+            openvpn_runtime_directory: root.join("openvpn"),
             backup_directory: root.join("backups"),
         }
     }
@@ -1604,6 +1718,14 @@ mod tests {
             Ok(())
         }
 
+        fn apply_openvpn(&self, _: &[OpenVpnServerApply], _: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn remove_openvpn(&self, _: &[String], _: &Path) -> Result<()> {
+            Ok(())
+        }
+
         fn manage_container(&self, _: ContainerCommand<'_>) -> Result<String> {
             bail!("container runtime is unavailable")
         }
@@ -1643,6 +1765,32 @@ mod tests {
         assert!(validate_wireguard_remove(&[]).is_err());
         assert!(validate_wireguard_remove(&["wg-home".into(), "wg-home".into()]).is_err());
         assert!(validate_wireguard_remove(&["../../eth0".into()]).is_err());
+    }
+
+    fn openvpn_server() -> OpenVpnServerApply {
+        OpenVpnServerApply {
+            id: "home".into(),
+            bind_address: "127.0.0.1".parse().unwrap(),
+            port: 1194,
+            network: "10.8.0.0/24".into(),
+            ca_certificate: "CA PRIVATE TEST MATERIAL".into(),
+            certificate: "CERTIFICATE PRIVATE TEST MATERIAL".into(),
+            private_key: "PRIVATE KEY TEST MATERIAL".into(),
+        }
+    }
+
+    #[test]
+    fn openvpn_protocol_validates_and_redacts_credentials() {
+        let server = openvpn_server();
+        validate_openvpn_apply(std::slice::from_ref(&server)).unwrap();
+        let debug = format!("{server:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("PRIVATE KEY TEST MATERIAL"));
+        let mut invalid = server;
+        invalid.network = "10.8.0.0/31".into();
+        assert!(validate_openvpn_apply(&[invalid]).is_err());
+        assert!(validate_openvpn_remove(&["home".into()]).is_ok());
+        assert!(validate_openvpn_remove(&["home".into(), "home".into()]).is_err());
     }
 
     #[test]
@@ -2309,6 +2457,12 @@ mod tests {
             }
             fn remove_wireguard(&self, names: &[String]) -> Result<()> {
                 self.0.remove_wireguard(names)
+            }
+            fn apply_openvpn(&self, servers: &[OpenVpnServerApply], runtime: &Path) -> Result<()> {
+                self.0.apply_openvpn(servers, runtime)
+            }
+            fn remove_openvpn(&self, ids: &[String], runtime: &Path) -> Result<()> {
+                self.0.remove_openvpn(ids, runtime)
             }
             fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String> {
                 self.0.manage_container(command)
