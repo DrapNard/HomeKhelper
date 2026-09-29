@@ -385,6 +385,87 @@ fn supported_compose_runtime(runtime: &str) -> bool {
     matches!(runtime, "docker" | "podman" | "apple_container")
 }
 
+/// Convert one constrained Compose project into catalog records without ever forwarding the
+/// document to a runtime. Compose's implicit project namespace matters here: allowing imported
+/// `backend` or `default` network names through unchanged could join an unrelated application
+/// stack. Every materialized network is therefore namespaced by the reviewed import prefix.
+///
+/// Managed container volumes are deliberately per-workload today (which is what lets the
+/// storage provider create an isolated Btrfs subvolume). A named Compose volume shared by two
+/// services cannot be represented honestly by that contract, so reject it rather than creating
+/// two silently divergent data directories.
+fn compose_catalog_entries(
+    runtime: &str,
+    prefix: &str,
+    document: &str,
+) -> Result<Vec<AppCatalogEntry>> {
+    let imported = parse_compose_subset(document)?;
+    let mut volume_owners = BTreeMap::new();
+    for service in &imported.services {
+        for volume in &service.volumes {
+            if let Some(owner) = volume_owners.insert(volume.name.as_str(), service.id.as_str()) {
+                bail!(
+                    "Compose managed volume {} is shared by services {owner} and {}; shared volumes are not supported by the managed-volume provider",
+                    volume.name,
+                    service.id,
+                );
+            }
+        }
+    }
+
+    imported
+        .services
+        .into_iter()
+        .map(|service| {
+            let networks = if service.networks.is_empty() {
+                vec![compose_project_network(prefix, "default")?]
+            } else {
+                service
+                    .networks
+                    .into_iter()
+                    .map(|network| compose_project_network(prefix, &network))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let entry = AppCatalogEntry {
+                manifest_version: APP_MANIFEST_VERSION,
+                id: format!("{prefix}-{}", service.id),
+                name: service.container_name.unwrap_or(service.id),
+                runtime: runtime.into(),
+                description: format!("Imported Compose service in {prefix}"),
+                package: Some(AppPackage {
+                    format_version: APP_PACKAGE_FORMAT_VERSION,
+                    image: service.image,
+                    deployment: Some(ContainerDeployment {
+                        ports: service.ports,
+                        volumes: service.volumes,
+                        networks: networks
+                            .into_iter()
+                            .map(|name| AppNetwork {
+                                name,
+                                exposure: NetworkExposure::Internal,
+                            })
+                            .collect(),
+                        secret_environment: Vec::new(),
+                        requested_capabilities: Vec::new(),
+                        privileged_access: Vec::new(),
+                        launcher: None,
+                    }),
+                }),
+            };
+            AppsPlugin::validate_catalog(&entry)?;
+            Ok(entry)
+        })
+        .collect()
+}
+
+fn compose_project_network(prefix: &str, network: &str) -> Result<String> {
+    let name = format!("{prefix}-{network}");
+    if !portable_identifier(&name) {
+        bail!("Compose project network name is too long or invalid")
+    }
+    Ok(name)
+}
+
 #[derive(Default)]
 pub struct AppsPlugin {
     state: RwLock<Option<StateStore>>,
@@ -987,41 +1068,7 @@ impl Plugin for AppsPlugin {
                     .and_then(serde_json::Value::as_str)
                     .filter(|prefix| portable_identifier(prefix))
                     .ok_or_else(|| anyhow!("Compose import prefix is required"))?;
-                let imported = parse_compose_subset(document)?;
-                let entries: Vec<AppCatalogEntry> = imported
-                    .services
-                    .into_iter()
-                    .map(|service| AppCatalogEntry {
-                        manifest_version: APP_MANIFEST_VERSION,
-                        id: format!("{prefix}-{}", service.id),
-                        name: service.container_name.unwrap_or(service.id),
-                        runtime: runtime.into(),
-                        description: format!("Imported Compose service in {prefix}"),
-                        package: Some(AppPackage {
-                            format_version: APP_PACKAGE_FORMAT_VERSION,
-                            image: service.image,
-                            deployment: Some(ContainerDeployment {
-                                ports: service.ports,
-                                volumes: service.volumes,
-                                networks: service
-                                    .networks
-                                    .into_iter()
-                                    .map(|name| AppNetwork {
-                                        name,
-                                        exposure: NetworkExposure::Internal,
-                                    })
-                                    .collect(),
-                                secret_environment: Vec::new(),
-                                requested_capabilities: Vec::new(),
-                                privileged_access: Vec::new(),
-                                launcher: None,
-                            }),
-                        }),
-                    })
-                    .collect();
-                for entry in &entries {
-                    Self::validate_catalog(entry)?;
-                }
+                let entries = compose_catalog_entries(runtime, prefix, document)?;
                 self.insert_compose_catalog_entries(&entries)?;
                 Ok(serde_json::to_value(entries)?)
             }
@@ -1343,6 +1390,38 @@ mod tests {
             format!("services:\n  web:\n    image: {image}\n    privileged: true\n");
         assert!(parse_compose_subset(&unsafe_document).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_catalog_entries_namespace_networks_and_reject_shared_volumes() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let isolated = format!(
+            "services:\n  web:\n    image: {image}\n  worker:\n    image: {image}\n    networks: [private]\nnetworks:\n  private: {{}}\n"
+        );
+        let entries = compose_catalog_entries("docker", "media", &isolated).unwrap();
+        let web_networks = &entries[0]
+            .package
+            .as_ref()
+            .unwrap()
+            .deployment
+            .as_ref()
+            .unwrap()
+            .networks;
+        assert_eq!(web_networks[0].name, "media-default");
+        let worker_networks = &entries[1]
+            .package
+            .as_ref()
+            .unwrap()
+            .deployment
+            .as_ref()
+            .unwrap()
+            .networks;
+        assert_eq!(worker_networks[0].name, "media-private");
+
+        let shared_volume = format!(
+            "services:\n  web:\n    image: {image}\n    volumes: [data:/data]\n  worker:\n    image: {image}\n    volumes: [data:/data]\nvolumes:\n  data: {{}}\n"
+        );
+        assert!(compose_catalog_entries("docker", "media", &shared_volume).is_err());
     }
 
     #[test]
