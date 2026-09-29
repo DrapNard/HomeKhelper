@@ -39,8 +39,10 @@ run policy_vm_e2e.sh
 run shares_vm_e2e.sh
 run webdav_vm_e2e.sh
 run vpn_dns_vm_e2e.sh
+run nodes_vm_e2e.sh
 run wireguard_vm_e2e.sh
 run wireguard_apply_vm_e2e.sh
+run openvpn_vm_e2e.sh
 run ui_vm_e2e.sh
 
 if "$run_containers"; then
