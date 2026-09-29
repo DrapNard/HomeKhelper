@@ -784,6 +784,30 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
+    fn validate_unbound(&self, configuration: &Path) -> Result<()> {
+        let status = system_command("/usr/sbin/unbound-checkconf")
+            .arg(configuration)
+            .status()
+            .context("run Unbound configuration validation")?;
+        if !status.success() {
+            bail!("Unbound configuration validation failed")
+        }
+        Ok(())
+    }
+
+    fn reload_unbound(&self) -> Result<()> {
+        let status = system_command("/usr/bin/systemctl")
+            // Generated includes are read at process startup on common Unbound packages. A
+            // restart is therefore the narrow, honest transactional apply boundary.
+            .args(["restart", "unbound.service"])
+            .status()
+            .context("reload Unbound")?;
+        if !status.success() {
+            bail!("Unbound reload failed")
+        }
+        Ok(())
+    }
+
     fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
         let mut created: Vec<&str> = Vec::new();
         for interface in interfaces {

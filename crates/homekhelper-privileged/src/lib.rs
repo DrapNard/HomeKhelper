@@ -205,6 +205,40 @@ pub struct DnsmasqFilterRule {
     pub allow: bool,
 }
 
+/// A deliberately narrow Unbound local answer. The helper renders the configuration itself,
+/// preventing arbitrary Unbound directives or listener changes from crossing the privilege
+/// boundary.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum UnboundRecordType {
+    A,
+    Aaaa,
+    Cname,
+    Txt,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UnboundRecord {
+    pub name: String,
+    pub record_type: UnboundRecordType,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UnboundFilterRule {
+    pub domain: String,
+    pub allow: bool,
+}
+
+/// Split-DNS forwarding that applies only to the provider-neutral `any` VPN DNS scope. A local
+/// resolver cannot safely infer the client transport, so Tailnet/WireGuard/OpenVPN-scoped intent
+/// remains for those respective transport providers.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UnboundForwardZone {
+    pub domain: String,
+    pub resolvers: Vec<IpAddr>,
+}
+
 /// One transient, helper-only WireGuard interface configuration. Private key material is never
 /// persisted by this protocol and its Debug implementation is deliberately redacted.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -314,6 +348,13 @@ pub enum PrivilegedRequest {
     ApplyDnsmasq {
         records: Vec<DnsmasqRecord>,
         filter_rules: Vec<DnsmasqFilterRule>,
+    },
+    /// Atomically render, validate, and reload the administrator-enabled Unbound include.
+    /// The helper does not accept arbitrary options, interfaces, access controls, or upstreams.
+    ApplyUnbound {
+        records: Vec<UnboundRecord>,
+        filter_rules: Vec<UnboundFilterRule>,
+        forward_zones: Vec<UnboundForwardZone>,
     },
     /// Apply a complete, validated WireGuard runtime configuration. It is intentionally typed:
     /// callers cannot provide `wg`, `ip`, systemd, or shell arguments.
@@ -444,6 +485,10 @@ pub struct HelperPaths {
     /// Administrator-owned base configuration. It must explicitly include the generated file
     /// directly or through its `conf-dir`; the helper never rewrites it.
     pub dnsmasq_main: PathBuf,
+    /// Helper-owned generated include. The administrator-owned main configuration must include
+    /// this exact file before HomeKhelper can apply any state.
+    pub unbound_include: PathBuf,
+    pub unbound_main: PathBuf,
     /// Root-only volatile OpenVPN configuration and credentials.  `/run` prevents OpenVPN
     /// private keys from becoming durable plaintext state; the unit must be explicitly enabled
     /// by the administrator before it can consume this tree.
@@ -465,6 +510,8 @@ impl Default for HelperPaths {
             traefik_main: PathBuf::from("/etc/traefik/traefik.yml"),
             dnsmasq_include: PathBuf::from("/etc/dnsmasq.d/homekhelper.conf"),
             dnsmasq_main: PathBuf::from("/etc/dnsmasq.conf"),
+            unbound_include: PathBuf::from("/etc/unbound/unbound.conf.d/homekhelper.conf"),
+            unbound_main: PathBuf::from("/etc/unbound/unbound.conf"),
             openvpn_runtime_directory: PathBuf::from("/run/homekhelper/openvpn"),
             backup_directory: PathBuf::from("/var/lib/homekhelper/privileged-backups"),
         }
@@ -501,6 +548,8 @@ pub trait SystemActions {
     }
     fn validate_dnsmasq(&self, configuration: &Path) -> Result<()>;
     fn reload_dnsmasq(&self) -> Result<()>;
+    fn validate_unbound(&self, configuration: &Path) -> Result<()>;
+    fn reload_unbound(&self) -> Result<()>;
     fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()>;
     fn remove_wireguard(&self, names: &[String]) -> Result<()>;
     fn apply_openvpn(&self, servers: &[OpenVpnServerApply], runtime_directory: &Path)
@@ -564,6 +613,16 @@ pub fn handle_request(
             records,
             filter_rules,
         } => match apply_dnsmasq(records, filter_rules, paths, actions) {
+            Ok(()) => PrivilegedResponse::Applied,
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::ApplyUnbound {
+            records,
+            filter_rules,
+            forward_zones,
+        } => match apply_unbound(records, filter_rules, forward_zones, paths, actions) {
             Ok(()) => PrivilegedResponse::Applied,
             Err(error) => PrivilegedResponse::Rejected {
                 message: bounded_response_message(error.to_string()),
@@ -1283,6 +1342,196 @@ pub fn apply_dnsmasq(
             .reload_dnsmasq()
             .context("reload dnsmasq after restored configuration")?;
         return Err(error);
+    }
+    Ok(())
+}
+
+/// Apply only the generated Unbound include. The base configuration, listener addresses, access
+/// controls, root hints and DNSSEC policy remain administrator-owned. As with dnsmasq, an apply
+/// is rejected until the administrator explicitly includes this file, and a failed reload puts
+/// the prior include back before retrying the service.
+pub fn apply_unbound(
+    records: &[UnboundRecord],
+    filter_rules: &[UnboundFilterRule],
+    forward_zones: &[UnboundForwardZone],
+    paths: &HelperPaths,
+    actions: &dyn SystemActions,
+) -> Result<()> {
+    validate_unbound_state(records, filter_rules, forward_zones)?;
+    verify_unbound_include(paths)?;
+    let content = render_unbound(records, filter_rules, forward_zones)?;
+    let file = RenderedFile {
+        target: paths.unbound_include.clone(),
+        content: content.clone(),
+    };
+    if !file_needs_update(&file)? {
+        return Ok(());
+    }
+    let temporary = temporary_path(&paths.unbound_include)?;
+    write_file_atomic(&temporary, content.as_bytes())?;
+    let validation = actions.validate_unbound(&temporary);
+    let _ = fs::remove_file(&temporary);
+    validation?;
+
+    let backup = backup_file(&paths.unbound_include, &paths.backup_directory)?;
+    if let Err(error) = write_file_atomic(&paths.unbound_include, content.as_bytes()) {
+        let _ = restore_backups(&[(paths.unbound_include.clone(), backup)]);
+        return Err(error);
+    }
+    if let Err(error) = actions.reload_unbound() {
+        restore_backups(&[(paths.unbound_include.clone(), backup)])
+            .context("restore Unbound include after failed reload")?;
+        actions
+            .reload_unbound()
+            .context("reload Unbound after restored configuration")?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn valid_unbound_domain(value: &str) -> bool {
+    valid_dnsmasq_domain(value)
+}
+
+fn validate_unbound_state(
+    records: &[UnboundRecord],
+    rules: &[UnboundFilterRule],
+    forward_zones: &[UnboundForwardZone],
+) -> Result<()> {
+    if records.len() > 4096 || rules.len() > 65_536 || forward_zones.len() > 256 {
+        bail!("Unbound state exceeds provider limits")
+    }
+    let mut names = BTreeSet::new();
+    for record in records {
+        if !valid_unbound_domain(&record.name) || record.value.len() > 1024 {
+            bail!("Unbound record is invalid")
+        }
+        match record.record_type {
+            UnboundRecordType::A => {
+                if !matches!(record.value.parse::<IpAddr>(), Ok(IpAddr::V4(_))) {
+                    bail!("Unbound A record must contain an IPv4 address")
+                }
+            }
+            UnboundRecordType::Aaaa => {
+                if !matches!(record.value.parse::<IpAddr>(), Ok(IpAddr::V6(_))) {
+                    bail!("Unbound AAAA record must contain an IPv6 address")
+                }
+            }
+            UnboundRecordType::Cname => {
+                if !valid_unbound_domain(&record.value) {
+                    bail!("Unbound CNAME target is invalid")
+                }
+            }
+            UnboundRecordType::Txt => {
+                if record.value.is_empty()
+                    || record.value.contains('\0')
+                    || record.value.contains('\n')
+                    || record.value.contains('\r')
+                {
+                    bail!("Unbound TXT record is invalid")
+                }
+            }
+        }
+        if !names.insert((record.name.as_str(), &record.record_type)) {
+            bail!("Unbound record name and type must be unique")
+        }
+    }
+    let mut domains = BTreeSet::new();
+    for rule in rules {
+        if !valid_unbound_domain(&rule.domain) || !domains.insert(rule.domain.as_str()) {
+            bail!("Unbound filter rule is invalid or duplicated")
+        }
+    }
+    for zone in forward_zones {
+        if !valid_unbound_domain(&zone.domain)
+            || zone.resolvers.is_empty()
+            || zone.resolvers.len() > 8
+            || zone.resolvers.iter().any(IpAddr::is_unspecified)
+            || !domains.insert(zone.domain.as_str())
+        {
+            bail!("Unbound forward zone is invalid or conflicts with another zone")
+        }
+        let unique: BTreeSet<_> = zone.resolvers.iter().collect();
+        if unique.len() != zone.resolvers.len() {
+            bail!("Unbound forward zone resolvers must be unique")
+        }
+    }
+    Ok(())
+}
+
+fn render_unbound(
+    records: &[UnboundRecord],
+    rules: &[UnboundFilterRule],
+    forward_zones: &[UnboundForwardZone],
+) -> Result<String> {
+    validate_unbound_state(records, rules, forward_zones)?;
+    let mut records = records.to_vec();
+    records.sort_by(|left, right| {
+        (&left.name, &left.record_type, &left.value).cmp(&(
+            &right.name,
+            &right.record_type,
+            &right.value,
+        ))
+    });
+    let mut rules = rules.to_vec();
+    rules.sort_by(|left, right| left.domain.cmp(&right.domain));
+    let mut zones = forward_zones.to_vec();
+    zones.sort_by(|left, right| left.domain.cmp(&right.domain));
+
+    let mut output = String::from("# Managed by HomeKhelper. Do not edit.\nserver:\n");
+    for record in records {
+        let value = match record.record_type {
+            UnboundRecordType::A => format!("{} IN A {}", record.name, record.value),
+            UnboundRecordType::Aaaa => format!("{} IN AAAA {}", record.name, record.value),
+            UnboundRecordType::Cname => {
+                format!("{} IN CNAME {}", record.name, record.value)
+            }
+            UnboundRecordType::Txt => format!(
+                "{} IN TXT \"{}\"",
+                record.name,
+                record.value.replace('\\', "\\\\").replace('\"', "\\\"")
+            ),
+        };
+        output.push_str(&format!("  local-data: \"{}.\"\n", value));
+    }
+    for rule in rules.into_iter().filter(|rule| !rule.allow) {
+        output.push_str(&format!(
+            "  local-zone: \"{}.\" always_nxdomain\n",
+            rule.domain
+        ));
+    }
+    for zone in zones {
+        output.push_str("forward-zone:\n");
+        output.push_str(&format!(
+            "  name: \"{}.\"\n  forward-first: no\n",
+            zone.domain
+        ));
+        for resolver in zone.resolvers {
+            output.push_str(&format!("  forward-addr: {}\n", resolver));
+        }
+    }
+    Ok(output)
+}
+
+fn verify_unbound_include(paths: &HelperPaths) -> Result<()> {
+    let main = fs::read_to_string(&paths.unbound_main).with_context(|| {
+        format!(
+            "read administrator-owned Unbound configuration {}",
+            paths.unbound_main.display()
+        )
+    })?;
+    let include = paths.unbound_include.to_string_lossy();
+    let configured = main.lines().map(str::trim).any(|line| {
+        if line.starts_with('#') {
+            return false;
+        }
+        line.strip_prefix("include:")
+            .is_some_and(|value| value.trim().trim_matches('\"').trim_matches('\'') == include)
+    });
+    if !configured {
+        bail!(
+            "administrator-owned Unbound configuration does not explicitly include the HomeKhelper file"
+        )
     }
     Ok(())
 }
@@ -2066,6 +2315,8 @@ mod tests {
         let traefik_main = root.join("traefik.yml");
         let dnsmasq_include = root.join("dnsmasq.d/homekhelper.conf");
         let dnsmasq_main = root.join("dnsmasq.conf");
+        let unbound_include = root.join("unbound/homekhelper.conf");
+        let unbound_main = root.join("unbound.conf");
         fs::write(
             &samba_main,
             format!("[global]\ninclude = {}\n", samba_include.display()),
@@ -2079,6 +2330,11 @@ mod tests {
                 "conf-dir={},*.conf\n",
                 dnsmasq_include.parent().unwrap().display()
             ),
+        )
+        .unwrap();
+        fs::write(
+            &unbound_main,
+            format!("include: \"{}\"\n", unbound_include.display()),
         )
         .unwrap();
         HelperPaths {
@@ -2095,6 +2351,8 @@ mod tests {
             traefik_main,
             dnsmasq_include,
             dnsmasq_main,
+            unbound_include,
+            unbound_main,
             openvpn_runtime_directory: root.join("openvpn"),
             backup_directory: root.join("backups"),
         }
@@ -2220,6 +2478,12 @@ mod tests {
                     bail!("intentional dnsmasq reload failure")
                 }
                 Ok(())
+            }
+            fn validate_unbound(&self, path: &Path) -> Result<()> {
+                self.0.validate_unbound(path)
+            }
+            fn reload_unbound(&self) -> Result<()> {
+                self.0.reload_unbound()
             }
             fn apply_wireguard(&self, v: &[WireGuardInterfaceApply]) -> Result<()> {
                 self.0.apply_wireguard(v)
@@ -2349,6 +2613,14 @@ mod tests {
 
         fn reload_dnsmasq(&self) -> Result<()> {
             self.dnsmasq_reloads.set(self.dnsmasq_reloads.get() + 1);
+            Ok(())
+        }
+
+        fn validate_unbound(&self, _: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn reload_unbound(&self) -> Result<()> {
             Ok(())
         }
 
@@ -2490,7 +2762,12 @@ mod tests {
     fn traefik_apply_requires_explicit_static_dynamic_file_and_bind() {
         let paths = paths("traefik-apply");
         let publication = caddy_publication(false);
-        apply_traefik(&[publication.clone()], &paths, &TestActions::stable()).unwrap();
+        apply_traefik(
+            std::slice::from_ref(&publication),
+            &paths,
+            &TestActions::stable(),
+        )
+        .unwrap();
         let rendered = fs::read_to_string(&paths.traefik_dynamic).unwrap();
         assert!(rendered.contains("Host(`jellyfin.example.test`)"));
         assert!(rendered.contains("http://127.0.0.1:8096"));
@@ -3137,6 +3414,12 @@ mod tests {
             }
             fn reload_dnsmasq(&self) -> Result<()> {
                 self.0.reload_dnsmasq()
+            }
+            fn validate_unbound(&self, path: &Path) -> Result<()> {
+                self.0.validate_unbound(path)
+            }
+            fn reload_unbound(&self) -> Result<()> {
+                self.0.reload_unbound()
             }
             fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
                 self.0.apply_wireguard(interfaces)

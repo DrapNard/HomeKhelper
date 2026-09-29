@@ -83,6 +83,22 @@ pub fn validate_assignment(assignment: &VpnDnsAssignment) -> Result<()> {
     Ok(())
 }
 
+/// Load the complete validated VPN DNS intent for an explicit provider. A provider must decide
+/// which transport scopes it can honour; it must never turn transport-scoped intent into global
+/// resolver configuration by accident.
+pub fn load_assignments(state: &StateStore) -> Result<Vec<VpnDnsAssignment>> {
+    let mut assignments: Vec<VpnDnsAssignment> = state
+        .list(NAMESPACE)?
+        .into_iter()
+        .map(|(_, raw)| serde_json::from_str(&raw).map_err(Into::into))
+        .collect::<Result<_>>()?;
+    for assignment in &assignments {
+        validate_assignment(assignment)?;
+    }
+    assignments.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(assignments)
+}
+
 impl VpnDnsPlugin {
     fn store(&self) -> Result<StateStore> {
         self.state
@@ -93,14 +109,7 @@ impl VpnDnsPlugin {
     }
 
     fn list(&self) -> Result<Vec<VpnDnsAssignment>> {
-        let mut assignments: Vec<VpnDnsAssignment> = self
-            .store()?
-            .list(NAMESPACE)?
-            .into_iter()
-            .map(|(_, raw)| serde_json::from_str(&raw).map_err(Into::into))
-            .collect::<Result<_>>()?;
-        assignments.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(assignments)
+        load_assignments(&self.store()?)
     }
 }
 
