@@ -686,11 +686,12 @@ fn validate_transport_endpoint(value: &str) -> Result<()> {
         || endpoint.host_str().is_none()
         || !endpoint.username().is_empty()
         || endpoint.password().is_some()
+        || endpoint.path() != "/"
         || endpoint.query().is_some()
         || endpoint.fragment().is_some()
     {
         bail!(
-            "node transport endpoint must be an absolute HTTPS URL without credentials, query, or fragment"
+            "node transport endpoint must be an absolute HTTPS origin without a path, credentials, query, or fragment"
         )
     }
     Ok(())
@@ -1526,6 +1527,9 @@ mod tests {
         );
         assert!(validate_public_key(&"a".repeat(64)).is_ok());
         assert!(validate_public_key("not-a-key").is_err());
+        assert!(validate_transport_endpoint("https://node.example.test/").is_ok());
+        assert!(validate_transport_endpoint("https://node.example.test/control").is_err());
+        assert!(validate_transport_endpoint("https://node.example.test/?token=no").is_err());
     }
 
     #[test]
