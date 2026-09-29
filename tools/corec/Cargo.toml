@@ -10,10 +10,12 @@ anyhow.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 homekhelper-snapshotfs = { path = "../../crates/homekhelper-snapshotfs" }
+homekhelper-state = { path = "../../crates/homekhelper-state" }
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rusqlite.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 url.workspace = true

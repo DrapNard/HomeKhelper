@@ -3,6 +3,8 @@ use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use homekhelper_plugin_api::validate_plugin_package_version;
 use homekhelper_snapshotfs::{BtrfsSnapshotFs, Snapshot, SnapshotFs};
+use homekhelper_state::StateStore;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -40,6 +42,10 @@ enum Command {
         /// are copied into, and therefore authenticated by, the resulting generation.
         #[arg(long = "plugin")]
         plugins: Vec<PathBuf>,
+        /// A declarative KV-state migration. Migration documents are copied into the signed
+        /// generation and can only perform the bounded operations defined by corec.
+        #[arg(long = "migration")]
+        migrations: Vec<PathBuf>,
     },
     Inspect {
         generation: PathBuf,
@@ -75,6 +81,10 @@ enum Command {
         root: PathBuf,
         #[arg(long, default_value = "/var/lib/homekhelper")]
         state_subvolume: PathBuf,
+        /// SQLite state database affected by declarative generation migrations. Defaults to the
+        /// daemon state database inside `state_subvolume`.
+        #[arg(long)]
+        state_db: Option<PathBuf>,
         #[arg(long, default_value = "/var/lib")]
         managed_parent: PathBuf,
         #[arg(long, default_value = "homekhelper-snapshots")]
@@ -150,6 +160,110 @@ struct ExternalPluginSource {
 
 const fn default_external_plugin_api_version() -> u32 {
     EXTERNAL_PLUGIN_API_VERSION
+}
+
+const MIGRATION_FORMAT_VERSION: u32 = 1;
+const MIGRATION_NAMESPACE: &str = "generation.migrations";
+
+/// A deliberately small, data-only migration format.  Generation activation runs with the
+/// privileges necessary to stop and restart the service, so accepting arbitrary SQL or a shell
+/// script here would turn a signed package update into a broad privileged-command interface.
+/// These operations are enough to evolve HomeKhelper's namespaced state without creating that
+/// escape hatch.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StateMigration {
+    format_version: u32,
+    id: String,
+    #[serde(default)]
+    operations: Vec<StateMigrationOperation>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum StateMigrationOperation {
+    SetIfAbsent {
+        namespace: String,
+        key: String,
+        value: String,
+    },
+    Rename {
+        from_namespace: String,
+        from_key: String,
+        to_namespace: String,
+        to_key: String,
+    },
+    Delete {
+        namespace: String,
+        key: String,
+    },
+}
+
+fn valid_migration_component(value: &str, label: &str) -> Result<()> {
+    if value.is_empty() || value.len() > 256 || value.bytes().any(|byte| byte.is_ascii_control()) {
+        bail!("migration {label} must be non-empty, bounded, and contain no control characters")
+    }
+    Ok(())
+}
+
+fn validate_state_migration(migration: &StateMigration) -> Result<()> {
+    if migration.format_version != MIGRATION_FORMAT_VERSION {
+        bail!("unsupported state migration format")
+    }
+    valid_migration_component(&migration.id, "id")?;
+    if migration.operations.is_empty() || migration.operations.len() > 256 {
+        bail!("migration must contain between one and 256 operations")
+    }
+    for operation in &migration.operations {
+        match operation {
+            StateMigrationOperation::SetIfAbsent {
+                namespace,
+                key,
+                value,
+            } => {
+                valid_migration_component(namespace, "namespace")?;
+                valid_migration_component(key, "key")?;
+                if value.len() > 65_536 || value.bytes().any(|byte| byte == 0) {
+                    bail!("migration value is invalid")
+                }
+            }
+            StateMigrationOperation::Rename {
+                from_namespace,
+                from_key,
+                to_namespace,
+                to_key,
+            } => {
+                for (value, label) in [
+                    (from_namespace, "source namespace"),
+                    (from_key, "source key"),
+                    (to_namespace, "destination namespace"),
+                    (to_key, "destination key"),
+                ] {
+                    valid_migration_component(value, label)?;
+                }
+                if from_namespace == to_namespace && from_key == to_key {
+                    bail!("migration rename source and destination must differ")
+                }
+            }
+            StateMigrationOperation::Delete { namespace, key } => {
+                valid_migration_component(namespace, "namespace")?;
+                valid_migration_component(key, "key")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn safe_migration_source(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("inspect migration {}", path.display()))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        bail!("migration source must be a regular non-symbolic-link file")
+    }
+    let migration: StateMigration =
+        serde_json::from_slice(&fs::read(path)?).context("parse declarative state migration")?;
+    validate_state_migration(&migration)?;
+    Ok(())
 }
 
 fn validate_plugin_id(id: &str) -> Result<()> {
@@ -636,11 +750,132 @@ pub fn activate_transactionally<H: ActivationHooks>(
     }
 }
 
+fn migration_documents(generation_dir: &Path) -> Result<Vec<StateMigration>> {
+    let directory = generation_dir.join("migrations");
+    let metadata = match fs::symlink_metadata(&directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("generation migrations must be a regular directory")
+    }
+
+    let mut paths = fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut migrations = Vec::with_capacity(paths.len());
+    for path in paths {
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            bail!("generation migration must be a regular file")
+        }
+        let migration: StateMigration = serde_json::from_slice(&fs::read(&path)?)
+            .with_context(|| format!("parse migration {}", path.display()))?;
+        validate_state_migration(&migration)?;
+        if !ids.insert(migration.id.clone()) {
+            bail!(
+                "generation declares duplicate migration id {}",
+                migration.id
+            )
+        }
+        migrations.push(migration);
+    }
+    Ok(migrations)
+}
+
+fn run_state_migrations(
+    state: &StateStore,
+    generation: Uuid,
+    migrations: &[StateMigration],
+) -> Result<()> {
+    state.transaction(|transaction| {
+        for migration in migrations {
+            let recorded: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (MIGRATION_NAMESPACE, migration.id.as_str()),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if recorded.is_some() {
+                continue;
+            }
+            for operation in &migration.operations {
+                match operation {
+                    StateMigrationOperation::SetIfAbsent {
+                        namespace,
+                        key,
+                        value,
+                    } => {
+                        transaction.execute(
+                            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) \
+                             ON CONFLICT(namespace,key) DO NOTHING",
+                            (namespace, key, value),
+                        )?;
+                    }
+                    StateMigrationOperation::Delete { namespace, key } => {
+                        transaction.execute(
+                            "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                            (namespace, key),
+                        )?;
+                    }
+                    StateMigrationOperation::Rename {
+                        from_namespace,
+                        from_key,
+                        to_namespace,
+                        to_key,
+                    } => {
+                        let value: Option<String> = transaction
+                            .query_row(
+                                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                                (from_namespace, from_key),
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        let value = value.context("migration rename source is absent")?;
+                        let destination_exists: Option<i64> = transaction
+                            .query_row(
+                                "SELECT 1 FROM kv WHERE namespace=?1 AND key=?2",
+                                (to_namespace, to_key),
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if destination_exists.is_some() {
+                            bail!("migration rename destination already exists")
+                        }
+                        transaction.execute(
+                            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                            (to_namespace, to_key, value),
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                            (from_namespace, from_key),
+                        )?;
+                    }
+                }
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (
+                    MIGRATION_NAMESPACE,
+                    migration.id.as_str(),
+                    generation.to_string(),
+                ),
+            )?;
+        }
+        Ok(())
+    })
+}
+
 /// Linux deployment hooks. The command deliberately has no arbitrary command or URL execution
 /// surface: only HomeKhelper's service unit and a loopback health endpoint are accepted.
 struct SystemdActivationHooks {
     generation_root: PathBuf,
     state_subvolume: PathBuf,
+    state_db: PathBuf,
     snapshots: BtrfsSnapshotFs,
     unit: String,
     health_url: Url,
@@ -650,6 +885,7 @@ impl SystemdActivationHooks {
     fn new(
         generation_root: PathBuf,
         state_subvolume: PathBuf,
+        state_db: Option<PathBuf>,
         managed_parent: PathBuf,
         snapshot_dir: PathBuf,
         unit: String,
@@ -673,6 +909,7 @@ impl SystemdActivationHooks {
         }
         Ok(Self {
             generation_root,
+            state_db: state_db.unwrap_or_else(|| state_subvolume.join("homekhelper.db")),
             state_subvolume,
             snapshots: BtrfsSnapshotFs::new(managed_parent, snapshot_dir)?,
             unit,
@@ -753,16 +990,13 @@ impl ActivationHooks for SystemdActivationHooks {
     }
 
     fn run_migrations(&mut self, generation: Uuid) -> Result<()> {
-        // A generation cannot silently introduce executable migrations. The current state schema
-        // is backwards compatible; a future declarative migration engine must replace this guard.
-        let migrations = self
-            .generation_root
-            .join(generation.to_string())
-            .join("migrations");
-        if migrations.exists() && fs::read_dir(&migrations)?.next().transpose()?.is_some() {
-            bail!("generation declares migrations but no safe migration engine is installed")
+        let migrations = migration_documents(&self.generation_root.join(generation.to_string()))?;
+        if migrations.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let state = StateStore::open(&self.state_db)
+            .context("open managed state for declarative generation migration")?;
+        run_state_migrations(&state, generation, &migrations)
     }
 
     fn restart(&mut self, _: Option<Uuid>) -> Result<()> {
@@ -867,12 +1101,13 @@ fn harden_generation_payload(path: &Path) -> Result<()> {
 
 /// Assemble the daemon, web shell, and explicitly declared external plugin payloads. A signed
 /// generation must never represent an arbitrary caller-prepared directory by accident.
-fn assemble_generation(output: &Path, plugins: &[PathBuf]) -> Result<()> {
+fn assemble_generation(output: &Path, plugins: &[PathBuf], migrations: &[PathBuf]) -> Result<()> {
     assemble_generation_from(
         Path::new("target/release/homekhelperd"),
         Path::new("web"),
         output,
         plugins,
+        migrations,
     )
 }
 
@@ -881,6 +1116,7 @@ fn assemble_generation_from(
     web_assets: &Path,
     output: &Path,
     plugins: &[PathBuf],
+    migrations: &[PathBuf],
 ) -> Result<()> {
     if output.exists() && fs::read_dir(output)?.next().transpose()?.is_some() {
         bail!(
@@ -960,6 +1196,26 @@ fn assemble_generation_from(
             &serde_json::to_vec_pretty(&bundled)?,
         )?;
     }
+    if !migrations.is_empty() {
+        let migration_dir = output.join("migrations");
+        fs::create_dir(&migration_dir)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for source in migrations {
+            safe_migration_source(source)?;
+            let migration: StateMigration = serde_json::from_slice(&fs::read(source)?)?;
+            if !ids.insert(migration.id) {
+                bail!("a migration id was provided more than once")
+            }
+            let name = source
+                .file_name()
+                .context("migration source has no filename")?;
+            let destination = migration_dir.join(name);
+            if destination.exists() {
+                bail!("migration filenames must be unique")
+            }
+            fs::copy(source, destination)?;
+        }
+    }
     Ok(())
 }
 
@@ -1028,8 +1284,9 @@ fn main() -> Result<()> {
             output,
             signing_key: key_path,
             plugins,
+            migrations,
         } => {
-            assemble_generation(&output, &plugins)?;
+            assemble_generation(&output, &plugins, &migrations)?;
             let id = build(&output, &signing_key(&key_path)?)?;
             println!("created signed generation {id}")
         }
@@ -1066,6 +1323,7 @@ fn main() -> Result<()> {
             id,
             root,
             state_subvolume,
+            state_db,
             managed_parent,
             snapshot_dir,
             unit,
@@ -1079,6 +1337,7 @@ fn main() -> Result<()> {
             let mut hooks = SystemdActivationHooks::new(
                 root.clone(),
                 state_subvolume,
+                state_db,
                 managed_parent,
                 snapshot_dir,
                 unit,
@@ -1215,6 +1474,106 @@ mod tests {
         SigningKey::from_bytes(&[7; 32])
     }
 
+    fn migration(id: &str, operations: Vec<StateMigrationOperation>) -> StateMigration {
+        StateMigration {
+            format_version: MIGRATION_FORMAT_VERSION,
+            id: id.into(),
+            operations,
+        }
+    }
+
+    #[test]
+    fn declarative_migrations_apply_once_and_preserve_unrelated_state() {
+        let state = StateStore::open(":memory:").unwrap();
+        state.put("old", "name", "value").unwrap();
+        state.put("unrelated", "key", "keep").unwrap();
+        let generation = Uuid::new_v4();
+        let migrations = vec![
+            migration(
+                "2026-rename-old-name",
+                vec![StateMigrationOperation::Rename {
+                    from_namespace: "old".into(),
+                    from_key: "name".into(),
+                    to_namespace: "new".into(),
+                    to_key: "name".into(),
+                }],
+            ),
+            migration(
+                "2026-default-setting",
+                vec![StateMigrationOperation::SetIfAbsent {
+                    namespace: "settings".into(),
+                    key: "mode".into(),
+                    value: "safe".into(),
+                }],
+            ),
+        ];
+        run_state_migrations(&state, generation, &migrations).unwrap();
+        assert!(state.get("old", "name").unwrap().is_none());
+        assert_eq!(state.get("new", "name").unwrap().as_deref(), Some("value"));
+        assert_eq!(
+            state.get("settings", "mode").unwrap().as_deref(),
+            Some("safe")
+        );
+        assert_eq!(
+            state.get("unrelated", "key").unwrap().as_deref(),
+            Some("keep")
+        );
+
+        state.put("settings", "mode", "operator-choice").unwrap();
+        run_state_migrations(&state, Uuid::new_v4(), &migrations).unwrap();
+        assert_eq!(
+            state.get("settings", "mode").unwrap().as_deref(),
+            Some("operator-choice")
+        );
+        assert_eq!(state.list(MIGRATION_NAMESPACE).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn declarative_migration_failure_rolls_back_the_entire_generation_batch() {
+        let state = StateStore::open(":memory:").unwrap();
+        state.put("source", "present", "value").unwrap();
+        let migrations = vec![
+            migration(
+                "2026-write-then-fail",
+                vec![StateMigrationOperation::SetIfAbsent {
+                    namespace: "settings".into(),
+                    key: "new".into(),
+                    value: "would-be-rolled-back".into(),
+                }],
+            ),
+            migration(
+                "2026-missing-source",
+                vec![StateMigrationOperation::Rename {
+                    from_namespace: "source".into(),
+                    from_key: "missing".into(),
+                    to_namespace: "destination".into(),
+                    to_key: "name".into(),
+                }],
+            ),
+        ];
+        assert!(run_state_migrations(&state, Uuid::new_v4(), &migrations).is_err());
+        assert!(state.get("settings", "new").unwrap().is_none());
+        assert_eq!(
+            state.get("source", "present").unwrap().as_deref(),
+            Some("value")
+        );
+        assert!(state.list(MIGRATION_NAMESPACE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_validation_refuses_empty_or_unbounded_programs() {
+        assert!(validate_state_migration(&migration("empty", vec![])).is_err());
+        let invalid = migration(
+            "invalid",
+            vec![StateMigrationOperation::SetIfAbsent {
+                namespace: "ok".into(),
+                key: "key".into(),
+                value: "\0".into(),
+            }],
+        );
+        assert!(validate_state_migration(&invalid).is_err());
+    }
+
     fn rewrite_manifest(
         root: &Path,
         key: &SigningKey,
@@ -1271,7 +1630,7 @@ mod tests {
         fs::create_dir_all(web.join("nested")).unwrap();
         fs::write(web.join("app.js"), b"web app").unwrap();
         fs::write(web.join("nested/style.css"), b"web css").unwrap();
-        assemble_generation_from(&daemon, &web, &output, &[]).unwrap();
+        assemble_generation_from(&daemon, &web, &output, &[], &[]).unwrap();
         assert_eq!(
             fs::read(output.join("bin/homekhelperd")).unwrap(),
             b"daemon"
@@ -1281,7 +1640,38 @@ mod tests {
             fs::read(output.join("web/nested/style.css")).unwrap(),
             b"web css"
         );
-        assert!(assemble_generation_from(&daemon, &web, &output, &[]).is_err());
+        assert!(assemble_generation_from(&daemon, &web, &output, &[], &[]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn assembly_bundles_validated_declarative_migrations_into_the_signed_payload() {
+        let root = temp_dir("migration-assembly");
+        let daemon = root.join("daemon-source");
+        let web = root.join("web-source");
+        let output = root.join("output");
+        let source = root.join("001-default.json");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(&daemon, b"daemon").unwrap();
+        fs::write(web.join("app.js"), b"web app").unwrap();
+        fs::write(
+            &source,
+            serde_json::to_vec(&migration(
+                "2026-add-default",
+                vec![StateMigrationOperation::SetIfAbsent {
+                    namespace: "settings".into(),
+                    key: "default".into(),
+                    value: "enabled".into(),
+                }],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assemble_generation_from(&daemon, &web, &output, &[], &[source]).unwrap();
+        build(&output, &key()).unwrap();
+        verify_generation(&output, &key().verifying_key()).unwrap();
+        assert!(output.join("migrations/001-default.json").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1317,7 +1707,7 @@ mod tests {
         )
         .unwrap();
 
-        assemble_generation_from(&daemon, &web, &output, &[source_manifest]).unwrap();
+        assemble_generation_from(&daemon, &web, &output, &[source_manifest], &[]).unwrap();
         build(&output, &key()).unwrap();
         verify_generation(&output, &key().verifying_key()).unwrap();
         assert_eq!(
@@ -1367,7 +1757,8 @@ mod tests {
                 &daemon,
                 &web,
                 &root.join("incompatible"),
-                &[incompatible_manifest]
+                &[incompatible_manifest],
+                &[],
             )
             .is_err()
         );
@@ -1386,7 +1777,8 @@ mod tests {
                 &daemon,
                 &web,
                 &root.join("invalid-version"),
-                &[invalid_version_manifest]
+                &[invalid_version_manifest],
+                &[],
             )
             .is_err()
         );
@@ -1396,6 +1788,7 @@ mod tests {
                 &web,
                 &root.join("escaping-output"),
                 &[escaping_manifest],
+                &[],
             )
             .is_err()
         );

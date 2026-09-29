@@ -112,10 +112,41 @@ printf '%s\n' 'started package daemon with isolated Btrfs state'
 signing_key="$artifacts/signing.key"
 openssl rand -out "$signing_key" 32
 mkdir "$artifacts/generation-one" "$artifacts/generation-two"
+mkdir "$artifacts/migrations"
+cat > "$artifacts/migrations/001-generation-one.json" <<'EOF'
+{
+  "format_version": 1,
+  "id": "e2e-generation-one-default",
+  "operations": [
+    {
+      "op": "set_if_absent",
+      "namespace": "generation-e2e",
+      "key": "first",
+      "value": "committed"
+    }
+  ]
+}
+EOF
+cat > "$artifacts/migrations/002-generation-two.json" <<'EOF'
+{
+  "format_version": 1,
+  "id": "e2e-generation-two-temporary",
+  "operations": [
+    {
+      "op": "set_if_absent",
+      "namespace": "generation-e2e",
+      "key": "second",
+      "value": "must-rollback"
+    }
+  ]
+}
+EOF
 (
   cd "$artifacts"
-  ./corec build --output generation-one --signing-key "$signing_key" >/dev/null
-  ./corec build --output generation-two --signing-key "$signing_key" >/dev/null
+  ./corec build --output generation-one --signing-key "$signing_key" \
+    --migration migrations/001-generation-one.json >/dev/null
+  ./corec build --output generation-two --signing-key "$signing_key" \
+    --migration migrations/002-generation-two.json >/dev/null
 )
 public_key="$artifacts/trusted.public"
 python3 - "$artifacts/generation-one/generation.json" "$public_key" <<'PY'
@@ -150,6 +181,17 @@ printf '%s\n' 'installed two signed immutable generations'
 test "$(cat "$generation_root/current")" = "$first_id"
 systemctl is-active --quiet homekhelperd.service
 curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
+python3 - "$state_subvolume/homekhelper.db" <<'PY'
+import sqlite3
+import sys
+connection = sqlite3.connect(sys.argv[1])
+assert connection.execute(
+    "SELECT value FROM kv WHERE namespace='generation-e2e' AND key='first'"
+).fetchone() == ('committed',)
+assert connection.execute(
+    "SELECT value FROM kv WHERE namespace='generation-e2e' AND key='second'"
+).fetchone() is None
+PY
 printf '%s\n' 'activated and health-checked the first signed generation'
 
 # A valid replacement whose deliberately wrong loopback health port cannot pass must restore the
@@ -163,6 +205,17 @@ fi
 grep --fixed-strings --quiet 'rolled back' "$artifacts/failure.log"
 test "$(cat "$generation_root/current")" = "$first_id"
 test ! -e "$generation_root/previous"
+python3 - "$state_subvolume/homekhelper.db" <<'PY'
+import sqlite3
+import sys
+connection = sqlite3.connect(sys.argv[1])
+assert connection.execute(
+    "SELECT value FROM kv WHERE namespace='generation-e2e' AND key='first'"
+).fetchone() == ('committed',)
+assert connection.execute(
+    "SELECT value FROM kv WHERE namespace='generation-e2e' AND key='second'"
+).fetchone() is None
+PY
 systemctl is-active --quiet homekhelperd.service
 for _ in $(seq 1 30); do
   if curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null; then
