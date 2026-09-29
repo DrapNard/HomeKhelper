@@ -204,6 +204,14 @@ def main() -> None:
                     await delay(350);
                     const settings = document.querySelector('#server-settings-dialog');
                     const settingsLoaded = settings.open && document.querySelector('#server-settings').textContent.includes('Platform');
+                    const settingsTab = name => document.querySelector(`[data-settings-tab="${name}"]`);
+                    settingsTab('apps').click();
+                    const appsSettingsLoaded = !document.querySelector('#settings-apps').hidden
+                      && document.querySelector('#server-apps').textContent.includes('Application administration');
+                    settingsTab('network').click();
+                    const networkSettingsLoaded = !document.querySelector('#settings-network').hidden
+                      && document.querySelector('#server-network').textContent.includes('Network and node providers');
+                    settingsTab('users').click();
                     const button = (root, text) => [...root.querySelectorAll('button')]
                       .find(candidate => candidate.textContent.trim() === text);
                     button(document.querySelector('#server-groups'), '+ Create group').click();
@@ -235,7 +243,8 @@ def main() -> None:
                       fetch('/api/v1/groups').then(response => response.json()),
                       fetch('/api/v1/policy/rules').then(response => response.json()),
                     ]);
-                    const adminFlow = users.some(user => user.username === 'browser-e2e-user')
+                    const adminFlow = appsSettingsLoaded && networkSettingsLoaded
+                      && users.some(user => user.username === 'browser-e2e-user')
                       && groups.some(group => group.name === 'browser-e2e-group')
                       && rules.some(rule => rule.id === 'browser-e2e-rule');
                     const csrf = sessionStorage.getItem('homekhelper.csrf');

@@ -506,6 +506,17 @@
           >
             Access
           </button>
+          <button type="button" role="tab" aria-controls="settings-apps" data-settings-tab="apps">
+            Apps
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-controls="settings-network"
+            data-settings-tab="network"
+          >
+            Network
+          </button>
           <button
             type="button"
             role="tab"
@@ -556,6 +567,24 @@
           hidden
         >
           <div id="server-acl" class="settings-list"></div>
+        </section>
+        <section
+          id="settings-apps"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="apps"
+          hidden
+        >
+          <div id="server-apps" class="settings-list"></div>
+        </section>
+        <section
+          id="settings-network"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="network"
+          hidden
+        >
+          <div id="server-network" class="settings-list"></div>
         </section>
         <section
           id="settings-extensions"

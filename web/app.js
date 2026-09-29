@@ -925,6 +925,8 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const tokenRoot = document.querySelector('#server-api-token');
   const pluginsRoot = document.querySelector('#server-plugins');
   const themeRoot = document.querySelector('#server-theme');
+  const appsRoot = document.querySelector('#server-apps');
+  const networkRoot = document.querySelector('#server-network');
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
   groupsRoot.replaceChildren();
@@ -932,6 +934,8 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   auditRoot.replaceChildren();
   pluginsRoot.replaceChildren();
   themeRoot.replaceChildren();
+  appsRoot.replaceChildren();
+  networkRoot.replaceChildren();
   const globalThemeNotice = document.createElement('p');
   globalThemeNotice.className = 'hint';
   globalThemeNotice.textContent =
@@ -1001,6 +1005,8 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     renderAclRules(rules);
     renderAuditLog(audit);
     renderExternalPlugins(pluginsRoot, externalPlugins);
+    renderServerApps(appsRoot);
+    renderServerNetwork(networkRoot);
   } catch {
     // A regular user may inspect server status, but account management remains admin-only.
   }
@@ -1043,6 +1049,106 @@ function renderExternalPlugins(root, plugins) {
       }
     };
     row.append(details, button);
+    root.append(row);
+  }
+}
+
+function settingsLaunchButton(label, callback) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'soft-button';
+  button.textContent = label;
+  button.onclick = callback;
+  return button;
+}
+
+function renderServerApps(root) {
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Application administration';
+  heading.append(
+    title,
+    settingsLaunchButton('Open Apps workspace', () => {
+      document.querySelector('#server-settings-dialog').close();
+      selectView('apps', 'Apps');
+    }),
+  );
+  const description = document.createElement('p');
+  description.className = 'access-intro';
+  description.textContent =
+    'Manage launchers, Compose stacks, catalog imports, runtime networks and visibility from one workspace. Server policy still decides which actions are available.';
+  root.append(heading, description);
+  if (!installedApps.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'No application launchers are currently visible to this administrator.';
+    root.append(empty);
+    return;
+  }
+  for (const app of installedApps.slice().sort((left, right) => left.name.localeCompare(right.name))) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const details = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = app.name;
+    const summary = document.createElement('span');
+    summary.textContent = `${app.enabled ? 'Visible' : 'Hidden'} · app:${app.id}`;
+    details.append(name, summary);
+    const open = settingsLaunchButton('Manage', () => {
+      document.querySelector('#server-settings-dialog').close();
+      selectView('apps', 'Apps');
+    });
+    row.append(details, open);
+    root.append(row);
+  }
+}
+
+function renderServerNetwork(root) {
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Network and node providers';
+  heading.append(title);
+  const intro = document.createElement('p');
+  intro.className = 'access-intro';
+  intro.textContent =
+    'Open only installed providers. Provider pages expose their declarative plans and privileged apply actions through the same server-side policy checks.';
+  root.append(heading, intro);
+  const providerNames = {
+    'vpn.tailnet': 'Tailscale / Headscale',
+    'vpn.wireguard': 'WireGuard',
+    'vpn.openvpn': 'OpenVPN',
+    'vpn.dns': 'VPN DNS',
+    'vpn.reverse-proxy.caddy': 'Caddy reverse proxy',
+    'nodes.core': 'Nodes',
+    'nodes.mesh': 'Mesh nodes',
+    'nodes.primary-secondary': 'Primary-secondary nodes',
+  };
+  const installed = Object.entries(providerNames).filter(([id]) => visiblePluginIds?.has(id));
+  if (!installed.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'No network provider is installed for this generation.';
+    root.append(empty);
+    return;
+  }
+  for (const [id, name] of installed) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const details = document.createElement('div');
+    const label = document.createElement('strong');
+    label.textContent = name;
+    const identity = document.createElement('span');
+    identity.textContent = id;
+    details.append(label, identity);
+    const open = settingsLaunchButton('Open provider', () => {
+      document.querySelector('#server-settings-dialog').close();
+      selectPluginPage(id, name);
+    });
+    row.append(details, open);
     root.append(row);
   }
 }
