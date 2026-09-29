@@ -88,10 +88,14 @@ install --directory --owner "\$smb_user" --group "\$smb_user" --mode 0700 "\$sha
 install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$nfs_id"
 smb_password=\$(openssl rand -base64 24 | tr -d '\n' | tr '/+' 'AZ')
 printf '%s\n%s\n' "\$smb_password" "\$smb_password" | smbpasswd -s -a "\$smb_user" >/dev/null
-curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\",\"name\":\"Integration SMB E2E\",\"path\":\"\$smb_id\",\"protocol\":\"smb\",\"read_only\":false,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\",\"name\":\"Integration SMB E2E\",\"path\":\"\$smb_id\",\"protocol\":\"smb\",\"read_only\":false,\"allowed_clients\":[\"127.0.0.1\"],\"allowed_users\":[\"\$smb_user\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
 testparm --suppress-prompt >/dev/null
 printf '%s\n' 'SMB configuration passed.'
 smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -U "\$smb_user%\$smb_password" -c 'ls' >/dev/null
+if smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -U "\$smb_user%wrong-password" -c 'ls' >/dev/null 2>&1; then
+  echo 'SMB accepted an invalid account password' >&2
+  exit 1
+fi
 printf '%s\n' 'SMB provider passed.'
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$nfs_id\",\"name\":\"Integration NFS E2E\",\"path\":\"\$nfs_id\",\"protocol\":\"nfs\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
 exportfs -v | grep --fixed-strings --quiet "\$shares/\$nfs_id"

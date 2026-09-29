@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const SHARES_NAMESPACE: &str = "shares";
 const HELPER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_ALLOWED_CLIENTS: usize = 64;
+const MAX_SMB_USERS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +40,10 @@ pub struct Share {
     pub read_only: bool,
     #[serde(default)]
     pub allowed_clients: Vec<String>,
+    /// Existing Samba account names allowed to authenticate to this SMB share. Passwords are
+    /// deliberately not part of a share definition and are never persisted in SQLite.
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
 }
 
 /// A normalized definition passed across the share-core/transport boundary. The transport never
@@ -51,6 +56,7 @@ pub struct AppliedShare {
     pub protocol: ShareProtocol,
     pub read_only: bool,
     pub allowed_clients: Vec<String>,
+    pub allowed_users: Vec<String>,
 }
 
 /// Implemented by the narrow privileged transport client. It applies the complete desired share
@@ -89,6 +95,7 @@ impl UnixSocketShareApplier {
                     },
                     read_only: share.read_only,
                     allowed_clients: share.allowed_clients,
+                    allowed_users: share.allowed_users,
                 })
                 .collect(),
         }
@@ -229,6 +236,18 @@ impl SharesPlugin {
         if share.allowed_clients.len() > MAX_ALLOWED_CLIENTS {
             bail!("share has too many allowed clients")
         }
+        if share.allowed_users.len() > MAX_SMB_USERS {
+            bail!("share has too many allowed Samba users")
+        }
+        if !matches!(share.protocol, ShareProtocol::Smb) && !share.allowed_users.is_empty() {
+            bail!("Samba account restrictions only apply to SMB shares")
+        }
+        let mut users = std::collections::BTreeSet::new();
+        for user in &share.allowed_users {
+            if !samba_username(user) || !users.insert(user) {
+                bail!("share has an invalid or duplicate Samba username")
+            }
+        }
         for client in &share.allowed_clients {
             validate_client(&share.protocol, client)?;
         }
@@ -249,6 +268,7 @@ impl SharesPlugin {
                     protocol: share.protocol,
                     read_only: share.read_only,
                     allowed_clients: share.allowed_clients,
+                    allowed_users: share.allowed_users,
                 })
             })
             .collect()
@@ -297,6 +317,16 @@ impl SharesPlugin {
 fn portable_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Samba's account name grammar is intentionally kept smaller than the daemon/user model. It
+/// prevents whitespace and configuration syntax from crossing the provider boundary.
+fn samba_username(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -388,7 +418,7 @@ impl Plugin for SharesPlugin {
                 description: "Validate and persist a managed share definition.".into(),
                 kind: OperationKind::Command,
                 capability: "share.manage".into(),
-                input_example: serde_json::json!({"id":"family-media","name":"Family Media","path":"family-media","protocol":"smb","read_only":false,"allowed_clients":[]}),
+                input_example: serde_json::json!({"id":"family-media","name":"Family Media","path":"family-media","protocol":"smb","read_only":false,"allowed_clients":[],"allowed_users":["family"]}),
             },
             PluginOperation {
                 id: "remove".into(),
@@ -504,6 +534,7 @@ mod tests {
             protocol,
             read_only: false,
             allowed_clients: vec![],
+            allowed_users: vec![],
         }
     }
 
@@ -517,6 +548,21 @@ mod tests {
         assert!(SharesPlugin::validate(&item).is_err());
         item = share(ShareProtocol::Smb);
         item.allowed_clients = vec!["192.0.2.1".into(); MAX_ALLOWED_CLIENTS + 1];
+        assert!(SharesPlugin::validate(&item).is_err());
+    }
+
+    #[test]
+    fn validates_smb_account_restrictions_without_storing_credentials() {
+        let mut item = share(ShareProtocol::Smb);
+        item.allowed_users = vec!["family".into(), "media-reader_2".into()];
+        assert!(SharesPlugin::validate(&item).is_ok());
+
+        item.allowed_users = vec!["family\ninclude = /etc/shadow".into()];
+        assert!(SharesPlugin::validate(&item).is_err());
+
+        item = share(ShareProtocol::Nfs);
+        item.allowed_clients = vec!["192.0.2.0/24".into()];
+        item.allowed_users = vec!["family".into()];
         assert!(SharesPlugin::validate(&item).is_err());
     }
 
@@ -584,6 +630,7 @@ mod tests {
             protocol: ShareProtocol::Smb,
             read_only: true,
             allowed_clients: vec![],
+            allowed_users: vec![],
         };
         state
             .put(
@@ -659,6 +706,7 @@ mod tests {
                 protocol: ShareProtocol::Webdav,
                 read_only: true,
                 allowed_clients: vec!["192.168.1.0/24".into()],
+                allowed_users: vec![],
             }]),
             PrivilegedRequest::ApplyShares {
                 shares: vec![ShareDefinition {
@@ -668,6 +716,7 @@ mod tests {
                     provider: ShareProvider::Webdav,
                     read_only: true,
                     allowed_clients: vec!["192.168.1.0/24".into()],
+                    allowed_users: vec![],
                 }],
             }
         );

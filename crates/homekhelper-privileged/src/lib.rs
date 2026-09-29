@@ -162,6 +162,10 @@ pub struct ShareDefinition {
     pub read_only: bool,
     #[serde(default)]
     pub allowed_clients: Vec<String>,
+    /// Existing Samba account names permitted by this share. This is meaningful only for SMB;
+    /// credentials are supplied to Samba directly and never enter generated configuration.
+    #[serde(default)]
+    pub allowed_users: Vec<String>,
 }
 
 /// One fully validated reverse-proxy site. The helper renders this narrow representation itself;
@@ -1656,6 +1660,7 @@ fn restore_live_provider_state(
 
 fn normalize_share(share: &ShareDefinition, paths: &HelperPaths) -> Result<ShareDefinition> {
     const MAX_ALLOWED_CLIENTS: usize = 64;
+    const MAX_SMB_USERS: usize = 64;
     if !portable_identifier(&share.id) {
         bail!("share id must be a portable identifier")
     }
@@ -1675,6 +1680,17 @@ fn normalize_share(share: &ShareDefinition, paths: &HelperPaths) -> Result<Share
     }
     if share.allowed_clients.len() > MAX_ALLOWED_CLIENTS {
         bail!("share has too many allowed clients")
+    }
+    if share.allowed_users.len() > MAX_SMB_USERS
+        || (!matches!(share.provider, ShareProvider::Smb) && !share.allowed_users.is_empty())
+    {
+        bail!("share has invalid Samba account restrictions")
+    }
+    let mut users = BTreeSet::new();
+    for user in &share.allowed_users {
+        if !samba_username(user) || !users.insert(user) {
+            bail!("share has an invalid or duplicate Samba username")
+        }
     }
     for client in &share.allowed_clients {
         validate_client(&share.provider, client)?;
@@ -1696,6 +1712,14 @@ fn normalize_share(share: &ShareDefinition, paths: &HelperPaths) -> Result<Share
 fn portable_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn samba_username(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -1743,8 +1767,13 @@ fn render_samba(shares: &[&ShareDefinition]) -> String {
             } else {
                 format!("  hosts allow = {}\n", share.allowed_clients.join(" "))
             };
+            let allowed_users = if share.allowed_users.is_empty() {
+                String::new()
+            } else {
+                format!("  valid users = {}\n", share.allowed_users.join(" "))
+            };
             format!(
-                "[{}]\n  path = {}\n  read only = {}\n  browseable = yes\n{allowed_clients}",
+                "[{}]\n  path = {}\n  read only = {}\n  browseable = yes\n{allowed_clients}{allowed_users}",
                 share.name,
                 share.path.display(),
                 if share.read_only { "yes" } else { "no" }
@@ -1951,7 +1980,22 @@ mod tests {
             provider,
             read_only: false,
             allowed_clients: vec!["192.168.1.0/24".into()],
+            allowed_users: vec![],
         }
+    }
+
+    #[test]
+    fn samba_renderer_limits_access_to_validated_existing_accounts() {
+        let mut smb = share(ShareProvider::Smb);
+        smb.allowed_users = vec!["family".into()];
+        let rendered = render_samba(&[&smb]);
+        assert!(rendered.contains("valid users = family"));
+
+        smb.allowed_users = vec!["family\ninclude = /etc/shadow".into()];
+        let paths = paths("unsafe-samba-account");
+        fs::create_dir_all(&paths.managed_share_root).unwrap();
+        assert!(normalize_share(&smb, &paths).is_err());
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
     fn caddy_publication(external_tls: bool) -> CaddyPublication {

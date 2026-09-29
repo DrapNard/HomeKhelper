@@ -1639,6 +1639,7 @@ mod tests {
             provider: ShareProvider::Webdav,
             read_only: true,
             allowed_clients: vec![],
+            allowed_users: vec![],
         };
         fs::write(&config, serde_json::to_vec(&vec![share]).unwrap()).unwrap();
         assert!(webdav_sidecar_should_run(&config).unwrap());
