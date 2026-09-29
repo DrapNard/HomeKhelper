@@ -66,7 +66,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 - Btrfs managed subvolume snapshots, restore clone/swap and deletion; opt-in tests use only a
   disposable Btrfs VM disk.
-- APFS capability model and safe snapshot-create boundary; unsupported mutation is not faked.
+- APFS capability model and managed-path verification boundary; unsupported snapshot mutation is
+  not faked. Whole-system `tmutil` snapshots are deliberately not presented as workload snapshots.
 - Managed-root files API with traversal/symlink protection, ACLs, uploads/downloads and host-file
   elevation.
 - On-demand Linux block, SMART, RAID, LVM and ZFS inventory providers.

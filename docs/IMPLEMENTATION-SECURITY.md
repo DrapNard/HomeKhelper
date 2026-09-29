@@ -25,7 +25,9 @@ The current backends are pre-alpha foundations.
   and removes the old subvolume only after the swap succeeds. An opt-in integration test
   exercises creation, immutable content, restore, and deletion against a disposable real Btrfs
   filesystem; it cannot run against an arbitrary host path.
-- APFS currently supports safe local snapshot creation only. Delete/rollback are intentionally not claimed yet.
+- APFS path verification is implemented. `tmutil localsnapshot` is deliberately not exposed:
+  it snapshots an unscoped system volume, not a managed workload. APFS creation, delete, and
+  rollback are intentionally not claimed yet.
 - Linux share application has a separate root helper with a bounded typed Unix-socket protocol,
   managed-root confinement, provider configuration validation, and rollback. The Debian 13
   installer validates systemd units and keeps the WebDAV sidecar disabled until a share needs it.

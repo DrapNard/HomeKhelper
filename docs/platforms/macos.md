@@ -10,9 +10,11 @@ APFS is the required filesystem for HomeKhelper-managed system state.
 Managed workloads should use separately declared APFS volumes for state,
 application data, and each managed application/container. This provides the
 same isolation objective as Btrfs subvolumes on Linux, while respecting APFS's
-different model. HomeKhelper currently claims safe APFS snapshot creation only;
-it must report generic deletion and rollback as unsupported until public,
-reviewed APIs provide safe semantics.
+different model. HomeKhelper currently verifies managed APFS paths, but does
+not advertise snapshot creation: the public `tmutil localsnapshot` command
+creates an unscoped whole-system-volume snapshot and cannot safely represent a
+managed workload snapshot. Creation, deletion, and rollback remain unsupported
+until public, reviewed APIs provide the required managed-volume semantics.
 
 ## Platform backend
 

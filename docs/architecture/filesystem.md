@@ -69,11 +69,12 @@ makes APFS snapshot-based backup or later migration practical without treating
 an entire user-data tree as one workload.
 
 APFS is not described as a Btrfs clone. HomeKhelper exposes only capabilities
-that its supported public macOS APIs can safely provide. At present this means
-safe local snapshot creation; generic APFS snapshot deletion and rollback are
-reported as unsupported until a reviewed implementation exists. A managed APFS
-volume must be created through a typed privileged operation and never by
-repartitioning, formatting, or mounting an arbitrary host disk.
+that its supported public macOS APIs can safely provide. The public
+`tmutil localsnapshot` command produces an unscoped whole-system snapshot, so
+it is not exposed as a managed-workload snapshot. Creation, deletion, and
+rollback are reported as unsupported until a reviewed implementation exists. A
+managed APFS volume must be created through a typed privileged operation and
+never by repartitioning, formatting, or mounting an arbitrary host disk.
 
 ## Unsupported filesystems
 
