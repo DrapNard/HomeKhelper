@@ -227,6 +227,23 @@ def main() -> None:
                     userForm.elements.password.value = 'browser e2e secure password';
                     userForm.requestSubmit();
                     await delay(350);
+                    const resetPassword = [...document.querySelectorAll('#server-users .setting-row')]
+                      .find(row => row.textContent.includes('browser-e2e-user'))
+                      ?.querySelectorAll('button');
+                    const resetPasswordButton = resetPassword && [...resetPassword]
+                      .find(button => button.textContent.trim() === 'Reset password');
+                    if (!resetPasswordButton) {
+                      throw new Error('User password reset action did not render');
+                    }
+                    resetPasswordButton.click();
+                    const passwordForm = document.querySelector('#reset-user-password-form');
+                    passwordForm.elements.password.value = 'browser e2e reset password';
+                    passwordForm.requestSubmit();
+                    await delay(350);
+                    const resetPasswordResult = await fetch('/api/v1/auth/login', {
+                      method: 'POST', credentials: 'omit', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({username: 'browser-e2e-user', password: 'browser e2e reset password'})
+                    });
                     button(document.querySelector('#server-acl'), '+ Create rule').click();
                     const ruleForm = document.querySelector('#create-acl-rule-form');
                     ruleForm.elements.id.value = 'browser-e2e-rule';
@@ -243,7 +260,7 @@ def main() -> None:
                       fetch('/api/v1/groups').then(response => response.json()),
                       fetch('/api/v1/policy/rules').then(response => response.json()),
                     ]);
-                    const adminFlow = appsSettingsLoaded && networkSettingsLoaded
+                    const adminFlow = appsSettingsLoaded && networkSettingsLoaded && resetPasswordResult.status === 200
                       && users.some(user => user.username === 'browser-e2e-user')
                       && groups.some(group => group.name === 'browser-e2e-group')
                       && rules.some(rule => rule.id === 'browser-e2e-rule');
