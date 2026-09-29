@@ -731,6 +731,28 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
+    fn validate_traefik(&self, configuration: &Path) -> Result<()> {
+        let status = system_command("traefik")
+            .args(["check-config", "--configFile"])
+            .arg(configuration)
+            .status()
+            .context("run Traefik configuration validation")?;
+        if !status.success() {
+            bail!("Traefik configuration validation failed")
+        }
+        Ok(())
+    }
+
+    fn reload_traefik(&self) -> Result<()> {
+        let status = system_command("systemctl")
+            .args(["reload", "traefik"])
+            .status()?;
+        if !status.success() {
+            bail!("Traefik reload failed")
+        }
+        Ok(())
+    }
+
     fn validate_dnsmasq(&self, configuration: &Path) -> Result<()> {
         let status = system_command("/usr/sbin/dnsmasq")
             .arg("--test")

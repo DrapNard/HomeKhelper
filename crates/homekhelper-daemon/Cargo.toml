@@ -53,6 +53,7 @@ homekhelper-module-wireguard = { path = "../../modules/wireguard" }
 homekhelper-module-openvpn = { path = "../../modules/openvpn" }
 homekhelper-module-reverse-proxy = { path = "../../modules/reverse-proxy" }
 homekhelper-module-reverse-proxy-caddy = { path = "../../modules/reverse-proxy-caddy" }
+homekhelper-module-reverse-proxy-traefik = { path = "../../modules/reverse-proxy-traefik" }
 homekhelper-module-dns-core = { path = "../../modules/dns-core" }
 homekhelper-module-dns-filter = { path = "../../modules/dns-filter" }
 homekhelper-module-dns-dnsmasq = { path = "../../modules/dns-dnsmasq" }

@@ -303,6 +303,12 @@ pub enum PrivilegedRequest {
     ApplyCaddy {
         publications: Vec<CaddyPublication>,
     },
+    /// Atomically render, validate and reload an administrator-enabled Traefik dynamic file.
+    /// The static Traefik configuration, entrypoints and certificate resolvers remain
+    /// administrator-owned.
+    ApplyTraefik {
+        publications: Vec<CaddyPublication>,
+    },
     /// Atomically render, validate, and reload the administrator-enabled dnsmasq include.
     /// This has no raw configuration, command, resolver, or listener parameters.
     ApplyDnsmasq {
@@ -430,6 +436,10 @@ pub struct HelperPaths {
     pub caddy_include: PathBuf,
     /// Administrator-owned main configuration. It is only inspected for an `import` directive.
     pub caddy_main: PathBuf,
+    /// Administrator-owned static Traefik configuration. It must explicitly reference the
+    /// generated dynamic file; the helper never alters static entrypoints, certificates or ACME.
+    pub traefik_dynamic: PathBuf,
+    pub traefik_main: PathBuf,
     pub dnsmasq_include: PathBuf,
     /// Administrator-owned base configuration. It must explicitly include the generated file
     /// directly or through its `conf-dir`; the helper never rewrites it.
@@ -451,6 +461,8 @@ impl Default for HelperPaths {
             webdav_config: PathBuf::from("/etc/homekhelper/webdav.json"),
             caddy_include: PathBuf::from("/etc/caddy/Caddyfile.d/homekhelper.caddy"),
             caddy_main: PathBuf::from("/etc/caddy/Caddyfile"),
+            traefik_dynamic: PathBuf::from("/etc/traefik/dynamic/homekhelper.yml"),
+            traefik_main: PathBuf::from("/etc/traefik/traefik.yml"),
             dnsmasq_include: PathBuf::from("/etc/dnsmasq.d/homekhelper.conf"),
             dnsmasq_main: PathBuf::from("/etc/dnsmasq.conf"),
             openvpn_runtime_directory: PathBuf::from("/run/homekhelper/openvpn"),
@@ -481,6 +493,12 @@ pub trait SystemActions {
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
     fn validate_caddy(&self, configuration: &Path) -> Result<()>;
     fn reload_caddy(&self) -> Result<()>;
+    fn validate_traefik(&self, _: &Path) -> Result<()> {
+        bail!("Traefik support is unavailable")
+    }
+    fn reload_traefik(&self) -> Result<()> {
+        bail!("Traefik support is unavailable")
+    }
     fn validate_dnsmasq(&self, configuration: &Path) -> Result<()>;
     fn reload_dnsmasq(&self) -> Result<()>;
     fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()>;
@@ -528,6 +546,14 @@ pub fn handle_request(
         },
         PrivilegedRequest::ApplyCaddy { publications } => {
             match apply_caddy(publications, paths, actions) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ApplyTraefik { publications } => {
+            match apply_traefik(publications, paths, actions) {
                 Ok(()) => PrivilegedResponse::Applied,
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
@@ -1171,6 +1197,54 @@ pub fn apply_caddy(
     Ok(())
 }
 
+/// Apply a Traefik *dynamic* configuration.  Traefik's listeners are deliberately static
+/// configuration: this provider cannot create a public listener.  Before writing, the helper
+/// verifies that the administrator's static file references the exact dynamic file and contains
+/// every requested bind address.  This prevents a dynamic route from silently widening a
+/// VPN-only publication onto a catch-all entrypoint.
+pub fn apply_traefik(
+    publications: &[CaddyPublication],
+    paths: &HelperPaths,
+    actions: &dyn SystemActions,
+) -> Result<()> {
+    for publication in publications {
+        validate_caddy_publication(publication)?;
+    }
+    let mut ordered = publications.to_vec();
+    ordered.sort_by(|left, right| left.id.cmp(&right.id));
+    if ordered.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        bail!("Traefik publication identifiers must be unique")
+    }
+    verify_traefik_static(&ordered, paths)?;
+    let content = render_traefik(&ordered);
+    let file = RenderedFile {
+        target: paths.traefik_dynamic.clone(),
+        content: content.clone(),
+    };
+    if !file_needs_update(&file)? {
+        return Ok(());
+    }
+    let temporary = temporary_path(&paths.traefik_dynamic)?;
+    write_file_atomic(&temporary, content.as_bytes())?;
+    let validation = actions.validate_traefik(&temporary);
+    let _ = fs::remove_file(&temporary);
+    validation?;
+    let backup = backup_file(&paths.traefik_dynamic, &paths.backup_directory)?;
+    if let Err(error) = write_file_atomic(&paths.traefik_dynamic, content.as_bytes()) {
+        let _ = restore_backups(&[(paths.traefik_dynamic.clone(), backup)]);
+        return Err(error);
+    }
+    if let Err(error) = actions.reload_traefik() {
+        restore_backups(&[(paths.traefik_dynamic.clone(), backup)])
+            .context("restore Traefik configuration after failed reload")?;
+        actions
+            .reload_traefik()
+            .context("reload Traefik after restored configuration")?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Apply only the generated dnsmasq include. The base resolver configuration stays
 /// administrator-owned, so enabling this provider cannot silently take over port 53 or alter
 /// upstream DNS. A failed reload restores both the include and the previously live service.
@@ -1613,6 +1687,55 @@ fn render_caddy(publications: &[CaddyPublication]) -> String {
     output
 }
 
+fn verify_traefik_static(publications: &[CaddyPublication], paths: &HelperPaths) -> Result<()> {
+    let static_config = fs::read_to_string(&paths.traefik_main).with_context(|| {
+        format!(
+            "read administrator-owned Traefik configuration {}",
+            paths.traefik_main.display()
+        )
+    })?;
+    let dynamic = paths
+        .traefik_dynamic
+        .to_str()
+        .context("Traefik dynamic configuration path")?;
+    if !static_config.contains(dynamic) {
+        bail!(
+            "Traefik configuration {} must explicitly reference {} before HomeKhelper can apply routes",
+            paths.traefik_main.display(),
+            paths.traefik_dynamic.display()
+        )
+    }
+    for publication in publications {
+        let address = publication.bind_address.to_string();
+        if !static_config.contains(&address) {
+            bail!(
+                "Traefik static configuration must explicitly bind {} before HomeKhelper can publish {}",
+                address,
+                publication.id
+            )
+        }
+    }
+    Ok(())
+}
+
+fn render_traefik(publications: &[CaddyPublication]) -> String {
+    let mut output = String::from("# Managed by HomeKhelper. Do not edit.\nhttp:\n  routers:\n");
+    for publication in publications {
+        output.push_str(&format!(
+            "    hkh-{}:\n      rule: \"Host(`{}`)\"\n      entryPoints: [\"websecure\"]\n      service: \"hkh-{}\"\n      tls: {{}}\n",
+            publication.id, publication.hostname, publication.id
+        ));
+    }
+    output.push_str("  services:\n");
+    for publication in publications {
+        output.push_str(&format!(
+            "    hkh-{}:\n      loadBalancer:\n        servers:\n          - url: \"http://127.0.0.1:{}\"\n",
+            publication.id, publication.upstream_port
+        ));
+    }
+    output
+}
+
 fn verify_samba_include(paths: &HelperPaths) -> Result<()> {
     let main = fs::read_to_string(&paths.samba_main).with_context(|| {
         format!(
@@ -1939,6 +2062,8 @@ mod tests {
         let samba_main = root.join("smb.conf");
         let caddy_include = root.join("homekhelper.caddy");
         let caddy_main = root.join("Caddyfile");
+        let traefik_dynamic = root.join("homekhelper.yml");
+        let traefik_main = root.join("traefik.yml");
         let dnsmasq_include = root.join("dnsmasq.d/homekhelper.conf");
         let dnsmasq_main = root.join("dnsmasq.conf");
         fs::write(
@@ -1947,6 +2072,7 @@ mod tests {
         )
         .unwrap();
         fs::write(&caddy_main, format!("import {}\n", caddy_include.display())).unwrap();
+        fs::write(&traefik_main, format!("providers:\n  file:\n    filename: {}\nentryPoints:\n  websecure:\n    address: 100.64.0.2:443\n", traefik_dynamic.display())).unwrap();
         fs::write(
             &dnsmasq_main,
             format!(
@@ -1965,6 +2091,8 @@ mod tests {
             webdav_config: root.join("webdav.json"),
             caddy_include,
             caddy_main,
+            traefik_dynamic,
+            traefik_main,
             dnsmasq_include,
             dnsmasq_main,
             openvpn_runtime_directory: root.join("openvpn"),
@@ -2207,6 +2335,14 @@ mod tests {
             Ok(())
         }
 
+        fn validate_traefik(&self, _: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn reload_traefik(&self) -> Result<()> {
+            Ok(())
+        }
+
         fn validate_dnsmasq(&self, _: &Path) -> Result<()> {
             Ok(())
         }
@@ -2348,6 +2484,19 @@ mod tests {
         fs::write(&paths.caddy_main, "# no import\n").unwrap();
         assert!(apply_caddy(&[caddy_publication(true)], &paths, &actions).is_err());
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn traefik_apply_requires_explicit_static_dynamic_file_and_bind() {
+        let paths = paths("traefik-apply");
+        let publication = caddy_publication(false);
+        apply_traefik(&[publication.clone()], &paths, &TestActions::stable()).unwrap();
+        let rendered = fs::read_to_string(&paths.traefik_dynamic).unwrap();
+        assert!(rendered.contains("Host(`jellyfin.example.test`)"));
+        assert!(rendered.contains("http://127.0.0.1:8096"));
+        fs::write(&paths.traefik_main, "providers: {}\n").unwrap();
+        assert!(apply_traefik(&[publication], &paths, &TestActions::stable()).is_err());
+        fs::remove_dir_all(paths.traefik_main.parent().unwrap()).unwrap();
     }
 
     #[test]

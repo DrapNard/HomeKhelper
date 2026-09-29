@@ -55,6 +55,8 @@ pub struct Config {
     /// Optional Caddy provider for validated reverse-proxy publications. It requires the narrow
     /// privileged helper socket and remains absent until explicitly enabled.
     pub caddy_runtime: bool,
+    /// Optional Traefik provider. Static listeners and TLS configuration stay administrator-owned.
+    pub traefik_runtime: bool,
     /// Optional dnsmasq provider. The helper owns all configuration writes and the daemon only
     /// registers this plugin when explicitly enabled.
     pub dnsmasq_runtime: bool,
@@ -119,6 +121,7 @@ impl Default for Config {
             host_files_runtime: false,
             storage_format_runtime: false,
             caddy_runtime: false,
+            traefik_runtime: false,
             dnsmasq_runtime: false,
             openvscode_runtime: false,
             tailnet_policy: false,
@@ -213,6 +216,9 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_CADDY_RUNTIME") {
             config.caddy_runtime = parse_bool("HOMEKHELPER_CADDY_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_TRAEFIK_RUNTIME") {
+            config.traefik_runtime = parse_bool("HOMEKHELPER_TRAEFIK_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_DNSMASQ_RUNTIME") {
             config.dnsmasq_runtime = parse_bool("HOMEKHELPER_DNSMASQ_RUNTIME", &enabled)?;
@@ -391,6 +397,9 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.caddy_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_CADDY_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
+    if config.traefik_runtime && config.privileged_socket.is_none() {
+        bail!("HOMEKHELPER_TRAEFIK_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
     if config.dnsmasq_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_DNSMASQ_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
@@ -449,6 +458,7 @@ fn linux_only_runtimes_requested(config: &Config) -> bool {
         || config.kvm_runtime
         || config.storage_format_runtime
         || config.caddy_runtime
+        || config.traefik_runtime
         || config.dnsmasq_runtime
 }
 
@@ -505,6 +515,7 @@ mod tests {
             host_files_runtime: false,
             storage_format_runtime: false,
             caddy_runtime: false,
+            traefik_runtime: false,
             dnsmasq_runtime: false,
             openvscode_runtime: false,
             tailnet_policy: false,
@@ -545,6 +556,7 @@ mod tests {
             host_files_runtime: false,
             storage_format_runtime: false,
             caddy_runtime: false,
+            traefik_runtime: false,
             dnsmasq_runtime: false,
             openvscode_runtime: false,
             tailnet_policy: false,
@@ -639,6 +651,17 @@ mod tests {
     fn caddy_runtime_requires_the_privileged_helper() {
         let mut config = Config {
             caddy_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
+        assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn traefik_runtime_requires_the_privileged_helper() {
+        let mut config = Config {
+            traefik_runtime: true,
             ..Config::default()
         };
         assert!(validate_security(&config).is_err());

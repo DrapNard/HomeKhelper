@@ -1073,10 +1073,14 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "homekhelper-events",
  "homekhelper-plugin-api",
  "homekhelper-state",
+ "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -1182,6 +1186,7 @@ dependencies = [
  "homekhelper-plugin-api",
  "homekhelper-secrets",
  "homekhelper-state",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -1287,6 +1292,21 @@ dependencies = [
 
 [[package]]
 name = "homekhelper-module-reverse-proxy-caddy"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-events",
+ "homekhelper-module-reverse-proxy",
+ "homekhelper-plugin-api",
+ "homekhelper-privileged",
+ "homekhelper-state",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "homekhelper-module-reverse-proxy-traefik"
 version = "0.0.1"
 dependencies = [
  "anyhow",
@@ -1640,6 +1660,7 @@ dependencies = [
  "homekhelper-module-raid",
  "homekhelper-module-reverse-proxy",
  "homekhelper-module-reverse-proxy-caddy",
+ "homekhelper-module-reverse-proxy-traefik",
  "homekhelper-module-shares",
  "homekhelper-module-smart",
  "homekhelper-module-storage",

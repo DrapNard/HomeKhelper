@@ -31,7 +31,7 @@ use homekhelper_module_macos_virtualization::MacosVirtualizationPlugin;
 use homekhelper_module_monitoring::MonitoringPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_network::NetworkPlugin;
-use homekhelper_module_nodes::NodesPlugin;
+use homekhelper_module_nodes::{HttpsNodeTransport, NodesPlugin};
 use homekhelper_module_nodes_mesh::NodesMeshPlugin;
 use homekhelper_module_nodes_primary_secondary::NodesPrimarySecondaryPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
@@ -42,6 +42,9 @@ use homekhelper_module_raid::RaidPlugin;
 use homekhelper_module_reverse_proxy::ReverseProxyPlugin;
 use homekhelper_module_reverse_proxy_caddy::{
     CaddyPlugin, UnixSocketCaddyApplier, caddy_available,
+};
+use homekhelper_module_reverse_proxy_traefik::{
+    TraefikPlugin, UnixSocketTraefikApplier, traefik_available,
 };
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 #[cfg(target_os = "linux")]
@@ -626,6 +629,23 @@ async fn main() -> Result<()> {
             tracing::warn!("Caddy runtime was requested but /usr/bin/caddy is unavailable");
         }
     }
+    #[cfg(target_os = "linux")]
+    if config.traefik_runtime {
+        if traefik_available() {
+            core.plugins
+                .register(Arc::new(TraefikPlugin::new(Arc::new(
+                    UnixSocketTraefikApplier::new(
+                        config
+                            .privileged_socket
+                            .as_ref()
+                            .expect("validated Traefik socket"),
+                    ),
+                ))))
+                .await?;
+        } else {
+            tracing::warn!("Traefik runtime was requested but /usr/bin/traefik is unavailable");
+        }
+    }
     if config.nodes_enabled {
         let secrets_root = config
             .state_path
@@ -633,9 +653,10 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("secrets");
         core.plugins
-            .register(Arc::new(NodesPlugin::with_secret_store(Arc::from(
-                platform_default(secrets_root),
-            ))))
+            .register(Arc::new(NodesPlugin::with_secret_store_and_transport(
+                Arc::from(platform_default(secrets_root)),
+                Arc::new(HttpsNodeTransport::new()?),
+            )))
             .await?;
         core.plugins
             .register(Arc::new(NodesMeshPlugin::default()))
