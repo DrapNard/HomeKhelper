@@ -204,19 +204,26 @@ fn forget_owned_wireguard_interfaces(remove: &[String]) -> Result<()> {
     write_owned_wireguard_interfaces(&names)
 }
 
+fn wireguard_interface_exists(name: &str) -> Result<bool> {
+    let inspection = system_command("/usr/sbin/ip")
+        .args(["link", "show", "dev", name])
+        .output()
+        .context("inspect WireGuard interface ownership")?;
+    if inspection.status.success() {
+        return Ok(true);
+    }
+    if String::from_utf8_lossy(&inspection.stderr).contains("does not exist") {
+        return Ok(false);
+    }
+    bail!("could not determine whether WireGuard interface exists")
+}
+
 /// Create only a previously absent interface. A pre-existing interface could belong to an
 /// administrator or another provider, and mutating it would make a failed apply impossible to
 /// restore safely without retaining its private key.
 fn apply_new_wireguard_interface(interface: &WireGuardInterfaceApply) -> Result<()> {
-    let inspection = system_command("/usr/sbin/ip")
-        .args(["link", "show", "dev", &interface.name])
-        .output()
-        .context("inspect WireGuard interface ownership")?;
-    if inspection.status.success() {
+    if wireguard_interface_exists(&interface.name)? {
         bail!("WireGuard interface already exists and is not helper-owned")
-    }
-    if !String::from_utf8_lossy(&inspection.stderr).contains("does not exist") {
-        bail!("could not determine whether WireGuard interface exists")
     }
     run_wireguard_status(
         system_command("/usr/sbin/ip").args([
@@ -281,18 +288,240 @@ fn apply_new_wireguard_interface(interface: &WireGuardInterfaceApply) -> Result<
     result
 }
 
-fn openvpn_server_config(server: &OpenVpnServerApply, directory: &Path) -> String {
+/// A short-lived snapshot of an interface owned by this helper.  `configuration` contains the
+/// WireGuard private key returned by `wg showconf`, so it must remain in process memory only.
+/// It is never logged, persisted, or sent back to the daemon.
+struct WireGuardRuntimeSnapshot {
+    configuration: Vec<u8>,
+    addresses: Vec<String>,
+    routes: Vec<String>,
+    was_up: bool,
+}
+
+fn wireguard_command_output(command: &mut Command, action: &str) -> Result<Vec<u8>> {
+    let output = command
+        .output()
+        .with_context(|| format!("run WireGuard {action}"))?;
+    if !output.status.success() {
+        bail!("WireGuard {action} failed")
+    }
+    if output.stdout.len() > 256 * 1024 {
+        bail!("WireGuard {action} returned too much output")
+    }
+    Ok(output.stdout)
+}
+
+fn owned_wireguard_snapshot(name: &str) -> Result<WireGuardRuntimeSnapshot> {
+    let configuration = wireguard_command_output(
+        system_command("/usr/bin/wg").args(["showconf", name]),
+        "configuration snapshot",
+    )?;
+    let addresses = wireguard_command_output(
+        system_command("/usr/sbin/ip").args(["-o", "address", "show", "dev", name]),
+        "address snapshot",
+    )?;
+    let routes = wireguard_command_output(
+        system_command("/usr/sbin/ip").args(["-o", "route", "show", "dev", name]),
+        "route snapshot",
+    )?;
+    let link = wireguard_command_output(
+        system_command("/usr/sbin/ip").args(["link", "show", "dev", name]),
+        "link-state snapshot",
+    )?;
+
+    let addresses = String::from_utf8(addresses)
+        .context("WireGuard address snapshot is not UTF-8")?
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            while let Some(field) = fields.next() {
+                if matches!(field, "inet" | "inet6") {
+                    return fields.next().map(str::to_owned);
+                }
+            }
+            None
+        })
+        .collect();
+    // HomeKhelper only creates CIDR routes from validated peer allowed-IPs.  Do not attempt to
+    // replay policy-routing attributes or a default route from an older/manual configuration.
+    let routes = String::from_utf8(routes)
+        .context("WireGuard route snapshot is not UTF-8")?
+        .lines()
+        .filter_map(|line| line.split_ascii_whitespace().next())
+        .filter_map(normalise_wireguard_route)
+        .collect();
+    let link = String::from_utf8(link).context("WireGuard link-state snapshot is not UTF-8")?;
+    let was_up = link.contains('<') && link.contains("UP");
+    Ok(WireGuardRuntimeSnapshot {
+        configuration,
+        addresses,
+        routes,
+        was_up,
+    })
+}
+
+fn valid_wireguard_cidr(value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => prefix <= 32,
+        Ok(std::net::IpAddr::V6(_)) => prefix <= 128,
+        Err(_) => false,
+    }
+}
+
+/// `ip route show dev` shortens host routes to a bare address (for example `10.44.0.2`).
+/// Convert that presentation back to a CIDR before rollback so the route is not silently lost.
+fn normalise_wireguard_route(value: &str) -> Option<String> {
+    if valid_wireguard_cidr(value) {
+        return Some(value.to_owned());
+    }
+    match value.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => Some(format!("{value}/32")),
+        Ok(std::net::IpAddr::V6(_)) => Some(format!("{value}/128")),
+        Err(_) => None,
+    }
+}
+
+fn set_wireguard_configuration(name: &str, configuration: &[u8], action: &str) -> Result<()> {
+    let mut command = system_command("/usr/bin/wg");
+    command.args(["setconf", name, "/dev/stdin"]);
+    command.stdin(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("start WireGuard {action}"))?;
+    child
+        .stdin
+        .take()
+        .context("open WireGuard configuration input")?
+        .write_all(configuration)
+        .with_context(|| format!("write WireGuard {action}"))?;
+    if !child.wait()?.success() {
+        bail!("WireGuard {action} failed")
+    }
+    Ok(())
+}
+
+fn flush_wireguard_network(name: &str) -> Result<()> {
+    run_wireguard_status(
+        system_command("/usr/sbin/ip").args(["address", "flush", "dev", name, "scope", "global"]),
+        "address replacement",
+    )?;
+    run_wireguard_status(
+        system_command("/usr/sbin/ip").args(["route", "flush", "dev", name]),
+        "route replacement",
+    )
+}
+
+fn configure_wireguard_network(
+    name: &str,
+    addresses: &[String],
+    routes: impl Iterator<Item = String>,
+    up: bool,
+    replace_routes: bool,
+) -> Result<()> {
+    for address in addresses {
+        run_wireguard_status(
+            system_command("/usr/sbin/ip").args(["address", "add", address, "dev", name]),
+            "address configuration",
+        )?;
+    }
+    for route in routes {
+        run_wireguard_status(
+            system_command("/usr/sbin/ip").args([
+                "route",
+                if replace_routes { "replace" } else { "add" },
+                &route,
+                "dev",
+                name,
+            ]),
+            "route configuration",
+        )?;
+    }
+    run_wireguard_status(
+        system_command("/usr/sbin/ip").args([
+            "link",
+            "set",
+            if up { "up" } else { "down" },
+            "dev",
+            name,
+        ]),
+        "interface activation",
+    )
+}
+
+fn restore_wireguard_snapshot(name: &str, snapshot: &WireGuardRuntimeSnapshot) -> Result<()> {
+    set_wireguard_configuration(name, &snapshot.configuration, "configuration rollback")?;
+    flush_wireguard_network(name)?;
+    configure_wireguard_network(
+        name,
+        &snapshot.addresses,
+        snapshot.routes.clone().into_iter(),
+        snapshot.was_up,
+        true,
+    )
+}
+
+/// Update an interface only when it was created by this helper. The old private key is kept only
+/// in an in-memory `wg showconf` snapshot and is restored if any replacement step fails.
+fn update_owned_wireguard_interface(interface: &WireGuardInterfaceApply) -> Result<()> {
+    let snapshot = owned_wireguard_snapshot(&interface.name)?;
+    let new_configuration = wireguard_config(interface);
+    let new_routes = interface
+        .peers
+        .iter()
+        .flat_map(|peer| peer.allowed_ips.iter().cloned())
+        .collect::<Vec<_>>();
+    let result = (|| {
+        set_wireguard_configuration(
+            &interface.name,
+            new_configuration.as_bytes(),
+            "configuration replacement",
+        )?;
+        flush_wireguard_network(&interface.name)?;
+        configure_wireguard_network(
+            &interface.name,
+            &interface.addresses,
+            new_routes.into_iter(),
+            true,
+            false,
+        )
+    })();
+    if let Err(error) = result {
+        if let Err(rollback) = restore_wireguard_snapshot(&interface.name, &snapshot) {
+            return Err(error.context(format!("WireGuard rollback also failed: {rollback:#}")));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn openvpn_server_config(server: &OpenVpnServerApply, directory: &Path) -> Result<String> {
+    // OpenVPN's `server` directive takes a network address and a dotted netmask, not CIDR
+    // notation. Keep the public typed protocol in CIDR form, then perform this fixed rendering
+    // in the privileged helper after its independent validation.
+    let network = server
+        .network
+        .parse::<ipnet::IpNet>()
+        .context("parse validated OpenVPN network")?;
+    let ipnet::IpNet::V4(network) = network else {
+        bail!("OpenVPN server network must be IPv4")
+    };
     let prefix = directory.join(&server.id);
-    format!(
-        "mode server\nproto udp\nlocal {}\nport {}\ndev tun-{}\ntopology subnet\nserver {}\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
+    Ok(format!(
+        "mode server\nproto udp\nlocal {}\nport {}\ndev tun\ntopology subnet\nserver {} {}\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
         server.bind_address,
         server.port,
-        server.id,
-        server.network,
+        network.network(),
+        network.netmask(),
         prefix.join("ca.crt").display(),
         prefix.join("server.crt").display(),
         prefix.join("server.key").display(),
-    )
+    ))
 }
 
 /// Store transient root-only OpenVPN inputs, validate the staged configuration, then hand it to
@@ -384,7 +613,7 @@ fn apply_openvpn_runtime(
 fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<()> {
     apply_openvpn_runtime(
         &server.id,
-        openvpn_server_config(server, runtime),
+        openvpn_server_config(server, runtime)?,
         &server.ca_certificate,
         &server.certificate,
         &server.private_key,
@@ -396,10 +625,9 @@ fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<(
 fn openvpn_client_config(client: &OpenVpnClientApply, directory: &Path) -> String {
     let prefix = directory.join(&client.id);
     format!(
-        "client\nnobind\nproto udp\nremote {} {}\ndev tun-client-{}\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
+        "client\nnobind\nproto udp\nremote {} {}\ndev tun\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
         client.remote_host,
         client.remote_port,
-        client.id,
         prefix.join("ca.crt").display(),
         prefix.join("server.crt").display(),
         prefix.join("server.key").display(),
@@ -544,12 +772,24 @@ impl SystemActions for LinuxActions {
     fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
         let mut created: Vec<&str> = Vec::new();
         for interface in interfaces {
-            if let Err(error) = apply_new_wireguard_interface(interface) {
+            let owned = owned_wireguard_interfaces()?;
+            let exists = wireguard_interface_exists(&interface.name)?;
+            let result = if owned.contains(&interface.name) && exists {
+                update_owned_wireguard_interface(interface)
+            } else {
+                apply_new_wireguard_interface(interface)
+            };
+            if let Err(error) = result {
                 for name in created.iter().rev() {
                     let _ = delete_wireguard_interface(name);
                     let _ = forget_owned_wireguard_interfaces(&[(*name).to_owned()]);
                 }
                 return Err(error);
+            }
+            // An already-owned interface retains its ownership record. New interfaces are
+            // recorded only after their complete configuration succeeds.
+            if owned.contains(&interface.name) {
+                continue;
             }
             if let Err(error) = record_owned_wireguard_interface(&interface.name) {
                 let _ = delete_wireguard_interface(&interface.name);
@@ -1316,6 +1556,42 @@ mod tests {
                 ("PATH".into(), Some("/usr/sbin:/usr/bin:/sbin:/bin".into())),
             ]
         );
+    }
+
+    #[test]
+    fn openvpn_server_renders_cidr_as_network_and_netmask() {
+        let directory = Path::new("/run/homekhelper/openvpn");
+        let server = OpenVpnServerApply {
+            id: "home".into(),
+            bind_address: "127.0.0.1".parse().unwrap(),
+            port: 1194,
+            network: "10.24.0.0/24".into(),
+            ca_certificate: "ca".into(),
+            certificate: "certificate".into(),
+            private_key: "private-key".into(),
+        };
+        let rendered = openvpn_server_config(&server, directory).unwrap();
+        assert!(rendered.contains("server 10.24.0.0 255.255.255.0\n"));
+        assert!(!rendered.contains("server 10.24.0.0/24\n"));
+        assert!(rendered.contains("dev tun\n"));
+    }
+
+    #[test]
+    fn wireguard_snapshot_routes_accept_only_concrete_cidrs() {
+        assert!(valid_wireguard_cidr("10.44.0.2/32"));
+        assert!(valid_wireguard_cidr("fd42::2/128"));
+        assert!(!valid_wireguard_cidr("default"));
+        assert!(!valid_wireguard_cidr("10.44.0.2/99"));
+        assert!(!valid_wireguard_cidr("not-an-address/24"));
+        assert_eq!(
+            normalise_wireguard_route("10.44.0.2").as_deref(),
+            Some("10.44.0.2/32")
+        );
+        assert_eq!(
+            normalise_wireguard_route("fd42::2").as_deref(),
+            Some("fd42::2/128")
+        );
+        assert!(normalise_wireguard_route("default").is_none());
     }
 
     #[test]

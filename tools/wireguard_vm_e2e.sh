@@ -80,6 +80,22 @@ post 'vpn.wireguard/operations/apply_plan' '{"name":"wg-e2e"}' \
 /usr/bin/wg show wg-e2e >/dev/null
 /usr/sbin/ip -brief address show dev wg-e2e | grep --quiet '10.77.0.1/24'
 
+# Re-applying a changed desired plan updates the interface only because the helper recorded this
+# exact interface as its own. This exercises the daemon, SecretStore, typed socket protocol and
+# in-memory rollback-capable helper path together.
+post 'vpn.wireguard/operations/upsert_plan' \
+  '{"name":"wg-e2e","addresses":["10.77.1.1/24"],"listen_port":51821,"private_key_secret_key":"vpn.wireguard.wg-e2e.private-key","peers":[{"id":"client","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["10.77.1.2/32"],"endpoint":null}]}' \
+  | grep --quiet '10.77.1.1/24'
+post 'vpn.wireguard/operations/apply_plan' '{"name":"wg-e2e"}' \
+  | grep --quiet '"applied":"wg-e2e"'
+/usr/sbin/ip -brief address show dev wg-e2e | grep --quiet '10.77.1.1/24'
+if /usr/sbin/ip -brief address show dev wg-e2e | grep --quiet '10.77.0.1/24'; then
+  echo 'WireGuard plan update left the old address behind' >&2
+  exit 1
+fi
+test "$(/usr/bin/wg show wg-e2e listen-port)" = 51821
+/usr/sbin/ip route show 10.77.1.2/32 dev wg-e2e | grep --quiet '10.77.1.2'
+
 # A live interface can be stopped only through the typed helper path; the plan remains available
 # for a later explicit re-apply.
 post 'vpn.wireguard/operations/stop_interface' '{"name":"wg-e2e"}' \
