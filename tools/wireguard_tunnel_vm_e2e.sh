@@ -90,6 +90,9 @@ set -euo pipefail
 install --directory --mode 0755 /etc/systemd/system/homekhelperd.service.d
 printf '[Service]\nEnvironment=HOMEKHELPER_WIREGUARD_RUNTIME=true\n' \
   > /etc/systemd/system/homekhelperd.service.d/wireguard-tunnel-e2e.conf
+export DEBIAN_FRONTEND=noninteractive
+apt-get update --quiet
+apt-get install --yes --quiet wireguard-tools iputils-ping
 systemctl daemon-reload
 systemctl restart homekhelperd.service
 for attempt in 1 2 3 4 5; do
@@ -97,9 +100,6 @@ for attempt in 1 2 3 4 5; do
   [ "$attempt" != 5 ] || { echo 'daemon did not become ready' >&2; exit 1; }
   sleep 1
 done
-export DEBIAN_FRONTEND=noninteractive
-apt-get update --quiet
-apt-get install --yes --quiet wireguard-tools iputils-ping
 curl --fail --silent --show-error --header 'content-type: application/json' \
   --data "$PAYLOAD" http://127.0.0.1:9080/api/v1/auth/bootstrap >/dev/null
 REMOTE
