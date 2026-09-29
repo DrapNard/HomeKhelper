@@ -156,10 +156,11 @@ An artifact received from a CI or remote builder can be checked without installa
 cargo run -p corec -- verify dist --trusted-public-key /path/to/ed25519-public-key
 ```
 
-Linux systemd activation performs its Btrfs state snapshot, rejects undeclared migrations,
-switches immutable generation pointers atomically, restarts the daemon, and health-checks its
-loopback endpoint. A failed post-snapshot activation restores both the state subvolume and the
-previous pointer before restarting the prior generation.
+Linux systemd activation performs its Btrfs state snapshot, applies only signed declarative KV
+migrations (`set_if_absent`, `rename`, and `delete`), switches immutable generation pointers
+atomically, restarts the daemon, and health-checks its loopback endpoint. A failed post-snapshot
+activation restores both the state subvolume and the previous pointer before restarting the prior
+generation.
 
 ## Validate
 
@@ -232,7 +233,8 @@ secret in output.
 
 With the dedicated Btrfs VM disk attached, the following test creates two signed immutable
 generations. It activates the first through the real systemd service, then deliberately gives the
-second an unreachable loopback health endpoint and proves automatic state/pointer rollback:
+second an unreachable loopback health endpoint and proves automatic state/pointer rollback,
+including the second generation's signed state migration:
 
 ```bash
 HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13-btrfs-tpm \

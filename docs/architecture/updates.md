@@ -48,6 +48,16 @@ It rejects symlinked roots/pointers and atomically resolves the root-owned
 unprivileged daemon starts. The package daemon is used only until the first signed generation is
 installed; thereafter the systemd service executes the selected immutable generation.
 
+## Controlled state migrations
+
+Generations may contain signed JSON documents under `migrations/`. They are not scripts and
+cannot run arbitrary SQL, shells, or programs. Version 1 supports only bounded namespaced KV
+operations: `set_if_absent`, `rename`, and `delete`. `corec activate-systemd` validates every
+document, applies all previously unseen migration IDs in one SQLite transaction, and records the
+IDs in the state store. The Btrfs snapshot remains live until the replacement daemon passes its
+health check: a failed migration or health gate restores the entire state subvolume, including the
+migration ledger, before the prior generation is restarted.
+
 Filesystem snapshots are not magic transaction systems. External
 services, remote APIs, databases, and storage devices may have side
 effects that cannot be undone by rolling back a local snapshot.
