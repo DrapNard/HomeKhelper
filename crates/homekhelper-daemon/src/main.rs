@@ -15,6 +15,8 @@ use homekhelper_module_backup::BackupPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_devices::DevicesPlugin;
 use homekhelper_module_dns_core::DnsCorePlugin;
+#[cfg(target_os = "linux")]
+use homekhelper_module_dns_dnsmasq::{DnsmasqPlugin, UnixSocketDnsmasqApplier, dnsmasq_available};
 use homekhelper_module_dns_filter::DnsFilterPlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
@@ -583,6 +585,23 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(DnsFilterPlugin::default()))
         .await?;
+    #[cfg(target_os = "linux")]
+    if config.dnsmasq_runtime {
+        if dnsmasq_available() {
+            core.plugins
+                .register(Arc::new(DnsmasqPlugin::new(Arc::new(
+                    UnixSocketDnsmasqApplier::new(
+                        config
+                            .privileged_socket
+                            .as_ref()
+                            .expect("validated dnsmasq socket"),
+                    ),
+                ))))
+                .await?;
+        } else {
+            tracing::warn!("dnsmasq runtime was requested but /usr/sbin/dnsmasq is unavailable");
+        }
+    }
     core.plugins
         .register(Arc::new(ReverseProxyPlugin::default()))
         .await?;

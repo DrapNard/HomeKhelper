@@ -175,6 +175,32 @@ pub struct CaddyPublication {
     pub external_tls: bool,
 }
 
+/// A single DNS answer rendered by the dnsmasq provider. This deliberately models records,
+/// rather than accepting dnsmasq configuration fragments from the unprivileged daemon.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsmasqRecordType {
+    A,
+    Aaaa,
+    Cname,
+    Txt,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DnsmasqRecord {
+    pub name: String,
+    pub record_type: DnsmasqRecordType,
+    pub value: String,
+}
+
+/// `allow` is retained in the typed request so the helper, not a daemon-side renderer, decides
+/// which rules result in an NXDOMAIN directive. Allow rules win over equivalent deny rules.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DnsmasqFilterRule {
+    pub domain: String,
+    pub allow: bool,
+}
+
 /// One transient, helper-only WireGuard interface configuration. Private key material is never
 /// persisted by this protocol and its Debug implementation is deliberately redacted.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -272,6 +298,12 @@ pub enum PrivilegedRequest {
     /// explicitly configured by its administrator to import that include.
     ApplyCaddy {
         publications: Vec<CaddyPublication>,
+    },
+    /// Atomically render, validate, and reload the administrator-enabled dnsmasq include.
+    /// This has no raw configuration, command, resolver, or listener parameters.
+    ApplyDnsmasq {
+        records: Vec<DnsmasqRecord>,
+        filter_rules: Vec<DnsmasqFilterRule>,
     },
     /// Apply a complete, validated WireGuard runtime configuration. It is intentionally typed:
     /// callers cannot provide `wg`, `ip`, systemd, or shell arguments.
@@ -394,6 +426,10 @@ pub struct HelperPaths {
     pub caddy_include: PathBuf,
     /// Administrator-owned main configuration. It is only inspected for an `import` directive.
     pub caddy_main: PathBuf,
+    pub dnsmasq_include: PathBuf,
+    /// Administrator-owned base configuration. It must explicitly include the generated file
+    /// directly or through its `conf-dir`; the helper never rewrites it.
+    pub dnsmasq_main: PathBuf,
     /// Root-only volatile OpenVPN configuration and credentials.  `/run` prevents OpenVPN
     /// private keys from becoming durable plaintext state; the unit must be explicitly enabled
     /// by the administrator before it can consume this tree.
@@ -411,6 +447,8 @@ impl Default for HelperPaths {
             webdav_config: PathBuf::from("/etc/homekhelper/webdav.json"),
             caddy_include: PathBuf::from("/etc/caddy/Caddyfile.d/homekhelper.caddy"),
             caddy_main: PathBuf::from("/etc/caddy/Caddyfile"),
+            dnsmasq_include: PathBuf::from("/etc/dnsmasq.d/homekhelper.conf"),
+            dnsmasq_main: PathBuf::from("/etc/dnsmasq.conf"),
             openvpn_runtime_directory: PathBuf::from("/run/homekhelper/openvpn"),
             backup_directory: PathBuf::from("/var/lib/homekhelper/privileged-backups"),
         }
@@ -439,6 +477,8 @@ pub trait SystemActions {
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
     fn validate_caddy(&self, configuration: &Path) -> Result<()>;
     fn reload_caddy(&self) -> Result<()>;
+    fn validate_dnsmasq(&self, configuration: &Path) -> Result<()>;
+    fn reload_dnsmasq(&self) -> Result<()>;
     fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()>;
     fn remove_wireguard(&self, names: &[String]) -> Result<()>;
     fn apply_openvpn(&self, servers: &[OpenVpnServerApply], runtime_directory: &Path)
@@ -490,6 +530,15 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::ApplyDnsmasq {
+            records,
+            filter_rules,
+        } => match apply_dnsmasq(records, filter_rules, paths, actions) {
+            Ok(()) => PrivilegedResponse::Applied,
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
         PrivilegedRequest::ApplyWireGuard { interfaces } => {
             match validate_wireguard_apply(interfaces) {
                 Ok(()) => match actions.apply_wireguard(interfaces) {
@@ -1118,6 +1167,181 @@ pub fn apply_caddy(
     Ok(())
 }
 
+/// Apply only the generated dnsmasq include. The base resolver configuration stays
+/// administrator-owned, so enabling this provider cannot silently take over port 53 or alter
+/// upstream DNS. A failed reload restores both the include and the previously live service.
+pub fn apply_dnsmasq(
+    records: &[DnsmasqRecord],
+    filter_rules: &[DnsmasqFilterRule],
+    paths: &HelperPaths,
+    actions: &dyn SystemActions,
+) -> Result<()> {
+    validate_dnsmasq_state(records, filter_rules)?;
+    verify_dnsmasq_include(paths)?;
+    let content = render_dnsmasq(records, filter_rules)?;
+    let file = RenderedFile {
+        target: paths.dnsmasq_include.clone(),
+        content: content.clone(),
+    };
+    if !file_needs_update(&file)? {
+        return Ok(());
+    }
+
+    let temporary = temporary_path(&paths.dnsmasq_include)?;
+    write_file_atomic(&temporary, content.as_bytes())?;
+    let validation = actions.validate_dnsmasq(&temporary);
+    let _ = fs::remove_file(&temporary);
+    validation?;
+
+    let backup = backup_file(&paths.dnsmasq_include, &paths.backup_directory)?;
+    if let Err(error) = write_file_atomic(&paths.dnsmasq_include, content.as_bytes()) {
+        let _ = restore_backups(&[(paths.dnsmasq_include.clone(), backup)]);
+        return Err(error);
+    }
+    if let Err(error) = actions.reload_dnsmasq() {
+        restore_backups(&[(paths.dnsmasq_include.clone(), backup)])
+            .context("restore dnsmasq include after failed reload")?;
+        actions
+            .reload_dnsmasq()
+            .context("reload dnsmasq after restored configuration")?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn valid_dnsmasq_domain(value: &str) -> bool {
+    value.len() <= 253
+        && value.contains('.')
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+fn validate_dnsmasq_state(records: &[DnsmasqRecord], rules: &[DnsmasqFilterRule]) -> Result<()> {
+    if records.len() > 4096 || rules.len() > 65_536 {
+        bail!("dnsmasq state exceeds provider limits")
+    }
+    let mut names = BTreeSet::new();
+    for record in records {
+        if !valid_dnsmasq_domain(&record.name) || record.value.len() > 1024 {
+            bail!("dnsmasq record is invalid")
+        }
+        match record.record_type {
+            DnsmasqRecordType::A => {
+                if !matches!(record.value.parse::<IpAddr>(), Ok(IpAddr::V4(_))) {
+                    bail!("dnsmasq A record must contain an IPv4 address")
+                }
+            }
+            DnsmasqRecordType::Aaaa => {
+                if !matches!(record.value.parse::<IpAddr>(), Ok(IpAddr::V6(_))) {
+                    bail!("dnsmasq AAAA record must contain an IPv6 address")
+                }
+            }
+            DnsmasqRecordType::Cname => {
+                if !valid_dnsmasq_domain(&record.value) {
+                    bail!("dnsmasq CNAME target is invalid")
+                }
+            }
+            DnsmasqRecordType::Txt => {
+                if record.value.is_empty()
+                    || record.value.contains('\0')
+                    || record.value.contains('\n')
+                    || record.value.contains('\r')
+                {
+                    bail!("dnsmasq TXT record is invalid")
+                }
+            }
+        }
+        if !names.insert((record.name.as_str(), &record.record_type)) {
+            bail!("dnsmasq record name and type must be unique")
+        }
+    }
+    let mut domains = BTreeSet::new();
+    for rule in rules {
+        if !valid_dnsmasq_domain(&rule.domain) || !domains.insert(rule.domain.as_str()) {
+            bail!("dnsmasq filter rule is invalid or duplicated")
+        }
+    }
+    Ok(())
+}
+
+fn render_dnsmasq(records: &[DnsmasqRecord], rules: &[DnsmasqFilterRule]) -> Result<String> {
+    validate_dnsmasq_state(records, rules)?;
+    let mut records = records.to_vec();
+    records.sort_by(|left, right| {
+        (&left.name, &left.record_type, &left.value).cmp(&(
+            &right.name,
+            &right.record_type,
+            &right.value,
+        ))
+    });
+    let mut rules = rules.to_vec();
+    rules.sort_by(|left, right| left.domain.cmp(&right.domain));
+    let mut output = String::from("# Managed by HomeKhelper. Do not edit.\n");
+    for record in records {
+        match record.record_type {
+            DnsmasqRecordType::A | DnsmasqRecordType::Aaaa => {
+                output.push_str(&format!("address=/{}/{}\n", record.name, record.value));
+            }
+            DnsmasqRecordType::Cname => {
+                output.push_str(&format!("cname={},{}\n", record.name, record.value));
+            }
+            DnsmasqRecordType::Txt => {
+                let value = record.value.replace('\\', "\\\\").replace('"', "\\\"");
+                output.push_str(&format!("txt-record={},\"{}\"\n", record.name, value));
+            }
+        }
+    }
+    for rule in rules.into_iter().filter(|rule| !rule.allow) {
+        // A bare address directive makes dnsmasq answer NXDOMAIN for this exact suffix.
+        output.push_str(&format!("address=/{}/\n", rule.domain));
+    }
+    Ok(output)
+}
+
+fn verify_dnsmasq_include(paths: &HelperPaths) -> Result<()> {
+    let main = fs::read_to_string(&paths.dnsmasq_main).with_context(|| {
+        format!(
+            "read administrator-owned dnsmasq configuration {}",
+            paths.dnsmasq_main.display()
+        )
+    })?;
+    let include = paths.dnsmasq_include.to_string_lossy();
+    let include_parent = paths
+        .dnsmasq_include
+        .parent()
+        .context("dnsmasq include has no parent")?
+        .to_string_lossy();
+    let configured = main.lines().map(str::trim).any(|line| {
+        if line.starts_with('#') {
+            return false;
+        }
+        line.strip_prefix("conf-file=")
+            .is_some_and(|value| value.trim() == include)
+            || line.strip_prefix("conf-dir=").is_some_and(|value| {
+                value
+                    .split(',')
+                    .next()
+                    .is_some_and(|directory| directory.trim() == include_parent)
+            })
+    });
+    if !configured {
+        bail!(
+            "administrator-owned dnsmasq configuration does not include the HomeKhelper directory"
+        )
+    }
+    Ok(())
+}
+
 /// Caddy runs as its own unprivileged service account, so its generated include is explicitly
 /// world-readable. It contains only the already validated public hostname, bind address, and
 /// loopback port — never credentials, private keys, upstream headers, or arbitrary snippets.
@@ -1686,12 +1910,22 @@ mod tests {
         let samba_main = root.join("smb.conf");
         let caddy_include = root.join("homekhelper.caddy");
         let caddy_main = root.join("Caddyfile");
+        let dnsmasq_include = root.join("dnsmasq.d/homekhelper.conf");
+        let dnsmasq_main = root.join("dnsmasq.conf");
         fs::write(
             &samba_main,
             format!("[global]\ninclude = {}\n", samba_include.display()),
         )
         .unwrap();
         fs::write(&caddy_main, format!("import {}\n", caddy_include.display())).unwrap();
+        fs::write(
+            &dnsmasq_main,
+            format!(
+                "conf-dir={},*.conf\n",
+                dnsmasq_include.parent().unwrap().display()
+            ),
+        )
+        .unwrap();
         HelperPaths {
             // The fixtures only render/apply temporary configuration files; `/tmp` is an
             // existing managed-root stand-in and no share service is started by these tests.
@@ -1702,6 +1936,8 @@ mod tests {
             webdav_config: root.join("webdav.json"),
             caddy_include,
             caddy_main,
+            dnsmasq_include,
+            dnsmasq_main,
             openvpn_runtime_directory: root.join("openvpn"),
             backup_directory: root.join("backups"),
         }
@@ -1732,6 +1968,128 @@ mod tests {
         }
     }
 
+    fn dnsmasq_records() -> Vec<DnsmasqRecord> {
+        vec![
+            DnsmasqRecord {
+                name: "home.example.test".into(),
+                record_type: DnsmasqRecordType::A,
+                value: "192.168.1.10".into(),
+            },
+            DnsmasqRecord {
+                name: "note.example.test".into(),
+                record_type: DnsmasqRecordType::Txt,
+                value: "a \"quoted\" value".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn dnsmasq_rendering_is_typed_and_deterministic() {
+        let rendered = render_dnsmasq(
+            &dnsmasq_records(),
+            &[DnsmasqFilterRule {
+                domain: "ads.example.test".into(),
+                allow: false,
+            }],
+        )
+        .unwrap();
+        assert!(rendered.contains("address=/home.example.test/192.168.1.10"));
+        assert!(rendered.contains("txt-record=note.example.test,\"a \\\"quoted\\\" value\""));
+        assert!(rendered.contains("address=/ads.example.test/"));
+        assert!(
+            render_dnsmasq(
+                &dnsmasq_records(),
+                &[DnsmasqFilterRule {
+                    domain: "ads.example.test".into(),
+                    allow: true
+                }]
+            )
+            .unwrap()
+            .lines()
+            .all(|line| line != "address=/ads.example.test/")
+        );
+    }
+
+    #[test]
+    fn dnsmasq_apply_rolls_back_after_reload_failure() {
+        let paths = paths("dnsmasq-rollback");
+        fs::create_dir_all(paths.dnsmasq_include.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.dnsmasq_include,
+            "address=/old.example.test/127.0.0.1\n",
+        )
+        .unwrap();
+        struct FailingDnsmasq(TestActions);
+        impl SystemActions for FailingDnsmasq {
+            fn validate_samba(&self, path: &Path) -> Result<()> {
+                self.0.validate_samba(path)
+            }
+            fn reload_samba(&self) -> Result<()> {
+                self.0.reload_samba()
+            }
+            fn reload_nfs(&self) -> Result<()> {
+                self.0.reload_nfs()
+            }
+            fn manage_webdav(&self, path: &Path) -> Result<()> {
+                self.0.manage_webdav(path)
+            }
+            fn validate_caddy(&self, path: &Path) -> Result<()> {
+                self.0.validate_caddy(path)
+            }
+            fn reload_caddy(&self) -> Result<()> {
+                self.0.reload_caddy()
+            }
+            fn validate_dnsmasq(&self, path: &Path) -> Result<()> {
+                self.0.validate_dnsmasq(path)
+            }
+            fn reload_dnsmasq(&self) -> Result<()> {
+                self.0.dnsmasq_reloads.set(self.0.dnsmasq_reloads.get() + 1);
+                if self.0.dnsmasq_reloads.get() == 1 {
+                    bail!("intentional dnsmasq reload failure")
+                }
+                Ok(())
+            }
+            fn apply_wireguard(&self, v: &[WireGuardInterfaceApply]) -> Result<()> {
+                self.0.apply_wireguard(v)
+            }
+            fn remove_wireguard(&self, v: &[String]) -> Result<()> {
+                self.0.remove_wireguard(v)
+            }
+            fn apply_openvpn(&self, v: &[OpenVpnServerApply], p: &Path) -> Result<()> {
+                self.0.apply_openvpn(v, p)
+            }
+            fn remove_openvpn(&self, v: &[String], p: &Path) -> Result<()> {
+                self.0.remove_openvpn(v, p)
+            }
+            fn apply_openvpn_clients(&self, v: &[OpenVpnClientApply], p: &Path) -> Result<()> {
+                self.0.apply_openvpn_clients(v, p)
+            }
+            fn remove_openvpn_clients(&self, v: &[String], p: &Path) -> Result<()> {
+                self.0.remove_openvpn_clients(v, p)
+            }
+            fn manage_container(&self, v: ContainerCommand<'_>) -> Result<String> {
+                self.0.manage_container(v)
+            }
+            fn list_host_directory(&self, p: &Path) -> Result<Vec<HostFilesystemEntry>> {
+                self.0.list_host_directory(p)
+            }
+            fn write_host_text_file(&self, p: &Path, c: &str) -> Result<usize> {
+                self.0.write_host_text_file(p, c)
+            }
+            fn format_storage(&self, c: &StorageFormatCommand) -> Result<()> {
+                self.0.format_storage(c)
+            }
+        }
+        let actions = FailingDnsmasq(TestActions::stable());
+        assert!(apply_dnsmasq(&dnsmasq_records(), &[], &paths, &actions).is_err());
+        assert_eq!(
+            fs::read_to_string(&paths.dnsmasq_include).unwrap(),
+            "address=/old.example.test/127.0.0.1\n"
+        );
+        assert_eq!(actions.0.dnsmasq_reloads.get(), 2);
+        fs::remove_dir_all(paths.dnsmasq_main.parent().unwrap()).unwrap();
+    }
+
     fn wireguard_interface() -> WireGuardInterfaceApply {
         WireGuardInterfaceApply {
             name: "wg-home".into(),
@@ -1751,6 +2109,7 @@ mod tests {
         nfs_reloads: Cell<u8>,
         webdav_updates: Cell<u8>,
         caddy_reloads: Cell<u8>,
+        dnsmasq_reloads: Cell<u8>,
         fail_first_nfs_reload: Cell<bool>,
         fail_first_caddy_reload: Cell<bool>,
     }
@@ -1762,6 +2121,7 @@ mod tests {
                 nfs_reloads: Cell::new(0),
                 webdav_updates: Cell::new(0),
                 caddy_reloads: Cell::new(0),
+                dnsmasq_reloads: Cell::new(0),
                 fail_first_nfs_reload: Cell::new(false),
                 fail_first_caddy_reload: Cell::new(false),
             }
@@ -1800,6 +2160,15 @@ mod tests {
             if self.fail_first_caddy_reload.replace(false) {
                 bail!("intentional Caddy reload failure")
             }
+            Ok(())
+        }
+
+        fn validate_dnsmasq(&self, _: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn reload_dnsmasq(&self) -> Result<()> {
+            self.dnsmasq_reloads.set(self.dnsmasq_reloads.get() + 1);
             Ok(())
         }
 
@@ -2569,6 +2938,12 @@ mod tests {
             }
             fn reload_caddy(&self) -> Result<()> {
                 self.0.reload_caddy()
+            }
+            fn validate_dnsmasq(&self, path: &Path) -> Result<()> {
+                self.0.validate_dnsmasq(path)
+            }
+            fn reload_dnsmasq(&self) -> Result<()> {
+                self.0.reload_dnsmasq()
             }
             fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
                 self.0.apply_wireguard(interfaces)

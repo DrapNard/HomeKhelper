@@ -513,6 +513,34 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
+    fn validate_dnsmasq(&self, configuration: &Path) -> Result<()> {
+        let status = system_command("/usr/sbin/dnsmasq")
+            .args([
+                "--test",
+                "--conf-file",
+                configuration
+                    .to_str()
+                    .context("dnsmasq configuration path")?,
+            ])
+            .status()
+            .context("run dnsmasq configuration validation")?;
+        if !status.success() {
+            bail!("dnsmasq configuration validation failed")
+        }
+        Ok(())
+    }
+
+    fn reload_dnsmasq(&self) -> Result<()> {
+        let status = system_command("/usr/bin/systemctl")
+            .args(["reload-or-restart", "dnsmasq.service"])
+            .status()
+            .context("reload dnsmasq")?;
+        if !status.success() {
+            bail!("dnsmasq reload failed")
+        }
+        Ok(())
+    }
+
     fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
         let mut created: Vec<&str> = Vec::new();
         for interface in interfaces {

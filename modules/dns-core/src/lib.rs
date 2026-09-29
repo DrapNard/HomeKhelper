@@ -96,6 +96,21 @@ pub fn validate_record(record: &DnsRecord) -> Result<()> {
     Ok(())
 }
 
+/// Load the full validated desired state for an opt-in provider. This does not perform any DNS
+/// activity itself, keeping `dns.core` portable and inert when no provider is enabled.
+pub fn load_records(state: &StateStore) -> Result<Vec<DnsRecord>> {
+    let mut records: Vec<DnsRecord> = state
+        .list(NAMESPACE)?
+        .into_iter()
+        .map(|(_, raw)| serde_json::from_str(&raw).map_err(Into::into))
+        .collect::<Result<_>>()?;
+    for record in &records {
+        validate_record(record)?;
+    }
+    records.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(records)
+}
+
 impl DnsCorePlugin {
     fn store(&self) -> Result<StateStore> {
         self.state
@@ -106,14 +121,7 @@ impl DnsCorePlugin {
     }
 
     fn list(&self) -> Result<Vec<DnsRecord>> {
-        let mut records: Vec<DnsRecord> = self
-            .store()?
-            .list(NAMESPACE)?
-            .into_iter()
-            .map(|(_, raw)| serde_json::from_str(&raw).map_err(Into::into))
-            .collect::<Result<_>>()?;
-        records.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(records)
+        load_records(&self.store()?)
     }
 }
 

@@ -11,3 +11,11 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
+homekhelper-state = { path = "../../crates/homekhelper-state" }
+homekhelper-privileged = { path = "../../crates/homekhelper-privileged" }
+homekhelper-module-dns-core = { path = "../dns-core" }
+homekhelper-module-dns-filter = { path = "../dns-filter" }
+tokio.workspace = true
+
+[dev-dependencies]
+homekhelper-events = { path = "../../crates/homekhelper-events" }

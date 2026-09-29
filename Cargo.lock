@@ -1054,9 +1054,15 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "homekhelper-events",
+ "homekhelper-module-dns-core",
+ "homekhelper-module-dns-filter",
  "homekhelper-plugin-api",
+ "homekhelper-privileged",
+ "homekhelper-state",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1614,6 +1620,7 @@ dependencies = [
  "homekhelper-module-backup",
  "homekhelper-module-devices",
  "homekhelper-module-dns-core",
+ "homekhelper-module-dns-dnsmasq",
  "homekhelper-module-dns-filter",
  "homekhelper-module-docker",
  "homekhelper-module-files",

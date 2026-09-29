@@ -28,6 +28,23 @@ fn domain(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
+/// Load filter desired state for an explicitly enabled DNS provider. The provider must repeat
+/// validation before rendering; corrupted SQLite state must never become configuration text.
+pub fn load_rules(state: &StateStore) -> Result<Vec<FilterRule>> {
+    let mut rules: Vec<FilterRule> = state
+        .list(NAMESPACE)?
+        .into_iter()
+        .map(|(_, raw)| serde_json::from_str(&raw).map_err(Into::into))
+        .collect::<Result<_>>()?;
+    for rule in &rules {
+        if !domain(&rule.domain) {
+            bail!("stored DNS filter domain is invalid")
+        }
+    }
+    rules.sort_by(|left, right| left.domain.cmp(&right.domain));
+    Ok(rules)
+}
+
 #[derive(Default)]
 pub struct DnsFilterPlugin {
     state: RwLock<Option<StateStore>>,
