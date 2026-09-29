@@ -100,7 +100,15 @@ for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webd
     install --owner root --group root --mode 0644 "$template_directory/systemd/$unit" "$unit_directory/$unit"
 done
 
-systemd-analyze verify "$unit_directory/homekhelperd.service" "$unit_directory/homekhelper-privileged.service" "$unit_directory/homekhelper-webdav.service" "$unit_directory/homekhelper-openvpn@.service" "$unit_directory/homekhelper-openvpn-client@.service"
+# OpenVPN is an optional provider. Its template units are installed so an explicit provider
+# activation can use them later, but `systemd-analyze verify` resolves ExecStart eagerly and
+# would otherwise reject a minimal installation where `/usr/sbin/openvpn` is intentionally
+# absent. The mandatory daemon units are always verified; OpenVPN units are verified once their
+# optional binary exists.
+systemd-analyze verify "$unit_directory/homekhelperd.service" "$unit_directory/homekhelper-privileged.service" "$unit_directory/homekhelper-webdav.service"
+if [[ -x /usr/sbin/openvpn ]]; then
+    systemd-analyze verify "$unit_directory/homekhelper-openvpn@.service" "$unit_directory/homekhelper-openvpn-client@.service"
+fi
 systemctl daemon-reload
 if [[ $enable_services == true ]]; then
     # `enable --now` starts an inactive unit but does not replace an already running process.
