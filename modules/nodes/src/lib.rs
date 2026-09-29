@@ -375,6 +375,31 @@ impl NodesPlugin {
         Ok(candidates.into_iter().next())
     }
 
+    /// Remove one stale hint after the consumer observes a connection failure. This is a
+    /// failover signal, not an authorization decision: the next selected endpoint still has to
+    /// authorize every request independently.
+    fn report_endpoint_failure(&self, node_id: &str, resource: &str) -> Result<bool> {
+        validate_node_id(node_id)?;
+        validate_resource(resource)?;
+        let mut entries = self.endpoint_advertisements(node_id)?;
+        let before = entries.len();
+        entries.retain(|entry| entry.resource != resource);
+        if entries.len() == before {
+            return Ok(false);
+        }
+        let store = self.store()?;
+        if entries.is_empty() {
+            store.delete(ENDPOINTS_NAMESPACE, node_id)?;
+        } else {
+            store.put(
+                ENDPOINTS_NAMESPACE,
+                node_id,
+                &serde_json::to_string(&entries)?,
+            )?;
+        }
+        Ok(true)
+    }
+
     fn validate_enrollment_target(&self, request: &NodeEnrollmentRequest) -> Result<()> {
         let configuration = self
             .configuration()?
@@ -954,6 +979,14 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"resource":"app:jellyfin"}),
             },
             PluginOperation {
+                id: "report_endpoint_failure".into(),
+                title: "Report unreachable node endpoint".into(),
+                description: "Withdraw one peer endpoint hint after an observed connection failure so selection can fail over to another valid peer. It does not revoke the peer or change ACLs.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.endpoints.manage".into(),
+                input_example: serde_json::json!({"node_id":"home-b","resource":"app:jellyfin"}),
+            },
+            PluginOperation {
                 id: "apply_policy_snapshot".into(),
                 title: "Apply primary policy snapshot".into(),
                 description: "Verify and import a monotonic, signed policy snapshot from the configured primary. Local break-glass ACL rules remain untouched.".into(),
@@ -1022,7 +1055,7 @@ impl Plugin for NodesPlugin {
                 validate_node_id(id)?;
                 Ok(format!("node:{id}"))
             }
-            "publish_endpoint" => {
+            "publish_endpoint" | "report_endpoint_failure" => {
                 let id = input
                     .get("node_id")
                     .and_then(serde_json::Value::as_str)
@@ -1142,6 +1175,24 @@ impl Plugin for NodesPlugin {
                 Ok(serde_json::to_value(
                     self.select_endpoint(resource, now_unix_seconds()?)?,
                 )?)
+            }
+            "report_endpoint_failure" => {
+                let node_id = input
+                    .get("node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("node_id is required")?;
+                let resource = input
+                    .get("resource")
+                    .and_then(serde_json::Value::as_str)
+                    .context("resource is required")?;
+                if input.as_object().is_none_or(|object| object.len() != 2) {
+                    bail!("report_endpoint_failure accepts node_id and resource")
+                }
+                Ok(serde_json::json!({
+                    "node_id": node_id,
+                    "resource": resource,
+                    "withdrawn": self.report_endpoint_failure(node_id, resource)?,
+                }))
             }
             "apply_policy_snapshot" => {
                 let snapshot: NodePolicySnapshot = serde_json::from_value(input)?;
@@ -1520,6 +1571,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(selected["node_id"], "home-near");
+
+        // Consumers report an observed connection failure rather than silently retrying a stale
+        // endpoint forever. The next selection fails over to the remaining signed peer hint.
+        let withdrawn = plugin
+            .invoke(
+                "report_endpoint_failure",
+                serde_json::json!({"node_id":"home-near","resource":"app:jellyfin"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(withdrawn["withdrawn"], true);
+        let failed_over = plugin
+            .invoke(
+                "select_endpoint",
+                serde_json::json!({"resource":"app:jellyfin"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed_over["node_id"], "home-far");
+        assert_eq!(
+            plugin
+                .invoke(
+                    "report_endpoint_failure",
+                    serde_json::json!({"node_id":"home-near","resource":"app:jellyfin"}),
+                )
+                .await
+                .unwrap()["withdrawn"],
+            false
+        );
 
         let revoked = advertisement(
             &revoked_key,
