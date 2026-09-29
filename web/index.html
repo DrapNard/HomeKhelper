@@ -402,6 +402,35 @@
         </div>
       </form>
     </dialog>
+    <dialog id="reset-user-password-dialog">
+      <form id="reset-user-password-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Accounts</div>
+            <h2 id="reset-user-password-title">Reset password</h2>
+          </div>
+          <button class="icon-button" type="button" data-action="close-reset-password">×</button>
+        </div>
+        <p>
+          This replaces the local password immediately. Existing browser sessions are revoked by the
+          server.
+        </p>
+        <p id="reset-user-password-error" class="login-error" hidden></p>
+        <label class="field-label"
+          >New password<input
+            name="password"
+            type="password"
+            minlength="12"
+            maxlength="1024"
+            autocomplete="new-password"
+            required
+        /></label>
+        <div class="dialog-actions">
+          <button class="link-button" type="button" data-action="close-reset-password">Cancel</button>
+          <button class="soft-button" type="submit">Reset password</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="group-membership-dialog">
       <form id="group-membership-form">
         <div class="dialog-head">

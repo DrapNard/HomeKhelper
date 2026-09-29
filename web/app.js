@@ -1381,6 +1381,11 @@ function renderServerUsers(users) {
     membership.type = 'button';
     membership.textContent = 'Groups';
     membership.onclick = () => openMembershipEditor(user);
+    const password = document.createElement('button');
+    password.className = 'link-button';
+    password.type = 'button';
+    password.textContent = 'Reset password';
+    password.onclick = () => openPasswordReset(user);
     const enabled = document.createElement('button');
     enabled.className = 'link-button';
     enabled.type = 'button';
@@ -1421,10 +1426,47 @@ function renderServerUsers(users) {
         toast(errorMessage(error, 'The user could not be deleted.'));
       }
     };
-    row.append(name, status, membership, enabled, remove);
+    row.append(name, status, membership, password, enabled, remove);
     root.append(row);
   }
 }
+
+function openPasswordReset(user) {
+  const dialog = document.querySelector('#reset-user-password-dialog');
+  const form = document.querySelector('#reset-user-password-form');
+  form.reset();
+  dialog.dataset.username = user.username;
+  document.querySelector('#reset-user-password-title').textContent = `Reset password · ${user.username}`;
+  document.querySelector('#reset-user-password-error').hidden = true;
+  dialog.showModal();
+}
+
+document.querySelectorAll('[data-action="close-reset-password"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#reset-user-password-dialog').close();
+});
+document.querySelector('#reset-user-password-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const dialog = document.querySelector('#reset-user-password-dialog');
+  const form = new FormData(event.currentTarget);
+  const error = document.querySelector('#reset-user-password-error');
+  const submit = event.currentTarget.querySelector('[type="submit"]');
+  error.hidden = true;
+  submit.disabled = true;
+  try {
+    await json(`/api/v1/users/${encodeURIComponent(dialog.dataset.username)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: form.get('password') }),
+    });
+    dialog.close();
+    toast('Password reset and existing sessions revoked.');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'The password could not be reset.');
+    error.hidden = false;
+  } finally {
+    submit.disabled = false;
+  }
+};
 
 function renderAuditLog(records) {
   const root = document.querySelector('#server-audit');
