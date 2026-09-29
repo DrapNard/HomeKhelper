@@ -87,7 +87,11 @@ printf '%s' "$plugins" | grep --quiet 'vpn.openvpn'
 post 'vpn.openvpn/operations/upsert_server_plan' "{\"id\":\"$id\",\"bind_address\":\"127.0.0.1\",\"port\":$port,\"network\":\"10.241.0.0/24\",\"ca_secret_key\":\"vpn.openvpn.${id}.ca\",\"certificate_secret_key\":\"vpn.openvpn.${id}.certificate\",\"private_key_secret_key\":\"vpn.openvpn.${id}.private-key\"}" >/dev/null
 post 'vpn.openvpn/operations/apply_server_plan' "{\"id\":\"$id\"}" | grep --quiet '"applied":true'
 systemctl is-active --quiet "homekhelper-openvpn@${id}.service"
-ss --udp --numeric --listening | grep --quiet ":${port}"
+for attempt in 1 2 3 4 5; do
+  ss --udp --numeric --listening | grep --quiet ":${port}" && break
+  [ "$attempt" != 5 ] || { echo 'OpenVPN did not bind its loopback UDP port' >&2; exit 1; }
+  sleep 1
+done
 test "$(stat --format '%a %U %G' "$runtime/server.key")" = '600 root root'
 test ! -e /etc/openvpn/${id}.conf
 
