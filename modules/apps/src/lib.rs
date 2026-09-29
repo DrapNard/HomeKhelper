@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
@@ -432,6 +432,33 @@ impl AppsPlugin {
             .collect::<Result<_>>()?;
         entries.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
         Ok(entries)
+    }
+
+    /// Persist an imported Compose project as one all-or-nothing catalog transition.
+    ///
+    /// Compose import is deliberately an *import*, not a catalogue update mechanism. Refusing an
+    /// existing ID avoids silently replacing a reviewed immutable workload definition merely
+    /// because another project happened to use the same prefix. The SQLite transaction means a
+    /// collision or storage error cannot leave only part of a multi-service project available.
+    fn insert_compose_catalog_entries(&self, entries: &[AppCatalogEntry]) -> Result<()> {
+        let serialized = entries
+            .iter()
+            .map(|entry| Ok((entry.id.as_str(), serde_json::to_string(entry)?)))
+            .collect::<Result<Vec<_>>>()?;
+        self.store()?.transaction(|transaction| {
+            for (id, value) in &serialized {
+                let inserted = transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO NOTHING",
+                    (CATALOG_NAMESPACE, *id, value),
+                )?;
+                if inserted != 1 {
+                    bail!(
+                        "Compose import conflicts with existing catalog entry {id}; choose a different prefix or remove it explicitly"
+                    );
+                }
+            }
+            Ok(())
+        })
     }
     fn stacks(&self) -> Result<Vec<AppStack>> {
         let mut stacks: Vec<AppStack> = self
@@ -994,12 +1021,8 @@ impl Plugin for AppsPlugin {
                     .collect();
                 for entry in &entries {
                     Self::validate_catalog(entry)?;
-                    self.store()?.put(
-                        CATALOG_NAMESPACE,
-                        &entry.id,
-                        &serde_json::to_string(entry)?,
-                    )?;
                 }
+                self.insert_compose_catalog_entries(&entries)?;
                 Ok(serde_json::to_value(entries)?)
             }
             _ => Err(anyhow!("unknown operation {operation}")),
@@ -1355,5 +1378,54 @@ mod tests {
                 .unwrap(),
             "plugin:apps.core"
         );
+    }
+
+    #[test]
+    fn compose_catalog_import_is_atomic_and_never_replaces_an_existing_entry() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let entry = |id: &str| AppCatalogEntry {
+            manifest_version: APP_MANIFEST_VERSION,
+            id: id.into(),
+            name: id.into(),
+            runtime: "docker".into(),
+            description: "Imported test service".into(),
+            package: Some(AppPackage {
+                format_version: APP_PACKAGE_FORMAT_VERSION,
+                image: format!("registry.example/{id}@sha256:{}", "a".repeat(64)),
+                deployment: None,
+            }),
+        };
+
+        plugin
+            .insert_compose_catalog_entries(&[entry("project-web"), entry("project-db")])
+            .unwrap();
+        assert_eq!(store.list(CATALOG_NAMESPACE).unwrap().len(), 2);
+
+        let preserved = store
+            .get(CATALOG_NAMESPACE, "project-web")
+            .unwrap()
+            .unwrap();
+        assert!(
+            plugin
+                .insert_compose_catalog_entries(&[entry("project-api"), entry("project-web")])
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .get(CATALOG_NAMESPACE, "project-web")
+                .unwrap()
+                .unwrap(),
+            preserved
+        );
+        assert!(
+            store
+                .get(CATALOG_NAMESPACE, "project-api")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.list(CATALOG_NAMESPACE).unwrap().len(), 2);
     }
 }
