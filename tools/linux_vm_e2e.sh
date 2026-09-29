@@ -13,9 +13,10 @@ run_containers=false
 run_tailnet=false
 run_caddy=false
 run_dnsmasq=false
+run_wireguard_tunnel=false
 
 usage() {
-  printf '%s\n' 'usage: tools/linux_vm_e2e.sh [--containers] [--tailnet] [--caddy] [--dnsmasq]'
+  printf '%s\n' 'usage: tools/linux_vm_e2e.sh [--containers] [--tailnet] [--caddy] [--dnsmasq] [--wireguard-tunnel]'
 }
 
 while (($#)); do
@@ -24,6 +25,7 @@ while (($#)); do
     --tailnet) run_tailnet=true ;;
     --caddy) run_caddy=true ;;
     --dnsmasq) run_dnsmasq=true ;;
+    --wireguard-tunnel) run_wireguard_tunnel=true ;;
     --help|-h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -60,6 +62,11 @@ if "$run_caddy"; then
 fi
 if "$run_dnsmasq"; then
   run dnsmasq_vm_e2e.sh
+fi
+if "$run_wireguard_tunnel"; then
+  # This suite provisions and removes its own pair of isolated QEMU guests. It is opt-in because
+  # it is materially more expensive than the single-VM baseline.
+  HOMEKHELPER_WIREGUARD_TUNNEL_PROVISION=1 "$root_directory/tools/wireguard_tunnel_vm_e2e.sh"
 fi
 
 printf '%s\n' 'Linux VM integration baseline passed.'
