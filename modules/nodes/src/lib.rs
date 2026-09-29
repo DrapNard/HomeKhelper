@@ -273,6 +273,34 @@ impl NodesPlugin {
             .and_then(|value| serde_json::from_str(&value).map_err(Into::into))
     }
 
+    /// Return transport metadata suitable for the UI and audit log.  The bearer credential is
+    /// deliberately reduced to a readiness bit: SecretStore keys and values are never returned
+    /// through a plugin operation.
+    fn transport_status(&self) -> Result<Vec<serde_json::Value>> {
+        let mut entries = Vec::new();
+        for peer in self.peers()? {
+            let configured = self
+                .store()?
+                .get(TRANSPORT_CONFIG_NAMESPACE, &peer.node_id)?
+                .map(|value| serde_json::from_str::<NodeTransportConfiguration>(&value))
+                .transpose()?;
+            entries.push(match configured {
+                Some(configuration) => serde_json::json!({
+                    "node_id": peer.node_id,
+                    "revoked": peer.revoked,
+                    "configured": true,
+                    "endpoint": configuration.endpoint,
+                }),
+                None => serde_json::json!({
+                    "node_id": peer.node_id,
+                    "revoked": peer.revoked,
+                    "configured": false,
+                }),
+            });
+        }
+        Ok(entries)
+    }
+
     fn validate_transport_configuration(
         &self,
         configuration: &NodeTransportConfiguration,
@@ -1089,6 +1117,7 @@ impl Plugin for NodesPlugin {
             "status" => Ok(serde_json::json!({
                 "configuration": self.configuration()?,
                 "peers": self.peers()?,
+                "transports": self.transport_status()?,
             })),
             "configure" => {
                 let configuration: NodeConfiguration = serde_json::from_value(input)?;
@@ -1295,6 +1324,26 @@ mod tests {
     #[derive(Default)]
     struct RecordedTransport(Mutex<Vec<(String, String, String, serde_json::Value)>>);
 
+    /// A deliberately small in-process transport used to prove the complete node protocol
+    /// without opening a listener in unit tests.  It preserves the same outbound-only shape as
+    /// HTTPS transport: callers select an explicit origin, provide a bearer credential, and can
+    /// invoke only the allow-listed node operations.
+    #[derive(Default)]
+    struct RoutedTransport {
+        targets: Mutex<BTreeMap<String, Arc<NodesPlugin>>>,
+        credentials: Mutex<BTreeMap<String, String>>,
+    }
+
+    impl RoutedTransport {
+        fn add_target(&self, endpoint: &str, credential: &str, target: Arc<NodesPlugin>) {
+            self.targets.lock().unwrap().insert(endpoint.into(), target);
+            self.credentials
+                .lock()
+                .unwrap()
+                .insert(endpoint.into(), credential.into());
+        }
+    }
+
     #[async_trait]
     impl NodeTransport for RecordedTransport {
         async fn invoke(
@@ -1311,6 +1360,38 @@ mod tests {
                 input,
             ));
             Ok(serde_json::json!({"accepted":true}))
+        }
+    }
+
+    #[async_trait]
+    impl NodeTransport for RoutedTransport {
+        async fn invoke(
+            &self,
+            endpoint: &url::Url,
+            bearer_token: &str,
+            operation: &str,
+            input: serde_json::Value,
+        ) -> Result<serde_json::Value> {
+            validate_transport_operation(operation)?;
+            let key = endpoint.to_string();
+            let expected = self
+                .credentials
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .context("in-process peer credential is not configured")?;
+            if bearer_token != expected {
+                bail!("in-process peer credential was rejected")
+            }
+            let target = self
+                .targets
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .context("in-process peer endpoint is not configured")?;
+            target.invoke(operation, input).await
         }
     }
 
@@ -1889,6 +1970,193 @@ mod tests {
             revoked: false,
         };
         validate_policy_snapshot(&snapshot, &peer, now_unix_seconds().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn primary_secondary_transport_enrolls_both_directions_and_replicates_policy() {
+        let transport = Arc::new(RoutedTransport::default());
+        let primary_secrets = Arc::new(TestSecrets::default());
+        let secondary_secrets = Arc::new(TestSecrets::default());
+        let primary = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            primary_secrets.clone(),
+            transport.clone(),
+        ));
+        let secondary = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            secondary_secrets.clone(),
+            transport.clone(),
+        ));
+        let primary_state = StateStore::open(":memory:").unwrap();
+        let secondary_state = StateStore::open(":memory:").unwrap();
+        primary
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: primary_state.clone(),
+            })
+            .await
+            .unwrap();
+        secondary
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: secondary_state.clone(),
+            })
+            .await
+            .unwrap();
+        primary
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"master_slave","local_node_id":"primary","master_node_id":"primary"}),
+            )
+            .await
+            .unwrap();
+        secondary
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"master_slave","local_node_id":"secondary","master_node_id":"primary"}),
+            )
+            .await
+            .unwrap();
+
+        // Generating requests first creates stable SecretStore identities without exposing a
+        // private key.  Each side then pins the other side's public identity before any remote
+        // delivery is attempted.
+        let primary_request: NodeEnrollmentRequest = serde_json::from_value(
+            primary
+                .invoke("create_enrollment_request", serde_json::json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let secondary_request: NodeEnrollmentRequest = serde_json::from_value(
+            secondary
+                .invoke("create_enrollment_request", serde_json::json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        for (plugin, peer) in [
+            (&*primary, &secondary_request),
+            (&*secondary, &primary_request),
+        ] {
+            plugin
+                .invoke(
+                    "upsert_peer",
+                    serde_json::json!({
+                        "node_id": peer.node_id,
+                        "identity_public_key": peer.identity_public_key,
+                        "revoked": false,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        transport.add_target(
+            "https://primary.test/",
+            "secondary-to-primary",
+            primary.clone(),
+        );
+        transport.add_target(
+            "https://secondary.test/",
+            "primary-to-secondary",
+            secondary.clone(),
+        );
+        primary_secrets
+            .put(
+                TRANSPORT_SECRET_NAMESPACE,
+                "secondary-token",
+                b"primary-to-secondary",
+            )
+            .await
+            .unwrap();
+        secondary_secrets
+            .put(
+                TRANSPORT_SECRET_NAMESPACE,
+                "primary-token",
+                b"secondary-to-primary",
+            )
+            .await
+            .unwrap();
+        primary
+            .invoke(
+                "configure_transport",
+                serde_json::json!({"node_id":"secondary","endpoint":"https://secondary.test/","credential_secret_key":"secondary-token"}),
+            )
+            .await
+            .unwrap();
+        secondary
+            .invoke(
+                "configure_transport",
+                serde_json::json!({"node_id":"primary","endpoint":"https://primary.test/","credential_secret_key":"primary-token"}),
+            )
+            .await
+            .unwrap();
+
+        // Delivery invokes the receiver's normal nodes operation, which independently verifies
+        // the signature and configured mode.  It is not merely a recorded outbound payload.
+        primary
+            .invoke(
+                "send_enrollment",
+                serde_json::json!({"node_id":"secondary"}),
+            )
+            .await
+            .unwrap();
+        secondary
+            .invoke("send_enrollment", serde_json::json!({"node_id":"primary"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            primary.peers().unwrap(),
+            vec![NodePeer {
+                node_id: "secondary".into(),
+                identity_public_key: secondary_request.identity_public_key.clone(),
+                revoked: false,
+            }]
+        );
+        assert_eq!(
+            secondary.peers().unwrap(),
+            vec![NodePeer {
+                node_id: "primary".into(),
+                identity_public_key: primary_request.identity_public_key.clone(),
+                revoked: false,
+            }]
+        );
+
+        PolicyEngine::new(primary_state)
+            .upsert_rule(&AclRule {
+                id: "family-jellyfin".into(),
+                priority: 10,
+                subject: AclSubject::Group("family".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        let delivered = primary
+            .invoke(
+                "sync_policy_to_peer",
+                serde_json::json!({"node_id":"secondary","sequence":1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delivered["authority_node_id"], "primary");
+        assert_eq!(delivered["sequence"], 1);
+        assert!(
+            PolicyEngine::new(secondary_state)
+                .rules()
+                .unwrap()
+                .iter()
+                .any(|rule| rule.id == replicated_rule_id("primary", "family-jellyfin"))
+        );
+
+        let status = primary
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            status["transports"][0]["endpoint"],
+            "https://secondary.test/"
+        );
+        assert_eq!(status["transports"][0]["configured"], true);
     }
 
     #[tokio::test]
