@@ -161,6 +161,7 @@ printf '%s' "$compose_import" | grep --fixed-strings --quiet 'e2e-web'
 catalog=$(invoke_apps list_catalog '{}')
 printf '%s' "$catalog" | grep --fixed-strings --quiet 'e2e-web'
 printf '%s' "$catalog" | grep --fixed-strings --quiet 'app-data'
+printf '%s' "$catalog" | grep --fixed-strings --quiet 'e2e-default'
 invoke_apps remove_catalog '{"id":"e2e-web"}' >/dev/null
 apple_compose_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
 import json
@@ -172,6 +173,7 @@ PY
 )
 apple_compose_import=$(invoke_apps import_compose "$apple_compose_payload")
 printf '%s' "$apple_compose_import" | grep --fixed-strings --quiet 'e2e-apple-web'
+printf '%s' "$apple_compose_import" | grep --fixed-strings --quiet 'e2e-apple-default'
 invoke_apps remove_catalog '{"id":"e2e-apple-web"}' >/dev/null
 
 invoke start "{\"id\":\"$container_name\"}" >/dev/null

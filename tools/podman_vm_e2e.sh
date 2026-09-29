@@ -165,6 +165,7 @@ compose_import=$(invoke_apps import_compose "$compose_payload")
 printf '%s' "$compose_import" | grep --fixed-strings --quiet 'podman-e2e-web'
 podman_catalog=$(invoke_apps list_catalog '{}')
 printf '%s' "$podman_catalog" | grep --fixed-strings --quiet 'podman-e2e-web'
+printf '%s' "$podman_catalog" | grep --fixed-strings --quiet 'podman-e2e-default'
 invoke_apps remove_catalog '{"id":"podman-e2e-web"}' >/dev/null
 invoke_apps upsert_catalog "$stack_catalog_payload" >/dev/null
 invoke_apps upsert '{"id":"homekhelper-podman-port-e2e","name":"Podman stack member","url":"https://stack.example","embed_url":null,"icon":null,"enabled":true}' >/dev/null
