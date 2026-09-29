@@ -222,9 +222,14 @@ impl SnapshotFs for BtrfsSnapshotFs {
     }
 }
 
-/// APFS backend uses `tmutil localsnapshot` for safe creation on the system volume.
-/// Arbitrary APFS snapshot deletion/rollback is deliberately not claimed because public
-/// command-line semantics differ from Btrfs and must not be faked by the common API.
+/// APFS backend deliberately exposes only path verification today.
+///
+/// `tmutil localsnapshot` creates a snapshot of the complete system volume. It neither scopes
+/// the snapshot to a HomeKhelper-managed directory nor gives the caller a stable identifier that
+/// can safely be tied to an application generation. Using it here would make the common API
+/// claim managed-path semantics that APFS's public command-line interface does not provide.
+/// Until an APFS API with those semantics is implemented, callers receive `Unsupported` rather
+/// than an unrelated whole-volume snapshot.
 pub struct ApfsSnapshotFs {
     managed_root: PathBuf,
 }
@@ -252,7 +257,7 @@ impl SnapshotFs for ApfsSnapshotFs {
     }
     fn capabilities(&self) -> SnapshotCapabilities {
         SnapshotCapabilities {
-            create: true,
+            create: false,
             delete: false,
             clone: false,
             rollback: false,
@@ -268,15 +273,8 @@ impl SnapshotFs for ApfsSnapshotFs {
         Ok(())
     }
     async fn create(&self, path: &Path, name: &str) -> Result<Snapshot> {
-        safe_name(name)?;
-        self.verify_managed_path(path).await?;
-        let out = run("tmutil", &["localsnapshot"])?;
-        Ok(Snapshot {
-            id: Uuid::new_v4(),
-            name: if out.is_empty() { name.into() } else { out },
-            readonly: true,
-            native_path: self.canonical_managed_path(path)?,
-        })
+        let _ = (path, name);
+        bail!("APFS managed-path snapshots are unsupported by the public backend")
     }
     async fn delete(&self, _: &Path, _: &Snapshot) -> Result<()> {
         bail!("APFS deletion is not exposed by this backend yet")
@@ -335,8 +333,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("homekhelper-apfs-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let capabilities = ApfsSnapshotFs::new(&root).unwrap().capabilities();
-        assert!(capabilities.create);
-        assert!(!capabilities.delete && !capabilities.clone && !capabilities.rollback);
+        assert!(
+            !capabilities.create
+                && !capabilities.delete
+                && !capabilities.clone
+                && !capabilities.rollback
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
