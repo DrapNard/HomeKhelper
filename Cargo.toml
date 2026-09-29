@@ -43,6 +43,7 @@ members = [
   "modules/dns-core",
   "modules/dns-filter",
   "modules/dns-dnsmasq",
+  "modules/dns-unbound",
   "modules/smart",
   "modules/monitoring",
   "modules/network",

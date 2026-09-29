@@ -18,6 +18,8 @@ use homekhelper_module_dns_core::DnsCorePlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_dns_dnsmasq::{DnsmasqPlugin, UnixSocketDnsmasqApplier, dnsmasq_available};
 use homekhelper_module_dns_filter::DnsFilterPlugin;
+#[cfg(target_os = "linux")]
+use homekhelper_module_dns_unbound::{UnboundPlugin, UnixSocketUnboundApplier, unbound_available};
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_files_host::{HostFilesPlugin, UnixSocketHostFilesystemApplier};
@@ -603,6 +605,25 @@ async fn main() -> Result<()> {
                 .await?;
         } else {
             tracing::warn!("dnsmasq runtime was requested but /usr/sbin/dnsmasq is unavailable");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if config.unbound_runtime {
+        if unbound_available() {
+            core.plugins
+                .register(Arc::new(UnboundPlugin::new(Arc::new(
+                    UnixSocketUnboundApplier::new(
+                        config
+                            .privileged_socket
+                            .as_ref()
+                            .expect("validated Unbound socket"),
+                    ),
+                ))))
+                .await?;
+        } else {
+            tracing::warn!(
+                "Unbound runtime was requested but /usr/sbin/unbound-checkconf is unavailable"
+            );
         }
     }
     core.plugins

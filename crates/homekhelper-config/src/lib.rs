@@ -60,6 +60,9 @@ pub struct Config {
     /// Optional dnsmasq provider. The helper owns all configuration writes and the daemon only
     /// registers this plugin when explicitly enabled.
     pub dnsmasq_runtime: bool,
+    /// Optional Unbound provider. Its base resolver configuration and listener remain
+    /// administrator-owned; HomeKhelper can only render an explicitly included fragment.
+    pub unbound_runtime: bool,
     /// Optional OpenVSCode sidecar. It remains absent until explicitly enabled and requires a
     /// container runtime plus the restricted privileged-helper socket.
     pub openvscode_runtime: bool,
@@ -123,6 +126,7 @@ impl Default for Config {
             caddy_runtime: false,
             traefik_runtime: false,
             dnsmasq_runtime: false,
+            unbound_runtime: false,
             openvscode_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -222,6 +226,9 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_DNSMASQ_RUNTIME") {
             config.dnsmasq_runtime = parse_bool("HOMEKHELPER_DNSMASQ_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_UNBOUND_RUNTIME") {
+            config.unbound_runtime = parse_bool("HOMEKHELPER_UNBOUND_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_OPENVSCODE_RUNTIME") {
             config.openvscode_runtime = parse_bool("HOMEKHELPER_OPENVSCODE_RUNTIME", &enabled)?;
@@ -403,6 +410,9 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.dnsmasq_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_DNSMASQ_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
+    if config.unbound_runtime && config.privileged_socket.is_none() {
+        bail!("HOMEKHELPER_UNBOUND_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
     if config.wireguard_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_WIREGUARD_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
@@ -460,6 +470,7 @@ fn linux_only_runtimes_requested(config: &Config) -> bool {
         || config.caddy_runtime
         || config.traefik_runtime
         || config.dnsmasq_runtime
+        || config.unbound_runtime
 }
 
 fn parse_listen(value: &str) -> Result<SocketAddr> {
@@ -517,6 +528,7 @@ mod tests {
             caddy_runtime: false,
             traefik_runtime: false,
             dnsmasq_runtime: false,
+            unbound_runtime: false,
             openvscode_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -558,6 +570,7 @@ mod tests {
             caddy_runtime: false,
             traefik_runtime: false,
             dnsmasq_runtime: false,
+            unbound_runtime: false,
             openvscode_runtime: false,
             tailnet_policy: false,
             tailnet_status_command: None,
@@ -681,6 +694,17 @@ mod tests {
     }
 
     #[test]
+    fn unbound_runtime_requires_the_privileged_helper() {
+        let mut config = Config {
+            unbound_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
+        assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
     fn linux_only_runtime_detection_covers_every_linux_provider() {
         let mut config = Config::default();
         assert!(!linux_only_runtimes_requested(&config));
@@ -693,6 +717,9 @@ mod tests {
         config.dnsmasq_runtime = true;
         assert!(linux_only_runtimes_requested(&config));
         config.dnsmasq_runtime = false;
+        config.unbound_runtime = true;
+        assert!(linux_only_runtimes_requested(&config));
+        config.unbound_runtime = false;
         config.smart_devices = vec![PathBuf::from("/dev/sda")];
         assert!(linux_only_runtimes_requested(&config));
         config.smart_devices.clear();
