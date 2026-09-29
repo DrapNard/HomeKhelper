@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const CONFIG_NAMESPACE: &str = "nodes.config";
@@ -22,6 +22,8 @@ const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
 const POLICY_SYNC_RULES_NAMESPACE: &str = "nodes.policy-sync.rules";
 const IDENTITY_SECRET_NAMESPACE: &str = "nodes.core";
 const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
+const TRANSPORT_SECRET_NAMESPACE: &str = "nodes.transport";
+const TRANSPORT_CONFIG_NAMESPACE: &str = "nodes.transport.config";
 pub const CONFIG_KEY: &str = "current";
 pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 1;
 pub const ENROLLMENT_REQUEST_VERSION: u32 = 1;
@@ -53,6 +55,76 @@ pub struct NodePeer {
     /// belongs in this SQLite-backed configuration model.
     pub identity_public_key: String,
     pub revoked: bool,
+}
+
+/// Explicit outbound connection details for one already-enrolled node. The credential is only a
+/// SecretStore key; its value never enters SQLite or operation output.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NodeTransportConfiguration {
+    pub node_id: String,
+    pub endpoint: String,
+    pub credential_secret_key: String,
+}
+
+/// Narrow, outbound-only node transport. The receiving daemon still performs its ordinary API
+/// authentication and authorization; this trait only carries already-signed node messages.
+#[async_trait]
+pub trait NodeTransport: Send + Sync {
+    async fn invoke(
+        &self,
+        endpoint: &url::Url,
+        bearer_token: &str,
+        operation: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value>;
+}
+
+/// HTTPS implementation used by the daemon. Redirects are forbidden so a node credential cannot
+/// be forwarded to a different origin. The endpoint must be an explicit HTTPS origin.
+pub struct HttpsNodeTransport {
+    client: reqwest::Client,
+}
+
+impl HttpsNodeTransport {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .context("create nodes HTTPS transport")?,
+        })
+    }
+}
+
+#[async_trait]
+impl NodeTransport for HttpsNodeTransport {
+    async fn invoke(
+        &self,
+        endpoint: &url::Url,
+        bearer_token: &str,
+        operation: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        validate_transport_operation(operation)?;
+        let url = endpoint
+            .join(&format!("api/v1/plugins/nodes.core/operations/{operation}"))
+            .context("construct nodes peer API URL")?;
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(bearer_token)
+            .json(&input)
+            .send()
+            .await
+            .context("send nodes peer request")?;
+        let status = response.status();
+        let body = response.text().await.context("read nodes peer response")?;
+        if !status.is_success() {
+            bail!("nodes peer request failed with HTTP {}", status.as_u16())
+        }
+        serde_json::from_str(&body).context("decode nodes peer response")
+    }
 }
 
 /// A self-signed enrollment request. It can be transported over any authenticated channel
@@ -112,6 +184,7 @@ pub struct NodeEndpointAdvertisement {
 pub struct NodesPlugin {
     state: RwLock<Option<StateStore>>,
     secrets: Option<Arc<dyn SecretStore>>,
+    transport: Option<Arc<dyn NodeTransport>>,
 }
 
 impl NodesPlugin {
@@ -122,6 +195,20 @@ impl NodesPlugin {
         Self {
             state: RwLock::new(None),
             secrets: Some(secrets),
+            transport: None,
+        }
+    }
+
+    /// Enable explicit, HTTPS-only peer delivery. It is separate from identity/enrollment so a
+    /// deployment can use Tailnet, WireGuard, USB, or no automatic transport at all.
+    pub fn with_secret_store_and_transport(
+        secrets: Arc<dyn SecretStore>,
+        transport: Arc<dyn NodeTransport>,
+    ) -> Self {
+        Self {
+            state: RwLock::new(None),
+            secrets: Some(secrets),
+            transport: Some(transport),
         }
     }
 
@@ -176,6 +263,65 @@ impl NodesPlugin {
             .get(PEERS_NAMESPACE, node_id)?
             .context("node peer does not exist")
             .and_then(|value| serde_json::from_str(&value).map_err(Into::into))
+    }
+
+    fn transport_configuration(&self, node_id: &str) -> Result<NodeTransportConfiguration> {
+        validate_node_id(node_id)?;
+        self.store()?
+            .get(TRANSPORT_CONFIG_NAMESPACE, node_id)?
+            .context("node transport is not configured")
+            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))
+    }
+
+    fn validate_transport_configuration(
+        &self,
+        configuration: &NodeTransportConfiguration,
+    ) -> Result<()> {
+        validate_node_id(&configuration.node_id)?;
+        let peer = self.peer(&configuration.node_id)?;
+        if peer.revoked {
+            bail!("a revoked node cannot have an active transport")
+        }
+        validate_transport_endpoint(&configuration.endpoint)?;
+        validate_secret_key_reference(&configuration.credential_secret_key)?;
+        Ok(())
+    }
+
+    async fn send_to_peer(
+        &self,
+        node_id: &str,
+        operation: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        validate_transport_operation(operation)?;
+        let peer = self.peer(node_id)?;
+        if peer.revoked {
+            bail!("refusing to contact a revoked node")
+        }
+        let configuration = self.transport_configuration(node_id)?;
+        self.validate_transport_configuration(&configuration)?;
+        let endpoint = url::Url::parse(&configuration.endpoint)?;
+        let secrets = self
+            .secrets
+            .as_ref()
+            .context("nodes transport requires a configured SecretStore")?;
+        let token = secrets
+            .get(
+                TRANSPORT_SECRET_NAMESPACE,
+                &configuration.credential_secret_key,
+            )
+            .await?
+            .context("node transport credential does not exist")?;
+        let token =
+            std::str::from_utf8(&token).context("node transport credential is not UTF-8")?;
+        if token.is_empty() {
+            bail!("node transport credential is empty")
+        }
+        let transport = self
+            .transport
+            .as_ref()
+            .context("no nodes transport provider is deployed")?;
+        transport.invoke(&endpoint, token, operation, input).await
     }
 
     fn endpoint_advertisements(&self, node_id: &str) -> Result<Vec<NodeEndpointAdvertisement>> {
@@ -402,6 +548,51 @@ impl NodesPlugin {
         );
         Ok(snapshot)
     }
+
+    async fn publish_endpoint_to_peer(
+        &self,
+        node_id: &str,
+        resource: String,
+        endpoint: String,
+        latency_millis: u32,
+    ) -> Result<serde_json::Value> {
+        use ed25519_dalek::Signer;
+
+        validate_node_id(node_id)?;
+        validate_resource(&resource)?;
+        let parsed = url::Url::parse(&endpoint).context("node endpoint URL is invalid")?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            bail!("node endpoint must be an absolute HTTPS URL without credentials")
+        }
+        let now = now_unix_seconds()?;
+        let key = self.identity_signing_key().await?;
+        let mut advertisement = NodeEndpointAdvertisement {
+            version: ENDPOINT_ADVERTISEMENT_VERSION,
+            node_id: self
+                .configuration()?
+                .context("nodes.core must be configured before publishing an endpoint")?
+                .local_node_id,
+            resource,
+            endpoint,
+            latency_millis,
+            expires_at_unix_seconds: now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            signature: String::new(),
+        };
+        advertisement.signature = hex_encode(
+            &key.sign(&advertisement_signing_bytes(&advertisement))
+                .to_bytes(),
+        );
+        self.send_to_peer(
+            node_id,
+            "publish_endpoint",
+            serde_json::to_value(advertisement)?,
+        )
+        .await
+    }
 }
 
 fn validate_node_id(value: &str) -> Result<()> {
@@ -421,6 +612,42 @@ fn validate_public_key(value: &str) -> Result<()> {
         bail!("node identity key must be a 32-byte hexadecimal public key")
     }
     Ok(())
+}
+
+fn validate_secret_key_reference(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("node transport credential key is invalid")
+    }
+    Ok(())
+}
+
+fn validate_transport_endpoint(value: &str) -> Result<()> {
+    let endpoint =
+        url::Url::parse(value).map_err(|_| anyhow!("node transport endpoint is invalid"))?;
+    if endpoint.scheme() != "https"
+        || endpoint.host_str().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        bail!(
+            "node transport endpoint must be an absolute HTTPS URL without credentials, query, or fragment"
+        )
+    }
+    Ok(())
+}
+
+fn validate_transport_operation(operation: &str) -> Result<()> {
+    match operation {
+        "accept_enrollment" | "apply_policy_snapshot" | "publish_endpoint" => Ok(()),
+        _ => bail!("nodes transport operation is not allowed"),
+    }
 }
 
 fn validate_resource(value: &str) -> Result<()> {
@@ -735,6 +962,38 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"version":1,"authority_node_id":"home-primary","sequence":1,"issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000300,"rules":[],"signature":"<128 hex characters>"}),
             },
             PluginOperation {
+                id: "configure_transport".into(),
+                title: "Configure node HTTPS transport".into(),
+                description: "Store an explicit HTTPS peer origin and an opaque SecretStore credential reference. This never contacts the peer or stores the credential value in SQLite.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.transport.manage".into(),
+                input_example: serde_json::json!({"node_id":"home-b","endpoint":"https://home-b.tailnet.example/","credential_secret_key":"home-b-api-token"}),
+            },
+            PluginOperation {
+                id: "send_enrollment".into(),
+                title: "Send signed enrollment request".into(),
+                description: "Deliver this node's self-signed enrollment request to an explicitly configured peer over HTTPS. The receiving peer's normal API authorization still decides acceptance.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.enroll".into(),
+                input_example: serde_json::json!({"node_id":"home-b"}),
+            },
+            PluginOperation {
+                id: "sync_policy_to_peer".into(),
+                title: "Synchronize primary policy".into(),
+                description: "Create a signed policy snapshot and deliver it to a configured secondary. Only the configured primary may use this operation.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.policy.sync".into(),
+                input_example: serde_json::json!({"node_id":"home-secondary","sequence":1}),
+            },
+            PluginOperation {
+                id: "publish_endpoint_to_peer".into(),
+                title: "Publish endpoint to peer".into(),
+                description: "Sign and deliver a short-lived HTTPS endpoint hint to one configured peer. Endpoint selection never bypasses authorization.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.endpoints.manage".into(),
+                input_example: serde_json::json!({"node_id":"home-b","resource":"app:jellyfin","endpoint":"https://home-a.tailnet.example/jellyfin","latency_millis":10}),
+            },
+            PluginOperation {
                 id: "create_policy_snapshot".into(),
                 title: "Create primary policy snapshot".into(),
                 description: "Export the current primary ACL set as a signed, short-lived snapshot. Only the configured primary can perform this operation.".into(),
@@ -748,7 +1007,14 @@ impl Plugin for NodesPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "status" | "configure" | "create_enrollment_request" => Ok("plugin:nodes.core".into()),
-            "upsert_peer" | "revoke_peer" | "remove_peer" | "accept_enrollment" => {
+            "upsert_peer"
+            | "revoke_peer"
+            | "remove_peer"
+            | "accept_enrollment"
+            | "configure_transport"
+            | "send_enrollment"
+            | "sync_policy_to_peer"
+            | "publish_endpoint_to_peer" => {
                 let id = input
                     .get("node_id")
                     .and_then(serde_json::Value::as_str)
@@ -895,6 +1161,69 @@ impl Plugin for NodesPlugin {
                     self.create_policy_snapshot(sequence).await?,
                 )?)
             }
+            "configure_transport" => {
+                let configuration: NodeTransportConfiguration = serde_json::from_value(input)?;
+                self.validate_transport_configuration(&configuration)?;
+                self.store()?.put(
+                    TRANSPORT_CONFIG_NAMESPACE,
+                    &configuration.node_id,
+                    &serde_json::to_string(&configuration)?,
+                )?;
+                Ok(serde_json::json!({
+                    "node_id": configuration.node_id,
+                    "endpoint": configuration.endpoint,
+                    "credential_configured": true,
+                }))
+            }
+            "send_enrollment" => {
+                let node_id = input
+                    .get("node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("node_id is required")?;
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("send_enrollment accepts only node_id")
+                }
+                let request = self.create_enrollment_request().await?;
+                self.send_to_peer(node_id, "accept_enrollment", serde_json::to_value(request)?)
+                    .await
+            }
+            "sync_policy_to_peer" => {
+                let node_id = input
+                    .get("node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("node_id is required")?;
+                let sequence = input
+                    .get("sequence")
+                    .and_then(serde_json::Value::as_u64)
+                    .context("sequence is required")?;
+                if input.as_object().is_none_or(|object| object.len() != 2) {
+                    bail!("sync_policy_to_peer accepts node_id and sequence")
+                }
+                let snapshot = self.create_policy_snapshot(sequence).await?;
+                self.send_to_peer(
+                    node_id,
+                    "apply_policy_snapshot",
+                    serde_json::to_value(snapshot)?,
+                )
+                .await
+            }
+            "publish_endpoint_to_peer" => {
+                #[derive(Deserialize)]
+                struct Input {
+                    node_id: String,
+                    resource: String,
+                    endpoint: String,
+                    latency_millis: u32,
+                }
+                let request: Input = serde_json::from_value(input)?;
+                self.publish_endpoint_to_peer(
+                    &request.node_id,
+                    request.resource,
+                    request.endpoint,
+                    request.latency_millis,
+                )
+                .await
+            }
             _ => bail!("unknown nodes operation"),
         }
     }
@@ -911,6 +1240,28 @@ mod tests {
 
     #[derive(Default)]
     struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>);
+
+    #[derive(Default)]
+    struct RecordedTransport(Mutex<Vec<(String, String, String, serde_json::Value)>>);
+
+    #[async_trait]
+    impl NodeTransport for RecordedTransport {
+        async fn invoke(
+            &self,
+            endpoint: &url::Url,
+            bearer_token: &str,
+            operation: &str,
+            input: serde_json::Value,
+        ) -> Result<serde_json::Value> {
+            self.0.lock().unwrap().push((
+                endpoint.to_string(),
+                bearer_token.into(),
+                operation.into(),
+                input,
+            ));
+            Ok(serde_json::json!({"accepted":true}))
+        }
+    }
 
     #[async_trait]
     impl SecretStore for TestSecrets {
@@ -1458,5 +1809,105 @@ mod tests {
             revoked: false,
         };
         validate_policy_snapshot(&snapshot, &peer, now_unix_seconds().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_transport_delivers_signed_enrollment_without_storing_credential() {
+        let secrets = Arc::new(TestSecrets::default());
+        let transport = Arc::new(RecordedTransport::default());
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin =
+            NodesPlugin::with_secret_store_and_transport(secrets.clone(), transport.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"mesh","local_node_id":"home-a","master_node_id":null}),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({"node_id":"home-b","identity_public_key":"11".repeat(32),"revoked":false}),
+            )
+            .await
+            .unwrap();
+        secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "home-b-token", b"secret-token")
+            .await
+            .unwrap();
+        let result = plugin
+            .invoke(
+                "configure_transport",
+                serde_json::json!({"node_id":"home-b","endpoint":"https://home-b.example.test/","credential_secret_key":"home-b-token"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["credential_configured"], true);
+        assert!(
+            !state
+                .get(TRANSPORT_CONFIG_NAMESPACE, "home-b")
+                .unwrap()
+                .unwrap()
+                .contains("secret-token")
+        );
+
+        plugin
+            .invoke("send_enrollment", serde_json::json!({"node_id":"home-b"}))
+            .await
+            .unwrap();
+        let calls = transport.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "https://home-b.example.test/");
+        assert_eq!(calls[0].1, "secret-token");
+        assert_eq!(calls[0].2, "accept_enrollment");
+        let request: NodeEnrollmentRequest = serde_json::from_value(calls[0].3.clone()).unwrap();
+        validate_enrollment_request(&request, now_unix_seconds().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_peers_fail_closed_before_transport_delivery() {
+        let secrets = Arc::new(TestSecrets::default());
+        let transport = Arc::new(RecordedTransport::default());
+        let plugin =
+            NodesPlugin::with_secret_store_and_transport(secrets.clone(), transport.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"mesh","local_node_id":"home-a","master_node_id":null}),
+            )
+            .await
+            .unwrap();
+        plugin.invoke("upsert_peer", serde_json::json!({"node_id":"home-b","identity_public_key":"12".repeat(32),"revoked":false})).await.unwrap();
+        secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "home-b", b"token")
+            .await
+            .unwrap();
+        plugin.invoke("configure_transport", serde_json::json!({"node_id":"home-b","endpoint":"https://home-b.example.test/","credential_secret_key":"home-b"})).await.unwrap();
+        plugin
+            .invoke("revoke_peer", serde_json::json!({"node_id":"home-b"}))
+            .await
+            .unwrap();
+        assert!(
+            plugin
+                .invoke("send_enrollment", serde_json::json!({"node_id":"home-b"}))
+                .await
+                .is_err()
+        );
+        assert!(transport.0.lock().unwrap().is_empty());
     }
 }
