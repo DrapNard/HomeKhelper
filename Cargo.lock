@@ -1603,6 +1603,7 @@ dependencies = [
  "homekhelper-module-backup",
  "homekhelper-module-devices",
  "homekhelper-module-dns-core",
+ "homekhelper-module-dns-filter",
  "homekhelper-module-docker",
  "homekhelper-module-files",
  "homekhelper-module-files-host",
