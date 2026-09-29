@@ -513,7 +513,7 @@ fn openvpn_server_config(server: &OpenVpnServerApply, directory: &Path) -> Resul
     };
     let prefix = directory.join(&server.id);
     Ok(format!(
-        "mode server\nproto udp\nlocal {}\nport {}\ndev tun\ntopology subnet\nserver {} {}\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
+        "proto udp\nlocal {}\nport {}\ndev tun\ntopology subnet\nserver {} {}\ndh none\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
         server.bind_address,
         server.port,
         network.network(),
@@ -524,9 +524,10 @@ fn openvpn_server_config(server: &OpenVpnServerApply, directory: &Path) -> Resul
     ))
 }
 
-/// Store transient root-only OpenVPN inputs, validate the staged configuration, then hand it to
-/// an administrator-provisioned template unit.  The old directory is retained until the new
-/// service is up and is restored if either validation or restart fails.
+/// Store transient root-only OpenVPN inputs, then hand them to an administrator-provisioned
+/// template unit. OpenVPN's `--test-crypto` only supports static-key configurations and rejects
+/// valid TLS server plans, so the controlled systemd restart is the authoritative validation.
+/// The old directory is retained until that service is up and is restored if it fails.
 fn apply_openvpn_runtime(
     id: &str,
     config: String,
@@ -560,17 +561,6 @@ fn apply_openvpn_runtime(
         write("server.crt", certificate.as_bytes())?;
         write("server.key", private_key.as_bytes())?;
         write("server.conf", config.as_bytes())?;
-        let config = staged.join("server.conf");
-        run_wireguard_status(
-            system_command("/usr/sbin/openvpn").args([
-                "--config",
-                config
-                    .to_str()
-                    .context("OpenVPN staged configuration path")?,
-                "--test-crypto",
-            ]),
-            "configuration validation",
-        )?;
         if live.exists() {
             fs::rename(&live, &backup).context("backup active OpenVPN runtime")?;
         }
@@ -1577,6 +1567,7 @@ mod tests {
         assert!(rendered.contains("server 10.24.0.0 255.255.255.0\n"));
         assert!(!rendered.contains("server 10.24.0.0/24\n"));
         assert!(rendered.contains("dev tun\n"));
+        assert!(rendered.contains("dh none\n"));
     }
 
     #[test]
