@@ -1049,6 +1049,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-dns-filter"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-plugin-api",
+ "homekhelper-state",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "homekhelper-module-docker"
 version = "0.0.1"
 dependencies = [

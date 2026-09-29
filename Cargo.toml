@@ -40,6 +40,7 @@ members = [
   "modules/reverse-proxy",
   "modules/reverse-proxy-caddy",
   "modules/dns-core",
+  "modules/dns-filter",
   "modules/smart",
   "modules/monitoring",
   "modules/network",
