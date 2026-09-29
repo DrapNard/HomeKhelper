@@ -20,7 +20,8 @@ usage() {
 Usage: sudo packaging/install-debian.sh --artifacts DIRECTORY [--enable] [--allow-unsupported-filesystem]
 
 DIRECTORY must contain executable homekhelperd, homekhelper-privileged,
-homekhelper-webdav, homekhelper-generation-resolver, and homectl binaries built for this host.
+homekhelper-webdav, homekhelper-generation-resolver, homectl, and corec binaries built for this
+host.
 USAGE
 }
 
@@ -60,7 +61,7 @@ if [[ $filesystem == btrfs ]]; then
         fail "$state_directory exists but is not a Btrfs subvolume; migrate it deliberately before installation"
     fi
 fi
-for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl; do
+for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl corec; do
     candidate="$artifacts/$binary"
     [[ -f $candidate && ! -L $candidate && -x $candidate ]] || fail "missing executable artifact: $candidate"
 done
@@ -93,7 +94,7 @@ install --directory --owner root --group "$service_group" --mode 0750 /etc/homek
 # These typed provider include directories must exist before the privileged helper starts: its
 # systemd sandbox permits only these paths and rejects missing ReadWritePaths at namespace setup.
 install --directory --owner root --group root --mode 0755 /etc/samba/smb.conf.d /etc/exports.d
-for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl; do
+for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl corec; do
     install --owner root --group root --mode 0755 "$artifacts/$binary" "$binary_directory/$binary"
 done
 for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-openvpn@.service homekhelper-openvpn-client@.service; do

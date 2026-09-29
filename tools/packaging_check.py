@@ -59,18 +59,24 @@ def check_privileged_systemd() -> None:
         "UMask": "0007",
         "RuntimeDirectory": "homekhelper",
         "RuntimeDirectoryMode": "0750",
-        "NoNewPrivileges": "yes",
+        # The helper starts deliberately reviewed rootful OCI runtimes. runc needs to establish
+        # capabilities and namespaces inside the workload; the typed helper protocol remains the
+        # host-side authority boundary, so these values must match the documented service unit.
+        "NoNewPrivileges": "no",
         "RemoveIPC": "yes",
-        "PrivateTmp": "yes",
+        "PrivateTmp": "no",
         "PrivateDevices": "yes",
-        "ProtectSystem": "full",
-        "ProtectHome": "yes",
+        "ProtectSystem": "no",
+        "ProtectHome": "no",
         "ProtectClock": "yes",
+        "ProtectControlGroups": "no",
         "ProtectProc": "invisible",
-        "RestrictNamespaces": "yes",
+        "ProtectKernelTunables": "no",
+        "ProtectHostname": "no",
+        "RestrictNamespaces": "no",
         "RestrictRealtime": "yes",
         "SystemCallArchitectures": "native",
-        "RestrictAddressFamilies": "AF_UNIX",
+        "RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6 AF_NETLINK",
         "SystemCallFilter": "~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap",
     }
     for key, value in expected.items():
@@ -84,11 +90,12 @@ def check_privileged_systemd() -> None:
         raise RuntimeError(
             "privileged systemd unit must start only the fixed helper socket for the daemon account"
         )
-    if service.get("ReadWritePaths") != (
-        "/etc/samba/smb.conf.d /etc/exports.d /etc/homekhelper /var/lib/homekhelper "
-        "/srv/homekhelper/shares"
-    ):
-        raise RuntimeError("privileged systemd unit writable paths must remain explicitly bounded")
+    # files.host and the reviewed rootful container adapters need the real host mount namespace;
+    # a ReadWritePaths allowlist would not constrain anything while ProtectSystem=no and would
+    # misleadingly imply it did. The helper must therefore keep this unset and enforce its typed
+    # path validation itself.
+    if service.get("ReadWritePaths") not in (None, ""):
+        raise RuntimeError("host-files helper must not claim a partial ReadWritePaths sandbox")
 
 
 def check_webdav_systemd() -> None:
@@ -145,6 +152,7 @@ def check_debian_installer() -> None:
         "systemd-analyze verify",
         "systemctl daemon-reload",
         "homekhelper-generation-resolver",
+        "homectl corec",
         "readonly generation_directory='/var/lib/homekhelper-generations'",
         "install --directory --owner root --group root --mode 0755 \"$generation_directory\"",
         "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0700 \"$state_directory\"",
