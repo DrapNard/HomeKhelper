@@ -67,10 +67,13 @@ done
 
 test -S /run/homekhelper/privileged.sock
 systemctl is-active --quiet dnsmasq.service
-jar_login=$(curl --fail --silent --show-error --cookie-jar "$jar" --header 'content-type: application/json' \
-  --data "{\"username\":\"integration-admin\",\"password\":\"${HOMEKHELPER_VM_ADMIN_PASSWORD}\"}" http://127.0.0.1:9080/api/v1/auth/login)
+if ! jar_login=$(curl --silent --show-error --cookie-jar "$jar" --header 'content-type: application/json' \
+  --data "{\"username\":\"integration-admin\",\"password\":\"${HOMEKHELPER_VM_ADMIN_PASSWORD}\"}" http://127.0.0.1:9080/api/v1/auth/login); then
+  printf '%s\n' 'dnsmasq VM login request failed' >&2
+  exit 1
+fi
 csrf=$(printf '%s' "$jar_login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
-post() { curl --fail --silent --show-error --cookie "$jar" --header "x-csrf-token: $csrf" --header 'content-type: application/json' --data "$2" "http://127.0.0.1:9080/api/v1/plugins/$1"; }
+post() { curl --fail-with-body --silent --show-error --cookie "$jar" --header "x-csrf-token: $csrf" --header 'content-type: application/json' --data "$2" "http://127.0.0.1:9080/api/v1/plugins/$1"; }
 
 plugins=$(curl --fail --silent --show-error --cookie "$jar" http://127.0.0.1:9080/api/v1/plugins)
 printf '%s' "$plugins" | grep --quiet 'dns.dnsmasq'

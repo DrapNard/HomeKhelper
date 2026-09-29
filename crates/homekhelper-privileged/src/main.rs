@@ -743,13 +743,13 @@ impl SystemActions for LinuxActions {
 
     fn validate_dnsmasq(&self, configuration: &Path) -> Result<()> {
         let status = system_command("/usr/sbin/dnsmasq")
-            .args([
-                "--test",
-                "--conf-file",
+            .arg("--test")
+            .arg(format!(
+                "--conf-file={}",
                 configuration
                     .to_str()
-                    .context("dnsmasq configuration path")?,
-            ])
+                    .context("dnsmasq configuration path")?
+            ))
             .status()
             .context("run dnsmasq configuration validation")?;
         if !status.success() {
@@ -760,7 +760,10 @@ impl SystemActions for LinuxActions {
 
     fn reload_dnsmasq(&self) -> Result<()> {
         let status = system_command("/usr/bin/systemctl")
-            .args(["reload-or-restart", "dnsmasq.service"])
+            // dnsmasq SIGHUP refreshes hosts and resolver data but does not reliably reread
+            // generated `conf-file` directives. A bounded service restart is therefore the
+            // only honest apply boundary for this provider.
+            .args(["restart", "dnsmasq.service"])
             .status()
             .context("reload dnsmasq")?;
         if !status.success() {
