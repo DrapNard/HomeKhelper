@@ -15,6 +15,7 @@ use homekhelper_module_backup::BackupPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_devices::DevicesPlugin;
 use homekhelper_module_dns_core::DnsCorePlugin;
+use homekhelper_module_dns_filter::DnsFilterPlugin;
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_files_host::{HostFilesPlugin, UnixSocketHostFilesystemApplier};
@@ -578,6 +579,9 @@ async fn main() -> Result<()> {
     // resolver, or contact a remote provider; those effects belong to explicit provider plugins.
     core.plugins
         .register(Arc::new(DnsCorePlugin::default()))
+        .await?;
+    core.plugins
+        .register(Arc::new(DnsFilterPlugin::default()))
         .await?;
     core.plugins
         .register(Arc::new(ReverseProxyPlugin::default()))

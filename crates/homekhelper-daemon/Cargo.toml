@@ -54,6 +54,7 @@ homekhelper-module-openvpn = { path = "../../modules/openvpn" }
 homekhelper-module-reverse-proxy = { path = "../../modules/reverse-proxy" }
 homekhelper-module-reverse-proxy-caddy = { path = "../../modules/reverse-proxy-caddy" }
 homekhelper-module-dns-core = { path = "../../modules/dns-core" }
+homekhelper-module-dns-filter = { path = "../../modules/dns-filter" }
 homekhelper-module-kvm = { path = "../../modules/kvm" }
 homekhelper-module-apple-container = { path = "../../modules/apple-container" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
