@@ -69,6 +69,15 @@ catalog import can target Apple Container on macOS: it remains metadata-only unt
 provider validates the platform capability and materializes typed ports, native volumes, and (on
 macOS 26+) networks.
 
+Compose is an import format, never a pass-through to `docker compose` or `podman compose`. Its
+supported subset is persisted atomically: a conflicting catalog ID leaves no partial project
+behind and never replaces an existing reviewed catalog entry. Imported networks are scoped to the
+chosen project prefix (`project-default`, `project-private`, and so on), preventing a document
+from joining an unrelated application network by naming it `default` or `backend`. Current
+managed volumes are intentionally per workload so they can be isolated and backed up as individual
+subvolumes; a Compose named volume shared across services is therefore refused rather than being
+silently split into unrelated directories.
+
 ## App store
 
 An application catalog should be metadata-driven and support multiple
