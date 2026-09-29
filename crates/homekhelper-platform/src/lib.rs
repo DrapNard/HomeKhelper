@@ -111,11 +111,26 @@ fn detect_snapshot_fs() -> &'static str {
     let Ok(output) = Command::new("diskutil").args(["info", "/"]).output() else {
         return "unsupported";
     };
-    if output.status.success() && String::from_utf8_lossy(&output.stdout).contains("APFS") {
+    if output.status.success()
+        && snapshot_fs_from_diskutil_info(&String::from_utf8_lossy(&output.stdout)) == "apfs"
+    {
         "apfs"
     } else {
         "unsupported"
     }
+}
+
+/// Match the documented `diskutil info` field instead of accepting any incidental occurrence of
+/// "APFS" in a volume name or diagnostic. This parser is platform-independent so fixture tests
+/// can run on Linux CI too.
+#[cfg(any(target_os = "macos", test))]
+fn snapshot_fs_from_diskutil_info(info: &str) -> &'static str {
+    let is_apfs = info.lines().any(|line| {
+        line.split_once(':').is_some_and(|(label, value)| {
+            label.trim() == "File System Personality" && value.trim().eq_ignore_ascii_case("APFS")
+        })
+    });
+    if is_apfs { "apfs" } else { "unsupported" }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -176,6 +191,22 @@ mod tests {
         assert_eq!(
             info.capabilities.snapshot_fs,
             info.snapshot_fs != "unsupported"
+        );
+    }
+
+    #[test]
+    fn macos_snapshot_detection_uses_diskutil_filesystem_field() {
+        assert_eq!(
+            super::snapshot_fs_from_diskutil_info(
+                "Volume Name: APFS backup\nFile System Personality: APFS\n"
+            ),
+            "apfs"
+        );
+        assert_eq!(
+            super::snapshot_fs_from_diskutil_info(
+                "Volume Name: APFS in the name only\nFile System Personality: HFS+\n"
+            ),
+            "unsupported"
         );
     }
 }
