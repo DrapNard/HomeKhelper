@@ -58,7 +58,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** WASM runtime is secure/lazy, but WIT guest SDK and controlled custom UI component
   trees are incomplete.
 - **Planned:** package registry, dependency solver, remote builders and reproducible releases.
-- **Partial:** migrations are rejected instead of guessed; reviewed migration/recovery flow needed.
+- **Done:** signed, bounded state migrations run transactionally during activation; Btrfs rollback
+  restores both generation and migrated state after a failed health gate.
 
 ## Phase 3 — filesystem, storage and recovery
 
@@ -96,8 +97,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ### Remaining
 
-- **Partial:** compose-compatible CLI/import exists; dedicated HomeKhelper compose UX, Docker app
-  store catalog and full managed lifecycle UX remain.
+- **Partial:** Compose import is atomic, project networks are isolated, unsafe shared volumes are
+  refused, and reviewed catalog bundles can be imported. Full graphical lifecycle UX remains.
 - **Partial:** users/groups/admin UI needs full end-to-end visibility, app, VPN and filesystem
   permission usability testing.
 - **Planned:** component SDK and sandboxed custom WASM UI component trees.
@@ -119,9 +120,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ### Remaining
 
-- **Partial:** Samba account provisioning plus broader share authentication/failure testing.
+- **Partial:** Samba accounts are provisioned from SecretStore references and `allowed_users` is
+  validated by both core and helper; broader administration UX and failure coverage remain.
 - **Planned:** S3, SFTP, SMB, cloud and removable-media backups; restore UX and retention UI.
-- **Planned:** Traefik and other independent reverse-proxy adapters consuming the same model.
+- **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
+  rollback. Other adapters remain planned.
 - **Planned:** explicit firewall/NAT/DNS providers; reverse proxy never implies public exposure.
 
 ## Phase 6 — VPN, DNS and nodes
@@ -131,8 +134,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - `vpn.core` contract and on-demand `vpn.tailnet` Headscale/Tailscale policy enrichment;
   Tailnet identity augments central ACL but never replaces local policy.
 - Isolated Headscale/Tailscale VM coverage, including authenticated identity and spoof rejection.
-- `vpn.dns` private/split-DNS intent with strict resolver validation; no resolver or system-DNS
-  mutation.
+- `vpn.dns` private/split-DNS intent with strict resolver validation; explicit dnsmasq and
+  Unbound providers apply compatible intent through typed helper boundaries.
 - `vpn.wireguard` secret-free status, persistent validated plans and explicit `apply_plan` /
   `stop_interface` operations. The helper maintains a root-only inventory of interfaces it
   created, so stopping an interface cannot delete an administrator-managed device. The daemon
@@ -147,14 +150,14 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ### Remaining
 
-- **Partial:** WireGuard typed apply/stop, SecretStore key injection and isolated Debian VM
-  coverage are implemented. Safe replacement updates, peer enrollment and a two-node tunnel
-  test remain.
-- **Planned:** OpenVPN server/client provisioning with typed config, secret storage and rollback.
-- **Planned:** providers deliberately applying `dns.core`/`vpn.dns` intent.
-- **Partial:** node data/policy model exists; mutual enrollment, transport config, policy
-  replication, conflict handling, forwarding and event-driven health are not implemented.
-- **Planned:** nearest-node routing with signed discovery and failover.
+- **Done:** WireGuard helper-owned update/rollback and isolated two-VM tunnel coverage.
+- **Partial:** OpenVPN typed server/client provisioning, SecretStore injection and rollback are
+  implemented; final fresh-VM E2E replay remains.
+- **Done:** dnsmasq and Unbound optional providers apply compatible DNS/filter intent; blocklist
+  sources are bounded, cached and scheduler-compatible.
+- **Partial:** Nodes have signed enrollment, HTTPS transport, primary-secondary policy delivery
+  and failed-endpoint withdrawal. Distributed mesh discovery and end-to-end multi-node failover
+  remain.
 
 ## Phase 7 — V0 release gates
 
