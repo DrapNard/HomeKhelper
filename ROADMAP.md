@@ -98,9 +98,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 ### Remaining
 
 - **Partial:** Compose import is atomic, project networks are isolated, unsafe shared volumes are
-  refused, and reviewed catalog bundles can be imported. Full graphical lifecycle UX remains.
-- **Partial:** users/groups/admin UI needs full end-to-end visibility, app, VPN and filesystem
-  permission usability testing.
+  refused, reviewed catalog bundles can be imported, and lifecycle integrity prevents deleting
+  catalog or launcher entries still referenced by a stack. Full graphical lifecycle UX remains.
+- **Partial:** users/groups/admin UI supports group membership, seeded resource-access ACLs,
+  administrator password resets/session revocation and Apps/Network settings. Full end-to-end
+  visibility and filesystem-permission usability testing remains.
 - **Planned:** component SDK and sandboxed custom WASM UI component trees.
 - **Planned:** complete editor/opener providers: OpenVSCode lifecycle, archive creation and
   media/document viewers using only controlled file handles.
@@ -116,13 +118,16 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   rolls back a dedicated include and never changes firewall, NAT or DNS. Its dedicated Debian VM
   test provisions Caddy, verifies the explicit import and exercises recovery from unreadable
   include permissions.
-- Local versioned backup and one-way sync foundations confined to managed roots.
+- Local versioned backup and one-way sync foundations confined to managed roots. Versions can be
+  listed and restored atomically only into a new managed directory, never over source data.
 
 ### Remaining
 
 - **Partial:** Samba accounts are provisioned from SecretStore references and `allowed_users` is
-  validated by both core and helper; broader administration UX and failure coverage remain.
-- **Planned:** S3, SFTP, SMB, cloud and removable-media backups; restore UX and retention UI.
+  validated by both core and helper. VM coverage verifies secret provisioning and rejects missing
+  identities; broader administration UX and failure coverage remain.
+- **Planned:** S3, SFTP, SMB, cloud and removable-media backup providers, plus retention and
+  restore UI.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.
 - **Planned:** explicit firewall/NAT/DNS providers; reverse proxy never implies public exposure.
@@ -151,12 +156,13 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 ### Remaining
 
 - **Done:** WireGuard helper-owned update/rollback and isolated two-VM tunnel coverage.
-- **Partial:** OpenVPN typed server/client provisioning, SecretStore injection and rollback are
-  implemented; final fresh-VM E2E replay remains.
+- **Done:** OpenVPN typed server/client provisioning, SecretStore injection and rollback are
+  exercised on a fresh isolated Debian VM.
 - **Done:** dnsmasq and Unbound optional providers apply compatible DNS/filter intent; blocklist
   sources are bounded, cached and scheduler-compatible.
-- **Partial:** Nodes have signed enrollment, HTTPS transport, primary-secondary policy delivery
-  and failed-endpoint withdrawal. Distributed mesh discovery and end-to-end multi-node failover
+- **Partial:** Nodes have signed enrollment, HTTPS transport, primary-secondary policy delivery,
+  failed-endpoint withdrawal and on-demand mesh discovery with three-node routed failover
+  coverage. Continuous distributed discovery, conflict resolution and real multi-host forwarding
   remain.
 
 ## Phase 7 — V0 release gates
@@ -170,6 +176,20 @@ V0 needs all of the following:
 5. Production installation, diagnostics, backup/restore runbooks and security review of every
    root-helper operation.
 6. End-to-end UI accessibility/mobile verification for normal users and administrators.
+
+## Release operations
+
+### Done
+
+- `make docs-check` validates the public operational documentation and release preflight inputs.
+- A release-readiness runbook records required clean-tree, signature, package, recovery and
+  performance checks before publishing an artifact.
+
+### Remaining
+
+- Run the full release preflight and performance budget on each supported release artifact.
+- Exercise upgrade/recovery packaging from a previously published generation, not only a source
+  checkout.
 
 ## Deferred platforms
 
