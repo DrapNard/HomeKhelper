@@ -12,6 +12,7 @@ serde_json.workspace=true
 homekhelper-plugin-api={path="../../crates/homekhelper-plugin-api"}
 homekhelper-state={path="../../crates/homekhelper-state"}
 homekhelper-privileged={path="../../crates/homekhelper-privileged"}
+homekhelper-secrets={path="../../crates/homekhelper-secrets"}
 tokio.workspace=true
 
 [dev-dependencies]

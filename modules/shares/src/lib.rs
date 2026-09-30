@@ -5,8 +5,9 @@ use homekhelper_plugin_api::{
     PluginTier, UiContribution,
 };
 use homekhelper_privileged::{
-    PrivilegedRequest, PrivilegedResponse, ShareDefinition, ShareProvider,
+    PrivilegedRequest, PrivilegedResponse, SambaAccountApply, ShareDefinition, ShareProvider,
 };
+use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +19,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SHARES_NAMESPACE: &str = "shares";
+const SAMBA_ACCOUNTS_NAMESPACE: &str = "shares.samba.accounts";
 const HELPER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_ALLOWED_CLIENTS: usize = 64;
 const MAX_SMB_USERS: usize = 64;
@@ -46,6 +48,14 @@ pub struct Share {
     pub allowed_users: Vec<String>,
 }
 
+/// Persistent desired Samba identity. Its password is an opaque SecretStore key, never SQLite
+/// state and never returned by list operations.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SambaAccountPlan {
+    pub username: String,
+    pub password_secret_key: String,
+}
+
 /// A normalized definition passed across the share-core/transport boundary. The transport never
 /// receives an untrusted relative path; it gets the canonical managed directory selected by core.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +74,11 @@ pub struct AppliedShare {
 #[async_trait]
 pub trait ShareApplier: Send + Sync {
     async fn apply(&self, shares: Vec<AppliedShare>) -> Result<()>;
+}
+
+#[async_trait]
+pub trait SambaAccountApplier: Send + Sync {
+    async fn apply_account(&self, account: SambaAccountApply) -> Result<()>;
 }
 
 /// Typed client for the separately deployed privileged helper. The daemon never executes a
@@ -99,6 +114,41 @@ impl UnixSocketShareApplier {
                 })
                 .collect(),
         }
+    }
+}
+
+#[async_trait]
+impl SambaAccountApplier for UnixSocketShareApplier {
+    async fn apply_account(&self, account: SambaAccountApply) -> Result<()> {
+        let request = serde_json::to_vec(&PrivilegedRequest::ApplySambaAccounts {
+            accounts: vec![account],
+        })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("Samba account request exceeds the privileged helper limit")
+        }
+        tokio::time::timeout(HELPER_REQUEST_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|error| anyhow!("connect to privileged Samba helper: {error}"))?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            match serde_json::from_slice(&response)
+                .map_err(|error| anyhow!("invalid privileged Samba response: {error}"))?
+            {
+                PrivilegedResponse::Applied => Ok(()),
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged Samba account apply rejected: {message}")
+                }
+                _ => bail!("privileged Samba helper returned an unexpected response"),
+            }
+        })
+        .await
+        .context("privileged Samba helper did not respond within five seconds")?
     }
 }
 
@@ -153,6 +203,8 @@ pub struct SharesPlugin {
     root: PathBuf,
     state: RwLock<Option<StateStore>>,
     applier: Option<Arc<dyn ShareApplier>>,
+    secrets: Option<Arc<dyn SecretStore>>,
+    samba_account_applier: Option<Arc<dyn SambaAccountApplier>>,
 }
 
 impl Default for SharesPlugin {
@@ -167,6 +219,8 @@ impl SharesPlugin {
             root: root.into(),
             state: RwLock::new(None),
             applier: None,
+            secrets: None,
+            samba_account_applier: None,
         }
     }
 
@@ -175,6 +229,23 @@ impl SharesPlugin {
             root: root.into(),
             state: RwLock::new(None),
             applier: Some(applier),
+            secrets: None,
+            samba_account_applier: None,
+        }
+    }
+
+    pub fn with_share_and_samba_appliers(
+        root: impl Into<PathBuf>,
+        shares: Arc<dyn ShareApplier>,
+        secrets: Arc<dyn SecretStore>,
+        samba_accounts: Arc<dyn SambaAccountApplier>,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            state: RwLock::new(None),
+            applier: Some(shares),
+            secrets: Some(secrets),
+            samba_account_applier: Some(samba_accounts),
         }
     }
 
@@ -195,6 +266,57 @@ impl SharesPlugin {
             .collect::<Result<_>>()?;
         shares.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(shares)
+    }
+
+    fn list_samba_accounts(&self) -> Result<Vec<SambaAccountPlan>> {
+        let mut accounts: Vec<SambaAccountPlan> = self
+            .store()?
+            .list(SAMBA_ACCOUNTS_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        accounts.sort_by(|left, right| left.username.cmp(&right.username));
+        Ok(accounts)
+    }
+
+    fn validate_samba_account(plan: &SambaAccountPlan) -> Result<()> {
+        if !samba_username(&plan.username) {
+            bail!("Samba account username is invalid")
+        }
+        if !secret_key_reference(&plan.password_secret_key) {
+            bail!("Samba account password secret reference is invalid")
+        }
+        Ok(())
+    }
+
+    async fn provision_samba_account(&self, username: &str) -> Result<()> {
+        if !samba_username(username) {
+            bail!("Samba account username is invalid")
+        }
+        let value = self
+            .store()?
+            .get(SAMBA_ACCOUNTS_NAMESPACE, username)?
+            .ok_or_else(|| anyhow!("Samba account plan does not exist"))?;
+        let plan: SambaAccountPlan = serde_json::from_str(&value)?;
+        Self::validate_samba_account(&plan)?;
+        let secrets = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| anyhow!("Samba SecretStore access is unavailable"))?;
+        let password = secrets
+            .get("shares.samba", &plan.password_secret_key)
+            .await?
+            .ok_or_else(|| anyhow!("Samba password is not present in SecretStore"))?;
+        let password = String::from_utf8(password)
+            .map_err(|_| anyhow!("Samba password is not valid UTF-8"))?;
+        self.samba_account_applier
+            .as_ref()
+            .ok_or_else(|| anyhow!("Samba account privileged provider is unavailable"))?
+            .apply_account(SambaAccountApply {
+                username: plan.username,
+                password,
+            })
+            .await
     }
 
     fn managed_path(&self, value: &str) -> Result<PathBuf> {
@@ -332,6 +454,14 @@ fn samba_username(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+fn secret_key_reference(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 fn validate_client(protocol: &ShareProtocol, value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 253
@@ -428,12 +558,36 @@ impl Plugin for SharesPlugin {
                 capability: "share.manage".into(),
                 input_example: serde_json::json!({"id":"family-media"}),
             },
+            PluginOperation {
+                id: "list_samba_accounts".into(),
+                title: "List Samba account plans".into(),
+                description: "List Samba account names and opaque SecretStore references; passwords are never returned.".into(),
+                kind: OperationKind::Query,
+                capability: "share.manage".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "upsert_samba_account".into(),
+                title: "Configure Samba account".into(),
+                description: "Store an existing local account name with an opaque SecretStore password reference. This does not send a password to Samba.".into(),
+                kind: OperationKind::Command,
+                capability: "share.manage".into(),
+                input_example: serde_json::json!({"username":"family","password_secret_key":"family-password"}),
+            },
+            PluginOperation {
+                id: "provision_samba_account".into(),
+                title: "Provision Samba account".into(),
+                description: "Resolve a password transiently from SecretStore and set it for an existing local account through the privileged helper.".into(),
+                kind: OperationKind::Command,
+                capability: "share.manage".into(),
+                input_example: serde_json::json!({"username":"family"}),
+            },
         ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" => Ok("plugin:shares.core".into()),
+            "list" | "list_samba_accounts" => Ok("plugin:shares.core".into()),
             "upsert" | "remove" => {
                 let id = input
                     .get("id")
@@ -441,6 +595,14 @@ impl Plugin for SharesPlugin {
                     .filter(|id| portable_identifier(id))
                     .ok_or_else(|| anyhow!("share id is required"))?;
                 Ok(format!("share:{id}"))
+            }
+            "upsert_samba_account" | "provision_samba_account" => {
+                let username = input
+                    .get("username")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|username| samba_username(username))
+                    .ok_or_else(|| anyhow!("Samba account username is required"))?;
+                Ok(format!("samba-account:{username}"))
             }
             _ => bail!("unknown operation {operation}"),
         }
@@ -482,6 +644,25 @@ impl Plugin for SharesPlugin {
                 self.remove(id).await?;
                 Ok(serde_json::json!({"removed": id}))
             }
+            "list_samba_accounts" => Ok(serde_json::to_value(self.list_samba_accounts()?)?),
+            "upsert_samba_account" => {
+                let plan: SambaAccountPlan = serde_json::from_value(input)?;
+                Self::validate_samba_account(&plan)?;
+                self.store()?.put(
+                    SAMBA_ACCOUNTS_NAMESPACE,
+                    &plan.username,
+                    &serde_json::to_string(&plan)?,
+                )?;
+                Ok(serde_json::to_value(plan)?)
+            }
+            "provision_samba_account" => {
+                let username = input
+                    .get("username")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("Samba account username is required"))?;
+                self.provision_samba_account(username).await?;
+                Ok(serde_json::json!({"provisioned": username}))
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -493,14 +674,58 @@ mod tests {
     use homekhelper_auth::Subject;
     use homekhelper_events::EventBus;
     use homekhelper_plugin_api::InvocationAuthorizer;
+    use homekhelper_secrets::SecretBackendKind;
     use std::{
+        collections::BTreeMap,
         sync::Arc,
+        sync::Mutex,
         time::{SystemTime, UNIX_EPOCH},
     };
 
     struct FamilyOnly;
 
     struct RejectingApplier;
+
+    struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>);
+
+    #[async_trait]
+    impl SecretStore for TestSecrets {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::EncryptedVault
+        }
+        async fn put(&self, namespace: &str, key: &str, secret: &[u8]) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert((namespace.into(), key.into()), secret.into());
+            Ok(())
+        }
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(namespace.into(), key.into()))
+                .cloned())
+        }
+        async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(namespace.into(), key.into()));
+            Ok(())
+        }
+    }
+
+    struct CapturingSambaAccountApplier(Mutex<Vec<SambaAccountApply>>);
+
+    #[async_trait]
+    impl SambaAccountApplier for CapturingSambaAccountApplier {
+        async fn apply_account(&self, account: SambaAccountApply) -> Result<()> {
+            self.0.lock().unwrap().push(account);
+            Ok(())
+        }
+    }
 
     #[async_trait]
     impl ShareApplier for RejectingApplier {
@@ -564,6 +789,68 @@ mod tests {
         item.allowed_clients = vec!["192.0.2.0/24".into()];
         item.allowed_users = vec!["family".into()];
         assert!(SharesPlugin::validate(&item).is_err());
+    }
+
+    #[tokio::test]
+    async fn samba_account_plan_keeps_password_out_of_state_and_resolves_it_only_on_provision() {
+        let state = StateStore::open(":memory:").unwrap();
+        let secrets = Arc::new(TestSecrets(Mutex::new(BTreeMap::new())));
+        let account_applier = Arc::new(CapturingSambaAccountApplier(Mutex::new(Vec::new())));
+        let plugin = SharesPlugin::with_share_and_samba_appliers(
+            root(),
+            Arc::new(RejectingApplier),
+            secrets.clone(),
+            account_applier.clone(),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_samba_account",
+                serde_json::json!({"username":"family","password_secret_key":"family-password"}),
+            )
+            .await
+            .unwrap();
+        let persisted = state
+            .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+            .unwrap()
+            .unwrap();
+        assert!(persisted.contains("family-password"));
+        assert!(!persisted.contains("correct horse"));
+        assert!(
+            plugin
+                .invoke(
+                    "provision_samba_account",
+                    serde_json::json!({"username":"family"}),
+                )
+                .await
+                .is_err()
+        );
+
+        secrets
+            .put(
+                "shares.samba",
+                "family-password",
+                b"correct horse battery staple",
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "provision_samba_account",
+                serde_json::json!({"username":"family"}),
+            )
+            .await
+            .unwrap();
+        let applied = account_applier.0.lock().unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].username, "family");
+        assert_eq!(applied[0].password, "correct horse battery staple");
     }
 
     #[test]

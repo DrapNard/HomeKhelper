@@ -15,6 +15,7 @@ set -euo pipefail
 jar="\$(mktemp)"
 csrf=''
 smb_user='hkh-e2e'
+smb_secret_key='hkh-e2e-password'
 smb_id='integration-smb-e2e'
 nfs_id='integration-nfs-e2e'
 shares='/srv/homekhelper/shares'
@@ -87,7 +88,11 @@ useradd --system --groups homekhelper --home-dir /nonexistent --shell /usr/sbin/
 install --directory --owner "\$smb_user" --group "\$smb_user" --mode 0700 "\$shares/\$smb_id"
 install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$nfs_id"
 smb_password=\$(openssl rand -base64 24 | tr -d '\n' | tr '/+' 'AZ')
-printf '%s\n%s\n' "\$smb_password" "\$smb_password" | smbpasswd -s -a "\$smb_user" >/dev/null
+# The password is written as the daemon account into SecretStore, then resolved only transiently
+# by the share plugin. This test must not provision Samba directly with smbpasswd.
+printf '%s' "\$smb_password" | runuser -u homekhelper -- /usr/bin/homectl secret put shares.samba "\$smb_secret_key" --state-path /var/lib/homekhelper/homekhelper.db >/dev/null
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"password_secret_key\":\"\$smb_secret_key\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert_samba_account
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/provision_samba_account
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\",\"name\":\"Integration SMB E2E\",\"path\":\"\$smb_id\",\"protocol\":\"smb\",\"read_only\":false,\"allowed_clients\":[\"127.0.0.1\"],\"allowed_users\":[\"\$smb_user\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
 testparm --suppress-prompt >/dev/null
 printf '%s\n' 'SMB configuration passed.'

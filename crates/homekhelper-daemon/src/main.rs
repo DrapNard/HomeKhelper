@@ -785,10 +785,20 @@ async fn main() -> Result<()> {
             .await?;
     }
     let shares: Arc<SharesPlugin> = match config.privileged_socket.as_ref() {
-        Some(socket) => Arc::new(SharesPlugin::with_applier(
-            config.managed_share_root.clone(),
-            Arc::new(UnixSocketShareApplier::new(socket)),
-        )),
+        Some(socket) => {
+            let transport = Arc::new(UnixSocketShareApplier::new(socket));
+            let secrets_root = config
+                .state_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("secrets");
+            Arc::new(SharesPlugin::with_share_and_samba_appliers(
+                config.managed_share_root.clone(),
+                transport.clone(),
+                Arc::from(platform_default(secrets_root)),
+                transport,
+            ))
+        }
         None => Arc::new(SharesPlugin::new(config.managed_share_root.clone())),
     };
     core.plugins.register(shares).await?;

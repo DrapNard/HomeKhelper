@@ -3,9 +3,9 @@ use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, ContainerVolume,
     ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
-    OpenVpnClientApply, OpenVpnServerApply, PrivilegedResponse, ShareDefinition, ShareProvider,
-    StorageFilesystemFormat, StorageFormatCommand, SystemActions, WireGuardInterfaceApply,
-    handle_request, plan, request_from_reader,
+    OpenVpnClientApply, OpenVpnServerApply, PrivilegedResponse, SambaAccountApply, ShareDefinition,
+    ShareProvider, StorageFilesystemFormat, StorageFormatCommand, SystemActions,
+    WireGuardInterfaceApply, handle_request, plan, request_from_reader,
 };
 use std::{
     collections::BTreeSet,
@@ -680,6 +680,55 @@ impl SystemActions for LinuxActions {
             bail!("Samba reload failed")
         }
         Ok(())
+    }
+
+    fn apply_samba_accounts(&self, accounts: &[SambaAccountApply]) -> Result<()> {
+        for account in accounts {
+            // `smbpasswd -a` requires a pre-existing Unix account. Check it explicitly so this
+            // narrow API cannot become an unexpected host-account provisioning mechanism.
+            let exists = system_command("/usr/bin/getent")
+                .args(["passwd", &account.username])
+                .status()
+                .context("check local Samba account identity")?;
+            if !exists.success() {
+                bail!("local account {} does not exist", account.username)
+            }
+
+            let mut child = system_command("/usr/bin/smbpasswd")
+                .args(["-a", "-s", &account.username])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("start Samba account provisioning")?;
+            let mut stdin = child.stdin.take().context("open Samba password input")?;
+            // smbpasswd reads the password twice. It is never passed through argv, a file, or a
+            // log, and the child is waited on before this transient buffer is dropped.
+            stdin
+                .write_all(account.password.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n"))
+                .and_then(|()| stdin.write_all(account.password.as_bytes()))
+                .and_then(|()| stdin.write_all(b"\n"))
+                .context("write Samba password input")?;
+            drop(stdin);
+            let status = child
+                .wait()
+                .context("wait for Samba account provisioning")?;
+            if !status.success() {
+                bail!("Samba account provisioning failed")
+            }
+        }
+        Ok(())
+    }
+
+    fn samba_account_exists(&self, username: &str) -> Result<bool> {
+        let status = system_command("/usr/bin/pdbedit")
+            .args(["-L", "-u", username])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("inspect Samba account")?;
+        Ok(status.success())
     }
 
     fn reload_nfs(&self) -> Result<()> {

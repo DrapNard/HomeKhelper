@@ -168,6 +168,25 @@ pub struct ShareDefinition {
     pub allowed_users: Vec<String>,
 }
 
+/// Transient password material for one existing local Samba identity. The password is resolved
+/// from SecretStore by the daemon immediately before this request and is never persisted by the
+/// helper or represented in a share definition.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SambaAccountApply {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for SambaAccountApply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SambaAccountApply")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// One fully validated reverse-proxy site. The helper renders this narrow representation itself;
 /// callers never provide Caddyfile text, command arguments, certificate paths, or shell input.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -331,6 +350,11 @@ impl std::fmt::Debug for OpenVpnClientApply {
 pub enum PrivilegedRequest {
     ApplyShares {
         shares: Vec<ShareDefinition>,
+    },
+    /// Set a Samba password for an existing local account. The helper accepts no account
+    /// creation flags or arbitrary command line, and consumes the password only through stdin.
+    ApplySambaAccounts {
+        accounts: Vec<SambaAccountApply>,
     },
     /// Atomically render, validate, and reload the helper-owned Caddy include. Caddy must be
     /// explicitly configured by its administrator to import that include.
@@ -536,6 +560,16 @@ pub struct ContainerCommand<'a> {
 pub trait SystemActions {
     fn validate_samba(&self, configuration: &Path) -> Result<()>;
     fn reload_samba(&self) -> Result<()>;
+    /// Provision a Samba password for an existing local identity. Implementations must not put
+    /// the password in argv, a generated configuration file, or a log.
+    fn apply_samba_accounts(&self, _: &[SambaAccountApply]) -> Result<()> {
+        bail!("Samba account provisioning is unavailable")
+    }
+    /// Check that an SMB identity exists in Samba's passdb. A default error is safer than
+    /// silently accepting an account restriction when a platform cannot verify it.
+    fn samba_account_exists(&self, _: &str) -> Result<bool> {
+        bail!("Samba account verification is unavailable")
+    }
     fn reload_nfs(&self) -> Result<()>;
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
     fn validate_caddy(&self, configuration: &Path) -> Result<()>;
@@ -593,6 +627,19 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::ApplySambaAccounts { accounts } => {
+            match validate_samba_accounts(accounts) {
+                Ok(()) => match actions.apply_samba_accounts(accounts) {
+                    Ok(()) => PrivilegedResponse::Applied,
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::ApplyCaddy { publications } => {
             match apply_caddy(publications, paths, actions) {
                 Ok(()) => PrivilegedResponse::Applied,
@@ -1108,6 +1155,27 @@ pub fn plan(request: &PrivilegedRequest, paths: &HelperPaths) -> Result<ApplyPla
     })
 }
 
+fn validate_samba_accounts(accounts: &[SambaAccountApply]) -> Result<()> {
+    if accounts.is_empty() || accounts.len() > 64 {
+        bail!("Samba account request must contain between one and 64 accounts")
+    }
+    let mut users = BTreeSet::new();
+    for account in accounts {
+        if !samba_username(&account.username) || !users.insert(&account.username) {
+            bail!("Samba account username is invalid or duplicated")
+        }
+        // Samba accepts passwords through stdin. Bound them here before an implementation can
+        // allocate or forward an unbounded secret supplied by a compromised daemon.
+        if account.password.is_empty()
+            || account.password.len() > 1024
+            || account.password.contains(['\0', '\n', '\r'])
+        {
+            bail!("Samba account password is invalid")
+        }
+    }
+    Ok(())
+}
+
 /// A stale generated include is not evidence that Samba itself was configured to use it. This
 /// lets an unrelated provider recover cleanly if an interrupted apply left an empty include
 /// behind, while retaining final-SMB-share reconciliation after Samba was actually activated.
@@ -1133,6 +1201,21 @@ pub fn apply(
     paths: &HelperPaths,
     actions: &dyn SystemActions,
 ) -> Result<()> {
+    if let PrivilegedRequest::ApplyShares { shares } = request {
+        // `valid users` is only meaningful when it names an account in Samba's passdb. Verify
+        // it in the root helper immediately before publishing the configuration, so stale or
+        // fabricated names cannot make a share appear protected while Samba falls back to a
+        // different authentication path.
+        for username in shares
+            .iter()
+            .filter(|share| matches!(share.provider, ShareProvider::Smb))
+            .flat_map(|share| &share.allowed_users)
+        {
+            if !actions.samba_account_exists(username)? {
+                bail!("Samba account {username} does not exist")
+            }
+        }
+    }
     let plan = plan(request, paths)?;
     let mut changed_files = Vec::new();
     for file in &plan.files {
@@ -1480,19 +1563,22 @@ fn render_unbound(
 
     let mut output = String::from("# Managed by HomeKhelper. Do not edit.\nserver:\n");
     for record in records {
+        // The owner name is an FQDN, but record data is type-specific. Appending a dot to the
+        // complete presentation would turn an IPv4 address into `192.0.2.56.`, which Unbound
+        // correctly rejects. CNAME targets are DNS names and therefore need their own FQDN dot.
         let value = match record.record_type {
-            UnboundRecordType::A => format!("{} IN A {}", record.name, record.value),
-            UnboundRecordType::Aaaa => format!("{} IN AAAA {}", record.name, record.value),
+            UnboundRecordType::A => format!("{}. IN A {}", record.name, record.value),
+            UnboundRecordType::Aaaa => format!("{}. IN AAAA {}", record.name, record.value),
             UnboundRecordType::Cname => {
-                format!("{} IN CNAME {}", record.name, record.value)
+                format!("{}. IN CNAME {}.", record.name, record.value)
             }
             UnboundRecordType::Txt => format!(
-                "{} IN TXT \"{}\"",
+                "{}. IN TXT \"{}\"",
                 record.name,
                 record.value.replace('\\', "\\\\").replace('\"', "\\\"")
             ),
         };
-        output.push_str(&format!("  local-data: \"{}.\"\n", value));
+        output.push_str(&format!("  local-data: \"{value}\"\n"));
     }
     for rule in rules.into_iter().filter(|rule| !rule.allow) {
         output.push_str(&format!(
@@ -2679,6 +2765,27 @@ mod tests {
         let mut invalid = wireguard_interface();
         invalid.peers[0].allowed_ips = vec!["0.0.0.0/0".into()];
         assert!(validate_wireguard_apply(&[invalid]).is_err());
+    }
+
+    #[test]
+    fn samba_account_protocol_redacts_and_rejects_unsafe_password_transport() {
+        let account = SambaAccountApply {
+            username: "family".into(),
+            password: "correct horse battery staple".into(),
+        };
+        validate_samba_accounts(std::slice::from_ref(&account)).unwrap();
+        let debug = format!("{account:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("correct horse battery staple"));
+
+        let mut invalid = account;
+        invalid.username = "family\ninclude".into();
+        assert!(validate_samba_accounts(&[invalid]).is_err());
+        let invalid = SambaAccountApply {
+            username: "family".into(),
+            password: "line\nbreak".into(),
+        };
+        assert!(validate_samba_accounts(&[invalid]).is_err());
     }
 
     #[test]
