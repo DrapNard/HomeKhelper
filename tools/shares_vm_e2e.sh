@@ -94,6 +94,11 @@ smb_password=\$(openssl rand -base64 24 | tr -d '\n' | tr '/+' 'AZ')
 # by the share plugin. This test must not provision Samba directly with smbpasswd.
 printf '%s' "\$smb_password" | runuser -u homekhelper -- /usr/bin/homectl secret put shares.samba "\$smb_secret_key" --state-path /var/lib/homekhelper/homekhelper.db >/dev/null
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"password_secret_key\":\"\$smb_secret_key\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert_samba_account
+missing_samba_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"missing-samba-e2e\",\"password_secret_key\":\"\$smb_secret_key\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert_samba_account)
+test "\$missing_samba_status" = 200
+missing_samba_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"username":"missing-samba-e2e"}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/provision_samba_account)
+test "\$missing_samba_status" = 400
+! pdbedit -L -u missing-samba-e2e >/dev/null 2>&1
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/provision_samba_account
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\",\"name\":\"Integration SMB E2E\",\"path\":\"\$smb_id\",\"protocol\":\"smb\",\"read_only\":false,\"allowed_clients\":[\"127.0.0.1\"],\"allowed_users\":[\"\$smb_user\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
 testparm --suppress-prompt >/dev/null
