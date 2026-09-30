@@ -477,6 +477,43 @@ def main() -> None:
                             .some(card => card.textContent.includes('Browser UI container stack'));
                           if (stackCreated) break;
                         }}
+                        // Exercise the graphical lifecycle controls, rather than only creating a
+                        // stack through the API.  The state check is performed through the same
+                        // capability-gated runtime query a normal administrator would use.
+                        const stackCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                          .find(card => card.textContent.includes('Browser UI container stack'));
+                        const runtimeState = async () => {{
+                          const listed = await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                          }});
+                          if (!listed.ok) return null;
+                          const output = String((await listed.json()).output || '');
+                          return output.split('\n').filter(Boolean).some(line => {{
+                            try {{
+                              const record = JSON.parse(line);
+                              const names = String(record.Names || record.names || '');
+                              return names.includes(appId) && String(record.State || record.state || '').toLowerCase() === 'running';
+                            }} catch {{
+                              return false;
+                            }}
+                          }});
+                        }};
+                        const runStackControl = async (label, expectedRunning) => {{
+                          const control = stackCard && [...stackCard.querySelectorAll('button')]
+                            .find(button => button.textContent.trim() === label);
+                          if (!control || control.disabled) throw new Error(`Stack ${{label}} control did not render`);
+                          control.click();
+                          for (let attempt = 0; attempt < 30 && control.disabled; attempt += 1) await delay(250);
+                          if (control.disabled) throw new Error(`Stack ${{label}} control did not finish`);
+                          for (let attempt = 0; attempt < 20; attempt += 1) {{
+                            if ((await runtimeState()) === expectedRunning) return true;
+                            await delay(250);
+                          }}
+                          return false;
+                        }};
+                        const stoppedViaUi = stackCreated && await runStackControl('Stop', false);
+                        const startedViaUi = stoppedViaUi && await runStackControl('Start', true);
+                        const restartedViaUi = startedViaUi && await runStackControl('Restart', true);
                         const cleanup = [];
                         cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove_stack', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: 'browser-ui-container-stack-e2e'}})}})).status);
                         cleanup.push((await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove`, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
@@ -514,13 +551,16 @@ def main() -> None:
                         const exposureRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{
                           method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: exposureId}})
                         }});
-                        return JSON.stringify({{deployed, stackCreated, cleanup, exposureBlocked, exposureRemoved: exposureRemoved.status}});
+                        return JSON.stringify({{deployed, stackCreated, stoppedViaUi, startedViaUi, restartedViaUi, cleanup, exposureBlocked, exposureRemoved: exposureRemoved.status}});
                     }})()""",
                 )
             )
             expected_container_flow = {
                 "deployed": True,
                 "stackCreated": True,
+                "stoppedViaUi": True,
+                "startedViaUi": True,
+                "restartedViaUi": True,
                 "cleanup": [200, 200, 200, 200, 200],
                 "exposureBlocked": True,
                 "exposureRemoved": 200,
