@@ -627,6 +627,35 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn retention_fails_closed_before_deleting_when_a_version_is_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("homekhelper-backup-retention-unsafe-{nonce}"));
+        let external = root.join("external");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(
+            external.join("must-not-delete"),
+            b"outside managed destination",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("00000000000000000001")).unwrap();
+        fs::create_dir_all(root.join("00000000000000000002")).unwrap();
+        symlink(&external, root.join("00000000000000000003")).unwrap();
+
+        assert!(apply_retention(&root, 1).is_err());
+        assert!(root.join("00000000000000000001").exists());
+        assert!(root.join("00000000000000000002").exists());
+        assert!(external.join("must-not-delete").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn restore_publishes_a_version_only_to_a_new_managed_directory() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
