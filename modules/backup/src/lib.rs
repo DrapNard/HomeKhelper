@@ -32,6 +32,13 @@ pub struct BackupJob {
     pub keep_versions: Option<u32>,
 }
 
+/// Metadata for one completed local version. The path is deliberately not exposed: callers use
+/// the opaque version id and the provider keeps filesystem resolution inside managed roots.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BackupVersion {
+    pub version: String,
+}
+
 pub struct BackupPlugin {
     source_root: PathBuf,
     backup_root: PathBuf,
@@ -153,6 +160,63 @@ fn destination_root(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(destination)
 }
 
+fn backup_version_directory(backup_root: &Path, job: &BackupJob, version: &str) -> Result<PathBuf> {
+    if !is_backup_version_name(version) {
+        bail!("backup version id is invalid")
+    }
+    let destination = destination_root(backup_root, &job.destination)?;
+    let version_path = destination.join(version);
+    let metadata = fs::symlink_metadata(&version_path).context("inspect backup version")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("backup version is not a regular directory")
+    }
+    let canonical = fs::canonicalize(&version_path).context("resolve backup version")?;
+    let destination = fs::canonicalize(&destination).context("resolve backup destination")?;
+    if canonical.parent() != Some(destination.as_path()) {
+        bail!("backup version escapes its managed destination")
+    }
+    Ok(canonical)
+}
+
+fn list_versions(backup_root: &Path, job: &BackupJob) -> Result<Vec<BackupVersion>> {
+    let destination = destination_root(backup_root, &job.destination)?;
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(destination)? {
+        let entry = entry?;
+        let version = entry.file_name().to_string_lossy().into_owned();
+        if !is_backup_version_name(&version) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("backup version path is not a regular directory")
+        }
+        versions.push(BackupVersion { version });
+    }
+    versions.sort_by(|left, right| right.version.cmp(&left.version));
+    Ok(versions)
+}
+
+/// Resolve a restore target below the managed source root. Restores never replace an existing
+/// directory: callers must choose a new directory and can review it before any manual merge.
+fn restore_target(source_root: &Path, relative: &str) -> Result<PathBuf> {
+    validate_relative_path(relative, "restore destination")?;
+    let root = fs::canonicalize(source_root).context("resolve managed source root")?;
+    let target = root.join(relative);
+    if target.exists() {
+        bail!("restore destination already exists; restore never overwrites source data")
+    }
+    let parent = target
+        .parent()
+        .context("restore destination has no parent")?;
+    let canonical_parent =
+        fs::canonicalize(parent).context("resolve restore destination parent")?;
+    if !canonical_parent.starts_with(&root) {
+        bail!("restore destination escapes its managed source root")
+    }
+    Ok(target)
+}
+
 fn copy_tree(source: &Path, destination: &Path) -> Result<u64> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -230,7 +294,7 @@ fn run_local_backup(
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before Unix epoch")?
-        .as_secs();
+        .as_nanos();
     let version = format!("{timestamp:020}");
     let staging = destination.join(format!(".{version}.staging"));
     let final_destination = destination.join(&version);
@@ -248,6 +312,49 @@ fn run_local_backup(
         "version": version,
         "files": files,
         "removed_versions": removed_versions,
+    }))
+}
+
+fn restore_local_backup(
+    source_root: PathBuf,
+    backup_root: PathBuf,
+    job: BackupJob,
+    version: &str,
+    destination: &str,
+) -> Result<serde_json::Value> {
+    let backup = backup_version_directory(&backup_root, &job, version)?;
+    let target = restore_target(&source_root, destination)?;
+    let parent = target
+        .parent()
+        .context("restore destination has no parent")?;
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("restore destination must have a valid filename")?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before Unix epoch")?
+        .as_nanos();
+    let staging = parent.join(format!(".{name}.homekhelper-restore-{nonce}.staging"));
+    if staging.exists() {
+        bail!("restore staging collision")
+    }
+    let files = match copy_tree(&backup, &staging) {
+        Ok(files) => files,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error).context("stage backup restore");
+        }
+    };
+    if let Err(error) = fs::rename(&staging, &target) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error).context("atomically publish restored backup");
+    }
+    Ok(serde_json::json!({
+        "job_id": job.id,
+        "version": version,
+        "destination": destination,
+        "files": files,
     }))
 }
 
@@ -318,13 +425,29 @@ impl Plugin for BackupPlugin {
                 capability: "backup.run".into(),
                 input_example: serde_json::json!({"id":"documents"}),
             },
+            PluginOperation {
+                id: "list_versions".into(),
+                title: "List backup versions".into(),
+                description: "List completed versions for a local backup job.".into(),
+                kind: OperationKind::Query,
+                capability: "backup.view".into(),
+                input_example: serde_json::json!({"id":"documents"}),
+            },
+            PluginOperation {
+                id: "restore".into(),
+                title: "Restore backup into a new directory".into(),
+                description: "Restore one completed version into a new managed directory. Existing source data is never overwritten.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({"id":"documents","version":"00000000000000000001","destination":"restored/documents"}),
+            },
         ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:backup.core".into()),
-            "upsert" | "remove" | "run" => {
+            "upsert" | "remove" | "run" | "list_versions" | "restore" => {
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -373,6 +496,43 @@ impl Plugin for BackupPlugin {
                 })
                 .await
                 .map_err(|_| anyhow!("backup worker terminated unexpectedly"))?
+            }
+            "list_versions" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("backup job id is required")?;
+                let job = self.job(id)?;
+                Ok(serde_json::to_value(list_versions(
+                    &self.backup_root,
+                    &job,
+                )?)?)
+            }
+            "restore" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("backup job id is required")?;
+                let version = input
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .context("backup version is required")?
+                    .to_owned();
+                let destination = input
+                    .get("destination")
+                    .and_then(serde_json::Value::as_str)
+                    .context("restore destination is required")?
+                    .to_owned();
+                let job = self.job(id)?;
+                tokio::task::spawn_blocking({
+                    let source_root = self.source_root.clone();
+                    let backup_root = self.backup_root.clone();
+                    move || {
+                        restore_local_backup(source_root, backup_root, job, &version, &destination)
+                    }
+                })
+                .await
+                .map_err(|_| anyhow!("backup restore worker terminated unexpectedly"))?
             }
             _ => bail!("unknown operation {operation}"),
         }
@@ -464,5 +624,82 @@ mod tests {
         assert!(root.join("00000000000000000003").exists());
         assert!(root.join("manual-not-a-version").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_publishes_a_version_only_to_a_new_managed_directory() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-backup-restore-{nonce}"));
+        let source_root = root.join("source");
+        let backup_root = root.join("backups");
+        fs::create_dir_all(source_root.join("documents")).unwrap();
+        fs::write(source_root.join("documents/note.txt"), b"before restore").unwrap();
+        let created = run_local_backup(source_root.clone(), backup_root.clone(), job()).unwrap();
+        let version = created["version"].as_str().unwrap();
+        fs::write(source_root.join("documents/note.txt"), b"changed source").unwrap();
+
+        let restored = restore_local_backup(
+            source_root.clone(),
+            backup_root,
+            job(),
+            version,
+            "restored-documents",
+        )
+        .unwrap();
+        assert_eq!(restored["files"], 1);
+        assert_eq!(
+            fs::read(source_root.join("restored-documents/note.txt")).unwrap(),
+            b"before restore"
+        );
+        assert_eq!(
+            fs::read(source_root.join("documents/note.txt")).unwrap(),
+            b"changed source"
+        );
+        assert!(
+            restore_local_backup(
+                source_root,
+                root.join("backups"),
+                job(),
+                version,
+                "restored-documents",
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_and_versions_reject_symlinked_or_unmanaged_backup_data() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("homekhelper-backup-unsafe-{nonce}"));
+            let source_root = root.join("source");
+            let backup_root = root.join("backups");
+            fs::create_dir_all(&source_root).unwrap();
+            let destination = backup_root.join("documents");
+            fs::create_dir_all(&destination).unwrap();
+            symlink("/tmp", destination.join("00000000000000000001")).unwrap();
+            assert!(list_versions(&backup_root, &job()).is_err());
+            assert!(
+                restore_local_backup(
+                    source_root,
+                    backup_root,
+                    job(),
+                    "00000000000000000001",
+                    "restored",
+                )
+                .is_err()
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }
