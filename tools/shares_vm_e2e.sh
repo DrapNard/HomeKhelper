@@ -64,6 +64,8 @@ if ! grep --fixed-strings --quiet "\$samba_include" "\$samba_main"; then
   printf '\n%s\n%s\n' "\$samba_marker" "\$samba_include" >> "\$samba_main"
   samba_include_added=true
 fi
+bootstrap_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --header 'content-type: application/json' --data '{"username":"integration-admin","display_name":"Integration Administrator","password":"${HOMEKHELPER_VM_ADMIN_PASSWORD}"}' http://127.0.0.1:9080/api/v1/auth/bootstrap)
+test "\$bootstrap_status" = 201 || test "\$bootstrap_status" = 409
 login=\$(curl -q --fail --silent --show-error --cookie-jar "\$jar" --header 'content-type: application/json' --data '{"username":"integration-admin","password":"${HOMEKHELPER_VM_ADMIN_PASSWORD}"}' http://127.0.0.1:9080/api/v1/auth/login)
 csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "\$csrf"
