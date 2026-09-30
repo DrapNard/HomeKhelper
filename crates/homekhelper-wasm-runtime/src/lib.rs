@@ -5,6 +5,19 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
+/// Version of the deliberately small guest-to-host contract for tier-2 plugins.
+///
+/// This is separate from the generic plugin API version and the generation format. A guest can
+/// use `homekhelper.host_api_version() -> i32` to decide whether an optional host feature is
+/// available without probing for filesystem, network, process, or secret interfaces.
+pub const WASM_GUEST_API_V1: i32 = 1;
+/// Import module reserved for the stable, capability-limited WASM guest API.
+pub const WASM_GUEST_IMPORT_MODULE: &str = "homekhelper";
+/// Import exposed by the guest API to identify the host contract revision.
+pub const WASM_GUEST_HOST_API_VERSION_IMPORT: &str = "host_api_version";
+/// Import exposed by the guest API to test an explicitly granted capability.
+pub const WASM_GUEST_CAPABILITY_GRANTED_IMPORT: &str = "capability_granted";
+
 /// Capability identifiers exposed to a WASM guest. These are grants, not ambient access: a
 /// guest must still use a future, separately authorized host operation for any privileged work.
 /// Unknown numeric identifiers are denied.
@@ -27,6 +40,11 @@ impl WasmCapabilities {
         Self {
             grants: grants.into_iter().collect(),
         }
+    }
+
+    /// Returns whether a particular capability was granted to this invocation.
+    pub fn contains(&self, capability: WasmCapability) -> bool {
+        self.grants.contains(&capability)
     }
 
     fn contains_code(&self, code: i32) -> bool {
@@ -99,8 +117,15 @@ impl WasmPlugin {
         if name.is_empty() || name.len() > 128 || version.is_empty() || version.len() > 64 {
             bail!("WASM plugin name or version is invalid")
         }
+        homekhelper_plugin_api::validate_plugin_package_version(&version)
+            .context("validate WASM plugin package version")?;
         let export = export.into();
-        if export.is_empty() || export.len() > 128 {
+        if export.is_empty()
+            || export.len() > 128
+            || !export
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
             bail!("WASM plugin export is invalid")
         }
         let module = module.into();
@@ -171,9 +196,11 @@ impl WasmRuntime {
         self.invoke_with_capabilities(bytes, export, &WasmCapabilities::default())
     }
 
-    /// Invoke a guest with only the provided capability grants. The sole built-in host import is
-    /// `homekhelper.capability_granted(i32) -> i32`, which lets a guest adapt its declarative UI
-    /// or operation flow without discovering any host resource.
+    /// Invoke a guest with only the provided capability grants. The stable guest API consists of
+    /// `homekhelper.host_api_version() -> i32` and
+    /// `homekhelper.capability_granted(i32) -> i32`. It lets a guest negotiate this tiny ABI and
+    /// adapt its declarative flow without discovering any host resource. There is deliberately
+    /// no WASI, raw filesystem, network, subprocess, clock, random, or secret import.
     pub fn invoke_with_capabilities(
         &self,
         bytes: &[u8],
@@ -208,8 +235,15 @@ impl WasmRuntime {
         let mut linker = Linker::new(&engine);
         linker
             .func_wrap(
-                "homekhelper",
-                "capability_granted",
+                WASM_GUEST_IMPORT_MODULE,
+                WASM_GUEST_HOST_API_VERSION_IMPORT,
+                || -> i32 { WASM_GUEST_API_V1 },
+            )
+            .context("define WASM guest API version import")?;
+        linker
+            .func_wrap(
+                WASM_GUEST_IMPORT_MODULE,
+                WASM_GUEST_CAPABILITY_GRANTED_IMPORT,
                 |caller: wasmi::Caller<'_, HostState>, capability: i32| -> i32 {
                     i32::from(caller.data().capabilities.contains_code(capability))
                 },
@@ -253,6 +287,39 @@ mod tests {
             "(module (import \"wasi_snapshot_preview1\" \"fd_write\" (func)) (func (export \"run\")))",
         );
         assert!(runtime.invoke(&module, "run").is_err());
+    }
+
+    #[test]
+    fn guest_can_negotiate_the_versioned_host_contract() {
+        let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
+        let module = wasm(
+            "(module
+                (import \"homekhelper\" \"host_api_version\" (func $version (result i32)))
+                (func (export \"run\")
+                    call $version
+                    i32.const 1
+                    i32.ne
+                    if (loop br 0 end)))",
+        );
+        runtime.invoke(&module, "run").unwrap();
+    }
+
+    #[test]
+    fn guest_cannot_change_the_signature_or_expand_the_host_contract() {
+        let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
+        let wrong_signature = wasm(
+            "(module
+                (import \"homekhelper\" \"host_api_version\" (func (param i32) (result i32)))
+                (func (export \"run\")))",
+        );
+        assert!(runtime.invoke(&wrong_signature, "run").is_err());
+
+        let undeclared_import = wasm(
+            "(module
+                (import \"homekhelper\" \"read_file\" (func))
+                (func (export \"run\")))",
+        );
+        assert!(runtime.invoke(&undeclared_import, "run").is_err());
     }
 
     #[test]
@@ -404,6 +471,30 @@ mod tests {
                 "v".repeat(65),
                 module,
                 "run",
+                WasmCapabilities::default(),
+                WasmLimits::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            WasmPlugin::new(
+                "example.wasm",
+                "Example",
+                "not-semver",
+                wasm("(module (func (export \"run\")))"),
+                "run",
+                WasmCapabilities::default(),
+                WasmLimits::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            WasmPlugin::new(
+                "example.wasm",
+                "Example",
+                "1.0.0",
+                wasm("(module (func (export \"run\")))"),
+                "run/path",
                 WasmCapabilities::default(),
                 WasmLimits::default(),
             )
