@@ -132,6 +132,11 @@ enum AppCommand {
         #[command(subcommand)]
         command: ComposeCommand,
     },
+    /// Import a reviewed, versioned application catalog bundle.
+    Catalog {
+        #[command(subcommand)]
+        command: CatalogCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -145,6 +150,12 @@ enum ComposeCommand {
         prefix: String,
         file: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum CatalogCommand {
+    /// Atomically import a local JSON bundle. Existing catalog entries are never overwritten.
+    Import { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -991,6 +1002,32 @@ async fn main() -> Result<()> {
                     "prefix": prefix,
                     "document": document,
                 }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Command::App {
+            command:
+                AppCommand::Catalog {
+                    command: CatalogCommand::Import { file },
+                },
+        } => {
+            let bytes = std::fs::read(&file)
+                .with_context(|| format!("read catalog bundle {}", file.display()))?;
+            if bytes.len() > 1024 * 1024 {
+                anyhow::bail!("catalog bundle must contain at most 1 MiB")
+            }
+            let bundle: serde_json::Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse catalog bundle {}", file.display()))?;
+            let value: serde_json::Value = client
+                .post(format!(
+                    "{}/api/v1/plugins/apps.core/operations/import_catalog",
+                    cli.server
+                ))
+                .json(&bundle)
                 .send()
                 .await?
                 .error_for_status()?
