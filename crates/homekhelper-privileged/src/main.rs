@@ -513,7 +513,7 @@ fn openvpn_server_config(server: &OpenVpnServerApply, directory: &Path) -> Resul
     };
     let prefix = directory.join(&server.id);
     Ok(format!(
-        "proto udp\nlocal {}\nport {}\ndev tun\ntopology subnet\nserver {} {}\ndh none\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
+        "proto udp\nlocal {}\nport {}\ndev tun\ntopology subnet\nserver {} {}\ndh none\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\n",
         server.bind_address,
         server.port,
         network.network(),
@@ -565,13 +565,7 @@ fn apply_openvpn_runtime(
             fs::rename(&live, &backup).context("backup active OpenVPN runtime")?;
         }
         fs::rename(&staged, &live).context("activate OpenVPN runtime")?;
-        let status = system_command("/usr/bin/systemctl")
-            .args(["restart", unit])
-            .status()
-            .context("restart OpenVPN service")?;
-        if !status.success() {
-            bail!("OpenVPN service restart failed")
-        }
+        restart_openvpn_service(unit)?;
         if backup.exists() {
             fs::remove_dir_all(&backup).context("remove OpenVPN runtime backup")?;
         }
@@ -600,6 +594,29 @@ fn apply_openvpn_runtime(
     Ok(())
 }
 
+/// `systemctl restart` succeeds once a `Type=simple` process has been spawned, even when
+/// OpenVPN exits moments later after parsing a bad credential. Wait briefly, then query the unit
+/// state so a malformed replacement triggers the runtime-directory rollback instead of replacing
+/// an otherwise healthy VPN with a failed service.
+fn restart_openvpn_service(unit: &str) -> Result<()> {
+    let status = system_command("/usr/bin/systemctl")
+        .args(["restart", unit])
+        .status()
+        .context("restart OpenVPN service")?;
+    if !status.success() {
+        bail!("OpenVPN service restart failed")
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let status = system_command("/usr/bin/systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .context("check OpenVPN service health")?;
+    if !status.success() {
+        bail!("OpenVPN service did not remain active after restart")
+    }
+    Ok(())
+}
+
 fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<()> {
     apply_openvpn_runtime(
         &server.id,
@@ -615,7 +632,7 @@ fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<(
 fn openvpn_client_config(client: &OpenVpnClientApply, directory: &Path) -> String {
     let prefix = directory.join(&client.id);
     format!(
-        "client\nnobind\nproto udp\nremote {} {}\ndev tun\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\nuser nobody\ngroup nogroup\n",
+        "client\nnobind\nproto udp\nremote {} {}\ndev tun\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\n",
         client.remote_host,
         client.remote_port,
         prefix.join("ca.crt").display(),

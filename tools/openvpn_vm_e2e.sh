@@ -92,7 +92,9 @@ for attempt in 1 2 3 4 5; do
   [ "$attempt" != 5 ] || { echo 'OpenVPN did not bind its loopback UDP port' >&2; exit 1; }
   sleep 1
 done
-test "$(stat --format '%a %U %G' "$runtime/server.key")" = '600 root root'
+# The helper-owned runtime parent is deliberately group-owned by `homekhelper` so the daemon can
+# reach its management socket, but 0600 keeps credential contents readable only by root.
+test "$(stat --format '%a %U' "$runtime/server.key")" = '600 root'
 test ! -e /etc/openvpn/${id}.conf
 
 # A malformed replacement must fail crypto validation before it replaces the active runtime or

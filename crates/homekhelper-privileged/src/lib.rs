@@ -2527,6 +2527,33 @@ mod tests {
     }
 
     #[test]
+    fn unbound_rendering_uses_fqdn_owner_without_corrupting_ip_data() {
+        let rendered = render_unbound(
+            &[
+                UnboundRecord {
+                    name: "home.example.test".into(),
+                    record_type: UnboundRecordType::A,
+                    value: "192.0.2.56".into(),
+                },
+                UnboundRecord {
+                    name: "alias.example.test".into(),
+                    record_type: UnboundRecordType::Cname,
+                    value: "home.example.test".into(),
+                },
+            ],
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        assert!(rendered.contains("local-data: \"home.example.test. IN A 192.0.2.56\""));
+        assert!(
+            rendered.contains("local-data: \"alias.example.test. IN CNAME home.example.test.\"")
+        );
+        assert!(!rendered.contains("192.0.2.56."));
+    }
+
+    #[test]
     fn dnsmasq_apply_rolls_back_after_reload_failure() {
         let paths = paths("dnsmasq-rollback");
         fs::create_dir_all(paths.dnsmasq_include.parent().unwrap()).unwrap();

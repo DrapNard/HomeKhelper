@@ -185,6 +185,14 @@ def main() -> None:
                 devtools,
                 """(async () => {
                     const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    const waitFor = async (predicate, description, timeout = 5000) => {
+                      const deadline = Date.now() + timeout;
+                      while (Date.now() < deadline) {
+                        if (predicate()) return;
+                        await delay(50);
+                      }
+                      throw new Error(`${description} did not render in time`);
+                    };
                     const theme = document.querySelector('[data-action="theme"]');
                     const previousTheme = document.documentElement.dataset.theme;
                     theme.click();
@@ -219,14 +227,22 @@ def main() -> None:
                     groupForm.elements.name.value = 'browser-e2e-group';
                     groupForm.elements.display_name.value = 'Browser E2E Group';
                     groupForm.requestSubmit();
-                    await delay(350);
+                    await waitFor(
+                      () => [...document.querySelectorAll('#server-groups .setting-row')]
+                        .some(row => row.textContent.includes('browser-e2e-group')),
+                      'Created group',
+                    );
                     button(document.querySelector('#server-users'), '+ Create user').click();
                     const userForm = document.querySelector('#create-user-form');
                     userForm.elements.username.value = 'browser-e2e-user';
                     userForm.elements.display_name.value = 'Browser E2E User';
                     userForm.elements.password.value = 'browser e2e secure password';
                     userForm.requestSubmit();
-                    await delay(350);
+                    await waitFor(
+                      () => [...document.querySelectorAll('#server-users .setting-row')]
+                        .some(row => row.textContent.includes('browser-e2e-user')),
+                      'Created user',
+                    );
                     const resetPassword = [...document.querySelectorAll('#server-users .setting-row')]
                       .find(row => row.textContent.includes('browser-e2e-user'))
                       ?.querySelectorAll('button');

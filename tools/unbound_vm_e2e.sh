@@ -41,7 +41,7 @@ trap cleanup EXIT
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --quiet
 if ! dpkg-query --show --showformat='${db:Status-Status}' unbound 2>/dev/null | grep --quiet '^installed$'; then installed_unbound=true; fi
-apt-get install --yes --quiet unbound
+apt-get install --yes --quiet unbound dnsutils
 install --directory --mode 0755 /etc/unbound/unbound.conf.d "$override_directory"
 # This is administrator-owned resolver policy. HomeKhelper can only write the exact included
 # fragment; it cannot alter the listener, access control, root hints, DNSSEC, or recursion mode.
@@ -90,26 +90,13 @@ if grep --fixed-strings --quiet 'wg.unbound.vm.example.test' "$unbound_include";
   exit 1
 fi
 systemctl is-active --quiet unbound.service
-python3 - <<'PY'
-import socket, struct
-
-def query(name):
-    packet = b'\x55\xaa\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00' + b''.join(
-        bytes([len(part)]) + part.encode() for part in name.split('.')) + b'\x00\x01\x00\x01'
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(2)
-    sock.sendto(packet, ('127.0.0.1', 53536))
-    return sock.recv(2048)
-
-answer = query('home.unbound.vm.example.test')
-answers = struct.unpack('!H', answer[6:8])[0]
-if answers < 1 or not answer.endswith(b'\xc0\x00\x02\x38'):
-    raise SystemExit('Unbound did not answer the managed A record')
-blocked = query('ads.unbound.vm.example.test')
-rcode = struct.unpack('!H', blocked[2:4])[0] & 0x000f
-if rcode != 3:
-    raise SystemExit(f'blocked DNS name did not return NXDOMAIN (rcode={rcode})')
-PY
+# Use Debian's DNS client rather than maintaining a bespoke packet encoder in this integration
+# test. This exercises the actual loopback listener and avoids making the provider result depend
+# on test-client wire-format quirks.
+dig @127.0.0.1 -p 53536 home.unbound.vm.example.test A +noall +answer \
+  | grep --fixed-strings --quiet '192.0.2.56'
+dig @127.0.0.1 -p 53536 ads.unbound.vm.example.test A +noall +comments \
+  | grep --fixed-strings --quiet 'status: NXDOMAIN'
 REMOTE
 
 printf '%s\n' 'Unbound VM integration test passed.'

@@ -1861,7 +1861,9 @@ document.querySelector('#create-user-form').onsubmit = async (event) => {
       }),
     });
     document.querySelector('#create-user-dialog').close();
-    renderServerUsers(await json('/api/v1/users'));
+    const users = await json('/api/v1/users');
+    serverUsers = users;
+    renderServerUsers(users);
     toast('User created');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The user could not be created.');
@@ -1887,7 +1889,9 @@ document.querySelector('#create-group-form').onsubmit = async (event) => {
       }),
     });
     document.querySelector('#create-group-dialog').close();
-    renderServerGroups(await json('/api/v1/groups'));
+    const groups = await json('/api/v1/groups');
+    serverGroups = groups;
+    renderServerGroups(groups);
     toast('Group created');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The group could not be created.');
