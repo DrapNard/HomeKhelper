@@ -152,6 +152,12 @@ def main() -> None:
             raise RuntimeError("OIDC user was incorrectly granted administrator access")
         if not subject.get("username", "").startswith("oidc-"):
             raise RuntimeError("OIDC callback did not create an external identity")
+        groups = subject.get("groups", [])
+        if "oidc:keycloak:family" not in groups:
+            raise RuntimeError(
+                "OIDC callback did not preserve and namespace the Keycloak family group: "
+                f"groups={groups}"
+            )
         print("Keycloak HTTPS OIDC VM integration test passed.")
     finally:
         if devtools is not None:

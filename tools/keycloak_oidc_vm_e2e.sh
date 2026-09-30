@@ -104,17 +104,33 @@ docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
   --realm master --user admin --password "$keycloak_admin_password" >/dev/null
 docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
   /opt/keycloak/bin/kcadm.sh create realms -s realm=hkh -s enabled=true >/dev/null
-docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+client_id=$(docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
   /opt/keycloak/bin/kcadm.sh create clients -r hkh -s clientId=homekhelper \
   -s enabled=true -s publicClient=false -s standardFlowEnabled=true -s secret="$client_secret" \
   -s "redirectUris=[\"http://127.0.0.1:${daemon_port}/api/v1/auth/oidc/keycloak/callback\"]" \
-  -s "webOrigins=[\"http://127.0.0.1:${daemon_port}\"]" >/dev/null
+  -s "webOrigins=[\"http://127.0.0.1:${daemon_port}\"]" -i)
+test -n "$client_id"
+# Exercise a provider-owned group claim end-to-end. The mapper is deliberately attached to the
+# client, rather than relying on a realm-default mapper, so this test remains self-contained and
+# verifies the claim HomeKhelper receives from a conventional OIDC provider configuration.
+group_id=$(docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+  /opt/keycloak/bin/kcadm.sh create groups -r hkh -s name=family -i)
+test -n "$group_id"
 docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+  /opt/keycloak/bin/kcadm.sh create "clients/${client_id}/protocol-mappers/models" -r hkh \
+  -s name=groups -s protocol=openid-connect -s protocolMapper=oidc-group-membership-mapper \
+  -s 'config."claim.name"=groups' -s 'config."full.path"=false' \
+  -s 'config."id.token.claim"=true' -s 'config."access.token.claim"=true' \
+  -s 'config."userinfo.token.claim"=true' >/dev/null
+user_id=$(docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
   /opt/keycloak/bin/kcadm.sh create users -r hkh -s username=oidc-test-user -s enabled=true \
   -s email=oidc-test-user@example.invalid -s emailVerified=true \
-  -s firstName=OIDC -s lastName='Test User' >/dev/null
+  -s firstName=OIDC -s lastName='Test User' -i)
+test -n "$user_id"
 docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
   /opt/keycloak/bin/kcadm.sh set-password -r hkh --username oidc-test-user --new-password "$user_password" >/dev/null
+docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+  /opt/keycloak/bin/kcadm.sh update "users/${user_id}/groups/${group_id}" -r hkh -n >/dev/null
 
 chown homekhelper:homekhelper "$app_root"
 install -o homekhelper -g homekhelper -m 0755 /tmp/homekhelperd "$app_root/homekhelperd"
