@@ -244,6 +244,22 @@ def main() -> None:
                       method: 'POST', credentials: 'omit', headers: {'content-type': 'application/json'},
                       body: JSON.stringify({username: 'browser-e2e-user', password: 'browser e2e reset password'})
                     });
+                    settingsTab('groups').click();
+                    const groupRow = [...document.querySelectorAll('#server-groups .setting-row')]
+                      .find(row => row.textContent.includes('browser-e2e-group'));
+                    const manageMembers = groupRow && [...groupRow.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Members');
+                    if (!manageMembers) throw new Error('Group members action did not render');
+                    manageMembers.click();
+                    const membershipEditor = document.querySelector('#manage-group-members-dialog');
+                    const groupUser = membershipEditor.querySelector('input[name="browser-e2e-user"]');
+                    if (!membershipEditor.open || !groupUser) throw new Error('Group membership editor did not render');
+                    groupUser.checked = true;
+                    document.querySelector('#manage-group-members-form').requestSubmit();
+                    await delay(350);
+                    const membershipSaved = (await fetch('/api/v1/users').then(response => response.json()))
+                      .some(user => user.username === 'browser-e2e-user' && user.groups.includes('browser-e2e-group'));
+                    settingsTab('access').click();
                     button(document.querySelector('#server-acl'), '+ Create rule').click();
                     const ruleForm = document.querySelector('#create-acl-rule-form');
                     ruleForm.elements.id.value = 'browser-e2e-rule';
@@ -260,7 +276,7 @@ def main() -> None:
                       fetch('/api/v1/groups').then(response => response.json()),
                       fetch('/api/v1/policy/rules').then(response => response.json()),
                     ]);
-                    const adminFlow = appsSettingsLoaded && networkSettingsLoaded && resetPasswordResult.status === 200
+                    const adminFlow = appsSettingsLoaded && networkSettingsLoaded && resetPasswordResult.status === 200 && membershipSaved
                       && users.some(user => user.username === 'browser-e2e-user')
                       && groups.some(group => group.name === 'browser-e2e-group')
                       && rules.some(rule => rule.id === 'browser-e2e-rule');

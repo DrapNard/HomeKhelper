@@ -1100,7 +1100,15 @@ function renderServerApps(root) {
       document.querySelector('#server-settings-dialog').close();
       selectView('apps', 'Apps');
     });
-    row.append(details, open);
+    const access = settingsLaunchButton('Access', () =>
+      openAccessRuleForResource({
+        id: `app-${app.id}`,
+        resource: `app:${app.id}`,
+        action: 'app.view',
+        label: app.name,
+      }),
+    );
+    row.append(details, access, open);
     root.append(row);
   }
 }
@@ -1148,7 +1156,15 @@ function renderServerNetwork(root) {
       document.querySelector('#server-settings-dialog').close();
       selectPluginPage(id, name);
     });
-    row.append(details, open);
+    const access = settingsLaunchButton('Access', () =>
+      openAccessRuleForResource({
+        id,
+        resource: `plugin:${id}`,
+        action: 'plugin.view',
+        label: name,
+      }),
+    );
+    row.append(details, access, open);
     root.append(row);
   }
 }
@@ -1547,6 +1563,11 @@ function renderServerGroups(groups) {
           .map((user) => user.username)
           .join(', ')}`
       : 'No members yet';
+    const manageMembers = document.createElement('button');
+    manageMembers.className = 'link-button';
+    manageMembers.type = 'button';
+    manageMembers.textContent = 'Members';
+    manageMembers.onclick = () => openGroupMembersEditor(group);
     const remove = document.createElement('button');
     remove.className = 'link-button';
     remove.type = 'button';
@@ -1567,9 +1588,35 @@ function renderServerGroups(groups) {
     };
     const details = document.createElement('div');
     details.append(name, memberSummary);
-    row.append(details, id, remove);
+    row.append(details, id, manageMembers, remove);
     root.append(row);
   }
+}
+
+function openGroupMembersEditor(group) {
+  const dialog = document.querySelector('#manage-group-members-dialog');
+  const options = document.querySelector('#manage-group-members-options');
+  document.querySelector('#manage-group-members-title').textContent = `Members · ${group.display_name}`;
+  document.querySelector('#manage-group-members-error').hidden = true;
+  options.replaceChildren();
+  for (const user of serverUsers) {
+    const row = document.createElement('label');
+    row.className = 'setting-row';
+    const details = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = user.display_name;
+    const username = document.createElement('span');
+    username.textContent = `${user.username}${user.enabled ? '' : ' · disabled'}`;
+    details.append(name, username);
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.name = user.username;
+    input.checked = user.groups.includes(group.name);
+    row.append(details, input);
+    options.append(row);
+  }
+  dialog.dataset.group = group.name;
+  dialog.showModal();
 }
 
 function subjectLabel(subject) {
@@ -1659,6 +1706,24 @@ function openRuleDialog(seed = {}) {
   form.elements.effect.value = seed.effect || 'allow';
   document.querySelector('#create-acl-rule-error').hidden = true;
   dialog.showModal();
+}
+
+function openAccessRuleForResource({ id, resource, action, label }) {
+  const selected = accessSubjects()[0];
+  if (!selected) {
+    toast('Create a user or group before assigning access.');
+    return;
+  }
+  const safeId = `${selected.kind}-${selected.value}-${id}-allow`.replace(/[^A-Za-z0-9._-]/g, '-');
+  openRuleDialog({
+    id: safeId.slice(0, 128),
+    subjectKind: selected.kind,
+    subjectValue: selected.value,
+    resource,
+    action,
+    effect: 'allow',
+  });
+  toast(`Choose the subject and access effect for ${label}.`);
 }
 
 function renderQuickAccess() {
@@ -1859,6 +1924,50 @@ document.querySelector('#group-membership-form').onsubmit = async (event) => {
   } catch (reason) {
     error.textContent = errorMessage(reason, 'Group membership could not be saved.');
     error.hidden = false;
+  }
+};
+document.querySelectorAll('[data-action="close-manage-group-members"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#manage-group-members-dialog').close();
+});
+document.querySelector('#manage-group-members-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const dialog = document.querySelector('#manage-group-members-dialog');
+  const error = document.querySelector('#manage-group-members-error');
+  const submit = event.currentTarget.querySelector('[type="submit"]');
+  const group = dialog.dataset.group;
+  error.hidden = true;
+  submit.disabled = true;
+  try {
+    const changes = serverUsers.filter((user) => {
+      const input = document.querySelector(
+        `#manage-group-members-options input[name="${CSS.escape(user.username)}"]`,
+      );
+      return input && input.checked !== user.groups.includes(group);
+    });
+    await Promise.all(
+      changes.map((user) => {
+        const input = document.querySelector(
+          `#manage-group-members-options input[name="${CSS.escape(user.username)}"]`,
+        );
+        return json(`/api/v1/groups/${encodeURIComponent(group)}/members`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: user.username, member: input.checked }),
+        });
+      }),
+    );
+    const [users, groups] = await Promise.all([json('/api/v1/users'), json('/api/v1/groups')]);
+    serverUsers = users;
+    serverGroups = groups;
+    renderServerUsers(users);
+    renderServerGroups(groups);
+    dialog.close();
+    toast(changes.length ? 'Group members saved' : 'No membership changes');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'Group membership could not be saved.');
+    error.hidden = false;
+  } finally {
+    submit.disabled = false;
   }
 };
 document.querySelectorAll('[data-action="close-acl-rule"]').forEach((button) => {

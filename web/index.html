@@ -448,6 +448,27 @@
         </div>
       </form>
     </dialog>
+    <dialog id="manage-group-members-dialog">
+      <form id="manage-group-members-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Groups</div>
+            <h2 id="manage-group-members-title">Manage members</h2>
+          </div>
+          <button class="icon-button" type="button" data-action="close-manage-group-members">×</button>
+        </div>
+        <p>
+          Membership changes take effect immediately. Existing access rules are evaluated again on
+          the next request.
+        </p>
+        <p id="manage-group-members-error" class="login-error" hidden></p>
+        <div id="manage-group-members-options" class="settings-list"></div>
+        <div class="dialog-actions">
+          <button class="link-button" type="button" data-action="close-manage-group-members">Cancel</button>
+          <button class="soft-button" type="submit">Save members</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="create-acl-rule-dialog">
       <form id="create-acl-rule-form">
         <div class="dialog-head">
