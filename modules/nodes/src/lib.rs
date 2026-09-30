@@ -11,6 +11,7 @@ use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    path::Path,
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -90,12 +91,27 @@ pub struct HttpsNodeTransport {
 
 impl HttpsNodeTransport {
     pub fn new() -> Result<Self> {
+        Self::new_with_custom_ca(None)
+    }
+
+    /// Build the peer transport with an optional private PEM CA. This is useful when nodes are
+    /// reached through an administrator-operated TLS endpoint. It only adds a trust anchor;
+    /// certificate validation, HTTPS-only endpoints, and redirect refusal remain mandatory.
+    pub fn new_with_custom_ca(certificate_path: Option<&Path>) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .timeout(Duration::from_secs(10));
+        if let Some(path) = certificate_path {
+            let pem = std::fs::read(path).with_context(|| {
+                format!("read nodes transport CA certificate at {}", path.display())
+            })?;
+            let certificate = reqwest::Certificate::from_pem(&pem)
+                .context("nodes transport CA certificate must be PEM-encoded")?;
+            builder = builder.add_root_certificate(certificate);
+        }
         Ok(Self {
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .build()
-                .context("create nodes HTTPS transport")?,
+            client: builder.build().context("create nodes HTTPS transport")?,
         })
     }
 

@@ -101,6 +101,7 @@ url = "2"
 wasmi = "0.31"
 wat = "1"
 webauthn-rs = { version = "0.5.5", default-features = false, features = ["danger-allow-state-serialisation"] }
+zeroize = "1"
 
 [profile.release]
 opt-level = 3

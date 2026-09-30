@@ -1,8 +1,9 @@
-//! Optional SFTP backup destination planning.
+//! Optional, capability-injected SFTP backup transfers.
 //!
-//! This plugin deliberately does not open a network connection or spawn `sftp`/`ssh`.  It owns
-//! only a validated desired-state record.  A future transfer adapter must consume the plan with
-//! a pinned host fingerprint and read the credential transiently from `SecretStore`.
+//! The module never invokes `ssh` or `sftp`, and does not implement an SSH stack itself. A
+//! trusted transport adapter must first verify the pinned host key and is only then given a
+//! transient credential resolved from `SecretStore`. This keeps process arguments, SQLite and
+//! persisted plans free of private keys and passwords.
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -10,11 +11,22 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
 };
+use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, path::Path, sync::RwLock};
+use std::{
+    fs,
+    net::IpAddr,
+    path::{Component, Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+use zeroize::Zeroizing;
 
 const PLANS_NAMESPACE: &str = "backup.sftp.plans";
+const SECRET_NAMESPACE: &str = "backup.sftp";
+const DEFAULT_MAX_TRANSFER_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_TRANSFER_FILES: u64 = 100_000;
 
 /// An SFTP destination. `credential_secret_key` is an opaque SecretStore reference, never a
 /// password, private key, URI userinfo value, or arbitrary SSH option.
@@ -33,19 +45,89 @@ pub struct SftpBackupPlan {
     pub enabled: bool,
 }
 
+/// Network identity an SFTP adapter must verify before it can receive a credential or data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub remote_path: String,
+    pub host_fingerprint: String,
+}
+
+/// Result recorded by a trusted SFTP adapter. It intentionally has no remote shell output.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SftpTransferReport {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// A bounded, inspected source handed to a trusted SFTP adapter.
+///
+/// The credential has no `Debug`, `Serialize` or cloning implementation. It is zeroed when this
+/// request is dropped and becomes available only after [`SftpTransferAdapter::verify_host_key`]
+/// succeeds.
+pub struct SftpTransferRequest {
+    pub endpoint: SftpEndpoint,
+    pub source: PathBuf,
+    pub files: u64,
+    pub bytes: u64,
+    credential: Zeroizing<Vec<u8>>,
+}
+
+impl SftpTransferRequest {
+    /// Borrow the credential only while authenticating an already-verified server.
+    pub fn credential(&self) -> &[u8] {
+        self.credential.as_slice()
+    }
+}
+
+/// Privileged/trusted implementation boundary for the actual SFTP protocol.
+///
+/// Implementations must compare the presented OpenSSH SHA-256 fingerprint with `endpoint` and
+/// fail closed before `upload` is called. Keeping this boundary injected prevents this optional
+/// plugin from loading a permanent SSH runtime when no remote backup is configured.
+#[async_trait]
+pub trait SftpTransferAdapter: Send + Sync {
+    async fn verify_host_key(&self, endpoint: &SftpEndpoint) -> Result<()>;
+    async fn upload(&self, request: SftpTransferRequest) -> Result<SftpTransferReport>;
+}
+
 pub struct BackupSftpPlugin {
     state: RwLock<Option<StateStore>>,
+    source_root: PathBuf,
+    secrets: Option<Arc<dyn SecretStore>>,
+    adapter: Option<Arc<dyn SftpTransferAdapter>>,
 }
 
 impl Default for BackupSftpPlugin {
     fn default() -> Self {
         Self {
             state: RwLock::new(None),
+            source_root: PathBuf::from("data"),
+            secrets: None,
+            adapter: None,
         }
     }
 }
 
 impl BackupSftpPlugin {
+    /// Enable transfer execution with a managed source root and a trusted, capability-injected
+    /// adapter. Production deployments may omit this constructor, leaving plan management
+    /// available while every transfer fails closed.
+    pub fn with_secret_store_and_adapter(
+        source_root: impl Into<PathBuf>,
+        secrets: Arc<dyn SecretStore>,
+        adapter: Arc<dyn SftpTransferAdapter>,
+    ) -> Self {
+        Self {
+            state: RwLock::new(None),
+            source_root: source_root.into(),
+            secrets: Some(secrets),
+            adapter: Some(adapter),
+        }
+    }
+
     fn store(&self) -> Result<StateStore> {
         self.state
             .read()
@@ -64,6 +146,131 @@ impl BackupSftpPlugin {
         plans.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
         Ok(plans)
     }
+
+    fn plan(&self, id: &str) -> Result<SftpBackupPlan> {
+        if !portable_identifier(id) {
+            bail!("SFTP backup plan id is invalid")
+        }
+        self.store()?
+            .get(PLANS_NAMESPACE, id)?
+            .context("SFTP backup plan does not exist")
+            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))
+    }
+
+    async fn run(&self, id: &str, source: &str, max_bytes: u64) -> Result<SftpTransferReport> {
+        if !(1..=MAX_TRANSFER_BYTES).contains(&max_bytes) {
+            bail!("SFTP transfer byte limit must be between 1 and {MAX_TRANSFER_BYTES}")
+        }
+        let plan = self.plan(id)?;
+        validate_plan(&plan)?;
+        if !plan.enabled {
+            bail!("SFTP backup plan is disabled")
+        }
+        let inspected = tokio::task::spawn_blocking({
+            let source_root = self.source_root.clone();
+            let source = source.to_owned();
+            move || inspect_managed_source(&source_root, &source, max_bytes)
+        })
+        .await
+        .map_err(|_| anyhow!("SFTP source inspection worker terminated unexpectedly"))??;
+        let endpoint = SftpEndpoint {
+            host: plan.host,
+            port: plan.port,
+            username: plan.username,
+            remote_path: plan.remote_path,
+            host_fingerprint: plan.host_fingerprint,
+        };
+        let adapter = self
+            .adapter
+            .as_ref()
+            .context("SFTP transfer adapter is unavailable")?;
+        // This ordering is intentional: a host-key mismatch cannot cause SecretStore access.
+        adapter.verify_host_key(&endpoint).await?;
+        let credential = self
+            .secrets
+            .as_ref()
+            .context("SFTP SecretStore access is unavailable")?
+            .get(SECRET_NAMESPACE, &plan.credential_secret_key)
+            .await?
+            .context("SFTP credential is not present in SecretStore")?;
+        if credential.is_empty() || credential.len() > 64 * 1024 {
+            bail!("SFTP credential has an invalid size")
+        }
+        adapter
+            .upload(SftpTransferRequest {
+                endpoint,
+                source: inspected.path,
+                files: inspected.files,
+                bytes: inspected.bytes,
+                credential: Zeroizing::new(credential),
+            })
+            .await
+    }
+}
+
+struct InspectedSource {
+    path: PathBuf,
+    files: u64,
+    bytes: u64,
+}
+
+fn validate_relative_source(value: &str) -> Result<()> {
+    let path = Path::new(value);
+    if value.is_empty()
+        || value.len() > 512
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        bail!("SFTP source must be a portable managed-root-relative path")
+    }
+    Ok(())
+}
+
+fn inspect_managed_source(root: &Path, source: &str, max_bytes: u64) -> Result<InspectedSource> {
+    validate_relative_source(source)?;
+    let root = fs::canonicalize(root).context("resolve SFTP managed source root")?;
+    let path = root.join(source);
+    let metadata = fs::symlink_metadata(&path).context("inspect SFTP source")?;
+    if metadata.file_type().is_symlink() {
+        bail!("SFTP source symlinks are not allowed")
+    }
+    let path = fs::canonicalize(path).context("resolve SFTP source")?;
+    if !path.starts_with(&root) {
+        bail!("SFTP source escapes its managed root")
+    }
+    let mut files = 0;
+    let mut bytes = 0;
+    inspect_entry(&path, &mut files, &mut bytes, max_bytes)?;
+    Ok(InspectedSource { path, files, bytes })
+}
+
+fn inspect_entry(path: &Path, files: &mut u64, bytes: &mut u64, max_bytes: u64) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context("inspect SFTP source entry")?;
+    if metadata.file_type().is_symlink() {
+        bail!("SFTP source contains a symlink")
+    }
+    if metadata.is_file() {
+        *files = files.checked_add(1).context("SFTP file count overflow")?;
+        *bytes = bytes
+            .checked_add(metadata.len())
+            .context("SFTP byte count overflow")?;
+        if *files > MAX_TRANSFER_FILES || *bytes > max_bytes {
+            bail!("SFTP source exceeds its bounded transfer limit")
+        }
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        bail!("SFTP source contains a non-regular filesystem entry")
+    }
+    for entry in fs::read_dir(path).context("read SFTP source directory")? {
+        inspect_entry(&entry?.path(), files, bytes, max_bytes)?;
+    }
+    Ok(())
 }
 
 fn portable_identifier(value: &str) -> bool {
@@ -181,6 +388,14 @@ impl Plugin for BackupSftpPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "run".into(),
+                title: "Run SFTP backup".into(),
+                description: "Verify the pinned host key, then upload a bounded managed source through the configured SFTP adapter. Credentials stay transient in SecretStore.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.sftp.run".into(),
+                input_example: serde_json::json!({"id":"offsite","source":"documents","max_bytes":8589934592_u64}),
+            },
+            PluginOperation {
                 id: "upsert".into(),
                 title: "Create or update SFTP destination".into(),
                 description: "Store a pinned SFTP plan. This does not connect or transfer data."
@@ -204,7 +419,7 @@ impl Plugin for BackupSftpPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:backup.sftp".into()),
-            "upsert" | "remove" => input
+            "upsert" | "remove" | "run" => input
                 .get("id")
                 .and_then(serde_json::Value::as_str)
                 .filter(|id| portable_identifier(id))
@@ -232,6 +447,30 @@ impl Plugin for BackupSftpPlugin {
                     .context("SFTP backup plan id is required")?;
                 self.store()?.delete(PLANS_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed": id}))
+            }
+            "run" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("SFTP backup plan id is required")?;
+                let source = input
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .context("SFTP managed source is required")?;
+                let max_bytes = input
+                    .get("max_bytes")
+                    .map_or_else(
+                        || Ok(DEFAULT_MAX_TRANSFER_BYTES),
+                        |value| {
+                            value
+                                .as_u64()
+                                .context("SFTP transfer byte limit must be an unsigned integer")
+                        },
+                    )
+                    .context("SFTP transfer byte limit must be an unsigned integer")?;
+                Ok(serde_json::to_value(
+                    self.run(id, source, max_bytes).await?,
+                )?)
             }
             _ => bail!("unknown SFTP backup operation {operation}"),
         }

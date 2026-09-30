@@ -677,7 +677,9 @@ async fn main() -> Result<()> {
         core.plugins
             .register(Arc::new(NodesPlugin::with_secret_store_and_transport(
                 Arc::from(platform_default(secrets_root)),
-                Arc::new(HttpsNodeTransport::new()?),
+                Arc::new(HttpsNodeTransport::new_with_custom_ca(
+                    config.nodes_transport_ca_certificate.as_deref(),
+                )?),
             )))
             .await?;
         core.plugins

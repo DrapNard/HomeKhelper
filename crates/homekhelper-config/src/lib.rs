@@ -37,6 +37,9 @@ pub struct Config {
     /// Multi-node state and providers are fully optional; the nodes plugin is absent unless this
     /// is explicitly enabled by the administrator.
     pub nodes_enabled: bool,
+    /// Optional PEM private CA for explicitly configured node HTTPS peers. It augments normal
+    /// certificate validation; nodes never support an insecure TLS mode.
+    pub nodes_transport_ca_certificate: Option<PathBuf>,
     /// WireGuard discovery is optional and only reads secret-free local status views.
     pub wireguard_runtime: bool,
     /// Absolute local OpenVPN management socket. Its presence enables the status-only provider.
@@ -116,6 +119,7 @@ impl Default for Config {
             smart_devices: Vec::new(),
             ups_target: None,
             nodes_enabled: false,
+            nodes_transport_ca_certificate: None,
             wireguard_runtime: false,
             openvpn_management_socket: None,
             kvm_runtime: false,
@@ -193,6 +197,12 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_NODES_ENABLED") {
             config.nodes_enabled = parse_bool("HOMEKHELPER_NODES_ENABLED", &enabled)?;
+        }
+        if let Ok(path) = std::env::var("HOMEKHELPER_NODES_TRANSPORT_CA_CERTIFICATE") {
+            if path.trim().is_empty() {
+                bail!("HOMEKHELPER_NODES_TRANSPORT_CA_CERTIFICATE cannot be empty")
+            }
+            config.nodes_transport_ca_certificate = Some(PathBuf::from(path));
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_WIREGUARD_RUNTIME") {
             config.wireguard_runtime = parse_bool("HOMEKHELPER_WIREGUARD_RUNTIME", &enabled)?;
@@ -438,6 +448,11 @@ fn validate_security(config: &Config) -> Result<()> {
     {
         bail!("HOMEKHELPER_OIDC_CA_CERTIFICATE must be an absolute path")
     }
+    if let Some(certificate) = &config.nodes_transport_ca_certificate
+        && !certificate.is_absolute()
+    {
+        bail!("HOMEKHELPER_NODES_TRANSPORT_CA_CERTIFICATE must be an absolute path")
+    }
     if let Some(webauthn) = &config.webauthn {
         let origin = url::Url::parse(&webauthn.origin)
             .context("HOMEKHELPER_WEBAUTHN_ORIGIN must be a valid URL")?;
@@ -518,6 +533,7 @@ mod tests {
             smart_devices: Vec::new(),
             ups_target: None,
             nodes_enabled: false,
+            nodes_transport_ca_certificate: None,
             wireguard_runtime: false,
             openvpn_management_socket: None,
             kvm_runtime: false,
@@ -560,6 +576,7 @@ mod tests {
             smart_devices: Vec::new(),
             ups_target: None,
             nodes_enabled: false,
+            nodes_transport_ca_certificate: None,
             wireguard_runtime: false,
             openvpn_management_socket: None,
             kvm_runtime: false,
@@ -811,6 +828,18 @@ mod tests {
         assert!(validate_security(&config).is_err());
         config.oidc.as_mut().unwrap().ca_certificate =
             Some(PathBuf::from("/etc/homekhelper/oidc-ca.pem"));
+        assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn nodes_transport_private_ca_must_use_an_absolute_path() {
+        let mut config = Config {
+            nodes_transport_ca_certificate: Some(PathBuf::from("nodes-ca.pem")),
+            ..Default::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.nodes_transport_ca_certificate =
+            Some(PathBuf::from("/etc/homekhelper/nodes-ca.pem"));
         assert!(validate_security(&config).is_ok());
     }
 

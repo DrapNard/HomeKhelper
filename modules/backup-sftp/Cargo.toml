@@ -11,4 +11,7 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
+homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
+tokio.workspace = true
+zeroize.workspace = true
