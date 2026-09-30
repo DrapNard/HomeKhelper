@@ -30,3 +30,4 @@
 ## Development
 
 -   [Getting started](development/getting-started.md)
+-   [Release readiness and operations](operations/release-readiness.md)

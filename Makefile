@@ -1,4 +1,4 @@
-.PHONY: check test security-audit api-e2e plugins-generation-e2e vm-provision install-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e generation-vm-e2e tpm-vm-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check
+.PHONY: check test security-audit api-e2e plugins-generation-e2e vm-provision install-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e generation-vm-e2e tpm-vm-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check docs-check release-preflight
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -9,12 +9,20 @@ format-check:
 
 check:
 	$(MAKE) format-check
+	$(MAKE) docs-check
 	$(MAKE) packaging-check
 	cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
 	node --check web/app.js
 
 packaging-check:
 	python3 tools/packaging_check.py
+
+docs-check:
+	python3 tools/docs_check.py
+
+# This is the safe, host-independent release gate.  Destructive/integration gates remain
+# explicit opt-in commands documented in docs/operations/release-readiness.md.
+release-preflight: check test security-audit perf
 
 test:
 	cargo test --workspace

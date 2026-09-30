@@ -206,6 +206,7 @@ HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13-btrfs-tpm \
 HOMEKHELPER_RUN_BTRFS_VM_E2E=1 \
 HOMEKHELPER_BTRFS_VM_DEVICE=/dev/vdb \
 make btrfs-vm-e2e
+```
 
 The container-volume lifecycle check mounts that same disposable disk only over the helper's
 otherwise-empty root-owned volume directory, creates a Docker workload with a compressed Btrfs
@@ -220,6 +221,7 @@ HOMEKHELPER_VM_ADMIN_PASSWORD='test-only-password' \
 make container-btrfs-vm-e2e
 ```
 
+```bash
 HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13-btrfs-tpm \
 HOMEKHELPER_RUN_TPM_VM_E2E=1 \
 make tpm-vm-e2e
