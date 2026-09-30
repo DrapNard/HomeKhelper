@@ -1329,73 +1329,84 @@ fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<Mana
     let btrfs = filesystem_is_btrfs(&root)?;
     let container_root = root.join(container);
     let mut created = Vec::new();
-    if !container_root.exists() {
-        if btrfs {
-            run_btrfs([
-                "subvolume",
-                "create",
-                container_root
-                    .to_str()
-                    .context("managed container root path")?,
-            ])?;
-        } else {
-            fs::create_dir(&container_root)?;
+    // A failure after creating a directory or subvolume used to leak it when, for example, a
+    // requested Btrfs compression property was invalid. The caller only receives `created` on
+    // success, so perform compensation here for every later validation or property error.
+    let result = (|| -> Result<PathBuf> {
+        if !container_root.exists() {
+            if btrfs {
+                run_btrfs([
+                    "subvolume",
+                    "create",
+                    container_root
+                        .to_str()
+                        .context("managed container root path")?,
+                ])?;
+            } else {
+                fs::create_dir(&container_root)?;
+            }
+            created.push(NewlyCreatedManagedVolume {
+                path: container_root.clone(),
+                is_btrfs_subvolume: btrfs,
+            });
         }
-        created.push(NewlyCreatedManagedVolume {
-            path: container_root.clone(),
-            is_btrfs_subvolume: btrfs,
-        });
-    }
-    let container_metadata = fs::symlink_metadata(&container_root)?;
-    if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
-        bail!("managed container root is not a real directory")
-    }
-    let path = container_root.join(&volume.name);
-    if !path.exists() {
-        let create = if btrfs {
+        let container_metadata = fs::symlink_metadata(&container_root)?;
+        if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
+            bail!("managed container root is not a real directory")
+        }
+        let path = container_root.join(&volume.name);
+        if !path.exists() {
+            if btrfs {
+                run_btrfs([
+                    "subvolume",
+                    "create",
+                    path.to_str().context("managed volume path")?,
+                ])?;
+            } else {
+                fs::create_dir(&path)?;
+            }
+            created.push(NewlyCreatedManagedVolume {
+                path: path.clone(),
+                is_btrfs_subvolume: btrfs,
+            });
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("managed container volume is not a real directory")
+        }
+        let path = fs::canonicalize(path)?;
+        if !path.starts_with(&root) {
+            bail!("managed container volume escaped its root")
+        }
+        if let Some(compression) = &volume.btrfs_compression {
+            if !btrfs {
+                bail!("Btrfs compression was requested for a non-Btrfs managed volume root")
+            }
+            let algorithm = match compression {
+                ContainerVolumeBtrfsCompression::Zstd => "zstd",
+                ContainerVolumeBtrfsCompression::Lzo => "lzo",
+                ContainerVolumeBtrfsCompression::Zlib => "zlib",
+            };
             run_btrfs([
-                "subvolume",
-                "create",
+                "property",
+                "set",
                 path.to_str().context("managed volume path")?,
-            ])
-        } else {
-            fs::create_dir(&path).map_err(Into::into)
-        };
-        if let Err(error) = create {
+                "compression",
+                algorithm,
+            ])?;
+        }
+        Ok(path)
+    })();
+    match result {
+        Ok(path) => Ok(ManagedVolumePath {
+            path,
+            created: std::mem::take(&mut created),
+        }),
+        Err(error) => {
             rollback_newly_created_managed_volumes(&created);
-            return Err(error);
+            Err(error)
         }
-        created.push(NewlyCreatedManagedVolume {
-            path: path.clone(),
-            is_btrfs_subvolume: btrfs,
-        });
     }
-    let metadata = fs::symlink_metadata(&path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("managed container volume is not a real directory")
-    }
-    let path = fs::canonicalize(path)?;
-    if !path.starts_with(root) {
-        bail!("managed container volume escaped its root")
-    }
-    if let Some(compression) = &volume.btrfs_compression {
-        if !btrfs {
-            bail!("Btrfs compression was requested for a non-Btrfs managed volume root")
-        }
-        let algorithm = match compression {
-            ContainerVolumeBtrfsCompression::Zstd => "zstd",
-            ContainerVolumeBtrfsCompression::Lzo => "lzo",
-            ContainerVolumeBtrfsCompression::Zlib => "zlib",
-        };
-        run_btrfs([
-            "property",
-            "set",
-            path.to_str().context("managed volume path")?,
-            "compression",
-            algorithm,
-        ])?;
-    }
-    Ok(ManagedVolumePath { path, created })
 }
 
 /// Best-effort compensation for a failed container creation.  The paths were freshly created
