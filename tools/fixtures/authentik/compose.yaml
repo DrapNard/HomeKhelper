@@ -1,0 +1,57 @@
+# A loopback-only Authentik fixture for the explicit OIDC browser test documented in
+# docs/development/authentik-oidc-fixture.md. Image variables must be digest-pinned in .env.
+services:
+  postgresql:
+    image: ${AUTHENTIK_POSTGRES_IMAGE:?set AUTHENTIK_POSTGRES_IMAGE in .env}
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD:?set AUTHENTIK_POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgresql:/var/lib/postgresql/data
+
+  redis:
+    image: ${AUTHENTIK_REDIS_IMAGE:?set AUTHENTIK_REDIS_IMAGE in .env}
+    command: --save 60 1 --loglevel warning
+    volumes:
+      - redis:/data
+
+  server:
+    image: ${AUTHENTIK_SERVER_IMAGE:?set AUTHENTIK_SERVER_IMAGE in .env}
+    command: server
+    env_file: .env
+    depends_on:
+      - postgresql
+      - redis
+    volumes:
+      - media:/media
+      - custom-templates:/templates
+
+  worker:
+    image: ${AUTHENTIK_SERVER_IMAGE:?set AUTHENTIK_SERVER_IMAGE in .env}
+    command: worker
+    env_file: .env
+    depends_on:
+      - postgresql
+      - redis
+    volumes:
+      - media:/media
+      - certs:/certs
+      - custom-templates:/templates
+
+  caddy:
+    image: ${AUTHENTIK_CADDY_IMAGE:?set AUTHENTIK_CADDY_IMAGE in .env}
+    depends_on:
+      - server
+    ports:
+      - "127.0.0.1:${AUTHENTIK_HTTPS_PORT:-9443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./tls:/certs:ro
+
+volumes:
+  postgresql:
+  redis:
+  media:
+  custom-templates:
+  certs:

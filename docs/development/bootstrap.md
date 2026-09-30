@@ -99,6 +99,10 @@ sudo -u homekhelper homectl secret put oidc.client-secret authentik \
 The `authentik` key above must match `HOMEKHELPER_OIDC_CLIENT_SECRET_KEY`. `homectl` never accepts
 the secret as a command argument and does not print its contents.
 
+For an explicitly opt-in, loopback-only Authentik fixture and its validation procedure, see
+[Authentik OIDC fixture](authentik-oidc-fixture.md). It is not part of the ordinary test suite and
+does not claim a passing browser integration until it has run in a disposable VM.
+
 ## Optional passkeys
 
 Passkeys are disabled unless all relying-party settings are configured together. The public browser

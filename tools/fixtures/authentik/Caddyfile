@@ -1,0 +1,8 @@
+{
+    auto_https disable_redirects
+}
+
+https://localhost {
+    tls /certs/issuer.crt /certs/issuer.key
+    reverse_proxy server:9000
+}
