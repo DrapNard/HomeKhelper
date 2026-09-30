@@ -12,6 +12,7 @@ use homekhelper_module_apps::AppsPlugin;
 use homekhelper_module_archive::ArchivePlugin;
 use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_backup::BackupPlugin;
+use homekhelper_module_backup_sftp::BackupSftpPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_devices::DevicesPlugin;
 use homekhelper_module_dns_core::DnsCorePlugin;
@@ -735,6 +736,9 @@ async fn main() -> Result<()> {
     }
     core.plugins
         .register(Arc::new(BackupPlugin::new("data", "data/backups")))
+        .await?;
+    core.plugins
+        .register(Arc::new(BackupSftpPlugin::default()))
         .await?;
     core.plugins
         .register(Arc::new(SyncPlugin::new("data", "data/sync")))

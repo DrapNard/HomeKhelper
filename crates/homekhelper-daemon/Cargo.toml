@@ -35,6 +35,7 @@ homekhelper-module-vpn-dns = { path = "../../modules/vpn-dns" }
 homekhelper-module-docker = { path = "../../modules/docker" }
 homekhelper-module-podman = { path = "../../modules/podman" }
 homekhelper-module-backup = { path = "../../modules/backup" }
+homekhelper-module-backup-sftp = { path = "../../modules/backup-sftp" }
 homekhelper-module-sync = { path = "../../modules/sync" }
 homekhelper-module-storage = { path = "../../modules/storage" }
 homekhelper-module-storage-format = { path = "../../modules/storage-format" }
