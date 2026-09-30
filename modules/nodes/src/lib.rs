@@ -32,6 +32,9 @@ const MAX_ENDPOINT_LIFETIME_SECONDS: u64 = 300;
 const MAX_ENROLLMENT_LIFETIME_SECONDS: u64 = 600;
 const MAX_POLICY_SNAPSHOT_LIFETIME_SECONDS: u64 = 300;
 const MAX_POLICY_SNAPSHOT_RULES: usize = 4_096;
+/// A node message is a short signed control-plane document, never a bulk-transfer channel.
+/// Bound replies even when a peer sends a chunked response without a Content-Length header.
+const MAX_TRANSPORT_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +98,16 @@ impl HttpsNodeTransport {
                 .context("create nodes HTTPS transport")?,
         })
     }
+
+    fn operation_url(endpoint: &url::Url, operation: &str) -> Result<url::Url> {
+        // NodeTransport is public so callers other than NodesPlugin can use it. Revalidate at
+        // this boundary rather than relying on persisted configuration validation alone.
+        validate_transport_endpoint(endpoint.as_str())?;
+        validate_transport_operation(operation)?;
+        endpoint
+            .join(&format!("api/v1/plugins/nodes.core/operations/{operation}"))
+            .context("construct nodes peer API URL")
+    }
 }
 
 #[async_trait]
@@ -106,11 +119,11 @@ impl NodeTransport for HttpsNodeTransport {
         operation: &str,
         input: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        validate_transport_operation(operation)?;
-        let url = endpoint
-            .join(&format!("api/v1/plugins/nodes.core/operations/{operation}"))
-            .context("construct nodes peer API URL")?;
-        let response = self
+        if bearer_token.is_empty() {
+            bail!("nodes peer credential is empty")
+        }
+        let url = Self::operation_url(endpoint, operation)?;
+        let mut response = self
             .client
             .post(url)
             .bearer_auth(bearer_token)
@@ -119,11 +132,28 @@ impl NodeTransport for HttpsNodeTransport {
             .await
             .context("send nodes peer request")?;
         let status = response.status();
-        let body = response.text().await.context("read nodes peer response")?;
         if !status.is_success() {
             bail!("nodes peer request failed with HTTP {}", status.as_u16())
         }
-        serde_json::from_str(&body).context("decode nodes peer response")
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_TRANSPORT_RESPONSE_BYTES as u64)
+        {
+            bail!("nodes peer response exceeds the control-plane size limit")
+        }
+
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("read nodes peer response")? {
+            let new_len = body
+                .len()
+                .checked_add(chunk.len())
+                .context("nodes peer response length overflow")?;
+            if new_len > MAX_TRANSPORT_RESPONSE_BYTES {
+                bail!("nodes peer response exceeds the control-plane size limit")
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).context("decode nodes peer response")
     }
 }
 
@@ -1633,6 +1663,33 @@ mod tests {
         assert!(validate_transport_endpoint("https://node.example.test/").is_ok());
         assert!(validate_transport_endpoint("https://node.example.test/control").is_err());
         assert!(validate_transport_endpoint("https://node.example.test/?token=no").is_err());
+    }
+
+    #[test]
+    fn https_transport_revalidates_origin_and_constructs_only_allowlisted_routes() {
+        let endpoint = url::Url::parse("https://node.example.test/").unwrap();
+        assert_eq!(
+            HttpsNodeTransport::operation_url(&endpoint, "publish_endpoint")
+                .unwrap()
+                .as_str(),
+            "https://node.example.test/api/v1/plugins/nodes.core/operations/publish_endpoint"
+        );
+
+        for rejected in [
+            "http://node.example.test/",
+            "https://node.example.test/control",
+            "https://node.example.test/?credential=leak",
+            "https://user:pass@node.example.test/",
+        ] {
+            assert!(
+                HttpsNodeTransport::operation_url(
+                    &url::Url::parse(rejected).unwrap(),
+                    "publish_endpoint"
+                )
+                .is_err()
+            );
+        }
+        assert!(HttpsNodeTransport::operation_url(&endpoint, "unrelated_operation").is_err());
     }
 
     #[test]
