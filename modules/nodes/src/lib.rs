@@ -646,6 +646,78 @@ impl NodesPlugin {
         )
         .await
     }
+
+    /// Publish this node's endpoint hint to every non-revoked mesh peer with an explicitly
+    /// configured transport.  This is deliberately on-demand rather than a background gossip
+    /// loop: an administrator or a future scheduler decides when discovery information should
+    /// be refreshed.  Delivery is not transactional across remote nodes, so the result always
+    /// reports every peer that was attempted instead of pretending a partial broadcast succeeded.
+    async fn publish_endpoint_to_mesh(
+        &self,
+        resource: String,
+        endpoint: String,
+        latency_millis: u32,
+    ) -> Result<serde_json::Value> {
+        use ed25519_dalek::Signer;
+
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before publishing an endpoint")?;
+        if configuration.mode != NodeMode::Mesh {
+            bail!("mesh endpoint discovery requires mesh mode")
+        }
+        validate_resource(&resource)?;
+        let parsed = url::Url::parse(&endpoint).context("node endpoint URL is invalid")?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            bail!("node endpoint must be an absolute HTTPS URL without credentials")
+        }
+
+        let key = self.identity_signing_key().await?;
+        let mut advertisement = NodeEndpointAdvertisement {
+            version: ENDPOINT_ADVERTISEMENT_VERSION,
+            node_id: configuration.local_node_id,
+            resource,
+            endpoint,
+            latency_millis,
+            expires_at_unix_seconds: now_unix_seconds()? + MAX_ENDPOINT_LIFETIME_SECONDS,
+            signature: String::new(),
+        };
+        advertisement.signature = hex_encode(
+            &key.sign(&advertisement_signing_bytes(&advertisement))
+                .to_bytes(),
+        );
+
+        let mut deliveries = Vec::new();
+        for peer in self.peers()? {
+            if peer.revoked {
+                continue;
+            }
+            let delivered = self
+                .send_to_peer(
+                    &peer.node_id,
+                    "publish_endpoint",
+                    serde_json::to_value(&advertisement)?,
+                )
+                .await
+                .is_ok();
+            deliveries.push(serde_json::json!({
+                "node_id": peer.node_id,
+                "delivered": delivered,
+            }));
+        }
+        let complete =
+            !deliveries.is_empty() && deliveries.iter().all(|entry| entry["delivered"] == true);
+        Ok(serde_json::json!({
+            "resource": advertisement.resource,
+            "node_id": advertisement.node_id,
+            "deliveries": deliveries,
+            "complete": complete,
+        }))
+    }
 }
 
 fn validate_node_id(value: &str) -> Result<()> {
@@ -1056,6 +1128,14 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"node_id":"home-b","resource":"app:jellyfin","endpoint":"https://home-a.tailnet.example/jellyfin","latency_millis":10}),
             },
             PluginOperation {
+                id: "publish_endpoint_to_mesh".into(),
+                title: "Broadcast endpoint to mesh peers".into(),
+                description: "Sign and send this node's endpoint hint to every active peer with an explicit transport. Delivery is reported per peer and never bypasses authorization.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.endpoints.manage".into(),
+                input_example: serde_json::json!({"resource":"app:jellyfin","endpoint":"https://home-a.tailnet.example/jellyfin","latency_millis":10}),
+            },
+            PluginOperation {
                 id: "create_policy_snapshot".into(),
                 title: "Create primary policy snapshot".into(),
                 description: "Export the current primary ACL set as a signed, short-lived snapshot. Only the configured primary can perform this operation.".into(),
@@ -1091,6 +1171,14 @@ impl Plugin for NodesPlugin {
                     .ok_or_else(|| anyhow!("node_id is required"))?;
                 validate_node_id(id)?;
                 Ok(format!("node:{id}"))
+            }
+            "publish_endpoint_to_mesh" => {
+                let resource = input
+                    .get("resource")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("resource is required"))?;
+                validate_resource(resource)?;
+                Ok(format!("node-endpoint:{resource}"))
             }
             "select_endpoint" => {
                 let resource = input
@@ -1299,6 +1387,21 @@ impl Plugin for NodesPlugin {
                 let request: Input = serde_json::from_value(input)?;
                 self.publish_endpoint_to_peer(
                     &request.node_id,
+                    request.resource,
+                    request.endpoint,
+                    request.latency_millis,
+                )
+                .await
+            }
+            "publish_endpoint_to_mesh" => {
+                #[derive(Deserialize)]
+                struct Input {
+                    resource: String,
+                    endpoint: String,
+                    latency_millis: u32,
+                }
+                let request: Input = serde_json::from_value(input)?;
+                self.publish_endpoint_to_mesh(
                     request.resource,
                     request.endpoint,
                     request.latency_millis,
@@ -2161,6 +2264,193 @@ mod tests {
             "https://secondary.test/"
         );
         assert_eq!(status["transports"][0]["configured"], true);
+    }
+
+    #[tokio::test]
+    async fn mesh_broadcast_discovers_endpoints_and_fails_over_across_three_nodes() {
+        let transport = Arc::new(RoutedTransport::default());
+        let a_secrets = Arc::new(TestSecrets::default());
+        let b_secrets = Arc::new(TestSecrets::default());
+        let c_secrets = Arc::new(TestSecrets::default());
+        let node_a = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            a_secrets.clone(),
+            transport.clone(),
+        ));
+        let node_b = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            b_secrets.clone(),
+            transport.clone(),
+        ));
+        let node_c = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            c_secrets.clone(),
+            transport.clone(),
+        ));
+        for (node, state, id) in [
+            (&node_a, StateStore::open(":memory:").unwrap(), "mesh-a"),
+            (&node_b, StateStore::open(":memory:").unwrap(), "mesh-b"),
+            (&node_c, StateStore::open(":memory:").unwrap(), "mesh-c"),
+        ] {
+            node.init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+            node.invoke(
+                "configure",
+                serde_json::json!({"mode":"mesh","local_node_id":id,"master_node_id":null}),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Establish stable public identities first.  The private signing keys remain in each
+        // node's SecretStore; peer records contain only the public half.
+        let a_request: NodeEnrollmentRequest = serde_json::from_value(
+            node_a
+                .invoke("create_enrollment_request", serde_json::json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let b_request: NodeEnrollmentRequest = serde_json::from_value(
+            node_b
+                .invoke("create_enrollment_request", serde_json::json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let c_request: NodeEnrollmentRequest = serde_json::from_value(
+            node_c
+                .invoke("create_enrollment_request", serde_json::json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        for (node, peer) in [
+            (&node_a, &b_request),
+            (&node_a, &c_request),
+            (&node_b, &a_request),
+            (&node_c, &a_request),
+        ] {
+            node.invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id": peer.node_id,
+                    "identity_public_key": peer.identity_public_key,
+                    "revoked": false,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        // This is a complete three-node transport topology, not a recording mock: routed
+        // requests enter the receiving plugin and validate the sender's signature there.
+        transport.add_target("https://mesh-a.test/", "to-a", node_a.clone());
+        transport.add_target("https://mesh-b.test/", "a-to-b", node_b.clone());
+        transport.add_target("https://mesh-c.test/", "a-to-c", node_c.clone());
+        for (secrets, key, value) in [
+            (&a_secrets, "to-b", b"a-to-b".as_slice()),
+            (&a_secrets, "to-c", b"a-to-c".as_slice()),
+            (&b_secrets, "to-a", b"to-a".as_slice()),
+            (&c_secrets, "to-a", b"to-a".as_slice()),
+        ] {
+            secrets
+                .put(TRANSPORT_SECRET_NAMESPACE, key, value)
+                .await
+                .unwrap();
+        }
+        for (node, node_id, endpoint, key) in [
+            (&node_a, "mesh-b", "https://mesh-b.test/", "to-b"),
+            (&node_a, "mesh-c", "https://mesh-c.test/", "to-c"),
+            (&node_b, "mesh-a", "https://mesh-a.test/", "to-a"),
+            (&node_c, "mesh-a", "https://mesh-a.test/", "to-a"),
+        ] {
+            node.invoke(
+                "configure_transport",
+                serde_json::json!({
+                    "node_id": node_id,
+                    "endpoint": endpoint,
+                    "credential_secret_key": key,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        let broadcast = node_a
+            .invoke(
+                "publish_endpoint_to_mesh",
+                serde_json::json!({
+                    "resource":"app:dashboard",
+                    "endpoint":"https://mesh-a.test/dashboard",
+                    "latency_millis": 4,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(broadcast["complete"], true);
+        assert_eq!(broadcast["deliveries"].as_array().unwrap().len(), 2);
+        for node in [&node_b, &node_c] {
+            assert_eq!(
+                node.invoke(
+                    "select_endpoint",
+                    serde_json::json!({"resource":"app:dashboard"}),
+                )
+                .await
+                .unwrap()["node_id"],
+                "mesh-a"
+            );
+        }
+
+        // B and C now publish alternative copies of a resource to A.  A selects B first,
+        // observes a failure, withdraws only B's signed hint, then fails over to C without
+        // changing peer membership or authorization state.
+        for (node, endpoint, latency) in [
+            (&node_b, "https://mesh-b.test/dashboard", 2_u32),
+            (&node_c, "https://mesh-c.test/dashboard", 12_u32),
+        ] {
+            node.invoke(
+                "publish_endpoint_to_peer",
+                serde_json::json!({
+                    "node_id":"mesh-a",
+                    "resource":"app:dashboard",
+                    "endpoint": endpoint,
+                    "latency_millis": latency,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            node_a
+                .invoke(
+                    "select_endpoint",
+                    serde_json::json!({"resource":"app:dashboard"}),
+                )
+                .await
+                .unwrap()["node_id"],
+            "mesh-b"
+        );
+        node_a
+            .invoke(
+                "report_endpoint_failure",
+                serde_json::json!({"node_id":"mesh-b","resource":"app:dashboard"}),
+            )
+            .await
+            .unwrap();
+        // A's own endpoint is never stored as a local candidate, so after B is withdrawn C is
+        // the remaining remote target.
+        assert_eq!(
+            node_a
+                .invoke(
+                    "select_endpoint",
+                    serde_json::json!({"resource":"app:dashboard"}),
+                )
+                .await
+                .unwrap()["node_id"],
+            "mesh-c"
+        );
     }
 
     #[tokio::test]
