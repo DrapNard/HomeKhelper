@@ -52,6 +52,13 @@ The generic catalog API is intentionally small and versioned:
 - `upsert_catalog` requires `app.catalog.manage` on the individual `app:<id>` resource;
 - `remove_catalog` has the same individual-resource authorization and removes metadata only.
 
+Reviewed catalogs can also be imported as a local JSON bundle through `import_catalog`, the Apps
+page, or `homectl app catalog import FILE`. A bundle declares `manifest_version: 1` and up to 256
+entries. The entire bundle is validated and inserted in one SQLite transaction. Existing IDs are
+refused rather than overwritten, so changing a previously approved package remains an explicit,
+auditable `upsert_catalog` action. HomeKhelper deliberately does not fetch catalog URLs itself:
+the administrator or a future signed-registry provider owns download and signature trust.
+
 In particular, removing a catalog entry never stops, removes, or otherwise changes a workload
 that may have been created previously by a runtime provider. This separation lets a future
 Windows provider consume the same catalog format without inheriting Linux runtime semantics.
