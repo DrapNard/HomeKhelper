@@ -3385,7 +3385,11 @@ async function renderAppsManager(root) {
   importCompose.type = 'button';
   importCompose.className = 'link-button';
   importCompose.textContent = 'Import Compose';
-  headingActions.append(importCompose, addStack, add);
+  const importCatalog = document.createElement('button');
+  importCatalog.type = 'button';
+  importCatalog.className = 'link-button';
+  importCatalog.textContent = 'Import catalog';
+  headingActions.append(importCatalog, importCompose, addStack, add);
   heading.append(title, headingActions);
   const intro = document.createElement('p');
   intro.className = 'plugin-console-intro';
@@ -3517,6 +3521,7 @@ async function renderAppsManager(root) {
     : 'Create an isolated application stack.';
   addStack.onclick = () => renderStackEditor(root, apps, catalog, runtimeOperations);
   importCompose.onclick = () => renderComposeImportEditor(root);
+  importCatalog.onclick = () => renderCatalogImportEditor(root);
   shell.append(grid);
   if (catalog.length) {
     const catalogHeading = document.createElement('div');
@@ -3938,6 +3943,64 @@ function renderComposeImportEditor(root) {
       await renderAppsManager(root);
     } catch (error) {
       feedback.textContent = errorMessage(error, 'Compose import was rejected.');
+      feedback.hidden = false;
+      submit.disabled = false;
+    }
+  };
+  editor.append(title, help, form);
+  root.append(editor);
+}
+
+function renderCatalogImportEditor(root) {
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'card manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = 'Import reviewed catalog';
+  const help = document.createElement('p');
+  help.className = 'plugin-console-intro';
+  help.textContent =
+    'Import a local JSON catalog bundle. Entries use immutable image digests and are inserted atomically; existing entries are never replaced.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const source = document.createElement('label');
+  source.className = 'field-label';
+  source.textContent = 'Catalog bundle';
+  const chooser = document.createElement('input');
+  chooser.type = 'file';
+  chooser.required = true;
+  chooser.accept = 'application/json,.json';
+  source.append(chooser);
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link-button';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'soft-button';
+  submit.textContent = 'Import catalog';
+  actions.append(cancel, submit);
+  form.append(source, feedback, actions);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const [file] = chooser.files || [];
+    if (!file) return;
+    submit.disabled = true;
+    feedback.hidden = true;
+    try {
+      if (file.size > 1024 * 1024) throw new Error('Catalog bundles are limited to 1 MiB.');
+      const bundle = JSON.parse(await file.text());
+      const entries = await pluginOperation('apps.core', 'import_catalog', bundle);
+      toast(`Imported ${entries.length} catalog entr${entries.length === 1 ? 'y' : 'ies'}.`);
+      await renderAppsManager(root);
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Catalog import was rejected.');
       feedback.hidden = false;
       submit.disabled = false;
     }

@@ -76,6 +76,20 @@ pub struct AppCatalogEntry {
     pub package: Option<AppPackage>,
 }
 
+/// A portable, reviewed catalog bundle.  Bundles are deliberately local input: fetching a
+/// catalogue URL in the daemon would turn an administrative metadata action into an unbounded
+/// network dependency.  A UI or `homectl` caller can download and verify a bundle using its own
+/// trust policy, then submits this bounded document for an atomic import.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogImport {
+    pub manifest_version: u32,
+    pub entries: Vec<AppCatalogEntry>,
+}
+
+pub const APP_CATALOG_IMPORT_VERSION: u32 = 1;
+const MAX_CATALOG_IMPORT_ENTRIES: usize = 256;
+
 /// Versioned runtime payload metadata. It is not an instruction to execute a command: a matching
 /// runtime provider must later consume this declared package through its own typed contract.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -522,6 +536,17 @@ impl AppsPlugin {
     /// because another project happened to use the same prefix. The SQLite transaction means a
     /// collision or storage error cannot leave only part of a multi-service project available.
     fn insert_compose_catalog_entries(&self, entries: &[AppCatalogEntry]) -> Result<()> {
+        self.insert_catalog_entries_if_absent(entries, "Compose import")
+    }
+
+    /// Insert a reviewed catalog bundle as one all-or-nothing transition. Existing identifiers
+    /// are never overwritten: replacing a pinned image is an explicit `upsert_catalog` action
+    /// which remains separately auditable.
+    fn insert_catalog_entries_if_absent(
+        &self,
+        entries: &[AppCatalogEntry],
+        source: &str,
+    ) -> Result<()> {
         let serialized = entries
             .iter()
             .map(|entry| Ok((entry.id.as_str(), serde_json::to_string(entry)?)))
@@ -534,12 +559,30 @@ impl AppsPlugin {
                 )?;
                 if inserted != 1 {
                     bail!(
-                        "Compose import conflicts with existing catalog entry {id}; choose a different prefix or remove it explicitly"
+                        "{source} conflicts with existing catalog entry {id}; choose a different identifier or remove it explicitly"
                     );
                 }
             }
             Ok(())
         })
+    }
+
+    fn import_catalog(&self, bundle: CatalogImport) -> Result<Vec<AppCatalogEntry>> {
+        if bundle.manifest_version != APP_CATALOG_IMPORT_VERSION
+            || bundle.entries.is_empty()
+            || bundle.entries.len() > MAX_CATALOG_IMPORT_ENTRIES
+        {
+            bail!("catalog import manifest is incompatible or has an invalid entry count")
+        }
+        let mut ids = BTreeSet::new();
+        for entry in &bundle.entries {
+            Self::validate_catalog(entry)?;
+            if !ids.insert(entry.id.as_str()) {
+                bail!("catalog import contains duplicate entry {}", entry.id);
+            }
+        }
+        self.insert_catalog_entries_if_absent(&bundle.entries, "Catalog import")?;
+        Ok(bundle.entries)
     }
     fn stacks(&self) -> Result<Vec<AppStack>> {
         let mut stacks: Vec<AppStack> = self
@@ -881,6 +924,14 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({"manifest_version":1,"id":"jellyfin","name":"Jellyfin","runtime":"docker","description":"Media server","package":{"format_version":1,"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}),
             },
             PluginOperation {
+                id: "import_catalog".into(),
+                title: "Import reviewed catalog bundle".into(),
+                description: "Atomically import a bounded local catalog bundle. Existing entries are never replaced.".into(),
+                kind: OperationKind::Command,
+                capability: "app.catalog.manage".into(),
+                input_example: serde_json::json!({"manifest_version":1,"entries":[{"manifest_version":1,"id":"jellyfin","name":"Jellyfin","runtime":"docker","description":"Media server","package":{"format_version":1,"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}),
+            },
+            PluginOperation {
                 id: "remove_catalog".into(),
                 title: "Remove application catalog entry".into(),
                 description: "Remove catalog metadata without changing any installed workload."
@@ -952,6 +1003,7 @@ impl Plugin for AppsPlugin {
         match operation {
             "list" | "list_catalog" | "list_stacks" => Ok("plugin:apps.core".into()),
             "validate_compose" | "import_compose" => Ok("plugin:apps.core".into()),
+            "import_catalog" => Ok("plugin:apps.core".into()),
             "upsert" | "remove" | "upsert_catalog" | "remove_catalog" | "upsert_stack"
             | "remove_stack" => {
                 let id = input
@@ -1012,6 +1064,10 @@ impl Plugin for AppsPlugin {
                     &serde_json::to_string(&entry)?,
                 )?;
                 Ok(serde_json::to_value(entry)?)
+            }
+            "import_catalog" => {
+                let bundle: CatalogImport = serde_json::from_value(input)?;
+                Ok(serde_json::to_value(self.import_catalog(bundle)?)?)
             }
             "remove_catalog" => {
                 let id = input
@@ -1506,5 +1562,76 @@ mod tests {
                 .is_none()
         );
         assert_eq!(store.list(CATALOG_NAMESPACE).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reviewed_catalog_import_is_atomic_and_never_overwrites() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store)),
+        };
+        let entry = |id: &str| AppCatalogEntry {
+            manifest_version: APP_MANIFEST_VERSION,
+            id: id.into(),
+            name: id.into(),
+            runtime: "docker".into(),
+            description: "Reviewed catalog entry".into(),
+            package: Some(AppPackage {
+                format_version: APP_PACKAGE_FORMAT_VERSION,
+                image: format!("registry.example/{id}@sha256:{}", "b".repeat(64)),
+                deployment: None,
+            }),
+        };
+        plugin
+            .import_catalog(CatalogImport {
+                manifest_version: APP_CATALOG_IMPORT_VERSION,
+                entries: vec![entry("media"), entry("photos")],
+            })
+            .unwrap();
+        assert_eq!(plugin.catalog().unwrap().len(), 2);
+
+        let collision = plugin.import_catalog(CatalogImport {
+            manifest_version: APP_CATALOG_IMPORT_VERSION,
+            entries: vec![entry("media"), entry("music")],
+        });
+        assert!(collision.is_err());
+        let ids = plugin
+            .catalog()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids, BTreeSet::from(["media".into(), "photos".into()]));
+    }
+
+    #[test]
+    fn catalog_import_rejects_duplicate_or_unversioned_bundles() {
+        let entry = AppCatalogEntry {
+            manifest_version: APP_MANIFEST_VERSION,
+            id: "media".into(),
+            name: "Media".into(),
+            runtime: "docker".into(),
+            description: "Reviewed catalog entry".into(),
+            package: None,
+        };
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+        };
+        assert!(
+            plugin
+                .import_catalog(CatalogImport {
+                    manifest_version: APP_CATALOG_IMPORT_VERSION + 1,
+                    entries: vec![entry.clone()],
+                })
+                .is_err()
+        );
+        assert!(
+            plugin
+                .import_catalog(CatalogImport {
+                    manifest_version: APP_CATALOG_IMPORT_VERSION,
+                    entries: vec![entry.clone(), entry],
+                })
+                .is_err()
+        );
     }
 }
