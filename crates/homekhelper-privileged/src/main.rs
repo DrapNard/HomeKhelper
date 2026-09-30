@@ -1426,7 +1426,7 @@ fn filesystem_is_btrfs(path: &Path) -> Result<bool> {
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .context("managed volume path contains a NUL byte")?;
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // `path` is NUL-terminated and `stat` supplies enough writable memory for libc to
+    // SAFETY: `path` is NUL-terminated and `stat` supplies enough writable memory for libc to
     // initialize. Neither pointer escapes this call.
     let result = unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) };
     if result != 0 {
@@ -1434,6 +1434,7 @@ fn filesystem_is_btrfs(path: &Path) -> Result<bool> {
     }
     // Linux's BTRFS_SUPER_MAGIC from <linux/magic.h>.
     const BTRFS_SUPER_MAGIC: libc::c_long = 0x9123_683e_u32 as libc::c_long;
+    // SAFETY: `statfs` returned success above, so libc initialized the entire `stat` value.
     Ok(unsafe { stat.assume_init() }.f_type == BTRFS_SUPER_MAGIC)
 }
 

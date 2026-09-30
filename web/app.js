@@ -1087,7 +1087,9 @@ function renderServerApps(root) {
     root.append(empty);
     return;
   }
-  for (const app of installedApps.slice().sort((left, right) => left.name.localeCompare(right.name))) {
+  for (const app of installedApps
+    .slice()
+    .sort((left, right) => left.name.localeCompare(right.name))) {
     const row = document.createElement('div');
     row.className = 'setting-row';
     const details = document.createElement('div');
@@ -1452,7 +1454,8 @@ function openPasswordReset(user) {
   const form = document.querySelector('#reset-user-password-form');
   form.reset();
   dialog.dataset.username = user.username;
-  document.querySelector('#reset-user-password-title').textContent = `Reset password · ${user.username}`;
+  document.querySelector('#reset-user-password-title').textContent =
+    `Reset password · ${user.username}`;
   document.querySelector('#reset-user-password-error').hidden = true;
   dialog.showModal();
 }
@@ -1596,7 +1599,8 @@ function renderServerGroups(groups) {
 function openGroupMembersEditor(group) {
   const dialog = document.querySelector('#manage-group-members-dialog');
   const options = document.querySelector('#manage-group-members-options');
-  document.querySelector('#manage-group-members-title').textContent = `Members · ${group.display_name}`;
+  document.querySelector('#manage-group-members-title').textContent =
+    `Members · ${group.display_name}`;
   document.querySelector('#manage-group-members-error').hidden = true;
   options.replaceChildren();
   for (const user of serverUsers) {
