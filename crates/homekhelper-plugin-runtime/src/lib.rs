@@ -1,9 +1,13 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL, NativePluginDescriptorV1Fn, NativePluginLifecycleV1Fn,
-    Plugin, PluginMetadata, PluginTier, ValidatedNativePluginDescriptor,
-    validate_native_plugin_descriptor_v1,
+    MAX_NATIVE_PLUGIN_OPERATION_BYTES, NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL,
+    NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL, NativeAbiBytes, NativeAbiString,
+    NativePluginDescriptorV1Fn, NativePluginLifecycleV1Fn, NativePluginOperationsV1Fn,
+    NativePluginRequestV1, NativePluginResponseV1, Plugin, PluginMetadata, PluginTier,
+    ValidatedNativePluginDescriptor, ValidatedNativePluginOperationsV1,
+    validate_native_plugin_descriptor_v1, validate_native_plugin_operations_v1,
+    validate_native_plugin_response_v1,
 };
 use libloading::Library;
 use sha2::{Digest, Sha256};
@@ -58,6 +62,7 @@ impl NativePluginVerifier for TrustedDigestVerifier {
 
 pub struct LoadedNativePlugin {
     pub descriptor: ValidatedNativePluginDescriptor,
+    operations: Option<ValidatedNativePluginOperationsV1>,
     path: PathBuf,
     started: AtomicBool,
     // The library must remain alive for every function pointer or ABI string obtained from it.
@@ -67,6 +72,56 @@ pub struct LoadedNativePlugin {
 impl LoadedNativePlugin {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Invoke an optional, versioned C request/response operation. Both input and output memory
+    /// remain host-owned: the plugin receives borrowed pointers only for the duration of the call.
+    pub fn invoke_operation(
+        &self,
+        operation: &str,
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> Result<NativeOperationResult> {
+        let operations = self
+            .operations
+            .context("native plugin does not export the V1 operation table")?;
+        if operation.is_empty() || operation.len() > 1024 || !operation.is_ascii() {
+            bail!("native plugin operation id is invalid")
+        }
+        if payload.len() > MAX_NATIVE_PLUGIN_OPERATION_BYTES
+            || output.len() > MAX_NATIVE_PLUGIN_OPERATION_BYTES
+        {
+            bail!("native plugin operation exceeds the host buffer limit")
+        }
+        let request = NativePluginRequestV1 {
+            struct_size: std::mem::size_of::<NativePluginRequestV1>() as u32,
+            operation: NativeAbiString {
+                ptr: operation.as_ptr(),
+                len: operation.len(),
+            },
+            payload: NativeAbiBytes {
+                ptr: payload.as_ptr(),
+                len: payload.len(),
+            },
+        };
+        let mut response = NativePluginResponseV1 {
+            struct_size: std::mem::size_of::<NativePluginResponseV1>() as u32,
+            status: -1,
+            payload_len: 0,
+        };
+        // Safety: callback came from a validated table in a loaded library. Request and response
+        // point to stack values retained for this call; output is a mutable host-owned buffer.
+        let callback_status = unsafe {
+            (operations.invoke)(&request, &mut response, output.as_mut_ptr(), output.len())
+        };
+        if callback_status != 0 {
+            bail!("native plugin operation callback returned status {callback_status}")
+        }
+        let payload_len = validate_native_plugin_response_v1(response, output.len())?;
+        Ok(NativeOperationResult {
+            status: response.status,
+            payload_len,
+        })
     }
 
     /// Initialize the trusted plugin once after signature/digest and ABI validation.
@@ -106,6 +161,13 @@ impl LoadedNativePlugin {
     ) -> Result<()> {
         call_lifecycle_callback(phase, callback)
     }
+}
+
+/// Metadata for bytes the native plugin wrote into the caller's output buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeOperationResult {
+    pub status: i32,
+    pub payload_len: usize,
 }
 
 impl Drop for LoadedNativePlugin {
@@ -187,8 +249,23 @@ impl NativePluginLoader {
             // the descriptor and its strings are readable for this validation call.
             unsafe { validate_native_plugin_descriptor_v1(raw) }?
         };
+        let operations = {
+            let symbol = format!("{NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL}\0");
+            // Safety: optional symbols are looked up only while the library is retained. A
+            // missing table means a lifecycle-only V1 plugin, which remains supported.
+            match unsafe { library.get::<NativePluginOperationsV1Fn>(symbol.as_bytes()) } {
+                Ok(entry) => {
+                    // Safety: trusted plugin promises its operation-table entry-point contract.
+                    let raw = unsafe { entry() };
+                    // Safety: loaded library remains alive for the validation call.
+                    Some(unsafe { validate_native_plugin_operations_v1(raw) }?)
+                }
+                Err(_) => None,
+            }
+        };
         Ok(LoadedNativePlugin {
             descriptor,
+            operations,
             path,
             started: AtomicBool::new(false),
             _library: library,
@@ -253,8 +330,13 @@ mod tests {
                 #include <stdint.h>
 
                 typedef struct { const uint8_t *ptr; size_t len; } AbiString;
+                typedef struct { const uint8_t *ptr; size_t len; } AbiBytes;
                 typedef int32_t (*LifecycleFn)(void);
                 typedef struct { LifecycleFn init; LifecycleFn start; LifecycleFn stop; } Lifecycle;
+                typedef struct { uint32_t struct_size; AbiString operation; AbiBytes payload; } Request;
+                typedef struct { uint32_t struct_size; int32_t status; size_t payload_len; } Response;
+                typedef int32_t (*OperationFn)(const Request *, Response *, uint8_t *, size_t);
+                typedef struct { uint32_t abi_version; uint32_t struct_size; OperationFn invoke; } Operations;
                 typedef struct {
                     uint32_t abi_version;
                     uint32_t struct_size;
@@ -267,6 +349,16 @@ mod tests {
                 static int32_t init(void) { return 0; }
                 static int32_t start(void) { return 0; }
                 static int32_t stop(void) { return 0; }
+                static int32_t invoke(const Request *request, Response *response, uint8_t *output, size_t capacity) {
+                    static const uint8_t answer[] = "pong";
+                    if (request == NULL || response == NULL || output == NULL || capacity < sizeof(answer) - 1) return 9;
+                    if (request->operation.len != 4 || request->operation.ptr[0] != 'p') return 8;
+                    output[0] = answer[0]; output[1] = answer[1]; output[2] = answer[2]; output[3] = answer[3];
+                    response->struct_size = sizeof(Response);
+                    response->status = 42;
+                    response->payload_len = sizeof(answer) - 1;
+                    return 0;
+                }
                 static const uint8_t id[] = "integration.native";
                 static const uint8_t name[] = "Integration Native";
                 static const uint8_t version[] = "1.0.0";
@@ -277,10 +369,15 @@ mod tests {
                     { version, sizeof(version) - 1 },
                     { init, start, stop }
                 };
+                static Operations operations = { 1, sizeof(Operations), invoke };
 
                 __attribute__((visibility("default")))
                 const Descriptor *homekhelper_plugin_descriptor_v1(void) {
                     return &descriptor;
+                }
+                __attribute__((visibility("default")))
+                const Operations *homekhelper_plugin_operations_v1(void) {
+                    return &operations;
                 }
             "#,
         )
@@ -308,6 +405,10 @@ mod tests {
         assert_eq!(plugin.metadata().id, "integration.native");
         plugin.init().unwrap();
         plugin.start().unwrap();
+        let mut output = [0_u8; 8];
+        let response = plugin.invoke_operation("ping", b"", &mut output).unwrap();
+        assert_eq!(response.status, 42);
+        assert_eq!(&output[..response.payload_len], b"pong");
         plugin.stop().unwrap();
         drop(plugin);
         fs::remove_dir_all(directory).unwrap();

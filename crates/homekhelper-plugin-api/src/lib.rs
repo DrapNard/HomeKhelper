@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use homekhelper_auth::Subject;
 use homekhelper_events::EventBus;
@@ -13,7 +13,15 @@ pub const NATIVE_PLUGIN_ABI_V1: u32 = 1;
 /// guessing from a plugin's semantic package version.
 pub const PLUGIN_API_VERSION: u32 = 1;
 pub const NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL: &str = "homekhelper_plugin_descriptor_v1";
+/// Optional symbol exporting the version-one request/response table for a native plugin.
+///
+/// It is separate from the descriptor symbol so existing lifecycle-only V1 plugins remain
+/// compatible. A host must validate this table before calling it.
+pub const NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL: &str = "homekhelper_plugin_operations_v1";
 const MAX_NATIVE_ABI_STRING_BYTES: usize = 1024;
+/// Input and output buffers are deliberately bounded by the host. A native plugin is trusted,
+/// but this still prevents a malformed ABI table from asking the daemon to handle unbounded data.
+pub const MAX_NATIVE_PLUGIN_OPERATION_BYTES: usize = 1024 * 1024;
 
 /// A byte string that may cross the native plugin boundary. It deliberately has no
 /// Rust ownership or allocator semantics; the plugin owns the memory for the life of
@@ -30,6 +38,24 @@ impl NativeAbiString {
         Self {
             ptr: value.as_ptr(),
             len: value.len(),
+        }
+    }
+}
+
+/// An arbitrary byte slice that may cross the native plugin boundary. Unlike
+/// [`NativeAbiString`], it has no UTF-8 requirement and no ownership transfer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeAbiBytes {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl NativeAbiBytes {
+    pub const fn empty() -> Self {
+        Self {
+            ptr: std::ptr::null(),
+            len: 0,
         }
     }
 }
@@ -61,6 +87,102 @@ pub struct NativePluginLifecycleV1 {
     pub init: Option<NativePluginLifecycleV1Fn>,
     pub start: Option<NativePluginLifecycleV1Fn>,
     pub stop: Option<NativePluginLifecycleV1Fn>,
+}
+
+/// Request owned by the host for a single native-plugin operation. The plugin must not retain
+/// either pointer after its callback returns.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginRequestV1 {
+    pub struct_size: u32,
+    pub operation: NativeAbiString,
+    pub payload: NativeAbiBytes,
+}
+
+/// Response metadata written by the plugin. Response bytes themselves are written into the
+/// caller-provided output buffer passed to [`NativePluginOperationV1Fn`]. This means neither side
+/// transfers allocation ownership or crosses a Rust allocator boundary.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginResponseV1 {
+    pub struct_size: u32,
+    pub status: i32,
+    pub payload_len: usize,
+}
+
+/// Invoke one operation. Return zero for a valid response; use `response.status` for a
+/// plugin-defined result. A nonzero return means the response is invalid and must be discarded.
+pub type NativePluginOperationV1Fn = unsafe extern "C" fn(
+    request: *const NativePluginRequestV1,
+    response: *mut NativePluginResponseV1,
+    output: *mut u8,
+    output_capacity: usize,
+) -> i32;
+
+/// Optional V1 operation table for a native plugin. It is intentionally an independently
+/// versioned capability table rather than an extension of the frozen descriptor layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginOperationsV1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub invoke: Option<NativePluginOperationV1Fn>,
+}
+
+pub type NativePluginOperationsV1Fn = unsafe extern "C" fn() -> *const NativePluginOperationsV1;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ValidatedNativePluginOperationsV1 {
+    pub invoke: NativePluginOperationV1Fn,
+}
+
+/// Validate the optional native operation table without loading any Rust-native type from the
+/// plugin.
+///
+/// # Safety
+///
+/// `operations` must point to a readable table owned by a loaded plugin library.
+pub unsafe fn validate_native_plugin_operations_v1(
+    operations: *const NativePluginOperationsV1,
+) -> Result<ValidatedNativePluginOperationsV1> {
+    if operations.is_null() {
+        return Err(anyhow!("native plugin returned a null operation table"));
+    }
+    // Safety: upheld by this function's caller contract after the null check above.
+    let operations = unsafe { &*operations };
+    if operations.abi_version != NATIVE_PLUGIN_ABI_V1 {
+        return Err(anyhow!(
+            "native plugin operation ABI {} is incompatible with host ABI {}",
+            operations.abi_version,
+            NATIVE_PLUGIN_ABI_V1
+        ));
+    }
+    if operations.struct_size != std::mem::size_of::<NativePluginOperationsV1>() as u32 {
+        return Err(anyhow!(
+            "native plugin operation table has an incompatible size"
+        ));
+    }
+    Ok(ValidatedNativePluginOperationsV1 {
+        invoke: operations
+            .invoke
+            .context("native plugin operation table has no invoke callback")?,
+    })
+}
+
+/// Validate a response returned through the native request/response contract.
+pub fn validate_native_plugin_response_v1(
+    response: NativePluginResponseV1,
+    output_capacity: usize,
+) -> Result<usize> {
+    if response.struct_size != std::mem::size_of::<NativePluginResponseV1>() as u32 {
+        return Err(anyhow!("native plugin response has an incompatible size"));
+    }
+    if response.payload_len > output_capacity {
+        return Err(anyhow!(
+            "native plugin response exceeds the supplied output buffer"
+        ));
+    }
+    Ok(response.payload_len)
 }
 
 #[derive(Clone, Debug)]
@@ -351,6 +473,21 @@ mod tests {
         0
     }
 
+    unsafe extern "C" fn operation_success(
+        _: *const NativePluginRequestV1,
+        response: *mut NativePluginResponseV1,
+        _: *mut u8,
+        _: usize,
+    ) -> i32 {
+        // SAFETY: the test passes a valid response pointer for the callback duration.
+        unsafe {
+            (*response).struct_size = std::mem::size_of::<NativePluginResponseV1>() as u32;
+            (*response).status = 0;
+            (*response).payload_len = 2;
+        }
+        0
+    }
+
     fn descriptor() -> NativePluginDescriptorV1 {
         NativePluginDescriptorV1 {
             abi_version: NATIVE_PLUGIN_ABI_V1,
@@ -407,6 +544,52 @@ mod tests {
         descriptor.lifecycle.stop = None;
         // SAFETY: the local descriptor remains valid for this call.
         assert!(unsafe { validate_native_plugin_descriptor_v1(&descriptor) }.is_err());
+    }
+
+    #[test]
+    fn native_operation_table_requires_an_exact_c_layout() {
+        let table = NativePluginOperationsV1 {
+            abi_version: NATIVE_PLUGIN_ABI_V1,
+            struct_size: std::mem::size_of::<NativePluginOperationsV1>() as u32,
+            invoke: Some(operation_success),
+        };
+        // SAFETY: this local table remains valid for the validation call.
+        assert!(unsafe { validate_native_plugin_operations_v1(&table) }.is_ok());
+
+        let incompatible = NativePluginOperationsV1 {
+            abi_version: NATIVE_PLUGIN_ABI_V1 + 1,
+            ..table
+        };
+        // SAFETY: this local table remains valid for the validation call.
+        assert!(unsafe { validate_native_plugin_operations_v1(&incompatible) }.is_err());
+
+        let incomplete = NativePluginOperationsV1 {
+            invoke: None,
+            ..table
+        };
+        // SAFETY: this local table remains valid for the validation call.
+        assert!(unsafe { validate_native_plugin_operations_v1(&incomplete) }.is_err());
+    }
+
+    #[test]
+    fn native_operation_response_stays_within_host_buffer() {
+        let valid = NativePluginResponseV1 {
+            struct_size: std::mem::size_of::<NativePluginResponseV1>() as u32,
+            status: 0,
+            payload_len: 2,
+        };
+        assert_eq!(validate_native_plugin_response_v1(valid, 2).unwrap(), 2);
+        assert!(validate_native_plugin_response_v1(valid, 1).is_err());
+        assert!(
+            validate_native_plugin_response_v1(
+                NativePluginResponseV1 {
+                    struct_size: 0,
+                    ..valid
+                },
+                2,
+            )
+            .is_err()
+        );
     }
 
     #[test]
