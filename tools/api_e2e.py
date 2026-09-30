@@ -569,6 +569,34 @@ def main() -> int:
                 ),
                 201,
             )
+            # Exercise the same resource-visibility path used by the administrator UI: an
+            # administrator creates a group, grants it narrowly-scoped access, and a member
+            # observes only the permitted launcher.  This must not depend on a direct user
+            # allow rule, otherwise group membership regressions can remain invisible.
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/groups",
+                    {"name": "limited-group", "display_name": "Limited group"},
+                    csrf,
+                ),
+                201,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/groups/limited-group/members",
+                    {"username": "limiteduser", "member": True},
+                    csrf,
+                ),
+                200,
+            )
+            with request(opener, "/api/v1/users", csrf=csrf) as response:
+                limited_user = next(
+                    user for user in json.load(response) if user["username"] == "limiteduser"
+                )
+            if limited_user["groups"] != ["limited-group"]:
+                raise RuntimeError("administrator group assignment did not persist for limiteduser")
             limited_cookies = http.cookiejar.CookieJar()
             limited_opener = urllib.request.build_opener(
                 urllib.request.HTTPCookieProcessor(limited_cookies)
@@ -646,7 +674,7 @@ def main() -> int:
             allow_rule = {
                 "id": "e2e-allow-limited-apps",
                 "priority": 100,
-                "subject": {"user": "limiteduser"},
+                "subject": {"group": "limited-group"},
                 "resource": "app:limited-app",
                 "action": "app.manage",
                 "effect": "allow",
@@ -689,7 +717,7 @@ def main() -> int:
             list_rule = {
                 "id": "e2e-view-apps-shell",
                 "priority": 100,
-                "subject": {"user": "limiteduser"},
+                "subject": {"group": "limited-group"},
                 "resource": "plugin:apps.core",
                 "action": "app.view",
                 "effect": "allow",
@@ -697,7 +725,7 @@ def main() -> int:
             view_rule = {
                 "id": "e2e-view-limited-app",
                 "priority": 100,
-                "subject": {"user": "limiteduser"},
+                "subject": {"group": "limited-group"},
                 "resource": "app:limited-app",
                 "action": "app.view",
                 "effect": "allow",
@@ -794,6 +822,21 @@ def main() -> int:
                 200,
             )
             expect_status(lambda: request(limited_opener, "/api/v1/plugins"), 401)
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/groups/limited-group",
+                    csrf=csrf,
+                    method="DELETE",
+                ),
+                204,
+            )
+            with request(opener, "/api/v1/users", csrf=csrf) as response:
+                limited_user = next(
+                    user for user in json.load(response) if user["username"] == "limiteduser"
+                )
+            if "limited-group" in limited_user["groups"]:
+                raise RuntimeError("deleted access group remained assigned to limiteduser")
             expect_status(
                 lambda: request(
                     opener,
