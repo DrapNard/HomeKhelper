@@ -594,6 +594,34 @@ impl AppsPlugin {
         stacks.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
         Ok(stacks)
     }
+
+    /// Reject metadata removal that would leave a persisted stack pointing at a missing member.
+    /// Runtime teardown is deliberately owned by Docker/Podman providers; `apps.core` only
+    /// protects its own declarative graph. Callers must remove or amend the stack first, then
+    /// remove the launcher/catalog record after the workload has been stopped and removed.
+    fn ensure_not_referenced_by_stack(&self, app_id: &str) -> Result<()> {
+        if let Some(stack) = self
+            .stacks()?
+            .into_iter()
+            .find(|stack| stack.app_ids.iter().any(|member| member == app_id))
+        {
+            bail!(
+                "application {app_id} is still referenced by stack {}; remove or update that stack first",
+                stack.id
+            );
+        }
+        Ok(())
+    }
+
+    /// A reviewed catalog package remains the source of truth for an installed launcher. Do not
+    /// permit its removal while the launcher exists: otherwise a later stack operation would
+    /// lose the digest-pinned runtime declaration needed to validate the workload.
+    fn ensure_catalog_is_not_installed_or_stacked(&self, app_id: &str) -> Result<()> {
+        if self.list()?.iter().any(|app| app.id == app_id) {
+            bail!("catalog entry {app_id} is installed; remove the workload and launcher first");
+        }
+        self.ensure_not_referenced_by_stack(app_id)
+    }
     fn validate_catalog(entry: &AppCatalogEntry) -> Result<()> {
         if entry.manifest_version != APP_MANIFEST_VERSION || !portable_identifier(&entry.id) {
             return Err(anyhow!(
@@ -1051,6 +1079,7 @@ impl Plugin for AppsPlugin {
                     .get("id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("id is required"))?;
+                self.ensure_not_referenced_by_stack(id)?;
                 self.store()?.delete(APPS_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed":id}))
             }
@@ -1075,6 +1104,7 @@ impl Plugin for AppsPlugin {
                     .and_then(|value| value.as_str())
                     .filter(|id| portable_identifier(id))
                     .ok_or_else(|| anyhow!("catalog id is required"))?;
+                self.ensure_catalog_is_not_installed_or_stacked(id)?;
                 self.store()?.delete(CATALOG_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed":id}))
             }
@@ -1312,6 +1342,63 @@ mod tests {
             plugin
                 .operation_resource("remove_catalog", &serde_json::json!({"id":"../unsafe"}))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn installed_or_stacked_catalog_metadata_cannot_be_removed() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let app = App {
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            url: "https://media.example".into(),
+            embed_url: None,
+            icon: None,
+            enabled: true,
+        };
+        store
+            .put(
+                APPS_NAMESPACE,
+                &app.id,
+                &serde_json::to_string(&app).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            plugin
+                .ensure_catalog_is_not_installed_or_stacked("jellyfin")
+                .is_err()
+        );
+
+        store.delete(APPS_NAMESPACE, "jellyfin").unwrap();
+        let stack = AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: "media".into(),
+            name: "Media".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["jellyfin".into()],
+            network: "media-private".into(),
+            enabled: true,
+        };
+        store
+            .put(
+                STACKS_NAMESPACE,
+                &stack.id,
+                &serde_json::to_string(&stack).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            plugin
+                .ensure_catalog_is_not_installed_or_stacked("jellyfin")
+                .is_err()
+        );
+        assert!(plugin.ensure_not_referenced_by_stack("jellyfin").is_err());
+        assert!(
+            plugin
+                .ensure_catalog_is_not_installed_or_stacked("unrelated")
+                .is_ok()
         );
     }
 
