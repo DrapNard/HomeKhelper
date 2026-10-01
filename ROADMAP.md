@@ -120,14 +120,20 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   include permissions.
 - Local versioned backup and one-way sync foundations confined to managed roots. Versions can be
   listed and restored atomically only into a new managed directory, never over source data.
+- `backup.sftp` persists only pinned destination plans and uses an on-demand OpenSSH adapter when
+  the fixed local tools are present. It pins a single presented host key before SecretStore access,
+  writes a transient mode-0600 identity and `known_hosts` pair, clears SSH configuration, and
+  rechecks the pin immediately before transfer. The adapter has subprocess-boundary coverage;
+  an isolated live SFTP-server VM transfer remains to be added.
 
 ### Remaining
 
 - **Partial:** Samba accounts are provisioned from SecretStore references and `allowed_users` is
   validated by both core and helper. VM coverage verifies secret provisioning and rejects missing
   identities; broader administration UX and failure coverage remain.
-- **Planned:** S3, SFTP, SMB, cloud and removable-media backup providers, plus retention and
-  restore UI.
+- **Partial:** SFTP has a hardened OpenSSH vertical path, but still needs a live isolated-server
+  integration test and operator UX. S3, SMB, cloud and removable-media providers, retention and
+  broader restore UI remain planned.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.
 - **Planned:** explicit firewall/NAT/DNS providers; reverse proxy never implies public exposure.
