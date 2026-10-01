@@ -4705,6 +4705,11 @@ async function renderBackupsManager(root) {
     edit.className = 'link-button';
     edit.textContent = 'Edit';
     edit.onclick = () => backupEditor(root, job);
+    const versions = document.createElement('button');
+    versions.type = 'button';
+    versions.className = 'link-button';
+    versions.textContent = 'Versions';
+    versions.onclick = () => backupVersionsEditor(root, job);
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.className = 'link-button danger-button';
@@ -4721,12 +4726,76 @@ async function renderBackupsManager(root) {
         remove.disabled = false;
       }
     };
-    controls.append(run, edit, remove);
+    controls.append(run, versions, edit, remove);
     card.append(top, paths, controls);
     grid.append(card);
   }
   shell.append(grid);
   root.append(shell);
+}
+
+async function backupVersionsEditor(root, job) {
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'settings-panel';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = `${job.name} · versions`;
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'link-button';
+  back.textContent = 'Back to backups';
+  back.onclick = () => renderBackupsManager(root);
+  heading.append(title, back);
+  editor.append(heading);
+  try {
+    const versions = await pluginOperation('backup.core', 'list_versions', { id: job.id });
+    if (!versions.length) {
+      const empty = document.createElement('p');
+      empty.className = 'empty-app';
+      empty.textContent = 'No completed versions yet.';
+      editor.append(empty);
+    }
+    for (const version of versions) {
+      const row = document.createElement('div');
+      row.className = 'setting-row';
+      const label = document.createElement('span');
+      label.textContent = `${version.id} · ${version.files} file${version.files === 1 ? '' : 's'}`;
+      const restore = document.createElement('button');
+      restore.type = 'button';
+      restore.className = 'soft-button';
+      restore.textContent = 'Restore';
+      restore.onclick = async () => {
+        const destination = window.prompt(
+          'Restore into a new managed folder (for example restored/documents):',
+          `restored/${job.id}-${version.id}`,
+        );
+        if (!destination) return;
+        restore.disabled = true;
+        try {
+          await pluginOperation('backup.core', 'restore', {
+            id: job.id,
+            version: version.id,
+            destination,
+          });
+          toast(`Restored into ${destination}`);
+        } catch (error) {
+          toast(errorMessage(error, 'The version could not be restored.'));
+        } finally {
+          restore.disabled = false;
+        }
+      };
+      row.append(label, restore);
+      editor.append(row);
+    }
+  } catch (error) {
+    const failed = document.createElement('p');
+    failed.className = 'login-error';
+    failed.textContent = errorMessage(error, 'Could not load backup versions.');
+    editor.append(failed);
+  }
+  root.append(editor);
 }
 
 function escapeHtml(value) {
