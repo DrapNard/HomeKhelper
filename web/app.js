@@ -4761,7 +4761,7 @@ async function backupVersionsEditor(root, job) {
       const row = document.createElement('div');
       row.className = 'setting-row';
       const label = document.createElement('span');
-      label.textContent = `${version.id} · ${version.files} file${version.files === 1 ? '' : 's'}`;
+      label.textContent = `Version ${version.version}`;
       const restore = document.createElement('button');
       restore.type = 'button';
       restore.className = 'soft-button';
@@ -4769,14 +4769,14 @@ async function backupVersionsEditor(root, job) {
       restore.onclick = async () => {
         const destination = window.prompt(
           'Restore into a new managed folder (for example restored/documents):',
-          `restored/${job.id}-${version.id}`,
+          `restored/${job.id}-${version.version}`,
         );
         if (!destination) return;
         restore.disabled = true;
         try {
           await pluginOperation('backup.core', 'restore', {
             id: job.id,
-            version: version.id,
+            version: version.version,
             destination,
           });
           toast(`Restored into ${destination}`);
