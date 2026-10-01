@@ -736,8 +736,22 @@ async fn main() -> Result<()> {
             .register(Arc::new(MacosVirtualizationPlugin))
             .await?;
     }
+    // Managed user data belongs beside the state database. A systemd unit has no writable
+    // working directory, so relative `data/` paths would otherwise point outside its declared
+    // writable state and make backup, sync and SFTP appear available while always failing.
+    let managed_data_root = config
+        .state_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("data");
+    std::fs::create_dir_all(&managed_data_root).context("create managed data root")?;
+    let backup_data_root = managed_data_root.join("backups");
+    let sync_data_root = managed_data_root.join("sync");
     core.plugins
-        .register(Arc::new(BackupPlugin::new("data", "data/backups")))
+        .register(Arc::new(BackupPlugin::new(
+            &managed_data_root,
+            &backup_data_root,
+        )))
         .await?;
     let sftp_secrets_root = config
         .state_path
@@ -746,7 +760,7 @@ async fn main() -> Result<()> {
         .join("secrets");
     let sftp: Arc<dyn Plugin> = match OpenSshSftpAdapter::system() {
         Some(adapter) => Arc::new(BackupSftpPlugin::with_secret_store_and_adapter(
-            "data",
+            &managed_data_root,
             Arc::from(platform_default(sftp_secrets_root)),
             Arc::new(adapter),
         )),
@@ -759,7 +773,10 @@ async fn main() -> Result<()> {
     };
     core.plugins.register(sftp).await?;
     core.plugins
-        .register(Arc::new(SyncPlugin::new("data", "data/sync")))
+        .register(Arc::new(SyncPlugin::new(
+            &managed_data_root,
+            &sync_data_root,
+        )))
         .await?;
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(StoragePlugin)).await?;
