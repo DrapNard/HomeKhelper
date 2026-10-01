@@ -846,6 +846,69 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn openssh_adapter_rechecks_the_pin_and_keeps_the_credential_out_of_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("homekhelper-sftp-tools-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let keyscan = root.join("ssh-keyscan");
+        let keygen = root.join("ssh-keygen");
+        let sftp = root.join("sftp");
+        let marker = root.join("uploaded");
+        write_executable(
+            &keyscan,
+            "#!/bin/sh\nprintf '%s\\n' 'backup.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'\n",
+        );
+        write_executable(
+            &keygen,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '256 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= backup.example.test (ED25519)'\n",
+        );
+        write_executable(
+            &sftp,
+            &format!(
+                "#!/bin/sh\nidentity=''\nbatch=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -i) identity=$2; shift 2 ;;\n    -b) batch=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ntest \"$(cat \"$identity\")\" = test-private-key\ngrep -F -- 'put -r --' \"$batch\" >/dev/null\nprintf uploaded > '{}'\n",
+                marker.display()
+            ),
+        );
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file.txt"), b"content").unwrap();
+        let adapter = OpenSshSftpAdapter {
+            ssh_keyscan: keyscan,
+            ssh_keygen: keygen,
+            sftp,
+        };
+        let endpoint = SftpEndpoint {
+            host: "backup.example.test".into(),
+            port: 22,
+            username: "backup".into(),
+            remote_path: "/backups/home".into(),
+            host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        };
+        adapter.verify_host_key(&endpoint).await.unwrap();
+        let report = adapter
+            .upload(SftpTransferRequest {
+                endpoint,
+                source,
+                files: 1,
+                bytes: 7,
+                credential: Zeroizing::new(b"test-private-key".to_vec()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(report, SftpTransferReport { files: 1, bytes: 7 });
+        assert_eq!(fs::read_to_string(marker).unwrap(), "uploaded");
+        fs::remove_dir_all(root).unwrap();
+
+        fn write_executable(path: &Path, contents: &str) {
+            fs::write(path, contents).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn host_key_failure_never_reads_the_sftp_secret() {
         let root =
