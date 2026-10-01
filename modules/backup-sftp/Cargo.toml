@@ -15,3 +15,7 @@ homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
 tokio.workspace = true
 zeroize.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+homekhelper-events = { path = "../../crates/homekhelper-events" }

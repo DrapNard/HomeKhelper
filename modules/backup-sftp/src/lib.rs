@@ -480,6 +480,41 @@ impl Plugin for BackupSftpPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homekhelper_events::EventBus;
+    use homekhelper_plugin_api::PluginContext;
+    use homekhelper_secrets::SecretBackendKind;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSecrets(AtomicUsize);
+
+    #[async_trait]
+    impl SecretStore for CountingSecrets {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::EncryptedVault
+        }
+        async fn put(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        async fn get(&self, _: &str, _: &str) -> Result<Option<Vec<u8>>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(b"test-private-key".to_vec()))
+        }
+        async fn delete(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct RejectingAdapter;
+
+    #[async_trait]
+    impl SftpTransferAdapter for RejectingAdapter {
+        async fn verify_host_key(&self, _: &SftpEndpoint) -> Result<()> {
+            bail!("pinned host key did not match")
+        }
+        async fn upload(&self, _: SftpTransferRequest) -> Result<SftpTransferReport> {
+            bail!("upload must not run after a failed host-key verification")
+        }
+    }
 
     fn plan() -> SftpBackupPlan {
         SftpBackupPlan {
@@ -525,5 +560,38 @@ mod tests {
                 .operation_resource("upsert", &serde_json::json!({"id":"../offsite"}))
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn host_key_failure_never_reads_the_sftp_secret() {
+        let root =
+            std::env::temp_dir().join(format!("homekhelper-sftp-order-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("source")).unwrap();
+        fs::write(root.join("source/file.txt"), b"content").unwrap();
+        let secrets = Arc::new(CountingSecrets(AtomicUsize::new(0)));
+        let plugin = BackupSftpPlugin::with_secret_store_and_adapter(
+            &root,
+            secrets.clone(),
+            Arc::new(RejectingAdapter),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .store()
+            .unwrap()
+            .put(
+                PLANS_NAMESPACE,
+                "offsite",
+                &serde_json::to_string(&plan()).unwrap(),
+            )
+            .unwrap();
+        assert!(plugin.run("offsite", "source", 1024).await.is_err());
+        assert_eq!(secrets.0.load(Ordering::SeqCst), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 }
