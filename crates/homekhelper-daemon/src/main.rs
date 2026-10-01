@@ -12,7 +12,7 @@ use homekhelper_module_apps::AppsPlugin;
 use homekhelper_module_archive::ArchivePlugin;
 use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_backup::BackupPlugin;
-use homekhelper_module_backup_sftp::BackupSftpPlugin;
+use homekhelper_module_backup_sftp::{BackupSftpPlugin, OpenSshSftpAdapter};
 #[cfg(target_os = "linux")]
 use homekhelper_module_devices::DevicesPlugin;
 use homekhelper_module_dns_core::DnsCorePlugin;
@@ -739,9 +739,25 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(BackupPlugin::new("data", "data/backups")))
         .await?;
-    core.plugins
-        .register(Arc::new(BackupSftpPlugin::default()))
-        .await?;
+    let sftp_secrets_root = config
+        .state_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("secrets");
+    let sftp: Arc<dyn Plugin> = match OpenSshSftpAdapter::system() {
+        Some(adapter) => Arc::new(BackupSftpPlugin::with_secret_store_and_adapter(
+            "data",
+            Arc::from(platform_default(sftp_secrets_root)),
+            Arc::new(adapter),
+        )),
+        None => {
+            tracing::warn!(
+                "OpenSSH SFTP tools are unavailable; backup.sftp transfers will fail closed"
+            );
+            Arc::new(BackupSftpPlugin::default())
+        }
+    };
+    core.plugins.register(sftp).await?;
     core.plugins
         .register(Arc::new(SyncPlugin::new("data", "data/sync")))
         .await?;

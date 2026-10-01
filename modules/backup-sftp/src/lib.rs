@@ -1,9 +1,9 @@
 //! Optional, capability-injected SFTP backup transfers.
 //!
-//! The module never invokes `ssh` or `sftp`, and does not implement an SSH stack itself. A
-//! trusted transport adapter must first verify the pinned host key and is only then given a
-//! transient credential resolved from `SecretStore`. This keeps process arguments, SQLite and
-//! persisted plans free of private keys and passwords.
+//! The module uses a trusted, short-lived OpenSSH adapter when it is available. A transport
+//! adapter must first verify the pinned host key and is only then given a transient credential
+//! resolved from `SecretStore`. This keeps process arguments, SQLite and persisted plans free of
+//! private keys and passwords.
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -18,7 +18,9 @@ use std::{
     fs,
     net::IpAddr,
     path::{Component, Path, PathBuf},
+    process::Command,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 use zeroize::Zeroizing;
 
@@ -27,6 +29,8 @@ const SECRET_NAMESPACE: &str = "backup.sftp";
 const DEFAULT_MAX_TRANSFER_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_TRANSFER_FILES: u64 = 100_000;
+const OPENSSH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const OPENSSH_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 /// An SFTP destination. `credential_secret_key` is an opaque SecretStore reference, never a
 /// password, private key, URI userinfo value, or arbitrary SSH option.
@@ -91,6 +95,264 @@ impl SftpTransferRequest {
 pub trait SftpTransferAdapter: Send + Sync {
     async fn verify_host_key(&self, endpoint: &SftpEndpoint) -> Result<()>;
     async fn upload(&self, request: SftpTransferRequest) -> Result<SftpTransferReport>;
+}
+
+/// A short-lived OpenSSH transport adapter.
+///
+/// It does not keep a client process, key, connection or worker alive at idle. Every transfer
+/// scans the presented key, retains only the line matching the pinned fingerprint in a private
+/// temporary `known_hosts`, and starts `sftp` with an empty SSH configuration. The secret is
+/// written as a mode-0600 temporary identity file only for the child process and is removed on
+/// every exit path.
+pub struct OpenSshSftpAdapter {
+    ssh_keyscan: PathBuf,
+    ssh_keygen: PathBuf,
+    sftp: PathBuf,
+}
+
+impl OpenSshSftpAdapter {
+    pub fn system() -> Option<Self> {
+        let adapter = Self {
+            ssh_keyscan: PathBuf::from("/usr/bin/ssh-keyscan"),
+            ssh_keygen: PathBuf::from("/usr/bin/ssh-keygen"),
+            sftp: PathBuf::from("/usr/bin/sftp"),
+        };
+        (adapter.ssh_keyscan.is_file() && adapter.ssh_keygen.is_file() && adapter.sftp.is_file())
+            .then_some(adapter)
+    }
+
+    fn matching_known_host(&self, endpoint: &SftpEndpoint) -> Result<String> {
+        let scanned = bounded_command(
+            Command::new(&self.ssh_keyscan)
+                .arg("-T")
+                .arg("10")
+                .arg("-p")
+                .arg(endpoint.port.to_string())
+                .arg("-t")
+                .arg("ed25519,ecdsa,rsa")
+                .arg(&endpoint.host),
+            "OpenSSH host-key scan",
+        )?;
+        for line in scanned.lines().filter(|line| !line.trim().is_empty()) {
+            let fingerprint = bounded_command_with_input(
+                Command::new(&self.ssh_keygen)
+                    .arg("-lf")
+                    .arg("-")
+                    .arg("-E")
+                    .arg("sha256"),
+                line.as_bytes(),
+                "OpenSSH host-key fingerprint",
+            )?;
+            if fingerprint
+                .split_ascii_whitespace()
+                .any(|part| part == endpoint.host_fingerprint)
+            {
+                return Ok(format!("{line}\n"));
+            }
+        }
+        bail!("pinned SFTP host key did not match the presented server key")
+    }
+}
+
+#[async_trait]
+impl SftpTransferAdapter for OpenSshSftpAdapter {
+    async fn verify_host_key(&self, endpoint: &SftpEndpoint) -> Result<()> {
+        let adapter = self.clone_for_worker();
+        let endpoint = endpoint.clone();
+        tokio::task::spawn_blocking(move || adapter.matching_known_host(&endpoint))
+            .await
+            .map_err(|_| anyhow!("SFTP host-key worker terminated unexpectedly"))??;
+        Ok(())
+    }
+
+    async fn upload(&self, request: SftpTransferRequest) -> Result<SftpTransferReport> {
+        let adapter = self.clone_for_worker();
+        tokio::task::spawn_blocking(move || adapter.upload_blocking(request))
+            .await
+            .map_err(|_| anyhow!("SFTP transfer worker terminated unexpectedly"))?
+    }
+}
+
+impl OpenSshSftpAdapter {
+    fn clone_for_worker(&self) -> Self {
+        Self {
+            ssh_keyscan: self.ssh_keyscan.clone(),
+            ssh_keygen: self.ssh_keygen.clone(),
+            sftp: self.sftp.clone(),
+        }
+    }
+
+    fn upload_blocking(&self, request: SftpTransferRequest) -> Result<SftpTransferReport> {
+        // Re-verify immediately before the authenticated connection. This avoids trusting a
+        // stale scan between the first pre-secret check and the actual transfer.
+        let known_host = self.matching_known_host(&request.endpoint)?;
+        if request.credential().contains(&0) {
+            bail!("SFTP private key contains a NUL byte")
+        }
+        let workspace = PrivateWorkspace::create()?;
+        let known_hosts = workspace.path.join("known_hosts");
+        let identity = workspace.path.join("identity");
+        let batch = workspace.path.join("batch");
+        write_private_file(&known_hosts, known_host.as_bytes())?;
+        write_private_file(&identity, request.credential())?;
+        let local = sftp_quote(&request.source)?;
+        let remote = sftp_quote(Path::new(&request.endpoint.remote_path))?;
+        write_private_file(&batch, format!("put -r -- {local} {remote}\n").as_bytes())?;
+        let destination = format!("{}@{}", request.endpoint.username, request.endpoint.host);
+        bounded_command(
+            Command::new(&self.sftp)
+                .arg("-F")
+                .arg("/dev/null")
+                .arg("-P")
+                .arg(request.endpoint.port.to_string())
+                .arg("-oBatchMode=yes")
+                .arg("-oIdentitiesOnly=yes")
+                .arg("-oPasswordAuthentication=no")
+                .arg("-oKbdInteractiveAuthentication=no")
+                .arg("-oStrictHostKeyChecking=yes")
+                .arg(format!("-oUserKnownHostsFile={}", known_hosts.display()))
+                .arg("-oGlobalKnownHostsFile=/dev/null")
+                .arg("-i")
+                .arg(identity)
+                .arg("-b")
+                .arg(batch)
+                .arg("--")
+                .arg(destination)
+                .env_clear()
+                .env("HOME", &workspace.path)
+                .env("LANG", "C")
+                .env("PATH", "/usr/bin:/bin"),
+            "SFTP transfer",
+        )?;
+        Ok(SftpTransferReport {
+            files: request.files,
+            bytes: request.bytes,
+        })
+    }
+}
+
+struct PrivateWorkspace {
+    path: PathBuf,
+}
+
+impl PrivateWorkspace {
+    fn create() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("homekhelper-sftp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).context("create private SFTP workspace")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self { path })
+    }
+}
+
+impl Drop for PrivateWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+    fs::write(path, contents).with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn bounded_command(command: &mut Command, description: &str) -> Result<String> {
+    let workspace = PrivateWorkspace::create()?;
+    let stdout_path = workspace.path.join("stdout");
+    let stderr_path = workspace.path.join("stderr");
+    command
+        .stdout(std::process::Stdio::from(fs::File::create(&stdout_path)?))
+        .stderr(std::process::Stdio::from(fs::File::create(&stderr_path)?));
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("start {description}"))?;
+    let status = wait_for_command(&mut child, description)?;
+    let stdout = read_bounded_output(&stdout_path, description)?;
+    let stderr = read_bounded_output(&stderr_path, description)?;
+    if !status.success() {
+        bail!(
+            "{description} failed with {status}: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )
+    }
+    String::from_utf8(stdout).context("OpenSSH emitted non-UTF-8 output")
+}
+
+fn bounded_command_with_input(
+    command: &mut Command,
+    input: &[u8],
+    description: &str,
+) -> Result<String> {
+    use std::io::Write;
+    let workspace = PrivateWorkspace::create()?;
+    let stdout_path = workspace.path.join("stdout");
+    let stderr_path = workspace.path.join("stderr");
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(fs::File::create(&stdout_path)?))
+        .stderr(std::process::Stdio::from(fs::File::create(&stderr_path)?))
+        .spawn()
+        .with_context(|| format!("start {description}"))?;
+    child
+        .stdin
+        .take()
+        .context("OpenSSH fingerprint stdin unavailable")?
+        .write_all(input)?;
+    let status = wait_for_command(&mut child, description)?;
+    let stdout = read_bounded_output(&stdout_path, description)?;
+    let stderr = read_bounded_output(&stderr_path, description)?;
+    if !status.success() {
+        bail!(
+            "{description} failed with {status}: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )
+    }
+    String::from_utf8(stdout).context("OpenSSH emitted non-UTF-8 output")
+}
+
+fn wait_for_command(
+    child: &mut std::process::Child,
+    description: &str,
+) -> Result<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + OPENSSH_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{description} timed out")
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn read_bounded_output(path: &Path, description: &str) -> Result<Vec<u8>> {
+    let size = fs::metadata(path)?.len();
+    if size > OPENSSH_OUTPUT_LIMIT as u64 {
+        bail!("{description} produced excessive output")
+    }
+    fs::read(path).with_context(|| format!("read {description} output"))
+}
+
+fn sftp_quote(path: &Path) -> Result<String> {
+    let value = path.to_string_lossy();
+    if value.is_empty() || value.bytes().any(|byte| byte.is_ascii_control()) {
+        bail!("SFTP path contains an unsupported control character")
+    }
+    Ok(format!(
+        "\"{}\"",
+        value.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 pub struct BackupSftpPlugin {
@@ -559,6 +821,28 @@ mod tests {
             plugin
                 .operation_resource("upsert", &serde_json::json!({"id":"../offsite"}))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_paths_are_quoted_and_control_characters_are_rejected() {
+        assert_eq!(
+            sftp_quote(Path::new("/managed/a \"quoted\" file"))
+                .expect("ordinary path must be representable"),
+            "\"/managed/a \\\"quoted\\\" file\""
+        );
+        assert!(sftp_quote(Path::new("/managed/a\ncommand")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_workspace_is_not_group_or_world_accessible() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = PrivateWorkspace::create().expect("private workspace");
+        assert_eq!(
+            fs::metadata(&workspace.path).unwrap().permissions().mode() & 0o777,
+            0o700
         );
     }
 
