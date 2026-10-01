@@ -1031,12 +1031,14 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "homekhelper-events",
  "homekhelper-plugin-api",
  "homekhelper-secrets",
  "homekhelper-state",
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
  "zeroize",
 ]
 
