@@ -152,6 +152,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - `vpn.openvpn` bounded, status-only management-socket provider.
 - `nodes.core`, `nodes.mesh`, `nodes.primary-secondary`: membership, revocation, signed endpoint
   advertisements and mode boundaries. Routing is a hint and never an authorization decision.
+- Two isolated Debian VMs connected only through a private QEMU link prove real daemon-to-daemon
+  HTTPS transport: private-CA validation, SecretStore bearer credentials, signed enrollment,
+  primary/secondary policy delivery, endpoint selection and endpoint withdrawal after a failure.
 
 ### Remaining
 
