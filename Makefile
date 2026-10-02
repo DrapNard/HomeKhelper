@@ -1,4 +1,4 @@
-.PHONY: check test security-audit api-e2e plugins-generation-e2e vm-provision install-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e generation-vm-e2e tpm-vm-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e sftp-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check docs-check release-preflight
+.PHONY: check test security-audit api-e2e plugins-generation-e2e vm-provision install-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e generation-vm-e2e tpm-vm-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e sftp-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e vm-e2e run daemon ui generation perf format format-check packaging-check docs-check release-preflight
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -77,6 +77,9 @@ keycloak-oidc-vm-e2e:
 
 kanidm-oidc-vm-e2e:
 	tools/kanidm_oidc_vm_e2e.sh
+
+authentik-oidc-vm-e2e:
+	tools/authentik_oidc_vm_e2e.sh
 
 # This validates the checked-in, loopback-only Authentik fixture.  It does not start containers.
 # See docs/development/authentik-oidc-fixture.md for the explicitly opt-in runtime procedure.
