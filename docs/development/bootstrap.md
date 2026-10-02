@@ -188,6 +188,21 @@ make install-vm-e2e
 
 `make vm-e2e` includes this check before the policy, share, SecretStore, and browser checks.
 
+### SFTP destination transfer
+
+The SFTP test installs OpenSSH only inside that disposable VM, creates a short-lived SFTP-only
+account, stores its generated private key through SecretStore, and exercises the browser-session
+and CSRF API path. It verifies that the OpenSSH adapter pins the local host key and that the
+uploaded managed source reaches the actual SFTP destination. The temporary account, key, sshd
+restriction and managed source are removed afterwards.
+
+```bash
+HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13 \
+HOMEKHELPER_SFTP_VM_E2E=1 \
+HOMEKHELPER_VM_ADMIN_PASSWORD='test-only-password' \
+make sftp-vm-e2e
+```
+
 ### Dedicated Btrfs and TPM VM devices
 
 The VM provisioner can additionally create a separate, empty QCOW2 disk and attach an emulated

@@ -123,16 +123,17 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - `backup.sftp` persists only pinned destination plans and uses an on-demand OpenSSH adapter when
   the fixed local tools are present. It pins a single presented host key before SecretStore access,
   writes a transient mode-0600 identity and `known_hosts` pair, clears SSH configuration, and
-  rechecks the pin immediately before transfer. The adapter has subprocess-boundary coverage;
-  an isolated live SFTP-server VM transfer remains to be added.
+  rechecks the pin immediately before transfer. Its disposable Debian VM test creates an
+  SFTP-only account and proves a real session/CSRF-driven transfer reaches the pinned local
+  OpenSSH destination.
 
 ### Remaining
 
 - **Partial:** Samba accounts are provisioned from SecretStore references and `allowed_users` is
   validated by both core and helper. VM coverage verifies secret provisioning and rejects missing
   identities; broader administration UX and failure coverage remain.
-- **Partial:** SFTP has a hardened OpenSSH vertical path, but still needs a live isolated-server
-  integration test and operator UX. S3, SMB, cloud and removable-media providers, retention and
+- **Partial:** SFTP has a hardened OpenSSH vertical path and a live isolated-server integration
+  test, but still needs operator UX. S3, SMB, cloud and removable-media providers, retention and
   broader restore UI remain planned.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.

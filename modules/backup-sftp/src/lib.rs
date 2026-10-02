@@ -134,13 +134,25 @@ impl OpenSshSftpAdapter {
             "OpenSSH host-key scan",
         )?;
         for line in scanned.lines().filter(|line| !line.trim().is_empty()) {
+            // `ssh-keyscan` emits a known_hosts line (`host key-type base64-key`), while
+            // `ssh-keygen -lf -` accepts a public-key line (`key-type base64-key`). Passing the
+            // former directly works with neither OpenSSH 9 nor 10 and made a pinned, real
+            // server fail before authentication. Retain the original line only for
+            // `known_hosts`; fingerprint its key material in the format ssh-keygen requires.
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(_host), Some(key_type), Some(encoded_key), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let public_key = format!("{key_type} {encoded_key}\n");
             let fingerprint = bounded_command_with_input(
                 Command::new(&self.ssh_keygen)
                     .arg("-lf")
                     .arg("-")
                     .arg("-E")
                     .arg("sha256"),
-                line.as_bytes(),
+                public_key.as_bytes(),
                 "OpenSSH host-key fingerprint",
             )?;
             if fingerprint
@@ -864,7 +876,7 @@ mod tests {
         );
         write_executable(
             &keygen,
-            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '256 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= backup.example.test (ED25519)'\n",
+            "#!/bin/sh\nkey=$(cat)\ntest \"$key\" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'\nprintf '%s\\n' '256 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= backup.example.test (ED25519)'\n",
         );
         write_executable(
             &sftp,
