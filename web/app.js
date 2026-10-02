@@ -551,7 +551,10 @@ async function refresh() {
 function renderApps(apps) {
   const root = document.querySelector('#apps');
   const add = document.querySelector('[data-action="add-app"]');
-  add.hidden = appsUnavailable;
+  // Launcher creation is an administrative catalogue action.  App-specific ACLs may grant a
+  // household user visibility/opening rights, but must not leave a misleading create control in
+  // their dashboard (the API independently enforces this too).
+  add.hidden = appsUnavailable || !currentSubject?.roles?.includes('administrator');
   root.replaceChildren();
   const enabled = apps.filter((app) => app.enabled);
   if (!enabled.length) {
@@ -1701,6 +1704,10 @@ function openRuleDialog(seed = {}) {
   const dialog = document.querySelector('#create-acl-rule-dialog');
   const form = document.querySelector('#create-acl-rule-form');
   form.reset();
+  // The Apps listing is a separate, deliberately narrow plugin boundary.  Quick access creates
+  // this prerequisite alongside an app-specific allow rule, so an administrator does not need
+  // to discover an unrelated plugin ACL before a family account can see its permitted launcher.
+  form.dataset.ensureAppsWorkspace = seed.ensureAppsWorkspace ? 'true' : '';
   form.elements.id.value = seed.id || '';
   form.elements.priority.value = String(seed.priority ?? 100);
   form.elements.subject_kind.value = seed.subjectKind || 'group';
@@ -1726,6 +1733,7 @@ function openAccessRuleForResource({ id, resource, action, label }) {
     resource,
     action,
     effect: 'allow',
+    ensureAppsWorkspace: resource.startsWith('app:') && action === 'app.view',
   });
   toast(`Choose the subject and access effect for ${label}.`);
 }
@@ -1799,6 +1807,10 @@ function renderQuickAccess() {
         resource: selected.resource,
         action: selected.action,
         effect,
+        ensureAppsWorkspace:
+          effect === 'allow' &&
+          selected.resource.startsWith('app:') &&
+          selected.action === 'app.view',
       });
     };
     allow.onclick = () => open('allow');
@@ -1994,18 +2006,47 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
     return;
   }
   try {
+    const rule = {
+      id: form.get('id').trim(),
+      priority: Number(form.get('priority')),
+      subject: subjectKind === 'everyone' ? 'everyone' : { [subjectKind]: subjectValue },
+      resource: form.get('resource').trim(),
+      action: form.get('action').trim(),
+      effect: form.get('effect'),
+    };
     await json('/api/v1/policy/rules', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        id: form.get('id').trim(),
-        priority: Number(form.get('priority')),
-        subject: subjectKind === 'everyone' ? 'everyone' : { [subjectKind]: subjectValue },
-        resource: form.get('resource').trim(),
-        action: form.get('action').trim(),
-        effect: form.get('effect'),
-      }),
+      body: JSON.stringify(rule),
     });
+    if (form.dataset.ensureAppsWorkspace === 'true') {
+      const rules = await json('/api/v1/policy/rules');
+      const hasWorkspaceAccess = rules.some(
+        (existing) =>
+          subjectLabel(existing.subject) === subjectLabel(rule.subject) &&
+          existing.resource === 'plugin:apps.core' &&
+          existing.action === 'plugin.view' &&
+          existing.effect === 'allow',
+      );
+      if (!hasWorkspaceAccess) {
+        const workspaceId = `${subjectKind}-${subjectValue}-apps-core-view`.replace(
+          /[^A-Za-z0-9._-]/g,
+          '-',
+        );
+        await json('/api/v1/policy/rules', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: workspaceId.slice(0, 128),
+            priority: rule.priority,
+            subject: rule.subject,
+            resource: 'plugin:apps.core',
+            action: 'plugin.view',
+            effect: 'allow',
+          }),
+        });
+      }
+    }
     document.querySelector('#create-acl-rule-dialog').close();
     renderAclRules(await json('/api/v1/policy/rules'));
     toast('Access rule saved');

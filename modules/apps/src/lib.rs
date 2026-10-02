@@ -929,7 +929,11 @@ impl Plugin for AppsPlugin {
                 title: "List applications".into(),
                 description: "List configured applications.".into(),
                 kind: OperationKind::Query,
-                capability: "app.view".into(),
+                // Listing enters the Apps workspace, while each result is subsequently filtered
+                // against its own `app:<id> / app.view` rule in `invoke_with_context`.  Keeping
+                // these two boundaries distinct lets an administrator grant access to one app
+                // without accidentally exposing every configured launcher.
+                capability: "plugin.view".into(),
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
@@ -1584,6 +1588,22 @@ mod tests {
             .find(|operation| operation.id == "validate_compose")
             .unwrap();
         assert_eq!(operation.capability, "app.compose.import");
+    }
+
+    #[test]
+    fn app_listing_requires_workspace_visibility_before_per_app_filtering() {
+        let operation = AppsPlugin::default()
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "list")
+            .unwrap();
+        assert_eq!(operation.capability, "plugin.view");
+        assert_eq!(
+            AppsPlugin::default()
+                .operation_resource("list", &serde_json::json!({}))
+                .unwrap(),
+            "plugin:apps.core"
+        );
     }
 
     #[test]

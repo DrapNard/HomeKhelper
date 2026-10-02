@@ -120,6 +120,113 @@ def evaluate(devtools: DevTools, expression: str) -> str:
     return detail.get("value", "")
 
 
+def verify_restricted_apps_workspace(password: str) -> None:
+    """Open a second, clean browser profile as the account configured by the admin UI.
+
+    This deliberately does not reuse the administrator's cookie.  It proves the UI quick-access
+    path grants the Apps workspace *and* exposes only the specifically allowed launcher.
+    """
+    profile = Path(f"/tmp/homekhelper-ui-browser-restricted-{secrets.token_hex(12)}")
+    reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    reservation.bind(("127.0.0.1", DEBUG_PORT))
+    debug_port = reservation.getsockname()[1]
+    reservation.close()
+    process = subprocess.Popen(
+        [
+            CHROMIUM,
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            f"--user-data-dir={profile}",
+            "--remote-debugging-address=127.0.0.1",
+            f"--remote-debugging-port={debug_port}",
+            BASE_URL,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    devtools: DevTools | None = None
+    try:
+        for _ in range(50):
+            try:
+                devtools = DevTools(page_websocket_url(debug_port))
+                break
+            except (OSError, urllib.error.URLError):
+                time.sleep(0.1)
+        if devtools is None:
+            raise RuntimeError("restricted-user Chromium DevTools endpoint did not start")
+        login = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                    const response = await fetch('/api/v1/auth/login', {{
+                      method: 'POST', headers: {{'content-type': 'application/json'}},
+                      body: JSON.stringify({{username: 'browser-e2e-user', password: {json.dumps(password)}}})
+                    }});
+                    return JSON.stringify({{status: response.status, session: await response.json()}});
+                }})()""",
+            )
+        )
+        if login["status"] != 200 or not login["session"].get("csrf_token"):
+            raise RuntimeError("restricted user could not establish a browser session")
+        devtools.command("Page.navigate", url=BASE_URL)
+        time.sleep(0.8)
+        result = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    for (let attempt = 0; attempt < 40; attempt += 1) {
+                      const names = [...document.querySelectorAll('#apps .app-name')]
+                        .map(node => node.textContent.trim());
+                      if (names.includes('Browser E2E Access')) break;
+                      await delay(50);
+                    }
+                    const listed = await fetch('/api/v1/plugins/apps.core/operations/list', {
+                      method: 'POST', headers: {'content-type': 'application/json'}, body: '{}'
+                    });
+                    const apps = listed.ok ? await listed.json() : [];
+                    const users = await fetch('/api/v1/users');
+                    const mutation = await fetch('/api/v1/plugins/apps.core/operations/upsert', {
+                      method: 'POST', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({id: 'browser-e2e-access', name: 'Attempted mutation', url: 'https://example.invalid', enabled: true})
+                    });
+                    const names = [...document.querySelectorAll('#apps .app-name')]
+                      .map(node => node.textContent.trim());
+                    return JSON.stringify({
+                      listed: listed.status,
+                      visible: apps.map(app => app.id),
+                      cards: names,
+                      users: users.status,
+                      mutation: mutation.status,
+                      addHidden: document.querySelector('[data-action="add-app"]').hidden
+                    });
+                })()""",
+            )
+        )
+        expected = {
+            "listed": 200,
+            "visible": ["browser-e2e-access"],
+            "cards": ["Browser E2E Access"],
+            "users": 403,
+            "mutation": 403,
+            "addHidden": True,
+        }
+        if result != expected:
+            raise RuntimeError(f"restricted Apps workspace flow failed: {result}")
+    finally:
+        if devtools is not None:
+            devtools.close()
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        shutil.rmtree(profile, ignore_errors=True)
+
+
 def main() -> None:
     password = os.environ["HOMEKHELPER_UI_PASSWORD"]
     profile = Path(f"/tmp/homekhelper-ui-browser-{secrets.token_hex(12)}")
@@ -275,18 +382,46 @@ def main() -> None:
                     await delay(350);
                     const membershipSaved = (await fetch('/api/v1/users').then(response => response.json()))
                       .some(user => user.username === 'browser-e2e-user' && user.groups.includes('browser-e2e-group'));
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const request = (url, options = {}) => fetch(url, {
+                      ...options, credentials: 'same-origin',
+                      headers: {'x-csrf-token': csrf, ...(options.headers || {})}
+                    });
+                    const accessAppSaved = await request('/api/v1/plugins/apps.core/operations/upsert', {
+                      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({
+                        id: 'browser-e2e-access', name: 'Browser E2E Access',
+                        url: 'https://access.example.invalid', embed_url: null, icon: null, enabled: true
+                      })
+                    });
+                    await refresh();
                     settingsTab('access').click();
-                    button(document.querySelector('#server-acl'), '+ Create rule').click();
+                    const accessCard = [...document.querySelectorAll('#server-acl .access-card')]
+                      .find(card => card.querySelector('h3')?.textContent === 'Apps');
+                    const subject = accessCard?.closest('#server-acl').querySelector('.access-subject');
+                    const resource = accessCard?.querySelector('select');
+                    if (!accessCard || !subject || !resource) throw new Error('Apps quick access did not render');
+                    subject.value = 'user:browser-e2e-user';
+                    resource.value = [...resource.options]
+                      .find(option => JSON.parse(option.value).resource === 'app:browser-e2e-access')?.value;
+                    const allow = [...accessCard.querySelectorAll('button')]
+                      .find(candidate => candidate.textContent.trim() === 'Allow');
+                    if (!resource.value || !allow) throw new Error('Apps quick-access allow action did not render');
+                    allow.click();
                     const ruleForm = document.querySelector('#create-acl-rule-form');
-                    ruleForm.elements.id.value = 'browser-e2e-rule';
-                    ruleForm.elements.priority.value = '100';
-                    ruleForm.elements.subject_kind.value = 'user';
-                    ruleForm.elements.subject_value.value = 'browser-e2e-user';
-                    ruleForm.elements.resource.value = 'app:browser-e2e';
-                    ruleForm.elements.action.value = 'app.view';
-                    ruleForm.elements.effect.value = 'allow';
+                    if (ruleForm.elements.resource.value !== 'app:browser-e2e-access'
+                      || ruleForm.dataset.ensureAppsWorkspace !== 'true') {
+                      throw new Error('Apps quick access did not prepare the listing prerequisite');
+                    }
                     ruleForm.requestSubmit();
-                    await delay(350);
+                    let appsWorkspaceRuleSaved = false;
+                    for (let attempt = 0; attempt < 40; attempt += 1) {
+                      const currentRules = await fetch('/api/v1/policy/rules').then(response => response.json());
+                      appsWorkspaceRuleSaved = currentRules.some(rule => rule.resource === 'plugin:apps.core'
+                        && rule.action === 'plugin.view' && rule.subject?.user === 'browser-e2e-user');
+                      if (appsWorkspaceRuleSaved) break;
+                      await delay(50);
+                    }
+                    if (!appsWorkspaceRuleSaved) throw new Error('Apps workspace access rule was not saved');
                     const [users, groups, rules] = await Promise.all([
                       fetch('/api/v1/users').then(response => response.json()),
                       fetch('/api/v1/groups').then(response => response.json()),
@@ -295,17 +430,11 @@ def main() -> None:
                     const adminFlow = appsSettingsLoaded && networkSettingsLoaded && resetPasswordResult.status === 200 && membershipSaved
                       && users.some(user => user.username === 'browser-e2e-user')
                       && groups.some(group => group.name === 'browser-e2e-group')
-                      && rules.some(rule => rule.id === 'browser-e2e-rule');
-                    const csrf = sessionStorage.getItem('homekhelper.csrf');
-                    const request = (url, options = {}) => fetch(url, {
-                      ...options, credentials: 'same-origin',
-                      headers: {'x-csrf-token': csrf, ...(options.headers || {})}
-                    });
-                    const cleanup = await Promise.all([
-                      request('/api/v1/policy/rules/browser-e2e-rule', {method: 'DELETE'}),
-                      request('/api/v1/users/browser-e2e-user', {method: 'DELETE'}),
-                      request('/api/v1/groups/browser-e2e-group', {method: 'DELETE'}),
-                    ]);
+                      && accessAppSaved.status === 200
+                      && rules.some(rule => rule.resource === 'app:browser-e2e-access'
+                        && rule.action === 'app.view' && rule.subject?.user === 'browser-e2e-user')
+                      && rules.some(rule => rule.resource === 'plugin:apps.core'
+                        && rule.action === 'plugin.view' && rule.subject?.user === 'browser-e2e-user');
                     settings.close();
                     document.querySelector('[data-action="add-app"]').click();
                     const form = document.querySelector('#add-app-form');
@@ -384,7 +513,7 @@ def main() -> None:
                     const catalogRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-catalog'})
                     });
-                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, cleanup: cleanup.map(response => response.status), appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackRemoved: stackRemoved.status});
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackRemoved: stackRemoved.status});
                 })()""",
             )
         )
@@ -394,7 +523,6 @@ def main() -> None:
             "filesHidden": True,
             "settingsLoaded": True,
             "adminFlow": True,
-            "cleanup": [200, 204, 204],
             "appVisible": True,
             "embedded": True,
             "embedCleared": True,
@@ -408,6 +536,36 @@ def main() -> None:
         }
         if interaction != expected:
             raise RuntimeError(f"browser interaction flow failed: {interaction}")
+        # Use a distinct Chromium profile so this is a real ordinary-user browser session, not an
+        # administrator API assertion wearing the same cookie.
+        verify_restricted_apps_workspace("browser e2e reset password")
+        visibility_cleanup = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const request = (url, options = {}) => fetch(url, {
+                      ...options, credentials: 'same-origin',
+                      headers: {'x-csrf-token': csrf, ...(options.headers || {})}
+                    });
+                    const rules = await request('/api/v1/policy/rules').then(response => response.json());
+                    const removable = rules.filter(rule => rule.subject?.user === 'browser-e2e-user'
+                      && (rule.resource === 'app:browser-e2e-access' || rule.resource === 'plugin:apps.core'));
+                    const responses = await Promise.all([
+                      request('/api/v1/plugins/apps.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({id: 'browser-e2e-access'})
+                      }),
+                      ...removable.map(rule => request(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, {method: 'DELETE'})),
+                    ]);
+                    responses.push(await request('/api/v1/users/browser-e2e-user', {method: 'DELETE'}));
+                    responses.push(await request('/api/v1/groups/browser-e2e-group', {method: 'DELETE'}));
+                    return JSON.stringify(responses.map(response => response.status));
+                })()""",
+            )
+        )
+        if any(status not in {200, 204} for status in visibility_cleanup):
+            raise RuntimeError(f"restricted Apps workspace fixture cleanup failed: {visibility_cleanup}")
         if CONTAINER_IMAGE:
             container_flow = json.loads(
                 evaluate(
