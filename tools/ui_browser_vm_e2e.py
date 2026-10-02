@@ -113,7 +113,12 @@ def evaluate(devtools: DevTools, expression: str) -> str:
     )
     if "exceptionDetails" in result:
         details = result["exceptionDetails"]
-        raise RuntimeError(details.get("text", details.get("exception", "browser JavaScript failed")))
+        exception = details.get("exception", {})
+        if isinstance(exception, dict):
+            description = exception.get("description") or exception.get("value")
+            if isinstance(description, str) and description:
+                raise RuntimeError(description)
+        raise RuntimeError(details.get("text", "browser JavaScript failed"))
     detail = result["result"]
     if detail.get("subtype") == "error":
         raise RuntimeError(detail.get("description", "browser JavaScript failed"))

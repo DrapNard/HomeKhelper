@@ -102,8 +102,11 @@ def main() -> None:
                 const input = document.querySelector('[name=uid_field], [name=username], input[type=email]');
                 input.value = 'oidc-test-user';
                 const form = input.closest('form');
-                if (!form) throw new Error('identification form missing');
-                form.requestSubmit();
+                const submit = form?.querySelector('[type=submit]')
+                    ?? document.querySelector('[type=submit]:not([disabled])');
+                if (form) form.requestSubmit();
+                else if (submit) submit.click();
+                else throw new Error('identification submit control missing');
                 return 'submitted';
             })()""",
         )
@@ -113,17 +116,30 @@ def main() -> None:
             20,
             "password field",
         )
-        evaluate(
-            devtools,
-            """(() => {
-                const input = document.querySelector('input[type=password]');
-                input.value = %s;
-                const form = input.closest('form');
-                if (!form) throw new Error('password form missing');
-                form.requestSubmit();
-                return 'submitted';
-            })()""" % json.dumps(password),
-        )
+        # Authentik can replace the stage DOM immediately after its password field first becomes
+        # visible.  Re-resolve the field in the same DevTools evaluation and retry briefly rather
+        # than retaining a stale DOM node between the wait and submit steps.
+        for _ in range(30):
+            submitted = evaluate(
+                devtools,
+                """(() => {
+                    const input = document.querySelector('input[type=password]');
+                    if (!input) return 'pending';
+                    input.value = %s;
+                    const form = input.closest('form');
+                    const submit = form?.querySelector('[type=submit]')
+                        ?? document.querySelector('[type=submit]:not([disabled])');
+                    if (form) form.requestSubmit();
+                    else if (submit) submit.click();
+                    else return 'pending';
+                    return 'submitted';
+                })()""" % json.dumps(password),
+            )
+            if submitted == "submitted":
+                break
+            time.sleep(0.15)
+        else:
+            raise RuntimeError("Authentik password form disappeared before it could be submitted")
         wait_for_location(devtools, f"{BASE_URL}/", 35)
         session = json.loads(
             evaluate(

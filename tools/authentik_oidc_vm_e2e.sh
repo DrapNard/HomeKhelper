@@ -37,9 +37,16 @@ readonly app_root=$(mktemp -d /var/lib/homekhelper-authentik-e2e.XXXXXX)
 readonly port_offset=$(( $$ % 10000 ))
 readonly issuer_port=$(( 20000 + port_offset ))
 readonly daemon_port=$(( 30000 + port_offset ))
+compose_fixture() {
+  if docker compose version >/dev/null 2>&1; then
+    docker compose "$@"
+  else
+    docker-compose "$@"
+  fi
+}
 cleanup() {
   [[ -f $app_root/daemon.pid ]] && kill "$(cat "$app_root/daemon.pid")" 2>/dev/null || true
-  (cd "$test_root" && docker compose --env-file .env -f compose.yaml down --volumes --remove-orphans) >/dev/null 2>&1 || true
+  (cd "$test_root" && compose_fixture --env-file .env -f compose.yaml down --volumes --remove-orphans) >/dev/null 2>&1 || true
   rm -rf -- "$test_root" "$app_root"
 }
 finish() {
@@ -55,22 +62,39 @@ trap finish EXIT
 export DEBIAN_FRONTEND=noninteractive
 if ! command -v docker >/dev/null; then
   apt-get update >/dev/null
-  apt-get install --yes docker.io docker-compose-plugin libnss3-tools >/dev/null
+  # Debian ships the standalone `docker-compose` package instead of Docker's
+  # optional compose plugin. The wrapper above supports both package layouts.
+  apt-get install --yes docker.io docker-compose libnss3-tools >/dev/null
   systemctl enable --now docker
 elif ! command -v certutil >/dev/null; then
   apt-get update >/dev/null
   apt-get install --yes libnss3-tools >/dev/null
 fi
-docker compose version >/dev/null
+compose_fixture version >/dev/null
+
+# The standalone runner copies only the development binaries; unlike the package installer it
+# has not created the unprivileged service account yet.  Keep the daemon and its SecretStore out
+# of root even inside this disposable VM.
+if ! getent passwd homekhelper >/dev/null; then
+  useradd --system --user-group --create-home --home-dir /var/lib/homekhelper \
+    --shell /usr/sbin/nologin homekhelper
+fi
+if ! command -v chromium >/dev/null; then
+  apt-get update >/dev/null
+  apt-get install --yes chromium >/dev/null
+fi
 
 install -m 0644 /tmp/compose.yaml "$test_root/compose.yaml"
 install -m 0644 /tmp/Caddyfile "$test_root/Caddyfile"
 mkdir "$test_root/tls"
-openssl req -x509 -new -nodes -newkey rsa:2048 -keyout "$test_root/tls/ca.key" -out "$test_root/tls/ca.crt" -days 1 -subj '/CN=HomeKhelper Authentik E2E CA' >/dev/null 2>&1
-openssl req -new -nodes -newkey rsa:2048 -keyout "$test_root/tls/issuer.key" -out "$test_root/tls/issuer.csr" -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1
+openssl req -x509 -new -nodes -newkey rsa:2048 -keyout "$test_root/tls/ca.key" -out "$test_root/tls/ca.crt" -days 1 -subj '/CN=HomeKhelper Authentik E2E CA' \
+  -addext 'basicConstraints=critical,CA:true' -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1
+openssl req -new -nodes -newkey rsa:2048 -keyout "$test_root/tls/issuer.key" -out "$test_root/tls/issuer.csr" -subj '/CN=localhost' \
+  -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -addext 'keyUsage=critical,digitalSignature,keyEncipherment' \
+  -addext 'extendedKeyUsage=serverAuth' >/dev/null 2>&1
 openssl x509 -req -in "$test_root/tls/issuer.csr" -CA "$test_root/tls/ca.crt" -CAkey "$test_root/tls/ca.key" -CAcreateserial -out "$test_root/tls/issuer.crt" -days 1 -copy_extensions copy >/dev/null 2>&1
 chmod 0644 "$test_root/tls/issuer.key"
-for secret_name in bootstrap-token client-secret user-password authentik-secret postgres-password bootstrap-password; do
+for secret_name in bootstrap-token client-secret user-password authentik-secret postgres-password bootstrap-password recovery-password; do
   openssl rand -base64 36 > "$test_root/$secret_name"
   chmod 0600 "$test_root/$secret_name"
 done
@@ -88,12 +112,42 @@ done
   printf 'AUTHENTIK_ERROR_REPORTING__ENABLED=false\nAUTHENTIK_HTTPS_PORT=%s\n' "$issuer_port"
 } > "$test_root/.env"
 chmod 0600 "$test_root/.env"
-(cd "$test_root" && docker compose --env-file .env -f compose.yaml up -d)
+(cd "$test_root" && compose_fixture --env-file .env -f compose.yaml up -d)
 for _ in $(seq 1 90); do
   curl --fail --silent --cacert "$test_root/tls/ca.crt" "https://localhost:${issuer_port}/-/health/live/" >/dev/null && break
   sleep 1
 done
 curl --fail --silent --cacert "$test_root/tls/ca.crt" "https://localhost:${issuer_port}/-/health/live/" >/dev/null
+
+# The liveness endpoint is available before Authentik has loaded its database-backed API.
+# Wait for the authenticated API so setup does not race its documented "authentik starting"
+# response on slower disposable VMs.
+for _ in $(seq 1 120); do
+  curl --fail --silent --cacert "$test_root/tls/ca.crt" \
+    -H "Authorization: Bearer $(cat "$test_root/bootstrap-token")" \
+    "https://localhost:${issuer_port}/api/v3/flows/instances/?slug=default-provider-authorization-implicit-consent" >/dev/null && break
+  sleep 1
+done
+curl --fail --silent --cacert "$test_root/tls/ca.crt" \
+  -H "Authorization: Bearer $(cat "$test_root/bootstrap-token")" \
+  "https://localhost:${issuer_port}/api/v3/flows/instances/?slug=default-provider-authorization-implicit-consent" >/dev/null
+
+# The server API can become available while the worker is still installing its default flows.
+# Do not start creating fixture users/providers until the authorization flow required below is
+# actually present; retrying the setup itself would leave partial identities behind.
+for _ in $(seq 1 120); do
+  if curl --fail --silent --cacert "$test_root/tls/ca.crt" \
+    -H "Authorization: Bearer $(cat "$test_root/bootstrap-token")" \
+    "https://localhost:${issuer_port}/api/v3/flows/instances/?slug=default-provider-authorization-implicit-consent" | \
+    python3 -c 'import json, sys; raise SystemExit(0 if len(json.load(sys.stdin).get("results", [])) == 1 else 1)'; then
+    break
+  fi
+  sleep 1
+done
+curl --fail --silent --cacert "$test_root/tls/ca.crt" \
+  -H "Authorization: Bearer $(cat "$test_root/bootstrap-token")" \
+  "https://localhost:${issuer_port}/api/v3/flows/instances/?slug=default-provider-authorization-implicit-consent" | \
+  python3 -c 'import json, sys; raise SystemExit(0 if len(json.load(sys.stdin).get("results", [])) == 1 else 1)'
 
 python3 /tmp/authentik_oidc_setup.py --base-url "https://localhost:${issuer_port}" --ca-certificate "$test_root/tls/ca.crt" \
   --bootstrap-token-file "$test_root/bootstrap-token" --redirect-uri "http://127.0.0.1:${daemon_port}/api/v1/auth/oidc/authentik/callback" \
@@ -111,6 +165,14 @@ runuser -u homekhelper -- env HOMEKHELPER_LISTEN="127.0.0.1:${daemon_port}" HOME
 echo $! > "$app_root/daemon.pid"
 for _ in $(seq 1 30); do curl --fail --silent "http://127.0.0.1:${daemon_port}/api/v1/auth/status" >/dev/null && break; sleep 1; done
 curl --fail --silent "http://127.0.0.1:${daemon_port}/api/v1/auth/status" >/dev/null
+# OIDC is deliberately unavailable before a recovery-capable local administrator exists.  This
+# confirms the real precondition rather than enabling a test-only bypass.
+recovery_password=$(tr -d '\n' < "$test_root/recovery-password")
+bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --header 'content-type: application/json' \
+  --data "{\"username\":\"recovery-admin\",\"display_name\":\"Recovery Admin\",\"password\":\"$recovery_password\"}" \
+  "http://127.0.0.1:${daemon_port}/api/v1/auth/bootstrap")
+test "$bootstrap_status" = 201
 HOMEKHELPER_OIDC_BASE_URL="http://127.0.0.1:${daemon_port}" HOMEKHELPER_OIDC_ISSUER_PREFIX="https://localhost:${issuer_port}/" HOMEKHELPER_OIDC_CA_CERTIFICATE="$test_root/tls/ca.crt" HOMEKHELPER_OIDC_TEST_PASSWORD_FILE="$test_root/user-password" python3 /tmp/oidc_authentik_vm_e2e.py
 REMOTE
 
