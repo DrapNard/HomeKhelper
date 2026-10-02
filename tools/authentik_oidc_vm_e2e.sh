@@ -9,6 +9,9 @@ set -euo pipefail
 for image_var in AUTHENTIK_SERVER_IMAGE AUTHENTIK_POSTGRES_IMAGE AUTHENTIK_REDIS_IMAGE AUTHENTIK_CADDY_IMAGE; do
   image_value=${!image_var:-}
   [[ $image_value == *@sha256:* ]] || { printf '%s\n' "$image_var must contain an immutable @sha256: image reference" >&2; exit 2; }
+  # These values cross an SSH command boundary below. Container references never need shell
+  # metacharacters, so reject them rather than interpolating an unexpected remote command.
+  [[ $image_value =~ ^[A-Za-z0-9._/:@-]+$ ]] || { printf '%s\n' "$image_var contains unsupported image-reference characters" >&2; exit 2; }
 done
 
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
