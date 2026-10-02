@@ -180,7 +180,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 V0 needs all of the following:
 
 1. Supported Linux install/upgrade/recovery tests on Btrfs, including snapshot rollback.
-2. OIDC browser coverage for Keycloak, Kanidm **and Authentik**; passkey and local recovery.
+2. OIDC browser coverage for Keycloak, Kanidm **and Authentik**; the Authentik runner is present
+   but must pass against an explicitly pinned release. Passkey and local recovery remain.
 3. Complete helper failure/rollback/audit coverage for shares, storage and VPN.
 4. No plaintext-secret path, bounded resource behavior and enforced performance CI.
 5. Production installation, diagnostics, backup/restore runbooks and security review of every

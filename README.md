@@ -108,9 +108,10 @@ PKCE and signed ID-token verification, optional WebAuthn/passkey ceremonies, dir
 verification and health-gated Btrfs rollback, signed native/WASM generation extensions, managed share definitions, a restricted
 daemon-to-helper Unix-socket transport for Linux share application, and a Debian 13 installer
 that requires Btrfs by default. The optional WebDAV sidecar has an isolated Debian integration
-test. Keycloak and Kanidm HTTPS browser-login integration tests exist; equivalent Authentik
-coverage and broad Samba/NFS deployment failure-mode coverage on supported filesystems remain
-before a broad production-support claim.
+test. Keycloak and Kanidm HTTPS browser-login integration tests exist. An explicit, digest-pinned
+Authentik VM runner is available but needs a successful run against its supplied Authentik release;
+broad Samba/NFS deployment failure-mode coverage on supported filesystems also remains before a
+broad production-support claim.
 Development bootstrap authentication is disabled by default and must not be enabled on an exposed
 server.
 

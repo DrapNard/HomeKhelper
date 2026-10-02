@@ -44,10 +44,30 @@ Then start only this local fixture:
 docker compose --env-file .env -f compose.yaml up -d
 ```
 
-## Configure Authentik
+## Automated disposable VM run
 
-Use Authentik's administrator UI at `https://localhost:9443`; do not expose it beyond loopback.
-Create an OAuth2/OpenID Provider and an Application with these values:
+The repository can now configure the fixture through Authentik's HTTPS API and run the Chromium
+browser flow. It is explicitly opt-in and needs a pre-provisioned disposable Debian VM. Provide
+reviewed immutable digests; no moving image tag is accepted:
+
+```bash
+HOMEKHELPER_RUN_AUTHENTIK_VM_E2E=1 \
+AUTHENTIK_SERVER_IMAGE='ghcr.io/goauthentik/server@sha256:<reviewed-digest>' \
+AUTHENTIK_POSTGRES_IMAGE='docker.io/library/postgres@sha256:<reviewed-digest>' \
+AUTHENTIK_REDIS_IMAGE='docker.io/library/redis@sha256:<reviewed-digest>' \
+AUTHENTIK_CADDY_IMAGE='docker.io/library/caddy@sha256:<reviewed-digest>' \
+make authentik-oidc-vm-e2e
+```
+
+The runner generates a one-time private CA, all Authentik bootstrap values, a normal `family`
+user, an OAuth provider/application and a property mapping. It binds all published services to
+the VM loopback interface, stores the generated client secret through HomeKhelper's SecretStore,
+then removes Docker volumes and the temporary daemon state. It rejects non-digest image inputs.
+
+## Manual configuration
+
+For a manual fixture, use Authentik's administrator UI at `https://localhost:9443`; do not expose
+it beyond loopback. Create an OAuth2/OpenID Provider and an Application with these values:
 
 | Setting | Value |
 | --- | --- |
@@ -102,6 +122,6 @@ docker compose --env-file .env -f compose.yaml down --volumes
 rm -rf tls .env
 ```
 
-This repository currently validates the fixture topology and discovery requirements, but does not
-claim a passing automated Authentik browser run until this fixture is executed against a pinned
-Authentik release in the disposable VM.
+The automated runner is only considered passing after it has completed against the exact pinned
+Authentik image references supplied to it. Static fixture validation and script syntax checks do
+not prove runtime compatibility with an Authentik release.
