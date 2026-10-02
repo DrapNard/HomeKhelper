@@ -3786,6 +3786,11 @@ async function renderAppsManager(root) {
         lifecycle.onclick = () => runStackLifecycle(root, stack, action, lifecycle);
         controls.append(lifecycle);
       }
+      const manage = document.createElement('button');
+      manage.type = 'button';
+      manage.className = 'link-button';
+      manage.textContent = 'Manage workloads';
+      manage.onclick = () => renderStackManagementEditor(root, stack, catalog, runtimeOperations);
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'link-button danger-button';
@@ -3805,7 +3810,7 @@ async function renderAppsManager(root) {
           remove.disabled = false;
         }
       };
-      controls.append(remove);
+      controls.append(manage, remove);
       card.append(name, metadata, controls);
       stackGrid.append(card);
     }
@@ -3869,6 +3874,190 @@ async function runStackLifecycle(root, stack, action, trigger) {
   } finally {
     trigger.disabled = false;
   }
+}
+
+// Stack metadata is intentionally separate from runtime state. This page makes that boundary
+// explicit: it provides the operational lifecycle and a deliberately confirmed decommission
+// flow, but it never turns a metadata "Remove stack" click into an implicit data deletion.
+function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'card manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = `Manage ${stack.name}`;
+  const help = document.createElement('p');
+  help.className = 'plugin-console-intro';
+  help.textContent =
+    'Manage the runtime workloads behind this stack. Container data is retained unless it is separately and explicitly purged.';
+  const runtimePlugin = runtimePluginId(stack.runtime);
+  const packageById = new Map(catalog.map((entry) => [entry.id, entry.package]));
+  const workloads = document.createElement('div');
+  workloads.className = 'manager-stack-workloads';
+  for (const id of stack.app_ids) {
+    const item = document.createElement('div');
+    item.className = 'manager-stack-workload';
+    const name = document.createElement('strong');
+    name.textContent = id;
+    const image = document.createElement('span');
+    image.className = 'hint';
+    image.textContent = packageById.get(id)?.image || 'Catalog package unavailable';
+    const controls = document.createElement('div');
+    controls.className = 'app-manager-controls';
+    for (const [action, label] of [
+      ['start', 'Start'],
+      ['stop', 'Stop'],
+      ['restart', 'Restart'],
+    ]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'link-button';
+      button.textContent = label;
+      button.disabled = !runtimeSupports(runtimeOperations, stack.runtime, action);
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await pluginOperation(runtimePlugin, action, { id });
+          toast(`${id}: ${action} completed`);
+        } catch (error) {
+          toast(errorMessage(error, `${id}: could not ${action}.`));
+        } finally {
+          button.disabled = false;
+        }
+      };
+      controls.append(button);
+    }
+    const logs = document.createElement('button');
+    logs.type = 'button';
+    logs.className = 'link-button';
+    logs.textContent = 'Logs';
+    logs.disabled = !runtimeSupports(runtimeOperations, stack.runtime, 'logs');
+    logs.onclick = () => renderContainerLogs(root, stack, catalog, runtimeOperations, id);
+    controls.append(logs);
+    item.append(name, image, controls);
+    workloads.append(item);
+  }
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'link-button';
+  back.textContent = 'Back to applications';
+  back.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+  const decommission = document.createElement('details');
+  decommission.className = 'manager-danger-zone';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Decommission stack';
+  const warning = document.createElement('p');
+  warning.className = 'login-error';
+  warning.textContent =
+    'This stops and removes the containers, the isolated network, stack metadata, and launchers. Managed volumes remain on disk and require a separate irreversible purge for each workload.';
+  const acknowledge = document.createElement('label');
+  acknowledge.className = 'field-label checkbox-field';
+  const acknowledgement = document.createElement('input');
+  acknowledgement.type = 'checkbox';
+  acknowledgement.name = 'acknowledge';
+  acknowledge.append(
+    acknowledgement,
+    document.createTextNode(
+      ' I understand that workloads will be removed and data will be retained.',
+    ),
+  );
+  const confirmation = managerTextField('Confirmation', 'confirmation', '', {
+    required: true,
+    placeholder: `REMOVE STACK ${stack.id}`,
+    autocomplete: 'off',
+  });
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.hidden = true;
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'danger-button';
+  remove.textContent = 'Remove workloads and stack';
+  remove.disabled = !runtimeSupports(
+    runtimeOperations,
+    stack.runtime,
+    'stop',
+    'remove',
+    'remove_network',
+  );
+  remove.title = remove.disabled
+    ? 'The installed runtime does not expose the complete safe decommission operation.'
+    : '';
+  remove.onclick = async () => {
+    feedback.hidden = true;
+    if (
+      !acknowledgement.checked ||
+      confirmation.querySelector('input')?.value !== `REMOVE STACK ${stack.id}`
+    ) {
+      feedback.textContent = `Confirm with REMOVE STACK ${stack.id} and acknowledge the retained-data warning.`;
+      feedback.hidden = false;
+      return;
+    }
+    remove.disabled = true;
+    const completed = [];
+    try {
+      for (const id of stack.app_ids) {
+        await pluginOperation(runtimePlugin, 'stop', { id });
+        await pluginOperation(runtimePlugin, 'remove', { id });
+        completed.push(id);
+      }
+      await pluginOperation(runtimePlugin, 'remove_network', { id: stack.network });
+      await pluginOperation('apps.core', 'remove_stack', { id: stack.id });
+      for (const id of stack.app_ids) await pluginOperation('apps.core', 'remove', { id });
+      toast(`Removed ${stack.name}; managed data for ${completed.join(', ')} was retained.`);
+      await renderAppsManager(root);
+      await refresh();
+    } catch (error) {
+      feedback.textContent = `${errorMessage(error, 'Could not decommission this stack.')} Completed workloads: ${completed.join(', ') || 'none'}. Review the runtime and retry only the remaining cleanup.`;
+      feedback.hidden = false;
+      remove.disabled = false;
+    }
+  };
+  decommission.append(summary, warning, acknowledge, confirmation, feedback, remove);
+  editor.append(title, help, workloads, decommission, back);
+  root.append(editor);
+}
+
+function renderContainerLogs(root, stack, catalog, runtimeOperations, id) {
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'card manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = `${id} logs`;
+  const hint = document.createElement('p');
+  hint.className = 'plugin-console-intro';
+  hint.textContent =
+    'The runtime returns a bounded recent log window. Refresh performs one on-demand request.';
+  const output = document.createElement('pre');
+  output.className = 'plugin-console-output';
+  output.textContent = 'Loading…';
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const refreshLogs = document.createElement('button');
+  refreshLogs.type = 'button';
+  refreshLogs.className = 'soft-button';
+  refreshLogs.textContent = 'Refresh logs';
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'link-button';
+  back.textContent = 'Back to stack';
+  back.onclick = () => renderStackManagementEditor(root, stack, catalog, runtimeOperations);
+  actions.append(back, refreshLogs);
+  const load = async () => {
+    refreshLogs.disabled = true;
+    try {
+      const result = await pluginOperation(runtimePluginId(stack.runtime), 'logs', { id });
+      output.textContent =
+        typeof result?.output === 'string' ? result.output : JSON.stringify(result, null, 2);
+    } catch (error) {
+      output.textContent = errorMessage(error, 'Could not load container logs.');
+    } finally {
+      refreshLogs.disabled = false;
+    }
+  };
+  refreshLogs.onclick = load;
+  editor.append(title, hint, output, actions);
+  root.append(editor);
+  load();
 }
 
 function renderCatalogDeploymentEditor(root, entry) {

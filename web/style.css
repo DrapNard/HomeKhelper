@@ -1029,6 +1029,57 @@ dialog form {
 .manager-editor h3 {
   margin-top: 0;
 }
+.manager-stack-workloads {
+  display: grid;
+  gap: 10px;
+  margin: 18px 0;
+}
+.manager-stack-workload {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 16px;
+  padding: 13px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.manager-stack-workload .hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.manager-stack-workload .app-manager-controls {
+  grid-row: span 2;
+  grid-column: 2;
+  margin: 0;
+  justify-content: flex-end;
+}
+.manager-danger-zone {
+  display: grid;
+  gap: 13px;
+  margin: 20px 0;
+  padding: 15px;
+  border: 1px solid color-mix(in srgb, var(--danger, #c95365), transparent 40%);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--danger, #c95365), transparent 94%);
+}
+.manager-danger-zone summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+.manager-danger-zone:not([open]) > :not(summary) {
+  display: none;
+}
+.checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.checkbox-field input {
+  width: auto;
+}
 .manager-form {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1954,5 +2005,13 @@ main.file-mode .workspace-tabs {
   }
   .manager-form {
     grid-template-columns: 1fr;
+  }
+  .manager-stack-workload {
+    grid-template-columns: 1fr;
+  }
+  .manager-stack-workload .app-manager-controls {
+    grid-row: auto;
+    grid-column: auto;
+    justify-content: flex-start;
   }
 }

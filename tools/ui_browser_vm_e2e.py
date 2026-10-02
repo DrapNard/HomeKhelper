@@ -504,6 +504,14 @@ def main() -> None:
                     const stackRendered = stackSaved.status === 200 && Boolean(stackCard)
                       && ['Start', 'Stop', 'Restart'].every(label => [...stackCard.querySelectorAll('button')]
                         .some(button => button.textContent.trim() === label));
+                    const manageStack = [...stackCard.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Manage workloads');
+                    if (!manageStack) throw new Error('Stack workload management action did not render');
+                    manageStack.click();
+                    await delay(100);
+                    const stackManagementRendered = document.querySelector('#plugin-page').textContent.includes('Manage Browser E2E Stack')
+                      && document.querySelector('#plugin-page').textContent.includes('Decommission stack')
+                      && document.querySelector('#plugin-page').textContent.includes('Managed volumes remain on disk');
                     const stackRemoved = await request('/api/v1/plugins/apps.core/operations/remove_stack', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-stack'})
                     });
@@ -513,7 +521,7 @@ def main() -> None:
                     const catalogRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-catalog'})
                     });
-                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackRemoved: stackRemoved.status});
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackManagementRendered, stackRemoved: stackRemoved.status});
                 })()""",
             )
         )
@@ -532,6 +540,7 @@ def main() -> None:
             "stackAppSaved": 200,
             "stackAppRemoved": 200,
             "stackRendered": True,
+            "stackManagementRendered": True,
             "stackRemoved": 200,
         }
         if interaction != expected:
