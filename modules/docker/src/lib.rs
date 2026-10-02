@@ -47,6 +47,22 @@ impl DockerPlugin {
         volumes: Vec<ContainerVolume>,
         network: Option<String>,
     ) -> Result<serde_json::Value> {
+        self.call_with_confirmation(action, id, image, devices, ports, volumes, network, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_confirmation(
+        &self,
+        action: ContainerAction,
+        id: Option<String>,
+        image: Option<String>,
+        devices: Vec<ContainerDevice>,
+        ports: Vec<ContainerPort>,
+        volumes: Vec<ContainerVolume>,
+        network: Option<String>,
+        confirmation: Option<String>,
+    ) -> Result<serde_json::Value> {
         let request = serde_json::to_vec(&PrivilegedRequest::Container {
             runtime: ContainerRuntime::Docker,
             action,
@@ -56,6 +72,7 @@ impl DockerPlugin {
             ports,
             volumes,
             network,
+            confirmation,
         })?;
         let response = tokio::time::timeout(HELPER_TIMEOUT, async {
             let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
@@ -230,12 +247,28 @@ impl Plugin for DockerPlugin {
                 capability: "containers.manage".into(),
                 input_example: serde_json::json!({"id":"jellyfin"}),
             },
+            PluginOperation {
+                id: "purge_managed_volumes".into(),
+                title: "Permanently delete managed data".into(),
+                description: "Permanently delete helper-managed volumes only after the Docker container has been removed. This cannot be undone."
+                    .into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin","confirmation":"PURGE MANAGED VOLUMES jellyfin"}),
+            },
         ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" | "list_networks" | "pull_image" => Ok("plugin:containers.docker".into()),
-            "logs" | "create" | "start" | "stop" | "restart" | "remove" | "connect_network"
+            "logs"
+            | "create"
+            | "start"
+            | "stop"
+            | "restart"
+            | "remove"
+            | "purge_managed_volumes"
+            | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
                 Ok(format!("container-network:{}", container_id(input)?))
@@ -269,6 +302,10 @@ impl Plugin for DockerPlugin {
             .unwrap_or_default();
         let network = input
             .get("network")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let confirmation = input
+            .get("confirmation")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         match operation {
@@ -428,6 +465,19 @@ impl Plugin for DockerPlugin {
                 )
                 .await
             }
+            "purge_managed_volumes" => {
+                self.call_with_confirmation(
+                    ContainerAction::PurgeManagedVolumes,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    confirmation,
+                )
+                .await
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -444,6 +494,15 @@ mod tests {
         assert_eq!(
             plugin
                 .operation_resource("restart", &serde_json::json!({"id": "jellyfin-1"}))
+                .unwrap(),
+            "container:jellyfin-1"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource(
+                    "purge_managed_volumes",
+                    &serde_json::json!({"id": "jellyfin-1"}),
+                )
                 .unwrap(),
             "container:jellyfin-1"
         );

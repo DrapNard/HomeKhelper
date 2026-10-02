@@ -71,6 +71,10 @@ pub enum ContainerAction {
     Stop,
     Restart,
     Remove,
+    /// Permanently delete helper-managed data after the workload has been removed. This is
+    /// deliberately separate from `remove`: deleting a runtime workload must not silently
+    /// delete its data volumes.
+    PurgeManagedVolumes,
 }
 
 /// Explicitly selects one reviewed container runtime. The default preserves compatibility with
@@ -431,6 +435,10 @@ pub enum PrivilegedRequest {
         /// An existing isolated runtime network, used only for workload creation.
         #[serde(default)]
         network: Option<String>,
+        /// Repeated destructive confirmation required only for `purge_managed_volumes`.
+        /// It is verified by the privileged helper rather than trusted from the daemon.
+        #[serde(default)]
+        confirmation: Option<String>,
     },
     /// Read-only directory discovery for the explicit host-files provider. This is intentionally
     /// not an arbitrary filesystem API: mutations and file contents use separate reviewed
@@ -553,6 +561,7 @@ pub struct ContainerCommand<'a> {
     pub ports: &'a [ContainerPort],
     pub volumes: &'a [ContainerVolume],
     pub network: Option<&'a str>,
+    pub confirmation: Option<&'a str>,
 }
 
 /// The helper's narrow system boundary. Production implementations may only perform
@@ -756,7 +765,8 @@ pub fn handle_request(
             ports,
             volumes,
             network,
-        } => match validate_container_request(
+            confirmation,
+        } => match validate_container_request_with_confirmation(
             action,
             id.as_deref(),
             image.as_deref(),
@@ -764,6 +774,7 @@ pub fn handle_request(
             ports,
             volumes,
             network.as_deref(),
+            confirmation.as_deref(),
         ) {
             Ok(()) => {
                 match actions.manage_container(ContainerCommand {
@@ -775,6 +786,7 @@ pub fn handle_request(
                     ports,
                     volumes,
                     network: network.as_deref(),
+                    confirmation: confirmation.as_deref(),
                 }) {
                     Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
                         PrivilegedResponse::Containers { output }
@@ -921,6 +933,7 @@ fn validate_host_file_path(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+#[cfg(test)]
 fn validate_container_request(
     action: &ContainerAction,
     id: Option<&str>,
@@ -930,6 +943,22 @@ fn validate_container_request(
     volumes: &[ContainerVolume],
     network: Option<&str>,
 ) -> Result<()> {
+    validate_container_request_with_confirmation(
+        action, id, image, devices, ports, volumes, network, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_container_request_with_confirmation(
+    action: &ContainerAction,
+    id: Option<&str>,
+    image: Option<&str>,
+    devices: &[ContainerDevice],
+    ports: &[ContainerPort],
+    volumes: &[ContainerVolume],
+    network: Option<&str>,
+    confirmation: Option<&str>,
+) -> Result<()> {
     if matches!(action, ContainerAction::List | ContainerAction::NetworkList)
         && id.is_none()
         && image.is_none()
@@ -937,6 +966,7 @@ fn validate_container_request(
         && ports.is_empty()
         && volumes.is_empty()
         && network.is_none()
+        && confirmation.is_none()
     {
         return Ok(());
     }
@@ -947,6 +977,7 @@ fn validate_container_request(
         && ports.is_empty()
         && volumes.is_empty()
         && network.is_none()
+        && confirmation.is_none()
     {
         return Ok(());
     }
@@ -964,7 +995,9 @@ fn validate_container_request(
             validate_container_devices(devices)?;
             validate_container_ports(ports)?;
             validate_container_volumes(volumes)?;
-            if network.is_some_and(|network| !valid_container_identifier(network)) {
+            if confirmation.is_some()
+                || network.is_some_and(|network| !valid_container_identifier(network))
+            {
                 bail!("container network is invalid")
             }
             Ok(())
@@ -974,7 +1007,8 @@ fn validate_container_request(
                 && devices.is_empty()
                 && ports.is_empty()
                 && volumes.is_empty()
-                && network.is_none() =>
+                && network.is_none()
+                && confirmation.is_none() =>
         {
             Ok(())
         }
@@ -983,7 +1017,8 @@ fn validate_container_request(
                 && devices.is_empty()
                 && ports.is_empty()
                 && volumes.is_empty()
-                && network.is_some_and(valid_container_identifier) =>
+                && network.is_some_and(valid_container_identifier)
+                && confirmation.is_none() =>
         {
             Ok(())
         }
@@ -996,7 +1031,19 @@ fn validate_container_request(
                 && devices.is_empty()
                 && ports.is_empty()
                 && volumes.is_empty()
-                && network.is_none() =>
+                && network.is_none()
+                && confirmation.is_none() =>
+        {
+            Ok(())
+        }
+        ContainerAction::PurgeManagedVolumes
+            if image.is_none()
+                && devices.is_empty()
+                && ports.is_empty()
+                && volumes.is_empty()
+                && network.is_none()
+                && confirmation
+                    .is_some_and(|value| value == format!("PURGE MANAGED VOLUMES {id}")) =>
         {
             Ok(())
         }
@@ -2964,6 +3011,7 @@ mod tests {
                 ports: _,
                 volumes: _,
                 network: _,
+                confirmation: _,
             }
         ));
         let podman = PrivilegedRequest::Container {
@@ -2975,6 +3023,7 @@ mod tests {
             ports: Vec::new(),
             volumes: Vec::new(),
             network: None,
+            confirmation: None,
         };
         assert!(
             serde_json::to_string(&podman)
@@ -3131,6 +3180,51 @@ mod tests {
                 &[],
                 &[],
                 None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn managed_volume_purge_requires_an_exact_repeated_confirmation() {
+        assert!(
+            validate_container_request_with_confirmation(
+                &ContainerAction::PurgeManagedVolumes,
+                Some("jellyfin"),
+                None,
+                &[],
+                &[],
+                &[],
+                None,
+                Some("PURGE MANAGED VOLUMES jellyfin"),
+            )
+            .is_ok()
+        );
+        for confirmation in [None, Some("PURGE MANAGED VOLUMES other"), Some("purge")] {
+            assert!(
+                validate_container_request_with_confirmation(
+                    &ContainerAction::PurgeManagedVolumes,
+                    Some("jellyfin"),
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    confirmation,
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            validate_container_request_with_confirmation(
+                &ContainerAction::PurgeManagedVolumes,
+                Some("jellyfin"),
+                None,
+                &[],
+                &[],
+                &[],
+                Some("not-allowed"),
+                Some("PURGE MANAGED VOLUMES jellyfin"),
             )
             .is_err()
         );

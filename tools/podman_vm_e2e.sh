@@ -184,6 +184,13 @@ btrfs subvolume show "$volume_path" >/dev/null
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=zstd'
 podman inspect "$volume_container_name" | grep --fixed-strings --quiet "$volume_path"
 
+# Runtime removal deliberately keeps data. The distinct purge operation needs the repeated
+# identifier-bound phrase and refuses to operate until the runtime no longer owns the workload.
+invoke remove "{\"id\":\"$volume_container_name\"}" >/dev/null
+test -d "$volume_path"
+invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
+! test -e "/var/lib/homekhelper/privileged-containers/$volume_container_name"
+
 # A runtime-side name collision occurs after the helper has provisioned the bind source.  Verify
 # the request is compensated without removing any existing managed volume.
 podman create --name "$rollback_volume_container_name" --network none --restart=no "$image" sleep 600 >/dev/null

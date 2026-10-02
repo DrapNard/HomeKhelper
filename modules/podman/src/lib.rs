@@ -46,6 +46,22 @@ impl PodmanPlugin {
         volumes: Vec<ContainerVolume>,
         network: Option<String>,
     ) -> Result<serde_json::Value> {
+        self.call_with_confirmation(action, id, image, devices, ports, volumes, network, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_confirmation(
+        &self,
+        action: ContainerAction,
+        id: Option<String>,
+        image: Option<String>,
+        devices: Vec<ContainerDevice>,
+        ports: Vec<ContainerPort>,
+        volumes: Vec<ContainerVolume>,
+        network: Option<String>,
+        confirmation: Option<String>,
+    ) -> Result<serde_json::Value> {
         let request = serde_json::to_vec(&PrivilegedRequest::Container {
             runtime: ContainerRuntime::Podman,
             action,
@@ -55,6 +71,7 @@ impl PodmanPlugin {
             ports,
             volumes,
             network,
+            confirmation,
         })?;
         let response = tokio::time::timeout(HELPER_TIMEOUT, async {
             let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
@@ -214,6 +231,13 @@ impl Plugin for PodmanPlugin {
                 OperationKind::Command,
                 "containers.manage",
             ),
+            (
+                "purge_managed_volumes",
+                "Permanently delete managed data",
+                "Permanently delete helper-managed volumes only after the Podman container has been removed. This cannot be undone.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
         ]
         .into_iter()
         .map(
@@ -231,6 +255,8 @@ impl Plugin for PodmanPlugin {
                     serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]})
                 } else if matches!(id, "ensure_network" | "remove_network" | "logs") {
                     serde_json::json!({"id": "media-private"})
+                } else if id == "purge_managed_volumes" {
+                    serde_json::json!({"id":"jellyfin","confirmation":"PURGE MANAGED VOLUMES jellyfin"})
                 } else if matches!(id, "connect_network" | "disconnect_network") {
                     serde_json::json!({"id":"jellyfin","network":"media-private"})
                 } else {
@@ -244,7 +270,14 @@ impl Plugin for PodmanPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" | "list_networks" | "pull_image" => Ok("plugin:containers.podman".into()),
-            "logs" | "create" | "start" | "stop" | "restart" | "remove" | "connect_network"
+            "logs"
+            | "create"
+            | "start"
+            | "stop"
+            | "restart"
+            | "remove"
+            | "purge_managed_volumes"
+            | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
                 Ok(format!("container-network:{}", container_id(input)?))
@@ -282,6 +315,10 @@ impl Plugin for PodmanPlugin {
             .unwrap_or_default();
         let network = input
             .get("network")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let confirmation = input
+            .get("confirmation")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         match operation {
@@ -441,6 +478,19 @@ impl Plugin for PodmanPlugin {
                 )
                 .await
             }
+            "purge_managed_volumes" => {
+                self.call_with_confirmation(
+                    ContainerAction::PurgeManagedVolumes,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    confirmation,
+                )
+                .await
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -456,6 +506,15 @@ mod tests {
         assert_eq!(
             plugin
                 .operation_resource("restart", &serde_json::json!({"id": "media-server"}))
+                .unwrap(),
+            "container:media-server"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource(
+                    "purge_managed_volumes",
+                    &serde_json::json!({"id": "media-server"}),
+                )
                 .unwrap(),
             "container:media-server"
         );

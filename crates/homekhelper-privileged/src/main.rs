@@ -962,6 +962,7 @@ impl SystemActions for LinuxActions {
             ports,
             volumes,
             network,
+            confirmation: _,
         } = request;
         let (binary, display_name) = match runtime {
             ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
@@ -972,6 +973,14 @@ impl SystemActions for LinuxActions {
         let result = (|| -> Result<String> {
             let mut command = system_command(binary);
             match action {
+                ContainerAction::PurgeManagedVolumes => {
+                    let id = id.expect("validated container id");
+                    if container_runtime_has_id(binary, id)? {
+                        bail!("remove the container before purging its managed volumes")
+                    }
+                    purge_managed_container_volumes(id)?;
+                    return Ok(String::new());
+                }
                 ContainerAction::List => {
                     command.args(["ps", "--all", "--format", "{{json .}}"]);
                 }
@@ -1264,6 +1273,37 @@ fn container_network_exists(binary: &str, network: &str) -> Result<bool> {
     Ok(status.success())
 }
 
+/// Ask the selected runtime for names with a fixed, non-inspecting format. A runtime error is
+/// not treated as "absent": deleting data while the runtime is unavailable would be unsafe.
+fn container_runtime_has_id(binary: &str, id: &str) -> Result<bool> {
+    let mut command = system_command(binary);
+    command
+        .args(["ps", "--all", "--format", "{{.Names}}"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command
+        .spawn()
+        .context("list containers before purging managed volumes")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("container list stdout was not captured")?;
+    let captured = std::thread::spawn(move || drain_bounded(stdout, 32 * 1024));
+    let status = child
+        .wait()
+        .context("wait for container list before managed volume purge")?;
+    let captured = join_capture(captured, "container list before managed volume purge")?;
+    if captured.exceeded {
+        bail!("container list before managed volume purge exceeds its limit")
+    }
+    if !status.success() {
+        bail!("container runtime could not confirm workload absence")
+    }
+    let output = std::str::from_utf8(&captured.bytes)
+        .context("container runtime list output is not UTF-8")?;
+    Ok(output.lines().any(|name| name == id))
+}
+
 /// Inspect only the runtime's compact network map before connecting or disconnecting a workload.
 /// This makes the typed attachment operations retry-safe without exposing full container inspect
 /// data or accepting caller-provided runtime arguments.
@@ -1313,19 +1353,7 @@ struct ManagedVolumePath {
 }
 
 fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<ManagedVolumePath> {
-    // Installed by the root-only Debian installer. Unlike /var/lib/homekhelper itself, this
-    // child is not daemon writable, so the helper never follows a daemon-supplied symlink.
-    let root = Path::new("/var/lib/homekhelper/privileged-containers");
-    let metadata = fs::symlink_metadata(root)
-        .context("inspect managed container volume root; rerun the HomeKhelper installer")?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || metadata.uid() != 0
-        || metadata.mode() & 0o077 != 0
-    {
-        bail!("managed container volume root is not securely owned")
-    }
-    let root = fs::canonicalize(root)?;
+    let root = managed_volume_root()?;
     let btrfs = filesystem_is_btrfs(&root)?;
     let container_root = root.join(container);
     let mut created = Vec::new();
@@ -1407,6 +1435,85 @@ fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<Mana
             Err(error)
         }
     }
+}
+
+/// Return the immutable helper-owned boundary for container data. The daemon never controls
+/// this path and an untrusted workload cannot replace it with a symlink.
+fn managed_volume_root() -> Result<PathBuf> {
+    let root = Path::new("/var/lib/homekhelper/privileged-containers");
+    let metadata = fs::symlink_metadata(root)
+        .context("inspect managed container volume root; rerun the HomeKhelper installer")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("managed container volume root is not securely owned")
+    }
+    fs::canonicalize(root).context("canonicalize managed container volume root")
+}
+
+/// Permanently delete data belonging to a *removed* workload. `remove` itself intentionally
+/// retains data, so this is only reached after a separately-confirmed purge request.  On Btrfs
+/// every immediate managed volume is a child subvolume; deleting children before the container
+/// subvolume avoids recursive delete semantics and refuses unexpected layouts.
+fn purge_managed_container_volumes(container: &str) -> Result<()> {
+    let root = managed_volume_root()?;
+    let container_root = root.join(container);
+    let metadata = match fs::symlink_metadata(&container_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect managed container volume root"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed container volume root is not a real directory")
+    }
+    let canonical = fs::canonicalize(&container_root)?;
+    if canonical.parent() != Some(root.as_path()) {
+        bail!("managed container volume root escaped its boundary")
+    }
+    if !filesystem_is_btrfs(&root)? {
+        // `remove_dir_all` unlinks symlinks rather than traversing them. The canonical parent
+        // check above is still essential because workload contents are otherwise untrusted.
+        fs::remove_dir_all(&canonical).context("remove managed container volume directory")?;
+        return Ok(());
+    }
+
+    for entry in fs::read_dir(&canonical).context("list managed container volumes")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .filter(|name| valid_container_component(name))
+            .context("managed container volume has an invalid name")?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("managed container volume has an unexpected non-directory entry")
+        }
+        let path = fs::canonicalize(path)?;
+        if path.parent() != Some(canonical.as_path()) || name.is_empty() {
+            bail!("managed container volume escaped its root")
+        }
+        run_btrfs([
+            "subvolume",
+            "delete",
+            path.to_str().context("managed volume path")?,
+        ])?;
+    }
+    run_btrfs([
+        "subvolume",
+        "delete",
+        canonical.to_str().context("managed container root path")?,
+    ])
+}
+
+fn valid_container_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// Best-effort compensation for a failed container creation.  The paths were freshly created
