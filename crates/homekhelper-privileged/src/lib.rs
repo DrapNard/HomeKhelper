@@ -75,6 +75,10 @@ pub enum ContainerAction {
     /// deliberately separate from `remove`: deleting a runtime workload must not silently
     /// delete its data volumes.
     PurgeManagedVolumes,
+    /// Change the per-subvolume Btrfs compression policy of one *retained* managed volume.
+    /// This is separate from container creation so an administrator can tune data before a
+    /// workload is recreated. The helper refuses it while the named workload still exists.
+    SetManagedVolumeCompression,
 }
 
 /// Explicitly selects one reviewed container runtime. The default preserves compatibility with
@@ -1047,7 +1051,36 @@ fn validate_container_request_with_confirmation(
         {
             Ok(())
         }
+        ContainerAction::SetManagedVolumeCompression
+            if image.is_none()
+                && devices.is_empty()
+                && ports.is_empty()
+                && network.is_none()
+                && volumes.len() == 1
+                && validate_container_volumes(volumes).is_ok()
+                && volumes[0].btrfs_compression.is_some()
+                && confirmation.is_some_and(|value| {
+                    value
+                        == format!(
+                            "SET MANAGED VOLUME COMPRESSION {id}/{} {}",
+                            volumes[0].name,
+                            compression_name(
+                                volumes[0].btrfs_compression.as_ref().expect("checked")
+                            )
+                        )
+                }) =>
+        {
+            Ok(())
+        }
         _ => bail!("invalid typed container request"),
+    }
+}
+
+fn compression_name(compression: &ContainerVolumeBtrfsCompression) -> &'static str {
+    match compression {
+        ContainerVolumeBtrfsCompression::Zstd => "zstd",
+        ContainerVolumeBtrfsCompression::Lzo => "lzo",
+        ContainerVolumeBtrfsCompression::Zlib => "zlib",
     }
 }
 
@@ -3225,6 +3258,65 @@ mod tests {
                 &[],
                 Some("not-allowed"),
                 Some("PURGE MANAGED VOLUMES jellyfin"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn managed_volume_compression_requires_one_btrfs_policy_and_exact_confirmation() {
+        let volume = ContainerVolume {
+            name: "config".into(),
+            mount_path: "/config".into(),
+            read_only: false,
+            btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
+        };
+        assert!(
+            validate_container_request_with_confirmation(
+                &ContainerAction::SetManagedVolumeCompression,
+                Some("jellyfin"),
+                None,
+                &[],
+                &[],
+                std::slice::from_ref(&volume),
+                None,
+                Some("SET MANAGED VOLUME COMPRESSION jellyfin/config zstd"),
+            )
+            .is_ok()
+        );
+        for confirmation in [
+            None,
+            Some("SET MANAGED VOLUME COMPRESSION jellyfin/config lzo"),
+            Some("SET MANAGED VOLUME COMPRESSION other/config zstd"),
+        ] {
+            assert!(
+                validate_container_request_with_confirmation(
+                    &ContainerAction::SetManagedVolumeCompression,
+                    Some("jellyfin"),
+                    None,
+                    &[],
+                    &[],
+                    std::slice::from_ref(&volume),
+                    None,
+                    confirmation,
+                )
+                .is_err()
+            );
+        }
+        let no_policy = ContainerVolume {
+            btrfs_compression: None,
+            ..volume
+        };
+        assert!(
+            validate_container_request_with_confirmation(
+                &ContainerAction::SetManagedVolumeCompression,
+                Some("jellyfin"),
+                None,
+                &[],
+                &[],
+                std::slice::from_ref(&no_policy),
+                None,
+                Some("SET MANAGED VOLUME COMPRESSION jellyfin/config zstd"),
             )
             .is_err()
         );

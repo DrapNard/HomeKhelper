@@ -238,6 +238,13 @@ impl Plugin for PodmanPlugin {
                 OperationKind::Command,
                 "containers.manage",
             ),
+            (
+                "set_managed_volume_compression",
+                "Set managed volume compression",
+                "Set Btrfs compression on retained Podman data before recreating its removed workload. This requires explicit confirmation and never creates a volume.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
         ]
         .into_iter()
         .map(
@@ -257,6 +264,8 @@ impl Plugin for PodmanPlugin {
                     serde_json::json!({"id": "media-private"})
                 } else if id == "purge_managed_volumes" {
                     serde_json::json!({"id":"jellyfin","confirmation":"PURGE MANAGED VOLUMES jellyfin"})
+                } else if id == "set_managed_volume_compression" {
+                    serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","btrfs_compression":"zstd"}],"confirmation":"SET MANAGED VOLUME COMPRESSION jellyfin/config zstd"})
                 } else if matches!(id, "connect_network" | "disconnect_network") {
                     serde_json::json!({"id":"jellyfin","network":"media-private"})
                 } else {
@@ -277,6 +286,7 @@ impl Plugin for PodmanPlugin {
             | "restart"
             | "remove"
             | "purge_managed_volumes"
+            | "set_managed_volume_compression"
             | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
@@ -486,6 +496,19 @@ impl Plugin for PodmanPlugin {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    None,
+                    confirmation,
+                )
+                .await
+            }
+            "set_managed_volume_compression" => {
+                self.call_with_confirmation(
+                    ContainerAction::SetManagedVolumeCompression,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    volumes,
                     None,
                     confirmation,
                 )

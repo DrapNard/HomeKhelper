@@ -981,6 +981,18 @@ impl SystemActions for LinuxActions {
                     purge_managed_container_volumes(id)?;
                     return Ok(String::new());
                 }
+                ContainerAction::SetManagedVolumeCompression => {
+                    let id = id.expect("validated container id");
+                    // A runtime can keep file handles and create new files while this policy is
+                    // being changed. Requiring a removed workload makes this a deliberate
+                    // prepare-before-recreate action rather than a racy live mutation.
+                    if container_runtime_has_id(binary, id)? {
+                        bail!("remove the container before changing managed volume compression")
+                    }
+                    let volume = volumes.first().expect("validated single managed volume");
+                    set_managed_volume_compression(id, volume)?;
+                    return Ok(String::new());
+                }
                 ContainerAction::List => {
                     command.args(["ps", "--all", "--format", "{{json .}}"]);
                 }
@@ -1435,6 +1447,50 @@ fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<Mana
             Err(error)
         }
     }
+}
+
+/// Apply a Btrfs compression policy only to a retained immediate child volume. Unlike creation,
+/// this never creates a path: a typo must not manufacture storage outside the workload lifecycle.
+fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> Result<()> {
+    let root = managed_volume_root()?;
+    if !filesystem_is_btrfs(&root)? {
+        bail!("Btrfs compression is unavailable because the managed volume root is not Btrfs")
+    }
+    let container_root = root.join(container);
+    let container_metadata = fs::symlink_metadata(&container_root)
+        .context("inspect retained managed container volume root")?;
+    if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
+        bail!("managed container volume root is not a real directory")
+    }
+    let container_root = fs::canonicalize(container_root)?;
+    if container_root.parent() != Some(root.as_path()) {
+        bail!("managed container volume root escaped its boundary")
+    }
+    let path = container_root.join(&volume.name);
+    let metadata = fs::symlink_metadata(&path).context("inspect retained managed volume")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed container volume is not a real directory")
+    }
+    let path = fs::canonicalize(path)?;
+    if path.parent() != Some(container_root.as_path()) {
+        bail!("managed container volume escaped its boundary")
+    }
+    let compression = volume
+        .btrfs_compression
+        .as_ref()
+        .expect("validated compression request");
+    let algorithm = match compression {
+        ContainerVolumeBtrfsCompression::Zstd => "zstd",
+        ContainerVolumeBtrfsCompression::Lzo => "lzo",
+        ContainerVolumeBtrfsCompression::Zlib => "zlib",
+    };
+    run_btrfs([
+        "property",
+        "set",
+        path.to_str().context("managed volume path")?,
+        "compression",
+        algorithm,
+    ])
 }
 
 /// Return the immutable helper-owned boundary for container data. The daemon never controls

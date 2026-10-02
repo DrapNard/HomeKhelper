@@ -280,6 +280,11 @@ docker inspect --format '{{json .Mounts}}' "$volume_container_name" | grep --fix
 # identifier-bound phrase and refuses to operate until the runtime no longer owns the workload.
 invoke remove "{\"id\":\"$volume_container_name\"}" >/dev/null
 test -d "$volume_path"
+# A retained Btrfs subvolume can be tuned only after the workload is gone. The helper must
+# accept exactly one named volume plus the repeated policy phrase, then apply the property to
+# that existing subvolume without creating another path.
+invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"SET MANAGED VOLUME COMPRESSION $volume_container_name/app-data lzo\"}" >/dev/null
+btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=lzo'
 invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
 ! test -e "/var/lib/homekhelper/privileged-containers/$volume_container_name"
 

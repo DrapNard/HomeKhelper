@@ -256,6 +256,14 @@ impl Plugin for DockerPlugin {
                 capability: "containers.manage".into(),
                 input_example: serde_json::json!({"id":"jellyfin","confirmation":"PURGE MANAGED VOLUMES jellyfin"}),
             },
+            PluginOperation {
+                id: "set_managed_volume_compression".into(),
+                title: "Set managed volume compression".into(),
+                description: "Set Btrfs compression on retained Docker data before recreating its removed workload. Requires an explicit confirmation and never creates a volume.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","btrfs_compression":"zstd"}],"confirmation":"SET MANAGED VOLUME COMPRESSION jellyfin/config zstd"}),
+            },
         ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
@@ -268,6 +276,7 @@ impl Plugin for DockerPlugin {
             | "restart"
             | "remove"
             | "purge_managed_volumes"
+            | "set_managed_volume_compression"
             | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
             "ensure_network" | "remove_network" => {
@@ -473,6 +482,19 @@ impl Plugin for DockerPlugin {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    None,
+                    confirmation,
+                )
+                .await
+            }
+            "set_managed_volume_compression" => {
+                self.call_with_confirmation(
+                    ContainerAction::SetManagedVolumeCompression,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    volumes,
                     None,
                     confirmation,
                 )
