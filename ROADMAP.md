@@ -180,7 +180,12 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   users and node-local applications keep their central ACL boundaries while clients select the
   closest authorized endpoint under injected latency. It must exercise a custom private DNS
   provider, internal reverse-proxy publications, and separately configured external publications
-  without using host routes, host DNS, firewall/NAT changes, or public listeners.
+  without using host routes, host DNS, firewall/NAT changes, or public listeners. The topology
+  must cover both independent mesh policy (each node retains its own rules) and primary-secondary
+  policy replication (only the primary publishes authoritative policy). It must additionally
+  verify weighted/latency-aware authorized endpoint selection and rebalancing after failure,
+  node-local disk/volume isolation using dedicated QCOW2 devices, safe Btrfs app-volume lifecycle,
+  and denial of every cross-node file, volume, app and reverse-proxy request not granted by ACL.
 
 ## Phase 7 — V0 release gates
 
