@@ -987,6 +987,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const themeRoot = document.querySelector('#server-theme');
   const appsRoot = document.querySelector('#server-apps');
   const networkRoot = document.querySelector('#server-network');
+  const oidcProviderRoot = document.querySelector('#server-oidc-provider');
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
   groupsRoot.replaceChildren();
@@ -996,6 +997,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   themeRoot.replaceChildren();
   appsRoot.replaceChildren();
   networkRoot.replaceChildren();
+  oidcProviderRoot.replaceChildren();
   const globalThemeNotice = document.createElement('p');
   globalThemeNotice.className = 'hint';
   globalThemeNotice.textContent =
@@ -1067,10 +1069,109 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     renderExternalPlugins(pluginsRoot, externalPlugins);
     renderServerApps(appsRoot);
     renderServerNetwork(networkRoot);
+    await renderOidcProvider(oidcProviderRoot);
   } catch {
     // A regular user may inspect server status, but account management remains admin-only.
   }
 };
+
+async function renderOidcProvider(root) {
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'OIDC provider';
+  const description = document.createElement('p');
+  description.className = 'access-intro';
+  description.textContent =
+    'Register relying parties for HomeKhelper local accounts. Each user must explicitly consent before a client receives an authorization code.';
+  heading.append(title);
+  root.append(heading, description);
+  let clients;
+  try {
+    clients = await json('/api/v1/oidc/provider/clients');
+  } catch (error) {
+    const unavailable = document.createElement('p');
+    unavailable.className = 'hint';
+    unavailable.textContent =
+      'The local OIDC provider is not enabled for this server. Configure an HTTPS issuer before registering clients.';
+    root.append(unavailable);
+    return;
+  }
+  const create = document.createElement('div');
+  create.className = 'settings-list';
+  const name = document.createElement('input');
+  name.placeholder = 'Client name';
+  name.maxLength = 128;
+  const clientId = document.createElement('input');
+  clientId.placeholder = 'Client ID';
+  clientId.maxLength = 128;
+  const redirect = document.createElement('input');
+  redirect.placeholder = 'HTTPS redirect URI';
+  redirect.type = 'url';
+  const add = settingsLaunchButton('Register client', async () => {
+    const id = clientId.value.trim();
+    const redirectUri = redirect.value.trim();
+    if (!id || !name.value.trim() || !redirectUri) {
+      toast('Client name, ID, and redirect URI are required.');
+      return;
+    }
+    add.disabled = true;
+    try {
+      await json('/api/v1/oidc/provider/clients', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id,
+          name: name.value.trim(),
+          redirect_uris: [redirectUri],
+          allowed_scopes: ['openid', 'profile'],
+        }),
+      });
+      toast('OIDC client registered.');
+      await renderOidcProvider(root);
+    } catch (error) {
+      toast(errorMessage(error, 'OIDC client was rejected.'));
+    } finally {
+      add.disabled = false;
+    }
+  });
+  create.append(name, clientId, redirect, add);
+  root.append(create);
+  if (!clients.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'No relying parties are registered.';
+    root.append(empty);
+    return;
+  }
+  for (const client of clients) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const details = document.createElement('div');
+    const label = document.createElement('strong');
+    label.textContent = client.name;
+    const metadata = document.createElement('span');
+    metadata.textContent = `${client.id} · ${[...client.redirect_uris].join(', ')}`;
+    details.append(label, metadata);
+    const remove = settingsLaunchButton('Remove', async () => {
+      remove.disabled = true;
+      try {
+        await json(`/api/v1/oidc/provider/clients/${encodeURIComponent(client.id)}`, {
+          method: 'DELETE',
+        });
+        toast('OIDC client and outstanding consent removed.');
+        await renderOidcProvider(root);
+      } catch (error) {
+        remove.disabled = false;
+        toast(errorMessage(error, 'OIDC client could not be removed.'));
+      }
+    });
+    remove.classList.add('danger-button');
+    row.append(details, remove);
+    root.append(row);
+  }
+}
 
 function renderExternalPlugins(root, plugins) {
   if (!plugins.length) return;

@@ -580,6 +580,14 @@
           <button
             type="button"
             role="tab"
+            aria-controls="settings-identity"
+            data-settings-tab="identity"
+          >
+            Identity
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-controls="settings-groups"
             data-settings-tab="groups"
           >
@@ -645,6 +653,15 @@
           hidden
         >
           <div id="server-groups" class="settings-list"></div>
+        </section>
+        <section
+          id="settings-identity"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="identity"
+          hidden
+        >
+          <div id="server-oidc-provider" class="settings-list"></div>
         </section>
         <section
           id="settings-access"
