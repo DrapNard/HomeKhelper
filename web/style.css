@@ -24,6 +24,14 @@
   --motion-medium: 200ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 }
+[data-motion='reduced'] {
+  --motion-fast: 70ms;
+  --motion-medium: 100ms;
+}
+[data-motion='off'] {
+  --motion-fast: 0ms;
+  --motion-medium: 0ms;
+}
 * {
   box-sizing: border-box;
 }

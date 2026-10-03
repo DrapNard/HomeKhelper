@@ -346,6 +346,10 @@ struct UiPreferences {
     theme: String,
     #[serde(default = "default_accent")]
     accent: String,
+    /// Personal visual-motion preference. The browser's OS accessibility preference always
+    /// remains the stronger restriction.
+    #[serde(default = "default_motion")]
+    motion: String,
 }
 
 /// Deliberately data-only global theme package. CSS, JavaScript and remote URLs are never
@@ -362,6 +366,10 @@ struct GlobalThemePackage {
 
 fn default_accent() -> String {
     "violet".into()
+}
+
+fn default_motion() -> String {
+    "full".into()
 }
 
 fn default_nav_order() -> Vec<String> {
@@ -403,6 +411,7 @@ impl Default for UiPreferences {
             widget_visibility: default_widget_visibility(),
             theme: "light".into(),
             accent: default_accent(),
+            motion: default_motion(),
         }
     }
 }
@@ -804,6 +813,9 @@ fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static s
         "violet" | "blue" | "emerald" | "rose" | "amber"
     ) {
         return Err("accent preference is invalid");
+    }
+    if !matches!(preferences.motion.as_str(), "full" | "reduced" | "off") {
+        return Err("motion preference is invalid");
     }
     Ok(())
 }
@@ -2896,6 +2908,7 @@ mod tests {
         assert!(validate_ui_preferences(&preferences).is_ok());
         assert_eq!(preferences.nav_order, default_nav_order());
         assert_eq!(preferences.accent, "violet");
+        assert_eq!(preferences.motion, "full");
         assert!(
             preferences
                 .widget_visibility
@@ -2909,6 +2922,14 @@ mod tests {
         assert_eq!(
             validate_ui_preferences(&invalid_accent),
             Err("accent preference is invalid")
+        );
+        let invalid_motion = UiPreferences {
+            motion: "always".into(),
+            ..UiPreferences::default()
+        };
+        assert_eq!(
+            validate_ui_preferences(&invalid_motion),
+            Err("motion preference is invalid")
         );
     }
     use homekhelper_secrets::{SecretBackendKind, SecretStore};

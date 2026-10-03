@@ -171,6 +171,7 @@ prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesy
 prefs.widgetVisibility ??= Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
 prefs.theme ??= 'light';
 prefs.accent ??= 'violet';
+prefs.motion ??= 'full';
 prefs.sidebarCollapsed ??= false;
 prefs.colors ??= {};
 prefs.wallpaper ??= '';
@@ -256,6 +257,7 @@ async function loadPreferences() {
     stored.widget_visibility ?? Object.fromEntries(stored.widget_order.map((id) => [id, true]));
   prefs.theme = stored.theme;
   prefs.accent = stored.accent ?? 'violet';
+  prefs.motion = stored.motion ?? 'full';
   localStorage.setItem(key, JSON.stringify(prefs));
   preferencesLoaded = true;
   applyTheme();
@@ -272,12 +274,14 @@ async function persistPreferences() {
       widget_visibility: prefs.widgetVisibility,
       theme: prefs.theme,
       accent: prefs.accent,
+      motion: prefs.motion,
     }),
   });
 }
 function applyTheme() {
   document.documentElement.dataset.theme = prefs.theme;
   document.documentElement.dataset.accent = prefs.accent;
+  document.documentElement.dataset.motion = prefs.motion;
   if (prefs.colors.accent)
     document.documentElement.style.setProperty('--accent', prefs.colors.accent);
   if (prefs.colors.surface)
@@ -325,6 +329,7 @@ function resetWorkspaceForSession() {
   prefs.widgetVisibility = Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
   prefs.theme = 'light';
   prefs.accent = 'violet';
+  prefs.motion = 'full';
   applyTheme();
   const pluginPage = document.querySelector('#plugin-page');
   pluginPage.replaceChildren();
@@ -509,6 +514,29 @@ function renderSettings(
   };
   accentRow.append(accentLabel, accent);
   root.append(accentRow);
+  const motionRow = document.createElement('label');
+  motionRow.className = 'setting-row';
+  const motionLabel = document.createElement('span');
+  motionLabel.textContent = 'Motion';
+  const motion = document.createElement('select');
+  for (const [value, label] of [
+    ['full', 'Subtle animations'],
+    ['reduced', 'Reduced motion'],
+    ['off', 'No animations'],
+  ]) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    option.selected = prefs.motion === value;
+    motion.append(option);
+  }
+  motion.onchange = () => {
+    prefs.motion = motion.value;
+    save();
+    applyTheme();
+  };
+  motionRow.append(motionLabel, motion);
+  root.append(motionRow);
   const colors = [
     ['accent', 'Accent color', prefs.colors.accent || '#6e6be8'],
     ['surface', 'Surface color', prefs.colors.surface || '#1d1f2a'],
@@ -814,6 +842,7 @@ document.querySelector('[data-action="reset-customization"]').onclick = () => {
   prefs.widgetVisibility = Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
   prefs.theme = 'light';
   prefs.accent = 'violet';
+  prefs.motion = 'full';
   save();
   applyTheme();
   renderNav();
