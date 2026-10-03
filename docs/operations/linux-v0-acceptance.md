@@ -86,7 +86,7 @@ cannot be advertised as V0-complete until their own real gates pass:
 | Area | Current state / required evidence |
 | --- | --- |
 | Authentik | Browser runner exists but must pass against a recorded, digest-pinned Authentik release with group mapping. Keycloak and Kanidm have separate real browser gates. |
-| TPM2 | VM/host TPM evidence and recovery/export policy are still required. |
+| TPM2 | VM evidence exists. Physical TPM evidence requires `HOMEKHELPER_RUN_HOST_TPM_E2E=1 make tpm-host-e2e` from an account explicitly allowed to use `/dev/tpmrm0`; it performs an in-memory `systemd-creds --with-key=tpm2` round trip and never clears or takes TPM ownership. Recovery/export policy still requires its dedicated review. |
 | Cloud backup, S3 and removable media | They require provider-specific isolated server/media tests. `backup.smb` has a separate disposable Debian Samba/CIFS gate and is not a credential-mounting provider. |
 | External public ingress | The lab tests an externally-labelled reverse-proxy intent only on private QEMU links. Firewall, NAT, public DNS and Internet exposure are intentionally out of scope. |
 | Package registry / remote builders / custom WASM UI | Not a V0 completed vertical path; no acceptance row may be used to imply it is. |
