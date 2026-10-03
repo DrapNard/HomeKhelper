@@ -7,8 +7,9 @@ use homekhelper_privileged::{
     ShareProvider, StorageFilesystemFormat, StorageFormatCommand, SystemActions,
     WireGuardInterfaceApply, handle_request, plan, request_from_reader,
 };
+use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::{
@@ -25,6 +26,17 @@ use std::{
 /// from daemon state: losing daemon state must never turn an administrator interface into a
 /// deletable one.
 const WIREGUARD_OWNERSHIP_FILE: &str = "/var/lib/homekhelper/privileged-wireguard-interfaces";
+/// Administrator-owned registry of named managed container storage roots. The daemon can select
+/// a name, but never supplies a path. The built-in `default` remains available when this file is
+/// absent so upgrades retain the original managed-volume boundary.
+const CONTAINER_VOLUME_ROOTS_FILE: &str = "/etc/homekhelper/container-volume-roots.json";
+const DEFAULT_CONTAINER_VOLUME_ROOT: &str = "/var/lib/homekhelper/privileged-containers";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerVolumeRootRegistry {
+    roots: BTreeMap<String, PathBuf>,
+}
 
 struct BoundedCapture {
     bytes: Vec<u8>,
@@ -978,7 +990,7 @@ impl SystemActions for LinuxActions {
                     if container_runtime_has_id(binary, id)? {
                         bail!("remove the container before purging its managed volumes")
                     }
-                    purge_managed_container_volumes(id)?;
+                    purge_managed_container_volumes(id, volumes)?;
                     return Ok(String::new());
                 }
                 ContainerAction::SetManagedVolumeCompression => {
@@ -1365,7 +1377,7 @@ struct ManagedVolumePath {
 }
 
 fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<ManagedVolumePath> {
-    let root = managed_volume_root()?;
+    let root = managed_volume_root(volume.storage_root.as_deref())?;
     let btrfs = filesystem_is_btrfs(&root)?;
     let container_root = root.join(container);
     let mut created = Vec::new();
@@ -1452,7 +1464,7 @@ fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<Mana
 /// Apply a Btrfs compression policy only to a retained immediate child volume. Unlike creation,
 /// this never creates a path: a typo must not manufacture storage outside the workload lifecycle.
 fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> Result<()> {
-    let root = managed_volume_root()?;
+    let root = managed_volume_root(volume.storage_root.as_deref())?;
     if !filesystem_is_btrfs(&root)? {
         bail!("Btrfs compression is unavailable because the managed volume root is not Btrfs")
     }
@@ -1493,11 +1505,19 @@ fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> 
     ])
 }
 
-/// Return the immutable helper-owned boundary for container data. The daemon never controls
-/// this path and an untrusted workload cannot replace it with a symlink.
-fn managed_volume_root() -> Result<PathBuf> {
-    let root = Path::new("/var/lib/homekhelper/privileged-containers");
-    let metadata = fs::symlink_metadata(root)
+/// Resolve a managed container root by an opaque key. The registry itself is root-owned and the
+/// daemon never controls paths in it, so a compromised API cannot turn a named volume into an
+/// arbitrary host bind mount.
+fn managed_volume_root(requested_root: Option<&str>) -> Result<PathBuf> {
+    let root_id = requested_root.unwrap_or("default");
+    if !valid_container_component(root_id) {
+        bail!("managed container storage root identifier is invalid")
+    }
+    let mut roots = configured_managed_volume_roots()?;
+    let root = roots
+        .remove(root_id)
+        .ok_or_else(|| anyhow::anyhow!("managed container storage root is not registered"))?;
+    let metadata = fs::symlink_metadata(&root)
         .context("inspect managed container volume root; rerun the HomeKhelper installer")?;
     if metadata.file_type().is_symlink()
         || !metadata.is_dir()
@@ -1506,15 +1526,69 @@ fn managed_volume_root() -> Result<PathBuf> {
     {
         bail!("managed container volume root is not securely owned")
     }
-    fs::canonicalize(root).context("canonicalize managed container volume root")
+    fs::canonicalize(&root).context("canonicalize managed container volume root")
+}
+
+fn configured_managed_volume_roots() -> Result<BTreeMap<String, PathBuf>> {
+    let roots = BTreeMap::from([(
+        "default".to_owned(),
+        PathBuf::from(DEFAULT_CONTAINER_VOLUME_ROOT),
+    )]);
+    let registry_path = Path::new(CONTAINER_VOLUME_ROOTS_FILE);
+    let metadata = match fs::symlink_metadata(registry_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(roots),
+        Err(error) => return Err(error).context("inspect managed container storage root registry"),
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("managed container storage root registry is not securely owned")
+    }
+    let registry: ContainerVolumeRootRegistry = serde_json::from_slice(
+        &fs::read(registry_path).context("read managed container storage root registry")?,
+    )
+    .context("parse managed container storage root registry")?;
+    merge_configured_managed_volume_roots(roots, registry)
+}
+
+fn merge_configured_managed_volume_roots(
+    mut roots: BTreeMap<String, PathBuf>,
+    registry: ContainerVolumeRootRegistry,
+) -> Result<BTreeMap<String, PathBuf>> {
+    if registry.roots.len() > 64 {
+        bail!("managed container storage root registry exceeds its limit")
+    }
+    for (id, path) in registry.roots {
+        if !valid_container_component(&id) || !path.is_absolute() || path == Path::new("/") {
+            bail!("managed container storage root registry entry is invalid")
+        }
+        roots.insert(id, path);
+    }
+    Ok(roots)
 }
 
 /// Permanently delete data belonging to a *removed* workload. `remove` itself intentionally
 /// retains data, so this is only reached after a separately-confirmed purge request.  On Btrfs
 /// every immediate managed volume is a child subvolume; deleting children before the container
 /// subvolume avoids recursive delete semantics and refuses unexpected layouts.
-fn purge_managed_container_volumes(container: &str) -> Result<()> {
-    let root = managed_volume_root()?;
+fn purge_managed_container_volumes(container: &str, volumes: &[ContainerVolume]) -> Result<()> {
+    // Legacy requests without volume declarations retain the default-root behavior. A workload
+    // which selected another root must name each of those volumes explicitly, preventing an old
+    // client from accidentally traversing a newly registered storage location.
+    if volumes.is_empty() {
+        return purge_managed_container_root(container, &managed_volume_root(None)?);
+    }
+    for volume in volumes {
+        let root = managed_volume_root(volume.storage_root.as_deref())?;
+        purge_one_managed_container_volume(container, volume, &root)?;
+    }
+    Ok(())
+}
+
+fn purge_managed_container_root(container: &str, root: &Path) -> Result<()> {
     let container_root = root.join(container);
     let metadata = match fs::symlink_metadata(&container_root) {
         Ok(metadata) => metadata,
@@ -1525,10 +1599,10 @@ fn purge_managed_container_volumes(container: &str) -> Result<()> {
         bail!("managed container volume root is not a real directory")
     }
     let canonical = fs::canonicalize(&container_root)?;
-    if canonical.parent() != Some(root.as_path()) {
+    if canonical.parent() != Some(root) {
         bail!("managed container volume root escaped its boundary")
     }
-    if !filesystem_is_btrfs(&root)? {
+    if !filesystem_is_btrfs(root)? {
         // `remove_dir_all` unlinks symlinks rather than traversing them. The canonical parent
         // check above is still essential because workload contents are otherwise untrusted.
         fs::remove_dir_all(&canonical).context("remove managed container volume directory")?;
@@ -1562,6 +1636,61 @@ fn purge_managed_container_volumes(container: &str) -> Result<()> {
         "delete",
         canonical.to_str().context("managed container root path")?,
     ])
+}
+
+fn purge_one_managed_container_volume(
+    container: &str,
+    volume: &ContainerVolume,
+    root: &Path,
+) -> Result<()> {
+    let container_root = root.join(container);
+    let path = container_root.join(&volume.name);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect managed container volume"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed container volume is not a real directory")
+    }
+    let canonical = fs::canonicalize(&path)?;
+    if canonical.parent() != Some(container_root.as_path()) {
+        bail!("managed container volume escaped its boundary")
+    }
+    if filesystem_is_btrfs(root)? {
+        run_btrfs([
+            "subvolume",
+            "delete",
+            canonical.to_str().context("managed volume path")?,
+        ])?;
+    } else {
+        fs::remove_dir_all(&canonical).context("remove managed container volume directory")?;
+    }
+    remove_empty_managed_container_root(&container_root, root)
+}
+
+fn remove_empty_managed_container_root(container_root: &Path, root: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(container_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect managed container root"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed container root is not a real directory")
+    }
+    let canonical = fs::canonicalize(container_root)?;
+    if canonical.parent() != Some(root) || fs::read_dir(&canonical)?.next().is_some() {
+        return Ok(());
+    }
+    if filesystem_is_btrfs(root)? {
+        run_btrfs([
+            "subvolume",
+            "delete",
+            canonical.to_str().context("managed container root path")?,
+        ])
+    } else {
+        fs::remove_dir(canonical).context("remove empty managed container root")
+    }
 }
 
 fn valid_container_component(value: &str) -> bool {
@@ -1975,6 +2104,32 @@ mod tests {
             "application data"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn configured_container_roots_require_opaque_ids_and_absolute_paths() {
+        let defaults = BTreeMap::from([("default".into(), PathBuf::from("/var/lib/homekhelper"))]);
+        let registry = ContainerVolumeRootRegistry {
+            roots: BTreeMap::from([("fast-btrfs".into(), PathBuf::from("/srv/containers"))]),
+        };
+        let merged = merge_configured_managed_volume_roots(defaults.clone(), registry).unwrap();
+        assert_eq!(
+            merged.get("fast-btrfs"),
+            Some(&PathBuf::from("/srv/containers"))
+        );
+        assert_eq!(
+            merged.get("default"),
+            Some(&PathBuf::from("/var/lib/homekhelper"))
+        );
+
+        let unsafe_id = ContainerVolumeRootRegistry {
+            roots: BTreeMap::from([("../../etc".into(), PathBuf::from("/srv/containers"))]),
+        };
+        assert!(merge_configured_managed_volume_roots(defaults.clone(), unsafe_id).is_err());
+        let relative_path = ContainerVolumeRootRegistry {
+            roots: BTreeMap::from([("fast-btrfs".into(), PathBuf::from("relative"))]),
+        };
+        assert!(merge_configured_managed_volume_roots(defaults, relative_path).is_err());
     }
 
     #[cfg(target_os = "linux")]

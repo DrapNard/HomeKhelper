@@ -148,6 +148,11 @@ pub struct ManagedVolume {
     pub mount_path: String,
     #[serde(default)]
     pub read_only: bool,
+    /// Identifier of an administrator-registered storage root. This is deliberately an ID, not
+    /// a path: runtime providers resolve it through the privileged helper's root-owned registry.
+    /// Omitting it selects the helper's `default` root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_root: Option<String>,
     /// Requested only for a managed Btrfs subvolume. A provider must reject it when the storage
     /// root is not Btrfs; it must never silently apply a host-wide compression setting.
     #[serde(default)]
@@ -230,7 +235,26 @@ struct ComposeDocument {
     #[serde(default)]
     networks: BTreeMap<String, serde_yaml::Value>,
     #[serde(default)]
-    volumes: BTreeMap<String, serde_yaml::Value>,
+    volumes: BTreeMap<String, Option<ComposeManagedVolumeDefinition>>,
+}
+
+/// The only Compose extension understood for named managed volumes. It is intentionally placed
+/// on the top-level `volumes` object so every service using a volume receives the same reviewed
+/// policy, while the importer still never accepts host bind mounts or runtime-specific options.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComposeManagedVolumeDefinition {
+    #[serde(default, rename = "x-homekhelper")]
+    homekhelper: Option<ComposeManagedVolumeOptions>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComposeManagedVolumeOptions {
+    #[serde(default)]
+    storage_root: Option<String>,
+    #[serde(default)]
+    btrfs_compression: Option<BtrfsCompression>,
 }
 
 #[derive(Deserialize)]
@@ -310,11 +334,28 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
         }
         let mut volumes = Vec::with_capacity(service.volumes.len());
         for volume in service.volumes {
-            let volume = parse_compose_managed_volume(&volume)?;
+            let mut volume = parse_compose_managed_volume(&volume)?;
             if !declared_volumes.contains(&volume.name) {
                 return Err(anyhow!(
                     "Compose service references an undeclared managed volume"
                 ));
+            }
+            let definition = parsed
+                .volumes
+                .get(&volume.name)
+                .expect("declared Compose volume was checked above")
+                .as_ref()
+                .and_then(|definition| definition.homekhelper.as_ref());
+            if let Some(definition) = definition {
+                if definition
+                    .storage_root
+                    .as_deref()
+                    .is_some_and(|root| !portable_identifier(root))
+                {
+                    return Err(anyhow!("Compose managed volume storage root is invalid"));
+                }
+                volume.storage_root = definition.storage_root.clone();
+                volume.btrfs_compression = definition.btrfs_compression.clone();
             }
             volumes.push(volume);
         }
@@ -383,8 +424,7 @@ fn parse_compose_managed_volume(value: &str) -> Result<ManagedVolume> {
         name: name.into(),
         mount_path: mount_path.into(),
         read_only,
-        // Compose has no safe portable spelling for a Btrfs storage request. It is configured
-        // through HomeKhelper's typed app manifest instead.
+        storage_root: None,
         btrfs_compression: None,
     })
 }
@@ -762,8 +802,14 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         if !portable_identifier(&volume.name)
             || !volume_names.insert(&volume.name)
             || !valid_container_path(&volume.mount_path)
+            || volume
+                .storage_root
+                .as_deref()
+                .is_some_and(|root| !portable_identifier(root))
         {
-            return Err(anyhow!("managed volume has an invalid name or mount path"));
+            return Err(anyhow!(
+                "managed volume has an invalid name, storage root, or mount path"
+            ));
         }
     }
 
@@ -1273,6 +1319,7 @@ mod tests {
                     name: "app-data".into(),
                     mount_path: "/var/lib/app".into(),
                     read_only: false,
+                    storage_root: Some("fast-btrfs".into()),
                     btrfs_compression: Some(BtrfsCompression::Zstd),
                 }],
                 networks: vec![AppNetwork {
@@ -1537,6 +1584,23 @@ mod tests {
             format!("services:\n  web:\n    image: {image}\n    privileged: true\n");
         assert!(parse_compose_subset(&unsafe_document).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_volume_policy_uses_only_registered_root_identifiers() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let document = format!(
+            "services:\n  web:\n    image: {image}\n    volumes: [app-data:/var/lib/web]\nvolumes:\n  app-data:\n    x-homekhelper:\n      storage_root: fast-btrfs\n      btrfs_compression: zstd\n"
+        );
+        let imported = parse_compose_subset(&document).unwrap();
+        let volume = &imported.services[0].volumes[0];
+        assert_eq!(volume.storage_root.as_deref(), Some("fast-btrfs"));
+        assert_eq!(volume.btrfs_compression, Some(BtrfsCompression::Zstd));
+
+        let unsafe_root = document.replace("fast-btrfs", "/srv/unsafe");
+        assert!(parse_compose_subset(&unsafe_root).is_err());
+        let unknown_key = document.replace("btrfs_compression: zstd", "host_path: /srv");
+        assert!(parse_compose_subset(&unknown_key).is_err());
     }
 
     #[test]

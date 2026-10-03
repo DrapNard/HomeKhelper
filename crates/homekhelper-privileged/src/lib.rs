@@ -118,6 +118,11 @@ pub struct ContainerVolume {
     pub mount_path: String,
     #[serde(default)]
     pub read_only: bool,
+    /// A root-owned storage registry key, never a caller-provided host path. The privileged
+    /// helper resolves this against its local registry immediately before mounting the volume.
+    /// Missing means the built-in `default` root for backwards-compatible manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_root: Option<String>,
     /// Applied only to managed Btrfs subvolumes. A request on another filesystem is rejected.
     #[serde(default)]
     pub btrfs_compression: Option<ContainerVolumeBtrfsCompression>,
@@ -1044,7 +1049,7 @@ fn validate_container_request_with_confirmation(
             if image.is_none()
                 && devices.is_empty()
                 && ports.is_empty()
-                && volumes.is_empty()
+                && validate_container_volumes(volumes).is_ok()
                 && network.is_none()
                 && confirmation
                     .is_some_and(|value| value == format!("PURGE MANAGED VOLUMES {id}")) =>
@@ -1142,6 +1147,10 @@ fn validate_container_volumes(volumes: &[ContainerVolume]) -> Result<()> {
     for volume in volumes {
         if !valid_container_identifier(&volume.name)
             || !names.insert(&volume.name)
+            || volume
+                .storage_root
+                .as_deref()
+                .is_some_and(|root| !valid_container_identifier(root))
             || !volume.mount_path.starts_with('/')
             || volume.mount_path == "/"
             || volume.mount_path.len() > 512
@@ -3269,6 +3278,7 @@ mod tests {
             name: "config".into(),
             mount_path: "/config".into(),
             read_only: false,
+            storage_root: Some("fast-btrfs".into()),
             btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
         };
         assert!(
@@ -3439,6 +3449,7 @@ mod tests {
             name: "app-data".into(),
             mount_path: "/var/lib/app".into(),
             read_only: false,
+            storage_root: Some("fast-btrfs".into()),
             btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
         };
         assert!(validate_container_volumes(std::slice::from_ref(&safe)).is_ok());
@@ -3446,8 +3457,19 @@ mod tests {
         assert!(
             validate_container_volumes(&[ContainerVolume {
                 name: "app-data".into(),
+                mount_path: "/var/lib/app".into(),
+                read_only: false,
+                storage_root: Some("/etc".into()),
+                btrfs_compression: None,
+            }])
+            .is_err()
+        );
+        assert!(
+            validate_container_volumes(&[ContainerVolume {
+                name: "app-data".into(),
                 mount_path: "/var/../etc".into(),
                 read_only: false,
+                storage_root: None,
                 btrfs_compression: None,
             }])
             .is_err()
