@@ -3415,6 +3415,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_oidc_provider_requires_csrf_consent_and_issues_a_pkce_bound_code() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store.clone()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let service = Arc::new(
+            OidcProviderService::new(
+                "https://home.example",
+                store,
+                Arc::new(TestSecrets::default()),
+            )
+            .unwrap(),
+        );
+        let state = ApiState::new(core, false, true)
+            .with_oidc_provider(OidcProviderApiConfiguration { service });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let registered = register_oidc_provider_client(
+            State(state.clone()),
+            headers.clone(),
+            Json(RegisterClient {
+                id: "files-client".into(),
+                name: "Files client".into(),
+                redirect_uris: std::collections::BTreeSet::from([
+                    "https://client.example/callback".into(),
+                ]),
+                allowed_scopes: std::collections::BTreeSet::from(["openid".into()]),
+            }),
+        )
+        .await;
+        assert_eq!(registered.status(), StatusCode::OK);
+        let mut cookie_only = HeaderMap::new();
+        cookie_only.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        let no_csrf = grant_oidc_provider_consent(
+            State(state.clone()),
+            cookie_only,
+            Json(OidcProviderConsentRequest {
+                client_id: "files-client".into(),
+                scope: "openid".into(),
+            }),
+        )
+        .await;
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            grant_oidc_provider_consent(
+                State(state.clone()),
+                headers.clone(),
+                Json(OidcProviderConsentRequest {
+                    client_id: "files-client".into(),
+                    scope: "openid".into(),
+                }),
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        let authorization = oidc_provider_authorize(
+            State(state.clone()),
+            headers,
+            Query(ProviderAuthorizationRequest {
+                client_id: "files-client".into(),
+                redirect_uri: "https://client.example/callback".into(),
+                response_type: "code".into(),
+                scope: "openid".into(),
+                state: Some("caller-state".into()),
+                nonce: Some("nonce".into()),
+                code_challenge: "i-jYpu1y2qi2PwjnXqrzrpDUtATQsOoWp3HnIGueUQY".into(),
+                code_challenge_method: "S256".into(),
+            }),
+        )
+        .await;
+        assert_eq!(authorization.status(), StatusCode::TEMPORARY_REDIRECT);
+        let location = authorization
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let redirect = url::Url::parse(location).unwrap();
+        let code = redirect
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        assert_eq!(
+            oidc_provider_token(
+                State(state),
+                Form(ProviderTokenRequest {
+                    grant_type: "authorization_code".into(),
+                    client_id: "files-client".into(),
+                    code,
+                    redirect_uri: "https://client.example/callback".into(),
+                    code_verifier: "a23456789012345678901234567890123456789012345".into(),
+                }),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
     async fn oidc_callback_creates_a_non_administrator_browser_session() {
         let store = StateStore::open(":memory:").unwrap();
         let core = Arc::new(Core::new(store.clone()));
