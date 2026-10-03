@@ -174,9 +174,13 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Done:** dnsmasq and Unbound optional providers apply compatible DNS/filter intent; blocklist
   sources are bounded, cached and scheduler-compatible.
 - **Partial:** Nodes have signed enrollment, HTTPS transport, primary-secondary policy delivery,
-  failed-endpoint withdrawal and on-demand mesh discovery with three-node routed failover
-  coverage. Continuous distributed discovery, conflict resolution and real multi-host forwarding
-  remain.
+  failed-endpoint withdrawal and on-demand mesh discovery. Continuous distributed discovery,
+  conflict resolution and real multi-host forwarding remain.
+- **Planned release gate:** an opt-in isolated three-node QEMU topology must prove that distinct
+  users and node-local applications keep their central ACL boundaries while clients select the
+  closest authorized endpoint under injected latency. It must exercise a custom private DNS
+  provider, internal reverse-proxy publications, and separately configured external publications
+  without using host routes, host DNS, firewall/NAT changes, or public listeners.
 
 ## Phase 7 — V0 release gates
 
