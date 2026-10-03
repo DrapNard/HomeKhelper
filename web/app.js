@@ -397,7 +397,7 @@ function renderSettings(
   for (const [id, , label] of orderedNavDefaults()) {
     if (!defaultNavIsAvailable(id)) continue;
     const row = document.createElement('label');
-    row.className = 'setting-row';
+    row.className = 'setting-row setting-row--control';
     row.innerHTML = `<span>${label}</span><input type="checkbox" ${prefs.nav[id] ? 'checked' : ''}>`;
     row.querySelector('input').onchange = (e) => {
       prefs.nav[id] = e.target.checked;
@@ -412,7 +412,7 @@ function renderSettings(
     ]) {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'link-button';
+      button.className = 'ui-icon-button';
       button.textContent = text;
       button.title = title;
       const position = prefs.navOrder.indexOf(id);
@@ -445,7 +445,7 @@ function renderSettings(
   };
   for (const id of prefs.widgetOrder) {
     const row = document.createElement('label');
-    row.className = 'setting-row';
+    row.className = 'setting-row setting-row--control';
     const label = document.createElement('span');
     label.textContent = widgetLabels[id];
     const input = document.createElement('input');
@@ -468,10 +468,11 @@ function renderSettings(
   displayHeading.textContent = 'Display';
   root.append(displayHeading);
   const themeRow = document.createElement('label');
-  themeRow.className = 'setting-row';
+  themeRow.className = 'setting-row setting-row--control';
   const themeLabel = document.createElement('span');
   themeLabel.textContent = 'Theme';
   const theme = document.createElement('select');
+  theme.className = 'ui-field-control';
   for (const [value, label] of [
     ['light', 'Light'],
     ['dark', 'Dark'],
@@ -490,10 +491,11 @@ function renderSettings(
   themeRow.append(themeLabel, theme);
   root.append(themeRow);
   const accentRow = document.createElement('label');
-  accentRow.className = 'setting-row';
+  accentRow.className = 'setting-row setting-row--control';
   const accentLabel = document.createElement('span');
   accentLabel.textContent = 'Accent';
   const accent = document.createElement('select');
+  accent.className = 'ui-field-control';
   for (const [value, label] of [
     ['violet', 'Violet'],
     ['blue', 'Blue'],
@@ -515,10 +517,11 @@ function renderSettings(
   accentRow.append(accentLabel, accent);
   root.append(accentRow);
   const motionRow = document.createElement('label');
-  motionRow.className = 'setting-row';
+  motionRow.className = 'setting-row setting-row--control';
   const motionLabel = document.createElement('span');
   motionLabel.textContent = 'Motion';
   const motion = document.createElement('select');
+  motion.className = 'ui-field-control';
   for (const [value, label] of [
     ['full', 'Subtle animations'],
     ['reduced', 'Reduced motion'],
@@ -544,11 +547,12 @@ function renderSettings(
   ];
   for (const [key, label, value] of colors) {
     const row = document.createElement('label');
-    row.className = 'setting-row';
+    row.className = 'setting-row setting-row--control';
     const text = document.createElement('span');
     text.textContent = label;
     const input = document.createElement('input');
     input.type = 'color';
+    input.className = 'ui-color-input';
     input.value = value;
     input.oninput = () => {
       prefs.colors[key] = input.value;
@@ -559,10 +563,11 @@ function renderSettings(
     root.append(row);
   }
   const wallpaperRow = document.createElement('label');
-  wallpaperRow.className = 'setting-row';
+  wallpaperRow.className = 'setting-row setting-row--control';
   wallpaperRow.append(document.createTextNode('Wallpaper'));
   const wallpaper = document.createElement('input');
   wallpaper.type = 'file';
+  wallpaper.className = 'ui-file-input';
   wallpaper.accept = 'image/png,image/jpeg,image/webp';
   wallpaper.onchange = () => {
     const image = wallpaper.files?.[0];
@@ -581,7 +586,7 @@ function renderSettings(
   };
   const clearWallpaper = document.createElement('button');
   clearWallpaper.type = 'button';
-  clearWallpaper.className = 'link-button';
+  clearWallpaper.className = 'ui-button ui-button--ghost';
   clearWallpaper.textContent = 'Clear';
   clearWallpaper.onclick = () => {
     prefs.wallpaper = '';
@@ -1126,11 +1131,12 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   networkRoot.replaceChildren();
   oidcProviderRoot.replaceChildren();
   const globalThemeNotice = document.createElement('p');
-  globalThemeNotice.className = 'hint';
+  globalThemeNotice.className = 'ui-alert';
   globalThemeNotice.textContent =
     'Import a data-only JSON theme package. CSS, scripts and remote resources are intentionally rejected.';
   const importInput = document.createElement('input');
   importInput.type = 'file';
+  importInput.className = 'ui-file-input';
   importInput.accept = 'application/json,.json,.hktheme';
   importInput.onchange = async () => {
     const file = importInput.files?.[0];
@@ -1159,10 +1165,13 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     for (const packageData of packages) {
       const row = document.createElement('div');
       row.className = 'setting-row';
-      row.append(
-        document.createTextNode(packageData.name),
-        document.createTextNode(packageData.id),
-      );
+      const details = document.createElement('div');
+      const name = document.createElement('strong');
+      name.textContent = packageData.name;
+      const identifier = document.createElement('span');
+      identifier.textContent = packageData.id;
+      details.append(name, identifier);
+      row.append(details, document.createTextNode('Available'));
       themeRoot.append(row);
     }
   } catch (error) {
@@ -1226,14 +1235,17 @@ async function renderOidcProvider(root) {
     return;
   }
   const create = document.createElement('div');
-  create.className = 'settings-list';
+  create.className = 'settings-list settings-create-form';
   const name = document.createElement('input');
+  name.className = 'ui-field-control';
   name.placeholder = 'Client name';
   name.maxLength = 128;
   const clientId = document.createElement('input');
+  clientId.className = 'ui-field-control';
   clientId.placeholder = 'Client ID';
   clientId.maxLength = 128;
   const redirect = document.createElement('input');
+  redirect.className = 'ui-field-control';
   redirect.placeholder = 'HTTPS redirect URI';
   redirect.type = 'url';
   const add = settingsLaunchButton('Register client', async () => {
@@ -1315,7 +1327,9 @@ function renderExternalPlugins(root, plugins) {
     description.textContent = `${plugin.id} · ${plugin.kind} · v${plugin.version} · ${plugin.loaded ? 'loaded' : 'unloaded'}`;
     details.append(name, description);
     const button = document.createElement('button');
-    button.className = plugin.enabled ? 'link-button' : 'soft-button';
+    button.className = plugin.enabled
+      ? 'ui-button ui-button--ghost'
+      : 'ui-button ui-button--primary';
     button.type = 'button';
     button.textContent = plugin.enabled ? 'Disable' : 'Enable';
     button.onclick = async () => {
@@ -1344,7 +1358,7 @@ function renderExternalPlugins(root, plugins) {
 function settingsLaunchButton(label, callback) {
   const button = document.createElement('button');
   button.type = 'button';
-  button.className = 'soft-button';
+  button.className = 'ui-button';
   button.textContent = label;
   button.onclick = callback;
   return button;
@@ -1471,7 +1485,7 @@ async function renderPasskeyRegistration(root) {
   description.textContent = 'Add a passkey to this signed-in account.';
   text.append(label, description);
   const button = document.createElement('button');
-  button.className = 'soft-button';
+  button.className = 'ui-button ui-button--primary';
   button.type = 'button';
   button.textContent = 'Add passkey';
   button.onclick = async () => {
@@ -1496,7 +1510,7 @@ async function renderPasskeyRegistration(root) {
       const title = document.createElement('span');
       title.textContent = 'Registered passkey';
       const remove = document.createElement('button');
-      remove.className = 'link-button';
+      remove.className = 'ui-button ui-button--ghost';
       remove.type = 'button';
       remove.textContent = 'Remove';
       remove.onclick = async () => {
@@ -1528,13 +1542,13 @@ function renderApiToken(root) {
   description.textContent = 'Create an opaque token for homectl or automation. It is shown once.';
   const button = document.createElement('button');
   button.type = 'button';
-  button.className = 'soft-button';
+  button.className = 'ui-button ui-button--primary';
   button.textContent = 'Create API token';
   const output = document.createElement('code');
   output.tabIndex = -1;
   const copy = document.createElement('button');
   copy.type = 'button';
-  copy.className = 'link-button';
+  copy.className = 'ui-button ui-button--ghost';
   copy.textContent = 'Copy token';
   copy.hidden = true;
   copy.onclick = async () => {
@@ -1607,7 +1621,9 @@ function renderHostFilesystemElevation(root) {
   text.append(label, description);
   const button = document.createElement('button');
   button.type = 'button';
-  button.className = hostFilesystemElevationActive() ? 'link-button danger-button' : 'soft-button';
+  button.className = hostFilesystemElevationActive()
+    ? 'ui-button ui-button--danger'
+    : 'ui-button ui-button--primary';
   button.textContent = hostFilesystemElevationActive() ? 'Lock now' : 'Unlock protected files';
   button.onclick = () => {
     if (hostFilesystemElevationActive()) {
@@ -1665,7 +1681,7 @@ function renderServerUsers(users) {
   const title = document.createElement('h2');
   title.textContent = 'Local accounts';
   const create = document.createElement('button');
-  create.className = 'link-button';
+  create.className = 'ui-button ui-button--primary';
   create.type = 'button';
   create.textContent = '+ Create user';
   create.onclick = () => {
@@ -1678,22 +1694,26 @@ function renderServerUsers(users) {
   for (const user of users) {
     const row = document.createElement('div');
     row.className = 'setting-row';
-    const name = document.createElement('span');
+    const details = document.createElement('div');
+    const name = document.createElement('strong');
     name.textContent = user.display_name;
-    const status = document.createElement('strong');
-    status.textContent = `${user.username}${user.enabled ? '' : ' · disabled'}${user.roles.includes('administrator') ? ' · admin' : ''}`;
+    const status = document.createElement('span');
+    status.textContent = `${user.username}${user.enabled ? '' : ' · disabled'}${user.roles.includes('administrator') ? ' · administrator' : ''}`;
+    details.append(name, status);
+    const actions = document.createElement('div');
+    actions.className = 'ui-inline setting-row-actions';
     const membership = document.createElement('button');
-    membership.className = 'link-button';
+    membership.className = 'ui-button ui-button--ghost';
     membership.type = 'button';
     membership.textContent = 'Groups';
     membership.onclick = () => openMembershipEditor(user);
     const password = document.createElement('button');
-    password.className = 'link-button';
+    password.className = 'ui-button ui-button--ghost';
     password.type = 'button';
     password.textContent = 'Reset password';
     password.onclick = () => openPasswordReset(user);
     const enabled = document.createElement('button');
-    enabled.className = 'link-button';
+    enabled.className = 'ui-button ui-button--ghost';
     enabled.type = 'button';
     enabled.textContent = user.enabled ? 'Disable' : 'Enable';
     enabled.onclick = async () => {
@@ -1716,7 +1736,7 @@ function renderServerUsers(users) {
       }
     };
     const remove = document.createElement('button');
-    remove.className = 'link-button';
+    remove.className = 'ui-button ui-button--danger';
     remove.type = 'button';
     remove.textContent = 'Delete';
     remove.onclick = async () => {
@@ -1732,7 +1752,8 @@ function renderServerUsers(users) {
         toast(errorMessage(error, 'The user could not be deleted.'));
       }
     };
-    row.append(name, status, membership, password, enabled, remove);
+    actions.append(membership, password, enabled, remove);
+    row.append(details, actions);
     root.append(row);
   }
 }
@@ -1807,7 +1828,7 @@ function openMembershipEditor(user) {
   options.replaceChildren();
   for (const group of serverGroups) {
     const row = document.createElement('label');
-    row.className = 'setting-row';
+    row.className = 'setting-row setting-row--control';
     const name = document.createElement('span');
     name.textContent = group.display_name;
     const input = document.createElement('input');
@@ -1829,7 +1850,7 @@ function renderServerGroups(groups) {
   const title = document.createElement('h2');
   title.textContent = 'Groups';
   const create = document.createElement('button');
-  create.className = 'link-button';
+  create.className = 'ui-button ui-button--primary';
   create.type = 'button';
   create.textContent = '+ Create group';
   create.onclick = () => {
@@ -1855,12 +1876,12 @@ function renderServerGroups(groups) {
           .join(', ')}`
       : 'No members yet';
     const manageMembers = document.createElement('button');
-    manageMembers.className = 'link-button';
+    manageMembers.className = 'ui-button ui-button--ghost';
     manageMembers.type = 'button';
     manageMembers.textContent = 'Members';
     manageMembers.onclick = () => openGroupMembersEditor(group);
     const remove = document.createElement('button');
-    remove.className = 'link-button';
+    remove.className = 'ui-button ui-button--danger';
     remove.type = 'button';
     remove.textContent = 'Delete';
     remove.onclick = async () => {
@@ -1879,7 +1900,13 @@ function renderServerGroups(groups) {
     };
     const details = document.createElement('div');
     details.append(name, memberSummary);
-    row.append(details, id, manageMembers, remove);
+    const actions = document.createElement('div');
+    actions.className = 'ui-inline setting-row-actions';
+    const identifier = document.createElement('span');
+    identifier.className = 'ui-badge';
+    identifier.textContent = id.textContent;
+    actions.append(identifier, manageMembers, remove);
+    row.append(details, actions);
     root.append(row);
   }
 }
@@ -1893,7 +1920,7 @@ function openGroupMembersEditor(group) {
   options.replaceChildren();
   for (const user of serverUsers) {
     const row = document.createElement('label');
-    row.className = 'setting-row';
+    row.className = 'setting-row setting-row--control';
     const details = document.createElement('div');
     const name = document.createElement('strong');
     name.textContent = user.display_name;
@@ -1930,7 +1957,7 @@ function renderAclRules(rules) {
   const title = document.createElement('h2');
   title.textContent = 'Access rules';
   const create = document.createElement('button');
-  create.className = 'link-button';
+  create.className = 'ui-button ui-button--primary';
   create.type = 'button';
   create.textContent = '+ Create rule';
   create.onclick = () => openRuleDialog();
@@ -1942,7 +1969,7 @@ function renderAclRules(rules) {
     const description = document.createElement('span');
     description.textContent = `${rule.effect} · ${subjectLabel(rule.subject)} · ${rule.resource} · ${rule.action}`;
     const remove = document.createElement('button');
-    remove.className = 'link-button';
+    remove.className = 'ui-button ui-button--danger';
     remove.type = 'button';
     remove.textContent = 'Remove';
     remove.onclick = async () => {
@@ -2938,22 +2965,21 @@ async function hostFileOperation(operation, input) {
 function hostFileBreadcrumb(root, path) {
   const nav = document.createElement('nav');
   nav.className = 'file-breadcrumb';
-  const home = document.createElement('button');
-  home.type = 'button';
-  home.textContent = 'Host /';
-  home.onclick = () => {
-    hostFileBrowserPath = '/';
-    renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
-  };
+  const home = ui.button('Host', {
+    variant: 'ghost',
+    icon: 'server',
+    onClick: () => {
+      hostFileBrowserPath = '/';
+      renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
+    },
+  });
   nav.append(home);
   let accumulated = '';
   for (const part of path.split('/').filter(Boolean)) {
     accumulated += `/${part}`;
     const separator = document.createElement('span');
     separator.textContent = '/';
-    const crumb = document.createElement('button');
-    crumb.type = 'button';
-    crumb.textContent = part;
+    const crumb = ui.button(part, { variant: 'ghost' });
     const destination = accumulated;
     crumb.onclick = () => {
       hostFileBrowserPath = destination;
@@ -2963,7 +2989,7 @@ function hostFileBreadcrumb(root, path) {
   }
   const edit = document.createElement('button');
   edit.type = 'button';
-  edit.className = 'file-path-edit';
+  edit.className = 'file-path-edit ui-button ui-button--ghost';
   edit.textContent = 'Edit path';
   edit.onclick = () => {
     const input = document.createElement('input');
@@ -2977,12 +3003,12 @@ function hostFileBreadcrumb(root, path) {
         toast('Parent-directory paths are not allowed.');
         return;
       }
-      fileBrowserPath = target;
-      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+      hostFileBrowserPath = target ? `/${target}` : '/';
+      renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
     };
     input.onkeydown = (event) => {
       if (event.key === 'Enter') apply();
-      if (event.key === 'Escape') renderFileBrowser(root);
+      if (event.key === 'Escape') renderHostFileBrowser(root);
     };
     nav.replaceChildren(input);
     input.focus();
@@ -3011,31 +3037,30 @@ async function renderHostFileBrowser(root) {
   title.append(eyebrow, h2, warning);
   const actions = document.createElement('div');
   actions.className = 'file-browser-actions';
-  const file = document.createElement('button');
-  file.type = 'button';
-  file.className = 'soft-button';
-  file.textContent = '+ Text file';
-  file.onclick = () => actions.after(hostTextFileCreationForm(root));
+  const file = ui.button('Create file', {
+    variant: 'primary',
+    icon: 'file',
+    onClick: () => actions.after(hostTextFileCreationForm(root)),
+  });
   actions.append(file);
   heading.append(title, actions);
   shell.append(heading, hostFileBreadcrumb(root, hostFileBrowserPath));
   if (!hostFilesystemElevationActive()) {
-    const locked = document.createElement('section');
-    locked.className = 'access-restricted';
+    const locked = ui.card([], { className: 'file-access-card ui-animate-in' });
     const heading = document.createElement('h3');
     heading.textContent = 'Protected system files are locked';
     const detail = document.createElement('p');
     detail.textContent =
       'Confirm your administrator password to browse the host filesystem for five minutes.';
-    const unlock = document.createElement('button');
-    unlock.type = 'button';
-    unlock.className = 'soft-button';
-    unlock.textContent = 'Unlock system files';
-    unlock.onclick = () => {
-      document.querySelector('#host-access-error').hidden = true;
-      document.querySelector('#host-access-form').reset();
-      document.querySelector('#host-access-dialog').showModal();
-    };
+    const unlock = ui.button('Unlock system files', {
+      variant: 'primary',
+      icon: 'warning',
+      onClick: () => {
+        document.querySelector('#host-access-error').hidden = true;
+        document.querySelector('#host-access-form').reset();
+        document.querySelector('#host-access-dialog').showModal();
+      },
+    });
     locked.append(heading, detail, unlock);
     shell.append(locked);
     root.append(shell);
@@ -3050,9 +3075,11 @@ async function renderHostFileBrowser(root) {
     return left.name.localeCompare(right.name);
   });
   if (!entries.length) {
-    const empty = document.createElement('p');
-    empty.className = 'file-empty';
-    empty.textContent = 'This directory is empty, unavailable, or has no visible entries.';
+    const empty = ui.emptyState(
+      'No visible entries',
+      'This directory is empty, unavailable, or has no visible entries.',
+      { icon: 'folder' },
+    );
     list.append(empty);
   }
   for (const entry of entries) {
@@ -3092,15 +3119,8 @@ function hostTextFileCreationForm(root) {
   content.required = true;
   content.maxLength = 512 * 1024;
   content.placeholder = 'Text file contents';
-  const cancel = document.createElement('button');
-  cancel.type = 'button';
-  cancel.className = 'link-button';
-  cancel.textContent = 'Cancel';
-  cancel.onclick = () => form.remove();
-  const submit = document.createElement('button');
-  submit.type = 'submit';
-  submit.className = 'soft-button';
-  submit.textContent = 'Write file';
+  const cancel = ui.button('Cancel', { variant: 'ghost', onClick: () => form.remove() });
+  const submit = ui.button('Write file', { variant: 'primary', type: 'submit', icon: 'file' });
   form.append(name, content, cancel, submit);
   form.onsubmit = async (event) => {
     event.preventDefault();
@@ -3131,22 +3151,21 @@ function filePath(parent, name) {
 function fileBreadcrumb(root, path) {
   const nav = document.createElement('nav');
   nav.className = 'file-breadcrumb';
-  const home = document.createElement('button');
-  home.type = 'button';
-  home.textContent = 'Managed files';
-  home.onclick = () => {
-    fileBrowserPath = '';
-    renderFileBrowser(root).catch((error) => renderPluginError(root, error));
-  };
+  const home = ui.button('Managed files', {
+    variant: 'ghost',
+    icon: 'folder',
+    onClick: () => {
+      fileBrowserPath = '';
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    },
+  });
   nav.append(home);
   let accumulated = '';
   for (const part of path.split('/').filter(Boolean)) {
     accumulated = filePath(accumulated, part);
     const separator = document.createElement('span');
     separator.textContent = '/';
-    const crumb = document.createElement('button');
-    crumb.type = 'button';
-    crumb.textContent = part;
+    const crumb = ui.button(part, { variant: 'ghost' });
     const destination = accumulated;
     crumb.onclick = () => {
       fileBrowserPath = destination;
@@ -3181,15 +3200,12 @@ function fileCreationForm(root, kind) {
   input.autofocus = true;
   input.maxLength = 255;
   input.placeholder = kind === 'folder' ? 'Folder name' : 'File name, e.g. notes.txt';
-  const cancel = document.createElement('button');
-  cancel.type = 'button';
-  cancel.className = 'link-button';
-  cancel.textContent = 'Cancel';
-  cancel.onclick = () => form.remove();
-  const submit = document.createElement('button');
-  submit.type = 'submit';
-  submit.className = 'soft-button';
-  submit.textContent = kind === 'folder' ? 'Create folder' : 'Create file';
+  const cancel = ui.button('Cancel', { variant: 'ghost', onClick: () => form.remove() });
+  const submit = ui.button(kind === 'folder' ? 'Create folder' : 'Create file', {
+    variant: 'primary',
+    type: 'submit',
+    icon: kind === 'folder' ? 'folder' : 'file',
+  });
   form.append(input, cancel, submit);
   form.onsubmit = async (event) => {
     event.preventDefault();
@@ -3571,40 +3587,34 @@ async function renderFileBrowser(root) {
   const actions = document.createElement('div');
   actions.className = 'file-browser-actions';
   if (fileBrowserPath) {
-    const up = document.createElement('button');
-    up.type = 'button';
-    up.className = 'link-button icon-label-button';
-    up.append(icon('arrowUp'), document.createTextNode('Up'));
-    up.onclick = () => {
-      fileBrowserPath = fileBrowserPath.split('/').slice(0, -1).join('/');
-      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
-    };
+    const up = ui.button('Up', {
+      variant: 'ghost',
+      icon: 'arrowUp',
+      onClick: () => {
+        fileBrowserPath = fileBrowserPath.split('/').slice(0, -1).join('/');
+        renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+      },
+    });
     actions.append(up);
   }
-  const folder = document.createElement('button');
-  folder.type = 'button';
-  folder.className = 'link-button';
-  folder.textContent = 'Create folder';
-  folder.onclick = () => actions.after(fileCreationForm(root, 'folder'));
-  const file = document.createElement('button');
-  file.type = 'button';
-  file.className = 'soft-button';
-  file.textContent = 'Create file';
-  file.onclick = () => actions.after(fileCreationForm(root, 'file'));
-  const upload = document.createElement('button');
-  upload.type = 'button';
-  upload.className = 'link-button icon-label-button';
-  upload.append(icon('upload'), document.createTextNode('Upload files'));
+  const folder = ui.button('Create folder', {
+    variant: 'ghost',
+    icon: 'folder',
+    onClick: () => actions.after(fileCreationForm(root, 'folder')),
+  });
+  const file = ui.button('Create file', {
+    variant: 'primary',
+    icon: 'file',
+    onClick: () => actions.after(fileCreationForm(root, 'file')),
+  });
+  const upload = ui.button('Upload files', { variant: 'ghost', icon: 'upload' });
   const picker = document.createElement('input');
   picker.type = 'file';
   picker.multiple = true;
   picker.hidden = true;
   picker.onchange = () => uploadManagedFiles(root, picker.files);
   upload.onclick = () => picker.click();
-  const folderUpload = document.createElement('button');
-  folderUpload.type = 'button';
-  folderUpload.className = 'link-button';
-  folderUpload.textContent = 'Upload folder';
+  const folderUpload = ui.button('Upload folder', { variant: 'ghost', icon: 'upload' });
   const folderPicker = document.createElement('input');
   folderPicker.type = 'file';
   folderPicker.multiple = true;
@@ -3630,7 +3640,7 @@ async function renderFileBrowser(root) {
   const viewControls = document.createElement('details');
   viewControls.className = 'file-view-controls';
   const summary = document.createElement('summary');
-  summary.textContent = 'View options';
+  summary.append(icon('sliders'), document.createTextNode('View options'));
   viewControls.append(summary);
   const menu = document.createElement('div');
   menu.className = 'file-view-menu';
@@ -3641,7 +3651,7 @@ async function renderFileBrowser(root) {
   ]) {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = `link-button${fileBrowserView === view ? ' active' : ''}`;
+    button.className = `ui-button ui-button--ghost${fileBrowserView === view ? ' active' : ''}`;
     button.textContent = label;
     button.onclick = () => {
       fileBrowserView = view;
@@ -3724,9 +3734,13 @@ async function renderFileBrowser(root) {
     list.append(columns);
   }
   if (!filteredEntries.length) {
-    const empty = document.createElement('p');
-    empty.className = 'file-empty';
-    empty.textContent = query ? 'No files match this filter.' : 'This folder is empty.';
+    const empty = ui.emptyState(
+      query ? 'No files match this filter' : 'This folder is empty',
+      query
+        ? 'Try another search, or clear the filter to show every item.'
+        : 'Create a file or folder, upload items, or drop them here.',
+      { icon: query ? 'search' : 'folder' },
+    );
     list.append(empty);
   }
   for (const entry of filteredEntries) {
@@ -3836,22 +3850,22 @@ async function renderAppsManager(root) {
   title.append(eyebrow, h2);
   const add = document.createElement('button');
   add.type = 'button';
-  add.className = 'soft-button';
+  add.className = 'ui-button ui-button--primary';
   add.textContent = '+ Add application';
   add.onclick = () => openAppDialog();
   const headingActions = document.createElement('div');
   headingActions.className = 'header-actions';
   const addStack = document.createElement('button');
   addStack.type = 'button';
-  addStack.className = 'link-button';
+  addStack.className = 'ui-button ui-button--ghost';
   addStack.textContent = '+ Create stack';
   const importCompose = document.createElement('button');
   importCompose.type = 'button';
-  importCompose.className = 'link-button';
+  importCompose.className = 'ui-button ui-button--ghost';
   importCompose.textContent = 'Import Compose';
   const importCatalog = document.createElement('button');
   importCatalog.type = 'button';
-  importCatalog.className = 'link-button';
+  importCatalog.className = 'ui-button ui-button--ghost';
   importCatalog.textContent = 'Import catalog';
   headingActions.append(importCatalog, importCompose, addStack, add);
   heading.append(title, headingActions);
@@ -3906,7 +3920,9 @@ async function renderAppsManager(root) {
   }
   for (const app of apps.sort((left, right) => left.name.localeCompare(right.name))) {
     const card = document.createElement('article');
-    card.className = 'app-manager-card' + (app.enabled ? '' : ' disabled');
+    card.className =
+      'ui-card ui-card--interactive ui-animate-in app-manager-card' +
+      (app.enabled ? '' : ' disabled');
     const top = document.createElement('div');
     top.className = 'app-manager-top';
     const icon = document.createElement('div');
@@ -3922,19 +3938,19 @@ async function renderAppsManager(root) {
     const controls = document.createElement('div');
     controls.className = 'app-manager-controls';
     const open = document.createElement('a');
-    open.className = 'link-button';
+    open.className = 'ui-button ui-button--ghost';
     open.href = app.url;
     open.target = '_blank';
     open.rel = 'noopener noreferrer';
     open.textContent = 'Open';
     const edit = document.createElement('button');
     edit.type = 'button';
-    edit.className = 'link-button';
+    edit.className = 'ui-button ui-button--ghost';
     edit.textContent = 'Edit';
     edit.onclick = () => openAppDialog(app);
     const visibility = document.createElement('button');
     visibility.type = 'button';
-    visibility.className = 'link-button';
+    visibility.className = 'ui-button ui-button--ghost';
     visibility.textContent = app.enabled ? 'Hide' : 'Show';
     visibility.onclick = async () => {
       visibility.disabled = true;
@@ -3953,7 +3969,7 @@ async function renderAppsManager(root) {
     };
     const remove = document.createElement('button');
     remove.type = 'button';
-    remove.className = 'link-button danger-button';
+    remove.className = 'ui-button ui-button--danger';
     remove.textContent = 'Remove';
     remove.onclick = async () => {
       if (!window.confirm(`Remove the ${app.name} launcher? The app itself is not deleted.`))
@@ -4000,7 +4016,7 @@ async function renderAppsManager(root) {
     catalogGrid.className = 'apps-manager-grid';
     for (const entry of catalog.sort((left, right) => left.name.localeCompare(right.name))) {
       const card = document.createElement('article');
-      card.className = 'app-manager-card';
+      card.className = 'ui-card ui-card--interactive ui-animate-in app-manager-card';
       const name = document.createElement('strong');
       name.textContent = entry.name;
       const metadata = document.createElement('span');
@@ -4013,7 +4029,7 @@ async function renderAppsManager(root) {
       controls.className = 'app-manager-controls';
       const deploy = document.createElement('button');
       deploy.type = 'button';
-      deploy.className = 'link-button';
+      deploy.className = 'ui-button ui-button--primary';
       deploy.textContent = 'Deploy';
       const deploymentOperations = [
         'pull_image',
@@ -4035,7 +4051,7 @@ async function renderAppsManager(root) {
       deploy.onclick = () => renderCatalogDeploymentEditor(root, entry);
       const remove = document.createElement('button');
       remove.type = 'button';
-      remove.className = 'link-button danger-button';
+      remove.className = 'ui-button ui-button--danger';
       remove.textContent = 'Remove';
       remove.onclick = async () => {
         if (!window.confirm(`Remove catalog entry ${entry.name}? No workload will be deleted.`))
@@ -4069,7 +4085,9 @@ async function renderAppsManager(root) {
     stackGrid.className = 'apps-manager-grid';
     for (const stack of stacks) {
       const card = document.createElement('article');
-      card.className = 'app-manager-card' + (stack.enabled ? '' : ' disabled');
+      card.className =
+        'ui-card ui-card--interactive ui-animate-in app-manager-card' +
+        (stack.enabled ? '' : ' disabled');
       const name = document.createElement('strong');
       name.textContent = stack.name;
       const metadata = document.createElement('span');
@@ -4083,7 +4101,7 @@ async function renderAppsManager(root) {
       ]) {
         const lifecycle = document.createElement('button');
         lifecycle.type = 'button';
-        lifecycle.className = 'link-button';
+        lifecycle.className = 'ui-button ui-button--ghost';
         lifecycle.textContent = label;
         lifecycle.disabled = !runtimeSupports(runtimeOperations, stack.runtime, action);
         lifecycle.title = lifecycle.disabled
@@ -4094,12 +4112,12 @@ async function renderAppsManager(root) {
       }
       const manage = document.createElement('button');
       manage.type = 'button';
-      manage.className = 'link-button';
+      manage.className = 'ui-button ui-button--primary';
       manage.textContent = 'Manage workloads';
       manage.onclick = () => renderStackManagementEditor(root, stack, catalog, runtimeOperations);
       const remove = document.createElement('button');
       remove.type = 'button';
-      remove.className = 'link-button danger-button';
+      remove.className = 'ui-button ui-button--danger';
       remove.textContent = 'Remove stack';
       remove.onclick = async () => {
         if (!window.confirm(`Remove stack ${stack.name}? Workloads are left unchanged.`)) return;
@@ -4136,7 +4154,7 @@ async function renderAppsManager(root) {
     networksGrid.className = 'apps-manager-grid';
     for (const { runtime, networks } of runtimeNetworks) {
       const card = document.createElement('article');
-      card.className = 'app-manager-card';
+      card.className = 'ui-card ui-card--interactive ui-animate-in app-manager-card';
       const name = document.createElement('strong');
       name.textContent =
         runtime === 'apple_container'
@@ -4150,7 +4168,7 @@ async function renderAppsManager(root) {
       controls.className = 'app-manager-controls';
       const manage = document.createElement('button');
       manage.type = 'button';
-      manage.className = 'link-button';
+      manage.className = 'ui-button ui-button--ghost';
       manage.textContent = 'Network tools';
       manage.onclick = () =>
         renderPluginTools(root, runtimePluginId(runtime)).catch((error) =>
@@ -4188,7 +4206,7 @@ async function runStackLifecycle(root, stack, action, trigger) {
 function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   root.replaceChildren();
   const editor = document.createElement('section');
-  editor.className = 'card manager-editor';
+  editor.className = 'ui-card ui-animate-in manager-editor';
   const title = document.createElement('h2');
   title.textContent = `Manage ${stack.name}`;
   const help = document.createElement('p');
@@ -4201,7 +4219,7 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   workloads.className = 'manager-stack-workloads';
   for (const id of stack.app_ids) {
     const item = document.createElement('div');
-    item.className = 'manager-stack-workload';
+    item.className = 'ui-card manager-stack-workload';
     const name = document.createElement('strong');
     name.textContent = id;
     const image = document.createElement('span');
@@ -4216,7 +4234,7 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     ]) {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'link-button';
+      button.className = 'ui-button ui-button--ghost';
       button.textContent = label;
       button.disabled = !runtimeSupports(runtimeOperations, stack.runtime, action);
       button.onclick = async () => {
@@ -4234,7 +4252,7 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     }
     const logs = document.createElement('button');
     logs.type = 'button';
-    logs.className = 'link-button';
+    logs.className = 'ui-button ui-button--ghost';
     logs.textContent = 'Logs';
     logs.disabled = !runtimeSupports(runtimeOperations, stack.runtime, 'logs');
     logs.onclick = () => renderContainerLogs(root, stack, catalog, runtimeOperations, id);
@@ -4244,7 +4262,7 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   }
   const back = document.createElement('button');
   back.type = 'button';
-  back.className = 'link-button';
+  back.className = 'ui-button ui-button--ghost';
   back.textContent = 'Back to applications';
   back.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
   const decommission = document.createElement('details');
@@ -4252,7 +4270,7 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   const summary = document.createElement('summary');
   summary.textContent = 'Decommission stack';
   const warning = document.createElement('p');
-  warning.className = 'login-error';
+  warning.className = 'ui-alert ui-alert--danger';
   warning.textContent =
     'This stops and removes the containers, the isolated network, stack metadata, and launchers. Managed volumes remain on disk and require a separate irreversible purge for each workload.';
   const acknowledge = document.createElement('label');
@@ -4272,11 +4290,11 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     autocomplete: 'off',
   });
   const feedback = document.createElement('p');
-  feedback.className = 'login-error';
+  feedback.className = 'ui-alert ui-alert--danger';
   feedback.hidden = true;
   const remove = document.createElement('button');
   remove.type = 'button';
-  remove.className = 'danger-button';
+  remove.className = 'ui-button ui-button--danger';
   remove.textContent = 'Remove workloads and stack';
   remove.disabled = !runtimeSupports(
     runtimeOperations,
@@ -4326,7 +4344,7 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
 function renderContainerLogs(root, stack, catalog, runtimeOperations, id) {
   root.replaceChildren();
   const editor = document.createElement('section');
-  editor.className = 'card manager-editor';
+  editor.className = 'ui-card ui-animate-in manager-editor';
   const title = document.createElement('h2');
   title.textContent = `${id} logs`;
   const hint = document.createElement('p');
@@ -4340,11 +4358,11 @@ function renderContainerLogs(root, stack, catalog, runtimeOperations, id) {
   actions.className = 'dialog-actions';
   const refreshLogs = document.createElement('button');
   refreshLogs.type = 'button';
-  refreshLogs.className = 'soft-button';
+  refreshLogs.className = 'ui-button ui-button--primary';
   refreshLogs.textContent = 'Refresh logs';
   const back = document.createElement('button');
   back.type = 'button';
-  back.className = 'link-button';
+  back.className = 'ui-button ui-button--ghost';
   back.textContent = 'Back to stack';
   back.onclick = () => renderStackManagementEditor(root, stack, catalog, runtimeOperations);
   actions.append(back, refreshLogs);
@@ -4387,7 +4405,7 @@ function renderCatalogDeploymentEditor(root, entry) {
   ];
   root.replaceChildren();
   const editor = document.createElement('section');
-  editor.className = 'card manager-editor';
+  editor.className = 'ui-card ui-animate-in manager-editor';
   const title = document.createElement('h2');
   title.textContent = `Deploy ${entry.name}`;
   const help = document.createElement('p');
@@ -4397,11 +4415,11 @@ function renderCatalogDeploymentEditor(root, entry) {
   editor.append(title, help);
   if (unsupported.length) {
     const warning = document.createElement('p');
-    warning.className = 'login-error';
+    warning.className = 'ui-alert ui-alert--danger';
     warning.textContent = `This definition requests ${unsupported.join(', ')}. Deployment is blocked until that typed runtime support is available; no fields will be ignored.`;
     const back = document.createElement('button');
     back.type = 'button';
-    back.className = 'link-button';
+    back.className = 'ui-button ui-button--ghost';
     back.textContent = 'Back to applications';
     back.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
     editor.append(warning, back);
@@ -4422,18 +4440,18 @@ function renderCatalogDeploymentEditor(root, entry) {
     form.append(networkHint);
   }
   const feedback = document.createElement('p');
-  feedback.className = 'login-error';
+  feedback.className = 'ui-alert ui-alert--danger';
   feedback.hidden = true;
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
   const cancel = document.createElement('button');
   cancel.type = 'button';
-  cancel.className = 'link-button';
+  cancel.className = 'ui-button ui-button--ghost';
   cancel.textContent = 'Cancel';
   cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
   const submit = document.createElement('button');
   submit.type = 'submit';
-  submit.className = 'soft-button';
+  submit.className = 'ui-button ui-button--primary';
   submit.textContent = 'Deploy and start';
   actions.append(cancel, submit);
   if (proxyAvailable && publishedPorts.length) {
@@ -4463,7 +4481,7 @@ function renderCatalogDeploymentEditor(root, entry) {
       provider.append(option);
     }
     const providerLabel = document.createElement('label');
-    providerLabel.className = 'field-label';
+    providerLabel.className = 'ui-field';
     providerLabel.textContent = 'Provider';
     providerLabel.append(provider);
     const mode = document.createElement('select');
@@ -4479,7 +4497,7 @@ function renderCatalogDeploymentEditor(root, entry) {
       mode.append(option);
     }
     const modeLabel = document.createElement('label');
-    modeLabel.className = 'field-label';
+    modeLabel.className = 'ui-field';
     modeLabel.textContent = 'Exposure';
     modeLabel.append(mode);
     const hostname = managerTextField('Subdomain / hostname', 'proxy_hostname', '', {
@@ -4530,6 +4548,7 @@ function renderCatalogDeploymentEditor(root, entry) {
     feedback,
     actions,
   );
+  applyAppsFormPrimitives(form);
   form.onsubmit = async (event) => {
     event.preventDefault();
     const fields = new FormData(form);
@@ -4640,7 +4659,7 @@ function renderCatalogDeploymentEditor(root, entry) {
 function renderComposeImportEditor(root) {
   root.replaceChildren();
   const editor = document.createElement('section');
-  editor.className = 'card manager-editor';
+  editor.className = 'ui-card ui-animate-in manager-editor';
   const title = document.createElement('h2');
   title.textContent = 'Import constrained Compose';
   const help = document.createElement('p');
@@ -4650,19 +4669,21 @@ function renderComposeImportEditor(root) {
   const form = document.createElement('form');
   form.className = 'manager-form';
   const source = document.createElement('label');
-  source.className = 'field-label';
+  source.className = 'ui-field';
   source.textContent = 'Compose file';
   const chooser = document.createElement('input');
   chooser.type = 'file';
   chooser.name = 'file';
+  chooser.className = 'ui-field-control';
   chooser.required = true;
   chooser.accept = '.yml,.yaml,text/yaml,text/x-yaml';
   source.append(chooser);
   const runtimeLabel = document.createElement('label');
-  runtimeLabel.className = 'field-label';
+  runtimeLabel.className = 'ui-field';
   runtimeLabel.textContent = 'Runtime';
   const runtime = document.createElement('select');
   runtime.name = 'runtime';
+  runtime.className = 'ui-field-control';
   for (const value of ['docker', 'podman', 'apple_container'].filter(runtimePluginAvailable)) {
     const option = document.createElement('option');
     option.value = value;
@@ -4672,24 +4693,24 @@ function renderComposeImportEditor(root) {
   }
   runtimeLabel.append(runtime);
   const feedback = document.createElement('p');
-  feedback.className = 'login-error';
+  feedback.className = 'ui-alert ui-alert--danger';
   feedback.hidden = true;
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
   const cancel = document.createElement('button');
   cancel.type = 'button';
-  cancel.className = 'link-button';
+  cancel.className = 'ui-button ui-button--ghost';
   cancel.textContent = 'Cancel';
   cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
   const submit = document.createElement('button');
   submit.type = 'submit';
-  submit.className = 'soft-button';
+  submit.className = 'ui-button ui-button--primary';
   submit.textContent = 'Import catalog entries';
   submit.disabled = runtime.options.length === 0;
   actions.append(cancel, submit);
   if (!runtime.options.length) {
     const unavailable = document.createElement('p');
-    unavailable.className = 'login-error';
+    unavailable.className = 'ui-alert ui-alert--danger';
     unavailable.textContent =
       'Install Docker, Podman, or Apple Container before importing deployable Compose metadata.';
     form.append(unavailable);
@@ -4727,6 +4748,7 @@ function renderComposeImportEditor(root) {
       submit.disabled = false;
     }
   };
+  applyAppsFormPrimitives(form);
   editor.append(title, help, form);
   root.append(editor);
 }
@@ -4734,7 +4756,7 @@ function renderComposeImportEditor(root) {
 function renderCatalogImportEditor(root) {
   root.replaceChildren();
   const editor = document.createElement('section');
-  editor.className = 'card manager-editor';
+  editor.className = 'ui-card ui-animate-in manager-editor';
   const title = document.createElement('h2');
   title.textContent = 'Import reviewed catalog';
   const help = document.createElement('p');
@@ -4744,26 +4766,27 @@ function renderCatalogImportEditor(root) {
   const form = document.createElement('form');
   form.className = 'manager-form';
   const source = document.createElement('label');
-  source.className = 'field-label';
+  source.className = 'ui-field';
   source.textContent = 'Catalog bundle';
   const chooser = document.createElement('input');
   chooser.type = 'file';
+  chooser.className = 'ui-field-control';
   chooser.required = true;
   chooser.accept = 'application/json,.json';
   source.append(chooser);
   const feedback = document.createElement('p');
-  feedback.className = 'login-error';
+  feedback.className = 'ui-alert ui-alert--danger';
   feedback.hidden = true;
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
   const cancel = document.createElement('button');
   cancel.type = 'button';
-  cancel.className = 'link-button';
+  cancel.className = 'ui-button ui-button--ghost';
   cancel.textContent = 'Cancel';
   cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
   const submit = document.createElement('button');
   submit.type = 'submit';
-  submit.className = 'soft-button';
+  submit.className = 'ui-button ui-button--primary';
   submit.textContent = 'Import catalog';
   actions.append(cancel, submit);
   form.append(source, feedback, actions);
@@ -4785,6 +4808,7 @@ function renderCatalogImportEditor(root) {
       submit.disabled = false;
     }
   };
+  applyAppsFormPrimitives(form);
   editor.append(title, help, form);
   root.append(editor);
 }
@@ -4875,7 +4899,7 @@ function runtimeSupportsStack(runtimeOperations, runtime) {
 function renderStackEditor(root, apps, catalog, runtimeOperations) {
   root.replaceChildren();
   const editor = document.createElement('section');
-  editor.className = 'card manager-editor';
+  editor.className = 'ui-card ui-animate-in manager-editor';
   const title = document.createElement('h2');
   title.textContent = 'Create application stack';
   const help = document.createElement('p');
@@ -4898,10 +4922,11 @@ function renderStackEditor(root, apps, catalog, runtimeOperations) {
     }),
   );
   const runtimeLabel = document.createElement('label');
-  runtimeLabel.className = 'field-label';
+  runtimeLabel.className = 'ui-field';
   runtimeLabel.textContent = 'Runtime';
   const runtime = document.createElement('select');
   runtime.name = 'runtime';
+  runtime.className = 'ui-field-control';
   for (const value of ['docker', 'podman', 'apple_container'].filter((runtime) =>
     runtimeSupportsStack(runtimeOperations, runtime),
   )) {
@@ -4912,10 +4937,11 @@ function renderStackEditor(root, apps, catalog, runtimeOperations) {
   }
   runtimeLabel.append(runtime);
   const appsLabel = document.createElement('label');
-  appsLabel.className = 'field-label';
+  appsLabel.className = 'ui-field';
   appsLabel.textContent = 'Applications';
   const appIds = document.createElement('select');
   appIds.name = 'app_ids';
+  appIds.className = 'ui-field-control';
   appIds.multiple = true;
   appIds.required = true;
   appIds.size = Math.min(Math.max(apps.length, 2), 8);
@@ -4945,18 +4971,18 @@ function renderStackEditor(root, apps, catalog, runtimeOperations) {
   updateEligibleApps();
   appsLabel.append(appIds);
   const feedback = document.createElement('p');
-  feedback.className = 'login-error';
+  feedback.className = 'ui-alert ui-alert--danger';
   feedback.hidden = true;
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
   const cancel = document.createElement('button');
   cancel.type = 'button';
-  cancel.className = 'link-button';
+  cancel.className = 'ui-button ui-button--ghost';
   cancel.textContent = 'Cancel';
   cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
   const save = document.createElement('button');
   save.type = 'submit';
-  save.className = 'soft-button';
+  save.className = 'ui-button ui-button--primary';
   save.textContent = 'Create stack';
   save.disabled = runtime.options.length === 0;
   actions.append(cancel, save);
@@ -5005,6 +5031,7 @@ function renderStackEditor(root, apps, catalog, runtimeOperations) {
       save.disabled = false;
     }
   };
+  applyAppsFormPrimitives(form);
   editor.append(title, help, form);
   root.append(editor);
 }
@@ -5026,6 +5053,15 @@ function managerHeading(kicker, title, actionLabel, action) {
   button.onclick = action;
   heading.append(details, button);
   return heading;
+}
+
+// Apps owns these forms, while managerTextField is also used by other workspaces. Decorate the
+// resulting native controls here rather than silently changing unrelated plugin pages.
+function applyAppsFormPrimitives(form) {
+  form.querySelectorAll('.field-label').forEach((label) => label.classList.add('ui-field'));
+  form
+    .querySelectorAll("input:not([type='checkbox']), textarea, select")
+    .forEach((control) => control.classList.add('ui-field-control'));
 }
 
 function managerTextField(labelText, name, value = '', options = {}) {

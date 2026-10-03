@@ -96,9 +96,9 @@
         <section id="plugin-page" hidden></section>
       </main>
     </div>
-    <dialog id="customize-dialog">
-      <form method="dialog">
-        <div class="dialog-head">
+    <dialog id="customize-dialog" class="settings-dialog">
+      <form method="dialog" class="settings-dialog-form">
+        <div class="dialog-head settings-dialog-head">
           <div>
             <div class="eyebrow">Personalize</div>
             <h2>Customize</h2>
@@ -129,7 +129,7 @@
         </div>
         <section
           id="customize-layout"
-          class="settings-section"
+          class="settings-section settings-section--personal"
           role="tabpanel"
           aria-labelledby="customize-layout-tab"
           data-customize-section="layout"
@@ -139,7 +139,7 @@
         </section>
         <section
           id="customize-theme-panel"
-          class="settings-section"
+          class="settings-section settings-section--personal"
           role="tabpanel"
           aria-labelledby="customize-theme-tab"
           data-customize-section="theme"
@@ -552,9 +552,9 @@
         </div>
       </form>
     </dialog>
-    <dialog id="server-settings-dialog">
-      <form method="dialog">
-        <div class="dialog-head">
+    <dialog id="server-settings-dialog" class="settings-dialog settings-dialog--server">
+      <form method="dialog" class="settings-dialog-form">
+        <div class="dialog-head settings-dialog-head">
           <div>
             <div class="eyebrow">Server</div>
             <h2>Server settings</h2>
