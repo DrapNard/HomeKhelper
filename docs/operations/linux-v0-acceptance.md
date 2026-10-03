@@ -84,7 +84,7 @@ cannot be advertised as V0-complete until their own real gates pass:
 | --- | --- |
 | Authentik | Browser runner exists but must pass against a recorded, digest-pinned Authentik release with group mapping. Keycloak and Kanidm have separate real browser gates. |
 | TPM2 | VM/host TPM evidence and recovery/export policy are still required. |
-| Cloud backup, S3, removable media and backup SMB | They require provider-specific isolated server/media tests. `backup.smb` is not a credential-mounting provider. |
+| Cloud backup, S3 and removable media | They require provider-specific isolated server/media tests. `backup.smb` has a separate disposable Debian Samba/CIFS gate and is not a credential-mounting provider. |
 | External public ingress | The lab tests an externally-labelled reverse-proxy intent only on private QEMU links. Firewall, NAT, public DNS and Internet exposure are intentionally out of scope. |
 | Package registry / remote builders / custom WASM UI | Not a V0 completed vertical path; no acceptance row may be used to imply it is. |
 | macOS | Extra platform work with its own APFS/Keychain/Apple Container evidence. It is not part of Linux V0 acceptance. |
