@@ -292,6 +292,68 @@ def main() -> None:
             raise RuntimeError("browser rendered an empty HomeKhelper page")
         devtools.command("Page.navigate", url=BASE_URL)
         time.sleep(1)
+        # Exercise the compact navigation rather than merely checking its CSS.  The mobile bar
+        # intentionally omits global controls, so every omitted action must remain reachable
+        # through More/command palette with a keyboard-operable customization tablist.
+        devtools.command(
+            "Emulation.setDeviceMetricsOverride",
+            width=390,
+            height=844,
+            deviceScaleFactor=1,
+            mobile=True,
+        )
+        mobile_accessibility = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    for (let attempt = 0; attempt < 30 && !document.querySelector('#nav button'); attempt += 1) {
+                      await delay(50);
+                    }
+                    const more = document.querySelector('#mobile-more');
+                    const controls = document.querySelector('.sidebar-global-controls');
+                    const skip = document.querySelector('.skip-link');
+                    const mobileBar = more && getComputedStyle(more).display !== 'none'
+                      && getComputedStyle(controls).display === 'none'
+                      && more.getBoundingClientRect().height >= 44;
+                    more.click();
+                    await delay(80);
+                    const palette = document.querySelector('#command-dialog');
+                    const labels = [...document.querySelectorAll('#command-results [role="option"]')]
+                      .map(option => option.textContent);
+                    const query = document.querySelector('#command-query');
+                    const paletteAccessible = palette.open
+                      && query.getAttribute('aria-activedescendant')
+                      && labels.some(label => label.includes('Customize'))
+                      && labels.some(label => label.includes('Account'));
+                    palette.close();
+                    document.querySelector('[data-action="customize"]').click();
+                    const layout = document.querySelector('[data-customize-tab="layout"]');
+                    layout.focus();
+                    layout.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));
+                    const theme = document.querySelector('[data-customize-tab="theme"]');
+                    const tabKeyboard = theme.getAttribute('aria-selected') === 'true'
+                      && document.activeElement === theme
+                      && !document.querySelector('#customize-theme-panel').hidden;
+                    document.querySelector('#customize-dialog').close();
+                    return JSON.stringify({
+                      mobileBar,
+                      paletteAccessible,
+                      tabKeyboard,
+                      skipTarget: skip?.getAttribute('href'),
+                    });
+                })()""",
+            )
+        )
+        devtools.command("Emulation.clearDeviceMetricsOverride")
+        expected_mobile_accessibility = {
+            "mobileBar": True,
+            "paletteAccessible": True,
+            "tabKeyboard": True,
+            "skipTarget": "#main-content",
+        }
+        if mobile_accessibility != expected_mobile_accessibility:
+            raise RuntimeError(f"mobile accessibility flow failed: {mobile_accessibility}")
         interaction = json.loads(
             evaluate(
                 devtools,

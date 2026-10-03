@@ -20,7 +20,7 @@
 }
 body {
   margin: 0;
-  min-height: 100vh;
+  min-height: 100dvh;
   background:
     radial-gradient(circle at 80% 0%, #eceaff 0, transparent 32%),
     radial-gradient(circle at 10% 80%, #eaf8f4 0, transparent 28%), #f7f7fa;
@@ -47,7 +47,7 @@ body {
   display: grid;
   grid-template-columns: 220px 1fr;
   min-width: 0;
-  min-height: 100vh;
+  min-height: 100dvh;
 }
 .sidebar-collapse {
   align-self: flex-end;
@@ -105,7 +105,7 @@ body.sidebar-collapsed .nav-item {
 .sidebar {
   position: sticky;
   top: 0;
-  height: 100vh;
+  height: 100dvh;
   padding: 22px 14px;
   display: flex;
   flex-direction: column;
@@ -322,7 +322,12 @@ h2 {
 .nav-item:focus-visible,
 .icon-button:focus-visible,
 .soft-button:focus-visible,
-.link-button:focus-visible {
+.link-button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role='tab']:focus-visible,
+[role='option']:focus-visible {
   outline: 3px solid color-mix(in srgb, var(--accent), transparent 45%);
   outline-offset: 2px;
 }
@@ -866,14 +871,16 @@ dialog form {
     bottom: 0;
     top: auto;
     width: 100%;
-    height: 64px;
+    height: calc(68px + env(safe-area-inset-bottom));
     flex-direction: row;
-    padding: 8px;
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
     border-right: 0;
     border-top: 1px solid var(--border);
   }
   .brand,
-  .sidebar-foot {
+  .sidebar-foot,
+  .sidebar-global-controls,
+  .sidebar-collapse {
     display: none;
   }
   .sidebar nav {
@@ -882,6 +889,8 @@ dialog form {
     justify-content: space-around;
   }
   .nav-item {
+    min-width: 44px;
+    min-height: 44px;
     padding: 10px;
   }
   .nav-item:nth-child(n + 4) {
@@ -892,7 +901,8 @@ dialog form {
     flex: 0 0 auto;
   }
   main {
-    padding: 22px 16px 90px;
+    height: 100dvh;
+    padding: 22px 16px calc(98px + env(safe-area-inset-bottom));
   }
   .apps-grid,
   .widget-grid {

@@ -691,6 +691,20 @@ function selectCustomizeTab(name) {
 }
 document.querySelectorAll('[data-customize-tab]').forEach((tab) => {
   tab.onclick = () => selectCustomizeTab(tab.dataset.customizeTab);
+  tab.onkeydown = (event) => {
+    const tabs = [...document.querySelectorAll('[data-customize-tab]')];
+    const index = tabs.indexOf(tab);
+    let destination;
+    if (event.key === 'ArrowRight') destination = (index + 1) % tabs.length;
+    if (event.key === 'ArrowLeft') destination = (index - 1 + tabs.length) % tabs.length;
+    if (event.key === 'Home') destination = 0;
+    if (event.key === 'End') destination = tabs.length - 1;
+    if (destination === undefined) return;
+    event.preventDefault();
+    const next = tabs[destination];
+    selectCustomizeTab(next.dataset.customizeTab);
+    next.focus();
+  };
 });
 document.querySelector('[data-action="reset-customization"]').onclick = () => {
   if (!window.confirm('Reset your navigation, dashboard widgets, and theme to their defaults?')) {
@@ -750,6 +764,40 @@ function commandEntries() {
       open: () => selectPluginPage(plugin, item.title),
     });
   }
+  // The mobile bar intentionally keeps only primary pages visible. Its More button
+  // opens this palette, so personal and account actions stay reachable on touch screens.
+  entries.push(
+    {
+      kind: 'Workspace',
+      icon: 'sliders',
+      label: 'Customize',
+      detail: 'Personal layout and theme',
+      open: () => document.querySelector('[data-action="customize"]').click(),
+    },
+    {
+      kind: 'Workspace',
+      icon: prefs.theme === 'dark' ? 'sun' : 'moon',
+      label: prefs.theme === 'dark' ? 'Use light theme' : 'Use dark theme',
+      detail: 'Personal appearance',
+      open: () => document.querySelector('[data-action="theme"]').click(),
+    },
+    {
+      kind: 'Account',
+      icon: 'grid',
+      label: 'Account',
+      detail: currentSubject?.username || 'Signed-in account',
+      open: openAccountMenu,
+    },
+  );
+  if (currentSubject?.roles?.includes('administrator')) {
+    entries.push({
+      kind: 'Workspace',
+      icon: 'settings',
+      label: 'Server settings',
+      detail: 'Users, access, extensions, and audit',
+      open: () => document.querySelector('[data-action="settings"]').click(),
+    });
+  }
   return entries;
 }
 
@@ -771,6 +819,7 @@ function renderCommandResults() {
     empty.className = 'command-empty';
     empty.textContent = 'No apps, pages, or installed plugins match this search.';
     root.append(empty);
+    document.querySelector('#command-query').setAttribute('aria-activedescendant', '');
     return entries;
   }
   entries.forEach((entry, index) => {
@@ -779,6 +828,7 @@ function renderCommandResults() {
     button.className = 'command-result' + (index === commandSelection ? ' selected' : '');
     button.setAttribute('role', 'option');
     button.setAttribute('aria-selected', String(index === commandSelection));
+    button.id = `command-result-${index}`;
     const iconWrap = document.createElement('span');
     iconWrap.className = 'command-icon';
     if (icons[entry.icon]) iconWrap.append(icon(entry.icon));
@@ -799,6 +849,11 @@ function renderCommandResults() {
     };
     root.append(button);
   });
+  if (document.querySelector('#command-dialog').open) {
+    document
+      .querySelector('#command-query')
+      .setAttribute('aria-activedescendant', `command-result-${commandSelection}`);
+  }
   return entries;
 }
 
@@ -814,6 +869,8 @@ function openCommandPalette() {
   query.value = '';
   commandSelection = 0;
   renderCommandResults();
+  const selected = document.querySelector(`#command-result-${commandSelection}`);
+  query.setAttribute('aria-activedescendant', selected?.id || '');
   query.focus();
 }
 

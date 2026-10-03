@@ -106,14 +106,45 @@
           <button class="icon-button">×</button>
         </div>
         <div class="settings-tabs" role="tablist" aria-label="Customize sections">
-          <button type="button" role="tab" data-customize-tab="layout">Layout</button>
-          <button type="button" role="tab" data-customize-tab="theme">Theme</button>
+          <button
+            type="button"
+            id="customize-layout-tab"
+            role="tab"
+            aria-controls="customize-layout"
+            aria-selected="true"
+            data-customize-tab="layout"
+          >
+            Layout
+          </button>
+          <button
+            type="button"
+            id="customize-theme-tab"
+            role="tab"
+            aria-controls="customize-theme-panel"
+            aria-selected="false"
+            data-customize-tab="theme"
+          >
+            Theme
+          </button>
         </div>
-        <section class="settings-section" role="tabpanel" data-customize-section="layout">
+        <section
+          id="customize-layout"
+          class="settings-section"
+          role="tabpanel"
+          aria-labelledby="customize-layout-tab"
+          data-customize-section="layout"
+        >
           <p>Choose permitted navigation and dashboard content for your workspace.</p>
           <div id="nav-settings" class="settings-list"></div>
         </section>
-        <section class="settings-section" role="tabpanel" data-customize-section="theme" hidden>
+        <section
+          id="customize-theme-panel"
+          class="settings-section"
+          role="tabpanel"
+          aria-labelledby="customize-theme-tab"
+          data-customize-section="theme"
+          hidden
+        >
           <p>These colors and wallpaper apply only to your personal workspace.</p>
           <div id="customize-theme" class="settings-list"></div>
         </section>
