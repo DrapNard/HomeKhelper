@@ -176,6 +176,14 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** Nodes have signed enrollment, HTTPS transport, primary-secondary policy delivery,
   failed-endpoint withdrawal and on-demand mesh discovery. Continuous distributed discovery,
   conflict resolution and real multi-host forwarding remain.
+- **Partial:** `tools/nodes_three_vm_e2e.sh` now defines an opt-in isolated three-node QEMU
+  acceptance gate. It provisions a full private three-edge topology through loopback-bound QEMU
+  sockets, gives each node a separate disposable QCOW2 Btrfs disk, and cleans all VM artefacts on
+  exit. It exercises independent mesh enrollment, latency-based authorized endpoint selection and
+  failover, then primary-secondary policy authority. It also persists private DNS and separately
+  labelled internal/external proxy intents, with real resolver/proxy reachability restricted to
+  the guest LAN. The long-running three-VM execution and user/app/file ACL assertions remain to
+  be run before it can be called a release gate.
 - **Planned release gate:** an opt-in isolated three-node QEMU topology must prove that distinct
   users and node-local applications keep their central ACL boundaries while clients select the
   closest authorized endpoint under injected latency. It must exercise a custom private DNS

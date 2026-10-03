@@ -22,6 +22,12 @@ readonly lan_mode="${HOMEKHELPER_VM_LAN_MODE:-}"
 readonly lan_port="${HOMEKHELPER_VM_LAN_PORT:-}"
 readonly lan_address="${HOMEKHELPER_VM_LAN_ADDRESS:-}"
 readonly lan_mac="${HOMEKHELPER_VM_LAN_MAC:-}"
+# A semicolon-separated set of private QEMU socket links.  Each link is
+# `listen|connect,port,address/prefix,mac`.  It exists for topology tests that
+# need more than two guests; every socket still binds to 127.0.0.1 and is not a
+# host route or public listener.  The older single-link variables remain the
+# stable interface used by existing two-VM tests.
+readonly lan_links="${HOMEKHELPER_VM_LAN_LINKS:-}"
 readonly ssh_key="$vm_root/id_ed25519"
 readonly known_hosts="$vm_root/known_hosts"
 readonly base_image="$vm_root/$image_name"
@@ -59,6 +65,10 @@ fi
     printf '%s\n' 'HOMEKHELPER_VM_HOSTNAME contains unsupported characters' >&2
     exit 2
 }
+if [[ -n $lan_links && ( -n $lan_mode || -n $lan_port || -n $lan_address || -n $lan_mac ) ]]; then
+    printf '%s\n' 'use either HOMEKHELPER_VM_LAN_LINKS or the legacy single-link variables' >&2
+    exit 2
+fi
 if [[ -n $lan_mode || -n $lan_port || -n $lan_address || -n $lan_mac ]]; then
     [[ $lan_mode == listen || $lan_mode == connect ]] || {
         printf '%s\n' 'HOMEKHELPER_VM_LAN_MODE must be listen or connect' >&2
@@ -81,6 +91,35 @@ if [[ -n $lan_mode || -n $lan_port || -n $lan_address || -n $lan_mac ]]; then
         printf '%s\n' 'HOMEKHELPER_VM_LAN_MAC must match the selected private LAN address' >&2
         exit 2
     fi
+fi
+
+declare -a parsed_lan_modes=() parsed_lan_ports=() parsed_lan_addresses=() parsed_lan_macs=()
+if [[ -n $lan_links ]]; then
+    IFS=';' read -r -a raw_lan_links <<< "$lan_links"
+    (( ${#raw_lan_links[@]} >= 1 && ${#raw_lan_links[@]} <= 3 )) || {
+        printf '%s\n' 'HOMEKHELPER_VM_LAN_LINKS must contain one to three links' >&2
+        exit 2
+    }
+    declare -A seen_lan_ports=() seen_lan_macs=()
+    for raw_link in "${raw_lan_links[@]}"; do
+        IFS=',' read -r mode port address mac extra <<< "$raw_link"
+        [[ -n ${mode:-} && -n ${port:-} && -n ${address:-} && -n ${mac:-} && -z ${extra:-} ]] || {
+            printf '%s\n' 'each HOMEKHELPER_VM_LAN_LINKS item is mode,port,192.168.25X.Y/30,52:54:00:25:XX:YY' >&2
+            exit 2
+        }
+        [[ $mode == listen || $mode == connect ]] || { printf '%s\n' 'LAN link mode must be listen or connect' >&2; exit 2; }
+        [[ $port =~ ^[1-9][0-9]{3,4}$ ]] && (( port <= 65535 )) || { printf '%s\n' 'LAN link port must be between 1000 and 65535' >&2; exit 2; }
+        # Deliberately constrain test links to RFC1918 /30s reserved for the QEMU topology.
+        [[ $address =~ ^192\.168\.25[1-9]\.(1|2|5|6|9|10)/30$ ]] || { printf '%s\n' 'LAN link address must be a reserved 192.168.251-259 /30 endpoint' >&2; exit 2; }
+        [[ $mac =~ ^52:54:00:25:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}$ ]] || { printf '%s\n' 'LAN link MAC must be in the QEMU test range 52:54:00:25:*:*' >&2; exit 2; }
+        [[ -z ${seen_lan_ports[$port]+x} && -z ${seen_lan_macs[$mac]+x} ]] || { printf '%s\n' 'LAN link ports and MACs must be unique per VM' >&2; exit 2; }
+        seen_lan_ports[$port]=1
+        seen_lan_macs[$mac]=1
+        parsed_lan_modes+=("$mode")
+        parsed_lan_ports+=("$port")
+        parsed_lan_addresses+=("$address")
+        parsed_lan_macs+=("$mac")
+    done
 fi
 if [[ $enable_tpm2 == 1 ]]; then
     command -v swtpm >/dev/null || {
@@ -148,8 +187,18 @@ if [[ -n $lan_mode ]]; then
         '    match:' "      macaddress: '$lan_mac'" '    set-name: homekhelper-lan' \
         '    addresses:' "      - $lan_address" > "$vm_root/seed/network-config"
 fi
+if [[ -n $lan_links ]]; then
+    printf '%s\n' 'version: 2' 'ethernets:' '  primary:' '    match:' \
+        '      macaddress: "52:54:00:12:34:56"' '    dhcp4: true' > "$vm_root/seed/network-config"
+    for index in "${!parsed_lan_macs[@]}"; do
+        printf '%s\n' "  homekhelper-lan-$index:" '    match:' \
+            "      macaddress: '${parsed_lan_macs[$index]}'" \
+            "    set-name: homekhelper-lan-$index" '    addresses:' \
+            "      - ${parsed_lan_addresses[$index]}" >> "$vm_root/seed/network-config"
+    done
+fi
 seed_files=("$vm_root/seed/user-data" "$vm_root/seed/meta-data")
-if [[ -n $lan_mode ]]; then
+if [[ -n $lan_mode || -n $lan_links ]]; then
     seed_files+=("$vm_root/seed/network-config")
 fi
 xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed_image" "${seed_files[@]}"
@@ -192,6 +241,21 @@ start_vm() {
                 -device "virtio-net-pci,netdev=homekhelperlan,mac=$lan_mac"
             )
         fi
+    fi
+    if [[ -n $lan_links ]]; then
+        for index in "${!parsed_lan_modes[@]}"; do
+            if [[ ${parsed_lan_modes[$index]} == listen ]]; then
+                qemu_args+=(
+                    -netdev "socket,id=homekhelperlan$index,listen=127.0.0.1:${parsed_lan_ports[$index]}"
+                    -device "virtio-net-pci,netdev=homekhelperlan$index,mac=${parsed_lan_macs[$index]}"
+                )
+            else
+                qemu_args+=(
+                    -netdev "socket,id=homekhelperlan$index,connect=127.0.0.1:${parsed_lan_ports[$index]}"
+                    -device "virtio-net-pci,netdev=homekhelperlan$index,mac=${parsed_lan_macs[$index]}"
+                )
+            fi
+        done
     fi
     qemu_args+=(
         -drive "file=$seed_image,media=cdrom,readonly=on"
