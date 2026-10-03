@@ -20,7 +20,7 @@ usage() {
 Usage: sudo packaging/install-debian.sh --artifacts DIRECTORY [--enable] [--allow-unsupported-filesystem]
 
 DIRECTORY must contain executable homekhelperd, homekhelper-privileged,
-homekhelper-webdav, homekhelper-generation-resolver, homectl, and corec binaries built for this
+homekhelper-webdav, homekhelper-generation-resolver, homekhelper-buildd, homectl, and corec binaries built for this
 host.
 USAGE
 }
@@ -61,13 +61,13 @@ if [[ $filesystem == btrfs ]]; then
         fail "$state_directory exists but is not a Btrfs subvolume; migrate it deliberately before installation"
     fi
 fi
-for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl corec; do
+for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homekhelper-buildd homectl corec; do
     candidate="$artifacts/$binary"
     [[ -f $candidate && ! -L $candidate && -x $candidate ]] || fail "missing executable artifact: $candidate"
 done
 
 template_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-openvpn@.service homekhelper-openvpn-client@.service; do
+for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-buildd@.service homekhelper-openvpn@.service homekhelper-openvpn-client@.service; do
     [[ -f "$template_directory/systemd/$unit" && ! -L "$template_directory/systemd/$unit" ]] || fail "missing service template: $unit"
 done
 
@@ -84,6 +84,7 @@ if [[ $filesystem == btrfs ]]; then
 fi
 install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory"
 install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory/files"
+install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory/build-inbox"
 # This directory is deliberately outside the daemon's write surface. The privileged helper
 # derives all container bind-mount sources below it, so a compromised daemon cannot replace a
 # managed volume with a symlink to an arbitrary host path.
@@ -94,10 +95,10 @@ install --directory --owner root --group "$service_group" --mode 0750 /etc/homek
 # These typed provider include directories must exist before the privileged helper starts: its
 # systemd sandbox permits only these paths and rejects missing ReadWritePaths at namespace setup.
 install --directory --owner root --group root --mode 0755 /etc/samba/smb.conf.d /etc/exports.d
-for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homectl corec; do
+for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homekhelper-buildd homectl corec; do
     install --owner root --group root --mode 0755 "$artifacts/$binary" "$binary_directory/$binary"
 done
-for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-openvpn@.service homekhelper-openvpn-client@.service; do
+for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-buildd@.service homekhelper-openvpn@.service homekhelper-openvpn-client@.service; do
     install --owner root --group root --mode 0644 "$template_directory/systemd/$unit" "$unit_directory/$unit"
 done
 

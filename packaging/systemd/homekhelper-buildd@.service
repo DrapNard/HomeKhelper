@@ -1,0 +1,37 @@
+[Unit]
+Description=HomeKhelper signed generation deployment job %i
+Documentation=https://github.com/HomeKhelper/HomeKhelper
+After=network-online.target homekhelperd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+# `%i` is validated as a UUID by the worker before it addresses the bounded inbox.
+ExecStart=/usr/bin/homekhelper-buildd %i
+
+# The worker has no network client and runs only fixed corec subcommands. Its only mutable
+# surfaces are the untrusted inbox (read), root-owned generation store, and systemd runtime state.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/homekhelper/build-inbox /var/lib/homekhelper-generations
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap

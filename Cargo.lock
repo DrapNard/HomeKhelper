@@ -912,6 +912,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-buildd"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "homekhelper-capabilities"
 version = "0.0.1"
 dependencies = [
