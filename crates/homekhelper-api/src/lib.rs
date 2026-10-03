@@ -555,9 +555,6 @@ fn subject_from_headers(
     auth: &AuthService,
     require_csrf: bool,
 ) -> Result<Subject, ApiErrorResponse> {
-    if dev_bootstrap_auth {
-        return Ok(Subject::bootstrap_admin());
-    }
     if let Some(bearer) = headers.get("authorization") {
         let bearer = bearer.to_str().map_err(|_| {
             ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid authorization header")
@@ -572,18 +569,30 @@ fn subject_from_headers(
             ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired API token")
         });
     }
-    let cookie = browser_session_cookie(headers)?;
-    if !require_csrf {
-        return auth.authenticate_session(cookie).map_err(|_| {
-            ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
-        });
+    if headers.contains_key("cookie") {
+        let cookie = browser_session_cookie(headers)?;
+        if !require_csrf {
+            return auth.authenticate_session(cookie).map_err(|_| {
+                ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+            });
+        }
+        let csrf = headers
+            .get("x-csrf-token")
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required"))?;
+        return auth
+            .authenticate_browser_session(cookie, csrf)
+            .map_err(|_| {
+                ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+            });
     }
-    let csrf = headers
-        .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required"))?;
-    auth.authenticate_browser_session(cookie, csrf)
-        .map_err(|_| ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session"))
+    if dev_bootstrap_auth {
+        return Ok(Subject::bootstrap_admin());
+    }
+    Err(ApiErrorResponse::new(
+        StatusCode::UNAUTHORIZED,
+        "authentication required",
+    ))
 }
 
 fn browser_session_cookie(headers: &HeaderMap) -> Result<&str, ApiErrorResponse> {
