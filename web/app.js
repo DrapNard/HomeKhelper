@@ -26,6 +26,13 @@ const icons = {
   document: '<path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM14 3v5h5M8 13h8M8 17h6"/>',
   panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
   plug: '<path d="M8 3v6M16 3v6M7 9h10v3a5 5 0 0 1-10 0zM12 17v4"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  warning: '<path d="m12 3 10 18H2z"/><path d="M12 9v5M12 17h.01"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  network:
+    '<circle cx="12" cy="5" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="m10.4 6.2-4 10M13.6 6.2l4 10M7 18h10"/>',
+  server:
+    '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
 };
 
 function icon(name, label = '') {
@@ -42,6 +49,97 @@ function hydrateStaticIcons() {
     node.replaceChildren(icon(node.dataset.icon));
   });
 }
+
+// Small, dependency-free design-system primitives.  Plugin integrations stay declarative and
+// the shell owns the resulting DOM, focus behavior, accent color, and motion.  Keeping these
+// factories here avoids every workspace inventing subtly different buttons, fields, empty
+// states, and alerts.
+const ui = {
+  element(tag, className, children = []) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    node.append(...children.filter(Boolean));
+    return node;
+  },
+  button(label, { variant = 'default', icon: iconName, type = 'button', onClick, title } = {}) {
+    const button = document.createElement('button');
+    button.type = type;
+    button.className = `ui-button${variant === 'default' ? '' : ` ui-button--${variant}`}`;
+    if (iconName) button.append(icon(iconName));
+    button.append(document.createTextNode(label));
+    if (title) button.title = title;
+    if (onClick) button.onclick = onClick;
+    return button;
+  },
+  iconButton(iconName, label, { onClick, title = label } = {}) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ui-icon-button';
+    button.setAttribute('aria-label', label);
+    button.title = title;
+    button.append(icon(iconName));
+    if (onClick) button.onclick = onClick;
+    return button;
+  },
+  card(children = [], { interactive = false, className = '' } = {}) {
+    return ui.element(
+      'article',
+      `ui-card${interactive ? ' ui-card--interactive' : ''} ${className}`.trim(),
+      children,
+    );
+  },
+  badge(label) {
+    return ui.element('span', 'ui-badge', [document.createTextNode(label)]);
+  },
+  alert(message, { variant = 'info', icon: iconName = 'info' } = {}) {
+    const node = ui.element('div', `ui-alert${variant === 'info' ? '' : ` ui-alert--${variant}`}`, [
+      icon(iconName),
+      document.createTextNode(message),
+    ]);
+    node.setAttribute('role', variant === 'danger' ? 'alert' : 'status');
+    return node;
+  },
+  emptyState(title, detail, { icon: iconName = 'folder' } = {}) {
+    const heading = document.createElement('strong');
+    heading.textContent = title;
+    const description = document.createElement('span');
+    description.textContent = detail;
+    return ui.element('div', 'ui-empty-state ui-card ui-animate-in', [
+      icon(iconName),
+      heading,
+      description,
+    ]);
+  },
+  textField(label, name, { type = 'text', value = '', placeholder = '', required = false } = {}) {
+    const field = ui.element('label', 'ui-field');
+    field.append(document.createTextNode(label));
+    const input = document.createElement('input');
+    input.name = name;
+    input.type = type;
+    input.value = value;
+    input.placeholder = placeholder;
+    input.required = required;
+    input.className = 'ui-field-control';
+    field.append(input);
+    return field;
+  },
+  selectField(label, name, options, { value = '' } = {}) {
+    const field = ui.element('label', 'ui-field');
+    field.append(document.createTextNode(label));
+    const select = document.createElement('select');
+    select.name = name;
+    select.className = 'ui-field-control';
+    for (const [optionValue, optionLabel] of options) {
+      const option = document.createElement('option');
+      option.value = optionValue;
+      option.textContent = optionLabel;
+      option.selected = optionValue === value;
+      select.append(option);
+    }
+    field.append(select);
+    return field;
+  },
+};
 let pluginUi = [];
 let serverGroups = [];
 let serverUsers = [];
@@ -2588,7 +2686,7 @@ function renderPluginTools() {
   for (const { workspace, entries } of groups.values()) {
     const tab = document.createElement('button');
     tab.type = 'button';
-    tab.className = 'plugin-tool-tab' + (first ? ' active' : '');
+    tab.className = 'plugin-tool-tab ui-segmented-button' + (first ? ' active' : '');
     tab.append(icon(workspace.icon), document.createTextNode(workspace.title));
     const pane = document.createElement('div');
     pane.className = 'plugin-tools-grid';
@@ -2604,8 +2702,10 @@ function renderPluginTools() {
     tabs.append(tab);
     panes.append(pane);
     for (const [plugin, item] of entries) {
-      const card = document.createElement('article');
-      card.className = 'plugin-tool-card';
+      const card = ui.card([], {
+        interactive: true,
+        className: 'plugin-tool-card ui-animate-in',
+      });
       const iconWrap = document.createElement('div');
       iconWrap.className = 'plugin-tool-icon';
       iconWrap.append(icon(item.icon || 'plug'));
@@ -2615,11 +2715,11 @@ function renderPluginTools() {
       const description = document.createElement('p');
       description.textContent = `Provided by ${plugin}`;
       details.append(title, description);
-      const open = document.createElement('button');
-      open.type = 'button';
-      open.className = 'link-button';
-      open.textContent = 'Open tool';
-      open.onclick = () => selectPluginPage(plugin, item.title);
+      const open = ui.button('Open tool', {
+        variant: 'ghost',
+        icon: item.icon || 'plug',
+        onClick: () => selectPluginPage(plugin, item.title),
+      });
       open.onauxclick = (event) => {
         if (event.button !== 1) return;
         event.preventDefault();
