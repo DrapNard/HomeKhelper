@@ -188,7 +188,11 @@ install --directory --mode 0755 /etc/systemd/system/homekhelperd.service.d
 cat > "$override" <<EOF
 [Service]
 Environment=HOMEKHELPER_STATE_PATH=$state_subvolume/homekhelper.db HOMEKHELPER_MANAGED_SHARE_ROOT=$state_subvolume/shares
-ReadWritePaths=$state_subvolume
+# State is the only mutable part, while installed generations remain immutable.  The daemon and
+# resolver must nevertheless traverse the Btrfs mount point itself under ProtectSystem=strict;
+# whitelisting only the child subvolume leaves the parent inaccessible in systemd's mount
+# namespace and turns the first activation into a misleading EACCES failure.
+ReadWritePaths=$mount_root
 ExecStartPre=
 ExecStartPre=+/usr/bin/homekhelper-generation-resolver --generation-root $generation_root
 ExecStart=
