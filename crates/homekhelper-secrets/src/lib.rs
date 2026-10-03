@@ -362,6 +362,10 @@ impl SecretStore for SystemdCredentialsStore {
                 tmp.to_str().context("path")?,
             ])
             .stdin(Stdio::piped())
+            // The caller receives a bounded, non-secret error below.  Do not let a platform
+            // helper write implementation-specific TPM diagnostics into the daemon journal.
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()?;
         child.stdin.as_mut().context("stdin")?.write_all(secret)?;
         let status = child.wait()?;
