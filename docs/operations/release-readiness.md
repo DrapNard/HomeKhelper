@@ -34,6 +34,11 @@ make secrets-vm-e2e
 make ui-vm-e2e
 ```
 
+The candidate-wide composition, including the isolated three-node mesh and Btrfs-volume
+topology, is documented in [Linux V0 acceptance laboratory](linux-v0-acceptance.md). Run it
+only with explicit opt-in and a freshly provisioned guest; it rejects an unspecified disk and
+never changes host networking.
+
 Run provider-specific checks only when the corresponding provider is included in the release.
 They intentionally install software only inside the disposable VM:
 

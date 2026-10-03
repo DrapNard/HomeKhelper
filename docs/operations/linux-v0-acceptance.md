@@ -1,0 +1,97 @@
+# Linux V0 acceptance laboratory
+
+This is the final integration laboratory for a candidate Linux V0.  It is an
+acceptance *matrix*, not a marketing checklist: a row is accepted only when its
+listed command has passed against the candidate artifact and its required
+providers are included in that artifact.  A skipped row is a release blocker,
+or the corresponding provider must be excluded and documented as experimental.
+
+The laboratory is deliberately split into focused disposable-VM gates and one
+three-node topology gate.  A single giant test is not a security boundary: it
+makes a failure difficult to diagnose and cannot safely exercise every failure
+mode of every optional provider.  `tools/linux_v0_acceptance.sh` runs the
+mandatory composition of these gates after explicit opt-in.
+
+## Safety contract
+
+All Linux integration gates use QEMU guests, loopback-only SSH forwards and
+guest-only QCOW2 disks.  They must not alter host routes, DNS, firewall/NAT,
+block devices, mounts, or public listeners.  Tests which format Btrfs require
+an explicitly supplied unmounted guest device (`/dev/vdb`); no command infers
+a disk from the host.
+
+Run the orchestrator only with a freshly provisioned disposable guest and an
+administrator password created for that guest:
+
+```bash
+HOMEKHELPER_RUN_LINUX_V0_ACCEPTANCE=1 \
+HOMEKHELPER_VM_ROOT=/tmp/homekhelper-v0-candidate \
+HOMEKHELPER_VM_SSH_PORT=2260 \
+HOMEKHELPER_VM_ADMIN_PASSWORD='a dedicated test password' \
+HOMEKHELPER_BTRFS_VM_DEVICE=/dev/vdb \
+tools/linux_v0_acceptance.sh
+```
+
+The command refuses to run without the explicit opt-in.  It does **not** create
+an administrator, provision a VM, or select a disk for the caller.  Those
+separate steps make the scope observable before any guest mutation.
+
+## Core mandatory matrix
+
+| Capability / boundary | Real acceptance evidence | Required command |
+| --- | --- | --- |
+| Build, lint, dependency audit, docs, package inspection and idle budget | Candidate source passes strict preflight without optional services | `make release-preflight` |
+| Unprivileged daemon and typed privileged helper | Debian install rejects ext4 by default; units, socket ownership, peer check and health are verified | `make install-vm-e2e` |
+| Local accounts, sessions, CSRF, ACL deny precedence and trusted request context | Browser/API policy test uses real cookies and proves spoofed source headers cannot grant access | `make policy-vm-e2e` and `make api-e2e` |
+| Users, groups, UI customization and mobile/keyboard behavior | Chromium on the disposable Debian guest | `make ui-vm-e2e` |
+| SecretStore fallback, permissions and rotation | Installed daemon account writes and rotates opaque secrets | `make secrets-vm-e2e` |
+| Managed files and SnapshotFS | Real Btrfs snapshot lifecycle on the explicitly named guest disk | `HOMEKHELPER_RUN_BTRFS_VM_E2E=1 make btrfs-vm-e2e` |
+| Generation trust and recovery | Signed source-free archive, tamper rejection, migration, health failure and Btrfs rollback | `HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e` |
+| SMB / NFS / WebDAV | Real guest services, helper render/validate/reload/rollback paths and unsafe input rejection | `make shares-vm-e2e` and `make webdav-vm-e2e` |
+| Local backup and SFTP | Atomic local versions plus a real pinned OpenSSH SFTP transfer via session + CSRF | `HOMEKHELPER_SFTP_VM_E2E=1 make sftp-vm-e2e` |
+| Container runtime boundary | Docker and Podman plan/lifecycle tests; Btrfs managed volume retention, purge confirmation and compression | `make docker-vm-e2e`, `tools/podman_vm_e2e.sh`, `HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E=1 tools/container_btrfs_vm_e2e.sh` |
+| VPN and DNS providers | WireGuard two-node tunnel, OpenVPN rollback, Tailnet identity and both private DNS adapters | `tools/wireguard_tunnel_vm_e2e.sh`, `tools/openvpn_vm_e2e.sh`, `make tailnet-vm-e2e`, `tools/dnsmasq_vm_e2e.sh`, `tools/unbound_vm_e2e.sh` |
+| Reverse proxy | Caddy typed apply/rollback on a disposable guest; no firewall/NAT/public exposure implication | `tools/caddy_vm_e2e.sh` |
+
+## Distributed three-node mandatory matrix
+
+`tools/nodes_three_vm_e2e.sh` is the capstone topology.  It creates three
+Debian guests, three private point-to-point QEMU links and one Btrfs QCOW2 disk
+per node.  The host has no route into the test LAN.
+
+| Requirement | Assertion in the topology gate |
+| --- | --- |
+| Independent mesh | All pairwise enrollments and pinned HTTPS transports are created; endpoint advertisements are signed and delivered over the private links. |
+| Nearest authorized endpoint / load distribution | Two authorized providers of the same app are advertised with different latency. The client node chooses the low-latency endpoint, withdraws it after a reported failure, then chooses the remaining authorized endpoint. This is deterministic latency-aware selection, not a claim of packet-level round-robin. |
+| Primary-secondary | Only node A can publish an authoritative policy snapshot; both secondaries receive it and a secondary-to-secondary authoritative sync is rejected. |
+| Node-local users and applications | Node A creates a non-admin user, local launchers/files and allow rules. The same local identity on B and C has no matching policy and is denied, proving independent mesh membership does not copy ordinary ACLs. Node B additionally creates its own local identity/data before receiving primary policy. Explicit deny rules win over allows both locally and after primary-secondary replication. |
+| Files and volumes | Every node has a separately formatted `/dev/vdb` Btrfs volume. A user can read its granted managed file and is denied a protected file; deleting node A's subvolume cannot affect B or C. |
+| Private DNS / proxy publication | DNS desired state is persisted, dnsmasq resolves the private name, and separate `vpn_only` and `external_tls` publication intents are persisted. Both TLS reachability checks stay on the private guest LAN. |
+| Failure / isolation | Endpoint withdrawal triggers re-selection; isolated Btrfs markers prove no cross-node data access. The cleanup deletes only test VM roots and generated test certificates. |
+
+Run it explicitly:
+
+```bash
+HOMEKHELPER_RUN_NODES_THREE_VM_E2E=1 tools/nodes_three_vm_e2e.sh
+```
+
+## Provider and product exclusions
+
+The following are **not** silently covered by the final Linux laboratory and
+cannot be advertised as V0-complete until their own real gates pass:
+
+| Area | Current state / required evidence |
+| --- | --- |
+| Authentik | Browser runner exists but must pass against a recorded, digest-pinned Authentik release with group mapping. Keycloak and Kanidm have separate real browser gates. |
+| TPM2 | VM/host TPM evidence and recovery/export policy are still required. |
+| Cloud backup, S3, removable media and backup SMB | They require provider-specific isolated server/media tests. `backup.smb` is not a credential-mounting provider. |
+| External public ingress | The lab tests an externally-labelled reverse-proxy intent only on private QEMU links. Firewall, NAT, public DNS and Internet exposure are intentionally out of scope. |
+| Package registry / remote builders / custom WASM UI | Not a V0 completed vertical path; no acceptance row may be used to imply it is. |
+| macOS | Extra platform work with its own APFS/Keychain/Apple Container evidence. It is not part of Linux V0 acceptance. |
+
+## Release record
+
+For every passing candidate, attach the candidate commit, artifact SHA-256,
+Debian image identity, each command's output, elapsed time, and explicit list
+of enabled providers.  Any command failure, timeout or skipped mandatory row
+blocks V0 sign-off.  Do not substitute a previous run from another commit.

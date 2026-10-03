@@ -182,8 +182,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   exit. It exercises independent mesh enrollment, latency-based authorized endpoint selection and
   failover, then primary-secondary policy authority. It also persists private DNS and separately
   labelled internal/external proxy intents, with real resolver/proxy reachability restricted to
-  the guest LAN. The long-running three-VM execution and user/app/file ACL assertions remain to
-  be run before it can be called a release gate.
+  the guest LAN. It now also creates node-local non-admin identities, launcher and file ACLs;
+  the mesh primary user can see only its granted launcher/file, the same identity on both peers
+  is denied without a local rule, a protected file is refused, and equal-priority deny wins both
+  locally and after primary-secondary replication. The long-running full three-VM execution
+  remains required before it can be called a passed release gate.
 - **Planned release gate:** an opt-in isolated three-node QEMU topology must prove that distinct
   users and node-local applications keep their central ACL boundaries while clients select the
   closest authorized endpoint under injected latency. It must exercise a custom private DNS
@@ -207,6 +210,9 @@ V0 needs all of the following:
 5. Production installation, diagnostics, backup/restore runbooks and security review of every
    root-helper operation.
 6. End-to-end UI accessibility/mobile verification for normal users and administrators.
+7. The explicit [Linux V0 acceptance laboratory](docs/operations/linux-v0-acceptance.md),
+   including the three-node topology, on the exact candidate artifact. Optional providers must
+   have their own passing row or remain excluded/experimental.
 
 ## Release operations
 

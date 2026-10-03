@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Compose the Linux V0 acceptance matrix using only an already-provisioned disposable VM and
+# the separate, loopback-only three-node topology. This script deliberately requires explicit
+# consent and an explicitly named guest Btrfs disk; it never discovers or formats a host disk.
+set -euo pipefail
+
+: "${HOMEKHELPER_RUN_LINUX_V0_ACCEPTANCE:?set to 1 to run the Linux V0 acceptance laboratory}"
+[[ $HOMEKHELPER_RUN_LINUX_V0_ACCEPTANCE == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_RUN_LINUX_V0_ACCEPTANCE must be 1' >&2
+    exit 2
+}
+: "${HOMEKHELPER_VM_ROOT:?set the root of a freshly provisioned disposable Debian VM}"
+: "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the dedicated disposable VM administrator password}"
+: "${HOMEKHELPER_BTRFS_VM_DEVICE:?set the explicitly attached guest-only Btrfs disk, for example /dev/vdb}"
+
+readonly root_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+readonly requested_device=$HOMEKHELPER_BTRFS_VM_DEVICE
+[[ $requested_device =~ ^/dev/[A-Za-z0-9._-]+$ ]] || {
+    printf '%s\n' 'HOMEKHELPER_BTRFS_VM_DEVICE must be a direct /dev path' >&2
+    exit 2
+}
+[[ -f "$HOMEKHELPER_VM_ROOT/id_ed25519" && -f "$HOMEKHELPER_VM_ROOT/known_hosts" ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_ROOT is not a provisioned disposable VM root' >&2
+    exit 2
+}
+
+cd "$root_directory"
+run() {
+    printf '\n==> %s\n' "$*"
+    "$@"
+}
+
+# The non-mutating candidate checks are part of the record, not merely developer convenience.
+run make release-preflight
+
+# These operate only inside the explicitly supplied guest. `install` is repeated first so every
+# later assertion covers the binaries built from this candidate checkout.
+run make install-vm-e2e
+run make policy-vm-e2e
+run make api-e2e
+run make secrets-vm-e2e
+run make shares-vm-e2e
+run make webdav-vm-e2e
+run make ui-vm-e2e
+
+# Each Btrfs gate validates that this exact requested device is not root and is unmounted before
+# formatting. They run serially because a test is allowed to reformat this disposable disk.
+run env HOMEKHELPER_RUN_BTRFS_VM_E2E=1 make btrfs-vm-e2e
+run env HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E=1 tools/container_btrfs_vm_e2e.sh
+run env HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e
+
+run make docker-vm-e2e
+run tools/podman_vm_e2e.sh
+run env HOMEKHELPER_SFTP_VM_E2E=1 make sftp-vm-e2e
+run tools/wireguard_tunnel_vm_e2e.sh
+run tools/openvpn_vm_e2e.sh
+run make tailnet-vm-e2e
+run tools/dnsmasq_vm_e2e.sh
+run tools/unbound_vm_e2e.sh
+run tools/caddy_vm_e2e.sh
+
+# This final gate provisions and destroys its own separate three-node laboratory; it never shares
+# the single-VM disk above. It is intentionally last because it is the longest and most complete
+# topology assertion.
+run env HOMEKHELPER_RUN_NODES_THREE_VM_E2E=1 tools/nodes_three_vm_e2e.sh
+
+printf '%s\n' 'Linux V0 acceptance laboratory passed. Record this exact commit and all command output for sign-off.'
