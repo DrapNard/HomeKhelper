@@ -29,7 +29,7 @@ scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHosts
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \
   -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-  "AUTHENTIK_SERVER_IMAGE='$AUTHENTIK_SERVER_IMAGE' AUTHENTIK_POSTGRES_IMAGE='$AUTHENTIK_POSTGRES_IMAGE' AUTHENTIK_REDIS_IMAGE='$AUTHENTIK_REDIS_IMAGE' AUTHENTIK_CADDY_IMAGE='$AUTHENTIK_CADDY_IMAGE' bash -s" <<'REMOTE'
+  "AUTHENTIK_SERVER_IMAGE='$AUTHENTIK_SERVER_IMAGE' AUTHENTIK_POSTGRES_IMAGE='$AUTHENTIK_POSTGRES_IMAGE' AUTHENTIK_REDIS_IMAGE='$AUTHENTIK_REDIS_IMAGE' AUTHENTIK_CADDY_IMAGE='$AUTHENTIK_CADDY_IMAGE' HOMEKHELPER_AUTHENTIK_E2E_KEEP_FAILURE='${HOMEKHELPER_AUTHENTIK_E2E_KEEP_FAILURE:-}' bash -s" <<'REMOTE'
 set -euo pipefail
 
 readonly test_root=$(mktemp -d /tmp/homekhelper-authentik-e2e.XXXXXX)
@@ -45,6 +45,10 @@ compose_fixture() {
   fi
 }
 cleanup() {
+  if [[ -n ${HOMEKHELPER_AUTHENTIK_E2E_KEEP_FAILURE:-} ]]; then
+    printf 'Authentik E2E failure state retained at %s and %s\n' "$test_root" "$app_root" >&2
+    return
+  fi
   [[ -f $app_root/daemon.pid ]] && kill "$(cat "$app_root/daemon.pid")" 2>/dev/null || true
   (cd "$test_root" && compose_fixture --env-file .env -f compose.yaml down --volumes --remove-orphans) >/dev/null 2>&1 || true
   rm -rf -- "$test_root" "$app_root"

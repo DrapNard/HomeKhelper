@@ -48,6 +48,46 @@ def wait_for(devtools: DevTools, expression: str, timeout: float, label: str) ->
     raise RuntimeError(f"Authentik {label} was not rendered: {body[:800]}")
 
 
+def enter_and_submit(devtools: DevTools, selector: str, value: str, label: str) -> None:
+    """Type into the focused Authentik stage like a browser user.
+
+    Authentik's FlowInterface owns the controls through web components.  Calling
+    ``HTMLFormElement.requestSubmit`` bypasses its event handlers and performs a native GET,
+    which leaves the browser on the authentication flow and can put the password in the query
+    string. CDP text entry followed by a component submit-button click preserves the normal POST
+    flow instead.
+    """
+    focused = evaluate(
+        devtools,
+        """(() => {
+            const input = document.querySelector(%s);
+            if (!input) return false;
+            input.focus();
+            return document.activeElement === input;
+        })()"""
+        % json.dumps(selector),
+    )
+    if focused is not True:
+        raise RuntimeError(f"Authentik {label} could not be focused")
+    devtools.command("Input.insertText", text=value)
+    # Do not use requestSubmit(): it bypasses Authentik's component listener and can cause a
+    # native GET. A click runs the same FlowInterface handler as a human pressing Continue.
+    submitted = evaluate(
+        devtools,
+        """(() => {
+            const input = document.querySelector(%s);
+            const submit = input?.closest('form')?.querySelector('button[type=submit]:not([disabled]), input[type=submit]:not([disabled])')
+                ?? document.querySelector('button[type=submit]:not([disabled]), input[type=submit]:not([disabled])');
+            if (!submit) return false;
+            submit.click();
+            return true;
+        })()"""
+        % json.dumps(selector),
+    )
+    if submitted is not True:
+        raise RuntimeError(f"Authentik {label} submit control was unavailable")
+
+
 def main() -> None:
     password = PASSWORD_FILE.read_text(encoding="utf-8").strip()
     if not password:
@@ -96,19 +136,11 @@ def main() -> None:
             20,
             "identification field",
         )
-        evaluate(
+        enter_and_submit(
             devtools,
-            """(() => {
-                const input = document.querySelector('[name=uid_field], [name=username], input[type=email]');
-                input.value = 'oidc-test-user';
-                const form = input.closest('form');
-                const submit = form?.querySelector('[type=submit]')
-                    ?? document.querySelector('[type=submit]:not([disabled])');
-                if (form) form.requestSubmit();
-                else if (submit) submit.click();
-                else throw new Error('identification submit control missing');
-                return 'submitted';
-            })()""",
+            "[name=uid_field], [name=username], input[type=email]",
+            "oidc-test-user",
+            "identification field",
         )
         wait_for(
             devtools,
@@ -117,25 +149,11 @@ def main() -> None:
             "password field",
         )
         # Authentik can replace the stage DOM immediately after its password field first becomes
-        # visible.  Re-resolve the field in the same DevTools evaluation and retry briefly rather
-        # than retaining a stale DOM node between the wait and submit steps.
+        # visible. Re-resolve the field briefly rather than retaining a stale DOM node between
+        # the wait and submit steps.
         for _ in range(30):
-            submitted = evaluate(
-                devtools,
-                """(() => {
-                    const input = document.querySelector('input[type=password]');
-                    if (!input) return 'pending';
-                    input.value = %s;
-                    const form = input.closest('form');
-                    const submit = form?.querySelector('[type=submit]')
-                        ?? document.querySelector('[type=submit]:not([disabled])');
-                    if (form) form.requestSubmit();
-                    else if (submit) submit.click();
-                    else return 'pending';
-                    return 'submitted';
-                })()""" % json.dumps(password),
-            )
-            if submitted == "submitted":
+            if evaluate(devtools, "Boolean(document.querySelector('input[type=password]'))"):
+                enter_and_submit(devtools, "input[type=password]", password, "password field")
                 break
             time.sleep(0.15)
         else:
