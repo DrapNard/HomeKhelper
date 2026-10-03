@@ -2052,7 +2052,8 @@ document.querySelectorAll('[data-action="close-acl-rule"]').forEach((button) => 
 });
 document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
   const error = document.querySelector('#create-acl-rule-error');
   error.hidden = true;
   const subjectKind = form.get('subject_kind');
@@ -2076,7 +2077,7 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(rule),
     });
-    if (form.dataset.ensureAppsWorkspace === 'true') {
+    if (formElement.dataset.ensureAppsWorkspace === 'true') {
       const rules = await json('/api/v1/policy/rules');
       const hasWorkspaceAccess = rules.some(
         (existing) =>

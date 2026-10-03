@@ -161,6 +161,11 @@ def verify_restricted_apps_workspace(password: str) -> None:
                 time.sleep(0.1)
         if devtools is None:
             raise RuntimeError("restricted-user Chromium DevTools endpoint did not start")
+        # Headless Chromium may initially expose chrome://newtab even when the URL was supplied
+        # on its command line. Navigate explicitly before issuing relative API requests.
+        devtools.command("Page.enable")
+        devtools.command("Page.navigate", url=BASE_URL)
+        time.sleep(0.5)
         login = json.loads(
             evaluate(
                 devtools,
@@ -175,8 +180,13 @@ def verify_restricted_apps_workspace(password: str) -> None:
         )
         if login["status"] != 200 or not login["session"].get("csrf_token"):
             raise RuntimeError("restricted user could not establish a browser session")
+        csrf_token = login["session"]["csrf_token"]
         devtools.command("Page.navigate", url=BASE_URL)
         time.sleep(0.8)
+        evaluate(
+            devtools,
+            f"sessionStorage.setItem('__homekhelperTestCsrf', {json.dumps(csrf_token)})",
+        )
         result = json.loads(
             evaluate(
                 devtools,
@@ -189,12 +199,12 @@ def verify_restricted_apps_workspace(password: str) -> None:
                       await delay(50);
                     }
                     const listed = await fetch('/api/v1/plugins/apps.core/operations/list', {
-                      method: 'POST', headers: {'content-type': 'application/json'}, body: '{}'
+                      method: 'POST', headers: {'content-type': 'application/json', 'x-csrf-token': sessionStorage.getItem('__homekhelperTestCsrf')}, body: '{}'
                     });
                     const apps = listed.ok ? await listed.json() : [];
                     const users = await fetch('/api/v1/users');
                     const mutation = await fetch('/api/v1/plugins/apps.core/operations/upsert', {
-                      method: 'POST', headers: {'content-type': 'application/json'},
+                      method: 'POST', headers: {'content-type': 'application/json', 'x-csrf-token': sessionStorage.getItem('__homekhelperTestCsrf')},
                       body: JSON.stringify({id: 'browser-e2e-access', name: 'Attempted mutation', url: 'https://example.invalid', enabled: true})
                     });
                     const names = [...document.querySelectorAll('#apps .app-name')]
@@ -307,6 +317,10 @@ def main() -> None:
                 devtools,
                 """(async () => {
                     const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    // Device metrics changes are asynchronous in headless Chromium. Wait for
+                    // the media query/layout pass before asserting the touch navigation rather
+                    // than reading the preceding desktop layout.
+                    await delay(180);
                     for (let attempt = 0; attempt < 30 && !document.querySelector('#nav button'); attempt += 1) {
                       await delay(50);
                     }
@@ -460,7 +474,20 @@ def main() -> None:
                         url: 'https://access.example.invalid', embed_url: null, icon: null, enabled: true
                       })
                     });
-                    await refresh();
+                    // `app.js` is an ES module, so its internal refresh function is not a
+                    // DevTools global. Exercise the visible control instead, exactly as an
+                    // administrator would after adding a launcher.
+                    document.querySelector('#refresh').click();
+                    await delay(350);
+                    // Server Settings snapshots its quick-access inventory when opened. Reopen
+                    // it after creating the launcher so this is the same deliberate refresh an
+                    // administrator uses before assigning a new app's visibility rule.
+                    settings.close();
+                    document.querySelector('[data-action="settings"]').click();
+                    await waitFor(
+                      () => document.querySelector('#server-acl .access-card'),
+                      'Apps quick access',
+                    );
                     settingsTab('access').click();
                     const accessCard = [...document.querySelectorAll('#server-acl .access-card')]
                       .find(card => card.querySelector('h3')?.textContent === 'Apps');
@@ -523,7 +550,8 @@ def main() -> None:
                       && document.querySelector('#embed-app-frame').src === 'https://example.invalid/embed';
                     embedDialog.close();
                     await delay(50);
-                    const embedCleared = document.querySelector('#embed-app-frame').getAttribute('src') === 'about:blank';
+                    const embeddedFrame = document.querySelector('#embed-app-frame');
+                    const embedCleared = embeddedFrame.getAttribute('src') === 'about:blank';
                     const removed = await fetch('/api/v1/plugins/apps.core/operations/remove', {
                       method: 'POST', credentials: 'same-origin',
                       headers: {'content-type': 'application/json', 'x-csrf-token': csrf},

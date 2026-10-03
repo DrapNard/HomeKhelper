@@ -893,7 +893,10 @@ dialog form {
     min-height: 44px;
     padding: 10px;
   }
-  .nav-item:nth-child(n + 4) {
+  /* Only hide extra primary navigation entries. `#mobile-more` is a sibling of the
+     navigation element, so a sidebar-wide nth-child selector would hide the very control
+     that exposes the remaining actions on touch devices. */
+  .sidebar nav .nav-item:nth-child(n + 4) {
     display: none;
   }
   .mobile-more {
