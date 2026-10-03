@@ -34,6 +34,8 @@ readonly cli_container_name='homekhelper-cli-deploy-e2e'
 readonly cli_network_name='homekhelper-cli-stack-network-e2e'
 readonly cli_stack_id='homekhelper-cli-stack-e2e'
 readonly cli_failed_deploy_id='homekhelper-cli-failed-deploy-e2e'
+readonly managed_volume_root='/var/lib/homekhelper/privileged-containers'
+readonly btrfs_image='/var/lib/homekhelper/docker-e2e-btrfs.img'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
 csrf=''
@@ -45,10 +47,10 @@ cleanup() {
   docker rm --force "$volume_container_name" >/dev/null 2>&1 || true
   docker rm --force "$rollback_volume_container_name" >/dev/null 2>&1 || true
   docker rm --force "$cli_container_name" >/dev/null 2>&1 || true
-  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data" >/dev/null 2>&1 || true
-  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
-  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
-  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name" >/dev/null 2>&1 || true
+  btrfs subvolume delete "$managed_volume_root/$volume_container_name/app-data" >/dev/null 2>&1 || true
+  btrfs subvolume delete "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || true
+  btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
+  btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || true
   docker network rm "$network_name" >/dev/null 2>&1 || true
   docker network rm "$secondary_network_name" >/dev/null 2>&1 || true
   docker network rm "$stack_network_name" >/dev/null 2>&1 || true
@@ -58,6 +60,10 @@ cleanup() {
       http://127.0.0.1:9080/api/v1/auth/tokens/current || true
   fi
   rm -f -- "$override_file" "$cookie_jar"
+  if findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
+    umount "$managed_volume_root" || true
+  fi
+  rm -f -- "$btrfs_image"
   rmdir "$override_directory" 2>/dev/null || true
   systemctl daemon-reload
   systemctl restart homekhelperd.service || true
@@ -66,9 +72,18 @@ trap cleanup EXIT
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --quiet
-apt-get install --yes --quiet docker.io
+apt-get install --yes --quiet docker.io btrfs-progs
 systemctl enable --now docker.service
 docker info >/dev/null
+
+# The system root in this VM is ext4.  The compression path must instead use a disposable
+# loop-backed Btrfs filesystem at the helper's managed-volume root, never a caller disk.
+install --directory --mode 0700 "$managed_volume_root"
+truncate --size=768M "$btrfs_image"
+mkfs.btrfs --force "$btrfs_image" >/dev/null
+mount -o loop "$btrfs_image" "$managed_volume_root"
+chown root:root "$managed_volume_root"
+chmod 0700 "$managed_volume_root"
 
 # This image and container live only in the disposable test VM. Network access is disabled for
 # the workload itself; Docker pulls the explicitly versioned test image before it is created.
