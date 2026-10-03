@@ -89,6 +89,7 @@ run env HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e
 # explicit gate until its browser callback passes against a recorded release.
 run env HOMEKHELPER_RUN_KEYCLOAK_VM_E2E=1 make keycloak-oidc-vm-e2e
 run env HOMEKHELPER_RUN_KANIDM_VM_E2E=1 make kanidm-oidc-vm-e2e
+run env HOMEKHELPER_RUN_OIDC_PROVIDER_VM_E2E=1 make oidc-provider-vm-e2e
 
 # Each Btrfs gate validates that this exact requested device is not root and is unmounted before
 # formatting. They run serially because a test is allowed to reformat this disposable disk.

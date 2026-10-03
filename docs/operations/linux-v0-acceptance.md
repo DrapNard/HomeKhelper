@@ -86,7 +86,7 @@ cannot be advertised as V0-complete until their own real gates pass:
 | Area | Current state / required evidence |
 | --- | --- |
 | Authentik | Optional compatibility integration. Its browser runner must pass against a recorded, digest-pinned release before claiming Authentik compatibility, but it does not block a Linux V0 that does not enable it. Keycloak and Kanidm have separate real browser gates. |
-| HomeKhelper OIDC provider | Planned modular authorization-server provider. It is not covered by current RP/client gates and needs registered-client, consent, token, revocation and relying-party isolation coverage before it can be enabled. |
+| HomeKhelper OIDC provider | Dedicated daemon process covers discovery/JWKS, registered client, browser-session CSRF, explicit consent, PKCE S256, signed claims and rejected code replay. | `HOMEKHELPER_RUN_OIDC_PROVIDER_VM_E2E=1 make oidc-provider-vm-e2e` |
 | TPM2 | VM evidence and a physical TPM2 `systemd-creds --with-key=tpm2` in-memory round trip have passed. The host check never clears or takes TPM ownership. Recovery/export policy still requires its dedicated review. |
 | Cloud backup, S3 and removable media | They require provider-specific isolated server/media tests. `backup.smb` has a separate disposable Debian Samba/CIFS gate and is not a credential-mounting provider. |
 | External public ingress | The lab tests an externally-labelled reverse-proxy intent only on private QEMU links. Firewall, NAT, public DNS and Internet exposure are intentionally out of scope. |
