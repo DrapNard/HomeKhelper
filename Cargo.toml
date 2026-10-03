@@ -35,6 +35,7 @@ members = [
   "modules/podman",
   "modules/backup",
   "modules/backup-sftp",
+  "modules/backup-smb",
   "modules/sync",
   "modules/storage",
   "modules/storage-format",

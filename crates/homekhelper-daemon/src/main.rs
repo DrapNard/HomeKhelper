@@ -13,6 +13,7 @@ use homekhelper_module_archive::ArchivePlugin;
 use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_backup::BackupPlugin;
 use homekhelper_module_backup_sftp::{BackupSftpPlugin, OpenSshSftpAdapter};
+use homekhelper_module_backup_smb::BackupSmbPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_devices::DevicesPlugin;
 use homekhelper_module_dns_core::DnsCorePlugin;
@@ -772,6 +773,13 @@ async fn main() -> Result<()> {
         }
     };
     core.plugins.register(sftp).await?;
+    #[cfg(target_os = "linux")]
+    core.plugins
+        .register(Arc::new(BackupSmbPlugin::new(
+            &managed_data_root,
+            managed_data_root.join("smb-mounts"),
+        )))
+        .await?;
     core.plugins
         .register(Arc::new(SyncPlugin::new(
             &managed_data_root,

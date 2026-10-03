@@ -1043,6 +1043,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-module-backup-smb"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-events",
+ "homekhelper-plugin-api",
+ "homekhelper-state",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "homekhelper-module-devices"
 version = "0.0.1"
 dependencies = [
@@ -1677,6 +1692,7 @@ dependencies = [
  "homekhelper-module-audit",
  "homekhelper-module-backup",
  "homekhelper-module-backup-sftp",
+ "homekhelper-module-backup-smb",
  "homekhelper-module-devices",
  "homekhelper-module-dns-core",
  "homekhelper-module-dns-dnsmasq",

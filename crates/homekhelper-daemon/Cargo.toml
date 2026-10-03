@@ -36,6 +36,7 @@ homekhelper-module-docker = { path = "../../modules/docker" }
 homekhelper-module-podman = { path = "../../modules/podman" }
 homekhelper-module-backup = { path = "../../modules/backup" }
 homekhelper-module-backup-sftp = { path = "../../modules/backup-sftp" }
+homekhelper-module-backup-smb = { path = "../../modules/backup-smb" }
 homekhelper-module-sync = { path = "../../modules/sync" }
 homekhelper-module-storage = { path = "../../modules/storage" }
 homekhelper-module-storage-format = { path = "../../modules/storage-format" }

@@ -133,8 +133,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   validated by both core and helper. VM coverage verifies secret provisioning and rejects missing
   identities; broader administration UX and failure coverage remain.
 - **Partial:** SFTP has a hardened OpenSSH vertical path and a live isolated-server integration
-  test, but still needs operator UX. S3, SMB, cloud and removable-media providers, retention and
-  broader restore UI remain planned.
+  test. `backup.smb` is a separate provider for already privileged-provisioned CIFS mounts: it
+  never mounts or receives SMB credentials, verifies an active CIFS mount before copying, confines
+  destinations beneath a fixed mount root and publishes version directories atomically. It still
+  needs operator UX and a disposable real-Samba integration test. S3, cloud and removable-media
+  providers, retention and broader restore UI remain planned.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.
 - **Planned:** explicit firewall/NAT/DNS providers; reverse proxy never implies public exposure.
@@ -199,8 +202,9 @@ V0 needs all of the following:
 ### Remaining
 
 - Run the full release preflight and performance budget on each supported release artifact.
-- Exercise upgrade/recovery packaging from a previously published generation, not only a source
-  checkout.
+- **Partial:** the Btrfs generation VM gate now transfers and verifies a source-free signed
+  release archive before proving activation and rollback. Run it for the recorded prior release
+  artifact and candidate digest as part of an actual release sign-off.
 
 ## Deferred platforms
 
