@@ -422,7 +422,9 @@ exit 1
 REMOTE
 # Both reverse proxy intents terminate in Nginx on the private test links. They are separately
 # persisted, while the test checks prove neither has created a host/public listener.
-ssh_vm "$vm_b" "$port_b" 'curl -fsS --cacert /etc/homekhelper-three-ca.pem https://192.168.251.1:9443/api/v1/health >/dev/null; curl -fsS --cacert /etc/homekhelper-three-ca.pem https://192.168.251.6:9443/api/v1/health >/dev/null'
+# B reaches A on the AB link and C on the BC link. Do not accidentally rely on an unconfigured
+# routed path through A when checking the externally-labelled (still private-LAN-only) proxy.
+ssh_vm "$vm_b" "$port_b" 'curl -fsS --cacert /etc/homekhelper-three-ca.pem https://192.168.251.1:9443/api/v1/health >/dev/null; curl -fsS --cacert /etc/homekhelper-three-ca.pem https://192.168.251.10:9443/api/v1/health >/dev/null'
 ssh_vm "$vm_a" "$port_a" 'test -f /var/lib/homekhelper-three-volumes/app-data/node-marker; btrfs subvolume delete /var/lib/homekhelper-three-volumes/app-data >/dev/null; test ! -e /var/lib/homekhelper-three-volumes/app-data'
 ssh_vm "$vm_b" "$port_b" 'test "$(cat /var/lib/homekhelper-three-volumes/app-data/node-marker)" = nodes-three-b'
 ssh_vm "$vm_c" "$port_c" 'test "$(cat /var/lib/homekhelper-three-volumes/app-data/node-marker)" = nodes-three-c'
