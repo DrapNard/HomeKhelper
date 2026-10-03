@@ -17,9 +17,14 @@ set -euo pipefail
 
 readonly root_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 readonly run_id="${HOMEKHELPER_NODES_THREE_VM_RUN_ID:-$$}"
-readonly vm_a="${HOMEKHELPER_NODES_THREE_VM_A_ROOT:-/tmp/homekhelper-three-a-$run_id}"
-readonly vm_b="${HOMEKHELPER_NODES_THREE_VM_B_ROOT:-/tmp/homekhelper-three-b-$run_id}"
-readonly vm_c="${HOMEKHELPER_NODES_THREE_VM_C_ROOT:-/tmp/homekhelper-three-c-$run_id}"
+# Three independent Debian base images plus their writable overlays exceed the small tmpfs used
+# by some development hosts.  Keep the location configurable so the topology can use a normal
+# filesystem without ever selecting a host block device.  Callers that want tmpfs isolation may
+# still explicitly set HOMEKHELPER_NODES_THREE_VM_ROOT_DIRECTORY=/tmp.
+readonly vm_root_directory="${HOMEKHELPER_NODES_THREE_VM_ROOT_DIRECTORY:-${TMPDIR:-/tmp}}"
+readonly vm_a="${HOMEKHELPER_NODES_THREE_VM_A_ROOT:-$vm_root_directory/homekhelper-three-a-$run_id}"
+readonly vm_b="${HOMEKHELPER_NODES_THREE_VM_B_ROOT:-$vm_root_directory/homekhelper-three-b-$run_id}"
+readonly vm_c="${HOMEKHELPER_NODES_THREE_VM_C_ROOT:-$vm_root_directory/homekhelper-three-c-$run_id}"
 readonly port_a="${HOMEKHELPER_NODES_THREE_VM_A_SSH_PORT:-2251}"
 readonly port_b="${HOMEKHELPER_NODES_THREE_VM_B_SSH_PORT:-2252}"
 readonly port_c="${HOMEKHELPER_NODES_THREE_VM_C_SSH_PORT:-2253}"
@@ -111,7 +116,19 @@ ${NGINX_LISTENS}    ssl_certificate /etc/homekhelper-three.pem;
 EOF
 rm -f /etc/nginx/sites-enabled/default; ln -s /etc/nginx/sites-available/homekhelper-three /etc/nginx/sites-enabled/homekhelper-three
 nginx -t; systemctl daemon-reload; systemctl restart nginx homekhelperd
-for i in {1..10}; do curl -fsS http://127.0.0.1:9080/api/v1/health >/dev/null && break; sleep 1; done
+daemon_ready=false
+for i in {1..30}; do
+    if curl -fsS http://127.0.0.1:9080/api/v1/health >/dev/null; then
+        daemon_ready=true
+        break
+    fi
+    sleep 1
+done
+if [[ $daemon_ready != true ]]; then
+    systemctl --no-pager --full status homekhelperd >&2 || true
+    journalctl --no-pager -u homekhelperd -n 80 >&2 || true
+    exit 1
+fi
 curl -fsS -H 'content-type: application/json' --data "$(python3 - "$PASSWORD" <<'PY'
 import json,sys
 print(json.dumps({'username':'three-admin','display_name':'Three node admin','password':sys.argv[1]}))
