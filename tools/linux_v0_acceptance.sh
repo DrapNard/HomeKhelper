@@ -35,9 +35,9 @@ run() {
 # Keep the password out of the remote command arguments; this VM is disposable but the same
 # rule makes the acceptance harness representative of the production bootstrap flow.
 bootstrap_acceptance_administrator() {
-    local password_base64 status
+    local password_base64 result
     password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')
-    status=$(ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    result=$(ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="$HOMEKHELPER_VM_ROOT/known_hosts" \
         -i "$HOMEKHELPER_VM_ROOT/id_ed25519" -p "${HOMEKHELPER_VM_SSH_PORT:-2222}" \
         root@127.0.0.1 "bash -s -- '$password_base64'" <<'REMOTE'
@@ -52,13 +52,21 @@ print(json.dumps({
     "password": sys.stdin.read(),
 }))
 ')
-curl --silent --output /dev/null --write-out '%{http_code}' \
+login_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
     --header 'content-type: application/json' --data "$payload" \
-    http://127.0.0.1:9080/api/v1/auth/bootstrap
+    http://127.0.0.1:9080/api/v1/auth/login)
+if [ "$login_status" = 200 ]; then
+    printf 'login:200'
+    exit 0
+fi
+bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+    --header 'content-type: application/json' --data "$payload" \
+    http://127.0.0.1:9080/api/v1/auth/bootstrap)
+printf 'bootstrap:%s' "$bootstrap_status"
 REMOTE
 )
-    [[ $status == 201 || $status == 409 ]] || {
-        printf 'could not bootstrap disposable VM administrator (HTTP %s)\n' "$status" >&2
+    [[ $result == login:200 || $result == bootstrap:201 || $result == bootstrap:409 ]] || {
+        printf 'could not bootstrap disposable VM administrator (%s)\n' "$result" >&2
         return 1
     }
 }
