@@ -18,10 +18,21 @@ set -euo pipefail
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/caddy-e2e.conf"
 readonly caddyfile='/etc/caddy/Caddyfile'
+readonly caddy_include='/etc/caddy/Caddyfile.d/homekhelper.caddy'
 readonly caddy_import='import /etc/caddy/Caddyfile.d/homekhelper.caddy'
 installed_caddy=false
+was_active=false
 backup=$(mktemp)
+include_backup=$(mktemp)
+include_existed=false
 cp --preserve=mode,ownership,timestamps "$caddyfile" "$backup" 2>/dev/null || true
+if [ -e "$caddy_include" ]; then
+  include_existed=true
+  cp --preserve=mode,ownership,timestamps "$caddy_include" "$include_backup"
+fi
+if systemctl is-active --quiet caddy.service; then
+  was_active=true
+fi
 
 jar=$(mktemp)
 cleanup() {
@@ -31,9 +42,19 @@ cleanup() {
   if [ -s "$backup" ]; then
     cp --preserve=mode,ownership,timestamps "$backup" "$caddyfile"
   fi
-  rm -f -- "$backup" /etc/caddy/Caddyfile.d/homekhelper.caddy
+  if [ "$include_existed" = true ]; then
+    install --directory --mode 0755 /etc/caddy/Caddyfile.d
+    cp --preserve=mode,ownership,timestamps "$include_backup" "$caddy_include"
+  else
+    rm -f -- "$caddy_include"
+  fi
+  rm -f -- "$backup" "$include_backup"
   systemctl daemon-reload
-  systemctl restart caddy 2>/dev/null || true
+  if [ "$was_active" = true ]; then
+    systemctl restart caddy || true
+  else
+    systemctl stop caddy || true
+  fi
   systemctl restart homekhelperd.service || true
   if [ "$installed_caddy" = true ]; then
     apt-get purge --yes --quiet caddy libnss3-tools || true
@@ -48,11 +69,21 @@ if ! dpkg-query --show --showformat='${db:Status-Status}' caddy 2>/dev/null | gr
 fi
 apt-get install --yes --quiet caddy
 install --directory --mode 0755 /etc/caddy/Caddyfile.d "$override_directory"
-printf '# HomeKhelper managed include\n' > /etc/caddy/Caddyfile.d/homekhelper.caddy
-chmod 0644 /etc/caddy/Caddyfile.d/homekhelper.caddy
-if ! grep -Fqx "$caddy_import" "$caddyfile"; then
-  printf '\n%s\n' "$caddy_import" >> "$caddyfile"
-fi
+cat > "$caddyfile" <<EOF
+{
+  # This disposable gate must not claim port 80, which may be used by an unrelated
+  # VM-only workload. Managed VPN TLS publications still exercise Caddy on 443.
+  auto_https disable_redirects
+}
+
+127.0.0.1:18080 {
+  respond "HomeKhelper Caddy gate"
+}
+
+$caddy_import
+EOF
+printf '# HomeKhelper managed include\n' > "$caddy_include"
+chmod 0644 "$caddy_include"
 /usr/bin/caddy validate --config "$caddyfile" --adapter caddyfile
 systemctl restart caddy
 install --directory --mode 0755 "$override_directory"
@@ -94,6 +125,12 @@ grep --fixed-strings --quiet 'vm-caddy.example.test' /etc/caddy/Caddyfile.d/home
 grep --fixed-strings --quiet 'tls internal' /etc/caddy/Caddyfile.d/homekhelper.caddy
 test "$(stat --format=%a /etc/caddy/Caddyfile.d/homekhelper.caddy)" = 644
 systemctl is-active --quiet caddy
+# The generated VPN-only route must be usable, not merely syntactically valid. Caddy's
+# internal CA is expected here, so curl deliberately trusts this loopback-only test endpoint
+# without adding its ephemeral CA to the VM trust store.
+curl --silent --show-error --fail --insecure \
+  --resolve vm-caddy.example.test:443:127.0.0.1 \
+  https://vm-caddy.example.test/api/v1/health >/dev/null
 
 # A prior restrictive helper service umask must not leave an unchanged include unreadable to the
 # Caddy service. Re-applying identical desired state repairs only its mode; no new publication is
