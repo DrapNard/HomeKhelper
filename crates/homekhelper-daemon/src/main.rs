@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use homekhelper_api::{
-    ApiState, ExternalPluginController, ExternalPluginStatus, OidcApiConfiguration,
+    ApiState, ExternalPluginController, ExternalPluginStatus, GenerationArtifactFile,
+    GenerationJobController, GenerationJobStatus, OidcApiConfiguration,
     OidcProviderApiConfiguration, PasskeyApiConfiguration, router,
 };
 use homekhelper_config::Config;
@@ -72,6 +73,7 @@ use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_oidc_provider::OidcProviderService;
 use homekhelper_plugin_api::{Plugin, validate_plugin_package_version};
 use homekhelper_plugin_runtime::{NativePluginLoader, TrustedDigestVerifier};
+use homekhelper_privileged::{PrivilegedRequest, PrivilegedResponse};
 use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
 use homekhelper_wasm_runtime::{
@@ -86,6 +88,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{error, info};
 
 const GENERATION_ROOT: &str = "/var/lib/homekhelper-generations";
@@ -528,6 +531,223 @@ impl ExternalPluginController for GenerationPluginController {
     }
 }
 
+const GENERATION_JOB_FORMAT_VERSION: u32 = 1;
+const MAX_GENERATION_JOB_FILES: usize = 4096;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct GenerationJobFile {
+    format_version: u32,
+    activate: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct GenerationJobResultFile {
+    generation_id: uuid::Uuid,
+}
+
+/// Daemon-side intake for signed-generation jobs. It stores only regular files below the daemon
+/// state directory; the privileged worker later copies and verifies them again in root-owned
+/// staging before installation.
+struct UnixSocketGenerationJobController {
+    inbox: PathBuf,
+    results: PathBuf,
+    socket: PathBuf,
+}
+
+impl UnixSocketGenerationJobController {
+    fn new(state_path: &Path, socket: impl Into<PathBuf>) -> Self {
+        let state_root = state_path.parent().unwrap_or_else(|| Path::new("."));
+        Self {
+            inbox: state_root.join("build-inbox"),
+            results: PathBuf::from(GENERATION_ROOT).join("build-results"),
+            socket: socket.into(),
+        }
+    }
+
+    fn job_path(&self, id: uuid::Uuid) -> PathBuf {
+        self.inbox.join(format!("{id}.json"))
+    }
+
+    fn read_job(&self, id: uuid::Uuid) -> Result<GenerationJobFile> {
+        let path = self.job_path(id);
+        let metadata = fs::symlink_metadata(&path).context("inspect generation job")?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            anyhow::bail!("generation job is not a regular file")
+        }
+        let job: GenerationJobFile = serde_json::from_slice(&fs::read(path)?)?;
+        if job.format_version != GENERATION_JOB_FORMAT_VERSION {
+            anyhow::bail!("unsupported generation job format")
+        }
+        Ok(job)
+    }
+
+    fn status(&self, id: uuid::Uuid, job: &GenerationJobFile) -> GenerationJobStatus {
+        let result = self.results.join(format!("{id}.json"));
+        if let Ok(bytes) = fs::read(&result)
+            && let Ok(result) = serde_json::from_slice::<GenerationJobResultFile>(&bytes)
+        {
+            return GenerationJobStatus {
+                id: id.to_string(),
+                activate: job.activate,
+                state: "completed".into(),
+                generation_id: Some(result.generation_id.to_string()),
+            };
+        }
+        let artifact = self
+            .inbox
+            .join(id.to_string())
+            .join("generation/generation.json");
+        GenerationJobStatus {
+            id: id.to_string(),
+            activate: job.activate,
+            state: if artifact.is_file() {
+                "staged".into()
+            } else {
+                "draft".into()
+            },
+            generation_id: None,
+        }
+    }
+
+    fn artifact_destination(&self, id: uuid::Uuid, path: &str) -> Result<PathBuf> {
+        let relative = Path::new(path);
+        if path.is_empty()
+            || path.len() > 512
+            || !relative
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+        {
+            anyhow::bail!("generation artifact path must be a bounded relative file path")
+        }
+        Ok(self
+            .inbox
+            .join(id.to_string())
+            .join("generation")
+            .join(relative))
+    }
+
+    async fn start_worker(&self, id: uuid::Uuid) -> Result<()> {
+        let request = serde_json::to_vec(&PrivilegedRequest::RunGenerationJob { job_id: id })?;
+        let socket = self.socket.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(120), async move {
+            let mut stream = tokio::net::UnixStream::connect(&socket)
+                .await
+                .with_context(|| format!("connect privileged helper {}", socket.display()))?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                anyhow::bail!("generation helper response exceeds limit")
+            }
+            match serde_json::from_slice::<PrivilegedResponse>(&response)? {
+                PrivilegedResponse::GenerationJobStarted { job_id } if job_id == id => Ok(()),
+                PrivilegedResponse::Rejected { message } => {
+                    anyhow::bail!("generation worker rejected job: {message}")
+                }
+                _ => anyhow::bail!("generation helper returned unexpected response"),
+            }
+        })
+        .await
+        .context("generation deployment worker timed out")?
+    }
+}
+
+#[async_trait::async_trait]
+impl GenerationJobController for UnixSocketGenerationJobController {
+    fn list(&self) -> Result<Vec<GenerationJobStatus>> {
+        let mut jobs = Vec::new();
+        if !self.inbox.exists() {
+            return Ok(jobs);
+        }
+        for entry in fs::read_dir(&self.inbox)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let Ok(id) = uuid::Uuid::parse_str(stem) else {
+                continue;
+            };
+            if let Ok(job) = self.read_job(id) {
+                jobs.push(self.status(id, &job));
+            }
+        }
+        jobs.sort_by(|left, right| right.id.cmp(&left.id));
+        Ok(jobs)
+    }
+
+    async fn create(&self, activate: bool) -> Result<GenerationJobStatus> {
+        fs::create_dir_all(&self.inbox)?;
+        let id = uuid::Uuid::new_v4();
+        let job = GenerationJobFile {
+            format_version: GENERATION_JOB_FORMAT_VERSION,
+            activate,
+        };
+        let job_path = self.job_path(id);
+        fs::write(&job_path, serde_json::to_vec(&job)?)?;
+        Ok(self.status(id, &job))
+    }
+
+    async fn stage(
+        &self,
+        raw_id: &str,
+        files: Vec<GenerationArtifactFile>,
+    ) -> Result<GenerationJobStatus> {
+        let id = uuid::Uuid::parse_str(raw_id).context("invalid generation job id")?;
+        let job = self.read_job(id)?;
+        if files.is_empty() || files.len() > MAX_GENERATION_JOB_FILES {
+            anyhow::bail!("invalid generation artifact file count")
+        }
+        let root = self.inbox.join(id.to_string()).join("generation");
+        if root.exists() {
+            anyhow::bail!("generation artifact is already staged")
+        }
+        fs::create_dir_all(&root)?;
+        let result = (|| -> Result<()> {
+            for file in files {
+                let destination = self.artifact_destination(id, &file.path)?;
+                let parent = destination
+                    .parent()
+                    .context("generation artifact has no parent")?;
+                fs::create_dir_all(parent)?;
+                fs::write(destination, file.contents)?;
+            }
+            let manifest = root.join("generation.json");
+            if !manifest.is_file() || fs::symlink_metadata(manifest)?.file_type().is_symlink() {
+                anyhow::bail!("generation artifact must include a regular generation.json")
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&root);
+        }
+        result?;
+        Ok(self.status(id, &job))
+    }
+
+    async fn start(&self, raw_id: &str) -> Result<GenerationJobStatus> {
+        let id = uuid::Uuid::parse_str(raw_id).context("invalid generation job id")?;
+        let job = self.read_job(id)?;
+        if !self
+            .inbox
+            .join(id.to_string())
+            .join("generation/generation.json")
+            .is_file()
+        {
+            anyhow::bail!("generation artifact is not staged")
+        }
+        self.start_worker(id).await?;
+        Ok(self.status(id, &job))
+    }
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -935,6 +1155,11 @@ async fn main() -> Result<()> {
     if let Some(controller) = external_plugins {
         api_state = api_state.with_external_plugins(controller);
     }
+    if let Some(helper_socket) = config.privileged_socket.as_ref() {
+        api_state = api_state.with_generation_jobs(Arc::new(
+            UnixSocketGenerationJobController::new(&config.state_path, helper_socket),
+        ));
+    }
     if let Some(oidc) = config.oidc {
         let secrets_root = config
             .state_path
@@ -1034,6 +1259,42 @@ mod tests {
             managed_files_root(Path::new("homekhelper.db")),
             PathBuf::from("files")
         );
+    }
+
+    #[tokio::test]
+    async fn generation_job_staging_is_confined_and_requires_a_manifest() {
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let controller = UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            "/run/homekhelper/privileged.sock",
+        );
+        let job = controller.create(false).await.unwrap();
+        let staged = controller
+            .stage(
+                &job.id,
+                vec![GenerationArtifactFile {
+                    path: "generation.json".into(),
+                    contents: br#"{"id":"00000000-0000-0000-0000-000000000001"}"#.to_vec(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.state, "staged");
+        let invalid = controller.create(false).await.unwrap();
+        assert!(
+            controller
+                .stage(
+                    &invalid.id,
+                    vec![GenerationArtifactFile {
+                        path: "../escape".into(),
+                        contents: Vec::new(),
+                    }],
+                )
+                .await
+                .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

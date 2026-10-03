@@ -10,6 +10,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, patch, post, put},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
 use homekhelper_oidc::{OidcHttpClient, OidcProviderConfig, OidcService};
@@ -47,6 +48,34 @@ pub struct ExternalPluginStatus {
     pub loaded: bool,
 }
 
+/// Status for an authenticated, staged signed-generation deployment. The artifact itself is not
+/// trusted at this boundary: buildd/corec verify it only after copying it into root-owned staging.
+#[derive(Clone, Serialize)]
+pub struct GenerationJobStatus {
+    pub id: String,
+    pub activate: bool,
+    pub state: String,
+    pub generation_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct GenerationArtifactFile {
+    pub path: String,
+    pub contents: Vec<u8>,
+}
+
+#[async_trait]
+pub trait GenerationJobController: Send + Sync {
+    fn list(&self) -> anyhow::Result<Vec<GenerationJobStatus>>;
+    async fn create(&self, activate: bool) -> anyhow::Result<GenerationJobStatus>;
+    async fn stage(
+        &self,
+        id: &str,
+        files: Vec<GenerationArtifactFile>,
+    ) -> anyhow::Result<GenerationJobStatus>;
+    async fn start(&self, id: &str) -> anyhow::Result<GenerationJobStatus>;
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     pub core: Arc<Core>,
@@ -58,6 +87,7 @@ pub struct ApiState {
     oidc_provider: Option<Arc<OidcProviderApiConfiguration>>,
     passkeys: Option<Arc<PasskeyApiConfiguration>>,
     external_plugins: Option<Arc<dyn ExternalPluginController>>,
+    generation_jobs: Option<Arc<dyn GenerationJobController>>,
 }
 
 #[derive(Clone)]
@@ -92,6 +122,7 @@ impl ApiState {
             oidc_provider: None,
             passkeys: None,
             external_plugins: None,
+            generation_jobs: None,
         }
     }
 
@@ -122,6 +153,14 @@ impl ApiState {
         self.external_plugins = Some(external_plugins);
         self
     }
+
+    pub fn with_generation_jobs(
+        mut self,
+        generation_jobs: Arc<dyn GenerationJobController>,
+    ) -> Self {
+        self.generation_jobs = Some(generation_jobs);
+        self
+    }
 }
 
 const LOGIN_FAILURE_LIMIT: u8 = 5;
@@ -135,6 +174,8 @@ const MAX_REQUEST_BODY_BYTES: usize = 17 * 1024 * 1024;
 const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
 const GLOBAL_THEMES_NAMESPACE: &str = "ui.global-themes";
 const MAX_GLOBAL_THEME_BYTES: usize = 1024 * 1024;
+const MAX_GENERATION_ARTIFACT_FILES: usize = 4096;
+const MAX_GENERATION_ARTIFACT_BYTES: usize = 12 * 1024 * 1024;
 // This header is stripped and rebuilt by `trusted_request_context` for every routed request. It
 // is never accepted from the network as evidence of client identity.
 const TRUSTED_SOURCE_IP_HEADER: &str = "x-homekhelper-trusted-source-ip";
@@ -2510,6 +2551,226 @@ async fn external_plugins(State(state): State<ApiState>, headers: HeaderMap) -> 
 }
 
 #[derive(Deserialize)]
+struct CreateGenerationJobRequest {
+    activate: bool,
+}
+
+#[derive(Deserialize)]
+struct GenerationArtifactUpload {
+    files: Vec<GenerationArtifactUploadFile>,
+}
+
+#[derive(Deserialize)]
+struct GenerationArtifactUploadFile {
+    path: String,
+    data_base64: String,
+}
+
+fn decode_generation_artifact(
+    upload: GenerationArtifactUpload,
+) -> Result<Vec<GenerationArtifactFile>, ApiErrorResponse> {
+    if upload.files.is_empty() || upload.files.len() > MAX_GENERATION_ARTIFACT_FILES {
+        return Err(ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "invalid generation artifact file count",
+        ));
+    }
+    let mut total = 0usize;
+    let mut files = Vec::with_capacity(upload.files.len());
+    for file in upload.files {
+        let contents = BASE64.decode(file.data_base64).map_err(|_| {
+            ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "generation artifact file is not base64",
+            )
+        })?;
+        total = total.checked_add(contents.len()).ok_or_else(|| {
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "generation artifact is too large")
+        })?;
+        if total > MAX_GENERATION_ARTIFACT_BYTES {
+            return Err(ApiErrorResponse::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "generation artifact is too large",
+            ));
+        }
+        files.push(GenerationArtifactFile {
+            path: file.path,
+            contents,
+        });
+    }
+    Ok(files)
+}
+
+async fn generation_jobs(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authorize(&state, &headers, "generations", "generation.manage").await {
+        return response.into_response();
+    }
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return Json(Vec::<GenerationJobStatus>::new()).into_response();
+    };
+    match controller.list() {
+        Ok(jobs) => Json(jobs).into_response(),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not list generation jobs");
+            ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "generation job status unavailable",
+            )
+            .into_response()
+        }
+    }
+}
+
+async fn create_generation_job(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateGenerationJobRequest>,
+) -> Response {
+    let subject =
+        match authorize_mutating(&state, &headers, "generations", "generation.manage").await {
+            Ok(subject) => subject,
+            Err(response) => return response.into_response(),
+        };
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::NOT_FOUND,
+            "generation deployment is unavailable",
+        )
+        .into_response();
+    };
+    match controller.create(request.activate).await {
+        Ok(job) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "generations",
+                "generation.create",
+                true,
+            );
+            (StatusCode::CREATED, Json(job)).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "could not create generation job");
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "generations",
+                "generation.create",
+                false,
+            );
+            ApiErrorResponse::new(StatusCode::CONFLICT, "could not create generation job")
+                .into_response()
+        }
+    }
+}
+
+async fn stage_generation_artifact(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(upload): Json<GenerationArtifactUpload>,
+) -> Response {
+    let subject = match authorize_mutating(
+        &state,
+        &headers,
+        &format!("generation:{id}"),
+        "generation.manage",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(response) => return response.into_response(),
+    };
+    let files = match decode_generation_artifact(upload) {
+        Ok(files) => files,
+        Err(response) => return response.into_response(),
+    };
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::NOT_FOUND,
+            "generation deployment is unavailable",
+        )
+        .into_response();
+    };
+    match controller.stage(&id, files).await {
+        Ok(job) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("generation:{id}"),
+                "generation.stage",
+                true,
+            );
+            Json(job).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(generation_job = %id, error = %error, "could not stage generation artifact");
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("generation:{id}"),
+                "generation.stage",
+                false,
+            );
+            ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "could not stage generation artifact",
+            )
+            .into_response()
+        }
+    }
+}
+
+async fn start_generation_job(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let subject = match authorize_mutating(
+        &state,
+        &headers,
+        &format!("generation:{id}"),
+        "generation.manage",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(response) => return response.into_response(),
+    };
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::NOT_FOUND,
+            "generation deployment is unavailable",
+        )
+        .into_response();
+    };
+    match controller.start(&id).await {
+        Ok(job) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("generation:{id}"),
+                "generation.start",
+                true,
+            );
+            Json(job).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(generation_job = %id, error = %error, "could not start generation job");
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("generation:{id}"),
+                "generation.start",
+                false,
+            );
+            ApiErrorResponse::new(StatusCode::CONFLICT, "could not start generation job")
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct ExternalPluginEnabledRequest {
     enabled: bool,
 }
@@ -2859,6 +3120,18 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))
         .route("/api/v1/policy/rules/{id}", delete(delete_acl_rule))
         .route("/api/v1/plugins", get(plugins))
+        .route(
+            "/api/v1/generations/jobs",
+            get(generation_jobs).post(create_generation_job),
+        )
+        .route(
+            "/api/v1/generations/jobs/{id}/artifact",
+            put(stage_generation_artifact),
+        )
+        .route(
+            "/api/v1/generations/jobs/{id}/start",
+            post(start_generation_job),
+        )
         .route("/api/v1/plugins/external", get(external_plugins))
         .route(
             "/api/v1/plugins/{plugin_id}/enabled",
@@ -2893,7 +3166,7 @@ pub fn router(state: ApiState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ed25519_dalek::SigningKey;
     use homekhelper_oidc::ReqwestOidcHttpClient;
 

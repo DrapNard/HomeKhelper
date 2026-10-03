@@ -1767,6 +1767,7 @@ dependencies = [
  "homekhelper-oidc-provider",
  "homekhelper-plugin-api",
  "homekhelper-plugin-runtime",
+ "homekhelper-privileged",
  "homekhelper-secrets",
  "homekhelper-state",
  "homekhelper-wasm-runtime",

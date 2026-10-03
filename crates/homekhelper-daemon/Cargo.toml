@@ -65,6 +65,7 @@ homekhelper-module-kvm = { path = "../../modules/kvm" }
 homekhelper-module-apple-container = { path = "../../modules/apple-container" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }
+homekhelper-privileged = { path = "../homekhelper-privileged" }
 homekhelper-wasm-runtime = { path = "../homekhelper-wasm-runtime" }
 
 homekhelper-module-files = { path = "../../modules/files" }
