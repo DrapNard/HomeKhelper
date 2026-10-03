@@ -87,7 +87,7 @@ configure_node() {
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --quiet
-apt-get install --yes --quiet nginx dnsmasq btrfs-progs
+apt-get install --yes --quiet nginx dnsmasq dnsutils btrfs-progs
 # Generic cloud images occasionally defer an additional socket NIC's static cloud-init address
 # until a later boot. The topology cannot depend on that timing. Bind the explicitly supplied
 # private /30s to the matching test-range MAC addresses in this guest only; no host interface,
@@ -348,7 +348,24 @@ run_acl_fixture "$vm_c" "$port_c" secondary-assert
 post_plugin "$vm_b" "$port_b" dns.core upsert '{"id":"node-a","name":"app.mesh.test","record_type":"A","value":"192.168.251.1","ttl_seconds":60}' >/dev/null
 post_plugin "$vm_a" "$port_a" vpn.reverse-proxy upsert '{"id":"shared-internal","app_id":"shared","hostname":"app.mesh.test","bind_address":"192.168.251.1","upstream_port":9080,"mode":"vpn_only"}' >/dev/null
 post_plugin "$vm_c" "$port_c" vpn.reverse-proxy upsert '{"id":"shared-external-simulated","app_id":"shared","hostname":"app.external.test","bind_address":"192.168.251.6","upstream_port":9080,"mode":"external_tls"}' >/dev/null
-ssh_vm "$vm_b" "$port_b" "printf 'address=/app.mesh.test/192.168.251.1\\n' > /etc/dnsmasq.d/homekhelper-three.conf; systemctl restart dnsmasq; getent hosts app.mesh.test | grep -q 192.168.251.1"
+# A generic guest image can already have a local resolver bound to UDP/53. Run an independent
+# dnsmasq instance on the private B address and high port rather than changing guest resolver
+# policy or competing with that service. This still proves a real private custom-DNS answer.
+ssh_vm "$vm_b" "$port_b" 'bash -s' <<'REMOTE'
+set -euo pipefail
+dnsmasq --keep-in-foreground --no-resolv --no-hosts --port=5353 --bind-interfaces \
+  --listen-address=192.168.251.2 --address=/app.mesh.test/192.168.251.1 \
+  >/tmp/homekhelper-three-dnsmasq.log 2>&1 &
+dns_pid=$!
+cleanup() { kill "$dns_pid" 2>/dev/null || true; wait "$dns_pid" 2>/dev/null || true; }
+trap cleanup EXIT
+for _ in $(seq 1 10); do
+  dig +short @192.168.251.2 -p 5353 app.mesh.test A | grep -qx 192.168.251.1 && exit 0
+  sleep 1
+done
+cat /tmp/homekhelper-three-dnsmasq.log >&2
+exit 1
+REMOTE
 # Both reverse proxy intents terminate in Nginx on the private test links. They are separately
 # persisted, while the test checks prove neither has created a host/public listener.
 ssh_vm "$vm_b" "$port_b" 'curl -fsS --cacert /etc/homekhelper-three-ca.pem https://192.168.251.1:9443/api/v1/health >/dev/null; curl -fsS --cacert /etc/homekhelper-three-ca.pem https://192.168.251.6:9443/api/v1/health >/dev/null'
