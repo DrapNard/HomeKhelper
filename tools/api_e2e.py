@@ -167,7 +167,11 @@ def main() -> int:
                 lambda: request(
                     opener,
                     "/api/v1/auth/login",
-                    {"username": "oversized", "password": "x" * (1536 * 1024)},
+                    # The control-plane router deliberately permits a bounded 17 MiB body so
+                    # generic, ACL-aware upload operations can carry a 12 MiB binary after
+                    # base64 and JSON framing. Keep this request just beyond that documented
+                    # ceiling; the former 1.5 MiB fixture was no longer oversized.
+                    {"username": "oversized", "password": "x" * (18 * 1024 * 1024)},
                 ),
                 413,
             )
@@ -303,6 +307,7 @@ def main() -> int:
                     "filesystem": False,
                 },
                 "theme": "dark",
+                "accent": "violet",
             }
             expect_status(
                 lambda: request(
@@ -719,7 +724,9 @@ def main() -> int:
                 "priority": 100,
                 "subject": {"group": "limited-group"},
                 "resource": "plugin:apps.core",
-                "action": "app.view",
+                # Entering the Apps workspace is a plugin boundary. Individual launchers are
+                # then filtered by their separate app:<id> / app.view rules below.
+                "action": "plugin.view",
                 "effect": "allow",
             }
             view_rule = {

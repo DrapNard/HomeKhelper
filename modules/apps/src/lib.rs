@@ -99,7 +99,7 @@ pub struct AppPackage {
     pub image: String,
     /// Declarative, provider-neutral workload configuration. This intentionally is not a raw
     /// Compose document: a runtime provider maps these bounded fields to Docker or Podman.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment: Option<ContainerDeployment>,
 }
 
