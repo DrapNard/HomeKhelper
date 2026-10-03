@@ -189,6 +189,9 @@ impl ShareApplier for UnixSocketShareApplier {
                 PrivilegedResponse::StorageFormatted { .. } => {
                     bail!("privileged share helper returned an unexpected storage response")
                 }
+                PrivilegedResponse::PowerScheduled { .. } => {
+                    bail!("privileged share helper returned an unexpected power response")
+                }
                 PrivilegedResponse::Rejected { message } => {
                     bail!("privileged share apply rejected: {message}")
                 }

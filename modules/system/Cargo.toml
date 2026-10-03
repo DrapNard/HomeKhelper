@@ -9,8 +9,7 @@ rust-version.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 homekhelper-platform = { path = "../../crates/homekhelper-platform" }
-
-[dev-dependencies]
-tokio.workspace = true
+homekhelper-privileged = { path = "../../crates/homekhelper-privileged" }

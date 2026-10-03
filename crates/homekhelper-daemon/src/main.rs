@@ -58,7 +58,7 @@ use homekhelper_module_storage::StoragePlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_storage_format::{StorageFormatPlugin, UnixSocketStorageFormatter};
 use homekhelper_module_sync::SyncPlugin;
-use homekhelper_module_system::SystemPlugin;
+use homekhelper_module_system::{SystemPlugin, UnixSocketPowerController};
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_ups::UpsPlugin;
@@ -567,9 +567,20 @@ async fn main() -> Result<()> {
         )?)),
         None => None,
     };
-    core.plugins
-        .register(Arc::new(SystemPlugin::new(core.platform.clone())))
-        .await?;
+    let system_plugin: Arc<dyn Plugin> = if config.power_runtime {
+        Arc::new(SystemPlugin::with_power_controller(
+            core.platform.clone(),
+            Arc::new(UnixSocketPowerController::new(
+                config
+                    .privileged_socket
+                    .as_ref()
+                    .expect("validated power socket"),
+            )),
+        ))
+    } else {
+        Arc::new(SystemPlugin::new(core.platform.clone()))
+    };
+    core.plugins.register(system_plugin).await?;
     core.plugins
         .register(Arc::new(AppsPlugin::default()))
         .await?;

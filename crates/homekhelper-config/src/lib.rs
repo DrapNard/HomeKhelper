@@ -52,6 +52,8 @@ pub struct Config {
     pub apple_container_runtime: bool,
     /// Optional privileged host-filesystem provider. It remains absent unless explicitly enabled.
     pub host_files_runtime: bool,
+    /// Controlled host power actions are opt-in and require the restricted helper socket.
+    pub power_runtime: bool,
     /// Destructive disk formatting remains an explicit optional provider. It requires the same
     /// restricted helper socket as other system mutations and is disabled by default.
     pub storage_format_runtime: bool,
@@ -136,6 +138,7 @@ impl Default for Config {
             macos_virtualization_runtime: false,
             apple_container_runtime: false,
             host_files_runtime: false,
+            power_runtime: false,
             storage_format_runtime: false,
             caddy_runtime: false,
             traefik_runtime: false,
@@ -234,6 +237,9 @@ impl Config {
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_HOST_FILES_RUNTIME") {
             config.host_files_runtime = parse_bool("HOMEKHELPER_HOST_FILES_RUNTIME", &enabled)?;
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_POWER_RUNTIME") {
+            config.power_runtime = parse_bool("HOMEKHELPER_POWER_RUNTIME", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_STORAGE_FORMAT_RUNTIME") {
             config.storage_format_runtime =
@@ -430,6 +436,9 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.host_files_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_HOST_FILES_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
+    if config.power_runtime && config.privileged_socket.is_none() {
+        bail!("HOMEKHELPER_POWER_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
     if config.storage_format_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_STORAGE_FORMAT_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
@@ -576,6 +585,7 @@ mod tests {
             macos_virtualization_runtime: false,
             apple_container_runtime: false,
             host_files_runtime: false,
+            power_runtime: false,
             storage_format_runtime: false,
             caddy_runtime: false,
             traefik_runtime: false,
@@ -620,6 +630,7 @@ mod tests {
             macos_virtualization_runtime: false,
             apple_container_runtime: false,
             host_files_runtime: false,
+            power_runtime: false,
             storage_format_runtime: false,
             caddy_runtime: false,
             traefik_runtime: false,
@@ -719,6 +730,17 @@ mod tests {
     fn caddy_runtime_requires_the_privileged_helper() {
         let mut config = Config {
             caddy_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
+        assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn power_runtime_requires_the_privileged_helper() {
+        let mut config = Config {
+            power_runtime: true,
             ..Config::default()
         };
         assert!(validate_security(&config).is_err());

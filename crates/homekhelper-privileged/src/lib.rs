@@ -92,6 +92,15 @@ pub enum ContainerRuntime {
     Podman,
 }
 
+/// The helper recognizes only these two host-power transitions. It intentionally has no generic
+/// systemctl, command, sleep, or suspend escape hatch.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    Poweroff,
+    Reboot,
+}
+
 /// A single device explicitly granted to one container. This is intentionally not a host bind
 /// mount: the helper rejects `/dev` itself, traversal, and paths outside the device namespace.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -465,6 +474,12 @@ pub enum PrivilegedRequest {
     FormatStorage {
         command: StorageFormatCommand,
     },
+    /// Request one confirmed host power transition. Authorization is enforced by the daemon;
+    /// this exact confirmation is independently checked here before the fixed platform action.
+    Power {
+        action: PowerAction,
+        confirmation: String,
+    },
 }
 
 /// The only response accepted by the daemon-side transport. Errors are descriptive but do not
@@ -485,6 +500,9 @@ pub enum PrivilegedResponse {
     StorageFormatted {
         device: PathBuf,
         filesystem: StorageFilesystemFormat,
+    },
+    PowerScheduled {
+        action: PowerAction,
     },
     Rejected {
         message: String,
@@ -617,6 +635,9 @@ pub trait SystemActions {
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
     fn format_storage(&self, command: &StorageFormatCommand) -> Result<()>;
+    fn power(&self, _: &PowerAction) -> Result<()> {
+        bail!("host power management is unavailable")
+    }
 }
 
 /// Decode exactly one bounded JSON request. Both stdin mode and the Unix-socket service use this
@@ -873,6 +894,22 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::Power {
+            action,
+            confirmation,
+        } => match validate_power_confirmation(action, confirmation) {
+            Ok(()) => match actions.power(action) {
+                Ok(()) => PrivilegedResponse::PowerScheduled {
+                    action: action.clone(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
     }
 }
 
@@ -901,6 +938,17 @@ fn validate_storage_format(command: &StorageFormatCommand) -> Result<()> {
             }))
     {
         bail!("storage format label is invalid")
+    }
+    Ok(())
+}
+
+fn validate_power_confirmation(action: &PowerAction, confirmation: &str) -> Result<()> {
+    let expected = match action {
+        PowerAction::Poweroff => "POWER OFF THIS HOST",
+        PowerAction::Reboot => "REBOOT THIS HOST",
+    };
+    if confirmation != expected {
+        bail!("host power confirmation does not match the requested action")
     }
     Ok(())
 }
@@ -2750,6 +2798,7 @@ mod tests {
         dnsmasq_reloads: Cell<u8>,
         fail_first_nfs_reload: Cell<bool>,
         fail_first_caddy_reload: Cell<bool>,
+        power_requests: Cell<u8>,
     }
 
     impl TestActions {
@@ -2762,6 +2811,7 @@ mod tests {
                 dnsmasq_reloads: Cell::new(0),
                 fail_first_nfs_reload: Cell::new(false),
                 fail_first_caddy_reload: Cell::new(false),
+                power_requests: Cell::new(0),
             }
         }
     }
@@ -2865,6 +2915,11 @@ mod tests {
         fn format_storage(&self, _: &StorageFormatCommand) -> Result<()> {
             Ok(())
         }
+
+        fn power(&self, _: &PowerAction) -> Result<()> {
+            self.power_requests.set(self.power_requests.get() + 1);
+            Ok(())
+        }
     }
 
     #[test]
@@ -2881,6 +2936,37 @@ mod tests {
         let mut invalid = wireguard_interface();
         invalid.peers[0].allowed_ips = vec!["0.0.0.0/0".into()];
         assert!(validate_wireguard_apply(&[invalid]).is_err());
+    }
+
+    #[test]
+    fn power_request_requires_exact_confirmation_before_system_action() {
+        let actions = TestActions::stable();
+        let rejected = handle_request(
+            &PrivilegedRequest::Power {
+                action: PowerAction::Poweroff,
+                confirmation: "power off this host".into(),
+            },
+            &HelperPaths::default(),
+            &actions,
+        );
+        assert!(matches!(rejected, PrivilegedResponse::Rejected { .. }));
+        assert_eq!(actions.power_requests.get(), 0);
+
+        let accepted = handle_request(
+            &PrivilegedRequest::Power {
+                action: PowerAction::Poweroff,
+                confirmation: "POWER OFF THIS HOST".into(),
+            },
+            &HelperPaths::default(),
+            &actions,
+        );
+        assert_eq!(
+            accepted,
+            PrivilegedResponse::PowerScheduled {
+                action: PowerAction::Poweroff
+            }
+        );
+        assert_eq!(actions.power_requests.get(), 1);
     }
 
     #[test]

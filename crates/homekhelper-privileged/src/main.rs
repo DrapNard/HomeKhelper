@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, ContainerVolume,
     ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
-    OpenVpnClientApply, OpenVpnServerApply, PrivilegedResponse, SambaAccountApply, ShareDefinition,
-    ShareProvider, StorageFilesystemFormat, StorageFormatCommand, SystemActions,
+    OpenVpnClientApply, OpenVpnServerApply, PowerAction, PrivilegedResponse, SambaAccountApply,
+    ShareDefinition, ShareProvider, StorageFilesystemFormat, StorageFormatCommand, SystemActions,
     WireGuardInterfaceApply, handle_request, plan, request_from_reader,
 };
 use serde::Deserialize;
@@ -1175,6 +1175,21 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
+    fn power(&self, action: &PowerAction) -> Result<()> {
+        let verb = match action {
+            PowerAction::Poweroff => "poweroff",
+            PowerAction::Reboot => "reboot",
+        };
+        let status = system_command("/usr/bin/systemctl")
+            .args([verb, "--no-wall"])
+            .status()
+            .context("request host power transition")?;
+        if !status.success() {
+            bail!("host power transition request failed")
+        }
+        Ok(())
+    }
+
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
         let metadata = fs::symlink_metadata(path)
             .with_context(|| format!("inspect host directory {}", path.display()))?;
@@ -1929,6 +1944,9 @@ fn main() -> Result<()> {
                         device.display(),
                         serde_json::to_string(&filesystem)?
                     );
+                }
+                PrivilegedResponse::PowerScheduled { action } => {
+                    println!("{}", serde_json::to_string(&action)?);
                 }
                 PrivilegedResponse::Rejected { message } => bail!(message),
             }
