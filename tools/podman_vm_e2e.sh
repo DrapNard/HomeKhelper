@@ -29,6 +29,8 @@ readonly secondary_network_name='homekhelper-podman-network-e2e-secondary'
 readonly removable_network_name='homekhelper-podman-network-e2e-removable'
 readonly stack_network_name='homekhelper-podman-stack-network-e2e'
 readonly image='docker.io/library/busybox:1.36.1'
+readonly managed_volume_root='/var/lib/homekhelper/privileged-containers'
+readonly btrfs_image='/var/lib/homekhelper/podman-e2e-btrfs.img'
 readonly cookie_jar=$(mktemp)
 readonly password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
 
@@ -41,11 +43,15 @@ cleanup() {
   podman network rm "$secondary_network_name" >/dev/null 2>&1 || true
   podman network rm "$removable_network_name" >/dev/null 2>&1 || true
   podman network rm "$stack_network_name" >/dev/null 2>&1 || true
-  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data" >/dev/null 2>&1 || true
-  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || rmdir "/var/lib/homekhelper/privileged-containers/$volume_container_name" >/dev/null 2>&1 || true
-  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
-  btrfs subvolume delete "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name" >/dev/null 2>&1 || true
+  btrfs subvolume delete "$managed_volume_root/$volume_container_name/app-data" >/dev/null 2>&1 || true
+  btrfs subvolume delete "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || true
+  btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
+  btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
+  if findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
+    umount "$managed_volume_root" || true
+  fi
+  rm -f -- "$btrfs_image"
   rmdir "$override_directory" 2>/dev/null || true
   systemctl daemon-reload
   systemctl restart homekhelperd.service || true
@@ -54,8 +60,14 @@ trap cleanup EXIT
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --quiet
-apt-get install --yes --quiet podman
+apt-get install --yes --quiet podman btrfs-progs
 podman info >/dev/null
+install --directory --mode 0700 "$managed_volume_root"
+truncate --size=768M "$btrfs_image"
+mkfs.btrfs --force "$btrfs_image" >/dev/null
+mount -o loop "$btrfs_image" "$managed_volume_root"
+chown root:root "$managed_volume_root"
+chmod 0700 "$managed_volume_root"
 podman image inspect "$image" >/dev/null 2>&1 || podman pull --quiet "$image"
 image_digest=$(podman image inspect --format '{{index .RepoDigests 0}}' "$image")
 test -n "$image_digest"
