@@ -4223,6 +4223,11 @@ function renderCatalogDeploymentEditor(root, entry) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
   const runtime = entry.runtime;
+  const proxyProviders = [
+    ['vpn.reverse-proxy.caddy', 'Caddy'],
+    ['vpn.reverse-proxy.traefik', 'Traefik'],
+  ].filter(([id]) => visiblePluginIds?.has(id));
+  const proxyAvailable = visiblePluginIds?.has('vpn.reverse-proxy') && proxyProviders.length > 0;
   const unsupportedExposures = networks
     .filter((network) => network.exposure && network.exposure !== 'internal')
     .map((network) => `${network.name} (${network.exposure})`);
@@ -4262,6 +4267,7 @@ function renderCatalogDeploymentEditor(root, entry) {
   image.className = 'hint';
   image.textContent = `Image: ${entry.package.image}`;
   const primaryNetwork = networks[0]?.name || '';
+  const publishedPorts = (deployment.ports || []).filter((port) => port.host_port);
   if (networks.length) {
     const networkHint = document.createElement('p');
     networkHint.className = 'hint';
@@ -4283,6 +4289,86 @@ function renderCatalogDeploymentEditor(root, entry) {
   submit.className = 'soft-button';
   submit.textContent = 'Deploy and start';
   actions.append(cancel, submit);
+  if (proxyAvailable && publishedPorts.length) {
+    const proxy = document.createElement('fieldset');
+    proxy.className = 'manager-fieldset';
+    const legend = document.createElement('legend');
+    legend.textContent = 'Reverse proxy publication';
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent =
+      'Optional. HomeKhelper stores a typed route, then applies it through the selected installed provider.';
+    const enabled = document.createElement('input');
+    enabled.type = 'checkbox';
+    enabled.name = 'proxy_enabled';
+    const enabledLabel = document.createElement('label');
+    enabledLabel.className = 'check-label';
+    enabledLabel.append(
+      enabled,
+      document.createTextNode(' Publish this application through reverse proxy'),
+    );
+    const provider = document.createElement('select');
+    provider.name = 'proxy_provider';
+    for (const [id, name] of proxyProviders) {
+      const option = document.createElement('option');
+      option.value = id;
+      option.textContent = name;
+      provider.append(option);
+    }
+    const providerLabel = document.createElement('label');
+    providerLabel.className = 'field-label';
+    providerLabel.textContent = 'Provider';
+    providerLabel.append(provider);
+    const mode = document.createElement('select');
+    mode.name = 'proxy_mode';
+    for (const [value, label] of [
+      ['vpn', 'Internal / VPN only'],
+      ['external', 'External HTTPS'],
+      ['both', 'Internal and external'],
+    ]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      mode.append(option);
+    }
+    const modeLabel = document.createElement('label');
+    modeLabel.className = 'field-label';
+    modeLabel.textContent = 'Exposure';
+    modeLabel.append(mode);
+    const hostname = managerTextField('Subdomain / hostname', 'proxy_hostname', '', {
+      type: 'text',
+      placeholder: `app.example.home`,
+    });
+    const vpnBind = managerTextField('VPN bind address', 'proxy_vpn_bind', '', {
+      type: 'text',
+      placeholder: '100.64.0.1',
+    });
+    const externalBind = managerTextField(
+      'External bind address',
+      'proxy_external_bind',
+      '0.0.0.0',
+      {
+        type: 'text',
+      },
+    );
+    const fields = [providerLabel, modeLabel, hostname, vpnBind, externalBind];
+    const updateProxyFields = () => {
+      const active = enabled.checked;
+      fields.forEach((field) => {
+        field.hidden = !active;
+      });
+      hostname.querySelector('input').required = active;
+      vpnBind.hidden = !active || mode.value === 'external';
+      vpnBind.querySelector('input').required = active && mode.value !== 'external';
+      externalBind.hidden = !active || mode.value === 'vpn';
+      externalBind.querySelector('input').required = active && mode.value !== 'vpn';
+    };
+    enabled.onchange = updateProxyFields;
+    mode.onchange = updateProxyFields;
+    updateProxyFields();
+    proxy.append(legend, hint, enabledLabel, ...fields);
+    form.append(proxy);
+  }
   form.append(
     image,
     managerTextField('Launcher URL', 'url', '', {
@@ -4310,6 +4396,8 @@ function renderCatalogDeploymentEditor(root, entry) {
     const runtimePlugin = runtimePluginId(runtime);
     submit.disabled = true;
     feedback.hidden = true;
+    const createdProxyPublicationIds = [];
+    let selectedProxyProvider = null;
     try {
       await pluginOperation(runtimePlugin, 'pull_image', { image: entry.package.image });
       for (const network of networks) {
@@ -4345,7 +4433,46 @@ function renderCatalogDeploymentEditor(root, entry) {
           enabled: true,
         });
         await pluginOperation(runtimePlugin, 'start', { id: entry.id });
+        if (fields.get('proxy_enabled') === 'on') {
+          const hostname = String(fields.get('proxy_hostname')).trim();
+          const provider = String(fields.get('proxy_provider'));
+          selectedProxyProvider = provider;
+          const mode = String(fields.get('proxy_mode'));
+          const upstreamPort = publishedPorts[0].host_port;
+          const publications = [];
+          if (mode === 'vpn' || mode === 'both') {
+            publications.push({
+              id: `${entry.id}-vpn`,
+              app_id: entry.id,
+              hostname,
+              bind_address: String(fields.get('proxy_vpn_bind')).trim(),
+              upstream_port: upstreamPort,
+              mode: 'vpn_only',
+            });
+          }
+          if (mode === 'external' || mode === 'both') {
+            publications.push({
+              id: `${entry.id}-external`,
+              app_id: entry.id,
+              hostname,
+              bind_address: String(fields.get('proxy_external_bind')).trim(),
+              upstream_port: upstreamPort,
+              mode: 'external_tls',
+            });
+          }
+          for (const publication of publications) {
+            await pluginOperation('vpn.reverse-proxy', 'upsert', publication);
+            createdProxyPublicationIds.push(publication.id);
+          }
+          await pluginOperation(provider, 'apply', {});
+        }
       } catch (error) {
+        for (const id of createdProxyPublicationIds.reverse()) {
+          await pluginOperation('vpn.reverse-proxy', 'remove', { id }).catch(() => {});
+        }
+        if (createdProxyPublicationIds.length && selectedProxyProvider) {
+          await pluginOperation(selectedProxyProvider, 'apply', {}).catch(() => {});
+        }
         await pluginOperation('apps.core', 'remove', { id: entry.id }).catch(() => {});
         await pluginOperation(runtimePlugin, 'remove', { id: entry.id }).catch(() => {});
         throw error;
