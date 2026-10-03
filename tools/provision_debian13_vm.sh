@@ -191,9 +191,13 @@ if [[ -n $lan_links ]]; then
     printf '%s\n' 'version: 2' 'ethernets:' '  primary:' '    match:' \
         '      macaddress: "52:54:00:12:34:56"' '    dhcp4: true' > "$vm_root/seed/network-config"
     for index in "${!parsed_lan_macs[@]}"; do
+        # Linux interface names are limited to IFNAMSIZ - 1 (15) bytes.  The old
+        # `homekhelper-lan-$index` name is 17 bytes, so cloud-init rejected the rename and
+        # silently left every multi-link topology address unconfigured.  Keep the YAML key
+        # descriptive while using a short, stable device name inside the guest.
         printf '%s\n' "  homekhelper-lan-$index:" '    match:' \
             "      macaddress: '${parsed_lan_macs[$index]}'" \
-            "    set-name: homekhelper-lan-$index" '    addresses:' \
+            "    set-name: hkh-lan$index" '    addresses:' \
             "      - ${parsed_lan_addresses[$index]}" >> "$vm_root/seed/network-config"
     done
 fi
