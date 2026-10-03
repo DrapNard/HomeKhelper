@@ -34,7 +34,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ### Remaining
 
-- **Planned:** real Authentik OIDC integration test, including group mapping.
+- **Planned:** optional Authentik compatibility test, including group mapping. Authentik is not a
+  core dependency or V0 release blocker.
+- **Planned:** `identity.oidc-provider`, a modular HomeKhelper OIDC authorization-server provider
+  for local accounts, groups and explicitly registered relying parties. It must use the central
+  authorizer and SecretStore; enabling it remains opt-in and requires no external identity service.
 - **Partial:** TPM2/systemd-creds recovery/export policy and real TPM host coverage.
 - **Planned:** local-account recovery UX, passkey management UI and full elevation/2FA policy.
 - **Planned:** broader TLS proxy, rate-limit and session deployment testing.
@@ -204,8 +208,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 V0 needs all of the following:
 
 1. Supported Linux install/upgrade/recovery tests on Btrfs, including snapshot rollback.
-2. OIDC browser coverage for Keycloak, Kanidm **and Authentik**; the Authentik runner is present
-   but must pass against an explicitly pinned release. Passkey and local recovery remain.
+2. OIDC browser coverage for Keycloak and Kanidm; passkey and local recovery remain. Authentik is
+   an optional compatibility provider, not a V0 dependency.
 3. Complete helper failure/rollback/audit coverage for shares, storage and VPN.
 4. No plaintext-secret path, bounded resource behavior and enforced performance CI.
 5. Production installation, diagnostics, backup/restore runbooks and security review of every
