@@ -77,17 +77,29 @@ make_cert node-b 192.168.251.2,192.168.251.9
 make_cert node-c 192.168.251.6,192.168.251.10
 
 configure_node() {
-    local root=$1 port=$2 name=$3 binds=$4 nginx_listens=''
+    local root=$1 port=$2 name=$3 binds=$4 links=$5 nginx_listens=''
     copy_vm "$root" "$port" "$certificates/ca.pem" /etc/homekhelper-three-ca.pem
     copy_vm "$root" "$port" "$certificates/$name.pem" /etc/homekhelper-three.pem
     copy_vm "$root" "$port" "$certificates/$name.key" /etc/homekhelper-three.key
     IFS=, read -r -a bind_addresses <<< "$binds"
     for bind in "${bind_addresses[@]}"; do nginx_listens+="    listen $bind:9443 ssl;"$'\n'; done
-    ssh_vm "$root" "$port" "NGINX_LISTENS=$(printf '%q' "$nginx_listens") PASSWORD=$(printf '%q' "$password") bash -s" <<'REMOTE'
+    ssh_vm "$root" "$port" "NGINX_LISTENS=$(printf '%q' "$nginx_listens") NODE_LINKS=$(printf '%q' "$links") PASSWORD=$(printf '%q' "$password") bash -s" <<'REMOTE'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --quiet
 apt-get install --yes --quiet nginx dnsmasq btrfs-progs
+# Generic cloud images occasionally defer an additional socket NIC's static cloud-init address
+# until a later boot. The topology cannot depend on that timing. Bind the explicitly supplied
+# private /30s to the matching test-range MAC addresses in this guest only; no host interface,
+# route or resolver is changed. `ip address replace` keeps the operation idempotent.
+IFS=';' read -r -a node_links <<< "$NODE_LINKS"
+for link in "${node_links[@]}"; do
+    IFS=, read -r address mac <<< "$link"
+    interface=$(ip -o link show | awk -v expected_mac="$mac" 'tolower($0) ~ tolower(expected_mac) { sub(/:$/, "", $2); print $2; exit }')
+    test -n "$interface"
+    ip link set "$interface" up
+    ip address replace "$address" dev "$interface"
+done
 install -d -m 0755 /etc/systemd/system/homekhelperd.service.d
 printf '[Service]\nEnvironment=HOMEKHELPER_NODES_ENABLED=true\nEnvironment=HOMEKHELPER_NODES_TRANSPORT_CA_CERTIFICATE=/etc/homekhelper-three-ca.pem\n' > /etc/systemd/system/homekhelperd.service.d/three-node.conf
 cat > /etc/nginx/sites-available/homekhelper-three <<EOF
@@ -113,9 +125,9 @@ btrfs subvolume create /var/lib/homekhelper-three-volumes/app-data >/dev/null
 printf '%s\n' "$(hostname)" > /var/lib/homekhelper-three-volumes/app-data/node-marker
 REMOTE
 }
-configure_node "$vm_a" "$port_a" node-a 192.168.251.1,192.168.251.5
-configure_node "$vm_b" "$port_b" node-b 192.168.251.2,192.168.251.9
-configure_node "$vm_c" "$port_c" node-c 192.168.251.6,192.168.251.10
+configure_node "$vm_a" "$port_a" node-a 192.168.251.1,192.168.251.5 '192.168.251.1/30,52:54:00:25:01:01;192.168.251.5/30,52:54:00:25:02:01'
+configure_node "$vm_b" "$port_b" node-b 192.168.251.2,192.168.251.9 '192.168.251.2/30,52:54:00:25:01:02;192.168.251.9/30,52:54:00:25:03:01'
+configure_node "$vm_c" "$port_c" node-c 192.168.251.6,192.168.251.10 '192.168.251.6/30,52:54:00:25:02:02;192.168.251.10/30,52:54:00:25:03:02'
 
 post_plugin() {
     local root=$1 port=$2 plugin=$3 operation=$4 payload=$5 encoded
