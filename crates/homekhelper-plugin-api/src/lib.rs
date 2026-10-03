@@ -353,6 +353,19 @@ pub enum UiContribution {
         title: String,
         icon: String,
     },
+    /// A detachable tool page placed in a declarative workspace.  `workspace_id` is a stable,
+    /// portable identifier rather than a route: the shell creates the workspace the first time
+    /// any visible plugin contributes to it, then groups every matching contribution there.
+    /// This lets independent providers (for example Caddy and Traefik) share one coherent
+    /// surface without the core knowing their implementation details.
+    WorkspacePage {
+        workspace_id: String,
+        workspace_title: String,
+        workspace_icon: String,
+        route: String,
+        title: String,
+        icon: String,
+    },
     Widget {
         id: String,
         title: String,

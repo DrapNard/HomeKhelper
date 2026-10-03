@@ -779,6 +779,30 @@ impl PluginManager {
 fn validate_ui_contributions(plugin: &dyn Plugin) -> Result<()> {
     let operations = plugin.operations();
     for contribution in plugin.ui() {
+        match &contribution {
+            UiContribution::WorkspacePage {
+                workspace_id,
+                workspace_title,
+                workspace_icon,
+                route,
+                title,
+                icon,
+            } if !portable_ui_identifier(workspace_id)
+                || workspace_title.is_empty()
+                || workspace_title.len() > 96
+                || workspace_icon.is_empty()
+                || workspace_icon.len() > 64
+                || route.is_empty()
+                || route.len() > 256
+                || title.is_empty()
+                || title.len() > 128
+                || icon.is_empty()
+                || icon.len() > 64 =>
+            {
+                return Err(anyhow!("workspace page contribution is invalid"));
+            }
+            _ => {}
+        }
         let UiContribution::FileOpener {
             id,
             targets,
@@ -816,6 +840,14 @@ fn validate_ui_contributions(plugin: &dyn Plugin) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn portable_ui_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 #[derive(Clone)]
@@ -957,6 +989,35 @@ mod tests {
                 kind: homekhelper_plugin_api::OperationKind::Query,
                 capability: "archive.read".into(),
                 input_example: serde_json::json!({}),
+            }]
+        }
+    }
+
+    struct WorkspacePagePlugin {
+        workspace_id: String,
+    }
+
+    #[async_trait]
+    impl Plugin for WorkspacePagePlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "test.workspace-page".into(),
+                name: "Test workspace page".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: homekhelper_plugin_api::PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn ui(&self) -> Vec<UiContribution> {
+            vec![UiContribution::WorkspacePage {
+                workspace_id: self.workspace_id.clone(),
+                workspace_title: "Network & access".into(),
+                workspace_icon: "network".into(),
+                route: "/network/test".into(),
+                title: "Test provider".into(),
+                icon: "plug".into(),
             }]
         }
     }
@@ -1489,6 +1550,18 @@ mod tests {
             opener_operation: "not-registered".into(),
         });
         assert!(validate_ui_contributions(invalid.as_ref()).is_err());
+    }
+
+    #[test]
+    fn workspace_pages_require_a_portable_workspace_identifier() {
+        let valid = WorkspacePagePlugin {
+            workspace_id: "network-access".into(),
+        };
+        assert!(validate_ui_contributions(&valid).is_ok());
+        let invalid = WorkspacePagePlugin {
+            workspace_id: "../../host".into(),
+        };
+        assert!(validate_ui_contributions(&invalid).is_err());
     }
 
     #[test]

@@ -755,12 +755,12 @@ function commandEntries() {
     });
   }
   for (const [plugin, item] of pluginUi) {
-    if (item.type !== 'page') continue;
+    if (item.type !== 'page' && item.type !== 'workspace_page') continue;
     entries.push({
       kind: 'Plugin',
       icon: 'plug',
       label: item.title,
-      detail: plugin,
+      detail: item.workspace_title || plugin,
       open: () => selectPluginPage(plugin, item.title),
     });
   }
@@ -2542,9 +2542,11 @@ function renderPluginTools() {
   const section = document.querySelector('#plugin-tools-section');
   const root = document.querySelector('#plugin-tools');
   root.replaceChildren();
-  const pages = pluginUi.filter(([, item]) => item.type === 'page');
+  const pages = pluginUi.filter(
+    ([, item]) => item.type === 'page' || item.type === 'workspace_page',
+  );
   section.hidden = !pages.length;
-  const categoryFor = (plugin) => {
+  const legacyCategoryFor = (plugin) => {
     if (plugin.startsWith('network.')) return 'Network & VPN';
     if (plugin.startsWith('storage.') || plugin === 'files.host') return 'Storage & files';
     if (
@@ -2559,19 +2561,35 @@ function renderPluginTools() {
   };
   const groups = new Map();
   for (const page of pages) {
-    const category = categoryFor(page[0]);
-    groups.set(category, [...(groups.get(category) || []), page]);
+    const [plugin, item] = page;
+    // A plugin-owned workspace key takes precedence. The shell creates that category on the
+    // fly, so plugin installation order cannot determine the information architecture.
+    const workspace =
+      item.type === 'workspace_page'
+        ? {
+            id: item.workspace_id,
+            title: item.workspace_title,
+            icon: item.workspace_icon,
+          }
+        : {
+            id: `legacy:${legacyCategoryFor(plugin)}`,
+            title: legacyCategoryFor(plugin),
+            icon: 'plug',
+          };
+    const group = groups.get(workspace.id) || { workspace, entries: [] };
+    group.entries.push(page);
+    groups.set(workspace.id, group);
   }
   const tabs = document.createElement('div');
   tabs.className = 'plugin-tool-tabs';
   const panes = document.createElement('div');
   panes.className = 'plugin-tool-panes';
   let first = true;
-  for (const [category, entries] of groups) {
+  for (const { workspace, entries } of groups.values()) {
     const tab = document.createElement('button');
     tab.type = 'button';
     tab.className = 'plugin-tool-tab' + (first ? ' active' : '');
-    tab.textContent = category;
+    tab.append(icon(workspace.icon), document.createTextNode(workspace.title));
     const pane = document.createElement('div');
     pane.className = 'plugin-tools-grid';
     pane.hidden = !first;

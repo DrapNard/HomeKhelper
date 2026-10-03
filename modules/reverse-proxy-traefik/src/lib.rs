@@ -127,7 +127,10 @@ impl Plugin for TraefikPlugin {
         Ok(())
     }
     fn ui(&self) -> Vec<UiContribution> {
-        vec![UiContribution::Page {
+        vec![UiContribution::WorkspacePage {
+            workspace_id: "network-access".into(),
+            workspace_title: "Network & access".into(),
+            workspace_icon: "network".into(),
             route: "/network/publish/traefik".into(),
             title: "Traefik provider".into(),
             icon: "network".into(),
