@@ -51,6 +51,7 @@ run env HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e
 
 run make docker-vm-e2e
 run tools/podman_vm_e2e.sh
+run env HOMEKHELPER_BACKUP_VM_E2E=1 tools/backup_vm_e2e.sh
 run env HOMEKHELPER_SFTP_VM_E2E=1 make sftp-vm-e2e
 run tools/wireguard_tunnel_vm_e2e.sh
 run tools/openvpn_vm_e2e.sh
