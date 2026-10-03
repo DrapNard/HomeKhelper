@@ -36,9 +36,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 - **Planned:** optional Authentik compatibility test, including group mapping. Authentik is not a
   core dependency or V0 release blocker.
-- **Planned:** `identity.oidc-provider`, a modular HomeKhelper OIDC authorization-server provider
-  for local accounts, groups and explicitly registered relying parties. It must use the central
-  authorizer and SecretStore; enabling it remains opt-in and requires no external identity service.
+- **Required V0 foundation (incomplete):** `identity.oidc-provider`, the modular HomeKhelper OIDC
+  authorization-server provider for local accounts, groups and explicitly registered relying
+  parties. It must use the central authorizer and SecretStore; enabling it remains opt-in and
+  requires no external identity service.
 - **Partial:** TPM2/systemd-creds recovery/export policy and real TPM host coverage.
 - **Planned:** local-account recovery UX, passkey management UI and full elevation/2FA policy.
 - **Planned:** broader TLS proxy, rate-limit and session deployment testing.
@@ -210,12 +211,14 @@ V0 needs all of the following:
 1. Supported Linux install/upgrade/recovery tests on Btrfs, including snapshot rollback.
 2. OIDC browser coverage for Keycloak and Kanidm; passkey and local recovery remain. Authentik is
    an optional compatibility provider, not a V0 dependency.
-3. Complete helper failure/rollback/audit coverage for shares, storage and VPN.
-4. No plaintext-secret path, bounded resource behavior and enforced performance CI.
-5. Production installation, diagnostics, backup/restore runbooks and security review of every
+3. `identity.oidc-provider`: registered-client, Authorization Code + PKCE, consent, signed token,
+   revocation and relying-party isolation coverage.
+4. Complete helper failure/rollback/audit coverage for shares, storage and VPN.
+5. No plaintext-secret path, bounded resource behavior and enforced performance CI.
+6. Production installation, diagnostics, backup/restore runbooks and security review of every
    root-helper operation.
-6. End-to-end UI accessibility/mobile verification for normal users and administrators.
-7. The explicit [Linux V0 acceptance laboratory](docs/operations/linux-v0-acceptance.md),
+7. End-to-end UI accessibility/mobile verification for normal users and administrators.
+8. The explicit [Linux V0 acceptance laboratory](docs/operations/linux-v0-acceptance.md),
    including the three-node topology, on the exact candidate artifact. Optional providers must
    have their own passing row or remain excluded/experimental.
 
