@@ -44,8 +44,10 @@ separate steps make the scope observable before any guest mutation.
 | Unprivileged daemon and typed privileged helper | Debian install rejects ext4 by default; units, socket ownership, peer check and health are verified | `make install-vm-e2e` |
 | Local accounts, sessions, CSRF, ACL deny precedence and trusted request context | Browser/API policy test uses real cookies and proves spoofed source headers cannot grant access | `make policy-vm-e2e` and `make api-e2e` |
 | Users, groups, UI customization and mobile/keyboard behavior | Chromium on the disposable Debian guest | `make ui-vm-e2e` |
+| Passkeys | HTTPS WebAuthn registration and authentication through Chromium's virtual authenticator | `HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e` |
 | SecretStore fallback, permissions and rotation | Installed daemon account writes and rotates opaque secrets | `make secrets-vm-e2e` |
 | Managed files and SnapshotFS | Real Btrfs snapshot lifecycle on the explicitly named guest disk | `HOMEKHELPER_RUN_BTRFS_VM_E2E=1 make btrfs-vm-e2e` |
+| Destructive storage boundary | Exact erase confirmation and typed Btrfs formatting of a temporary guest loop device; a mismatched confirmation is refused before `mkfs` | `HOMEKHELPER_RUN_STORAGE_FORMAT_VM_E2E=1 tools/storage_format_vm_e2e.sh` |
 | Generation trust and recovery | Signed source-free archive, tamper rejection, migration, health failure and Btrfs rollback | `HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e` |
 | SMB / NFS / WebDAV | Real guest services, helper render/validate/reload/rollback paths and unsafe input rejection | `make shares-vm-e2e` and `make webdav-vm-e2e` |
 | Local backup and SFTP | Local versions, retention and non-overwriting restore; plus a real pinned OpenSSH SFTP transfer via session + CSRF | `HOMEKHELPER_BACKUP_VM_E2E=1 tools/backup_vm_e2e.sh` and `HOMEKHELPER_SFTP_VM_E2E=1 make sftp-vm-e2e` |

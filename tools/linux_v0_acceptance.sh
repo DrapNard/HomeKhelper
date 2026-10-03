@@ -42,10 +42,12 @@ run make secrets-vm-e2e
 run make shares-vm-e2e
 run make webdav-vm-e2e
 run make ui-vm-e2e
+run env HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e
 
 # Each Btrfs gate validates that this exact requested device is not root and is unmounted before
 # formatting. They run serially because a test is allowed to reformat this disposable disk.
 run env HOMEKHELPER_RUN_BTRFS_VM_E2E=1 make btrfs-vm-e2e
+run env HOMEKHELPER_RUN_STORAGE_FORMAT_VM_E2E=1 tools/storage_format_vm_e2e.sh
 run env HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E=1 tools/container_btrfs_vm_e2e.sh
 run env HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e
 
