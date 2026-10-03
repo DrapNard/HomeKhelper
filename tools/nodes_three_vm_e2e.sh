@@ -360,7 +360,61 @@ dns_pid=$!
 cleanup() { kill "$dns_pid" 2>/dev/null || true; wait "$dns_pid" 2>/dev/null || true; }
 trap cleanup EXIT
 for _ in $(seq 1 10); do
-  dig +short @192.168.251.2 -p 5353 app.mesh.test A | grep -qx 192.168.251.1 && exit 0
+  # Do not pull `dnsutils` into each disposable guest merely for `dig`.  This sends a bounded
+  # DNS A query to the explicitly private resolver and parses the answer using Python's stdlib.
+  if python3 - <<'PY'
+import socket
+import struct
+
+def encoded_name(name):
+    return b''.join(bytes([len(part)]) + part.encode('ascii') for part in name.split('.')) + b'\0'
+
+def skip_name(packet, position):
+    while True:
+        if position >= len(packet):
+            raise ValueError('truncated DNS name')
+        size = packet[position]
+        if size == 0:
+            return position + 1
+        if size & 0xc0 == 0xc0:
+            if position + 1 >= len(packet):
+                raise ValueError('truncated DNS pointer')
+            return position + 2
+        if size & 0xc0 or position + 1 + size > len(packet):
+            raise ValueError('invalid DNS label')
+        position += size + 1
+
+query_id = 0x484b
+query = struct.pack('!HHHHHH', query_id, 0x0100, 1, 0, 0, 0)
+query += encoded_name('app.mesh.test') + struct.pack('!HH', 1, 1)
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+    client.settimeout(0.5)
+    client.sendto(query, ('192.168.251.2', 5353))
+    packet, _ = client.recvfrom(2048)
+if len(packet) < 12:
+    raise SystemExit(1)
+response_id, flags, questions, answers, _, _ = struct.unpack('!HHHHHH', packet[:12])
+if response_id != query_id or flags & 0x000f or not flags & 0x8000:
+    raise SystemExit(1)
+position = 12
+for _ in range(questions):
+    position = skip_name(packet, position) + 4
+for _ in range(answers):
+    position = skip_name(packet, position)
+    if position + 10 > len(packet):
+        raise SystemExit(1)
+    record_type, record_class, _, length = struct.unpack('!HHIH', packet[position:position + 10])
+    position += 10
+    if position + length > len(packet):
+        raise SystemExit(1)
+    if record_type == 1 and record_class == 1 and length == 4 and packet[position:position + 4] == socket.inet_aton('192.168.251.1'):
+        raise SystemExit(0)
+    position += length
+raise SystemExit(1)
+PY
+  then
+    exit 0
+  fi
   sleep 1
 done
 cat /tmp/homekhelper-three-dnsmasq.log >&2
