@@ -192,6 +192,9 @@ impl ShareApplier for UnixSocketShareApplier {
                 PrivilegedResponse::PowerScheduled { .. } => {
                     bail!("privileged share helper returned an unexpected power response")
                 }
+                PrivilegedResponse::GenerationJobStarted { .. } => {
+                    bail!("privileged share helper returned an unexpected generation response")
+                }
                 PrivilegedResponse::Rejected { message } => {
                     bail!("privileged share apply rejected: {message}")
                 }

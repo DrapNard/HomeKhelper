@@ -480,6 +480,11 @@ pub enum PrivilegedRequest {
         action: PowerAction,
         confirmation: String,
     },
+    /// Start the fixed systemd generation worker for an opaque job identifier. The worker owns
+    /// all artifact paths and invokes only fixed corec subcommands.
+    RunGenerationJob {
+        job_id: Uuid,
+    },
 }
 
 /// The only response accepted by the daemon-side transport. Errors are descriptive but do not
@@ -503,6 +508,9 @@ pub enum PrivilegedResponse {
     },
     PowerScheduled {
         action: PowerAction,
+    },
+    GenerationJobStarted {
+        job_id: Uuid,
     },
     Rejected {
         message: String,
@@ -637,6 +645,9 @@ pub trait SystemActions {
     fn format_storage(&self, command: &StorageFormatCommand) -> Result<()>;
     fn power(&self, _: &PowerAction) -> Result<()> {
         bail!("host power management is unavailable")
+    }
+    fn run_generation_job(&self, _: Uuid) -> Result<()> {
+        bail!("generation deployment is unavailable")
     }
 }
 
@@ -906,6 +917,13 @@ pub fn handle_request(
                     message: bounded_response_message(error.to_string()),
                 },
             },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::RunGenerationJob { job_id } => match actions.run_generation_job(*job_id)
+        {
+            Ok(()) => PrivilegedResponse::GenerationJobStarted { job_id: *job_id },
             Err(error) => PrivilegedResponse::Rejected {
                 message: bounded_response_message(error.to_string()),
             },
@@ -2799,6 +2817,7 @@ mod tests {
         fail_first_nfs_reload: Cell<bool>,
         fail_first_caddy_reload: Cell<bool>,
         power_requests: Cell<u8>,
+        generation_jobs: Cell<u8>,
     }
 
     impl TestActions {
@@ -2812,6 +2831,7 @@ mod tests {
                 fail_first_nfs_reload: Cell::new(false),
                 fail_first_caddy_reload: Cell::new(false),
                 power_requests: Cell::new(0),
+                generation_jobs: Cell::new(0),
             }
         }
     }
@@ -2920,6 +2940,11 @@ mod tests {
             self.power_requests.set(self.power_requests.get() + 1);
             Ok(())
         }
+
+        fn run_generation_job(&self, _: Uuid) -> Result<()> {
+            self.generation_jobs.set(self.generation_jobs.get() + 1);
+            Ok(())
+        }
     }
 
     #[test]
@@ -2967,6 +2992,22 @@ mod tests {
             }
         );
         assert_eq!(actions.power_requests.get(), 1);
+    }
+
+    #[test]
+    fn generation_job_request_carries_only_an_opaque_identifier() {
+        let actions = TestActions::stable();
+        let job_id = Uuid::new_v4();
+        let response = handle_request(
+            &PrivilegedRequest::RunGenerationJob { job_id },
+            &HelperPaths::default(),
+            &actions,
+        );
+        assert_eq!(
+            response,
+            PrivilegedResponse::GenerationJobStarted { job_id }
+        );
+        assert_eq!(actions.generation_jobs.get(), 1);
     }
 
     #[test]

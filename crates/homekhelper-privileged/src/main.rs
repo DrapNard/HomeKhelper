@@ -1190,6 +1190,18 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
+    fn run_generation_job(&self, job_id: uuid::Uuid) -> Result<()> {
+        let unit = format!("homekhelper-buildd@{job_id}.service");
+        let status = system_command("/usr/bin/systemctl")
+            .args(["start", "--wait", &unit])
+            .status()
+            .context("run signed generation deployment job")?;
+        if !status.success() {
+            bail!("signed generation deployment job failed")
+        }
+        Ok(())
+    }
+
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
         let metadata = fs::symlink_metadata(path)
             .with_context(|| format!("inspect host directory {}", path.display()))?;
@@ -1948,6 +1960,7 @@ fn main() -> Result<()> {
                 PrivilegedResponse::PowerScheduled { action } => {
                     println!("{}", serde_json::to_string(&action)?);
                 }
+                PrivilegedResponse::GenerationJobStarted { job_id } => println!("{job_id}"),
                 PrivilegedResponse::Rejected { message } => bail!(message),
             }
         }
