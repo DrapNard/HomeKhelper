@@ -30,12 +30,46 @@ run() {
     "$@"
 }
 
+# The installer deliberately leaves a new appliance without an account.  All following VM
+# checks are browser/API tests, so create their dedicated administrator once after installation.
+# Keep the password out of the remote command arguments; this VM is disposable but the same
+# rule makes the acceptance harness representative of the production bootstrap flow.
+bootstrap_acceptance_administrator() {
+    local password_base64 status
+    password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')
+    status=$(ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$HOMEKHELPER_VM_ROOT/known_hosts" \
+        -i "$HOMEKHELPER_VM_ROOT/id_ed25519" -p "${HOMEKHELPER_VM_SSH_PORT:-2222}" \
+        root@127.0.0.1 "bash -s -- '$password_base64'" <<'REMOTE'
+set -euo pipefail
+password=$(printf '%s' "$1" | base64 --decode)
+payload=$(printf '%s' "$password" | python3 -c '
+import json
+import sys
+print(json.dumps({
+    "username": "integration-admin",
+    "display_name": "Linux V0 Acceptance Administrator",
+    "password": sys.stdin.read(),
+}))
+')
+curl --silent --output /dev/null --write-out '%{http_code}' \
+    --header 'content-type: application/json' --data "$payload" \
+    http://127.0.0.1:9080/api/v1/auth/bootstrap
+REMOTE
+)
+    [[ $status == 201 || $status == 409 ]] || {
+        printf 'could not bootstrap disposable VM administrator (HTTP %s)\n' "$status" >&2
+        return 1
+    }
+}
+
 # The non-mutating candidate checks are part of the record, not merely developer convenience.
 run make release-preflight
 
 # These operate only inside the explicitly supplied guest. `install` is repeated first so every
 # later assertion covers the binaries built from this candidate checkout.
 run make install-vm-e2e
+run bootstrap_acceptance_administrator
 run make policy-vm-e2e
 run make api-e2e
 run make secrets-vm-e2e
