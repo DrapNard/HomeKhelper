@@ -51,8 +51,16 @@ explicit virtual disk selection:
 ```bash
 HOMEKHELPER_RUN_GENERATION_VM_E2E=1 \
 HOMEKHELPER_BTRFS_VM_DEVICE=/dev/vdb \
-make generation-vm-e2e
+make release-upgrade-vm-e2e
 ```
+
+This gate assembles signed generations on the release-builder host, transfers only a
+gzip-compressed release archive and separately transferred SHA-256 sidecar to the VM, and rejects
+a deliberately tampered received archive before extraction. It also confirms that neither source
+nor the generation signing key reaches the host. It activates the earlier signed generation and
+verifies that a candidate generation failing its health gate restores both Btrfs state and the
+earlier generation. Keep the resulting archive digest with the release record; a production
+upgrade must use a recorded artifact, never an arbitrary checkout.
 
 ## Installation and incident diagnostics
 

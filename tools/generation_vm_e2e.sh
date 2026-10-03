@@ -16,7 +16,8 @@ readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly btrfs_device="${HOMEKHELPER_BTRFS_VM_DEVICE:?set to the dedicated disposable VM disk}"
 readonly artifact_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-generation-artifacts.XXXXXX")
-readonly artifact_name=$(basename "$artifact_root")
+readonly release_archive="${artifact_root}.tar.gz"
+readonly release_checksum="${release_archive}.sha256"
 readonly remote_root='/tmp/homekhelper-generation-e2e'
 
 [[ $btrfs_device =~ ^/dev/[A-Za-z0-9._-]+$ ]] || {
@@ -25,7 +26,7 @@ readonly remote_root='/tmp/homekhelper-generation-e2e'
 }
 
 cleanup() {
-    rm -rf -- "$artifact_root"
+    rm -rf -- "$artifact_root" "$release_archive" "$release_checksum"
     ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
         "rm -rf -- '$remote_root'" >/dev/null 2>&1 || true
@@ -37,23 +38,83 @@ cargo build --locked -p corec
 install --directory --mode 0755 "$artifact_root/target/release" "$artifact_root/web"
 install --mode 0755 target/release/homekhelperd "$artifact_root/target/release/homekhelperd"
 install --mode 0755 target/debug/corec "$artifact_root/corec"
-install --mode 0644 Cargo.toml "$artifact_root/Cargo.toml"
 cp -R web/. "$artifact_root/web/"
+
+# Build the two signed releases before transfer.  The VM must receive only immutable release
+# payloads: it neither has this source tree nor runs Cargo.  This prevents the gate from merely
+# proving that a checkout can be rebuilt on the target host.
+signing_key="$artifact_root/signing.key"
+openssl rand -out "$signing_key" 32
+mkdir "$artifact_root/generation-one" "$artifact_root/generation-two" "$artifact_root/migrations"
+cat > "$artifact_root/migrations/001-generation-one.json" <<'EOF'
+{
+  "format_version": 1,
+  "id": "e2e-generation-one-default",
+  "operations": [
+    {
+      "op": "set_if_absent",
+      "namespace": "generation-e2e",
+      "key": "first",
+      "value": "committed"
+    }
+  ]
+}
+EOF
+cat > "$artifact_root/migrations/002-generation-two.json" <<'EOF'
+{
+  "format_version": 1,
+  "id": "e2e-generation-two-temporary",
+  "operations": [
+    {
+      "op": "set_if_absent",
+      "namespace": "generation-e2e",
+      "key": "second",
+      "value": "must-rollback"
+    }
+  ]
+}
+EOF
+"$artifact_root/corec" build --output "$artifact_root/generation-one" --signing-key "$signing_key" \
+    --migration "$artifact_root/migrations/001-generation-one.json" >/dev/null
+"$artifact_root/corec" build --output "$artifact_root/generation-two" --signing-key "$signing_key" \
+    --migration "$artifact_root/migrations/002-generation-two.json" >/dev/null
+python3 - "$artifact_root/generation-one/generation.json" "$artifact_root/trusted.public" <<'PY'
+import json
+import sys
+
+manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+open(sys.argv[2], "w", encoding="ascii").write(manifest["signing_public_key"] + "\n")
+PY
+
+# The archive is the release boundary: a separately transferred digest is verified before the
+# VM extracts anything.  Excluding `signing.key` is intentional; an installed host receives only
+# public trust material and already-signed generations.
+tar --create --gzip --file "$release_archive" --directory "$artifact_root" \
+    corec generation-one generation-two trusted.public
+(
+    cd "$(dirname "$release_archive")"
+    sha256sum "$(basename "$release_archive")" > "$release_checksum"
+)
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
     "rm -rf -- '$remote_root' && install --directory --mode 0755 '$remote_root'"
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
-    -r "$artifact_root" "$ssh_target:$remote_root/$artifact_name"
+    "$release_archive" "$release_checksum" "$ssh_target:$remote_root/"
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "bash -s -- '$remote_root/$artifact_name' '$btrfs_device'" <<'REMOTE'
+    "bash -s -- '$remote_root' '$btrfs_device' '$(basename "$release_archive")' '$(basename "$release_checksum")'" <<'REMOTE'
 set -euo pipefail
 
-readonly artifacts=$1
+readonly transfer_root=$1
 readonly device=$2
+readonly archive_name=$3
+readonly checksum_name=$4
+readonly archive="$transfer_root/$archive_name"
+readonly checksum="$transfer_root/$checksum_name"
+readonly artifacts="$transfer_root/release"
 readonly mount_root=/mnt/homekhelper-generation-e2e
 readonly generation_root="$mount_root/generations"
 readonly state_subvolume="$mount_root/state"
@@ -77,6 +138,36 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+
+# Do this before touching the Btrfs test disk.  A bad release archive must be rejected without
+# creating a generation root, modifying managed state, or starting a candidate daemon.
+test -f "$archive" && test -f "$checksum"
+(
+  cd "$transfer_root"
+  sha256sum --check --status "$(basename "$checksum")"
+)
+# A release archive is rejected before extraction when its bytes no longer match the separately
+# transferred digest. Keep this check in the VM: a host-side check cannot prove the receiver
+# validates what it actually received.
+corrupt_archive="$transfer_root/corrupt-release.tar.gz"
+corrupt_checksum="$transfer_root/corrupt-release.tar.gz.sha256"
+cp -- "$archive" "$corrupt_archive"
+printf x | dd of="$corrupt_archive" bs=1 seek=32 conv=notrunc status=none
+awk '{ print $1 "  corrupt-release.tar.gz" }' "$checksum" > "$corrupt_checksum"
+if (
+  cd "$transfer_root"
+  sha256sum --check --status "$(basename "$corrupt_checksum")"
+); then
+  printf '%s\n' 'tampered release archive unexpectedly passed its digest check' >&2
+  exit 1
+fi
+rm -f -- "$corrupt_archive" "$corrupt_checksum"
+install --directory --mode 0700 "$artifacts"
+tar --extract --gzip --file "$archive" --directory "$artifacts" --no-same-owner --no-same-permissions
+test ! -e "$artifacts/Cargo.toml"
+test ! -e "$artifacts/signing.key"
+test -x "$artifacts/corec"
+printf '%s\n' 'verified and unpacked immutable release archive without source or signing key'
 
 command -v btrfs >/dev/null
 test "$(lsblk --nodeps --noheadings --output TYPE "$device" | tr -d '[:space:]')" = disk
@@ -108,53 +199,7 @@ systemctl daemon-reload
 systemctl restart homekhelperd.service
 systemctl is-active --quiet homekhelperd.service
 printf '%s\n' 'started package daemon with isolated Btrfs state'
-
-signing_key="$artifacts/signing.key"
-openssl rand -out "$signing_key" 32
-mkdir "$artifacts/generation-one" "$artifacts/generation-two"
-mkdir "$artifacts/migrations"
-cat > "$artifacts/migrations/001-generation-one.json" <<'EOF'
-{
-  "format_version": 1,
-  "id": "e2e-generation-one-default",
-  "operations": [
-    {
-      "op": "set_if_absent",
-      "namespace": "generation-e2e",
-      "key": "first",
-      "value": "committed"
-    }
-  ]
-}
-EOF
-cat > "$artifacts/migrations/002-generation-two.json" <<'EOF'
-{
-  "format_version": 1,
-  "id": "e2e-generation-two-temporary",
-  "operations": [
-    {
-      "op": "set_if_absent",
-      "namespace": "generation-e2e",
-      "key": "second",
-      "value": "must-rollback"
-    }
-  ]
-}
-EOF
-(
-  cd "$artifacts"
-  ./corec build --output generation-one --signing-key "$signing_key" \
-    --migration migrations/001-generation-one.json >/dev/null
-  ./corec build --output generation-two --signing-key "$signing_key" \
-    --migration migrations/002-generation-two.json >/dev/null
-)
 public_key="$artifacts/trusted.public"
-python3 - "$artifacts/generation-one/generation.json" "$public_key" <<'PY'
-import json
-import sys
-manifest = json.load(open(sys.argv[1], encoding='utf-8'))
-open(sys.argv[2], 'w', encoding='ascii').write(manifest['signing_public_key'] + '\n')
-PY
 first_id=$(python3 - "$artifacts/generation-one/generation.json" <<'PY'
 import json
 import sys
