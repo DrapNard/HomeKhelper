@@ -69,3 +69,20 @@ gets a Docker socket or an arbitrary-command interface. Central policy still
 controls `containers.view` and `containers.manage` per container resource.
 If Docker is uninstalled or the option is disabled, the plugin is absent from
 API discovery and the web UI.
+
+### Controlled power actions
+
+Server power actions are intentionally unavailable by default. On Linux, an administrator may
+opt in with a systemd drop-in only after the restricted helper is operational:
+
+```ini
+[Service]
+Environment=HOMEKHELPER_POWER_RUNTIME=true
+```
+
+The daemon exposes separate `power.shutdown` and `power.reboot` capabilities. The API checks
+central policy before the typed helper request, and the helper independently requires the exact
+action-specific confirmation text before invoking its fixed `systemctl poweroff --no-wall` or
+`systemctl reboot --no-wall` action. There is no arbitrary command, suspend, or shell endpoint.
+On unsupported platforms the configuration is refused rather than exposing a non-functional
+control.

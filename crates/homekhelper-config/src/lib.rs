@@ -525,6 +525,7 @@ fn linux_only_runtimes_requested(config: &Config) -> bool {
         || !config.smart_devices.is_empty()
         || config.ups_target.is_some()
         || config.wireguard_runtime
+        || config.power_runtime
         || config.kvm_runtime
         || config.storage_format_runtime
         || config.caddy_runtime
@@ -801,6 +802,9 @@ mod tests {
         assert!(linux_only_runtimes_requested(&config));
         config.smart_devices.clear();
         config.kvm_runtime = true;
+        assert!(linux_only_runtimes_requested(&config));
+        config.kvm_runtime = false;
+        config.power_runtime = true;
         assert!(linux_only_runtimes_requested(&config));
     }
 
