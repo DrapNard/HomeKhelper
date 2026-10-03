@@ -224,13 +224,13 @@ assert_visible_apps() {
     local response
     response=$(curl -fsS -b "$user_jar" -H "x-csrf-token: $user_csrf" -H content-type:application/json \
         --data '{}' http://127.0.0.1:9080/api/v1/plugins/apps.core/operations/list)
-    printf %s "$response" | python3 - "$expected" <<'PY'
+    printf %s "$response" | python3 -c '
 import json,sys
-actual=[app['id'] for app in json.load(sys.stdin)]
-expected=sys.argv[1].split(',') if sys.argv[1] else []
+actual=[app["id"] for app in json.load(sys.stdin)]
+expected=sys.argv[1].split(",") if sys.argv[1] else []
 if actual != expected:
-    raise SystemExit(f'visible application set was {actual}, expected {expected}')
-PY
+    raise SystemExit(f"visible application set was {actual}, expected {expected}")
+' "$expected"
 }
 case "$FIXTURE" in
   mesh-primary)
