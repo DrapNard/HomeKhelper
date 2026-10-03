@@ -68,8 +68,31 @@ Authentik is a recommended optional integration, not part of the
 mandatory core.
 
 A future HomeKhelper application/plugin may automate deployment and
-configuration of Authentik for users who want a local full-featured
-identity provider.
+configuration of Authentik for users who want a local full-featured identity provider.
+
+## HomeKhelper as an OIDC provider
+
+`identity.oidc-provider` is distinct from the optional external-provider login above. It is an
+opt-in modular authorization server for services that should trust HomeKhelper local accounts and
+the central policy engine. Enable its foundation with an HTTPS issuer:
+
+```text
+HOMEKHELPER_OIDC_PROVIDER_ISSUER=https://home.example
+```
+
+The provider exposes discovery at `/.well-known/openid-configuration`, a public Ed25519 JWKS,
+and only Authorization Code with PKCE S256. The token endpoint accepts the standard
+`application/x-www-form-urlencoded` OAuth request body. Its signing key is generated lazily into
+`SecretStore`; it is never stored in SQLite or an environment variable. Clients are registered
+through the administrator-only `/api/v1/oidc/provider/clients` API. Users grant or revoke a
+client's scopes through CSRF-protected consent endpoints, and both consent and authorization are
+checked against the central ACL resources `oidc:client:<id>` (`oidc.consent.grant`,
+`oidc.consent.revoke`, and `oidc.authorize`).
+
+V0 supports only `openid` and `profile`, public clients, ten-minute non-refreshable tokens, and
+one-time two-minute authorization codes. Deleting a client atomically deletes pending codes and
+consent. This is a deliberately narrow foundation: client credentials, dynamic registration,
+refresh tokens, token introspection, federation and a full consent UI are not claimed yet.
 
 ## Bootstrap
 

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use axum::{
-    Json, Router,
+    Form, Json, Router,
     extract::{
         ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
@@ -13,6 +13,10 @@ use axum::{
 use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
 use homekhelper_oidc::{OidcHttpClient, OidcProviderConfig, OidcService};
+use homekhelper_oidc_provider::{
+    AuthorizationRequest as ProviderAuthorizationRequest, OidcProviderService, RegisterClient,
+    TokenRequest as ProviderTokenRequest,
+};
 use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, OperationKind};
 use homekhelper_webauthn::PasskeyService;
 use serde::{Deserialize, Serialize};
@@ -51,6 +55,7 @@ pub struct ApiState {
     trusted_proxy_ips: Arc<Vec<IpAddr>>,
     login_throttle: Arc<LoginThrottle>,
     oidc: Option<Arc<OidcApiConfiguration>>,
+    oidc_provider: Option<Arc<OidcProviderApiConfiguration>>,
     passkeys: Option<Arc<PasskeyApiConfiguration>>,
     external_plugins: Option<Arc<dyn ExternalPluginController>>,
 }
@@ -60,6 +65,14 @@ pub struct OidcApiConfiguration {
     pub service: Arc<OidcService>,
     pub provider: OidcProviderConfig,
     pub http: Arc<dyn OidcHttpClient>,
+}
+
+/// Configuration for HomeKhelper acting as an OIDC authorization server. This stays distinct
+/// from `OidcApiConfiguration`, which is HomeKhelper acting as a relying party to an optional
+/// external provider such as Authentik.
+#[derive(Clone)]
+pub struct OidcProviderApiConfiguration {
+    pub service: Arc<OidcProviderService>,
 }
 
 #[derive(Clone)]
@@ -76,6 +89,7 @@ impl ApiState {
             trusted_proxy_ips: Arc::new(Vec::new()),
             login_throttle: Arc::new(LoginThrottle::default()),
             oidc: None,
+            oidc_provider: None,
             passkeys: None,
             external_plugins: None,
         }
@@ -88,6 +102,11 @@ impl ApiState {
 
     pub fn with_oidc(mut self, oidc: OidcApiConfiguration) -> Self {
         self.oidc = Some(Arc::new(oidc));
+        self
+    }
+
+    pub fn with_oidc_provider(mut self, provider: OidcProviderApiConfiguration) -> Self {
+        self.oidc_provider = Some(Arc::new(provider));
         self
     }
 
@@ -1403,6 +1422,210 @@ async fn oidc_providers(State(state): State<ApiState>) -> Response {
     Json(providers).into_response()
 }
 
+/// Public discovery is intentionally available only when the local authorization-server module
+/// was explicitly configured. It exposes metadata, never clients, users or policy state.
+async fn oidc_provider_discovery(State(state): State<ApiState>) -> Response {
+    match &state.oidc_provider {
+        Some(provider) => Json(provider.service.discovery()).into_response(),
+        None => ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response(),
+    }
+}
+
+async fn oidc_provider_jwks(State(state): State<ApiState>) -> Response {
+    let Some(provider) = &state.oidc_provider else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response();
+    };
+    match provider.service.jwks().await {
+        Ok(jwks) => Json(jwks).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "OIDC provider signing material is unavailable",
+        )
+        .into_response(),
+    }
+}
+
+async fn oidc_provider_clients(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(error) = authorize(&state, &headers, "oidc:provider", "oidc.client.manage").await {
+        return error.into_response();
+    }
+    let Some(provider) = &state.oidc_provider else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response();
+    };
+    match provider.service.list_clients() {
+        Ok(clients) => Json(clients).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read OIDC clients",
+        )
+        .into_response(),
+    }
+}
+
+async fn register_oidc_provider_client(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(input): Json<RegisterClient>,
+) -> Response {
+    if let Err(error) =
+        authorize_mutating(&state, &headers, "oidc:provider", "oidc.client.manage").await
+    {
+        return error.into_response();
+    }
+    let Some(provider) = &state.oidc_provider else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response();
+    };
+    match provider.service.register_client(input) {
+        Ok(client) => Json(client).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::BAD_REQUEST, "OIDC client was rejected")
+            .into_response(),
+    }
+}
+
+async fn delete_oidc_provider_client(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+) -> Response {
+    if let Err(error) =
+        authorize_mutating(&state, &headers, "oidc:provider", "oidc.client.manage").await
+    {
+        return error.into_response();
+    }
+    let Some(provider) = &state.oidc_provider else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response();
+    };
+    match provider.service.remove_client(&client_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC client was not found")
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OidcProviderConsentRequest {
+    client_id: String,
+    scope: String,
+}
+
+/// Consent is an authenticated, CSRF-protected local action. Its independent ACL resource makes
+/// it possible to prohibit a user from delegating HomeKhelper access to a particular client.
+async fn grant_oidc_provider_consent(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(input): Json<OidcProviderConsentRequest>,
+) -> Response {
+    let resource = format!("oidc:client:{}", input.client_id);
+    let subject = match authorize_mutating(&state, &headers, &resource, "oidc.consent.grant").await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let Some(provider) = &state.oidc_provider else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response();
+    };
+    let scopes = input
+        .scope
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
+    match provider
+        .service
+        .grant_consent(&subject, &input.client_id, scopes)
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::BAD_REQUEST, "OIDC consent was rejected")
+            .into_response(),
+    }
+}
+
+async fn revoke_oidc_provider_consent(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+) -> Response {
+    let resource = format!("oidc:client:{client_id}");
+    let subject = match authorize_mutating(&state, &headers, &resource, "oidc.consent.revoke").await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let Some(provider) = &state.oidc_provider else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response();
+    };
+    match provider.service.revoke_consent(&subject, &client_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::BAD_REQUEST, "OIDC consent was rejected")
+            .into_response(),
+    }
+}
+
+/// OAuth redirects are GET by design. Issuing a code still passes through the central policy
+/// engine; consent itself is obtained separately with a CSRF-protected local POST above.
+async fn oidc_provider_authorize(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(request): Query<ProviderAuthorizationRequest>,
+) -> Response {
+    let resource = format!("oidc:client:{}", request.client_id);
+    let subject = match authorize(&state, &headers, &resource, "oidc.authorize").await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let Some(provider) = &state.oidc_provider else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response();
+    };
+    match provider.service.authorize(&subject, request) {
+        Ok(grant) => match oidc_grant_redirect(grant) {
+            Ok(location) => Redirect::temporary(&location).into_response(),
+            Err(_) => ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "OIDC redirect construction failed",
+            )
+            .into_response(),
+        },
+        Err(_) => ApiErrorResponse::new(StatusCode::FORBIDDEN, "OIDC authorization was rejected")
+            .into_response(),
+    }
+}
+
+async fn oidc_provider_token(
+    State(state): State<ApiState>,
+    Form(request): Form<ProviderTokenRequest>,
+) -> Response {
+    let Some(provider) = &state.oidc_provider else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response();
+    };
+    match provider.service.exchange(request).await {
+        Ok(tokens) => Json(tokens).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "OIDC token exchange failed")
+            .into_response(),
+    }
+}
+
+fn oidc_grant_redirect(
+    grant: homekhelper_oidc_provider::AuthorizationGrant,
+) -> anyhow::Result<String> {
+    let mut redirect = url::Url::parse(&grant.redirect_uri)?;
+    {
+        let mut pairs = redirect.query_pairs_mut();
+        pairs.append_pair("code", &grant.code);
+        if let Some(state) = grant.state.as_deref() {
+            pairs.append_pair("state", state);
+        }
+    }
+    Ok(redirect.into())
+}
+
 /// Complete the provider redirect only through a signed ID token and the single-use state stored
 /// by `oidc_start`. The resulting local browser session is the same opaque HttpOnly cookie used
 /// for password login.
@@ -2558,6 +2781,31 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/auth/oidc/{provider_id}/callback",
             get(oidc_callback),
+        )
+        // The authorization-server endpoints are deliberately outside `/api/v1/auth/oidc`:
+        // that namespace is HomeKhelper as an OIDC relying party.
+        .route(
+            "/.well-known/openid-configuration",
+            get(oidc_provider_discovery),
+        )
+        .route("/.well-known/jwks.json", get(oidc_provider_jwks))
+        .route("/oidc/authorize", get(oidc_provider_authorize))
+        .route("/oidc/token", post(oidc_provider_token))
+        .route(
+            "/api/v1/oidc/provider/clients",
+            get(oidc_provider_clients).post(register_oidc_provider_client),
+        )
+        .route(
+            "/api/v1/oidc/provider/clients/{client_id}",
+            delete(delete_oidc_provider_client),
+        )
+        .route(
+            "/api/v1/oidc/provider/consents",
+            post(grant_oidc_provider_consent),
+        )
+        .route(
+            "/api/v1/oidc/provider/consents/{client_id}",
+            delete(revoke_oidc_provider_consent),
         )
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/tokens", post(create_api_token))

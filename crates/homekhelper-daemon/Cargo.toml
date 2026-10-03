@@ -21,6 +21,7 @@ homekhelper-api = { path = "../homekhelper-api" }
 homekhelper-config = { path = "../homekhelper-config" }
 homekhelper-core = { path = "../homekhelper-core" }
 homekhelper-oidc = { path = "../homekhelper-oidc" }
+homekhelper-oidc-provider = { path = "../homekhelper-oidc-provider" }
 homekhelper-secrets = { path = "../homekhelper-secrets" }
 homekhelper-webauthn = { path = "../homekhelper-webauthn" }
 homekhelper-state = { path = "../homekhelper-state" }

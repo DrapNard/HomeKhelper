@@ -78,6 +78,10 @@ pub struct Config {
     /// Optional generic OIDC relying-party configuration. The client secret itself is referenced
     /// by key and belongs in SecretStore, never in this environment configuration or SQLite.
     pub oidc: Option<OidcSettings>,
+    /// Optional HomeKhelper authorization-server configuration.  This is intentionally distinct
+    /// from `oidc`: it turns HomeKhelper into an OIDC provider rather than making it a relying
+    /// party of a third-party identity provider.
+    pub oidc_provider: Option<OidcProviderSettings>,
     /// Optional WebAuthn relying-party configuration. Passkeys are unavailable unless all three
     /// values are configured, keeping the dependency and ceremony state dormant by default.
     pub webauthn: Option<WebauthnSettings>,
@@ -93,6 +97,12 @@ pub struct OidcSettings {
     /// Optional PEM-encoded private certificate authority used solely for the OIDC provider.
     /// This permits securely connecting to an internal IdP without disabling HTTPS validation.
     pub ca_certificate: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OidcProviderSettings {
+    /// Public HTTPS issuer advertised in discovery and embedded in signed ID tokens.
+    pub issuer: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -135,6 +145,7 @@ impl Default for Config {
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
+            oidc_provider: None,
             webauthn: None,
         }
     }
@@ -254,6 +265,7 @@ impl Config {
             config.tailnet_status_command = Some(path);
         }
         config.oidc = oidc_from_environment()?;
+        config.oidc_provider = oidc_provider_from_environment()?;
         config.webauthn = webauthn_from_environment()?;
         validate_security(&config)?;
         Ok(config)
@@ -380,6 +392,16 @@ fn oidc_from_environment() -> Result<Option<OidcSettings>> {
     }))
 }
 
+fn oidc_provider_from_environment() -> Result<Option<OidcProviderSettings>> {
+    let Ok(issuer) = std::env::var("HOMEKHELPER_OIDC_PROVIDER_ISSUER") else {
+        return Ok(None);
+    };
+    if issuer.trim().is_empty() {
+        bail!("HOMEKHELPER_OIDC_PROVIDER_ISSUER cannot be empty")
+    }
+    Ok(Some(OidcProviderSettings { issuer }))
+}
+
 fn validate_security(config: &Config) -> Result<()> {
     if config.dev_bootstrap_auth && !config.listen.ip().is_loopback() {
         bail!(
@@ -447,6 +469,20 @@ fn validate_security(config: &Config) -> Result<()> {
         && !certificate.is_absolute()
     {
         bail!("HOMEKHELPER_OIDC_CA_CERTIFICATE must be an absolute path")
+    }
+    if let Some(provider) = &config.oidc_provider {
+        let issuer = url::Url::parse(&provider.issuer)
+            .context("HOMEKHELPER_OIDC_PROVIDER_ISSUER must be a valid URL")?;
+        if issuer.scheme() != "https"
+            || issuer.host_str().is_none()
+            || issuer.path() != "/"
+            || issuer.query().is_some()
+            || issuer.fragment().is_some()
+        {
+            bail!(
+                "HOMEKHELPER_OIDC_PROVIDER_ISSUER must be an HTTPS origin without a path, query, or fragment"
+            )
+        }
     }
     if let Some(certificate) = &config.nodes_transport_ca_certificate
         && !certificate.is_absolute()
@@ -549,6 +585,7 @@ mod tests {
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
+            oidc_provider: None,
             webauthn: None,
         };
         assert!(validate_security(&exposed).is_err());
@@ -592,6 +629,7 @@ mod tests {
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
+            oidc_provider: None,
             webauthn: None,
         };
         assert!(validate_security(&config).is_err());
@@ -828,6 +866,21 @@ mod tests {
         assert!(validate_security(&config).is_err());
         config.oidc.as_mut().unwrap().ca_certificate =
             Some(PathBuf::from("/etc/homekhelper/oidc-ca.pem"));
+        assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn oidc_provider_requires_a_clean_https_issuer() {
+        let mut config = Config {
+            oidc_provider: Some(OidcProviderSettings {
+                issuer: "http://home.example".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.oidc_provider.as_mut().unwrap().issuer = "https://home.example/path".into();
+        assert!(validate_security(&config).is_err());
+        config.oidc_provider.as_mut().unwrap().issuer = "https://home.example".into();
         assert!(validate_security(&config).is_ok());
     }
 

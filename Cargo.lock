@@ -882,6 +882,7 @@ dependencies = [
  "homekhelper-core",
  "homekhelper-events",
  "homekhelper-oidc",
+ "homekhelper-oidc-provider",
  "homekhelper-plugin-api",
  "homekhelper-secrets",
  "homekhelper-state",
@@ -1548,6 +1549,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "homekhelper-oidc-provider"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "homekhelper-auth",
+ "homekhelper-secrets",
+ "homekhelper-state",
+ "jsonwebtoken",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "homekhelper-platform"
 version = "0.0.1"
 dependencies = [
@@ -1728,6 +1751,7 @@ dependencies = [
  "homekhelper-module-wireguard",
  "homekhelper-module-zfs",
  "homekhelper-oidc",
+ "homekhelper-oidc-provider",
  "homekhelper-plugin-api",
  "homekhelper-plugin-runtime",
  "homekhelper-secrets",

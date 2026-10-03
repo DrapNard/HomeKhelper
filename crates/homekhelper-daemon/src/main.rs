@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use homekhelper_api::{
     ApiState, ExternalPluginController, ExternalPluginStatus, OidcApiConfiguration,
-    PasskeyApiConfiguration, router,
+    OidcProviderApiConfiguration, PasskeyApiConfiguration, router,
 };
 use homekhelper_config::Config;
 use homekhelper_core::Core;
@@ -69,6 +69,7 @@ use homekhelper_module_wireguard::{UnixSocketWireGuardApplier, WireGuardPlugin};
 #[cfg(target_os = "linux")]
 use homekhelper_module_zfs::ZfsPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
+use homekhelper_oidc_provider::OidcProviderService;
 use homekhelper_plugin_api::{Plugin, validate_plugin_package_version};
 use homekhelper_plugin_runtime::{NativePluginLoader, TrustedDigestVerifier};
 use homekhelper_secrets::{SecretStore, platform_default};
@@ -947,6 +948,24 @@ async fn main() -> Result<()> {
             service,
             provider,
             http,
+        });
+    }
+    // HomeKhelper as an OIDC provider is opt-in and separate from the optional external OIDC
+    // relying-party configuration above. The issuer is non-secret, while the Ed25519 signing
+    // key is generated lazily into SecretStore by the provider service.
+    if let Some(oidc_provider) = config.oidc_provider {
+        let secrets_root = config
+            .state_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("secrets");
+        let secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
+        api_state = api_state.with_oidc_provider(OidcProviderApiConfiguration {
+            service: Arc::new(OidcProviderService::new(
+                &oidc_provider.issuer,
+                state_store.clone(),
+                secrets,
+            )?),
         });
     }
     if let Some(webauthn) = config.webauthn {

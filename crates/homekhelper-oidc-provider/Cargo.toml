@@ -1,0 +1,26 @@
+[package]
+name = "homekhelper-oidc-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+jsonwebtoken.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url.workspace = true
+uuid.workspace = true
+homekhelper-auth = { path = "../homekhelper-auth" }
+homekhelper-secrets = { path = "../homekhelper-secrets" }
+homekhelper-state = { path = "../homekhelper-state" }
+
+[dev-dependencies]
+tokio.workspace = true

@@ -36,7 +36,7 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 - **Planned:** optional Authentik compatibility test, including group mapping. Authentik is not a
   core dependency or V0 release blocker.
-- **Required V0 foundation (incomplete):** `identity.oidc-provider`, the modular HomeKhelper OIDC
+- **Required V0 foundation (partially implemented):** `identity.oidc-provider`, the modular HomeKhelper OIDC
   authorization-server provider for local accounts, groups and explicitly registered relying
   parties. It must use the central authorizer and SecretStore; enabling it remains opt-in and
   requires no external identity service.
