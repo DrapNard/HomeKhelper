@@ -5,7 +5,6 @@ set -euo pipefail
 
 : "${HOMEKHELPER_RUN_BUILDD_VM_E2E:?set to 1 to run the disposable buildd VM test}"
 [[ $HOMEKHELPER_RUN_BUILDD_VM_E2E == 1 ]] || { printf '%s\n' 'HOMEKHELPER_RUN_BUILDD_VM_E2E must be 1' >&2; exit 2; }
-: "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
 
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
 readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
@@ -45,24 +44,52 @@ scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
     -r "$artifact_root/generation" "$artifact_root/trusted.public" "$ssh_target:$remote_root/"
 
-readonly password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "bash -s -- '$remote_root' '$password_base64'" <<'REMOTE'
+    "bash -s -- '$remote_root'" <<'REMOTE'
 set -euo pipefail
 readonly root=$1
-readonly password_base64=$2
 readonly generation_root='/var/lib/homekhelper-generations'
 readonly cookie_jar=$(mktemp)
+readonly state_root='/var/lib/homekhelper/buildd-e2e'
+readonly daemon_override='/etc/systemd/system/homekhelperd.service.d/buildd-e2e.conf'
+readonly worker_override='/etc/systemd/system/homekhelper-buildd@.service.d/buildd-e2e.conf'
 csrf=''
-cleanup() { rm -f -- "$cookie_jar"; }
+override_installed=false
+cleanup() {
+  rm -f -- "$cookie_jar"
+  if [ "$override_installed" = true ]; then
+    rm -f -- "$daemon_override" "$worker_override"
+    systemctl daemon-reload
+    systemctl restart homekhelperd.service >/dev/null 2>&1 || true
+  fi
+}
 trap cleanup EXIT
+
+# Isolate API authentication/job intake from any previous VM scenario. The worker drop-in keeps
+# its fixed service aligned with that temporary daemon state root.
+install --directory --owner homekhelper --group homekhelper --mode 0700 "$state_root"
+install --directory --mode 0755 /etc/systemd/system/homekhelperd.service.d /etc/systemd/system/homekhelper-buildd@.service.d
+cat > "$daemon_override" <<EOF
+[Service]
+Environment=HOMEKHELPER_STATE_PATH=$state_root/homekhelper.db HOMEKHELPER_DEV_BOOTSTRAP_AUTH=true
+EOF
+cat > "$worker_override" <<EOF
+[Service]
+ExecStart=
+ExecStart=/usr/bin/homekhelper-buildd %i --inbox $state_root/build-inbox
+ReadWritePaths=$state_root
+EOF
+override_installed=true
+systemctl daemon-reload
+systemctl restart homekhelperd.service
+curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
 
 # Trust material is root-owned and installed before the daemon uploads the untrusted artifact.
 install --owner root --group root --mode 0644 "$root/trusted.public" "$generation_root/trusted-generation-public-key"
-password=$(printf '%s' "$password_base64" | base64 --decode)
-payload=$(printf '%s' "$password" | python3 -c 'import json,sys; print(json.dumps({"username":"integration-admin","password":sys.stdin.read()}))')
-login=$(curl --fail --silent --cookie-jar "$cookie_jar" --header 'content-type: application/json' --data "$payload" http://127.0.0.1:9080/api/v1/auth/login)
+password=$(openssl rand -hex 24)
+payload=$(printf '%s' "$password" | python3 -c 'import json,sys; print(json.dumps({"username":"buildd-e2e-admin","display_name":"Buildd E2E Admin","password":sys.stdin.read()}))')
+login=$(curl --fail --silent --cookie-jar "$cookie_jar" --header 'content-type: application/json' --data "$payload" http://127.0.0.1:9080/api/v1/auth/bootstrap)
 csrf=$(printf '%s' "$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "$csrf"
 job=$(curl --fail --silent --cookie "$cookie_jar" --header "x-csrf-token: $csrf" --header 'content-type: application/json' --data '{"activate":false}' http://127.0.0.1:9080/api/v1/generations/jobs)
