@@ -177,6 +177,7 @@ root_disk=$(lsblk --noheadings --output PKNAME "$root_source" | tr -d '[:space:]
 test "$(basename "$device")" != "$root_disk"
 
 install --directory --mode 0755 "$mount_root"
+chmod 0755 "$mount_root"
 mount "$device" "$mount_root"
 mounted=true
 btrfs subvolume create "$state_subvolume" >/dev/null
