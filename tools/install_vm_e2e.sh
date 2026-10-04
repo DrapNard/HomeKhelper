@@ -23,7 +23,7 @@ trap cleanup EXIT
 
 cargo build --workspace --locked
 for binary in homekhelperd homekhelper-privileged homekhelper-webdav \
-    homekhelper-generation-resolver homectl corec; do
+    homekhelper-generation-resolver homekhelper-buildd homectl corec; do
     install --mode 0755 "target/debug/$binary" "$artifact_root/$binary"
 done
 
