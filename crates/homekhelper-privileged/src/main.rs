@@ -1,3 +1,8 @@
+//! Platform-specific action backends intentionally share this binary's typed socket transport.
+//! Linux-only implementation helpers remain compiled for the Linux backend; macOS selects its
+//! own narrow backend below.
+#![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
@@ -8,7 +13,7 @@ use homekhelper_privileged::{
     WireGuardInterfaceApply, handle_request, plan, request_from_reader,
 };
 use serde::Deserialize;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,6 +37,12 @@ const WIREGUARD_OWNERSHIP_FILE: &str = "/var/lib/homekhelper/privileged-wireguar
 /// absent so upgrades retain the original managed-volume boundary.
 const CONTAINER_VOLUME_ROOTS_FILE: &str = "/etc/homekhelper/container-volume-roots.json";
 const DEFAULT_CONTAINER_VOLUME_ROOT: &str = "/var/lib/homekhelper/privileged-containers";
+
+/// macOS build deployments always use this root-owned worker.  The daemon can submit only an
+/// opaque UUID over the local authenticated socket; it never controls a program, a path, or
+/// worker flags.
+#[cfg(target_os = "macos")]
+const MACOS_BUILDD_PATH: &str = "/usr/local/libexec/homekhelper-buildd";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1267,6 +1278,148 @@ impl SystemActions for LinuxActions {
     }
 }
 
+/// Narrow macOS privileged backend.  It deliberately implements only operations with a reviewed
+/// macOS equivalent.  In particular, generation jobs are executed by the fixed root-owned
+/// build worker, which in turn activates a generation through `corec activate-launchd` when the
+/// submitted job requests activation.  There is no generic command execution surface.
+#[cfg(target_os = "macos")]
+struct MacosActions;
+
+#[cfg(target_os = "macos")]
+fn macos_system_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "C");
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn validate_macos_buildd() -> Result<()> {
+    let path = Path::new(MACOS_BUILDD_PATH);
+    let metadata = fs::metadata(path).context("inspect fixed macOS generation worker")?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        bail!("fixed macOS generation worker is not a root-owned non-writable executable")
+    }
+    if metadata.mode() & 0o111 == 0 {
+        bail!("fixed macOS generation worker is not executable")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+impl SystemActions for MacosActions {
+    fn validate_samba(&self, _: &Path) -> Result<()> {
+        bail!("Samba configuration is unavailable through the macOS helper")
+    }
+
+    fn reload_samba(&self) -> Result<()> {
+        bail!("Samba configuration is unavailable through the macOS helper")
+    }
+
+    fn reload_nfs(&self) -> Result<()> {
+        bail!("NFS configuration is unavailable through the macOS helper")
+    }
+
+    fn manage_webdav(&self, _: &Path) -> Result<()> {
+        bail!("WebDAV service management is unavailable through the macOS helper")
+    }
+
+    fn validate_caddy(&self, _: &Path) -> Result<()> {
+        bail!("Caddy configuration is unavailable through the macOS helper")
+    }
+
+    fn reload_caddy(&self) -> Result<()> {
+        bail!("Caddy configuration is unavailable through the macOS helper")
+    }
+
+    fn validate_dnsmasq(&self, _: &Path) -> Result<()> {
+        bail!("dnsmasq configuration is unavailable through the macOS helper")
+    }
+
+    fn reload_dnsmasq(&self) -> Result<()> {
+        bail!("dnsmasq configuration is unavailable through the macOS helper")
+    }
+
+    fn validate_unbound(&self, _: &Path) -> Result<()> {
+        bail!("Unbound configuration is unavailable through the macOS helper")
+    }
+
+    fn reload_unbound(&self) -> Result<()> {
+        bail!("Unbound configuration is unavailable through the macOS helper")
+    }
+
+    fn apply_wireguard(&self, _: &[WireGuardInterfaceApply]) -> Result<()> {
+        bail!("WireGuard configuration is unavailable through the macOS helper")
+    }
+
+    fn remove_wireguard(&self, _: &[String]) -> Result<()> {
+        bail!("WireGuard configuration is unavailable through the macOS helper")
+    }
+
+    fn apply_openvpn(&self, _: &[OpenVpnServerApply], _: &Path) -> Result<()> {
+        bail!("OpenVPN configuration is unavailable through the macOS helper")
+    }
+
+    fn remove_openvpn(&self, _: &[String], _: &Path) -> Result<()> {
+        bail!("OpenVPN configuration is unavailable through the macOS helper")
+    }
+
+    fn apply_openvpn_clients(&self, _: &[OpenVpnClientApply], _: &Path) -> Result<()> {
+        bail!("OpenVPN configuration is unavailable through the macOS helper")
+    }
+
+    fn remove_openvpn_clients(&self, _: &[String], _: &Path) -> Result<()> {
+        bail!("OpenVPN configuration is unavailable through the macOS helper")
+    }
+
+    fn manage_container(&self, _: ContainerCommand<'_>) -> Result<String> {
+        bail!("container management is unavailable through the macOS helper")
+    }
+
+    fn list_host_directory(&self, _: &Path) -> Result<Vec<HostFilesystemEntry>> {
+        bail!("host filesystem browsing is unavailable through the macOS helper")
+    }
+
+    fn write_host_text_file(&self, _: &Path, _: &str) -> Result<usize> {
+        bail!("host filesystem writing is unavailable through the macOS helper")
+    }
+
+    fn format_storage(&self, _: &StorageFormatCommand) -> Result<()> {
+        bail!("storage formatting is unavailable through the macOS helper")
+    }
+
+    fn power(&self, action: &PowerAction) -> Result<()> {
+        let arguments = match action {
+            PowerAction::Poweroff => ["-h", "now"],
+            PowerAction::Reboot => ["-r", "now"],
+        };
+        let status = macos_system_command("/sbin/shutdown")
+            .args(arguments)
+            .status()
+            .context("request macOS host power transition")?;
+        if !status.success() {
+            bail!("macOS host power transition request failed")
+        }
+        Ok(())
+    }
+
+    fn run_generation_job(&self, job_id: uuid::Uuid) -> Result<()> {
+        validate_macos_buildd()?;
+        let status = macos_system_command(MACOS_BUILDD_PATH)
+            .arg(job_id.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("run fixed macOS signed generation deployment job")?;
+        if !status.success() {
+            bail!("macOS signed generation deployment job failed")
+        }
+        Ok(())
+    }
+}
+
 /// `lsblk` is used only as a preflight check, never as a source of an argument. We fail closed
 /// if it cannot prove that neither the selected device nor one of its children is mounted.
 fn ensure_storage_device_is_unmounted(device: &Path) -> Result<()> {
@@ -1837,7 +1990,7 @@ fn bind_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn uid_for_user(name: &str) -> Result<libc::uid_t> {
     if name.is_empty() || name.len() > 256 || name.as_bytes().contains(&0) {
         bail!("allowed daemon account name is invalid")
@@ -1879,6 +2032,22 @@ fn peer_uid(stream: &UnixStream) -> Result<libc::uid_t> {
     Ok(credentials.uid)
 }
 
+#[cfg(target_os = "macos")]
+fn peer_uid(stream: &UnixStream) -> Result<libc::uid_t> {
+    let mut uid = 0;
+    let mut gid = 0;
+    // Safety: `stream` owns a valid Unix socket descriptor and both output pointers are valid
+    // for the duration of `getpeereid`. macOS fills the effective credentials atomically.
+    let status = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if status != 0 {
+        bail!(
+            "could not read Unix socket peer credentials: {}",
+            std::io::Error::last_os_error()
+        )
+    }
+    Ok(uid)
+}
+
 fn authorize_peer_uid(peer_uid: libc::uid_t, allowed_uid: libc::uid_t) -> Result<()> {
     if peer_uid != allowed_uid {
         bail!("privileged helper caller is not the daemon account")
@@ -1886,14 +2055,29 @@ fn authorize_peer_uid(peer_uid: libc::uid_t, allowed_uid: libc::uid_t) -> Result
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn uid_for_user(_: &str) -> Result<u32> {
-    bail!("peer credential checks require Linux")
+    bail!("peer credential checks require a supported Unix platform")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn peer_uid(_: &UnixStream) -> Result<u32> {
-    bail!("peer credential checks require Linux")
+    bail!("peer credential checks require a supported Unix platform")
+}
+
+#[cfg(target_os = "linux")]
+fn platform_actions() -> Box<dyn SystemActions> {
+    Box::new(LinuxActions)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_actions() -> Box<dyn SystemActions> {
+    Box::new(MacosActions)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn platform_actions() -> Box<dyn SystemActions> {
+    Box::new(UnsupportedActions)
 }
 
 fn serve_connection(
@@ -1928,19 +2112,17 @@ fn serve(socket: &Path, allowed_user: &str) -> Result<()> {
     let allowed_uid = uid_for_user(allowed_user)?;
     let listener = bind_socket(socket)?;
     let paths = HelperPaths::default();
-    let actions = LinuxActions;
+    let actions = platform_actions();
     loop {
         let (mut stream, _) = listener
             .accept()
             .context("accept privileged socket request")?;
-        serve_connection(&mut stream, allowed_uid, &paths, &actions);
+        serve_connection(&mut stream, allowed_uid, &paths, actions.as_ref());
     }
 }
 
 fn main() -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        bail!("the share privileged helper is currently supported only on Linux")
-    }
+    let actions = platform_actions();
     let command = Cli::parse().command;
     match command {
         CommandName::Plan => {
@@ -1952,7 +2134,7 @@ fn main() -> Result<()> {
         }
         CommandName::Apply => {
             let request = request_from_reader(&mut std::io::stdin())?;
-            match handle_request(&request, &HelperPaths::default(), &LinuxActions) {
+            match handle_request(&request, &HelperPaths::default(), actions.as_ref()) {
                 PrivilegedResponse::Applied => {}
                 PrivilegedResponse::Containers { output } => println!("{output}"),
                 PrivilegedResponse::HostFilesystemEntries { entries } => {
