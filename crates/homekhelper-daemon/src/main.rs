@@ -14,6 +14,7 @@ use homekhelper_module_archive::ArchivePlugin;
 use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_backup::BackupPlugin;
 use homekhelper_module_backup_sftp::{BackupSftpPlugin, OpenSshSftpAdapter};
+#[cfg(target_os = "linux")]
 use homekhelper_module_backup_smb::BackupSmbPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_devices::DevicesPlugin;
@@ -45,9 +46,11 @@ use homekhelper_module_podman::PodmanPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_raid::RaidPlugin;
 use homekhelper_module_reverse_proxy::ReverseProxyPlugin;
+#[cfg(target_os = "linux")]
 use homekhelper_module_reverse_proxy_caddy::{
     CaddyPlugin, UnixSocketCaddyApplier, caddy_available,
 };
+#[cfg(target_os = "linux")]
 use homekhelper_module_reverse_proxy_traefik::{
     TraefikPlugin, UnixSocketTraefikApplier, traefik_available,
 };

@@ -72,5 +72,8 @@ homekhelper-module-files = { path = "../../modules/files" }
 homekhelper-module-files-host = { path = "../../modules/files-host" }
 homekhelper-module-archive = { path = "../../modules/archive" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+homekhelper-module-macos-virtualization = { path = "../../modules/macos-virtualization" }
+
 [dev-dependencies]
 wat.workspace = true
