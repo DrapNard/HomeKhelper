@@ -81,6 +81,8 @@ use homekhelper_wasm_runtime::{
 };
 use homekhelper_webauthn::PasskeyService;
 use sha2::Digest;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -559,7 +561,10 @@ impl UnixSocketGenerationJobController {
         let state_root = state_path.parent().unwrap_or_else(|| Path::new("."));
         Self {
             inbox: state_root.join("build-inbox"),
-            results: PathBuf::from(GENERATION_ROOT).join("build-results"),
+            // Completion receipts are non-authoritative status data. The privileged worker
+            // writes them in the daemon-owned inbox after `corec` has verified the real,
+            // root-owned generation store.
+            results: state_root.join("build-inbox/build-results"),
             socket: socket.into(),
         }
     }
@@ -685,6 +690,11 @@ impl GenerationJobController for UnixSocketGenerationJobController {
 
     async fn create(&self, activate: bool) -> Result<GenerationJobStatus> {
         fs::create_dir_all(&self.inbox)?;
+        // The completion receipt is written by the root worker but read by this daemon. The
+        // directory must therefore be created under the daemon identity before the worker runs.
+        fs::create_dir_all(&self.results)?;
+        #[cfg(unix)]
+        fs::set_permissions(&self.results, fs::Permissions::from_mode(0o700))?;
         let id = uuid::Uuid::new_v4();
         let job = GenerationJobFile {
             format_version: GENERATION_JOB_FORMAT_VERSION,
@@ -1285,6 +1295,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(staged.state, "staged");
+        let receipt = root
+            .join("build-inbox/build-results")
+            .join(format!("{}.json", staged.id));
+        fs::write(
+            receipt,
+            format!(
+                r#"{{"job_id":"{}","generation_id":"00000000-0000-0000-0000-000000000002","activated":false}}"#,
+                staged.id
+            ),
+        )
+        .unwrap();
+        let completed = controller
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|status| status.id == staged.id)
+            .unwrap();
+        assert_eq!(completed.state, "completed");
+        assert_eq!(
+            completed.generation_id.as_deref(),
+            Some("00000000-0000-0000-0000-000000000002")
+        );
         let invalid = controller.create(false).await.unwrap();
         assert!(
             controller

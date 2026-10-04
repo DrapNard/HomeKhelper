@@ -25,9 +25,6 @@ trap cleanup EXIT
 
 cargo build --release --locked -p homekhelperd
 cargo build --locked -p corec
-install --directory --mode 0755 "$artifact_root/generation/bin" "$artifact_root/generation/web"
-install --mode 0755 target/release/homekhelperd "$artifact_root/generation/bin/homekhelperd"
-cp -R web/. "$artifact_root/generation/web/"
 openssl rand -out "$artifact_root/signing.key" 32
 target/debug/corec build --output "$artifact_root/generation" --signing-key "$artifact_root/signing.key" >/dev/null
 python3 - "$artifact_root/generation/generation.json" "$artifact_root/trusted.public" <<'PY'
@@ -68,6 +65,7 @@ trap cleanup EXIT
 
 # Isolate API authentication/job intake from any previous VM scenario. The worker drop-in keeps
 # its fixed service aligned with that temporary daemon state root.
+rm -rf -- "$state_root"
 install --directory --owner homekhelper --group homekhelper --mode 0700 "$state_root"
 install --directory --mode 0755 /etc/systemd/system/homekhelperd.service.d /etc/systemd/system/homekhelper-buildd@.service.d
 cat > "$daemon_override" <<EOF
@@ -83,13 +81,18 @@ EOF
 override_installed=true
 systemctl daemon-reload
 systemctl restart homekhelperd.service
-curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
+for _ in $(seq 1 50); do
+  if curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null; then break; fi
+  sleep 0.1
+done
+curl --fail --show-error http://127.0.0.1:9080/api/v1/health >/dev/null
 
 # Trust material is root-owned and installed before the daemon uploads the untrusted artifact.
 install --owner root --group root --mode 0644 "$root/trusted.public" "$generation_root/trusted-generation-public-key"
 password=$(openssl rand -hex 24)
 payload=$(printf '%s' "$password" | python3 -c 'import json,sys; print(json.dumps({"username":"buildd-e2e-admin","display_name":"Buildd E2E Admin","password":sys.stdin.read()}))')
-login=$(curl --fail --silent --cookie-jar "$cookie_jar" --header 'content-type: application/json' --data "$payload" http://127.0.0.1:9080/api/v1/auth/bootstrap)
+curl --fail --silent --output /dev/null --header 'content-type: application/json' --data "$payload" http://127.0.0.1:9080/api/v1/auth/bootstrap
+login=$(curl --fail --silent --cookie-jar "$cookie_jar" --header 'content-type: application/json' --data "$payload" http://127.0.0.1:9080/api/v1/auth/login)
 csrf=$(printf '%s' "$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "$csrf"
 job=$(curl --fail --silent --cookie "$cookie_jar" --header "x-csrf-token: $csrf" --header 'content-type: application/json' --data '{"activate":false}' http://127.0.0.1:9080/api/v1/generations/jobs)
@@ -119,22 +122,19 @@ with urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar)).open(r
 PY
 curl --fail --silent --output /dev/null --cookie "$cookie_jar" --header "x-csrf-token: $csrf" --request POST "http://127.0.0.1:9080/api/v1/generations/jobs/$job_id/start"
 status=$(curl --fail --silent --cookie "$cookie_jar" http://127.0.0.1:9080/api/v1/generations/jobs)
-printf '%s' "$status" | python3 - "$job_id" <<'PY'
+generation_id=$(STATUS="$status" python3 - "$job_id" <<'PY'
 import json
+import os
 import sys
-jobs = json.load(sys.stdin)
+jobs = json.loads(os.environ['STATUS'])
 job = next(item for item in jobs if item['id'] == sys.argv[1])
 assert job['state'] == 'completed', job
 assert job['activate'] is False, job
 assert job['generation_id'], job
+print(job['generation_id'])
 PY
-test -f "$generation_root/$(printf '%s' "$status" | python3 - "$job_id" <<'PY'
-import json
-import sys
-jobs = json.load(sys.stdin)
-print(next(item for item in jobs if item['id'] == sys.argv[1])['generation_id'])
-PY
-)/generation.json"
+)
+test -f "$generation_root/$generation_id/generation.json"
 test ! -e "$generation_root/current"
 REMOTE
 

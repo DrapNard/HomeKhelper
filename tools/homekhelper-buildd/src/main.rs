@@ -94,7 +94,6 @@ fn main() -> Result<()> {
         &cli,
         [
             OsStr::new("verify"),
-            OsStr::new("--generation"),
             staging.as_os_str(),
             OsStr::new("--trusted-public-key"),
             cli.trusted_public_key.as_os_str(),
@@ -104,7 +103,6 @@ fn main() -> Result<()> {
         &cli,
         [
             OsStr::new("install"),
-            OsStr::new("--generation"),
             staging.as_os_str(),
             OsStr::new("--root"),
             cli.generation_root.as_os_str(),
@@ -135,8 +133,12 @@ fn main() -> Result<()> {
         )?;
     }
     fs::remove_dir_all(&staging).context("remove verified build staging directory")?;
+    // A completion receipt is intentionally written beside the daemon-owned job, rather than in
+    // the root-only generation store. It carries no authority: `corec` has already verified and
+    // installed the artifact. This lets the unprivileged daemon display durable job state while
+    // keeping installed generations inaccessible to it.
     write_result(
-        &cli.generation_root,
+        &cli.inbox,
         BuildResult {
             job_id: cli.job_id,
             generation_id,
@@ -263,11 +265,17 @@ where
     Ok(())
 }
 
-fn write_result(root: &Path, result: BuildResult) -> Result<()> {
-    let directory = root.join("build-results");
+fn write_result(inbox: &Path, result: BuildResult) -> Result<()> {
+    let directory = inbox.join("build-results");
     fs::create_dir_all(&directory)?;
     let path = directory.join(format!("{}.json", result.job_id));
     fs::write(path, serde_json::to_vec_pretty(&result)?)?;
+    // The daemon created this inbox directory and needs to read the non-authoritative receipt.
+    // Do not leave it at the systemd worker's root-only umask.
+    fs::set_permissions(
+        directory.join(format!("{}.json", result.job_id)),
+        fs::Permissions::from_mode(0o644),
+    )?;
     Ok(())
 }
 

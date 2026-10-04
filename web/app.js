@@ -1401,7 +1401,7 @@ function renderGenerationJobs(root, jobs) {
       return;
     }
     const total = selected.reduce((sum, file) => sum + file.size, 0);
-    if (selected.length > 4096 || total > 12 * 1024 * 1024) {
+    if (selected.length > 4096 || total > 64 * 1024 * 1024) {
       toast(
         'The selected generation exceeds the browser import limit. Use the CLI/off-device transfer for larger artifacts.',
       );

@@ -166,16 +166,15 @@ impl ApiState {
 const LOGIN_FAILURE_LIMIT: u8 = 5;
 const LOGIN_THROTTLE_DELAY: Duration = Duration::from_secs(30);
 const MAX_LOGIN_THROTTLE_ENTRIES: usize = 1024;
-/// JSON APIs are intentionally small. Larger transfer protocols belong in dedicated,
-/// capability-scoped plugin endpoints rather than the always-on control-plane router.
-/// Browser binary uploads are base64-encoded through the generic, ACL-aware plugin operation
-/// boundary. Keep this finite: 12 MiB payload + encoding and JSON framing fit below 17 MiB.
+/// Ordinary JSON APIs are intentionally small. Signed-generation intake has its own route limit:
+/// its independently checked 64 MiB raw payload needs room for base64 and JSON framing.
 const MAX_REQUEST_BODY_BYTES: usize = 17 * 1024 * 1024;
+const MAX_GENERATION_REQUEST_BODY_BYTES: usize = 90 * 1024 * 1024;
 const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
 const GLOBAL_THEMES_NAMESPACE: &str = "ui.global-themes";
 const MAX_GLOBAL_THEME_BYTES: usize = 1024 * 1024;
 const MAX_GENERATION_ARTIFACT_FILES: usize = 4096;
-const MAX_GENERATION_ARTIFACT_BYTES: usize = 12 * 1024 * 1024;
+const MAX_GENERATION_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 // This header is stripped and rebuilt by `trusted_request_context` for every routed request. It
 // is never accepted from the network as evidence of client identity.
 const TRUSTED_SOURCE_IP_HEADER: &str = "x-homekhelper-trusted-source-ip";
@@ -3126,7 +3125,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route(
             "/api/v1/generations/jobs/{id}/artifact",
-            put(stage_generation_artifact),
+            put(stage_generation_artifact)
+                // This exception is deliberately local: a release daemon may itself be larger
+                // than the normal JSON limit. The decoded payload is still bounded below.
+                .layer(DefaultBodyLimit::max(MAX_GENERATION_REQUEST_BODY_BYTES)),
         )
         .route(
             "/api/v1/generations/jobs/{id}/start",
