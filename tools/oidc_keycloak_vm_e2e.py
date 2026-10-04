@@ -38,6 +38,30 @@ def wait_for_location(devtools: DevTools, prefix: str, timeout: float) -> str:
     )
 
 
+def wait_for_home(devtools: DevTools, base_url: str, timeout: float) -> str:
+    """Wait for the callback's final shell redirect, not merely a same-origin callback URL."""
+    expected = urlsplit(base_url)
+    deadline = time.monotonic() + timeout
+    location = "unknown"
+    while time.monotonic() < deadline:
+        location = evaluate(devtools, "document.location.href")
+        current = urlsplit(location)
+        if (
+            current.scheme == expected.scheme
+            and current.netloc == expected.netloc
+            and current.path == "/"
+        ):
+            return location
+        time.sleep(0.2)
+    parsed = urlsplit(location)
+    safe_location = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    body = evaluate(devtools, "document.body?.innerText ?? ''")
+    raise RuntimeError(
+        "browser did not finish the OIDC callback; "
+        f"current location: {safe_location}; body={body[:300]!r}"
+    )
+
+
 def main() -> None:
     profile = Path(f"/tmp/homekhelper-oidc-browser-{secrets.token_hex(12)}")
     nss_database = profile / ".pki" / "nssdb"
@@ -120,7 +144,7 @@ def main() -> None:
             })()"""
             % json.dumps(PASSWORD),
         )
-        wait_for_location(devtools, f"{BASE_URL}/", 30)
+        wait_for_home(devtools, BASE_URL, 30)
         session = json.loads(
             evaluate(
                 devtools,
