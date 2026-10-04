@@ -3205,6 +3205,32 @@ mod tests {
             Err("motion preference is invalid")
         );
     }
+
+    #[test]
+    fn generation_artifact_upload_is_bounded_and_base64_decoded() {
+        let result = decode_generation_artifact(GenerationArtifactUpload {
+            files: vec![GenerationArtifactUploadFile {
+                path: "generation.json".into(),
+                data_base64: BASE64.encode(b"{}"),
+            }],
+        });
+        assert!(result.is_ok());
+        let files = match result {
+            Ok(files) => files,
+            Err(_) => unreachable!(),
+        };
+        assert_eq!(files[0].path, "generation.json");
+        assert_eq!(files[0].contents, b"{}");
+        assert!(
+            decode_generation_artifact(GenerationArtifactUpload {
+                files: vec![GenerationArtifactUploadFile {
+                    path: "generation.json".into(),
+                    data_base64: "not base64".into(),
+                }],
+            })
+            .is_err()
+        );
+    }
     use homekhelper_secrets::{SecretBackendKind, SecretStore};
     use homekhelper_state::StateStore;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::JwkSet};
