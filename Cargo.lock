@@ -1739,6 +1739,7 @@ dependencies = [
  "homekhelper-module-files-host",
  "homekhelper-module-kvm",
  "homekhelper-module-lvm",
+ "homekhelper-module-macos-virtualization",
  "homekhelper-module-monitoring",
  "homekhelper-module-network",
  "homekhelper-module-nodes",

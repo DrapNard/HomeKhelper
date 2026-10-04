@@ -16,6 +16,7 @@ pub struct RaidArray {
 
 pub struct RaidPlugin;
 
+#[cfg(target_os = "linux")]
 fn portable_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -24,11 +25,13 @@ fn portable_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+#[cfg(target_os = "linux")]
 fn member_name(token: &str) -> Option<&str> {
     let candidate = token.split_once('[')?.0;
     portable_identifier(candidate).then_some(candidate)
 }
 
+#[cfg(target_os = "linux")]
 fn member_counts(line: &str) -> Option<(u32, u32)> {
     let marker = line
         .split_whitespace()
@@ -40,6 +43,7 @@ fn member_counts(line: &str) -> Option<(u32, u32)> {
 
 /// Parse Linux's stable `/proc/mdstat` reporting format without invoking `mdadm`. Unknown lines
 /// are ignored, while a malformed array declaration is rejected rather than represented falsely.
+#[cfg(target_os = "linux")]
 fn parse_mdstat(input: &str) -> Result<Vec<RaidArray>> {
     let mut arrays = Vec::new();
     let mut current: Option<usize> = None;
@@ -147,7 +151,7 @@ impl Plugin for RaidPlugin {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     #[test]
     fn mdstat_is_parsed_without_reading_or_mutating_disks() {

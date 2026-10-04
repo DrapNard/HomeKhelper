@@ -26,6 +26,7 @@ pub struct PciDevice {
 
 pub struct DevicesPlugin;
 
+#[cfg(target_os = "linux")]
 fn portable_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -34,6 +35,7 @@ fn portable_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+#[cfg(target_os = "linux")]
 fn hexadecimal_id(value: &str) -> Result<String> {
     let value = value.trim();
     if value.len() != 4 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -42,6 +44,7 @@ fn hexadecimal_id(value: &str) -> Result<String> {
     Ok(value.to_ascii_lowercase())
 }
 
+#[cfg(target_os = "linux")]
 fn pci_hexadecimal_id(value: &str, digits: usize, label: &str) -> Result<String> {
     let value = value.trim().strip_prefix("0x").unwrap_or(value.trim());
     if value.len() != digits || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -50,6 +53,7 @@ fn pci_hexadecimal_id(value: &str, digits: usize, label: &str) -> Result<String>
     Ok(value.to_ascii_lowercase())
 }
 
+#[cfg(target_os = "linux")]
 fn pci_address(value: &str) -> Result<&str> {
     let bytes = value.as_bytes();
     if bytes.len() != 12
@@ -66,6 +70,7 @@ fn pci_address(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+#[cfg(target_os = "linux")]
 fn display_value(value: Result<String, std::io::Error>) -> Option<String> {
     let value = value.ok()?;
     let value = value.trim();
