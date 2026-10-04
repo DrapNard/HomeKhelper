@@ -104,7 +104,7 @@ run tools/podman_vm_e2e.sh
 run env HOMEKHELPER_BACKUP_VM_E2E=1 tools/backup_vm_e2e.sh
 run env HOMEKHELPER_SFTP_VM_E2E=1 make sftp-vm-e2e
 run env HOMEKHELPER_BACKUP_SMB_VM_E2E=1 make backup-smb-vm-e2e
-run tools/wireguard_tunnel_vm_e2e.sh
+run env HOMEKHELPER_WIREGUARD_TUNNEL_PROVISION=1 tools/wireguard_tunnel_vm_e2e.sh
 run tools/openvpn_vm_e2e.sh
 run make tailnet-vm-e2e
 run tools/dnsmasq_vm_e2e.sh
