@@ -620,6 +620,14 @@
           >
             Extensions
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-controls="settings-deployments"
+            data-settings-tab="deployments"
+          >
+            Updates
+          </button>
           <button type="button" role="tab" aria-controls="settings-theme" data-settings-tab="theme">
             Theme
           </button>
@@ -707,6 +715,15 @@
           hidden
         >
           <div id="server-theme" class="settings-list"></div>
+        </section>
+        <section
+          id="settings-deployments"
+          class="settings-section"
+          role="tabpanel"
+          data-settings-section="deployments"
+          hidden
+        >
+          <div id="server-generations" class="settings-list"></div>
         </section>
         <section
           id="settings-audit"

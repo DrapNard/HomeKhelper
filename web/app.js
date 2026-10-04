@@ -1116,6 +1116,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const auditRoot = document.querySelector('#server-audit');
   const tokenRoot = document.querySelector('#server-api-token');
   const pluginsRoot = document.querySelector('#server-plugins');
+  const generationsRoot = document.querySelector('#server-generations');
   const themeRoot = document.querySelector('#server-theme');
   const appsRoot = document.querySelector('#server-apps');
   const networkRoot = document.querySelector('#server-network');
@@ -1126,6 +1127,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   aclRoot.replaceChildren();
   auditRoot.replaceChildren();
   pluginsRoot.replaceChildren();
+  generationsRoot.replaceChildren();
   themeRoot.replaceChildren();
   appsRoot.replaceChildren();
   networkRoot.replaceChildren();
@@ -1189,12 +1191,13 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     root.textContent = error.message;
   }
   try {
-    const [users, groups, rules, audit, externalPlugins] = await Promise.all([
+    const [users, groups, rules, audit, externalPlugins, generationJobs] = await Promise.all([
       json('/api/v1/users'),
       json('/api/v1/groups'),
       json('/api/v1/policy/rules'),
       json('/api/v1/audit'),
       json('/api/v1/plugins/external'),
+      json('/api/v1/generations/jobs'),
     ]);
     serverUsers = users;
     serverGroups = groups;
@@ -1203,6 +1206,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     renderAclRules(rules);
     renderAuditLog(audit);
     renderExternalPlugins(pluginsRoot, externalPlugins);
+    renderGenerationJobs(generationsRoot, generationJobs);
     renderServerApps(appsRoot);
     renderServerNetwork(networkRoot);
     await renderOidcProvider(oidcProviderRoot);
@@ -1351,6 +1355,108 @@ function renderExternalPlugins(root, plugins) {
       }
     };
     row.append(details, button);
+    root.append(row);
+  }
+}
+
+function bytesToBase64(bytes) {
+  let output = '';
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    output += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(output);
+}
+
+function renderGenerationJobs(root, jobs) {
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Signed generation updates';
+  const intro = document.createElement('p');
+  intro.className = 'access-intro';
+  intro.textContent =
+    'Import a signed generation folder. HomeKhelper copies it into protected staging, verifies every signature and payload hash, then activates it only when requested.';
+  heading.append(title);
+  root.append(heading, intro);
+
+  const activateLabel = document.createElement('label');
+  activateLabel.className = 'checkbox-label';
+  const activate = document.createElement('input');
+  activate.type = 'checkbox';
+  activate.checked = true;
+  activateLabel.append(activate, document.createTextNode(' Activate after verification'));
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.className = 'ui-file-input';
+  input.multiple = true;
+  input.setAttribute('webkitdirectory', '');
+  input.setAttribute('directory', '');
+  input.setAttribute('aria-label', 'Signed generation folder');
+  const upload = settingsLaunchButton('Import signed generation', async () => {
+    const selected = [...(input.files || [])];
+    if (!selected.length) {
+      toast('Choose a signed generation folder first.');
+      return;
+    }
+    const total = selected.reduce((sum, file) => sum + file.size, 0);
+    if (selected.length > 4096 || total > 12 * 1024 * 1024) {
+      toast(
+        'The selected generation exceeds the browser import limit. Use the CLI/off-device transfer for larger artifacts.',
+      );
+      return;
+    }
+    upload.disabled = true;
+    try {
+      const job = await json('/api/v1/generations/jobs', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ activate: activate.checked }),
+      });
+      const files = await Promise.all(
+        selected.map(async (file) => {
+          const path =
+            (file.webkitRelativePath || file.name).split('/').slice(1).join('/') || file.name;
+          return { path, data_base64: bytesToBase64(new Uint8Array(await file.arrayBuffer())) };
+        }),
+      );
+      await json(`/api/v1/generations/jobs/${encodeURIComponent(job.id)}/artifact`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ files }),
+      });
+      await json(`/api/v1/generations/jobs/${encodeURIComponent(job.id)}/start`, {
+        method: 'POST',
+      });
+      toast('Signed generation deployment completed.');
+      renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+    } catch (error) {
+      toast(errorMessage(error, 'Signed generation deployment failed.'));
+    } finally {
+      upload.disabled = false;
+    }
+  });
+  root.append(activateLabel, input, upload);
+  if (!jobs.length) {
+    root.append(
+      ui.emptyState(
+        'No generation deployments have been submitted.',
+        'A verified signed artifact will appear here after it is staged.',
+      ),
+    );
+    return;
+  }
+  for (const job of jobs) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const details = document.createElement('div');
+    const id = document.createElement('strong');
+    id.textContent = job.generation_id || job.id;
+    const status = document.createElement('span');
+    status.textContent = `${job.state}${job.activate ? ' · activation requested' : ' · install only'}`;
+    details.append(id, status);
+    row.append(details);
     root.append(row);
   }
 }
