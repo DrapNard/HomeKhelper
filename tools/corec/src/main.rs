@@ -996,7 +996,32 @@ impl ActivationHooks for SystemdActivationHooks {
         }
         let state = StateStore::open(&self.state_db)
             .context("open managed state for declarative generation migration")?;
-        run_state_migrations(&state, generation, &migrations)
+        run_state_migrations(&state, generation, &migrations)?;
+        drop(state);
+        // Activation is root-owned but the running daemon is not. SQLite can be first created
+        // by a declarative migration, so restore the managed subvolume owner's access before
+        // systemd starts the selected generation.
+        for path in [
+            self.state_db.clone(),
+            PathBuf::from(format!("{}-wal", self.state_db.display())),
+            PathBuf::from(format!("{}-shm", self.state_db.display())),
+        ] {
+            if path.exists() {
+                let output = ProcessCommand::new("chown")
+                    .arg("--reference")
+                    .arg(&self.state_subvolume)
+                    .arg(&path)
+                    .output()
+                    .context("restore managed state ownership after migration")?;
+                if !output.status.success() {
+                    bail!(
+                        "could not restore managed state ownership: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )
+                }
+            }
+        }
+        Ok(())
     }
 
     fn restart(&mut self, _: Option<Uuid>) -> Result<()> {
