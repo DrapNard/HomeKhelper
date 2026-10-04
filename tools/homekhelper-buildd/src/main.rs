@@ -234,7 +234,11 @@ fn harden_tree(root: &Path) -> Result<()> {
             harden_tree(&path)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
         } else {
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+            let executable = metadata.permissions().mode() & 0o111 != 0;
+            fs::set_permissions(
+                &path,
+                fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
+            )?;
         }
     }
     fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
@@ -334,6 +338,29 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         symlink("/etc/passwd", source.join("bad-link")).unwrap();
         assert!(copy_tree_without_links(&source, &root.join("destination")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardening_preserves_executable_payloads_while_removing_write_for_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temporary_directory("permissions");
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("daemon");
+        let regular = root.join("manifest.json");
+        fs::write(&executable, "binary").unwrap();
+        fs::write(&regular, "{}").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        harden_tree(&root).unwrap();
+        assert_eq!(
+            fs::metadata(&executable).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
