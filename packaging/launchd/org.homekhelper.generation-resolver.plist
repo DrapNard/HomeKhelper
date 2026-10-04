@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- A root-only, one-shot resolver. It has no network access or caller-provided paths. -->
+  <key>Label</key>
+  <string>org.homekhelper.generation-resolver</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/homekhelper-generation-resolver</string>
+    <string>--generation-root</string>
+    <string>/Library/Application Support/HomeKhelper/generations</string>
+    <string>--runtime-link</string>
+    <string>/Library/Application Support/HomeKhelper/current-daemon</string>
+    <string>--fallback-daemon</string>
+    <string>/usr/local/libexec/homekhelperd</string>
+  </array>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>Umask</key>
+  <integer>63</integer>
+</dict>
+</plist>

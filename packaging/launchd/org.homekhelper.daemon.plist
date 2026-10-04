@@ -6,7 +6,9 @@
   <string>org.homekhelper.daemon</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/libexec/homekhelperd</string>
+    <!-- This root-resolved link selects either the package bootstrap daemon or the immutable,
+         signed current generation. The unprivileged daemon cannot change it. -->
+    <string>/Library/Application Support/HomeKhelper/current-daemon</string>
   </array>
   <key>WorkingDirectory</key>
   <string>/Library/Application Support/HomeKhelper</string>
@@ -17,6 +19,8 @@
     <string>/Library/Application Support/HomeKhelper</string>
     <key>HOMEKHELPER_STATE_PATH</key>
     <string>/Library/Application Support/HomeKhelper/homekhelper.db</string>
+    <key>HOMEKHELPER_GENERATION_ROOT</key>
+    <string>/Library/Application Support/HomeKhelper/generations</string>
   </dict>
   <key>UserName</key>
   <string>homekhelper</string>

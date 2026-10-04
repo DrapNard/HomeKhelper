@@ -180,8 +180,8 @@ def check_launchd() -> None:
     if service.get("RunAtLoad") is not True:
         raise RuntimeError("launchd daemon must start on load")
     arguments = service.get("ProgramArguments")
-    if arguments != ["/usr/local/libexec/homekhelperd"]:
-        raise RuntimeError("launchd daemon executable is unexpected")
+    if arguments != ["/Library/Application Support/HomeKhelper/current-daemon"]:
+        raise RuntimeError("launchd daemon must execute only the root-resolved generation link")
     environment = service.get("EnvironmentVariables")
     if not isinstance(environment, dict) or environment.get("HOMEKHELPER_STATE_PATH") != (
         "/Library/Application Support/HomeKhelper/homekhelper.db"
@@ -189,8 +189,32 @@ def check_launchd() -> None:
         raise RuntimeError("launchd daemon must use its dedicated state path")
     if environment.get("HOME") != "/Library/Application Support/HomeKhelper":
         raise RuntimeError("launchd daemon must use its dedicated private HOME")
+    if environment.get("HOMEKHELPER_GENERATION_ROOT") != (
+        "/Library/Application Support/HomeKhelper/generations"
+    ):
+        raise RuntimeError("launchd daemon must use the managed immutable generation root")
     if "HOMEKHELPER_DEV_BOOTSTRAP_AUTH" in environment:
         raise RuntimeError("launchd unit must not enable development bootstrap authentication")
+    with (ROOT / "packaging/launchd/org.homekhelper.generation-resolver.plist").open(
+        "rb"
+    ) as source:
+        resolver = plistlib.load(source)
+    if resolver.get("Label") != "org.homekhelper.generation-resolver":
+        raise RuntimeError("launchd resolver label is unexpected")
+    if resolver.get("UserName") is not None:
+        raise RuntimeError("launchd resolver must retain its root-only system authority")
+    if resolver.get("RunAtLoad") is not False or resolver.get("KeepAlive") is not False:
+        raise RuntimeError("launchd resolver must be an explicit one-shot service")
+    if resolver.get("ProgramArguments") != [
+        "/usr/local/libexec/homekhelper-generation-resolver",
+        "--generation-root",
+        "/Library/Application Support/HomeKhelper/generations",
+        "--runtime-link",
+        "/Library/Application Support/HomeKhelper/current-daemon",
+        "--fallback-daemon",
+        "/usr/local/libexec/homekhelperd",
+    ]:
+        raise RuntimeError("launchd resolver arguments must be fixed and reviewed")
 
 
 def check_shell_syntax() -> None:

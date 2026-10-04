@@ -61,9 +61,12 @@ Install the daemon at `/usr/local/libexec/homekhelperd`, create an unprivileged
 and ownership `homekhelper`. The launchd template uses that directory for both `HOME` and
 HomeKhelper state; this gives optional Apple Container a private, deterministic user-state
 directory without inheriting a login user's environment. Its owner-private umask prevents newly
-created local files from being exposed to other accounts. Install
-`launchd/org.homekhelper.daemon.plist` as a system daemon
-only after validating it with `plutil -lint`.
+created local files from being exposed to other accounts. Install both
+`launchd/org.homekhelper.daemon.plist` and
+`launchd/org.homekhelper.generation-resolver.plist` as system daemons only after validating them
+with `plutil -lint`. The resolver is a narrow root-owned one-shot service: it atomically selects
+the package daemon or the signed current generation. The daemon remains unprivileged and executes
+only that resolved link.
 
 The launchd template also preserves the default loopback listener. Do not add an exposed listener
 without HTTPS termination and `HOMEKHELPER_EXTERNAL_TLS=true`.

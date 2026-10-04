@@ -1110,6 +1110,7 @@ struct LaunchdActivationHooks {
     state_directory: PathBuf,
     label: String,
     plist: PathBuf,
+    runtime_link: PathBuf,
     health_url: Url,
 }
 
@@ -1140,6 +1141,7 @@ impl LaunchdActivationHooks {
             state_directory,
             label,
             plist,
+            runtime_link: PathBuf::from("/Library/Application Support/HomeKhelper/current-daemon"),
             health_url: Url::parse(&health_url)?,
         })
     }
@@ -1182,7 +1184,36 @@ impl LaunchdActivationHooks {
         self.launchctl(&["bootout", &target], required)
     }
 
-    fn start_service(&self) -> Result<()> {
+    fn resolve_generation(&self, generation: Option<Uuid>) -> Result<()> {
+        // The resolver has a separate, root-only launchd label.  It is not a generic command
+        // runner: both the label and its configured paths live in the reviewed plist.
+        self.launchctl(
+            &[
+                "kickstart",
+                "-k",
+                "system/org.homekhelper.generation-resolver",
+            ],
+            true,
+        )?;
+        let expected = generation.map(|id| {
+            self.generation_root
+                .join(id.to_string())
+                .join("bin/homekhelperd")
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(target) = fs::read_link(&self.runtime_link)
+                && expected.as_ref().is_none_or(|path| &target == path)
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        bail!("launchd generation resolver did not select the expected daemon")
+    }
+
+    fn start_service(&self, generation: Option<Uuid>) -> Result<()> {
+        self.resolve_generation(generation)?;
         // A completed `bootout` makes this deterministic; bootstrap only accepts the reviewed
         // system plist and never receives a caller-provided service path.
         self.stop_service(false)?;
@@ -1305,8 +1336,8 @@ impl ActivationHooks for LaunchdActivationHooks {
         run_state_migrations(&state, generation, &migrations)
     }
 
-    fn restart(&mut self, _: Option<Uuid>) -> Result<()> {
-        self.start_service()
+    fn restart(&mut self, generation: Option<Uuid>) -> Result<()> {
+        self.start_service(generation)
     }
 
     fn health_check(&mut self, _: Uuid) -> Result<()> {
