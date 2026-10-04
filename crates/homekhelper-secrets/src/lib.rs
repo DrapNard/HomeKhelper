@@ -28,6 +28,10 @@ mod macos_keychain {
     const ERR_SEC_ITEM_NOT_FOUND: OsStatus = -25300;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
+    // Security exports the Keychain symbols while CoreFoundation owns the CF value APIs.  Both
+    // frameworks must be linked for this one FFI declaration; Clippy's duplicate-attribute lint
+    // does not model framework linkage on Darwin.
+    #[allow(clippy::duplicated_attributes)]
     #[link(name = "Security", kind = "framework")]
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -430,6 +434,7 @@ impl SecretStore for UnavailableSecretStore {
 /// helper exists yet is unusable for the daemon account. This occurs in minimal environments
 /// where the systemd credential executable is present but host-key access is denied. The
 /// fallback never writes plaintext and is kept outside the SQLite state database.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct FallbackSecretStore {
     primary: Box<dyn SecretStore>,
     fallback: EncryptedVaultStore,
