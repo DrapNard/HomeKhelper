@@ -179,6 +179,10 @@ test "$(basename "$device")" != "$root_disk"
 install --directory --mode 0755 "$mount_root"
 chmod 0755 "$mount_root"
 mount "$device" "$mount_root"
+# Mounting overlays the host directory with the Btrfs top-level inode, whose mode may have been
+# changed by an earlier disposable test. Make the mounted parent traversable before giving the
+# daemon access to its child state subvolume.
+chmod 0755 "$mount_root"
 mounted=true
 btrfs subvolume create "$state_subvolume" >/dev/null
 install --directory --owner homekhelper --group homekhelper --mode 0700 "$state_subvolume/shares"
