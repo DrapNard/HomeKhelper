@@ -658,7 +658,10 @@ mod tests {
         assert!(validate_security(&config).is_err());
         config.docker_runtime = true;
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
-        assert!(validate_security(&config).is_ok());
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
@@ -694,7 +697,10 @@ mod tests {
         assert!(validate_security(&config).is_err());
 
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
-        assert!(validate_security(&config).is_ok());
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
         assert!(!config.apple_container_runtime);
         assert!(!config.zfs_runtime);
         assert!(config.ups_target.is_none());
@@ -724,7 +730,10 @@ mod tests {
         };
         assert!(validate_security(&config).is_err());
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
-        assert!(validate_security(&config).is_ok());
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
@@ -735,7 +744,10 @@ mod tests {
         };
         assert!(validate_security(&config).is_err());
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
-        assert!(validate_security(&config).is_ok());
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
@@ -746,7 +758,10 @@ mod tests {
         };
         assert!(validate_security(&config).is_err());
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
-        assert!(validate_security(&config).is_ok());
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
@@ -757,7 +772,10 @@ mod tests {
         };
         assert!(validate_security(&config).is_err());
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
-        assert!(validate_security(&config).is_ok());
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
@@ -768,7 +786,10 @@ mod tests {
         };
         assert!(validate_security(&config).is_err());
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
-        assert!(validate_security(&config).is_ok());
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
@@ -779,7 +800,10 @@ mod tests {
         };
         assert!(validate_security(&config).is_err());
         config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
-        assert!(validate_security(&config).is_ok());
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]

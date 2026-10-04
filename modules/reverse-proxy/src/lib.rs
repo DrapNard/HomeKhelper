@@ -127,7 +127,9 @@ impl Plugin for ReverseProxyPlugin {
             version: env!("CARGO_PKG_VERSION").into(),
             plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
             tier: PluginTier::CompileTime,
-            platforms: vec!["linux".into()],
+            // Provider intent and ACL validation are portable. Platform-specific Caddy,
+            // Traefik, or launchd/systemd application remains delegated to adapters.
+            platforms: vec!["linux".into(), "macos".into()],
         }
     }
     async fn init(&self, context: PluginContext) -> Result<()> {
