@@ -3,28 +3,40 @@ use async_trait::async_trait;
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
-use homekhelper_privileged::{
-    ContainerAction, ContainerDevice, ContainerPort, ContainerRuntime, ContainerVolume,
-    PrivilegedRequest, PrivilegedResponse,
-};
+use homekhelper_privileged::{ContainerAction, ContainerDevice, ContainerPort, ContainerVolume};
+#[cfg(not(target_os = "macos"))]
+use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
+#[cfg(target_os = "macos")]
+use std::{ffi::OsString, process::Stdio};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg(not(target_os = "macos"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(target_os = "macos")]
+use tokio::process::Command;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(not(target_os = "macos"))]
 const PODMAN_BINARY: &str = "/usr/bin/podman";
+#[cfg(target_os = "macos")]
+const MACOS_PODMAN_BINARY: &str = "/opt/homebrew/bin/podman";
+#[cfg(target_os = "macos")]
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
-/// Optional Linux Podman adapter. The daemon has no direct access to the Podman socket or CLI;
-/// all lifecycle calls remain constrained by the privileged helper's typed request protocol.
+/// Optional Podman adapter. Linux lifecycle calls use the root-owned typed helper. On macOS,
+/// Podman is a user-scoped client for a managed Linux VM, so the plugin invokes only a fixed,
+/// validated command vocabulary as the daemon user; it never tries to turn Darwin paths or
+/// devices into VM device grants.
 pub struct PodmanPlugin {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     socket: PathBuf,
 }
 
 impl PodmanPlugin {
     pub fn is_available() -> bool {
-        runtime_is_available_at(Path::new(PODMAN_BINARY))
+        runtime_is_available_at(Path::new(podman_binary()))
     }
 
     pub fn new(socket: impl Into<PathBuf>) -> Self {
@@ -62,41 +74,312 @@ impl PodmanPlugin {
         network: Option<String>,
         confirmation: Option<String>,
     ) -> Result<serde_json::Value> {
-        let request = serde_json::to_vec(&PrivilegedRequest::Container {
-            runtime: ContainerRuntime::Podman,
-            action,
-            id,
-            image,
-            devices,
-            ports,
-            volumes,
-            network,
-            confirmation,
-        })?;
-        let response = tokio::time::timeout(HELPER_TIMEOUT, async {
-            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
-            stream.write_all(&request).await?;
-            stream.shutdown().await?;
-            let mut bytes = Vec::new();
-            stream
-                .take(homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .await?;
-            if bytes.len() > homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES {
-                bail!("privileged container response exceeds its limit")
+        #[cfg(target_os = "macos")]
+        {
+            call_macos_podman(
+                action,
+                id,
+                image,
+                devices,
+                ports,
+                volumes,
+                network,
+                confirmation,
+            )
+            .await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let request = serde_json::to_vec(&PrivilegedRequest::Container {
+                runtime: ContainerRuntime::Podman,
+                action,
+                id,
+                image,
+                devices,
+                ports,
+                volumes,
+                network,
+                confirmation,
+            })?;
+            let response = tokio::time::timeout(HELPER_TIMEOUT, async {
+                let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+                stream.write_all(&request).await?;
+                stream.shutdown().await?;
+                let mut bytes = Vec::new();
+                stream
+                    .take(homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                if bytes.len() > homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES {
+                    bail!("privileged container response exceeds its limit")
+                }
+                Ok::<_, anyhow::Error>(serde_json::from_slice::<PrivilegedResponse>(&bytes)?)
+            })
+            .await
+            .map_err(|_| anyhow!("privileged container helper timed out"))??;
+            match response {
+                PrivilegedResponse::Containers { output } => {
+                    Ok(serde_json::json!({"output": output}))
+                }
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged container request rejected: {message}")
+                }
+                _ => bail!("unexpected privileged container response"),
             }
-            Ok::<_, anyhow::Error>(serde_json::from_slice::<PrivilegedResponse>(&bytes)?)
-        })
-        .await
-        .map_err(|_| anyhow!("privileged container helper timed out"))??;
-        match response {
-            PrivilegedResponse::Containers { output } => Ok(serde_json::json!({"output": output})),
-            PrivilegedResponse::Rejected { message } => {
-                bail!("privileged container request rejected: {message}")
-            }
-            _ => bail!("unexpected privileged container response"),
         }
     }
+}
+
+fn podman_binary() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        MACOS_PODMAN_BINARY
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PODMAN_BINARY
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_home() -> Result<OsString> {
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not configured"))?;
+    if !Path::new(&home).is_absolute() {
+        bail!("HOME must be an absolute path")
+    }
+    Ok(home)
+}
+
+#[cfg(target_os = "macos")]
+async fn run_macos_podman(arguments: Vec<String>) -> Result<serde_json::Value> {
+    let home = macos_home()?;
+    let output = tokio::time::timeout(HELPER_TIMEOUT, async {
+        let mut command = Command::new(podman_binary());
+        command
+            .args(arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("LANG", "C")
+            .env("HOME", home)
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn()?;
+        Ok::<_, anyhow::Error>(child.wait_with_output().await?)
+    })
+    .await
+    .map_err(|_| anyhow!("Podman command timed out"))??;
+    if output.stdout.len() > MAX_OUTPUT_BYTES || output.stderr.len() > 1024 {
+        bail!("Podman command output exceeds its limit")
+    }
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        if detail.is_empty() {
+            bail!("Podman command failed")
+        }
+        bail!(
+            "Podman command failed: {}",
+            detail.chars().take(1024).collect::<String>()
+        )
+    }
+    let output =
+        String::from_utf8(output.stdout).map_err(|_| anyhow!("Podman output is not UTF-8"))?;
+    Ok(serde_json::json!({"output": output}))
+}
+
+#[cfg(target_os = "macos")]
+fn valid_image(value: &str) -> bool {
+    let Some((repository, digest)) = value.split_once("@sha256:") else {
+        return false;
+    };
+    !repository.is_empty()
+        && repository.len() <= 512
+        && !repository.contains("..")
+        && repository.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':')
+        })
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(target_os = "macos")]
+fn valid_mount_path(value: &str) -> bool {
+    value.starts_with('/')
+        && value != "/"
+        && value.len() <= 512
+        && !value.contains("//")
+        && !value.split('/').any(|component| component == "..")
+}
+
+#[cfg(target_os = "macos")]
+fn valid_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+#[cfg(target_os = "macos")]
+fn validated_id(value: Option<String>) -> Result<String> {
+    value
+        .filter(|value| valid_name(value))
+        .ok_or_else(|| anyhow!("container id is required"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_volume_name(container: &str, volume: &ContainerVolume) -> Result<String> {
+    if !valid_name(&volume.name)
+        || !valid_mount_path(&volume.mount_path)
+        || volume.storage_root.is_some()
+    {
+        bail!("managed volume is invalid")
+    }
+    if volume.btrfs_compression.is_some() {
+        bail!("Btrfs compression is unsupported for Podman on macOS")
+    }
+    let name = format!("hk-{container}-{}", volume.name);
+    if name.len() > 128 {
+        bail!("managed Podman volume name is too long")
+    }
+    Ok(name)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+async fn call_macos_podman(
+    action: ContainerAction,
+    id: Option<String>,
+    image: Option<String>,
+    devices: Vec<ContainerDevice>,
+    ports: Vec<ContainerPort>,
+    volumes: Vec<ContainerVolume>,
+    network: Option<String>,
+    confirmation: Option<String>,
+) -> Result<serde_json::Value> {
+    let args = match action {
+        ContainerAction::List => vec![
+            "ps".into(),
+            "--all".into(),
+            "--format".into(),
+            "json".into(),
+        ],
+        ContainerAction::NetworkList => vec![
+            "network".into(),
+            "ls".into(),
+            "--format".into(),
+            "json".into(),
+        ],
+        ContainerAction::PullImage => {
+            let image = image
+                .filter(|value| valid_image(value))
+                .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
+            vec!["pull".into(), image]
+        }
+        ContainerAction::Create => {
+            let id = validated_id(id)?;
+            let image = image
+                .filter(|value| valid_image(value))
+                .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
+            if !devices.is_empty() {
+                bail!("Darwin host devices cannot be granted to a Podman VM")
+            }
+            if ports.len() > 16 {
+                bail!("too many published ports")
+            }
+            let mut args = vec![
+                "create".into(),
+                "--pull".into(),
+                "never".into(),
+                "--name".into(),
+                id.clone(),
+            ];
+            if let Some(network) = network {
+                if !valid_name(&network) {
+                    bail!("container network is invalid")
+                };
+                args.extend(["--network".into(), network]);
+            }
+            for port in ports {
+                if port.host_port == 0 || port.container_port == 0 {
+                    bail!("published port is invalid")
+                }
+                let protocol = match port.protocol {
+                    homekhelper_privileged::ContainerPortProtocol::Tcp => "",
+                    homekhelper_privileged::ContainerPortProtocol::Udp => "/udp",
+                };
+                args.extend([
+                    "--publish".into(),
+                    format!("{}:{}{protocol}", port.host_port, port.container_port),
+                ]);
+            }
+            for volume in volumes {
+                let name = macos_volume_name(&id, &volume)?;
+                // Podman-owned volumes reside inside its VM. The daemon never accepts a Darwin
+                // source path, preserving the same no-arbitrary-host-bind contract as Linux.
+                args.extend([
+                    "--mount".into(),
+                    format!(
+                        "type=volume,source={name},target={}{}",
+                        volume.mount_path,
+                        if volume.read_only { ",readonly" } else { "" }
+                    ),
+                ]);
+            }
+            args.push(image);
+            args
+        }
+        ContainerAction::Logs => vec![
+            "logs".into(),
+            "--tail".into(),
+            "200".into(),
+            validated_id(id)?,
+        ],
+        ContainerAction::NetworkCreate => {
+            vec!["network".into(), "create".into(), validated_id(id)?]
+        }
+        ContainerAction::NetworkRemove => vec!["network".into(), "rm".into(), validated_id(id)?],
+        ContainerAction::NetworkConnect | ContainerAction::NetworkDisconnect => {
+            let network = network
+                .filter(|value| valid_name(value))
+                .ok_or_else(|| anyhow!("container network is required"))?;
+            vec![
+                "network".into(),
+                if matches!(action, ContainerAction::NetworkConnect) {
+                    "connect".into()
+                } else {
+                    "disconnect".into()
+                },
+                network,
+                validated_id(id)?,
+            ]
+        }
+        ContainerAction::Start => vec!["start".into(), validated_id(id)?],
+        ContainerAction::Stop => vec![
+            "stop".into(),
+            "--time".into(),
+            "10".into(),
+            validated_id(id)?,
+        ],
+        ContainerAction::Restart => vec![
+            "restart".into(),
+            "--time".into(),
+            "10".into(),
+            validated_id(id)?,
+        ],
+        ContainerAction::Remove => vec!["rm".into(), validated_id(id)?],
+        ContainerAction::PurgeManagedVolumes => {
+            let _ = confirmation;
+            // Podman's volume API on macOS is backed by its Linux VM. A safe purge needs the
+            // APFS volume broker to prove ownership first; never substitute broad `volume prune`.
+            bail!("purging Podman volumes on macOS requires the APFS volume broker")
+        }
+        ContainerAction::SetManagedVolumeCompression => {
+            bail!("Btrfs compression is unsupported for Podman on macOS")
+        }
+    };
+    run_macos_podman(args).await
 }
 
 fn runtime_is_available_at(path: &Path) -> bool {
@@ -126,7 +409,7 @@ impl Plugin for PodmanPlugin {
             version: env!("CARGO_PKG_VERSION").into(),
             plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
             tier: PluginTier::CompileTime,
-            platforms: vec!["linux".into()],
+            platforms: vec!["linux".into(), "macos".into()],
         }
     }
 

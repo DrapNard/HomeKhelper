@@ -1127,14 +1127,13 @@ async fn main() -> Result<()> {
         if PodmanPlugin::is_available() {
             core.plugins
                 .register(Arc::new(PodmanPlugin::new(
-                    config
-                        .privileged_socket
-                        .as_ref()
-                        .expect("validated Podman socket"),
+                    config.privileged_socket.clone().unwrap_or_default(),
                 )))
                 .await?;
         } else {
-            tracing::warn!("Podman runtime was requested but /usr/bin/podman is unavailable");
+            tracing::warn!(
+                "Podman runtime was requested but its reviewed executable is unavailable"
+            );
         }
     }
     #[cfg(target_os = "macos")]

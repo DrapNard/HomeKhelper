@@ -430,8 +430,11 @@ fn validate_security(config: &Config) -> Result<()> {
     {
         bail!("HOMEKHELPER_PRIVILEGED_SOCKET must be an absolute Unix socket path")
     }
-    if (config.docker_runtime || config.podman_runtime) && config.privileged_socket.is_none() {
+    if config.docker_runtime && config.privileged_socket.is_none() {
         bail!("container runtimes require HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
+    if config.podman_runtime && !cfg!(target_os = "macos") && config.privileged_socket.is_none() {
+        bail!("Podman requires HOMEKHELPER_PRIVILEGED_SOCKET on this platform")
     }
     if config.host_files_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_HOST_FILES_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
@@ -519,7 +522,6 @@ fn validate_security(config: &Config) -> Result<()> {
 
 fn linux_only_runtimes_requested(config: &Config) -> bool {
     config.docker_runtime
-        || config.podman_runtime
         || config.zfs_runtime
         || config.lvm_runtime
         || !config.smart_devices.is_empty()
@@ -709,6 +711,18 @@ mod tests {
         assert!(config.openvpn_management_socket.is_none());
         assert!(!config.kvm_runtime);
         assert!(!config.macos_virtualization_runtime);
+    }
+
+    #[test]
+    fn podman_is_user_scoped_on_macos_and_helper_scoped_elsewhere() {
+        let config = Config {
+            podman_runtime: true,
+            ..Config::default()
+        };
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
