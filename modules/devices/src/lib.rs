@@ -225,6 +225,8 @@ impl Plugin for DevicesPlugin {
 mod tests {
     #[test]
     fn usb_identifiers_and_display_strings_are_bounded() {
+        assert!(super::portable_identifier("usb-1_2.3"));
+        assert!(!super::portable_identifier("../../etc"));
         assert_eq!(super::hexadecimal_id("1A2b\n").unwrap(), "1a2b");
         assert!(super::hexadecimal_id("123").is_err());
         assert!(super::hexadecimal_id("zzzz").is_err());
