@@ -882,6 +882,7 @@ struct SystemdActivationHooks {
 }
 
 impl SystemdActivationHooks {
+    #[cfg(target_os = "linux")]
     fn new(
         generation_root: PathBuf,
         state_subvolume: PathBuf,
@@ -891,8 +892,6 @@ impl SystemdActivationHooks {
         unit: String,
         health_url: String,
     ) -> Result<Self> {
-        #[cfg(not(target_os = "linux"))]
-        bail!("systemd generation activation is only available on Linux");
         if unit != "homekhelperd.service" {
             bail!("only homekhelperd.service may be controlled by corec")
         }
@@ -915,6 +914,19 @@ impl SystemdActivationHooks {
             unit,
             health_url,
         })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new(
+        _generation_root: PathBuf,
+        _state_subvolume: PathBuf,
+        _state_db: Option<PathBuf>,
+        _managed_parent: PathBuf,
+        _snapshot_dir: PathBuf,
+        _unit: String,
+        _health_url: String,
+    ) -> Result<Self> {
+        bail!("systemd generation activation is only available on Linux")
     }
 
     fn systemctl(&self, action: &str) -> Result<()> {
