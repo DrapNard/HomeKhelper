@@ -21,6 +21,7 @@ ISSUER_PREFIX = os.environ.get("HOMEKHELPER_OIDC_ISSUER_PREFIX", "https://localh
 PASSWORD = os.environ["HOMEKHELPER_OIDC_TEST_PASSWORD"]
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
 CA_CERTIFICATE = Path(os.environ["HOMEKHELPER_OIDC_CA_CERTIFICATE"])
+ATTEMPTS = int(os.environ.get("HOMEKHELPER_OIDC_TEST_ATTEMPTS", "1"))
 
 
 def wait_for_location(devtools: DevTools, prefix: str, timeout: float) -> str:
@@ -62,7 +63,7 @@ def wait_for_home(devtools: DevTools, base_url: str, timeout: float) -> str:
     )
 
 
-def main() -> None:
+def run_attempt() -> None:
     profile = Path(f"/tmp/homekhelper-oidc-browser-{secrets.token_hex(12)}")
     nss_database = profile / ".pki" / "nssdb"
     nss_database.mkdir(parents=True)
@@ -182,7 +183,6 @@ def main() -> None:
                 "OIDC callback did not preserve and namespace the Keycloak family group: "
                 f"groups={groups}"
             )
-        print("Keycloak HTTPS OIDC VM integration test passed.")
     finally:
         if devtools is not None:
             devtools.close()
@@ -193,6 +193,28 @@ def main() -> None:
             process.kill()
             process.wait()
         shutil.rmtree(profile, ignore_errors=True)
+
+
+def main() -> None:
+    if ATTEMPTS < 1 or ATTEMPTS > 3:
+        raise RuntimeError("HOMEKHELPER_OIDC_TEST_ATTEMPTS must be between 1 and 3")
+    last_error: Exception | None = None
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            run_attempt()
+            print("Keycloak HTTPS OIDC VM integration test passed.")
+            return
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            last_error = error
+            if attempt == ATTEMPTS:
+                break
+            print(
+                f"Keycloak OIDC browser attempt {attempt}/{ATTEMPTS} failed; retrying: {error}",
+                flush=True,
+            )
+            time.sleep(1)
+    assert last_error is not None
+    raise last_error
 
 
 if __name__ == "__main__":

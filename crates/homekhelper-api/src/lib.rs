@@ -1731,7 +1731,11 @@ async fn oidc_callback(
         .await
     {
         Ok(identity) => identity,
-        Err(_) => {
+        Err(error) => {
+            // Keep the browser response deliberately generic, but retain the typed failure in
+            // the server audit trail. This is essential for diagnosing provider outages without
+            // exposing authorization codes, tokens, or provider internals to a browser.
+            tracing::warn!(error = %error, provider_id = %oidc.provider.id, "OIDC authorization callback failed");
             return clear_oidc_state_cookie(
                 ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "OIDC authentication failed")
                     .into_response(),

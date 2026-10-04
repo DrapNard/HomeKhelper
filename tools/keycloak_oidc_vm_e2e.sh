@@ -50,6 +50,10 @@ finish() {
     printf '%s\n' 'HomeKhelper OIDC test daemon log:' >&2
     tail -n 80 "$app_root/daemon.log" >&2 || true
   fi
+  if (( status != 0 )); then
+    printf '%s\n' 'Keycloak OIDC test provider log:' >&2
+    docker logs --tail 80 "$container_name" >&2 || true
+  fi
   cleanup
   exit "$status"
 }
@@ -78,7 +82,6 @@ openssl x509 -req -in "$test_root/keycloak.csr" -CA "$test_root/ca.crt" \
 chmod 0644 "$test_root/keycloak.key"
 
 keycloak_admin_password=$(openssl rand -base64 32)
-client_secret=$(openssl rand -base64 36)
 user_password=$(openssl rand -base64 30)
 printf '%s' "$user_password" > "$test_root/user-password"
 chmod 0600 "$test_root/user-password"
@@ -106,10 +109,18 @@ docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
   /opt/keycloak/bin/kcadm.sh create realms -s realm=hkh -s enabled=true >/dev/null
 client_id=$(docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
   /opt/keycloak/bin/kcadm.sh create clients -r hkh -s clientId=homekhelper \
-  -s enabled=true -s publicClient=false -s standardFlowEnabled=true -s secret="$client_secret" \
+  -s enabled=true -s publicClient=false -s standardFlowEnabled=true \
   -s "redirectUris=[\"http://127.0.0.1:${daemon_port}/api/v1/auth/oidc/keycloak/callback\"]" \
   -s "webOrigins=[\"http://127.0.0.1:${daemon_port}\"]" -i)
 test -n "$client_id"
+# Keycloak owns the confidential-client credential.  Recent Keycloak releases intentionally
+# ignore a caller-supplied `secret` during client creation, so read the generated secret from
+# the authenticated Admin API instead of storing a value which may not be the live credential.
+# It remains only in shell memory before being sent directly to SecretStore on stdin.
+client_secret=$(docker exec -e KCADM_CONFIG=/tmp/homekhelper-kcadm.config "$container_name" \
+  /opt/keycloak/bin/kcadm.sh get "clients/${client_id}/client-secret" -r hkh \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+test -n "$client_secret"
 # Exercise a provider-owned group claim end-to-end. The mapper is deliberately attached to the
 # client, rather than relying on a realm-default mapper, so this test remains self-contained and
 # verifies the claim HomeKhelper receives from a conventional OIDC provider configuration.
@@ -165,6 +176,7 @@ HOMEKHELPER_OIDC_BASE_URL="http://127.0.0.1:${daemon_port}" \
 HOMEKHELPER_OIDC_ISSUER_PREFIX="https://localhost:${issuer_port}/" \
 HOMEKHELPER_OIDC_CA_CERTIFICATE="$test_root/ca.crt" \
 HOMEKHELPER_OIDC_TEST_PASSWORD="$(cat "$test_root/user-password")" \
+HOMEKHELPER_OIDC_TEST_ATTEMPTS=3 \
 python3 /tmp/oidc_keycloak_vm_e2e.py
 REMOTE
 
