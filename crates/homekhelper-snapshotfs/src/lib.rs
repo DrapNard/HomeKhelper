@@ -198,6 +198,26 @@ impl SnapshotFs for BtrfsSnapshotFs {
                     staged.to_str().context("restore staging path")?,
                 ],
             )?;
+            // `btrfs subvolume snapshot` is invoked by the privileged activation worker and
+            // creates the new subvolume root as root. Preserve the managed subvolume's owner
+            // and mode before atomically swapping it in, otherwise an unprivileged daemon can
+            // lose access to its own state after rollback.
+            run(
+                "chown",
+                &[
+                    "--reference",
+                    source.to_str().context("source path")?,
+                    staged.to_str().context("restore staging path")?,
+                ],
+            )?;
+            run(
+                "chmod",
+                &[
+                    "--reference",
+                    source.to_str().context("source path")?,
+                    staged.to_str().context("restore staging path")?,
+                ],
+            )?;
             // Both renames are within the same Btrfs parent. If replacing the target fails,
             // restore the old name before returning so the active state remains usable.
             std::fs::rename(&source, &previous).context("stage previous managed subvolume")?;

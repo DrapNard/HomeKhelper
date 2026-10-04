@@ -200,8 +200,16 @@ ExecStart=/usr/bin/homekhelper-generation-resolver --generation-root $generation
 EOF
 override_installed=true
 systemctl daemon-reload
+systemctl reset-failed homekhelperd.service
 systemctl restart homekhelperd.service
 systemctl is-active --quiet homekhelperd.service
+for _ in $(seq 1 30); do
+  if curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null; then
+    break
+  fi
+  sleep 1
+done
+curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
 printf '%s\n' 'started package daemon with isolated Btrfs state'
 public_key="$artifacts/trusted.public"
 first_id=$(python3 - "$artifacts/generation-one/generation.json" <<'PY'
@@ -224,9 +232,14 @@ PY
 printf '%s\n' 'installed two signed immutable generations'
 
 # A healthy activation selects an immutable signed generation and removes its state snapshot.
-"$artifacts/corec" activate-systemd "$first_id" --root "$generation_root" \
+if ! "$artifacts/corec" activate-systemd "$first_id" --root "$generation_root" \
   --state-subvolume "$state_subvolume" --managed-parent "$mount_root" \
-  --snapshot-dir snapshots >/dev/null
+  --snapshot-dir snapshots >"$artifacts/first-activation.log" 2>&1; then
+  cat "$artifacts/first-activation.log" >&2
+  systemctl status homekhelperd.service --no-pager >&2 || true
+  journalctl -u homekhelperd.service --no-pager -n 80 >&2 || true
+  exit 1
+fi
 test "$(cat "$generation_root/current")" = "$first_id"
 systemctl is-active --quiet homekhelperd.service
 curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
