@@ -308,6 +308,7 @@ def main() -> int:
                 },
                 "theme": "dark",
                 "accent": "violet",
+                "motion": "full",
             }
             expect_status(
                 lambda: request(
