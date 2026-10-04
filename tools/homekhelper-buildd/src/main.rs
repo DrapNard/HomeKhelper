@@ -1,9 +1,9 @@
-//! Narrow, systemd-invoked generation deployment worker.
+//! Narrow, service-manager-invoked generation deployment worker.
 //!
 //! `homekhelper-buildd` deliberately does not fetch URLs, compile arbitrary source, or execute
 //! caller-provided commands. A job identifies one directory in a bounded inbox. The worker copies
 //! it into a root-owned staging directory, asks `corec` to verify/install it, and optionally uses
-//! corec's existing transactional systemd activation path.
+//! corec's existing transactional platform activation path.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -27,27 +27,90 @@ const ARTIFACT_DIRECTORY: &str = "generation";
 struct Cli {
     /// Opaque UUID identifying the one job in the inbox to process.
     job_id: Uuid,
-    #[arg(long, default_value = "/var/lib/homekhelper/build-inbox")]
+    #[arg(long, default_value = default_inbox())]
     inbox: PathBuf,
-    #[arg(long, default_value = "/var/lib/homekhelper-generations")]
+    #[arg(long, default_value = default_generation_root())]
     generation_root: PathBuf,
-    #[arg(long, default_value = "/usr/bin/corec")]
+    #[arg(long, default_value = default_corec())]
     corec: PathBuf,
     #[arg(
         long,
-        default_value = "/var/lib/homekhelper-generations/trusted-generation-public-key"
+        default_value = default_trusted_public_key()
     )]
     trusted_public_key: PathBuf,
-    #[arg(long, default_value = "/var/lib/homekhelper")]
+    #[arg(long, default_value = default_state_directory())]
     state_subvolume: PathBuf,
-    #[arg(long, default_value = "/var/lib")]
+    #[arg(long, default_value = default_managed_parent())]
     managed_parent: PathBuf,
     #[arg(long, default_value = "homekhelper-snapshots")]
     snapshot_dir: PathBuf,
-    #[arg(long, default_value = "homekhelperd.service")]
+    #[arg(long, default_value = default_service_name())]
     unit: String,
     #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
     health_url: String,
+}
+
+#[cfg(target_os = "macos")]
+const fn default_inbox() -> &'static str {
+    "/Library/Application Support/HomeKhelper/build-inbox"
+}
+#[cfg(not(target_os = "macos"))]
+const fn default_inbox() -> &'static str {
+    "/var/lib/homekhelper/build-inbox"
+}
+
+#[cfg(target_os = "macos")]
+const fn default_generation_root() -> &'static str {
+    "/Library/Application Support/HomeKhelper/generations"
+}
+#[cfg(not(target_os = "macos"))]
+const fn default_generation_root() -> &'static str {
+    "/var/lib/homekhelper-generations"
+}
+
+#[cfg(target_os = "macos")]
+const fn default_corec() -> &'static str {
+    "/usr/local/libexec/corec"
+}
+#[cfg(not(target_os = "macos"))]
+const fn default_corec() -> &'static str {
+    "/usr/bin/corec"
+}
+
+#[cfg(target_os = "macos")]
+const fn default_trusted_public_key() -> &'static str {
+    "/Library/Application Support/HomeKhelper/generations/trusted-generation-public-key"
+}
+#[cfg(not(target_os = "macos"))]
+const fn default_trusted_public_key() -> &'static str {
+    "/var/lib/homekhelper-generations/trusted-generation-public-key"
+}
+
+#[cfg(target_os = "macos")]
+const fn default_state_directory() -> &'static str {
+    "/Library/Application Support/HomeKhelper"
+}
+#[cfg(not(target_os = "macos"))]
+const fn default_state_directory() -> &'static str {
+    "/var/lib/homekhelper"
+}
+
+#[cfg(target_os = "macos")]
+const fn default_managed_parent() -> &'static str {
+    "/Library/Application Support"
+}
+#[cfg(not(target_os = "macos"))]
+const fn default_managed_parent() -> &'static str {
+    "/var/lib"
+}
+
+#[cfg(target_os = "macos")]
+const fn default_service_name() -> &'static str {
+    "org.homekhelper.daemon"
+}
+#[cfg(not(target_os = "macos"))]
+const fn default_service_name() -> &'static str {
+    "homekhelperd.service"
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -111,26 +174,7 @@ fn main() -> Result<()> {
         ],
     )?;
     if job.activate {
-        run_corec(
-            &cli,
-            [
-                OsStr::new("activate-systemd"),
-                OsStr::new("--id"),
-                OsStr::new(&generation_id.to_string()),
-                OsStr::new("--root"),
-                cli.generation_root.as_os_str(),
-                OsStr::new("--state-subvolume"),
-                cli.state_subvolume.as_os_str(),
-                OsStr::new("--managed-parent"),
-                cli.managed_parent.as_os_str(),
-                OsStr::new("--snapshot-dir"),
-                OsStr::new(&cli.snapshot_dir),
-                OsStr::new("--unit"),
-                OsStr::new(&cli.unit),
-                OsStr::new("--health-url"),
-                OsStr::new(&cli.health_url),
-            ],
-        )?;
+        activate_generation(&cli, generation_id)?;
     }
     fs::remove_dir_all(&staging).context("remove verified build staging directory")?;
     // A completion receipt is intentionally written beside the daemon-owned job, rather than in
@@ -171,13 +215,84 @@ fn validate_cli_paths(cli: &Cli) -> Result<()> {
             bail!("{name} must be an absolute path")
         }
     }
-    if cli.unit != "homekhelperd.service" {
-        bail!("buildd may activate only homekhelperd.service")
-    }
+    validate_service_name(&cli.unit)?;
     if cli.health_url != "http://127.0.0.1:9080/api/v1/health" {
         bail!("buildd health URL is fixed")
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_service_name(unit: &str) -> Result<()> {
+    if unit != "homekhelperd.service" {
+        bail!("buildd may activate only homekhelperd.service")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn validate_service_name(unit: &str) -> Result<()> {
+    if unit != "org.homekhelper.daemon" {
+        bail!("buildd may activate only org.homekhelper.daemon")
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn validate_service_name(_: &str) -> Result<()> {
+    bail!("generation deployment is unavailable on this platform")
+}
+
+#[cfg(target_os = "linux")]
+fn activate_generation(cli: &Cli, generation_id: Uuid) -> Result<()> {
+    run_corec(
+        cli,
+        [
+            OsStr::new("activate-systemd"),
+            OsStr::new("--id"),
+            OsStr::new(&generation_id.to_string()),
+            OsStr::new("--root"),
+            cli.generation_root.as_os_str(),
+            OsStr::new("--state-subvolume"),
+            cli.state_subvolume.as_os_str(),
+            OsStr::new("--managed-parent"),
+            cli.managed_parent.as_os_str(),
+            OsStr::new("--snapshot-dir"),
+            OsStr::new(&cli.snapshot_dir),
+            OsStr::new("--unit"),
+            OsStr::new(&cli.unit),
+            OsStr::new("--health-url"),
+            OsStr::new(&cli.health_url),
+        ],
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn activate_generation(cli: &Cli, generation_id: Uuid) -> Result<()> {
+    let state_db = cli.state_subvolume.join("homekhelper.db");
+    run_corec(
+        cli,
+        [
+            OsStr::new("activate-launchd"),
+            OsStr::new("--id"),
+            OsStr::new(&generation_id.to_string()),
+            OsStr::new("--root"),
+            cli.generation_root.as_os_str(),
+            OsStr::new("--state-db"),
+            state_db.as_os_str(),
+            OsStr::new("--state-directory"),
+            cli.state_subvolume.as_os_str(),
+            OsStr::new("--label"),
+            OsStr::new(&cli.unit),
+            OsStr::new("--health-url"),
+            OsStr::new(&cli.health_url),
+        ],
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn activate_generation(_: &Cli, _: Uuid) -> Result<()> {
+    bail!("generation deployment is unavailable on this platform")
 }
 
 fn read_job(inbox: &Path, id: Uuid) -> Result<BuildJob> {

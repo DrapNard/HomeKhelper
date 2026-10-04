@@ -94,6 +94,34 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
         health_url: String,
     },
+    /// Activate a signed generation through the macOS launchd supervisor. Managed SQLite state
+    /// is copied to a private rollback directory before migrations; this is deliberately not an
+    /// APFS snapshot claim, because the public APFS interface does not expose a scoped managed
+    /// volume rollback primitive yet.
+    ActivateLaunchd {
+        id: Uuid,
+        #[arg(
+            long,
+            default_value = "/Library/Application Support/HomeKhelper/generations"
+        )]
+        root: PathBuf,
+        #[arg(
+            long,
+            default_value = "/Library/Application Support/HomeKhelper/homekhelper.db"
+        )]
+        state_db: PathBuf,
+        #[arg(long, default_value = "/Library/Application Support/HomeKhelper")]
+        state_directory: PathBuf,
+        #[arg(long, default_value = "org.homekhelper.daemon")]
+        label: String,
+        #[arg(
+            long,
+            default_value = "/Library/LaunchDaemons/org.homekhelper.daemon.plist"
+        )]
+        plist: PathBuf,
+        #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
+        health_url: String,
+    },
     Rollback {
         #[arg(long, default_value = "/var/lib/homekhelper-generations")]
         root: PathBuf,
@@ -1073,6 +1101,250 @@ impl ActivationHooks for SystemdActivationHooks {
     }
 }
 
+/// macOS deployment hooks.  APFS volume snapshots are intentionally not used here: the public
+/// command-line surface cannot create a snapshot scoped to just HomeKhelper state.  A private,
+/// byte-for-byte SQLite backup still gives generation migrations an atomic rollback boundary.
+struct LaunchdActivationHooks {
+    generation_root: PathBuf,
+    state_db: PathBuf,
+    state_directory: PathBuf,
+    label: String,
+    plist: PathBuf,
+    health_url: Url,
+}
+
+struct StateBackup {
+    directory: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+impl LaunchdActivationHooks {
+    #[cfg(target_os = "macos")]
+    fn new(
+        generation_root: PathBuf,
+        state_db: PathBuf,
+        state_directory: PathBuf,
+        label: String,
+        plist: PathBuf,
+        health_url: String,
+    ) -> Result<Self> {
+        validate_launchd_activation_config(&label, &plist, &health_url)?;
+        let state_directory = fs::canonicalize(state_directory)
+            .context("canonicalize managed launchd state directory")?;
+        if !state_db.starts_with(&state_directory) {
+            bail!("launchd state database must be inside the managed state directory")
+        }
+        Ok(Self {
+            generation_root,
+            state_db,
+            state_directory,
+            label,
+            plist,
+            health_url: Url::parse(&health_url)?,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn new(
+        _generation_root: PathBuf,
+        _state_db: PathBuf,
+        _state_directory: PathBuf,
+        _label: String,
+        _plist: PathBuf,
+        _health_url: String,
+    ) -> Result<Self> {
+        bail!("launchd generation activation is only available on macOS")
+    }
+
+    fn launchctl(&self, arguments: &[&str], required: bool) -> Result<()> {
+        let output = ProcessCommand::new("/bin/launchctl")
+            .args(arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .output()
+            .context("execute launchctl")?;
+        if required && !output.status.success() {
+            bail!(
+                "launchctl {} failed: {}",
+                arguments.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        }
+        Ok(())
+    }
+
+    fn service_target(&self) -> String {
+        format!("system/{}", self.label)
+    }
+
+    fn stop_service(&self, required: bool) -> Result<()> {
+        let target = self.service_target();
+        self.launchctl(&["bootout", &target], required)
+    }
+
+    fn start_service(&self) -> Result<()> {
+        // A completed `bootout` makes this deterministic; bootstrap only accepts the reviewed
+        // system plist and never receives a caller-provided service path.
+        self.stop_service(false)?;
+        self.launchctl(
+            &[
+                "bootstrap",
+                "system",
+                self.plist.to_str().context("launchd plist")?,
+            ],
+            true,
+        )?;
+        let target = self.service_target();
+        self.launchctl(&["kickstart", "-k", &target], true)
+    }
+
+    fn state_paths(&self) -> [PathBuf; 3] {
+        [
+            self.state_db.clone(),
+            PathBuf::from(format!("{}-wal", self.state_db.display())),
+            PathBuf::from(format!("{}-shm", self.state_db.display())),
+        ]
+    }
+
+    fn health_once(&self) -> Result<()> {
+        let host = self.health_url.host_str().context("health URL host")?;
+        let port = self
+            .health_url
+            .port_or_known_default()
+            .context("health URL port")?;
+        let address = (host, port)
+            .to_socket_addrs()?
+            .find(|address| address.ip().is_loopback())
+            .context("health URL did not resolve to loopback")?;
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        stream.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                self.health_url.path(),
+                host
+            )
+            .as_bytes(),
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        if !response.starts_with("HTTP/1.1 200 ") && !response.starts_with("HTTP/1.0 200 ") {
+            bail!("generation health endpoint did not return HTTP 200")
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn validate_launchd_activation_config(label: &str, plist: &Path, health_url: &str) -> Result<()> {
+    if label != "org.homekhelper.daemon" {
+        bail!("only org.homekhelper.daemon may be controlled by corec")
+    }
+    if plist != Path::new("/Library/LaunchDaemons/org.homekhelper.daemon.plist") {
+        bail!("launchd generation activation plist is fixed")
+    }
+    let health_url = Url::parse(health_url).context("invalid health URL")?;
+    if health_url.scheme() != "http"
+        || !matches!(health_url.host_str(), Some("127.0.0.1") | Some("::1"))
+        || health_url.path() != "/api/v1/health"
+        || health_url.query().is_some()
+        || health_url.fragment().is_some()
+        || health_url.username() != ""
+        || health_url.password().is_some()
+    {
+        bail!("generation health URL must be a plain loopback /api/v1/health HTTP URL")
+    }
+    Ok(())
+}
+
+impl ActivationHooks for LaunchdActivationHooks {
+    type Snapshot = StateBackup;
+
+    fn snapshot(&mut self, _: Option<Uuid>) -> Result<Option<Self::Snapshot>> {
+        self.stop_service(true)?;
+        let backups = self.state_directory.join(".generation-backups");
+        fs::create_dir_all(&backups).context("create launchd state backup parent")?;
+        let directory = backups.join(Uuid::new_v4().to_string());
+        fs::create_dir(&directory).context("create launchd state backup")?;
+        let result = (|| -> Result<Vec<PathBuf>> {
+            let mut files = Vec::new();
+            for source in self.state_paths() {
+                if !source.exists() {
+                    continue;
+                }
+                let metadata = fs::symlink_metadata(&source)?;
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    bail!("managed state file is not a regular file")
+                }
+                let name = source
+                    .file_name()
+                    .context("managed state file has no name")?;
+                let destination = directory.join(name);
+                fs::copy(&source, &destination).context("back up managed state")?;
+                files.push(source);
+            }
+            Ok(files)
+        })();
+        match result {
+            Ok(files) => Ok(Some(StateBackup { directory, files })),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&directory);
+                Err(error)
+            }
+        }
+    }
+
+    fn run_migrations(&mut self, generation: Uuid) -> Result<()> {
+        let migrations = migration_documents(&self.generation_root.join(generation.to_string()))?;
+        if migrations.is_empty() {
+            return Ok(());
+        }
+        let state = StateStore::open(&self.state_db)
+            .context("open managed state for declarative generation migration")?;
+        run_state_migrations(&state, generation, &migrations)
+    }
+
+    fn restart(&mut self, _: Option<Uuid>) -> Result<()> {
+        self.start_service()
+    }
+
+    fn health_check(&mut self, _: Uuid) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut last_error = None;
+        while std::time::Instant::now() < deadline {
+            match self.health_once() {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = Some(error),
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("health check timed out")))
+    }
+
+    fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+        self.stop_service(false)?;
+        for source in &snapshot.files {
+            if source.exists() {
+                let metadata = fs::symlink_metadata(source)?;
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    bail!("managed state file is not a regular file")
+                }
+                fs::remove_file(source)?;
+            }
+            let backup = snapshot
+                .directory
+                .join(source.file_name().context("state file name")?);
+            fs::copy(&backup, source).context("restore managed state")?;
+        }
+        fs::remove_dir_all(snapshot.directory).context("remove restored launchd state backup")
+    }
+
+    fn commit_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+        fs::remove_dir_all(snapshot.directory).context("remove completed launchd state backup")
+    }
+}
+
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir(dst)?;
     for entry in fs::read_dir(src)? {
@@ -1383,6 +1655,31 @@ fn main() -> Result<()> {
             activate_transactionally(&root, id, &mut hooks)?;
             println!("activated {id} through the systemd generation supervisor")
         }
+        Command::ActivateLaunchd {
+            id,
+            root,
+            state_db,
+            state_directory,
+            label,
+            plist,
+            health_url,
+        } => {
+            #[cfg(unix)]
+            // SAFETY: `geteuid` has no pointer arguments or memory safety preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                bail!("launchd generation activation must run as root")
+            }
+            let mut hooks = LaunchdActivationHooks::new(
+                root.clone(),
+                state_db,
+                state_directory,
+                label,
+                plist,
+                health_url,
+            )?;
+            activate_transactionally(&root, id, &mut hooks)?;
+            println!("activated {id} through the launchd generation supervisor")
+        }
         Command::Rollback {
             root,
             unsafe_pointer_switch,
@@ -1415,6 +1712,42 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn launchd_activation_accepts_only_the_reviewed_service_boundary() {
+        assert!(
+            validate_launchd_activation_config(
+                "org.homekhelper.daemon",
+                Path::new("/Library/LaunchDaemons/org.homekhelper.daemon.plist"),
+                "http://127.0.0.1:9080/api/v1/health",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_launchd_activation_config(
+                "other.service",
+                Path::new("/Library/LaunchDaemons/org.homekhelper.daemon.plist"),
+                "http://127.0.0.1:9080/api/v1/health",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_launchd_activation_config(
+                "org.homekhelper.daemon",
+                Path::new("/tmp/unreviewed.plist"),
+                "http://127.0.0.1:9080/api/v1/health",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_launchd_activation_config(
+                "org.homekhelper.daemon",
+                Path::new("/Library/LaunchDaemons/org.homekhelper.daemon.plist"),
+                "https://example.invalid/api/v1/health",
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn pointer_only_activation_requires_an_explicit_acknowledgement() {
