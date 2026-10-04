@@ -8,13 +8,14 @@ use homekhelper_privileged::{
     WireGuardInterfaceApply, handle_request, plan, request_from_reader,
 };
 use serde::Deserialize;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::{
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -1752,6 +1753,7 @@ fn rollback_newly_created_managed_volumes(volumes: &[NewlyCreatedManagedVolume])
     }
 }
 
+#[cfg(target_os = "linux")]
 fn filesystem_is_btrfs(path: &Path) -> Result<bool> {
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .context("managed volume path contains a NUL byte")?;
@@ -1766,6 +1768,13 @@ fn filesystem_is_btrfs(path: &Path) -> Result<bool> {
     const BTRFS_SUPER_MAGIC: libc::c_long = 0x9123_683e_u32 as libc::c_long;
     // SAFETY: `statfs` returned success above, so libc initialized the entire `stat` value.
     Ok(unsafe { stat.assume_init() }.f_type == BTRFS_SUPER_MAGIC)
+}
+
+/// Btrfs is a Linux-only managed-volume backend.  macOS uses the APFS SnapshotFS backend and
+/// must report that a path is not Btrfs rather than depending on Linux `statfs` layout details.
+#[cfg(not(target_os = "linux"))]
+fn filesystem_is_btrfs(_: &Path) -> Result<bool> {
+    Ok(false)
 }
 
 fn run_btrfs<const N: usize>(arguments: [&str; N]) -> Result<()> {
