@@ -82,7 +82,7 @@ use homekhelper_wasm_runtime::{
 use homekhelper_webauthn::PasskeyService;
 use sha2::Digest;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
@@ -711,8 +711,12 @@ impl GenerationJobController for UnixSocketGenerationJobController {
         }
         fs::create_dir_all(&root)?;
         let result = (|| -> Result<()> {
+            let mut paths = BTreeSet::new();
             for file in files {
                 let destination = self.artifact_destination(id, &file.path)?;
+                if !paths.insert(file.path) {
+                    anyhow::bail!("generation artifact contains a duplicate path")
+                }
                 let parent = destination
                     .parent()
                     .context("generation artifact has no parent")?;
@@ -1290,6 +1294,25 @@ mod tests {
                         path: "../escape".into(),
                         contents: Vec::new(),
                     }],
+                )
+                .await
+                .is_err()
+        );
+        let duplicate = controller.create(false).await.unwrap();
+        assert!(
+            controller
+                .stage(
+                    &duplicate.id,
+                    vec![
+                        GenerationArtifactFile {
+                            path: "generation.json".into(),
+                            contents: b"{}".to_vec(),
+                        },
+                        GenerationArtifactFile {
+                            path: "generation.json".into(),
+                            contents: b"{}".to_vec(),
+                        },
+                    ],
                 )
                 .await
                 .is_err()
