@@ -77,6 +77,7 @@ run make release-preflight
 # These operate only inside the explicitly supplied guest. `install` is repeated first so every
 # later assertion covers the binaries built from this candidate checkout.
 run make install-vm-e2e
+run env HOMEKHELPER_RUN_BUILDD_VM_E2E=1 make buildd-vm-e2e
 run bootstrap_acceptance_administrator
 run make policy-vm-e2e
 run make api-e2e

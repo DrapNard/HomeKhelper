@@ -32,6 +32,7 @@ make shares-vm-e2e
 make webdav-vm-e2e
 make secrets-vm-e2e
 make ui-vm-e2e
+HOMEKHELPER_RUN_BUILDD_VM_E2E=1 make buildd-vm-e2e
 ```
 
 The candidate-wide composition, including the isolated three-node mesh and Btrfs-volume
