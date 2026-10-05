@@ -24,7 +24,7 @@ import uuid
 
 def serve(root, daemon):
     root = Path(root)
-    root.mkdir(mode=0o700)
+    root.mkdir(mode=0o700, parents=True)
     environment = {"HOME": "/tmp/homekhelper-apple-apfs-test", "PATH": "/usr/bin:/bin",
         "HOMEKHELPER_LISTEN": "127.0.0.1:19310", "HOMEKHELPER_STATE_PATH": str(root / "state.db"),
         "HOMEKHELPER_MANAGED_SHARE_ROOT": str(root / "shares"),
@@ -84,7 +84,11 @@ def run(args):
         else:
             raise RuntimeError("temporary daemon did not become healthy")
         password = secrets.token_urlsafe(24)
-        request("/api/v1/auth/bootstrap", {"username": "apfs-test", "display_name": "APFS test", "password": password})
+        request(
+            "/api/v1/auth/bootstrap",
+            {"username": "apfs-test", "display_name": "APFS test", "password": password},
+            expected=201,
+        )
         headers["x-csrf-token"] = request("/api/v1/auth/login", {"username": "apfs-test", "password": password})["csrf_token"]
         document = (f"services:\n  web:\n    image: {args.image}\n    volumes: [data:/data]\nvolumes:\n  data:\n"
                     f"    x-homekhelper:\n      apfs:\n        id: {volume_id}\n        container: {args.apfs_container}\n"

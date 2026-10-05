@@ -313,13 +313,49 @@ fn parse_published_ports(input: &serde_json::Value) -> Result<Vec<ApplePublished
     Ok(ports)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum AppleNetworkInput {
+    Name(String),
+    AppNetwork(ApplePersistedNetwork),
+}
+
+/// Apps/Compose persists network policy alongside its generated runtime name. The Apple runtime
+/// consumes only the validated name; an arbitrary object is never accepted.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplePersistedNetwork {
+    name: String,
+    #[serde(default)]
+    exposure: Option<AppleNetworkExposure>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AppleNetworkExposure {
+    Internal,
+    External,
+}
+
 fn parse_networks(input: &serde_json::Value, supported: bool) -> Result<Vec<String>> {
-    let networks: Vec<String> = input
+    let networks: Vec<AppleNetworkInput> = input
         .get("networks")
         .cloned()
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
+    let networks = networks
+        .into_iter()
+        .map(|network| match network {
+            AppleNetworkInput::Name(name) => name,
+            AppleNetworkInput::AppNetwork(ApplePersistedNetwork { name, exposure }) => {
+                // Deserialization validates the optional persisted policy value. It is enforced
+                // by the apps/reverse-proxy layers; `container` only receives a network name.
+                let _ = exposure;
+                name
+            }
+        })
+        .collect::<Vec<_>>();
     if networks.len() > 16 || networks.iter().any(|network| !valid_network_name(network)) {
         bail!("container network is invalid")
     }
@@ -1199,6 +1235,25 @@ mod tests {
             "web",
         )
         .is_err());
+    }
+
+    #[test]
+    fn accepts_apps_persisted_network_metadata_without_accepting_unknown_shapes() {
+        assert_eq!(
+            parse_networks(
+                &serde_json::json!({"networks":[{"name":"project-default","exposure":"internal"}]}),
+                true,
+            )
+            .unwrap(),
+            vec!["project-default"]
+        );
+        assert!(
+            parse_networks(
+                &serde_json::json!({"networks":[{"name":"project-default","unexpected":true}]}),
+                true,
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
