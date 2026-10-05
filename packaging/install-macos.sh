@@ -76,6 +76,9 @@ if [[ $user_exists == true ]]; then
     [[ $service_shell == /usr/bin/false || $service_shell == /usr/sbin/nologin ]] || fail 'existing account is not a disabled-login service account'
     service_group=$(id -gn "$service_user")
     [[ $(dscl . -read "/Groups/$service_group" PrimaryGroupID | awk '{print $2}') == "$service_gid" ]] || fail 'existing service account and group IDs do not match'
+    if ! dscl . -read "/Users/$service_user" NFSHomeDirectory >/dev/null 2>&1; then
+        dscl . -create "/Users/$service_user" NFSHomeDirectory "$state_directory"
+    fi
 else
     [[ $group_exists == false ]] || fail 'group exists without service user; provision a reviewed service account first'
     service_uid=''

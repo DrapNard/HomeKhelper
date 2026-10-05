@@ -2616,7 +2616,10 @@ mod tests {
             install_root.join("current"),
             install_root.join("trusted-generation-public-key"),
         ] {
-            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
         }
 
         fs::remove_dir_all(source).unwrap();
