@@ -3,7 +3,7 @@
   "scripts": {
     "format": "prettier --write \"web/**/*.{js,css,html}\"",
     "format:check": "prettier --check \"web/**/*.{js,css,html}\"",
-    "check": "npm run format:check && node --check web/app.js"
+    "check": "npm run format:check && node --check web/app.js && node tools/web_elevation_test.mjs"
   },
   "devDependencies": {
     "prettier": "3.9.6"
