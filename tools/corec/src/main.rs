@@ -1529,7 +1529,12 @@ impl ActivationHooks for LaunchdActivationHooks {
     }
 
     fn health_check(&mut self, _: Uuid) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        // `bootstrap system` returns once launchd has accepted the plist, not once the
+        // daemon has bound its listener.  On a freshly booted or busy Mac, launchd can
+        // defer that first execution long enough to exceed the Linux-oriented 15-second
+        // gate.  Keep activation bounded, but give both the candidate and a rollback
+        // service a realistic window to become observable.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut last_error = None;
         while std::time::Instant::now() < deadline {
             match self.health_once() {
