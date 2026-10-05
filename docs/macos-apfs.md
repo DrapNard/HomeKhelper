@@ -36,7 +36,9 @@ volume is unmounted. Deletion requires a recorded workload, an unmounted volume,
 and the exact confirmation `delete-apfs:<workload-uuid>`.
 
 Creation requires a nonzero quota of at least one MiB. Reservation cannot exceed
-quota. The provider does not erase disks or containers. Failed or interrupted
+quota or the container's live free capacity. Quota cannot exceed container capacity.
+The helper serializes mutations with a root-owned lock, including direct CLI calls.
+The provider does not erase disks or containers. Failed or interrupted
 creation can leave an unrecorded role-less volume, which requires administrator
 inspection; the helper refuses to silently adopt or delete such a volume.
 
