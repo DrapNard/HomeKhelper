@@ -1581,6 +1581,20 @@ fn harden_generation_payload(path: &Path) -> Result<()> {
             path.display()
         )
     }
+    #[cfg(unix)]
+    {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let entry = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        // SAFETY: entry owns its live descriptor; geteuid/getegid take no arguments.
+        // macOS copyfile may preserve source ownership, allowing that account to
+        // chmod a supposedly immutable payload unless installation takes ownership.
+        if unsafe { libc::fchown(entry.as_raw_fd(), libc::geteuid(), libc::getegid()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
     if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
             harden_generation_payload(&entry?.path())?;
