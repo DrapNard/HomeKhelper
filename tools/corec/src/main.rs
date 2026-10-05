@@ -673,6 +673,15 @@ pub trait ActivationHooks {
     fn run_migrations(&mut self, generation: Uuid) -> Result<()>;
     fn restart(&mut self, generation: Option<Uuid>) -> Result<()>;
     fn health_check(&mut self, generation: Uuid) -> Result<()>;
+    /// Verify that the recovered daemon is actually serving before activation reports rollback.
+    /// A fallback package has no generation UUID; platform hooks may still override this method
+    /// to health-check it directly.
+    fn recovery_health_check(&mut self, generation: Option<Uuid>) -> Result<()> {
+        if let Some(generation) = generation {
+            self.health_check(generation)?;
+        }
+        Ok(())
+    }
     fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()>;
     /// Release a snapshot that is no longer required after a healthy activation. Implementations
     /// may retain it when cleanup fails, but must never discard it before the health gate.
@@ -770,7 +779,8 @@ pub fn activate_transactionally<H: ActivationHooks>(
         if let Some(snapshot) = snapshot {
             hooks.restore_snapshot(snapshot)?;
         }
-        hooks.restart(old_current)
+        hooks.restart(old_current)?;
+        hooks.recovery_health_check(old_current)
     })();
     match rollback {
         Ok(()) => Err(activation_error.context("generation activation failed and was rolled back")),
@@ -1081,6 +1091,10 @@ impl ActivationHooks for SystemdActivationHooks {
             std::thread::sleep(Duration::from_millis(250));
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("health check timed out")))
+    }
+
+    fn recovery_health_check(&mut self, _: Option<Uuid>) -> Result<()> {
+        self.health_check(Uuid::nil())
     }
 
     fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
@@ -1525,6 +1539,10 @@ impl ActivationHooks for LaunchdActivationHooks {
             std::thread::sleep(Duration::from_millis(250));
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("health check timed out")))
+    }
+
+    fn recovery_health_check(&mut self, _: Option<Uuid>) -> Result<()> {
+        self.health_check(Uuid::nil())
     }
 
     fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
@@ -2722,6 +2740,7 @@ mod tests {
                 format!("health:{second_id}"),
                 "restore:managed-state".into(),
                 format!("restart:Some({first_id})"),
+                format!("health:{first_id}"),
             ]
         );
         fs::remove_dir_all(first).unwrap();
