@@ -40,6 +40,7 @@ homekhelper-module-backup-sftp = { path = "../../modules/backup-sftp" }
 homekhelper-module-backup-smb = { path = "../../modules/backup-smb" }
 homekhelper-module-sync = { path = "../../modules/sync" }
 homekhelper-module-storage = { path = "../../modules/storage" }
+homekhelper-module-storage-apfs = { path = "../../modules/storage-apfs" }
 homekhelper-module-storage-format = { path = "../../modules/storage-format" }
 homekhelper-module-smart = { path = "../../modules/smart" }
 homekhelper-module-monitoring = { path = "../../modules/monitoring" }

@@ -1422,6 +1422,22 @@ dependencies = [
  "homekhelper-plugin-api",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "homekhelper-module-storage-apfs"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "homekhelper-module-storage",
+ "homekhelper-plugin-api",
+ "homekhelper-privileged",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1755,6 +1771,7 @@ dependencies = [
  "homekhelper-module-shares",
  "homekhelper-module-smart",
  "homekhelper-module-storage",
+ "homekhelper-module-storage-apfs",
  "homekhelper-module-storage-format",
  "homekhelper-module-sync",
  "homekhelper-module-system",

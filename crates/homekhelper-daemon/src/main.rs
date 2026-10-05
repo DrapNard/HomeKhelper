@@ -57,8 +57,9 @@ use homekhelper_module_reverse_proxy_traefik::{
 use homekhelper_module_shares::{SharesPlugin, UnixSocketShareApplier};
 #[cfg(target_os = "linux")]
 use homekhelper_module_smart::SmartPlugin;
-#[cfg(target_os = "linux")]
 use homekhelper_module_storage::StoragePlugin;
+#[cfg(target_os = "macos")]
+use homekhelper_module_storage_apfs::ApfsPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_storage_format::{StorageFormatPlugin, UnixSocketStorageFormatter};
 use homekhelper_module_sync::SyncPlugin;
@@ -1035,8 +1036,11 @@ async fn main() -> Result<()> {
             &sync_data_root,
         )))
         .await?;
-    #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(StoragePlugin)).await?;
+    #[cfg(target_os = "macos")]
+    core.plugins
+        .register(Arc::new(ApfsPlugin::new(config.privileged_socket.clone())))
+        .await?;
     #[cfg(target_os = "linux")]
     if config.storage_format_runtime {
         core.plugins

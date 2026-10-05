@@ -9,6 +9,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod apfs;
+
 /// One helper request is intentionally small: it contains typed share definitions, never file
 /// contents or arbitrary commands.
 pub const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
@@ -18,6 +20,73 @@ pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 256 * 1024;
 /// unbounded memory transfer through the daemon.
 pub const MAX_HOST_DIRECTORY_ENTRIES: usize = 512;
 pub const MAX_HOST_TEXT_WRITE_BYTES: usize = 512 * 1024;
+
+/// Managed APFS mutations identify workload volumes by opaque UUID, never by a caller-selected
+/// disk path. Containers must be enrolled in a root-owned registry before creation is allowed.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ApfsVolumeCommand {
+    Create {
+        id: Uuid,
+        container: Uuid,
+        quota_bytes: u64,
+        reserve_bytes: u64,
+    },
+    Mount {
+        id: Uuid,
+    },
+    Unmount {
+        id: Uuid,
+    },
+    Delete {
+        id: Uuid,
+        confirmation: String,
+    },
+}
+
+impl ApfsVolumeCommand {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Create { id, .. }
+            | Self::Mount { id }
+            | Self::Unmount { id }
+            | Self::Delete { id, .. } => *id,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.id().is_nil() {
+            bail!("APFS workload identifier cannot be nil")
+        }
+        match self {
+            Self::Create {
+                container,
+                quota_bytes,
+                reserve_bytes,
+                ..
+            } => {
+                if container.is_nil() || *quota_bytes < 1024 * 1024 || reserve_bytes > quota_bytes {
+                    bail!("APFS container, quota, or reserve is invalid")
+                }
+            }
+            Self::Delete { id, confirmation } if confirmation != &format!("delete-apfs:{id}") => {
+                bail!("APFS deletion confirmation does not match the workload")
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ManagedApfsVolume {
+    pub id: Uuid,
+    pub volume_uuid: Uuid,
+    pub container_uuid: Uuid,
+    pub mount_path: PathBuf,
+    pub quota_bytes: u64,
+    pub reserve_bytes: u64,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct HostFilesystemEntry {
@@ -474,6 +543,9 @@ pub enum PrivilegedRequest {
     FormatStorage {
         command: StorageFormatCommand,
     },
+    ManageApfsVolume {
+        command: ApfsVolumeCommand,
+    },
     /// Request one confirmed host power transition. Authorization is enforced by the daemon;
     /// this exact confirmation is independently checked here before the fixed platform action.
     Power {
@@ -505,6 +577,9 @@ pub enum PrivilegedResponse {
     StorageFormatted {
         device: PathBuf,
         filesystem: StorageFilesystemFormat,
+    },
+    ApfsVolumeManaged {
+        volume: ManagedApfsVolume,
     },
     PowerScheduled {
         action: PowerAction,
@@ -643,6 +718,9 @@ pub trait SystemActions {
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
     fn format_storage(&self, command: &StorageFormatCommand) -> Result<()>;
+    fn manage_apfs_volume(&self, _: &ApfsVolumeCommand) -> Result<ManagedApfsVolume> {
+        bail!("managed APFS volumes are unavailable on this platform")
+    }
     fn power(&self, _: &PowerAction) -> Result<()> {
         bail!("host power management is unavailable")
     }
@@ -891,6 +969,15 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::ManageApfsVolume { command } => match command
+            .validate()
+            .and_then(|()| actions.manage_apfs_volume(command))
+        {
+            Ok(volume) => PrivilegedResponse::ApfsVolumeManaged { volume },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
         PrivilegedRequest::FormatStorage { command } => match validate_storage_format(command) {
             Ok(()) => match actions.format_storage(command) {
                 Ok(()) => PrivilegedResponse::StorageFormatted {

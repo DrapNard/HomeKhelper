@@ -39,6 +39,7 @@ members = [
   "modules/backup-smb",
   "modules/sync",
   "modules/storage",
+  "modules/storage-apfs",
   "modules/storage-format",
   "modules/reverse-proxy",
   "modules/reverse-proxy-caddy",
