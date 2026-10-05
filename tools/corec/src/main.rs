@@ -1273,7 +1273,7 @@ fn restore_state(snapshot: &StateBackup, state_db: &Path) -> Result<()> {
             return Err(std::io::Error::last_os_error().into());
         }
         // SAFETY: same live descriptor; restoring only ordinary permission bits.
-        if unsafe { libc::fchmod(destination.as_raw_fd(), file.mode) } != 0 {
+        if unsafe { libc::fchmod(destination.as_raw_fd(), file.mode as libc::mode_t) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         destination.sync_all()?;
