@@ -56,6 +56,32 @@ pub fn verify_managed_volume<'a>(
     })
 }
 
+/// `diskutil info -plist` uses an explicit empty mount-point string for an unmounted volume.
+/// Some macOS versions omit a `Mounted` boolean entirely. Absence of the mount-point field is
+/// an error rather than evidence that deletion would be safe.
+pub fn verified_mount_point(info: &Value, uuid: Uuid) -> Result<Value> {
+    if info["VolumeUUID"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        != Some(uuid)
+    {
+        bail!("APFS volume information returned a different identity")
+    }
+    let point = info["MountPoint"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("APFS mount state is unavailable"))?;
+    if let Some(mounted) = info["Mounted"].as_bool()
+        && mounted == point.is_empty()
+    {
+        bail!("APFS mount information is inconsistent")
+    }
+    if point.is_empty() {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::String(point.into()))
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn manage(_: &ApfsVolumeCommand) -> Result<ManagedApfsVolume> {
     bail!("managed APFS volumes require macOS")
@@ -205,26 +231,7 @@ mod macos {
             Some(plist),
         )?;
         let info: Value = serde_json::from_slice(&bytes)?;
-        if info["VolumeUUID"]
-            .as_str()
-            .and_then(|value| Uuid::parse_str(value).ok())
-            != Some(uuid)
-        {
-            bail!("APFS volume information returned a different identity")
-        }
-        let mounted = info["Mounted"]
-            .as_bool()
-            .context("APFS mounted state is unavailable")?;
-        let mount_point = if mounted {
-            Value::String(
-                info["MountPoint"]
-                    .as_str()
-                    .context("mounted APFS volume has no mount point")?
-                    .into(),
-            )
-        } else {
-            Value::Null
-        };
+        let mount_point = verified_mount_point(&info, uuid)?;
         for container in live["Containers"]
             .as_array_mut()
             .context("APFS container list is missing")?
@@ -525,6 +532,31 @@ mod tests {
             }
             .validate()
             .is_ok()
+        );
+    }
+    #[test]
+    fn mount_state_requires_explicit_identity_and_path() {
+        let uuid = Uuid::new_v4();
+        assert_eq!(
+            verified_mount_point(&json!({"VolumeUUID":uuid,"MountPoint":""}), uuid).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            verified_mount_point(&json!({"VolumeUUID":uuid,"MountPoint":"/managed"}), uuid)
+                .unwrap(),
+            json!("/managed")
+        );
+        assert!(verified_mount_point(&json!({"VolumeUUID":uuid}), uuid).is_err());
+        assert!(
+            verified_mount_point(
+                &json!({"VolumeUUID":uuid,"MountPoint":"","Mounted":true}),
+                uuid
+            )
+            .is_err()
+        );
+        assert!(
+            verified_mount_point(&json!({"VolumeUUID":Uuid::new_v4(),"MountPoint":""}), uuid)
+                .is_err()
         );
     }
 }

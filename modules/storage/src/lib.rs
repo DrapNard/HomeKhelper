@@ -277,7 +277,14 @@ pub fn apfs_inventory_json() -> Result<serde_json::Value> {
             // APFS list omits mount paths. Query exact volume identity rather than assuming that
             // absence means unmounted (including sealed system snapshot mounts).
             let info = diskutil_json(&["info", "-plist", id])?;
-            volume["MountPoint"] = info["MountPoint"].clone();
+            let point = info["MountPoint"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("APFS mount state is missing"))?;
+            volume["MountPoint"] = if point.is_empty() {
+                serde_json::Value::Null
+            } else {
+                point.into()
+            };
         }
     }
     Ok(value)
