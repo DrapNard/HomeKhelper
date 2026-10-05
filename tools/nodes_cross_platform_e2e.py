@@ -35,11 +35,14 @@ def serve(root, daemon):
         HOMEKHELPER_NODES_ENABLED="true",
         HOMEKHELPER_NODES_TRANSPORT_CA_CERTIFICATE=str(root / "ca.pem"),
     )
+    if sys.platform == "darwin":
+        environment["HOMEKHELPER_SECRET_BACKEND"] = "encrypted-vault"
     # Do not inherit configuration for the installed production daemon.
     for name in list(environment):
         if name.startswith("HOMEKHELPER_") and name not in {
             "HOMEKHELPER_LISTEN", "HOMEKHELPER_STATE_PATH", "HOMEKHELPER_MANAGED_SHARE_ROOT",
             "HOMEKHELPER_NODES_ENABLED", "HOMEKHELPER_NODES_TRANSPORT_CA_CERTIFICATE",
+            "HOMEKHELPER_SECRET_BACKEND",
         }:
             del environment[name]
 
@@ -106,6 +109,8 @@ class Node:
     def secret(self, homectl, key, value):
         command = shlex.join([homectl, "secret", "put", "nodes.transport", key,
                               "--state-path", self.root + "/state.db"])
+        if self.url.endswith(":19302"):
+            command = "HOMEKHELPER_SECRET_BACKEND=encrypted-vault " + command
         subprocess.run(self.ssh + [command], input=value.encode(), check=True, stdout=subprocess.DEVNULL)
 
 
@@ -119,7 +124,6 @@ def run(args):
     secret_key = "cross-" + run_id
     remote_roots = []
     processes = []
-    mac_secret_written = False
     with tempfile.TemporaryDirectory(prefix="hkh-cross-nodes-") as directory:
         directory = Path(directory)
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -175,7 +179,6 @@ def run(args):
             mac.post("accept_enrollment", linux.post("create_enrollment_request", {}))
             linux.secret(args.vm_homectl, secret_key, mac.request("/api/v1/auth/tokens", {})["token"])
             mac.secret(args.mac_homectl, secret_key, linux.request("/api/v1/auth/tokens", {})["token"])
-            mac_secret_written = True
             for node, peer in ((linux, "macos"), (mac, "linux")):
                 node.post("configure_transport", {"node_id": peer, "endpoint": "https://127.0.0.1:19500/",
                                                    "credential_secret_key": secret_key})
@@ -212,10 +215,6 @@ def run(args):
                     if process.poll() is None:
                         process.terminate()
                         process.wait(timeout=10)
-            if mac_secret_written:
-                subprocess.run(mac_ssh + [shlex.join(["/usr/bin/security", "delete-generic-password", "-s",
-                    "app.homekhelper.nodes.transport", "-a", secret_key])], check=True,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for ssh, root in remote_roots:
                 assert root.startswith("/tmp/hkh-cross-nodes.")
                 subprocess.run(ssh + ["rm -rf -- " + shlex.quote(root)], check=True)

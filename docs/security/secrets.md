@@ -31,6 +31,19 @@ Access is capability-controlled.
 The preferred backend uses the system Keychain through Apple's security
 APIs.
 
+Unattended macOS LaunchDaemons can explicitly select
+`HOMEKHELPER_SECRET_BACKEND=encrypted-vault` when their service account has no
+unlocked Keychain session. Set the same value for `homectl secret put` executed
+as that service account. Keychain remains the default; a Keychain failure never
+automatically switches storage. Unknown backend values fail closed.
+
+This mode uses the existing XChaCha20-Poly1305 vault, a randomly generated
+0600 master-key file and 0700 directories owned by the service account. It
+protects stored secret payloads, but an attacker who obtains both the vault
+and its local master key can decrypt it. Use FileVault and independently kept
+vault recovery material; this mode does not claim Secure Enclave protection.
+Existing Keychain entries are not migrated automatically.
+
 Examples of stored material:
 
 -   OIDC client secrets;

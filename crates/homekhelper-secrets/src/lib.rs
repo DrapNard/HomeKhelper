@@ -781,11 +781,30 @@ fn private_temporary_path(path: &Path, extension: &str) -> Result<PathBuf> {
     Ok(path.with_extension(format!("{extension}-{suffix}")))
 }
 
+/// Explicit macOS backend selection for unattended launchd accounts. Login Keychains may
+/// require interaction which a system daemon cannot provide. Selection never falls back
+/// after a Keychain error: an operator must deliberately configure the encrypted vault.
+#[cfg(any(target_os = "macos", test))]
+fn configured_macos_store(root: &Path, backend: Option<&str>) -> Box<dyn SecretStore> {
+    match backend {
+        None | Some("keychain") => Box::new(MacOsKeychainStore::new("app.homekhelper")),
+        Some("encrypted-vault") => match EncryptedVaultStore::new(root) {
+            Ok(store) => Box::new(store),
+            Err(_) => Box::new(UnavailableSecretStore),
+        },
+        Some(_) => Box::new(UnavailableSecretStore),
+    }
+}
+
 pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
     #[cfg(target_os = "macos")]
     {
-        let _ = root;
-        Box::new(MacOsKeychainStore::new("app.homekhelper"))
+        let backend = match std::env::var("HOMEKHELPER_SECRET_BACKEND") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => return Box::new(UnavailableSecretStore),
+        };
+        configured_macos_store(root.as_ref(), backend.as_deref())
     }
     #[cfg(target_os = "linux")]
     {
@@ -843,6 +862,43 @@ mod tests {
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         ))
+    }
+
+    #[tokio::test]
+    async fn unattended_macos_vault_requires_explicit_selection_and_persists_ciphertext() {
+        let root = temporary_vault_root();
+        assert!(matches!(
+            configured_macos_store(&root, None).kind(),
+            SecretBackendKind::MacOsKeychain
+        ));
+        assert!(!root.exists());
+        let store = configured_macos_store(&root, Some("encrypted-vault"));
+        assert!(matches!(store.kind(), SecretBackendKind::EncryptedVault));
+        store
+            .put("nodes", "identity", b"headless-secret-material")
+            .await
+            .unwrap();
+        let payload = std::fs::read(root.join("nodes/identity.secret")).unwrap();
+        assert!(
+            !payload
+                .windows(b"headless-secret-material".len())
+                .any(|window| window == b"headless-secret-material")
+        );
+        drop(store);
+        let reopened = configured_macos_store(&root, Some("encrypted-vault"));
+        assert_eq!(
+            reopened.get("nodes", "identity").await.unwrap().unwrap(),
+            b"headless-secret-material"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_macos_backend_selection_does_not_create_or_downgrade_storage() {
+        let root = temporary_vault_root();
+        let store = configured_macos_store(&root, Some("plaintext"));
+        assert!(store.put("nodes", "identity", b"secret").await.is_err());
+        assert!(!root.exists());
     }
 
     struct FailingSecretStore;
