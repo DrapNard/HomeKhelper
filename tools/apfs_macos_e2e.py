@@ -9,6 +9,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import pwd
+import stat
 import subprocess
 import sys
 import uuid
@@ -72,7 +74,6 @@ def main():
         return volume
 
     created = False
-    mounted = False
     try:
         request(
             "create",
@@ -89,17 +90,43 @@ def main():
         )
         created = True
         request("mount")
-        mounted = True
-        payload = b"homekhelper-managed-apfs-roundtrip\n"
         target = mount / "roundtrip.txt"
         assert mount.resolve() == mount
-        with target.open("xb") as output:
-            output.write(payload)
-        assert target.read_bytes() == payload
+        account = pwd.getpwnam("homekhelper")
+        metadata = mount.stat()
+        assert metadata.st_uid == account.pw_uid
+        assert metadata.st_gid == account.pw_gid
+        assert stat.S_IMODE(metadata.st_mode) == 0o700
+        assert mount.parent.stat().st_uid == 0
+        assert not (stat.S_IMODE(mount.parent.stat().st_mode) & 0o022)
+        subprocess.run(
+            [
+                "/usr/bin/sudo", "-n", "-u", "homekhelper", "/usr/bin/python3", "-I", "-c",
+                "import pathlib,sys; p=pathlib.Path(sys.argv[1]); "
+                "data=b'homekhelper-managed-apfs-roundtrip\\n'; "
+                "p.write_bytes(data); assert p.read_bytes()==data",
+                str(target),
+            ],
+            check=True,
+            timeout=10,
+        )
+        # APFS ownership must actually be enabled: chmod alone is insufficient on a noowners
+        # volume. An unrelated account must not be able to read the service-owned directory.
+        subprocess.run(
+            [
+                "/usr/bin/sudo", "-n", "-u", "nobody", "/usr/bin/python3", "-I", "-c",
+                "import pathlib,sys\n"
+                "try: pathlib.Path(sys.argv[1]).read_bytes()\n"
+                "except PermissionError: sys.exit(0)\n"
+                "sys.exit(1)",
+                str(target),
+            ],
+            check=True,
+            timeout=10,
+        )
         request("delete", confirmation=f"delete-apfs:{workload}", expect_rejected=True)
         request("delete", confirmation="delete-apfs:wrong-id", expect_rejected=True)
         request("unmount")
-        mounted = False
         request("delete", confirmation=f"delete-apfs:{workload}")
         created = False
         after = inventory()
@@ -110,6 +137,7 @@ def main():
             for candidate in container["Volumes"]
         )
         print("Managed APFS create/quota/mount/write/read/unmount/delete passed.")
+        print("Service UID write/read passed with mode0700; unrelated account read denied.")
         print("Foreign-container and mounted-volume deletion rejected; protected volumes unchanged.")
     finally:
         if created:
