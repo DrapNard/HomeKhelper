@@ -1112,11 +1112,174 @@ struct LaunchdActivationHooks {
     plist: PathBuf,
     runtime_link: PathBuf,
     health_url: Url,
+    working_state: Option<StateBackup>,
 }
 
 struct StateBackup {
     directory: PathBuf,
-    files: Vec<PathBuf>,
+    state_directory: fs::File,
+    files: Vec<BackedUpStateFile>,
+}
+
+struct BackedUpStateFile {
+    name: std::ffi::OsString,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+#[cfg(unix)]
+fn open_state_entry(
+    directory: &fs::File,
+    name: &std::ffi::OsStr,
+    create: bool,
+) -> Result<fs::File> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    };
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    let flags = if create {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+    } else {
+        libc::O_RDONLY | libc::O_NONBLOCK
+    };
+    // SAFETY: the borrowed directory descriptor remains live and name is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: openat returned a new descriptor and this File becomes its sole owner.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    if !file.metadata()?.is_file() {
+        bail!("managed state entry must be a regular file");
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_state_directory(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    Ok(fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?)
+}
+
+#[cfg(unix)]
+fn backup_state(
+    state_directory: &Path,
+    state_db: &Path,
+    backup_parent: &Path,
+) -> Result<StateBackup> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if state_db.parent() != Some(state_directory) {
+        bail!("state database must be a direct child of the managed state directory");
+    }
+    let state = open_state_directory(state_directory)?;
+    let parent = fs::symlink_metadata(backup_parent)?;
+    // SAFETY: geteuid has no pointer arguments or memory preconditions.
+    let caller_uid = unsafe { libc::geteuid() };
+    if !parent.is_dir()
+        || parent.file_type().is_symlink()
+        || parent.mode() & 0o022 != 0
+        || parent.uid() != caller_uid
+    {
+        bail!("backup parent must be a protected directory");
+    }
+    let directory = backup_parent.join(format!(".state-backup-{}", Uuid::new_v4()));
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    let backup = open_state_directory(&directory)?;
+    let mut files = Vec::new();
+    let result = (|| -> Result<()> {
+        for path in state_file_paths(state_db) {
+            let name = path.file_name().context("state file name")?;
+            let mut source = match open_state_entry(&state, name, false) {
+                Ok(file) => file,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let metadata = source.metadata()?;
+            if metadata.nlink() != 1 {
+                bail!("managed state files must not have hard links");
+            }
+            let mut destination = open_state_entry(&backup, name, true)?;
+            std::io::copy(&mut source, &mut destination)?;
+            destination.sync_all()?;
+            files.push(BackedUpStateFile {
+                name: name.to_owned(),
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+                mode: metadata.mode() & 0o777,
+            });
+        }
+        backup.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&directory);
+        return Err(error);
+    }
+    Ok(StateBackup {
+        directory,
+        state_directory: state,
+        files,
+    })
+}
+
+fn state_file_paths(state_db: &Path) -> [PathBuf; 3] {
+    [
+        state_db.to_owned(),
+        PathBuf::from(format!("{}-wal", state_db.display())),
+        PathBuf::from(format!("{}-shm", state_db.display())),
+    ]
+}
+
+#[cfg(unix)]
+fn restore_state(snapshot: &StateBackup, state_db: &Path) -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let backup = open_state_directory(&snapshot.directory)?;
+    // Clear every SQLite sidecar, including those created only by the failed generation.
+    for path in state_file_paths(state_db) {
+        let name = std::ffi::CString::new(path.file_name().context("state file name")?.as_bytes())?;
+        // SAFETY: the pinned directory descriptor is live; unlinkat never follows the entry.
+        if unsafe { libc::unlinkat(snapshot.state_directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
+        }
+    }
+    for file in &snapshot.files {
+        let mut source = open_state_entry(&backup, &file.name, false)?;
+        let mut destination = open_state_entry(&snapshot.state_directory, &file.name, true)?;
+        std::io::copy(&mut source, &mut destination)?;
+        // SAFETY: destination owns its live descriptor; UID/GID/mode came from the original fd.
+        if unsafe { libc::fchown(destination.as_raw_fd(), file.uid, file.gid) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: same live descriptor; restoring only ordinary permission bits.
+        if unsafe { libc::fchmod(destination.as_raw_fd(), file.mode) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        destination.sync_all()?;
+    }
+    snapshot.state_directory.sync_all()?;
+    Ok(())
 }
 
 impl LaunchdActivationHooks {
@@ -1143,6 +1306,7 @@ impl LaunchdActivationHooks {
             plist,
             runtime_link: PathBuf::from("/Library/Application Support/HomeKhelper/current-daemon"),
             health_url: Url::parse(&health_url)?,
+            working_state: None,
         })
     }
 
@@ -1195,15 +1359,18 @@ impl LaunchdActivationHooks {
             ],
             true,
         )?;
-        let expected = generation.map(|id| {
-            self.generation_root
-                .join(id.to_string())
-                .join("bin/homekhelperd")
-        });
+        let expected = generation.map_or_else(
+            || PathBuf::from("/usr/local/libexec/homekhelperd"),
+            |id| {
+                self.generation_root
+                    .join(id.to_string())
+                    .join("bin/homekhelperd")
+            },
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             if let Ok(target) = fs::read_link(&self.runtime_link)
-                && expected.as_ref().is_none_or(|path| &target == path)
+                && target == expected
             {
                 return Ok(());
             }
@@ -1227,14 +1394,6 @@ impl LaunchdActivationHooks {
         )?;
         let target = self.service_target();
         self.launchctl(&["kickstart", "-k", &target], true)
-    }
-
-    fn state_paths(&self) -> [PathBuf; 3] {
-        [
-            self.state_db.clone(),
-            PathBuf::from(format!("{}-wal", self.state_db.display())),
-            PathBuf::from(format!("{}-shm", self.state_db.display())),
-        ]
     }
 
     fn health_once(&self) -> Result<()> {
@@ -1294,36 +1453,21 @@ impl ActivationHooks for LaunchdActivationHooks {
 
     fn snapshot(&mut self, _: Option<Uuid>) -> Result<Option<Self::Snapshot>> {
         self.stop_service(true)?;
-        let backups = self.state_directory.join(".generation-backups");
-        fs::create_dir_all(&backups).context("create launchd state backup parent")?;
-        let directory = backups.join(Uuid::new_v4().to_string());
-        fs::create_dir(&directory).context("create launchd state backup")?;
-        let result = (|| -> Result<Vec<PathBuf>> {
-            let mut files = Vec::new();
-            for source in self.state_paths() {
-                if !source.exists() {
-                    continue;
+        #[cfg(unix)]
+        {
+            let snapshot =
+                backup_state(&self.state_directory, &self.state_db, &self.generation_root)?;
+            match backup_state(&self.state_directory, &self.state_db, &self.generation_root) {
+                Ok(working) => self.working_state = Some(working),
+                Err(error) => {
+                    let _ = fs::remove_dir_all(snapshot.directory);
+                    return Err(error);
                 }
-                let metadata = fs::symlink_metadata(&source)?;
-                if !metadata.is_file() || metadata.file_type().is_symlink() {
-                    bail!("managed state file is not a regular file")
-                }
-                let name = source
-                    .file_name()
-                    .context("managed state file has no name")?;
-                let destination = directory.join(name);
-                fs::copy(&source, &destination).context("back up managed state")?;
-                files.push(source);
             }
-            Ok(files)
-        })();
-        match result {
-            Ok(files) => Ok(Some(StateBackup { directory, files })),
-            Err(error) => {
-                let _ = fs::remove_dir_all(&directory);
-                Err(error)
-            }
+            Ok(Some(snapshot))
         }
+        #[cfg(not(unix))]
+        bail!("launchd state backup requires Unix")
     }
 
     fn run_migrations(&mut self, generation: Uuid) -> Result<()> {
@@ -1331,9 +1475,37 @@ impl ActivationHooks for LaunchdActivationHooks {
         if migrations.is_empty() {
             return Ok(());
         }
-        let state = StateStore::open(&self.state_db)
+        let working = self
+            .working_state
+            .as_mut()
+            .context("activation state backup missing")?;
+        let working_db = working
+            .directory
+            .join(self.state_db.file_name().context("state file name")?);
+        let state = StateStore::open(&working_db)
             .context("open managed state for declarative generation migration")?;
-        run_state_migrations(&state, generation, &migrations)
+        run_state_migrations(&state, generation, &migrations)?;
+        drop(state);
+        let database = working
+            .files
+            .iter()
+            .find(|file| file.name == self.state_db.file_name().unwrap())
+            .context("managed database backup missing")?;
+        let (uid, gid, mode) = (database.uid, database.gid, database.mode);
+        working.files.clear();
+        for path in state_file_paths(&working_db) {
+            if path.try_exists()? {
+                working.files.push(BackedUpStateFile {
+                    name: path.file_name().context("state file name")?.to_owned(),
+                    uid,
+                    gid,
+                    mode,
+                });
+            }
+        }
+        #[cfg(unix)]
+        restore_state(working, &self.state_db)?;
+        Ok(())
     }
 
     fn restart(&mut self, generation: Option<Uuid>) -> Result<()> {
@@ -1355,23 +1527,20 @@ impl ActivationHooks for LaunchdActivationHooks {
 
     fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
         self.stop_service(false)?;
-        for source in &snapshot.files {
-            if source.exists() {
-                let metadata = fs::symlink_metadata(source)?;
-                if !metadata.is_file() || metadata.file_type().is_symlink() {
-                    bail!("managed state file is not a regular file")
-                }
-                fs::remove_file(source)?;
-            }
-            let backup = snapshot
-                .directory
-                .join(source.file_name().context("state file name")?);
-            fs::copy(&backup, source).context("restore managed state")?;
+        if let Some(working) = self.working_state.take() {
+            fs::remove_dir_all(working.directory)?;
         }
+        #[cfg(unix)]
+        restore_state(&snapshot, &self.state_db)?;
+        #[cfg(not(unix))]
+        bail!("launchd state restore requires Unix");
         fs::remove_dir_all(snapshot.directory).context("remove restored launchd state backup")
     }
 
     fn commit_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+        if let Some(working) = self.working_state.take() {
+            fs::remove_dir_all(working.directory)?;
+        }
         fs::remove_dir_all(snapshot.directory).context("remove completed launchd state backup")
     }
 }
@@ -1743,6 +1912,62 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    #[test]
+    fn private_state_backup_restores_owner_mode_and_removes_new_sidecars() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let parent = temp_dir("backup-state");
+        let state = parent.join("state");
+        let generations = parent.join("generations");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir(&generations).unwrap();
+        fs::set_permissions(&generations, fs::Permissions::from_mode(0o700)).unwrap();
+        let db = state.join("state.db");
+        fs::write(&db, b"original").unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o640)).unwrap();
+        let original = fs::metadata(&db).unwrap();
+        let backup = backup_state(&state, &db, &generations).unwrap();
+        assert_eq!(
+            fs::metadata(&backup.directory).unwrap().mode() & 0o777,
+            0o700
+        );
+        fs::write(&db, b"changed").unwrap();
+        fs::write(state.join("state.db-wal"), b"new-wal").unwrap();
+        fs::write(state.join("state.db-shm"), b"new-shm").unwrap();
+        restore_state(&backup, &db).unwrap();
+        assert_eq!(fs::read(&db).unwrap(), b"original");
+        let restored = fs::metadata(&db).unwrap();
+        assert_eq!(
+            (restored.uid(), restored.gid(), restored.mode() & 0o777),
+            (original.uid(), original.gid(), 0o640)
+        );
+        assert!(!state.join("state.db-wal").exists());
+        assert!(!state.join("state.db-shm").exists());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_refuses_symbolic_database_and_hard_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let parent = temp_dir("backup-symlink");
+        let state = parent.join("state");
+        let generations = parent.join("generations");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir(&generations).unwrap();
+        fs::set_permissions(&generations, fs::Permissions::from_mode(0o700)).unwrap();
+        let secret = parent.join("secret");
+        fs::write(&secret, b"secret").unwrap();
+        let db = state.join("state.db");
+        symlink(&secret, &db).unwrap();
+        assert!(backup_state(&state, &db, &generations).is_err());
+        fs::remove_file(&db).unwrap();
+        fs::hard_link(&secret, &db).unwrap();
+        assert!(backup_state(&state, &db, &generations).is_err());
+        assert_eq!(fs::read_dir(&generations).unwrap().count(), 0);
+        fs::remove_dir_all(parent).unwrap();
+    }
 
     #[test]
     fn launchd_activation_accepts_only_the_reviewed_service_boundary() {
