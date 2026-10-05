@@ -15,6 +15,8 @@ use homekhelper_privileged::{
 use serde::Deserialize;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::DirBuilderExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -111,7 +113,7 @@ enum CommandName {
     Plan,
     /// Serve one typed request per connection on a restricted local Unix socket.
     Serve {
-        #[arg(long, default_value = "/run/homekhelper/privileged.sock")]
+        #[arg(long, default_value = default_socket_path())]
         socket: PathBuf,
         /// Only this unprivileged daemon account may submit typed requests over the socket.
         #[arg(long, default_value = "homekhelper")]
@@ -120,6 +122,40 @@ enum CommandName {
 }
 
 struct LinuxActions;
+
+const fn default_socket_path() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/var/run/homekhelper/privileged.sock"
+    } else {
+        "/run/homekhelper/privileged.sock"
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_macos_socket_directory(socket: &Path) -> Result<()> {
+    if socket != Path::new(default_socket_path()) {
+        bail!("macOS helper requires the fixed privileged socket path")
+    }
+    let parent = socket.parent().context("privileged socket parent")?;
+    match fs::symlink_metadata(parent) {
+        Ok(metadata) => {
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != 0
+                || metadata.mode() & 0o022 != 0
+            {
+                bail!("macOS privileged socket directory must be root-owned and non-writable")
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // /var/run is recreated on boot. The fixed parent is created by the root helper,
+            // never from an API-provided path, before accepting any daemon requests.
+            std::fs::DirBuilder::new().mode(0o755).create(parent)?;
+        }
+        Err(error) => return Err(error).context("inspect macOS socket directory"),
+    }
+    Ok(())
+}
 
 /// Named provider commands must not inherit a caller-controlled execution environment. The
 /// helper intentionally has no generic command API, and its fixed PATH prevents binary shadowing
@@ -2134,6 +2170,8 @@ fn serve_connection(
 fn serve(socket: &Path, allowed_user: &str) -> Result<()> {
     let allowed_uid = uid_for_user(allowed_user)?;
     let allowed_gid = gid_for_user(allowed_user)?;
+    #[cfg(target_os = "macos")]
+    prepare_macos_socket_directory(socket)?;
     let listener = bind_socket(socket, allowed_gid)?;
     let paths = HelperPaths::default();
     let actions = platform_actions();
