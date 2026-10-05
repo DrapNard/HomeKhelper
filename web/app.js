@@ -4920,14 +4920,48 @@ function renderCatalogImportEditor(root) {
 }
 
 async function pluginOperation(pluginId, operation, input) {
+  const headers = { 'content-type': 'application/json' };
+  const requiresElevation =
+    ['files.host', 'storage.format'].includes(pluginId) ||
+    (pluginId === 'storage.apfs' && input?.id !== undefined) ||
+    (['containers.docker', 'containers.podman'].includes(pluginId) &&
+      Array.isArray(input?.devices) &&
+      input.devices.length > 0);
+  if (requiresElevation) {
+    await confirmAdministratorElevation();
+    headers['x-homekhelper-host-access-token'] = sessionStorage.getItem(hostAccessTokenKey);
+  }
   return json(
     `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(operation)}`,
     {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify(input),
     },
   );
+}
+
+async function confirmAdministratorElevation() {
+  if (hostFilesystemElevationActive()) return;
+  if (!currentSubject?.roles?.includes('administrator')) {
+    throw new Error('This operation requires administrator confirmation.');
+  }
+  const dialog = document.querySelector('#host-access-dialog');
+  await new Promise((resolve, reject) => {
+    dialog.addEventListener(
+      'close',
+      () => {
+        if (hostFilesystemElevationActive()) resolve();
+        else reject(new Error('Administrator confirmation was cancelled.'));
+      },
+      { once: true },
+    );
+    if (!dialog.open) {
+      document.querySelector('#host-access-error').hidden = true;
+      document.querySelector('#host-access-form').reset();
+      dialog.showModal();
+    }
+  });
 }
 
 function runtimePluginId(runtime) {
@@ -5748,14 +5782,7 @@ async function hkPluginConsole(pluginId, target) {
       output.textContent = 'Working…';
       try {
         const input = form.read();
-        const result = await json(
-          `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(op.id)}`,
-          {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(input),
-          },
-        );
+        const result = await pluginOperation(pluginId, op.id, input);
         output.textContent = JSON.stringify(result, null, 2);
         copyOutput.hidden = false;
       } catch (error) {
