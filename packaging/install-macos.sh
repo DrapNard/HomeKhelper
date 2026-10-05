@@ -25,7 +25,9 @@ done
 [[ $EUID -eq 0 ]] || fail 'run this installer as root'
 [[ $(uname -s) == Darwin ]] || fail 'this installer supports macOS only'
 [[ -n $artifacts && -d $artifacts && ! -L $artifacts ]] || fail '--artifacts must be a non-symbolic-link directory'
-filesystem=$(diskutil info -plist '/Library/Application Support' | /usr/bin/plutil -extract FilesystemType raw -)
+state_device=$(df -P '/Library/Application Support' | awk 'NR == 2 {print $1}')
+[[ $state_device =~ ^/dev/disk[0-9]+(s[0-9]+)*$ ]] || fail 'cannot resolve managed state filesystem device'
+filesystem=$(diskutil info -plist "$state_device" | /usr/bin/plutil -extract FilesystemType raw -)
 [[ $filesystem == apfs ]] || fail "HomeKhelper managed state requires APFS; found $filesystem"
 for binary in homekhelperd homekhelper-privileged homekhelper-generation-resolver homekhelper-buildd homectl corec; do
     [[ -f "$artifacts/$binary" && ! -L "$artifacts/$binary" && -x "$artifacts/$binary" ]] || fail "missing executable artifact: $binary"
