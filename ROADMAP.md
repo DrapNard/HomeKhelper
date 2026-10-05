@@ -255,11 +255,17 @@ Verified on the macOS test host, 2026-10-05:
   Real create/quota/mount/service-user write/read/unmount/delete acceptance passes. Another
   local user cannot read the mounted volume; foreign-container and mounted-volume deletion are
   refused. Protected System/Data volume identities and roles remain unchanged.
+- Apple Container 1.5 has been exercised on the macOS test host through the complete typed
+  Apps/Compose → Apple Container → APFS path: the UI/API elevation gate rejects allocation
+  without a fresh confirmation, a generated private network is created, a dedicated APFS volume
+  is mounted into the workload, guest/host data round-trips, workload deletion preserves data,
+  and the fixture removes only its own volume afterwards.
 
 Remaining before claiming Linux/macOS parity:
 
 - Connect Apps/Compose provisioning and migration to the APFS adapter and exercise real app
-  containers using it. APFS volumes are not
+  containers using it. APFS provisioning is now exercised for Apple Container; migration and
+  other runtime adapters remain. APFS volumes are not
   Btrfs subvolumes; do not claim unsupported compression or snapshot rollback.
 - Verify launchd generation activation and forced-failure rollback against a live service,
   including migration state, file ownership and SQLite WAL/SHM restoration.
