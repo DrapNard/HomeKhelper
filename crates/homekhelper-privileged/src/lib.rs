@@ -10,6 +10,8 @@ use std::{
 use uuid::Uuid;
 
 pub mod apfs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod hostfs;
 
 /// One helper request is intentionally small: it contains typed share definitions, never file
 /// contents or arbitrary commands.
@@ -1068,9 +1070,22 @@ fn validate_host_directory_path(path: &Path) -> Result<PathBuf> {
     {
         bail!("host filesystem path is invalid")
     }
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/System/Volumes/Data") {
+        bail!("use the canonical host namespace instead of the APFS Data-volume alias")
+    }
     // Kernel virtual filesystems are not a file-browser surface. In particular, browsing them
     // can expose volatile process data or block on device-backed pseudo-files.
-    for prohibited in ["/dev", "/proc", "/sys", "/run"] {
+    for prohibited in [
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/var/run",
+        "/private/var/run",
+        "/System/Volumes/Data/private/var/run",
+        "/System/Volumes/Data/dev",
+    ] {
         if path == Path::new(prohibited) || path.starts_with(prohibited) {
             bail!("host filesystem path is not browseable")
         }
@@ -1088,7 +1103,20 @@ fn validate_host_file_path(path: &Path) -> Result<PathBuf> {
     {
         bail!("host filesystem path is invalid")
     }
-    for prohibited in ["/dev", "/proc", "/sys", "/run"] {
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/System/Volumes/Data") {
+        bail!("use the canonical host namespace instead of the APFS Data-volume alias")
+    }
+    for prohibited in [
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/var/run",
+        "/private/var/run",
+        "/System/Volumes/Data/private/var/run",
+        "/System/Volumes/Data/dev",
+    ] {
         if path == Path::new(prohibited) || path.starts_with(prohibited) {
             bail!("host filesystem path is not writeable")
         }

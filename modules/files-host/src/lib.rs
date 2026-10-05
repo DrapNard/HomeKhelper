@@ -1,5 +1,7 @@
 //! Optional host-filesystem integration. Its typed helper transport is enabled only after the API
 //! has verified a short-lived, browser-session-bound administrator elevation credential.
+//! Linux and macOS share descriptor-based helper access: filesystem symlinks are listed but
+//! never followed, keeping the authorized resource path stable through the privileged boundary.
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;

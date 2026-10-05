@@ -7,9 +7,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, ContainerVolume,
-    ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, HostFilesystemEntryKind,
-    OpenVpnClientApply, OpenVpnServerApply, PowerAction, PrivilegedResponse, SambaAccountApply,
-    ShareDefinition, ShareProvider, StorageFilesystemFormat, StorageFormatCommand, SystemActions,
+    ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, OpenVpnClientApply,
+    OpenVpnServerApply, PowerAction, PrivilegedResponse, SambaAccountApply, ShareDefinition,
+    ShareProvider, StorageFilesystemFormat, StorageFormatCommand, SystemActions,
     WireGuardInterfaceApply, handle_request, plan, request_from_reader,
 };
 use serde::Deserialize;
@@ -1251,66 +1251,11 @@ impl SystemActions for LinuxActions {
     }
 
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
-        let metadata = fs::symlink_metadata(path)
-            .with_context(|| format!("inspect host directory {}", path.display()))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            bail!("host filesystem path must be a real directory")
-        }
-        let mut entries = Vec::new();
-        for entry in
-            fs::read_dir(path).with_context(|| format!("read host directory {}", path.display()))?
-        {
-            if entries.len() == homekhelper_privileged::MAX_HOST_DIRECTORY_ENTRIES {
-                break;
-            }
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            let kind = if file_type.is_dir() {
-                HostFilesystemEntryKind::Directory
-            } else if file_type.is_file() {
-                HostFilesystemEntryKind::File
-            } else if file_type.is_symlink() {
-                HostFilesystemEntryKind::Symlink
-            } else {
-                HostFilesystemEntryKind::Other
-            };
-            entries.push(HostFilesystemEntry {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                path: entry.path(),
-                kind,
-            });
-        }
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(entries)
+        homekhelper_privileged::hostfs::list(path)
     }
 
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize> {
-        let parent = path.parent().context("host file has no parent directory")?;
-        let parent = fs::canonicalize(parent)
-            .with_context(|| format!("resolve host parent directory {}", parent.display()))?;
-        for prohibited in ["/dev", "/proc", "/sys", "/run"] {
-            if parent == Path::new(prohibited) || parent.starts_with(prohibited) {
-                bail!("host filesystem path is not writeable")
-            }
-        }
-        let name = path.file_name().context("host file has no name")?;
-        let target = parent.join(name);
-        if let Ok(metadata) = fs::symlink_metadata(&target)
-            && (metadata.file_type().is_symlink() || !metadata.is_file())
-        {
-            bail!("host write target must be a regular file")
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            // The parent is canonicalized above; O_NOFOLLOW closes the final-component race.
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&target)
-            .with_context(|| format!("open host write target {}", target.display()))?;
-        file.write_all(content.as_bytes())?;
-        file.sync_data()?;
-        Ok(content.len())
+        homekhelper_privileged::hostfs::write_text(path, content)
     }
 }
 
@@ -1421,12 +1366,12 @@ impl SystemActions for MacosActions {
         bail!("container management is unavailable through the macOS helper")
     }
 
-    fn list_host_directory(&self, _: &Path) -> Result<Vec<HostFilesystemEntry>> {
-        bail!("host filesystem browsing is unavailable through the macOS helper")
+    fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
+        homekhelper_privileged::hostfs::list(path)
     }
 
-    fn write_host_text_file(&self, _: &Path, _: &str) -> Result<usize> {
-        bail!("host filesystem writing is unavailable through the macOS helper")
+    fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize> {
+        homekhelper_privileged::hostfs::write_text(path, content)
     }
 
     fn format_storage(&self, _: &StorageFormatCommand) -> Result<()> {
