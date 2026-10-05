@@ -157,6 +157,33 @@ pub struct ManagedVolume {
     /// root is not Btrfs; it must never silently apply a host-wide compression setting.
     #[serde(default)]
     pub btrfs_compression: Option<BtrfsCompression>,
+    /// Dedicated macOS volume allocation. The container must already be enrolled by an
+    /// administrator in the privileged provider; host paths cannot appear in this intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apfs: Option<ApfsVolumeAllocation>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApfsVolumeAllocation {
+    pub id: uuid::Uuid,
+    pub container: uuid::Uuid,
+    pub quota_bytes: u64,
+    #[serde(default)]
+    pub reserve_bytes: u64,
+}
+
+impl ApfsVolumeAllocation {
+    fn validate(&self) -> Result<()> {
+        if self.id.is_nil()
+            || self.container.is_nil()
+            || self.quota_bytes < 1024 * 1024
+            || self.reserve_bytes > self.quota_bytes
+        {
+            bail!("APFS volume identity, quota, or reserve is invalid")
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -255,6 +282,8 @@ struct ComposeManagedVolumeOptions {
     storage_root: Option<String>,
     #[serde(default)]
     btrfs_compression: Option<BtrfsCompression>,
+    #[serde(default)]
+    apfs: Option<ApfsVolumeAllocation>,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +385,13 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
                 }
                 volume.storage_root = definition.storage_root.clone();
                 volume.btrfs_compression = definition.btrfs_compression.clone();
+                volume.apfs = definition.apfs.clone();
+                if let Some(apfs) = &volume.apfs {
+                    apfs.validate()?;
+                    if volume.storage_root.is_some() || volume.btrfs_compression.is_some() {
+                        bail!("APFS volume allocation cannot also select Btrfs or a storage root")
+                    }
+                }
             }
             volumes.push(volume);
         }
@@ -426,6 +462,7 @@ fn parse_compose_managed_volume(value: &str) -> Result<ManagedVolume> {
         read_only,
         storage_root: None,
         btrfs_compression: None,
+        apfs: None,
     })
 }
 
@@ -688,6 +725,16 @@ impl AppsPlugin {
                 ));
             }
             validate_app_package(package)?;
+            if entry.runtime != "apple_container"
+                && package.deployment.as_ref().is_some_and(|deployment| {
+                    deployment
+                        .volumes
+                        .iter()
+                        .any(|volume| volume.apfs.is_some())
+                })
+            {
+                bail!("explicit APFS allocations currently require the Apple Container runtime")
+            }
         }
         Ok(())
     }
@@ -798,7 +845,17 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
     }
 
     let mut volume_names = BTreeSet::new();
+    let mut apfs_ids = BTreeSet::new();
     for volume in &deployment.volumes {
+        if let Some(apfs) = &volume.apfs {
+            apfs.validate()?;
+            if !apfs_ids.insert(apfs.id)
+                || volume.storage_root.is_some()
+                || volume.btrfs_compression.is_some()
+            {
+                bail!("APFS allocations must be unique and cannot select Btrfs or a storage root")
+            }
+        }
         if !portable_identifier(&volume.name)
             || !volume_names.insert(&volume.name)
             || !valid_container_path(&volume.mount_path)
@@ -1321,6 +1378,7 @@ mod tests {
                     read_only: false,
                     storage_root: Some("fast-btrfs".into()),
                     btrfs_compression: Some(BtrfsCompression::Zstd),
+                    apfs: None,
                 }],
                 networks: vec![AppNetwork {
                     name: "private".into(),
@@ -1584,6 +1642,44 @@ mod tests {
             format!("services:\n  web:\n    image: {image}\n    privileged: true\n");
         assert!(parse_compose_subset(&unsafe_document).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_apfs_allocation_is_typed_and_preserves_quota_without_btrfs_fallback() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let document = format!(
+            "services:\n  web:\n    image: {image}\n    volumes: [data:/data]\nvolumes:\n  data:\n    x-homekhelper:\n      apfs:\n        id: 00000000-0000-0000-0000-000000000001\n        container: 00000000-0000-0000-0000-000000000003\n        quota_bytes: 1048576\n        reserve_bytes: 0\n"
+        );
+        let entries = compose_catalog_entries("apple_container", "test", &document).unwrap();
+        let allocation = entries[0]
+            .package
+            .as_ref()
+            .unwrap()
+            .deployment
+            .as_ref()
+            .unwrap()
+            .volumes[0]
+            .apfs
+            .as_ref()
+            .unwrap();
+        assert_eq!(allocation.quota_bytes, 1048576);
+        assert!(compose_catalog_entries("docker", "test", &document).is_err());
+        assert!(
+            compose_catalog_entries(
+                "apple_container",
+                "test",
+                &document.replace("quota_bytes: 1048576", "quota_bytes: 100")
+            )
+            .is_err()
+        );
+        assert!(
+            compose_catalog_entries(
+                "apple_container",
+                "test",
+                &document.replace("      apfs:", "      btrfs_compression: zstd\n      apfs:")
+            )
+            .is_err()
+        );
     }
 
     #[test]

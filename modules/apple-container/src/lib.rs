@@ -1,17 +1,25 @@
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier,
+    UiContribution,
+};
+use homekhelper_privileged::{
+    ApfsVolumeCommand, ManagedApfsVolume, PrivilegedRequest, PrivilegedResponse,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
 // This is the installation path documented by Apple's Container project. Keeping it fixed avoids
 // turning a plugin setting into arbitrary host command execution.
@@ -42,6 +50,49 @@ async fn spawn_container_command(command: &mut Command) -> Result<tokio::process
 pub struct AppleContainerPlugin {
     executable: PathBuf,
     network_supported: bool,
+    apfs: Option<Arc<dyn AppleApfsProvider>>,
+}
+
+#[async_trait]
+trait AppleApfsProvider: Send + Sync {
+    async fn manage(&self, command: ApfsVolumeCommand) -> Result<ManagedApfsVolume>;
+}
+
+struct HelperApfsProvider {
+    socket: PathBuf,
+}
+
+#[async_trait]
+impl AppleApfsProvider for HelperApfsProvider {
+    async fn manage(&self, command: ApfsVolumeCommand) -> Result<ManagedApfsVolume> {
+        command.validate()?;
+        tokio::time::timeout(Duration::from_secs(40), async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+            stream
+                .write_all(&serde_json::to_vec(&PrivilegedRequest::ManageApfsVolume {
+                    command,
+                })?)
+                .await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                bail!("APFS helper response exceeds its bound")
+            }
+            match serde_json::from_slice(&response)? {
+                PrivilegedResponse::ApfsVolumeManaged { volume } => Ok(volume),
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("APFS management rejected: {message}")
+                }
+                _ => bail!("unexpected APFS helper response"),
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("APFS helper timed out"))?
+    }
 }
 
 impl Default for AppleContainerPlugin {
@@ -49,6 +100,7 @@ impl Default for AppleContainerPlugin {
         Self {
             executable: PathBuf::from(APPLE_CONTAINER),
             network_supported: apple_networking_is_available(),
+            apfs: None,
         }
     }
 }
@@ -61,6 +113,7 @@ struct ApplePublishedPort {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AppleManagedVolume {
     name: String,
     mount_path: String,
@@ -70,6 +123,31 @@ struct AppleManagedVolume {
     /// therefore cannot be meaningfully applied on macOS and must fail explicitly.
     #[serde(default)]
     btrfs_compression: Option<serde_json::Value>,
+    #[serde(default)]
+    storage_root: Option<String>,
+    #[serde(default)]
+    apfs: Option<AppleApfsAllocation>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppleApfsAllocation {
+    id: uuid::Uuid,
+    container: uuid::Uuid,
+    quota_bytes: u64,
+    #[serde(default)]
+    reserve_bytes: u64,
+}
+
+impl AppleApfsAllocation {
+    fn command(&self) -> ApfsVolumeCommand {
+        ApfsVolumeCommand::Create {
+            id: self.id,
+            container: self.container,
+            quota_bytes: self.quota_bytes,
+            reserve_bytes: self.reserve_bytes,
+        }
+    }
 }
 
 #[derive(serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -268,6 +346,7 @@ fn parse_managed_volumes(
         bail!("too many managed volumes")
     }
     let mut names = BTreeSet::new();
+    let mut apfs_ids = BTreeSet::new();
     let mut result = Vec::with_capacity(volumes.len());
     for volume in volumes {
         if !valid_network_name(&volume.name)
@@ -278,6 +357,17 @@ fn parse_managed_volumes(
         }
         if volume.btrfs_compression.is_some() {
             bail!("Btrfs compression is unsupported for Apple Container native volumes")
+        }
+        if volume.storage_root.is_some() {
+            bail!(
+                "Apple Container volumes require an explicit APFS allocation instead of storage_root"
+            )
+        }
+        if let Some(apfs) = &volume.apfs {
+            apfs.command().validate()?;
+            if !apfs_ids.insert(apfs.id) {
+                bail!("APFS workload volume identifiers must be unique")
+            }
         }
         let name = format!("hk-{container}-{}", volume.name);
         if name.len() > 128 {
@@ -294,6 +384,9 @@ fn valid_container_mount_path(value: &str) -> bool {
         && value.len() <= 512
         && !value.contains("//")
         && !value.split('/').any(|part| part == "..")
+        && !value
+            .chars()
+            .any(|character| matches!(character, ',' | '\0' | '\n' | '\r'))
 }
 
 #[async_trait]
@@ -437,6 +530,107 @@ impl Plugin for AppleContainerPlugin {
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        self.invoke_runtime(operation, input, &BTreeMap::new())
+            .await
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if operation != "create" {
+            return self.invoke(operation, input).await;
+        }
+        let volumes = parse_managed_volumes(&input, container_id(&input)?)?;
+        if !volumes.iter().any(|(_, volume)| volume.apfs.is_some()) {
+            return self.invoke(operation, input).await;
+        }
+        // Complete validation and ACL checks before allocating any disk capacity.
+        if !input
+            .get("image")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(valid_immutable_image)
+        {
+            bail!("image must be an immutable SHA-256 OCI reference")
+        }
+        parse_networks(&input, self.network_supported)?;
+        parse_published_ports(&input)?;
+        for (_, volume) in &volumes {
+            if let Some(apfs) = &volume.apfs
+                && (!context
+                    .can(&format!("storage:apfs/{}", apfs.id), "storage.manage")
+                    .await?
+                    || !context
+                        .can(
+                            &format!("storage:apfs/containers/{}", apfs.container),
+                            "storage.manage",
+                        )
+                        .await?)
+            {
+                bail!("APFS workload allocation denied by central policy")
+            }
+        }
+        let provider = self
+            .apfs
+            .as_ref()
+            .ok_or_else(|| anyhow!("APFS workload volumes require the privileged helper"))?;
+        let mut created = Vec::new();
+        let mut mounts = BTreeMap::new();
+        let outcome = async {
+            for (name, volume) in &volumes {
+                if let Some(apfs) = &volume.apfs {
+                    let allocated = provider.manage(apfs.command()).await?;
+                    if allocated.id != apfs.id || allocated.container_uuid != apfs.container {
+                        bail!("APFS helper returned an unexpected workload identity")
+                    }
+                    created.push(allocated.id);
+                    let mounted = provider
+                        .manage(ApfsVolumeCommand::Mount { id: allocated.id })
+                        .await?;
+                    if mounted.id != allocated.id
+                        || mounted.volume_uuid != allocated.volume_uuid
+                        || mounted.mount_path != allocated.mount_path
+                    {
+                        bail!("APFS helper returned an inconsistent mounted volume")
+                    }
+                    mounts.insert(name.clone(), mounted.mount_path);
+                }
+            }
+            self.invoke_runtime(operation, input, &mounts).await
+        }
+        .await;
+        if let Err(error) = outcome {
+            for id in created.into_iter().rev() {
+                // A failed mount can leave the volume either mounted or unmounted. Delete
+                // independently verifies that it is unmounted and remains a managed volume.
+                let _ = provider.manage(ApfsVolumeCommand::Unmount { id }).await;
+                if let Err(cleanup) = provider
+                    .manage(ApfsVolumeCommand::Delete {
+                        id,
+                        confirmation: format!("delete-apfs:{id}"),
+                    })
+                    .await
+                {
+                    return Err(anyhow!(
+                        "Apple Container creation failed ({error}); APFS rollback needs inspection ({cleanup})"
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        outcome
+    }
+}
+
+impl AppleContainerPlugin {
+    async fn invoke_runtime(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        apfs_mounts: &BTreeMap<String, PathBuf>,
+    ) -> Result<serde_json::Value> {
         let home = validated_home_directory()?;
         match operation {
             "pull_image" => {
@@ -487,8 +681,23 @@ impl Plugin for AppleContainerPlugin {
                     ]);
                 }
                 for (name, volume) in parse_managed_volumes(&input, container_id(&input)?)? {
-                    let mut mount =
-                        format!("type=volume,source={name},target={}", volume.mount_path);
+                    let mut mount = if volume.apfs.is_some() {
+                        let source = apfs_mounts.get(&name).ok_or_else(|| {
+                            anyhow!("APFS allocation requires authorized invocation context")
+                        })?;
+                        let source = source
+                            .to_str()
+                            .filter(|source| {
+                                source.starts_with('/')
+                                    && !source.chars().any(|character| {
+                                        matches!(character, ',' | '\0' | '\n' | '\r')
+                                    })
+                            })
+                            .ok_or_else(|| anyhow!("APFS helper returned an invalid mount path"))?;
+                        format!("type=bind,source={source},target={}", volume.mount_path)
+                    } else {
+                        format!("type=volume,source={name},target={}", volume.mount_path)
+                    };
                     if volume.read_only {
                         mount.push_str(",readonly");
                     }
@@ -565,6 +774,14 @@ fn valid_immutable_image(value: &str) -> bool {
 }
 
 impl AppleContainerPlugin {
+    pub fn with_apfs_helper(socket: Option<PathBuf>) -> Self {
+        Self {
+            apfs: socket.map(|socket| {
+                Arc::new(HelperApfsProvider { socket }) as Arc<dyn AppleApfsProvider>
+            }),
+            ..Self::default()
+        }
+    }
     /// Do not advertise an opt-in runtime that has not been installed by the administrator.
     pub fn is_available() -> bool {
         Path::new(APPLE_CONTAINER).is_file()
@@ -582,6 +799,176 @@ mod tests {
     };
 
     static TEST_EXECUTABLE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    struct ApfsFixture {
+        commands: std::sync::Mutex<Vec<ApfsVolumeCommand>>,
+        fail_mount: bool,
+        fail_create: Option<uuid::Uuid>,
+    }
+
+    #[async_trait]
+    impl AppleApfsProvider for ApfsFixture {
+        async fn manage(&self, command: ApfsVolumeCommand) -> Result<ManagedApfsVolume> {
+            self.commands.lock().unwrap().push(command.clone());
+            if matches!(command, ApfsVolumeCommand::Create { .. })
+                && self.fail_create == Some(command.id())
+            {
+                bail!("existing volume cannot be replaced")
+            }
+            if self.fail_mount && matches!(command, ApfsVolumeCommand::Mount { .. }) {
+                bail!("test mount failed")
+            }
+            Ok(ManagedApfsVolume {
+                id: command.id(),
+                volume_uuid: uuid::Uuid::from_u128(2),
+                container_uuid: uuid::Uuid::from_u128(3),
+                mount_path: PathBuf::from(
+                    "/Library/Application Support/HomeKhelper/apfs/test-volume",
+                ),
+                quota_bytes: 1024 * 1024,
+                reserve_bytes: 0,
+            })
+        }
+    }
+
+    struct StorageAuthorizer(bool);
+    #[async_trait]
+    impl homekhelper_plugin_api::InvocationAuthorizer for StorageAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            assert!(resource.starts_with("storage:apfs/"));
+            assert_eq!(action, "storage.manage");
+            Ok(self.0)
+        }
+    }
+
+    fn apfs_context(allow: bool) -> InvocationContext {
+        InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            Arc::new(StorageAuthorizer(allow)),
+        )
+    }
+
+    fn apfs_input() -> serde_json::Value {
+        serde_json::json!({"id":"web", "image":format!("registry.example/web@sha256:{}", "a".repeat(64)),
+            "volumes":[{"name":"data", "mount_path":"/data", "apfs":{
+                "id":uuid::Uuid::from_u128(1), "container":uuid::Uuid::from_u128(3),
+                "quota_bytes":1024 * 1024, "reserve_bytes":0 }}]})
+    }
+
+    #[tokio::test]
+    async fn apfs_bind_mount_comes_from_helper_after_central_authorization() {
+        let executable = test_executable(
+            "#!/bin/sh\nset -eu\ntest \"$5\" = 'type=bind,source=/Library/Application Support/HomeKhelper/apfs/test-volume,target=/data'\nprintf created\n",
+        );
+        let provider = Arc::new(ApfsFixture {
+            commands: std::sync::Mutex::new(Vec::new()),
+            fail_mount: false,
+            fail_create: None,
+        });
+        let plugin = AppleContainerPlugin {
+            executable: executable.clone(),
+            network_supported: true,
+            apfs: Some(provider.clone()),
+        };
+        assert!(plugin.invoke("create", apfs_input()).await.is_err());
+        assert!(provider.commands.lock().unwrap().is_empty());
+        assert!(
+            plugin
+                .invoke_with_context("create", apfs_input(), apfs_context(false))
+                .await
+                .is_err()
+        );
+        assert!(provider.commands.lock().unwrap().is_empty());
+        assert!(
+            plugin
+                .invoke_with_context("create", apfs_input(), apfs_context(true))
+                .await
+                .is_ok()
+        );
+        assert_eq!(provider.commands.lock().unwrap().len(), 2);
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn apfs_failed_mount_rolls_back_only_the_new_allocation() {
+        let provider = Arc::new(ApfsFixture {
+            commands: std::sync::Mutex::new(Vec::new()),
+            fail_mount: true,
+            fail_create: None,
+        });
+        let plugin = AppleContainerPlugin {
+            executable: PathBuf::from("/does-not-exist"),
+            network_supported: true,
+            apfs: Some(provider.clone()),
+        };
+        assert!(
+            plugin
+                .invoke_with_context("create", apfs_input(), apfs_context(true))
+                .await
+                .is_err()
+        );
+        let commands = provider.commands.lock().unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                ApfsVolumeCommand::Create { .. },
+                ApfsVolumeCommand::Mount { .. },
+                ApfsVolumeCommand::Unmount { .. },
+                ApfsVolumeCommand::Delete { .. }
+            ]
+        ));
+        assert!(
+            commands
+                .iter()
+                .all(|command| command.id() == uuid::Uuid::from_u128(1))
+        );
+    }
+
+    #[test]
+    fn apple_volume_policy_never_silently_ignores_storage_root_or_bind_injection() {
+        assert!(parse_managed_volumes(&serde_json::json!({"volumes":[{"name":"data","mount_path":"/data", "storage_root":"fast"}]}),"web").is_err());
+        assert!(
+            parse_managed_volumes(
+                &serde_json::json!({"volumes":[{"name":"data","mount_path":"/data,source=/etc"}]}),
+                "web"
+            )
+            .is_err()
+        );
+        assert!(parse_managed_volumes(&serde_json::json!({"volumes":[{"name":"data","mount_path":"/data", "host_path":"/etc"}]}),"web").is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_second_allocation_never_deletes_the_conflicting_existing_volume() {
+        let existing_id = uuid::Uuid::from_u128(4);
+        let provider = Arc::new(ApfsFixture {
+            commands: std::sync::Mutex::new(Vec::new()),
+            fail_mount: false,
+            fail_create: Some(existing_id),
+        });
+        let plugin = AppleContainerPlugin {
+            executable: PathBuf::from("/does-not-exist"),
+            network_supported: true,
+            apfs: Some(provider.clone()),
+        };
+        let mut input = apfs_input();
+        let mut second = input["volumes"][0].clone();
+        second["name"] = serde_json::json!("existing");
+        second["apfs"]["id"] = serde_json::json!(existing_id);
+        input["volumes"].as_array_mut().unwrap().push(second);
+        assert!(
+            plugin
+                .invoke_with_context("create", input, apfs_context(true))
+                .await
+                .is_err()
+        );
+        let commands = provider.commands.lock().unwrap();
+        assert_eq!(commands.len(), 5);
+        assert!(
+            matches!(commands.last().unwrap(), ApfsVolumeCommand::Delete {id,..} if *id == uuid::Uuid::from_u128(1))
+        );
+        assert!(!commands.iter().any(|command| matches!(command,
+            ApfsVolumeCommand::Delete {id,..} | ApfsVolumeCommand::Unmount {id} if *id == existing_id)));
+    }
 
     fn test_executable(contents: &str) -> PathBuf {
         let sequence = TEST_EXECUTABLE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -669,6 +1056,7 @@ mod tests {
         let plugin = AppleContainerPlugin {
             executable: PathBuf::from("/tmp/container"),
             network_supported: false,
+            apfs: None,
         };
         assert!(
             plugin.operations().iter().all(|operation| !matches!(
@@ -704,6 +1092,7 @@ mod tests {
         let plugin = AppleContainerPlugin {
             executable: executable.clone(),
             network_supported: true,
+            apfs: None,
         };
         let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
         let result = plugin
@@ -738,6 +1127,7 @@ mod tests {
         let plugin = AppleContainerPlugin {
             executable: executable.clone(),
             network_supported: true,
+            apfs: None,
         };
         let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
         let result = plugin
@@ -769,6 +1159,7 @@ mod tests {
         let plugin = AppleContainerPlugin {
             executable: executable.clone(),
             network_supported: true,
+            apfs: None,
         };
         let result = plugin
             .invoke(
@@ -794,6 +1185,7 @@ mod tests {
         let plugin = AppleContainerPlugin {
             executable: executable.clone(),
             network_supported: true,
+            apfs: None,
         };
         let result = plugin.invoke("logs", serde_json::json!({"id":"web"})).await;
         fs::remove_dir_all(executable.parent().unwrap()).unwrap();
@@ -824,6 +1216,7 @@ mod tests {
         let plugin = AppleContainerPlugin {
             executable: executable.clone(),
             network_supported: true,
+            apfs: None,
         };
         assert_eq!(
             plugin
@@ -856,6 +1249,7 @@ mod tests {
         let plugin = AppleContainerPlugin {
             executable: executable.clone(),
             network_supported: true,
+            apfs: None,
         };
         let result = plugin.invoke("list_networks", serde_json::json!({})).await;
         fs::remove_dir_all(executable.parent().unwrap()).unwrap();
