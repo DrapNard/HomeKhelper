@@ -140,7 +140,20 @@ fn detect_snapshot_fs() -> &'static str {
 
 #[cfg(target_os = "macos")]
 fn detect_secret_store() -> &'static str {
-    "keychain"
+    match std::env::var("HOMEKHELPER_SECRET_BACKEND") {
+        Ok(value) => macos_secret_backend(Some(&value)),
+        Err(std::env::VarError::NotPresent) => macos_secret_backend(None),
+        Err(std::env::VarError::NotUnicode(_)) => "unsupported",
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_secret_backend(selection: Option<&str>) -> &'static str {
+    match selection {
+        None | Some("keychain") => "keychain",
+        Some("encrypted-vault") => "encrypted-vault",
+        Some(_) => "unsupported",
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -154,8 +167,10 @@ fn detect_secret_store() -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-const fn platform_secret_store_available() -> bool {
-    true
+fn platform_secret_store_available() -> bool {
+    // This capability describes the selected native facility. A local encrypted vault is
+    // available as a fallback, but does not provide Keychain or hardware-backed protection.
+    detect_secret_store() == "keychain"
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -163,18 +178,32 @@ const fn platform_secret_store_available() -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const fn privileged_helper_available() -> bool {
     true
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const fn privileged_helper_available() -> bool {
     false
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn macos_secret_backend_reporting_matches_explicit_selection() {
+        assert_eq!(super::macos_secret_backend(None), "keychain");
+        assert_eq!(super::macos_secret_backend(Some("keychain")), "keychain");
+        assert_eq!(
+            super::macos_secret_backend(Some("encrypted-vault")),
+            "encrypted-vault"
+        );
+        assert_eq!(
+            super::macos_secret_backend(Some("plaintext")),
+            "unsupported"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_snapshot_detection_refuses_non_btrfs_roots() {
