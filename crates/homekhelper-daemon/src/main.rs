@@ -1144,7 +1144,9 @@ async fn main() -> Result<()> {
     if config.apple_container_runtime {
         if AppleContainerPlugin::is_available() {
             core.plugins
-                .register(Arc::new(AppleContainerPlugin::default()))
+                .register(Arc::new(AppleContainerPlugin::with_apfs_helper(
+                    config.privileged_socket.clone(),
+                )))
                 .await?;
         } else {
             tracing::warn!(
