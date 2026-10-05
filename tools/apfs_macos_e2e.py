@@ -89,6 +89,17 @@ def main():
             reserve_bytes=0,
         )
         created = True
+        actual = [
+            candidate
+            for container in inventory()["Containers"]
+            for candidate in container["Volumes"]
+            if candidate["APFSVolumeUUID"].lower() == volume["volume_uuid"].lower()
+        ]
+        assert len(actual) == 1
+        assert actual[0]["Name"] == f"hkh-{workload}"
+        assert actual[0]["Roles"] == []
+        assert actual[0]["CapacityQuota"] == 128 * 1024 * 1024
+        assert actual[0]["CapacityReserve"] == 0
         request("mount")
         target = mount / "roundtrip.txt"
         assert mount.resolve() == mount

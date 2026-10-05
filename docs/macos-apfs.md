@@ -30,6 +30,11 @@ Managed mounts live under
 a volume, the helper rechecks the volume UUID, enrolled container UUID, expected
 name, empty role set, and exact mount point against live `diskutil` output.
 System, Data, Recovery, Preboot, VM, and any other role-bearing volumes are refused.
+Mounted workload volumes have ownership enabled and are restricted to the fixed
+`homekhelper` service UID and its primary group, with directory mode `0700`. The
+daemon cannot request another owner. Root ownership of the mountpoint parent is
+preserved. This permits workload runtimes to use dedicated volumes without
+granting unrelated local users filesystem access.
 `diskutil apfs list` omits mount points, so mount state is independently verified
 using `diskutil info -plist`; a missing mount field is never used as proof that a
 volume is unmounted. Deletion requires a recorded workload, an unmounted volume,
@@ -50,3 +55,10 @@ lifecycle, with each workload represented by `storage:apfs/<uuid>` for central A
 This provider establishes the APFS lifecycle. Automatic Apps/Compose provisioning,
 data migration, and supported SnapshotFS integration are separate consumers and
 must be validated independently before claiming feature parity with Linux.
+
+The real lifecycle test is `tools/apfs_macos_e2e.py`, run as root on the dedicated
+Mac test machine with `--container <enrolled-uuid>`. It creates a new role-less
+128-MiB-quota volume, verifies actual quota, writes and reads as the service user,
+checks denial for an unrelated local user, refuses deletion while mounted, then
+unmounts and deletes only that new UUID. Protected-volume identities and roles
+must be unchanged. It never adopts a preexisting volume.
