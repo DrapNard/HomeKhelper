@@ -268,6 +268,48 @@ mod macos {
         Ok(())
     }
 
+    fn service_identity() -> Result<(libc::uid_t, libc::gid_t)> {
+        // SAFETY: passwd is initialized to zero, the caller-owned buffer remains alive while
+        // getpwnam_r fills it, and the returned fields are copied before the buffer is dropped.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buffer = vec![0u8; 16 * 1024];
+        let mut result = std::ptr::null_mut();
+        // SAFETY: the constant account name is NUL terminated; all writable pointers refer to
+        // allocated storage of the declared size and do not outlive this call.
+        let code = unsafe {
+            libc::getpwnam_r(
+                c"homekhelper".as_ptr(),
+                &mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if code != 0 || result.is_null() || entry.pw_uid == 0 {
+            bail!("dedicated homekhelper service account is unavailable")
+        }
+        Ok((entry.pw_uid, entry.pw_gid))
+    }
+
+    fn grant_service_access(path: &Path) -> Result<()> {
+        let (uid, gid) = service_identity()?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        // SAFETY: this descriptor is an opened non-symlink directory of the verified dedicated
+        // mounted volume; UID/GID come exclusively from the fixed local service account.
+        if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: the same owned directory descriptor remains valid, and 0700 grants access
+        // only to the service account. The root-owned mountpoint parent is never changed.
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
     pub fn manage(command_request: &ApfsVolumeCommand) -> Result<ManagedApfsVolume> {
         command_request.validate()?;
         let root = Path::new(ROOT);
@@ -419,8 +461,27 @@ mod macos {
         }
         let live = inventory_for(volume.volume_uuid)?;
         let entry = verify_managed_volume(&live, &volume)?;
+        let device = entry["DeviceIdentifier"]
+            .as_str()
+            .context("APFS volume device is missing")?;
+        let valid_device = device
+            .strip_prefix("disk")
+            .and_then(|suffix| suffix.split_once('s'))
+            .is_some_and(|(disk, slice)| {
+                !disk.is_empty()
+                    && !slice.is_empty()
+                    && disk.bytes().all(|byte| byte.is_ascii_digit())
+                    && slice.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        if !valid_device {
+            bail!("APFS volume device reference is invalid")
+        }
         match command_request {
             ApfsVolumeCommand::Mount { .. } => {
+                if entry["MountPoint"].as_str().is_some() {
+                    grant_service_access(&volume.mount_path)?;
+                    return Ok(volume);
+                }
                 let parent = root.join("apfs");
                 if !parent.exists() {
                     fs::create_dir(&parent)?;
@@ -434,7 +495,7 @@ mod macos {
                     "mount".into(),
                     "-mountPoint".into(),
                     volume.mount_path.to_string_lossy().into(),
-                    volume.volume_uuid.to_string(),
+                    device.into(),
                 ])?;
                 let after = inventory_for(volume.volume_uuid)?;
                 if verify_managed_volume(&after, &volume)?["MountPoint"].as_str()
@@ -442,9 +503,10 @@ mod macos {
                 {
                     bail!("APFS mount verification failed")
                 }
+                grant_service_access(&volume.mount_path)?;
             }
             ApfsVolumeCommand::Unmount { .. } => {
-                diskutil(&["unmount".into(), volume.volume_uuid.to_string()])?;
+                diskutil(&["unmount".into(), device.into()])?;
                 if verify_managed_volume(&inventory_for(volume.volume_uuid)?, &volume)?["MountPoint"]
                     .as_str()
                     .is_some()
