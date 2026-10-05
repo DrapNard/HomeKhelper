@@ -1432,8 +1432,12 @@ impl LaunchdActivationHooks {
             ],
             true,
         )?;
-        // The reviewed daemon plist has RunAtLoad=true. A second kickstart -k
-        // would terminate that fresh process and trigger launchd's crash throttle.
+        // `bootstrap` validates and registers the reviewed plist, but a rapid
+        // rollback can leave its RunAtLoad launch deferred. This fixed kickstart
+        // targets only HomeKhelper's reviewed label and makes every generation
+        // switch wait for an actual newly spawned daemon.
+        let target = self.service_target();
+        self.launchctl(&["kickstart", "-k", &target], true)?;
         Ok(())
     }
 
