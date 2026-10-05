@@ -86,7 +86,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   backup-aware storage moves.
 - **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM.
 - **Planned:** encrypted volume, mount and volume-management providers via the helper.
-- **Deferred:** APFS rollback/delete only with a safe public implementation and real macOS tests.
+- **Deferred:** APFS snapshot rollback only with a safe public implementation and real macOS
+  tests. Managed workload-volume deletion is implemented and covered separately; it is not a
+  substitute for filesystem snapshot rollback.
 
 ## Phase 4 — apps, containers, files and UI
 
@@ -263,12 +265,12 @@ Verified on the macOS test host, 2026-10-05:
 
 Remaining before claiming Linux/macOS parity:
 
-- Connect Apps/Compose provisioning and migration to the APFS adapter and exercise real app
-  containers using it. APFS provisioning is now exercised for Apple Container; migration and
-  other runtime adapters remain. APFS volumes are not
-  Btrfs subvolumes; do not claim unsupported compression or snapshot rollback.
-- Verify launchd generation activation and forced-failure rollback against a live service,
-  including migration state, file ownership and SQLite WAL/SHM restoration.
+- Add managed-volume migration and other runtime adapters. APFS provisioning is exercised for
+  Apple Container, but APFS volumes are not Btrfs subvolumes: do not claim unsupported
+  compression or snapshot rollback.
+- A live signed launchd activation and health gate pass. Add a forced-failure fixture whose
+  candidate daemon fails while its configured recovery health endpoint remains valid; passing an
+  intentionally dead health URL is not a valid rollback-health test.
 - Complete macOS runtime/share/VPN/DNS/proxy provider acceptance and UI end-to-end coverage.
   Portable compilation or inventory alone is not evidence of mutation/lifecycle parity.
 
