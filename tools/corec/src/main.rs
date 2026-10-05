@@ -107,10 +107,10 @@ enum Command {
         root: PathBuf,
         #[arg(
             long,
-            default_value = "/Library/Application Support/HomeKhelper/homekhelper.db"
+            default_value = "/Library/Application Support/HomeKhelper/state/homekhelper.db"
         )]
         state_db: PathBuf,
-        #[arg(long, default_value = "/Library/Application Support/HomeKhelper")]
+        #[arg(long, default_value = "/Library/Application Support/HomeKhelper/state")]
         state_directory: PathBuf,
         #[arg(long, default_value = "org.homekhelper.daemon")]
         label: String,

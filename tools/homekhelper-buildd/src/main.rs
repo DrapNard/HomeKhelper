@@ -52,7 +52,7 @@ struct Cli {
 
 #[cfg(target_os = "macos")]
 const fn default_inbox() -> &'static str {
-    "/Library/Application Support/HomeKhelper/build-inbox"
+    "/Library/Application Support/HomeKhelper/state/build-inbox"
 }
 #[cfg(not(target_os = "macos"))]
 const fn default_inbox() -> &'static str {
@@ -88,7 +88,7 @@ const fn default_trusted_public_key() -> &'static str {
 
 #[cfg(target_os = "macos")]
 const fn default_state_directory() -> &'static str {
-    "/Library/Application Support/HomeKhelper"
+    "/Library/Application Support/HomeKhelper/state"
 }
 #[cfg(not(target_os = "macos"))]
 const fn default_state_directory() -> &'static str {
