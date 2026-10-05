@@ -478,7 +478,9 @@ mod macos {
         }
         match command_request {
             ApfsVolumeCommand::Mount { .. } => {
+                service_identity()?;
                 if entry["MountPoint"].as_str().is_some() {
+                    diskutil(&["enableOwnership".into(), device.into()])?;
                     grant_service_access(&volume.mount_path)?;
                     return Ok(volume);
                 }
@@ -503,9 +505,13 @@ mod macos {
                 {
                     bail!("APFS mount verification failed")
                 }
+                diskutil(&["enableOwnership".into(), device.into()])?;
                 grant_service_access(&volume.mount_path)?;
             }
             ApfsVolumeCommand::Unmount { .. } => {
+                if entry["MountPoint"].as_str().is_none() {
+                    return Ok(volume);
+                }
                 diskutil(&["unmount".into(), device.into()])?;
                 if verify_managed_volume(&inventory_for(volume.volume_uuid)?, &volume)?["MountPoint"]
                     .as_str()

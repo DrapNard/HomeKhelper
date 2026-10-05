@@ -112,9 +112,10 @@ def main():
         print("Managed APFS create/quota/mount/write/read/unmount/delete passed.")
         print("Foreign-container and mounted-volume deletion rejected; protected volumes unchanged.")
     finally:
-        if mounted:
-            request("unmount")
         if created:
+            # A failed mount request may have mounted before its final ownership check failed.
+            # Typed unmount is idempotent and only applies to our recorded fresh workload.
+            request("unmount")
             request("delete", confirmation=f"delete-apfs:{workload}")
 
 
