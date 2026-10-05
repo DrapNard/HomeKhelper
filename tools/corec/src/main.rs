@@ -1349,16 +1349,21 @@ impl LaunchdActivationHooks {
     }
 
     fn resolve_generation(&self, generation: Option<Uuid>) -> Result<()> {
-        // The resolver has a separate, root-only launchd label.  It is not a generic command
-        // runner: both the label and its configured paths live in the reviewed plist.
-        self.launchctl(
-            &[
-                "kickstart",
-                "-k",
-                "system/org.homekhelper.generation-resolver",
-            ],
-            true,
-        )?;
+        // Invoke the fixed root-owned one-shot resolver synchronously. launchd may
+        // throttle repeated kickstarts, leaving a stale link during rollback.
+        let status = ProcessCommand::new("/usr/local/libexec/homekhelper-generation-resolver")
+            .env_clear()
+            .arg("--generation-root")
+            .arg(&self.generation_root)
+            .arg("--runtime-link")
+            .arg(&self.runtime_link)
+            .arg("--fallback-daemon")
+            .arg("/usr/local/libexec/homekhelperd")
+            .status()
+            .context("execute fixed generation resolver")?;
+        if !status.success() {
+            bail!("generation resolver verification failed");
+        }
         let expected = generation.map_or_else(
             || PathBuf::from("/usr/local/libexec/homekhelperd"),
             |id| {
@@ -1367,14 +1372,8 @@ impl LaunchdActivationHooks {
                     .join("bin/homekhelperd")
             },
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if let Ok(target) = fs::read_link(&self.runtime_link)
-                && target == expected
-            {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if fs::read_link(&self.runtime_link)? == expected {
+            return Ok(());
         }
         bail!("launchd generation resolver did not select the expected daemon")
     }
