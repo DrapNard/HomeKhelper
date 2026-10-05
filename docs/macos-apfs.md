@@ -62,3 +62,10 @@ Mac test machine with `--container <enrolled-uuid>`. It creates a new role-less
 checks denial for an unrelated local user, refuses deletion while mounted, then
 unmounts and deletes only that new UUID. Protected-volume identities and roles
 must be unchanged. It never adopts a preexisting volume.
+
+Validated on the dedicated Apple Silicon macOS 26.7 test machine on 2026-10-05:
+the complete typed helper lifecycle passed, including actual quota, service-user
+write/read, unrelated-user denial, refusal of mounted deletion, and preservation
+of all preexisting role-bearing volume identities. The test ledger was empty and
+no `hkh-*` APFS volumes remained afterward. This validates the provider lifecycle,
+not automatic container provisioning or migration.
