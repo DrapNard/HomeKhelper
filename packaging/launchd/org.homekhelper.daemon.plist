@@ -19,6 +19,8 @@
     <string>/Library/Application Support/HomeKhelper</string>
     <key>HOMEKHELPER_STATE_PATH</key>
     <string>/Library/Application Support/HomeKhelper/homekhelper.db</string>
+    <key>HOMEKHELPER_PRIVILEGED_SOCKET</key>
+    <string>/var/run/homekhelper/privileged.sock</string>
     <key>HOMEKHELPER_GENERATION_ROOT</key>
     <string>/Library/Application Support/HomeKhelper/generations</string>
   </dict>

@@ -1970,22 +1970,33 @@ fn webdav_sidecar_should_run(configuration: &Path) -> Result<bool> {
     Ok(!shares.is_empty())
 }
 
-fn bind_socket(path: &Path) -> Result<UnixListener> {
-    let parent = path
+fn bind_socket(path: &Path, allowed_gid: libc::gid_t) -> Result<UnixListener> {
+    let socket_path = path.to_path_buf();
+    let parent = socket_path
         .parent()
         .context("privileged socket must have a parent directory")?;
     let metadata = fs::symlink_metadata(parent).context("inspect privileged socket directory")?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         bail!("privileged socket parent must be a real directory")
     }
-    match fs::symlink_metadata(path) {
-        Ok(existing) if existing.file_type().is_socket() => fs::remove_file(path)?,
+    match fs::symlink_metadata(&socket_path) {
+        Ok(existing) if existing.file_type().is_socket() => fs::remove_file(&socket_path)?,
         Ok(_) => bail!("refusing to replace a non-socket privileged socket path"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let listener = UnixListener::bind(path).context("bind privileged Unix socket")?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o660))
+    let listener = UnixListener::bind(&socket_path).context("bind privileged Unix socket")?;
+    // The helper remains root-owned; only the daemon account's primary group receives connect
+    // permission. Peer credentials are independently verified for every request.
+    let path = std::ffi::CString::new(socket_path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: `path` is NUL-terminated and remains alive for the complete libc call.
+    if unsafe { libc::chown(path.as_ptr(), 0, allowed_gid) } != 0 {
+        bail!(
+            "set privileged socket ownership: {}",
+            std::io::Error::last_os_error()
+        )
+    }
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660))
         .context("restrict privileged Unix socket permissions")?;
     Ok(listener)
 }
@@ -2004,6 +2015,18 @@ fn uid_for_user(name: &str) -> Result<libc::uid_t> {
     }
     // Safety: getpwnam returned a non-null passwd structure valid until the next libc lookup.
     Ok(unsafe { (*entry).pw_uid })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn gid_for_user(name: &str) -> Result<libc::gid_t> {
+    let name = std::ffi::CString::new(name).context("allowed daemon account name contains NUL")?;
+    // SAFETY: `name` is a NUL-terminated CString used only for this libc lookup.
+    let entry = unsafe { libc::getpwnam(name.as_ptr()) };
+    if entry.is_null() {
+        bail!("allowed daemon account does not exist")
+    }
+    // SAFETY: the passwd result is valid until the next libc account lookup.
+    Ok(unsafe { (*entry).pw_gid })
 }
 
 #[cfg(target_os = "linux")]
@@ -2110,7 +2133,8 @@ fn serve_connection(
 
 fn serve(socket: &Path, allowed_user: &str) -> Result<()> {
     let allowed_uid = uid_for_user(allowed_user)?;
-    let listener = bind_socket(socket)?;
+    let allowed_gid = gid_for_user(allowed_user)?;
+    let listener = bind_socket(socket, allowed_gid)?;
     let paths = HelperPaths::default();
     let actions = platform_actions();
     loop {
@@ -2296,7 +2320,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::write(&path, "not a socket").unwrap();
-        assert!(bind_socket(&path).is_err());
+        assert!(bind_socket(&path, 0).is_err());
         fs::remove_file(path).unwrap();
     }
 
