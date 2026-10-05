@@ -67,7 +67,17 @@ def main():
     assert result["activate"] is False, result
     identity = json.loads((args.artifact / "generation.json").read_text())["id"]
     assert result["generation_id"] == identity, result
+    tampered = [dict(file) for file in files]
+    payload = next(file for file in tampered if file["path"] != "generation.json")
+    payload["data_base64"] = base64.b64encode(b"tampered payload").decode("ascii")
+    rejected = request("/generations/jobs", "POST", {"activate": False}, expected=201)
+    request(f"/generations/jobs/{rejected['id']}/artifact", "PUT", {"files": tampered})
+    request(f"/generations/jobs/{rejected['id']}/start", "POST", expected=409)
+    jobs = request("/generations/jobs")
+    failed = next(item for item in jobs if item["id"] == rejected["id"])
+    assert failed["state"] != "completed" and failed["generation_id"] is None, failed
     print(f"macOS cookie/CSRF -> privileged socket -> signed buildd install passed ({identity})")
+    print("Tampered generation rejected without a completion receipt")
 
 
 if __name__ == "__main__":
