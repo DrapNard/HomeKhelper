@@ -1572,6 +1572,16 @@ impl ActivationHooks for LaunchdActivationHooks {
     }
 
     fn recovery_health_check(&mut self, _: Option<Uuid>) -> Result<()> {
+        if self.health_check(Uuid::nil()).is_ok() {
+            return Ok(());
+        }
+
+        // Some launchd versions defer a RunAtLoad restart after a rapid
+        // bootout/bootstrap rollback. The recovered daemon is already selected
+        // by the fixed resolver and its state has been restored at this point, so
+        // a fixed kickstart is safe and makes the recovery outcome deterministic.
+        let target = self.service_target();
+        self.launchctl(&["kickstart", "-k", &target], true)?;
         self.health_check(Uuid::nil())
     }
 
