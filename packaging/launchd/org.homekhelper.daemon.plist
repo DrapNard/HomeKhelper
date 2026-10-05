@@ -19,6 +19,10 @@
     <string>/Library/Application Support/HomeKhelper/state</string>
     <key>HOMEKHELPER_STATE_PATH</key>
     <string>/Library/Application Support/HomeKhelper/state/homekhelper.db</string>
+    <!-- A launch daemon has no unlocked login Keychain. Select the encrypted vault explicitly;
+         interactive deployments retain Keychain by default, without an automatic downgrade. -->
+    <key>HOMEKHELPER_SECRET_BACKEND</key>
+    <string>encrypted-vault</string>
     <key>HOMEKHELPER_PRIVILEGED_SOCKET</key>
     <string>/var/run/homekhelper/privileged.sock</string>
     <key>HOMEKHELPER_GENERATION_ROOT</key>

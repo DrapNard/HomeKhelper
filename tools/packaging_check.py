@@ -189,6 +189,8 @@ def check_launchd() -> None:
         raise RuntimeError("launchd daemon must use its dedicated state path")
     if environment.get("HOME") != "/Library/Application Support/HomeKhelper/state":
         raise RuntimeError("launchd daemon must use its dedicated private HOME")
+    if environment.get("HOMEKHELPER_SECRET_BACKEND") != "encrypted-vault":
+        raise RuntimeError("headless launchd service must explicitly select its encrypted vault")
     if environment.get("HOMEKHELPER_GENERATION_ROOT") != (
         "/Library/Application Support/HomeKhelper/generations"
     ):

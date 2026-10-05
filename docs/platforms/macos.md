@@ -34,6 +34,12 @@ supported macOS release.
 
 HomeKhelper uses Keychain as the preferred SecretStore backend.
 
+The packaged launch daemon has no unlocked interactive login Keychain. It explicitly
+selects `HOMEKHELPER_SECRET_BACKEND=encrypted-vault` in its launchd configuration.
+The vault and its local encryption key remain in the daemon's owner-private state
+directory; this is an encrypted local fallback, not TPM-backed or hardware-bound
+protection. Keychain failures never trigger an implicit plaintext or vault downgrade.
+
 ## Virtualization
 
 KVM/VFIO plugins are Linux-only.
