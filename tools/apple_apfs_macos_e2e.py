@@ -22,10 +22,10 @@ import urllib.request
 import uuid
 
 
-def serve(root, daemon):
+def serve(root, daemon, container_home):
     root = Path(root)
     root.mkdir(mode=0o700, parents=True)
-    environment = {"HOME": "/tmp/homekhelper-apple-apfs-test", "PATH": "/usr/bin:/bin",
+    environment = {"HOME": container_home, "PATH": "/usr/bin:/bin",
         "HOMEKHELPER_LISTEN": "127.0.0.1:19310", "HOMEKHELPER_STATE_PATH": str(root / "state.db"),
         "HOMEKHELPER_MANAGED_SHARE_ROOT": str(root / "shares"),
         "HOMEKHELPER_PRIVILEGED_SOCKET": "/var/run/homekhelper/privileged.sock",
@@ -50,13 +50,15 @@ def run(args):
     subprocess.run(["scp", "-q", str(Path(__file__).resolve()), args.mac_host + ":/tmp/hkh-apple-apfs-fixture.py"], check=True)
     subprocess.run(ssh + ["chmod 644 /tmp/hkh-apple-apfs-fixture.py"], check=True)
     command = shlex.join(["sudo", "-n", "launchctl", "asuser", "499", "sudo", "-n", "-u", "homekhelper",
-                         "python3", "/tmp/hkh-apple-apfs-fixture.py", "serve", root, args.daemon])
+                         "python3", "/tmp/hkh-apple-apfs-fixture.py", "serve", root, args.daemon,
+                         args.container_home])
     process = subprocess.Popen(ssh[:-1] + ["-o", "ExitOnForwardFailure=yes", "-L",
         "127.0.0.1:19312:127.0.0.1:19310", ssh[-1], command], stdin=subprocess.PIPE)
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
     headers = {"Content-Type": "application/json"}
     allocated = False
     workload = False
+    network = None
 
     def request(route, body, expected=200):
         try:
@@ -96,6 +98,8 @@ def run(args):
         entries = operation("apps.core", "import_compose", {"runtime": "apple_container", "prefix": "hkh-apfs-" + test_id, "document": document})
         assert entries[0]["package"]["deployment"]["volumes"][0]["apfs"]["id"] == volume_id
         deployment = {"id": container_id, "image": args.image, **entries[0]["package"]["deployment"]}
+        network = deployment["networks"][0]["name"]
+        operation("containers.apple", "ensure_network", {"id": network})
         # No fresh step-up means no APFS allocation is authorized, even for an administrator.
         operation("containers.apple", "create", deployment, expected=403)
         headers["x-homekhelper-host-access-token"] = request("/api/v1/auth/host-access-token", {"password": password})["token"]
@@ -103,7 +107,7 @@ def run(args):
         allocated = workload = True
         operation("containers.apple", "start", {"id": container_id})
         execute = shlex.join(["sudo", "-n", "launchctl", "asuser", "499", "sudo", "-n", "-u", "homekhelper",
-            "env", "HOME=/tmp/homekhelper-apple-apfs-test", "/usr/local/bin/container", "exec", container_id,
+            "env", "HOME=" + args.container_home, "/usr/local/bin/container", "exec", container_id,
             "sh", "-c", "printf homekhelper-apfs-container-ok > /data/verification; cat /data/verification"])
         result = subprocess.check_output(ssh + [execute], text=True)
         assert result.strip() == "homekhelper-apfs-container-ok", result
@@ -116,11 +120,24 @@ def run(args):
         workload = False
         assert subprocess.check_output(ssh + [host_read], text=True) == "homekhelper-apfs-container-ok"
         print("PASS: workload removal preserves dedicated APFS data", flush=True)
+    except BaseException:
+        # The daemon log is isolated under this test root. Print it before the mandatory cleanup
+        # so a launch-domain failure is diagnosable without retaining secret-bearing fixture data.
+        diagnostic = subprocess.run(
+            ssh + [shlex.join(["sudo", "-n", "cat", root + "/daemon.log"])],
+            capture_output=True,
+            text=True,
+        )
+        if diagnostic.stdout:
+            print("isolated Apple/APFS daemon log:\n" + diagnostic.stdout, file=sys.stderr)
+        raise
     finally:
         try:
             if workload:
                 operation("containers.apple", "stop", {"id": container_id})
                 operation("containers.apple", "remove", {"id": container_id})
+            if network:
+                operation("containers.apple", "remove_network", {"id": network})
             if allocated:
                 operation("storage.apfs", "unmount", {"id": volume_id})
                 operation("storage.apfs", "delete", {"id": volume_id, "confirmation": "delete-apfs:" + volume_id})
@@ -139,11 +156,16 @@ def run(args):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "serve":
-        serve(sys.argv[2], sys.argv[3])
+        serve(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--mac-host", default="codex-mac")
         parser.add_argument("--daemon", default="/tmp/homekhelper-macos-deploy/target/release/homekhelperd")
         parser.add_argument("--apfs-container", required=True, type=lambda value: str(uuid.UUID(value)))
         parser.add_argument("--image", required=True)
+        parser.add_argument(
+            "--container-home",
+            default="/Library/Application Support/HomeKhelper/state",
+            help="existing HomeKhelper service HOME where Apple Container's user daemon runs",
+        )
         run(parser.parse_args())
