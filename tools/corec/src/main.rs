@@ -1391,8 +1391,9 @@ impl LaunchdActivationHooks {
             ],
             true,
         )?;
-        let target = self.service_target();
-        self.launchctl(&["kickstart", "-k", &target], true)
+        // The reviewed daemon plist has RunAtLoad=true. A second kickstart -k
+        // would terminate that fresh process and trigger launchd's crash throttle.
+        Ok(())
     }
 
     fn health_once(&self) -> Result<()> {
