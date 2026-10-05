@@ -393,15 +393,17 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 fn write_pointer(root: &Path, name: &str, id: Uuid) -> Result<()> {
-    write_private_atomic(&pointer(root, name), id.to_string().as_bytes())
+    write_protected_metadata(&pointer(root, name), id.to_string().as_bytes())
 }
 
-fn write_private_atomic(path: &Path, value: &[u8]) -> Result<()> {
+fn write_protected_metadata(path: &Path, value: &[u8]) -> Result<()> {
     write_atomic(path, value)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        // These UUID pointers and public trust keys contain no secrets. The
+        // unprivileged daemon must read them to verify its selected generation.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
     }
     Ok(())
 }
@@ -625,7 +627,7 @@ fn stored_trusted_key(root: &Path) -> Result<VerifyingKey> {
 }
 
 fn persist_trusted_key(root: &Path, key: &VerifyingKey) -> Result<()> {
-    write_private_atomic(&trusted_key_path(root), hex(key.as_bytes()).as_bytes())
+    write_protected_metadata(&trusted_key_path(root), hex(key.as_bytes()).as_bytes())
 }
 
 /// A pointer is executable state, not merely history. Re-verify every generation it references
