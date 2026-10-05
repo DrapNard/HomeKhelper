@@ -57,6 +57,7 @@ assert.equal(inventory.calls[0].options.headers['x-homekhelper-host-access-token
 for (const [plugin, operation, input] of [
   ['storage.apfs', 'create', { id: 'workload' }],
   ['storage.apfs', 'delete', { id: 'workload' }],
+  ['containers.apple', 'create', { volumes: [{ apfs: { id: 'workload' } }] }],
   ['storage.format', 'format', { device: 'test-only' }],
   ['containers.podman', 'create', { devices: [{ host_path: 'test-only' }] }],
 ]) {

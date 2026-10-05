@@ -4924,6 +4924,9 @@ async function pluginOperation(pluginId, operation, input) {
   const requiresElevation =
     ['files.host', 'storage.format'].includes(pluginId) ||
     (pluginId === 'storage.apfs' && input?.id !== undefined) ||
+    (pluginId === 'containers.apple' &&
+      Array.isArray(input?.volumes) &&
+      input.volumes.some((volume) => volume.apfs != null)) ||
     (['containers.docker', 'containers.podman'].includes(pluginId) &&
       Array.isArray(input?.devices) &&
       input.devices.length > 0);

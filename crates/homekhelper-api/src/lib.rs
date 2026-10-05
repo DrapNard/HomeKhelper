@@ -2964,6 +2964,15 @@ async fn plugin_invoke(
 fn operation_requires_administrator_elevation(plugin_id: &str, input: &serde_json::Value) -> bool {
     matches!(plugin_id, "files.host" | "storage.format")
         || (plugin_id == "storage.apfs" && input.get("id").is_some())
+        || (plugin_id == "containers.apple"
+            && input
+                .get("volumes")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|volumes| {
+                    volumes
+                        .iter()
+                        .any(|volume| volume.get("apfs").is_some_and(|value| !value.is_null()))
+                }))
         || (matches!(plugin_id, "containers.docker" | "containers.podman")
             && input
                 .get("devices")
@@ -3988,6 +3997,14 @@ mod tests {
         assert!(!operation_requires_administrator_elevation(
             "storage.apfs",
             &serde_json::json!({})
+        ));
+        assert!(operation_requires_administrator_elevation(
+            "containers.apple",
+            &serde_json::json!({"volumes": [{"apfs": {"id": "workload"}}]})
+        ));
+        assert!(!operation_requires_administrator_elevation(
+            "containers.apple",
+            &serde_json::json!({"volumes": [{"name": "native", "apfs": null}]})
         ));
     }
 

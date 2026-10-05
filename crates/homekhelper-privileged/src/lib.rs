@@ -191,6 +191,7 @@ pub struct ContainerPort {
 /// A named data directory whose host path is derived exclusively by the privileged helper.
 /// Callers cannot choose a host source path.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ContainerVolume {
     pub name: String,
     pub mount_path: String,
@@ -3655,6 +3656,20 @@ mod tests {
             }])
             .is_err()
         );
+    }
+
+    #[test]
+    fn container_volumes_reject_unsupported_apfs_and_arbitrary_host_paths() {
+        let valid = serde_json::json!({"name": "data", "mount_path": "/data"});
+        assert!(serde_json::from_value::<ContainerVolume>(valid.clone()).is_ok());
+        for (field, value) in [
+            ("apfs", serde_json::json!({"id": "workload"})),
+            ("host_path", serde_json::json!("/etc")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            assert!(serde_json::from_value::<ContainerVolume>(invalid).is_err());
+        }
     }
 
     #[test]
