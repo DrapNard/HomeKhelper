@@ -56,9 +56,24 @@ replacement for HomeKhelper ACLs.
 
 ## macOS / launchd
 
-Install the daemon at `/usr/local/libexec/homekhelperd`, create an unprivileged
-`homekhelper` account, and create `/Library/Application Support/HomeKhelper` with mode `0700`
-and ownership `homekhelper`. The launchd template uses that directory for both `HOME` and
+Install reviewed, pre-built macOS artifacts with:
+
+```bash
+sudo packaging/install-macos.sh --artifacts /path/to/release-artifacts --enable
+```
+
+The installer allocates a dedicated disabled-login `homekhelper` account only when absent and
+preserves existing UID/GID records, including an existing service account's primary group. It
+rejects an existing login account or invalid service identity. The helper additionally checks
+the connecting UID even when the preserved primary group is shared. It validates the plists
+before stopping existing services, installs fixed root-owned
+executables, resolves the generation, and reloads the LaunchDaemons. Without `--enable`, loaded
+HomeKhelper jobs are stopped and the replacement services remain disabled.
+
+`/Library/Application Support/HomeKhelper` and its `generations` directory must be root-owned,
+mode `0755`. The `current-daemon` executable link resides in that protected parent. The private
+`state` child is owned by `homekhelper`, mode `0700`; it contains `homekhelper.db`, managed files
+and the build inbox. The launchd template uses that child for both `HOME` and
 HomeKhelper state; this gives optional Apple Container a private, deterministic user-state
 directory without inheriting a login user's environment. Its owner-private umask prevents newly
 created local files from being exposed to other accounts. Install both
@@ -67,6 +82,16 @@ created local files from being exposed to other accounts. Install both
 with `plutil -lint`. The resolver is a narrow root-owned one-shot service: it atomically selects
 the package daemon or the signed current generation. The daemon remains unprivileged and executes
 only that resolved link.
+
+The installer refuses the earlier layout with a daemon-owned parent, because the daemon could
+replace even root-owned children there. To migrate an earlier test installation, stop its
+HomeKhelper LaunchDaemons first, back up its database and daemon data, create the private `state`
+child, then move the database (including any SQLite `-wal`/`-shm` files), managed files, build
+inbox and other reviewed daemon data into that child. Preserve the service account UID and its
+data ownership. Change ownership of the parent to `root:wheel` and its mode to `0755`, then rerun
+the installer. Do not recursively change ownership of `generations` or `current-daemon`, or move
+them into daemon-writable state. Existing artifacts must be reverified through the generation
+resolver before starting the daemon.
 
 The launchd template also preserves the default loopback listener. Do not add an exposed listener
 without HTTPS termination and `HOMEKHELPER_EXTERNAL_TLS=true`.

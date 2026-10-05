@@ -11,14 +11,14 @@
     <string>/Library/Application Support/HomeKhelper/current-daemon</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Library/Application Support/HomeKhelper</string>
+  <string>/Library/Application Support/HomeKhelper/state</string>
   <key>EnvironmentVariables</key>
   <dict>
     <!-- Apple Container and HomeKhelper's own local state require a deterministic, private home. -->
     <key>HOME</key>
-    <string>/Library/Application Support/HomeKhelper</string>
+    <string>/Library/Application Support/HomeKhelper/state</string>
     <key>HOMEKHELPER_STATE_PATH</key>
-    <string>/Library/Application Support/HomeKhelper/homekhelper.db</string>
+    <string>/Library/Application Support/HomeKhelper/state/homekhelper.db</string>
     <key>HOMEKHELPER_PRIVILEGED_SOCKET</key>
     <string>/var/run/homekhelper/privileged.sock</string>
     <key>HOMEKHELPER_GENERATION_ROOT</key>

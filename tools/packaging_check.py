@@ -184,10 +184,10 @@ def check_launchd() -> None:
         raise RuntimeError("launchd daemon must execute only the root-resolved generation link")
     environment = service.get("EnvironmentVariables")
     if not isinstance(environment, dict) or environment.get("HOMEKHELPER_STATE_PATH") != (
-        "/Library/Application Support/HomeKhelper/homekhelper.db"
+        "/Library/Application Support/HomeKhelper/state/homekhelper.db"
     ):
         raise RuntimeError("launchd daemon must use its dedicated state path")
-    if environment.get("HOME") != "/Library/Application Support/HomeKhelper":
+    if environment.get("HOME") != "/Library/Application Support/HomeKhelper/state":
         raise RuntimeError("launchd daemon must use its dedicated private HOME")
     if environment.get("HOMEKHELPER_GENERATION_ROOT") != (
         "/Library/Application Support/HomeKhelper/generations"
@@ -215,6 +215,33 @@ def check_launchd() -> None:
         "/usr/local/libexec/homekhelperd",
     ]:
         raise RuntimeError("launchd resolver arguments must be fixed and reviewed")
+    with (ROOT / "packaging/launchd/org.homekhelper.privileged.plist").open("rb") as source:
+        helper = plistlib.load(source)
+    if helper.get("UserName") is not None or helper.get("ProgramArguments") != [
+        "/usr/local/libexec/homekhelper-privileged", "serve", "--socket",
+        "/var/run/homekhelper/privileged.sock", "--allowed-user", "homekhelper",
+    ]:
+        raise RuntimeError("launchd helper must use its fixed root service/socket arguments")
+    if environment.get("HOMEKHELPER_PRIVILEGED_SOCKET") != "/var/run/homekhelper/privileged.sock":
+        raise RuntimeError("launchd daemon/helper socket paths must agree")
+
+
+def check_macos_installer() -> None:
+    installer = (ROOT / "packaging/install-macos.sh").read_text()
+    for expected in (
+        "set -euo pipefail", "check_directory", "8#$mode & 0022",
+        "legacy state detected", "existing service account and group IDs do not match",
+        "no unused service identity ID", "launchctl bootout", "launchctl bootstrap",
+        'readonly state_directory="$managed_directory/state"',
+        'install -d -o root -g wheel -m 0755 "$binary_directory" "$managed_directory" "$generation_directory"',
+        'install -d -o "$service_user" -g "$service_group" -m 0700 "$state_directory"',
+        "/usr/bin/plutil -lint", "homekhelper-generation-resolver",
+    ):
+        if expected not in installer:
+            raise RuntimeError(f"macOS installer missing invariant: {expected}")
+    for forbidden in ("rm -rf", "diskutil erase", "diskutil delete", "chown -R"):
+        if forbidden in installer:
+            raise RuntimeError(f"macOS installer contains unsafe command: {forbidden}")
 
 
 def check_shell_syntax() -> None:
@@ -241,6 +268,7 @@ def main() -> None:
     check_webdav_systemd()
     check_debian_installer()
     check_launchd()
+    check_macos_installer()
     check_shell_syntax()
     print("packaging templates passed security checks")
 
