@@ -97,6 +97,7 @@ mod macos {
     use std::{
         fs,
         io::{Read, Write},
+        os::fd::AsRawFd,
         os::unix::fs::{MetadataExt, OpenOptionsExt},
         path::{Path, PathBuf},
         process::{Command, Stdio},
@@ -271,6 +272,21 @@ mod macos {
         command_request.validate()?;
         let root = Path::new(ROOT);
         secure_directory(root)?;
+        let lock_path = root.join("apfs-volumes.lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)?;
+        secure_file(&lock_path)?;
+        // SAFETY: the descriptor is owned by `lock`, remains open for this whole request,
+        // and flock receives only documented constant flags. Dropping it releases the lock.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            bail!("another managed APFS operation is in progress")
+        }
         let containers: Vec<Uuid> = read_json(&root.join("apfs-containers.json"))
             .context("read administrator-enrolled APFS containers")?;
         if containers.len() > 64 || containers.iter().any(Uuid::is_nil) {
@@ -317,6 +333,15 @@ mod macos {
             let device = container_entry["ContainerReference"]
                 .as_str()
                 .context("APFS container reference is missing")?;
+            let capacity = container_entry["CapacityCeiling"]
+                .as_u64()
+                .context("APFS container capacity is missing")?;
+            let free = container_entry["CapacityFree"]
+                .as_u64()
+                .context("APFS container free space is missing")?;
+            if *quota_bytes > capacity || *reserve_bytes > free {
+                bail!("APFS quota or reservation exceeds live container capacity")
+            }
             if !device.strip_prefix("disk").is_some_and(|suffix| {
                 !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
             }) {
