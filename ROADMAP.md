@@ -252,12 +252,14 @@ Verified on the macOS test host, 2026-10-05:
   replication and endpoint withdrawal with each platform acting as primary in turn.
 - `storage.apfs` implements enrolled-container, UUID-verified role-less workload-volume lifecycle,
   quota/reservation and on-demand inventory; destructive actions require fresh admin elevation.
-  Actual lifecycle acceptance is tracked separately from implementation and unit tests.
+  Real create/quota/mount/service-user write/read/unmount/delete acceptance passes. Another
+  local user cannot read the mounted volume; foreign-container and mounted-volume deletion are
+  refused. Protected System/Data volume identities and roles remain unchanged.
 
 Remaining before claiming Linux/macOS parity:
 
-- Complete real APFS create/mount/write/unmount/delete acceptance on dedicated temporary volumes;
-  connect Apps/Compose provisioning and migration to the APFS adapter. APFS volumes are not
+- Connect Apps/Compose provisioning and migration to the APFS adapter and exercise real app
+  containers using it. APFS volumes are not
   Btrfs subvolumes; do not claim unsupported compression or snapshot rollback.
 - Verify launchd generation activation and forced-failure rollback against a live service,
   including migration state, file ownership and SQLite WAL/SHM restoration.
