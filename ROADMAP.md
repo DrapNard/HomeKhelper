@@ -237,10 +237,35 @@ V0 needs all of the following:
   release archive before proving activation and rollback. Run it for the recorded prior release
   artifact and candidate digest as part of an actual release sign-off.
 
+## macOS implementation and cross-platform acceptance
+
+Verified on the macOS test host, 2026-10-05:
+
+- Protected launchd installation: unprivileged daemon, root-owned executable/generation parents,
+  private state directory and UID-authenticated privileged helper socket.
+- Real browser-session API flow (cookie/CSRF) through the helper and buildd installs a signed
+  generation. A modified payload is rejected without a completion receipt.
+- Explicit encrypted-vault selection supports unattended services without a login Keychain;
+  16 SecretStore tests pass on macOS. Keychain remains the interactive default. The fallback's
+  local encryption key is not hardware-bound; actual Keychain integration needs separate evidence.
+- Isolated Linux/macOS HTTPS harness passes mutual signed enrollment, signed deny-policy
+  replication and endpoint withdrawal with each platform acting as primary in turn.
+- `storage.apfs` implements enrolled-container, UUID-verified role-less workload-volume lifecycle,
+  quota/reservation and on-demand inventory; destructive actions require fresh admin elevation.
+  Actual lifecycle acceptance is tracked separately from implementation and unit tests.
+
+Remaining before claiming Linux/macOS parity:
+
+- Complete real APFS create/mount/write/unmount/delete acceptance on dedicated temporary volumes;
+  connect Apps/Compose provisioning and migration to the APFS adapter. APFS volumes are not
+  Btrfs subvolumes; do not claim unsupported compression or snapshot rollback.
+- Verify launchd generation activation and forced-failure rollback against a live service,
+  including migration state, file ownership and SQLite WAL/SHM restoration.
+- Complete macOS runtime/share/VPN/DNS/proxy provider acceptance and UI end-to-end coverage.
+  Portable compilation or inventory alone is not evidence of mutation/lifecycle parity.
+
 ## Deferred platforms
 
-- **macOS:** keep portable interfaces; resume APFS/Keychain/Apple Container work after Linux V0
-  paths stabilize. No APFS rollback, launchd management or VM lifecycle claim before real tests.
 - **Windows:** portable formats may compile, but host management is not a current target;
   unsupported providers remain absent rather than emulated.
 
