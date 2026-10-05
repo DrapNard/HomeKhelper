@@ -63,14 +63,23 @@ for (const [plugin, operation, input] of [
   const protectedOperation = fixture();
   await protectedOperation.context.pluginOperation(plugin, operation, input);
   assert.equal(protectedOperation.confirmations(), 1);
-  assert.equal(protectedOperation.calls[0].options.headers['x-homekhelper-host-access-token'], 'opaque-test-token');
+  assert.equal(
+    protectedOperation.calls[0].options.headers['x-homekhelper-host-access-token'],
+    'opaque-test-token',
+  );
 }
 
 const cancelled = fixture({ cancel: true });
-await assert.rejects(cancelled.context.pluginOperation('storage.apfs', 'delete', { id: 'workload' }), /cancelled/);
+await assert.rejects(
+  cancelled.context.pluginOperation('storage.apfs', 'delete', { id: 'workload' }),
+  /cancelled/,
+);
 assert.equal(cancelled.calls.length, 0);
 const denied = fixture({ administrator: false });
-await assert.rejects(denied.context.pluginOperation('storage.format', 'format', {}), /administrator/);
+await assert.rejects(
+  denied.context.pluginOperation('storage.format', 'format', {}),
+  /administrator/,
+);
 assert.equal(denied.calls.length, 0);
 assert.equal(denied.confirmations(), 0);
 const alreadyUnlocked = fixture({ active: true });
