@@ -1361,7 +1361,32 @@ impl LaunchdActivationHooks {
 
     fn stop_service(&self, required: bool) -> Result<()> {
         let target = self.service_target();
-        self.launchctl(&["bootout", &target], required)
+        self.launchctl(&["bootout", &target], required)?;
+        self.wait_for_service_exit()
+    }
+
+    /// `launchctl bootout` acknowledges the request before the former daemon has
+    /// necessarily released its TCP listener.  Starting the recovered generation
+    /// immediately can therefore make it lose the bind race and leave launchd to
+    /// retry only after this activation command has already returned.
+    fn wait_for_service_exit(&self) -> Result<()> {
+        let target = self.service_target();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let output = ProcessCommand::new("/bin/launchctl")
+                .args(["print", &target])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .output()
+                .context("inspect launchd service during stop")?;
+            if !output.status.success() {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("launchd service did not exit after bootout")
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn resolve_generation(&self, generation: Option<Uuid>) -> Result<()> {
