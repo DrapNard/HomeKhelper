@@ -12,6 +12,111 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
+const COREC: &str = "/usr/local/libexec/corec";
+#[cfg(not(target_os = "macos"))]
+const COREC: &str = "/usr/bin/corec";
+
+/// Every parent protects the entry below it: checking just a root-owned file
+/// would allow an unprivileged owner of its parent to replace that file.
+#[cfg(unix)]
+fn protected_path(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!("protected paths must be absolute without parent traversal")
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        let metadata = fs::symlink_metadata(&current)
+            .with_context(|| format!("inspect protected path {}", current.display()))?;
+        #[cfg(target_os = "macos")]
+        if metadata.file_type().is_symlink()
+            && current == Path::new("/var")
+            && fs::read_link(&current)? == Path::new("private/var")
+            && metadata.uid() == 0
+        {
+            protected_path(Path::new("/private/var"))?;
+            continue;
+        }
+        if metadata.file_type().is_symlink() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0
+        {
+            bail!(
+                "protected path must be root-owned, non-writable by others and not a symbolic link: {}",
+                current.display()
+            )
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn protected_path(_: &Path) -> Result<()> {
+    bail!("generation resolver is only implemented on Unix")
+}
+
+fn verify_selected_generation(root: &Path, generation: &Path) -> Result<()> {
+    protected_path(generation)?;
+    protected_generation_tree(generation)?;
+    protected_path(&generation.join("bin/homekhelperd"))?;
+    protected_path(&generation.join("generation.json"))?;
+    let trust = root.join("trusted-generation-public-key");
+    protected_path(&trust)?;
+    protected_path(Path::new(COREC))?;
+    let output = Command::new(COREC)
+        .env_clear()
+        .arg("verify")
+        .arg(generation)
+        .arg("--trusted-public-key")
+        .arg(trust)
+        .output()
+        .context("verify selected signed generation with corec")?;
+    if !output.status.success() {
+        bail!("selected generation failed signature, payload or platform verification")
+    }
+    let verified_id: Uuid = std::str::from_utf8(&output.stdout)?
+        .trim()
+        .strip_prefix("verified ")
+        .context("unexpected corec verification response")?
+        .parse()
+        .context("corec verification did not return a generation UUID")?;
+    if generation.file_name() != Some(std::ffi::OsStr::new(&verified_id.to_string())) {
+        bail!("verified manifest UUID differs from the selected generation directory")
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn protected_generation_tree(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.uid() != 0
+            || metadata.mode() & 0o022 != 0
+            || !(metadata.is_file() || metadata.is_dir())
+        {
+            bail!(
+                "generation entries must be root-owned, non-writable by others and regular files/directories: {}",
+                path.display()
+            )
+        }
+        if metadata.is_dir() {
+            protected_generation_tree(&path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn protected_generation_tree(_: &Path) -> Result<()> {
+    bail!("generation resolver is only implemented on Unix")
+}
+
 #[derive(Parser)]
 #[command(name = "homekhelper-generation-resolver")]
 struct Cli {
@@ -109,9 +214,24 @@ fn replace_link(runtime_link: &Path, target: &Path) -> Result<()> {
 }
 
 fn resolve(root: &Path, runtime_link: &Path, fallback: &Path) -> Result<()> {
+    protected_path(
+        runtime_link
+            .parent()
+            .context("runtime link has no parent")?,
+    )?;
+    if root.exists() {
+        protected_path(root)?;
+    } else {
+        protected_path(root.parent().context("generation root has no parent")?)?;
+    }
     let target = match selected_generation(root)? {
-        Some(generation) => generation.join("bin/homekhelperd"),
+        Some(generation) => {
+            protected_path(&root.join("current"))?;
+            verify_selected_generation(root, &generation)?;
+            generation.join("bin/homekhelperd")
+        }
         None => {
+            protected_path(fallback)?;
             regular_file(fallback, "fallback daemon")?;
             return replace_link(runtime_link, fallback);
         }
@@ -120,11 +240,17 @@ fn resolve(root: &Path, runtime_link: &Path, fallback: &Path) -> Result<()> {
 }
 
 fn execute_runtime_daemon(runtime_link: &Path) -> Result<()> {
+    protected_path(
+        runtime_link
+            .parent()
+            .context("runtime link has no parent")?,
+    )?;
     let metadata = fs::symlink_metadata(runtime_link)
         .with_context(|| format!("inspect runtime daemon link {}", runtime_link.display()))?;
     if !metadata.file_type().is_symlink() {
         bail!("runtime daemon path must be the root-resolved symbolic link")
     }
+    protected_path(&fs::read_link(runtime_link)?)?;
     let target = fs::metadata(runtime_link).context("inspect runtime daemon target")?;
     if !target.is_file() {
         bail!("runtime daemon target must be a regular file")
@@ -182,7 +308,8 @@ mod tests {
         .unwrap();
         fs::write(&fallback, b"fallback").unwrap();
         let link = runtime.join("current-daemon");
-        resolve(&root, &link, &fallback).unwrap();
+        let selected = selected_generation(&root).unwrap().unwrap();
+        replace_link(&link, &selected.join("bin/homekhelperd")).unwrap();
         assert_eq!(
             fs::read_link(link).unwrap(),
             root.join("00000000-0000-0000-0000-000000000001/bin/homekhelperd")
@@ -202,9 +329,31 @@ mod tests {
         fs::write(&fallback, b"fallback").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("elsewhere", root.join("current")).unwrap();
-        assert!(resolve(&root, &runtime.join("current-daemon"), &fallback).is_err());
+        assert!(selected_generation(&root).is_err());
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(runtime).unwrap();
         fs::remove_file(fallback).unwrap();
+    }
+
+    #[test]
+    fn rejects_writable_ancestor_even_when_payload_is_read_only() {
+        let root = temporary("writable-ancestor");
+        fs::create_dir(&root).unwrap();
+        let payload = root.join("daemon");
+        fs::write(&payload, "daemon").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+            fs::set_permissions(&payload, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        assert!(protected_path(&payload).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_parent_traversal_and_relative_paths() {
+        assert!(protected_path(Path::new("relative")).is_err());
+        assert!(protected_path(Path::new("/usr/../usr/bin")).is_err());
     }
 }
