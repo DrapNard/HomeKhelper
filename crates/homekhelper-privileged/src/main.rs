@@ -1346,6 +1346,13 @@ fn validate_macos_buildd() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 impl SystemActions for MacosActions {
+    fn manage_apfs_volume(
+        &self,
+        command: &homekhelper_privileged::ApfsVolumeCommand,
+    ) -> Result<homekhelper_privileged::ManagedApfsVolume> {
+        homekhelper_privileged::apfs::manage(command)
+    }
+
     fn validate_samba(&self, _: &Path) -> Result<()> {
         bail!("Samba configuration is unavailable through the macOS helper")
     }
@@ -2214,6 +2221,9 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string(&action)?);
                 }
                 PrivilegedResponse::GenerationJobStarted { job_id } => println!("{job_id}"),
+                PrivilegedResponse::ApfsVolumeManaged { volume } => {
+                    println!("{}", serde_json::to_string(&volume)?);
+                }
                 PrivilegedResponse::Rejected { message } => bail!(message),
             }
         }

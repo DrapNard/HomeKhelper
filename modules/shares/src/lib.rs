@@ -186,7 +186,8 @@ impl ShareApplier for UnixSocketShareApplier {
                 PrivilegedResponse::HostFilesystemWritten { .. } => {
                     bail!("privileged share helper returned an unexpected host filesystem response")
                 }
-                PrivilegedResponse::StorageFormatted { .. } => {
+                PrivilegedResponse::StorageFormatted { .. }
+                | PrivilegedResponse::ApfsVolumeManaged { .. } => {
                     bail!("privileged share helper returned an unexpected storage response")
                 }
                 PrivilegedResponse::PowerScheduled { .. } => {

@@ -2963,6 +2963,7 @@ async fn plugin_invoke(
 
 fn operation_requires_administrator_elevation(plugin_id: &str, input: &serde_json::Value) -> bool {
     matches!(plugin_id, "files.host" | "storage.format")
+        || (plugin_id == "storage.apfs" && input.get("id").is_some())
         || (matches!(plugin_id, "containers.docker" | "containers.podman")
             && input
                 .get("devices")
@@ -3974,6 +3975,20 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
+    }
+
+    #[test]
+    fn apfs_lifecycle_requires_fresh_administrator_elevation_but_inventory_does_not() {
+        for action in ["create", "mount", "unmount", "delete"] {
+            assert!(operation_requires_administrator_elevation(
+                "storage.apfs",
+                &serde_json::json!({"action": action, "id": "00000000-0000-0000-0000-000000000001"})
+            ));
+        }
+        assert!(!operation_requires_administrator_elevation(
+            "storage.apfs",
+            &serde_json::json!({})
+        ));
     }
 
     #[test]
