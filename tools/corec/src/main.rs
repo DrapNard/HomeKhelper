@@ -1559,7 +1559,7 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
         if file_type.is_dir() {
             copy_dir(&entry.path(), &destination)?;
         } else if file_type.is_file() {
-            fs::copy(entry.path(), destination)?;
+            copy_regular_payload(&entry.path(), &destination)?;
         } else {
             bail!(
                 "generation payload is not a regular file: {}",
@@ -1567,6 +1567,45 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
             )
         }
     }
+    Ok(())
+}
+
+/// Stream bytes into a new inode instead of copying ownership or ACL metadata.
+/// macOS copyfile otherwise preserves a builder account's ability to modify a
+/// copied generation even after an installer clears its write permission bits.
+fn copy_regular_payload(source: &Path, destination: &Path) -> Result<()> {
+    let mut source_options = fs::OpenOptions::new();
+    source_options.read(true);
+    let mut destination_options = fs::OpenOptions::new();
+    destination_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        source_options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        destination_options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600);
+    }
+    let mut input = source_options.open(source)?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() {
+        bail!("generation source must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            bail!("generation source must not have hard links");
+        }
+    }
+    let mut output = destination_options.open(destination)?;
+    std::io::copy(&mut input, &mut output)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        output.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o777))?;
+    }
+    output.sync_all()?;
     Ok(())
 }
 
@@ -1925,6 +1964,37 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_copy_creates_owned_inode_and_rejects_link_sources() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let directory = temp_dir("new-inode");
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("source");
+        let destination = directory.join("destination");
+        fs::write(&source, b"payload").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: geteuid takes no arguments. A root test deliberately simulates a builder UID.
+        let caller = unsafe { libc::geteuid() };
+        if caller == 0 {
+            std::os::unix::fs::chown(&source, Some(1), None).unwrap();
+        }
+        copy_regular_payload(&source, &destination).unwrap();
+        let copied = fs::metadata(&destination).unwrap();
+        assert_eq!(copied.uid(), caller);
+        assert_ne!(copied.ino(), fs::metadata(&source).unwrap().ino());
+        assert_eq!(copied.mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&destination).unwrap(), b"payload");
+        assert!(copy_regular_payload(&source, &destination).is_err());
+        let link = directory.join("link");
+        symlink(&source, &link).unwrap();
+        assert!(copy_regular_payload(&link, &directory.join("symbolic-copy")).is_err());
+        fs::remove_file(&link).unwrap();
+        fs::hard_link(&source, &link).unwrap();
+        assert!(copy_regular_payload(&source, &directory.join("hard-copy")).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
