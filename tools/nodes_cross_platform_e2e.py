@@ -127,11 +127,19 @@ def run(args):
     with tempfile.TemporaryDirectory(prefix="hkh-cross-nodes-") as directory:
         directory = Path(directory)
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                        "-keyout", str(directory / "node.key"), "-out", str(directory / "node.pem"),
-                        "-subj", "/CN=HomeKhelper cross platform test", "-addext",
-                        "subjectAltName=IP:127.0.0.1"], check=True, stdout=subprocess.DEVNULL,
+                        "-keyout", str(directory / "ca.key"), "-out", str(directory / "ca.pem"),
+                        "-subj", "/CN=HomeKhelper cross platform test CA"], check=True, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
-        (directory / "ca.pem").write_bytes((directory / "node.pem").read_bytes())
+        subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", str(directory / "node.key"), "-out", str(directory / "node.csr"),
+                        "-subj", "/CN=HomeKhelper cross platform test"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (directory / "node.ext").write_text("subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+        subprocess.run(["openssl", "x509", "-req", "-days", "1", "-in", str(directory / "node.csr"),
+                        "-CA", str(directory / "ca.pem"), "-CAkey", str(directory / "ca.key"),
+                        "-CAcreateserial", "-extfile", str(directory / "node.ext"),
+                        "-out", str(directory / "node.pem")], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             for ssh in (vm_ssh, mac_ssh):
                 root = subprocess.check_output(ssh + ["mktemp -d /tmp/hkh-cross-nodes.XXXXXXXX"], text=True).strip()
@@ -179,6 +187,10 @@ def run(args):
             mac.post("accept_enrollment", linux.post("create_enrollment_request", {}))
             linux.secret(args.vm_homectl, secret_key, mac.request("/api/v1/auth/tokens", {})["token"])
             mac.secret(args.mac_homectl, secret_key, linux.request("/api/v1/auth/tokens", {})["token"])
+            for ssh, root in remote_roots:
+                subprocess.run(ssh + [shlex.join(["curl", "--fail", "--silent", "--show-error",
+                    "--max-time", "10", "--cacert", root + "/ca.pem",
+                    "https://127.0.0.1:19500/api/v1/health"])], check=True, stdout=subprocess.DEVNULL)
             for node, peer in ((linux, "macos"), (mac, "linux")):
                 node.post("configure_transport", {"node_id": peer, "endpoint": "https://127.0.0.1:19500/",
                                                    "credential_secret_key": secret_key})
@@ -206,9 +218,12 @@ def run(args):
                 assert secondary.post("select_endpoint", {"resource": "app:cross"}) is None
                 print(f"PASS: {primary_id} primary -> {secondary_id} signed policy and endpoint withdrawal", flush=True)
         finally:
-            for process in reversed(processes):
+            for index in reversed(range(len(processes))):
+                process = processes[index]
                 if process.stdin:
                     process.stdin.close()
+                if index < 2 and process.poll() is None:
+                    process.terminate()
                 if process.poll() is None:
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         process.wait(timeout=15)
