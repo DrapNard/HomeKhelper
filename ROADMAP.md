@@ -39,7 +39,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Done:** opt-in `identity.oidc-provider`, a modular HomeKhelper OIDC authorization-server
   provider for local accounts, groups and explicitly registered relying parties. It uses the
   central authorizer and SecretStore; a disposable Debian VM validates discovery/JWKS, CSRF-bound
-  consent, Authorization Code + PKCE, EdDSA tokens and single-use code rejection.
+  consent, Authorization Code + PKCE, EdDSA tokens, single-use code rejection, consent revocation
+  and relying-party removal.
 - **Partial:** TPM2/systemd-creds recovery/export policy and real TPM host coverage.
 - **Planned:** local-account recovery UX, passkey management UI and full elevation/2FA policy.
 - **Planned:** broader TLS proxy, rate-limit and session deployment testing.

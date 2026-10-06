@@ -146,6 +146,19 @@ assert claims["preferred_username"] == "oidc-provider-admin"
 PY
 [[ $(curl --silent -o /dev/null -w '%{http_code}' -H 'content-type: application/x-www-form-urlencoded' \
     --data "$token_payload" "http://127.0.0.1:${port}/oidc/token") == 401 ]]
+
+# Consent revocation must prevent a previously authorized relying party from receiving another
+# code, and client removal must invalidate that relying-party boundary altogether.
+[[ $(curl --silent -o /dev/null -w '%{http_code}' -X DELETE -b "$cookies" -H "x-csrf-token: $csrf" \
+    "http://127.0.0.1:${port}/api/v1/oidc/provider/consents/vm-e2e-client") == 204 ]]
+[[ $(curl --silent -o /dev/null -w '%{http_code}' -b "$cookies" \
+    "http://127.0.0.1:${port}/oidc/authorize?client_id=vm-e2e-client&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback&response_type=code&scope=openid%20profile&state=revoked&nonce=nonce&code_challenge=${challenge}&code_challenge_method=S256") == 403 ]]
+curl --fail --silent -b "$cookies" -H "x-csrf-token: $csrf" -H 'content-type: application/json' \
+    --data-binary "@$consent_payload" "http://127.0.0.1:${port}/api/v1/oidc/provider/consents" >/dev/null
+[[ $(curl --silent -o /dev/null -w '%{http_code}' -X DELETE -b "$cookies" -H "x-csrf-token: $csrf" \
+    "http://127.0.0.1:${port}/api/v1/oidc/provider/clients/vm-e2e-client") == 204 ]]
+[[ $(curl --silent -o /dev/null -w '%{http_code}' -b "$cookies" \
+    "http://127.0.0.1:${port}/oidc/authorize?client_id=vm-e2e-client&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback&response_type=code&scope=openid%20profile&state=deleted&nonce=nonce&code_challenge=${challenge}&code_challenge_method=S256") == 403 ]]
 REMOTE
 
 printf '%s\n' 'HomeKhelper OIDC provider VM integration test passed.'
