@@ -35,6 +35,10 @@ enum Command {
     Build {
         #[arg(long, default_value = "dist")]
         output: PathBuf,
+        /// Prebuilt daemon payload produced by a controlled local or remote builder. The file is
+        /// copied into the signed generation; absent this uses target/release/homekhelperd.
+        #[arg(long)]
+        daemon: Option<PathBuf>,
         /// A 32-byte raw or 64-character hexadecimal Ed25519 private key.
         #[arg(long)]
         signing_key: PathBuf,
@@ -1727,9 +1731,14 @@ fn harden_generation_payload(path: &Path) -> Result<()> {
 
 /// Assemble the daemon, web shell, and explicitly declared external plugin payloads. A signed
 /// generation must never represent an arbitrary caller-prepared directory by accident.
-fn assemble_generation(output: &Path, plugins: &[PathBuf], migrations: &[PathBuf]) -> Result<()> {
+fn assemble_generation(
+    output: &Path,
+    daemon: Option<&Path>,
+    plugins: &[PathBuf],
+    migrations: &[PathBuf],
+) -> Result<()> {
     assemble_generation_from(
-        Path::new("target/release/homekhelperd"),
+        daemon.unwrap_or_else(|| Path::new("target/release/homekhelperd")),
         Path::new("web"),
         output,
         plugins,
@@ -1908,11 +1917,12 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Build {
             output,
+            daemon,
             signing_key: key_path,
             plugins,
             migrations,
         } => {
-            assemble_generation(&output, &plugins, &migrations)?;
+            assemble_generation(&output, daemon.as_deref(), &plugins, &migrations)?;
             let id = build(&output, &signing_key(&key_path)?)?;
             println!("created signed generation {id}")
         }
