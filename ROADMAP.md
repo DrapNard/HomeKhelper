@@ -36,10 +36,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 - **Planned:** optional Authentik compatibility test, including group mapping. Authentik is not a
   core dependency or V0 release blocker.
-- **Required V0 foundation (partially implemented):** `identity.oidc-provider`, the modular HomeKhelper OIDC
-  authorization-server provider for local accounts, groups and explicitly registered relying
-  parties. It must use the central authorizer and SecretStore; enabling it remains opt-in and
-  requires no external identity service.
+- **Done:** opt-in `identity.oidc-provider`, a modular HomeKhelper OIDC authorization-server
+  provider for local accounts, groups and explicitly registered relying parties. It uses the
+  central authorizer and SecretStore; a disposable Debian VM validates discovery/JWKS, CSRF-bound
+  consent, Authorization Code + PKCE, EdDSA tokens and single-use code rejection.
 - **Partial:** TPM2/systemd-creds recovery/export policy and real TPM host coverage.
 - **Planned:** local-account recovery UX, passkey management UI and full elevation/2FA policy.
 - **Planned:** broader TLS proxy, rate-limit and session deployment testing.
@@ -213,8 +213,8 @@ V0 needs all of the following:
 1. Supported Linux install/upgrade/recovery tests on Btrfs, including snapshot rollback.
 2. OIDC browser coverage for Keycloak and Kanidm; passkey and local recovery remain. Authentik is
    an optional compatibility provider, not a V0 dependency.
-3. `identity.oidc-provider`: registered-client, Authorization Code + PKCE, consent, signed token,
-   revocation and relying-party isolation coverage.
+3. `identity.oidc-provider`: keep registered-client, Authorization Code + PKCE, consent, signed
+   token, revocation and relying-party isolation coverage in the release candidate gate.
 4. Complete helper failure/rollback/audit coverage for shares, storage and VPN.
 5. No plaintext-secret path, bounded resource behavior and enforced performance CI.
 6. Production installation, diagnostics, backup/restore runbooks and security review of every
