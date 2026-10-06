@@ -123,6 +123,8 @@ pub fn list(path: &Path) -> Result<Vec<HostFilesystemEntry>> {
         unsafe {
             *errno_pointer() = 0;
         }
+        // SAFETY: `stream.0` is owned by `DirectoryStream` for this entire loop; no concurrent
+        // call uses it, and the returned pointer is consumed before another `readdir` call.
         let entry = unsafe { libc::readdir(stream.0) };
         if entry.is_null() {
             let error = std::io::Error::last_os_error();
@@ -140,6 +142,8 @@ pub fn list(path: &Path) -> Result<Vec<HostFilesystemEntry>> {
         // SAFETY: stat is valid writable storage; fstatat uses a pinned parent FD and a copied
         // NUL-terminated name. AT_SYMLINK_NOFOLLOW inspects links without following targets.
         let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `directory` is a pinned live directory FD, `name` is NUL-terminated from
+        // `readdir`, and `metadata` is valid writable storage for the duration of the call.
         if unsafe {
             libc::fstatat(
                 directory.as_raw_fd(),
