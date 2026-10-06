@@ -268,9 +268,10 @@ Remaining before claiming Linux/macOS parity:
 - Add managed-volume migration and other runtime adapters. APFS provisioning is exercised for
   Apple Container, but APFS volumes are not Btrfs subvolumes: do not claim unsupported
   compression or snapshot rollback.
-- A live signed launchd activation and health gate pass. Add a forced-failure fixture whose
-  candidate daemon fails while its configured recovery health endpoint remains valid; passing an
-  intentionally dead health URL is not a valid rollback-health test.
+- Live signed launchd activation, failure rollback and recovery health gates pass. The
+  forced-failure fixture is a separately signed candidate based on `/usr/bin/false`, while the
+  recovery daemon continues to use its normal loopback health endpoint; SQLite integrity is
+  checked after rollback. Passing an intentionally dead health URL is not treated as evidence.
 - Complete macOS runtime/share/VPN/DNS/proxy provider acceptance and UI end-to-end coverage.
   Portable compilation or inventory alone is not evidence of mutation/lifecycle parity.
 
