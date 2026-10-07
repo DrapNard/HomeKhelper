@@ -79,6 +79,10 @@ Run it explicitly:
 HOMEKHELPER_RUN_NODES_THREE_VM_E2E=1 tools/nodes_three_vm_e2e.sh
 ```
 
+Development evidence: this gate passed on 2026-10-07 against the current
+pre-release tree. It is not a release sign-off for another artifact: a release
+candidate must rerun the command and attach its own digest and complete log.
+
 ## Provider and product exclusions
 
 The following are **not** silently covered by the final Linux laboratory and
