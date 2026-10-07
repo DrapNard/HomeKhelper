@@ -14,13 +14,15 @@ readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 # Keep credentials out of the remote command source. The generated value is test-only and is
 # discarded when this command exits.
 readonly admin_password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')
+readonly admin_password_sha256=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | sha256sum | awk '{print $1}')
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "HOMEKHELPER_E2E_PASSWORD_BASE64='$admin_password_base64' bash -s" <<'REMOTE'
+    "HOMEKHELPER_E2E_PASSWORD_BASE64='$admin_password_base64' HOMEKHELPER_E2E_PASSWORD_SHA256='$admin_password_sha256' bash -s" <<'REMOTE'
 set -euo pipefail
 
 readonly admin_password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
+readonly admin_password_sha256="${HOMEKHELPER_E2E_PASSWORD_SHA256:?missing test password digest}"
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/docker-e2e.conf"
 readonly container_name='homekhelper-docker-e2e'
@@ -95,6 +97,8 @@ docker rm --force "$rollback_volume_container_name" >/dev/null 2>&1 || true
 docker create --name "$container_name" --network none --restart=no "$image" sleep 600 >/dev/null
 
 admin_password=$(printf '%s' "$admin_password_base64" | base64 --decode)
+test "$(printf '%s' "$admin_password" | sha256sum | awk '{print $1}')" = "$admin_password_sha256"
+printf '%s\n' 'Docker VM E2E: establishing initial browser session'
 login_payload=$(printf '%s' "$admin_password" | python3 -c \
   'import json, sys; print(json.dumps({"username": "integration-admin", "password": sys.stdin.read()}))')
 login=$(curl --fail --silent --show-error --cookie-jar "$cookie_jar" \
@@ -125,6 +129,7 @@ printf '%s' "$plugins_after" | grep --fixed-strings --quiet 'containers.docker'
 # executing typed lifecycle operations.
 rm -f -- "$cookie_jar"
 touch "$cookie_jar"
+printf '%s\n' 'Docker VM E2E: establishing session after daemon restart'
 login=$(curl --fail --silent --show-error --cookie-jar "$cookie_jar" \
   --header 'content-type: application/json' --data "$login_payload" \
   http://127.0.0.1:9080/api/v1/auth/login)
