@@ -185,7 +185,7 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** Nodes have signed enrollment, HTTPS transport, primary-secondary policy delivery,
   failed-endpoint withdrawal and on-demand mesh discovery. Continuous distributed discovery,
   conflict resolution and real multi-host forwarding remain.
-- **Partial:** `tools/nodes_three_vm_e2e.sh` now defines an opt-in isolated three-node QEMU
+- **Done:** `tools/nodes_three_vm_e2e.sh` is an opt-in isolated three-node QEMU
   acceptance gate. It provisions a full private three-edge topology through loopback-bound QEMU
   sockets, gives each node a separate disposable QCOW2 Btrfs disk, and cleans all VM artefacts on
   exit. It exercises independent mesh enrollment, latency-based authorized endpoint selection and
@@ -194,18 +194,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   the guest LAN. It now also creates node-local non-admin identities, launcher and file ACLs;
   the mesh primary user can see only its granted launcher/file, the same identity on both peers
   is denied without a local rule, a protected file is refused, and equal-priority deny wins both
-  locally and after primary-secondary replication. The long-running full three-VM execution
-  remains required before it can be called a passed release gate.
-- **Planned release gate:** an opt-in isolated three-node QEMU topology must prove that distinct
-  users and node-local applications keep their central ACL boundaries while clients select the
-  closest authorized endpoint under injected latency. It must exercise a custom private DNS
-  provider, internal reverse-proxy publications, and separately configured external publications
-  without using host routes, host DNS, firewall/NAT changes, or public listeners. The topology
-  must cover both independent mesh policy (each node retains its own rules) and primary-secondary
-  policy replication (only the primary publishes authoritative policy). It must additionally
-  verify weighted/latency-aware authorized endpoint selection and rebalancing after failure,
-  node-local disk/volume isolation using dedicated QCOW2 devices, safe Btrfs app-volume lifecycle,
-  and denial of every cross-node file, volume, app and reverse-proxy request not granted by ACL.
+  locally and after primary-secondary replication. It passed on 2026-10-07 using three
+  disposable Debian 13 guests, separate QCOW2 Btrfs devices and loopback-bound QEMU sockets;
+  it neither changes host routes/DNS/firewall nor exposes a public listener.
 
 ## Phase 7 — V0 release gates
 
