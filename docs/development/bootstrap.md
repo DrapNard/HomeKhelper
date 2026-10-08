@@ -267,6 +267,10 @@ make generation-vm-e2e
 The test installs a temporary service override and removes it after completion. It only accepts an
 explicit, unmounted, non-root virtual disk and never operates on a host disk.
 
+The activation command accepts a separate recovery health probe. Both candidate and recovery
+URLs are limited to an unauthenticated loopback `/api/v1/health` HTTP endpoint; this lets the
+test intentionally fail the candidate probe while still proving the restored daemon is healthy.
+
 ### Tailnet / Headscale policy integration
 
 `make tailnet-vm-e2e` requires a local Headscale container and an enrolled Tailscale client in the
