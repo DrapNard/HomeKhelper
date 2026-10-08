@@ -1333,7 +1333,8 @@ dialog form {
   }
 }
 
-.plugin-console {
+.plugin-console,
+.plugin-workspace {
   display: grid;
   gap: 14px;
   width: 100%;
@@ -2265,6 +2266,64 @@ main.file-mode .workspace-tabs {
     Menlo,
     monospace;
   white-space: pre-wrap;
+}
+.workspace-section-heading {
+  margin: 14px 0 0;
+  font-size: 15px;
+}
+.plugin-action-grid,
+.provider-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+.plugin-action-card,
+.provider-summary-card {
+  display: grid;
+  align-content: start;
+  gap: 9px;
+  min-height: 164px;
+}
+.plugin-action-card h3,
+.provider-summary-card h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.plugin-action-card p,
+.provider-summary-card p {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.plugin-action-card .ui-button {
+  margin-top: auto;
+  justify-self: start;
+}
+.provider-summary-card .ui-icon {
+  color: var(--accent);
+}
+.plugin-operation-editor {
+  max-width: 720px;
+}
+.operation-result {
+  display: grid;
+  gap: 7px;
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent), transparent 72%);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent), transparent 92%);
+  color: var(--muted);
+  font-size: 13px;
+}
+.operation-result > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+.operation-result strong {
+  color: inherit;
+  text-align: right;
 }
 .danger-button {
   color: #b42539;

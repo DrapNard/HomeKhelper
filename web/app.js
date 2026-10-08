@@ -2798,6 +2798,28 @@ function renderPluginNav() {
   renderPluginTools();
 }
 
+function pluginToolDescription(pluginId, title) {
+  const descriptions = {
+    'vpn.core': 'Private access and connected providers',
+    'vpn.tailnet': 'Tailnet and Headscale access policy',
+    'vpn.wireguard': 'Private tunnel configuration',
+    'vpn.openvpn': 'OpenVPN server and client access',
+    'vpn.dns': 'Private DNS for connected devices',
+    'dns.core': 'Managed DNS records and resolver intent',
+    'nodes.core': 'Connected HomeKhelper nodes',
+    'nodes.mesh': 'Independent mesh connections',
+    'nodes.primary-secondary': 'Primary and secondary node roles',
+    'reverse-proxy.core': 'Internal and external application routes',
+    'storage.core': 'Volumes and managed storage',
+    'storage.apfs': 'Managed APFS workload volumes',
+    'storage.format': 'Prepare an approved disk for use',
+    'containers.docker': 'Docker workloads and networks',
+    'containers.podman': 'Podman workloads and networks',
+    'containers.apple': 'Apple Container workloads',
+  };
+  return descriptions[pluginId] || `${title} management`;
+}
+
 function renderPluginTools() {
   const section = document.querySelector('#plugin-tools-section');
   const root = document.querySelector('#plugin-tools');
@@ -2806,18 +2828,32 @@ function renderPluginTools() {
     ([, item]) => item.type === 'page' || item.type === 'workspace_page',
   );
   section.hidden = !pages.length;
-  const legacyCategoryFor = (plugin) => {
-    if (plugin.startsWith('network.')) return 'Network & VPN';
-    if (plugin.startsWith('storage.') || plugin === 'files.host') return 'Storage & files';
+  const categoryFor = (plugin) => {
+    if (
+      plugin.startsWith('network.') ||
+      plugin.startsWith('vpn.') ||
+      plugin.startsWith('dns.') ||
+      plugin.startsWith('nodes.') ||
+      plugin.startsWith('reverse-proxy')
+    )
+      return { id: 'connectivity', title: 'Connectivity', icon: 'network', order: 10 };
+    if (
+      plugin.startsWith('storage.') ||
+      plugin === 'files.host' ||
+      ['devices.core', 'lvm.core', 'raid.core', 'smart.core', 'zfs.core'].includes(plugin)
+    )
+      return { id: 'storage', title: 'Storage', icon: 'folder', order: 20 };
     if (
       plugin.startsWith('apps.') ||
       plugin.includes('docker') ||
       plugin.includes('podman') ||
-      plugin.includes('container')
+      plugin.includes('container') ||
+      plugin.includes('openvscode')
     )
-      return 'Apps & runtimes';
-    if (plugin.includes('backup') || plugin.includes('sync')) return 'Data protection';
-    return 'Server tools';
+      return { id: 'apps', title: 'Applications', icon: 'grid', order: 30 };
+    if (plugin.includes('backup') || plugin.includes('sync'))
+      return { id: 'protection', title: 'Data protection', icon: 'archive', order: 40 };
+    return { id: 'server', title: 'Server', icon: 'server', order: 50 };
   };
   const groups = new Map();
   for (const page of pages) {
@@ -2831,11 +2867,7 @@ function renderPluginTools() {
             title: item.workspace_title,
             icon: item.workspace_icon,
           }
-        : {
-            id: `legacy:${legacyCategoryFor(plugin)}`,
-            title: legacyCategoryFor(plugin),
-            icon: 'plug',
-          };
+        : categoryFor(plugin);
     const group = groups.get(workspace.id) || { workspace, entries: [] };
     group.entries.push(page);
     groups.set(workspace.id, group);
@@ -2845,7 +2877,11 @@ function renderPluginTools() {
   const panes = document.createElement('div');
   panes.className = 'plugin-tool-panes';
   let first = true;
-  for (const { workspace, entries } of groups.values()) {
+  const orderedGroups = [...groups.values()].sort(
+    (left, right) => (left.workspace.order || 0) - (right.workspace.order || 0),
+  );
+  for (const { workspace, entries } of orderedGroups) {
+    entries.sort(([, left], [, right]) => left.title.localeCompare(right.title));
     const tab = document.createElement('button');
     tab.type = 'button';
     tab.className = 'plugin-tool-tab ui-segmented-button' + (first ? ' active' : '');
@@ -2875,7 +2911,7 @@ function renderPluginTools() {
       const title = document.createElement('h3');
       title.textContent = item.title;
       const description = document.createElement('p');
-      description.textContent = `Provided by ${plugin}`;
+      description.textContent = pluginToolDescription(plugin, item.title);
       details.append(title, description);
       const open = ui.button('Open tool', {
         variant: 'ghost',
@@ -2920,7 +2956,7 @@ async function selectPluginPage(pluginId, title, tabId = `plugin:${pluginId}`) {
       await renderHostFileBrowser(page);
       return;
     }
-    await hkPluginConsole(pluginId, page);
+    await renderPluginWorkspace(pluginId, title, page);
   } catch (error) {
     renderPluginError(page, error);
   }
@@ -5730,72 +5766,177 @@ function operationForm(example) {
   };
 }
 
-async function hkPluginConsole(pluginId, target) {
+function appendOperationResult(target, result) {
+  const resultCard = document.createElement('div');
+  resultCard.className = 'operation-result';
+  if (Array.isArray(result)) {
+    resultCard.textContent = `${result.length} ${result.length === 1 ? 'item' : 'items'} updated.`;
+  } else if (result && typeof result === 'object') {
+    const values = Object.entries(result)
+      .filter(
+        ([, value]) => value === null || ['string', 'number', 'boolean'].includes(typeof value),
+      )
+      .slice(0, 6);
+    if (!values.length) {
+      resultCard.textContent = 'Changes saved successfully.';
+    } else {
+      for (const [key, value] of values) {
+        const row = document.createElement('div');
+        const label = document.createElement('span');
+        label.textContent = humanizeField(key);
+        const valueNode = document.createElement('strong');
+        valueNode.textContent = value == null ? 'Not set' : String(value);
+        row.append(label, valueNode);
+        resultCard.append(row);
+      }
+    }
+  } else {
+    resultCard.textContent = result == null ? 'Changes saved successfully.' : String(result);
+  }
+  target.replaceChildren(resultCard);
+}
+
+function renderCleanOperationEditor(pluginId, title, operation, target) {
+  target.replaceChildren();
+  const back = ui.button('Back', {
+    variant: 'ghost',
+    icon: 'arrowUp',
+    onClick: () => renderPluginWorkspace(pluginId, title, target),
+  });
+  const editor = ui.card([], { className: 'plugin-operation-editor ui-animate-in' });
+  const heading = document.createElement('h2');
+  heading.textContent = operation.title;
+  const description = document.createElement('p');
+  description.className = 'plugin-console-intro';
+  description.textContent = operation.description;
+  const example = operation.input_example ?? {};
+  if (!simpleOperationExample(example)) {
+    const notice = ui.alert(
+      'This action needs a dedicated guided configuration screen. It is intentionally not exposed as a raw JSON editor.',
+      { variant: 'info' },
+    );
+    editor.append(heading, description, notice);
+    target.append(back, editor);
+    return;
+  }
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const fields = [];
+  for (const [name, initial] of Object.entries(example)) {
+    const field = ui.textField(humanizeField(name), name, {
+      type: /(password|secret|token|api_?key)$/i.test(name)
+        ? 'password'
+        : typeof initial === 'number'
+          ? 'number'
+          : 'text',
+      value: initial == null ? '' : String(initial),
+    });
+    const input = field.querySelector('input');
+    if (typeof initial === 'number') input.step = 'any';
+    if (name.includes('url') || name === 'endpoint') input.inputMode = 'url';
+    fields.push({ name, initial, input });
+    form.append(field);
+  }
+  const feedback = document.createElement('div');
+  const submit = ui.button('Save changes', { variant: 'primary' });
+  submit.type = 'submit';
+  form.append(submit, feedback);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    try {
+      const input = Object.fromEntries(
+        fields.map(({ name, initial, input: field }) => [
+          name,
+          typeof initial === 'number'
+            ? Number(field.value)
+            : initial === null
+              ? field.value || null
+              : field.value,
+        ]),
+      );
+      const result = await pluginOperation(pluginId, operation.id, input);
+      appendOperationResult(feedback, result);
+      toast('Changes saved');
+    } catch (error) {
+      feedback.replaceChildren(
+        ui.alert(errorMessage(error, 'The action could not be completed.'), {
+          variant: 'danger',
+          icon: 'warning',
+        }),
+      );
+    } finally {
+      submit.disabled = false;
+    }
+  };
+  editor.append(heading, description, form);
+  target.append(back, editor);
+}
+
+async function renderVpnProviderSummary(target) {
+  const providers = await pluginOperation('vpn.core', 'providers', {});
+  const section = document.createElement('section');
+  section.className = 'provider-summary-grid';
+  for (const provider of providers) {
+    const card = ui.card([], { className: 'provider-summary-card' });
+    const heading = document.createElement('h3');
+    heading.textContent = provider.title;
+    const detail = document.createElement('p');
+    const capabilities = [];
+    if (provider.supports_network_identity) capabilities.push('Identity-aware access');
+    if (provider.supports_tunnel_configuration) capabilities.push('Tunnel configuration');
+    detail.textContent = capabilities.length ? capabilities.join(' · ') : 'Policy integration';
+    card.append(icon('network'), heading, detail);
+    section.append(card);
+  }
+  target.append(section);
+}
+
+async function renderPluginWorkspace(pluginId, pageTitle, target) {
   const operations = await json(`/api/v1/plugins/${encodeURIComponent(pluginId)}/operations`);
   target.replaceChildren();
   const host = document.createElement('div');
-  host.className = 'plugin-console';
-  const title = document.createElement('h2');
-  title.textContent = pluginId;
+  host.className = 'plugin-workspace';
+  const heading = document.createElement('h2');
+  heading.textContent = pageTitle;
   const description = document.createElement('p');
   description.className = 'plugin-console-intro';
-  description.textContent =
-    'This page is generated from the plugin’s declared operations. Permissions are verified by HomeKhelper before every request.';
-  host.append(title, description);
-  if (!operations.length) {
-    const empty = document.createElement('p');
-    empty.className = 'operation-empty-input';
-    empty.textContent = 'This installed plugin does not expose an interactive operation.';
-    host.append(empty);
+  description.textContent = pluginToolDescription(pluginId, pageTitle);
+  host.append(heading, description);
+  if (pluginId === 'vpn.core') {
+    await renderVpnProviderSummary(host);
   }
-  for (const op of operations) {
-    const card = document.createElement('section');
-    card.className = 'card operation';
+  const commands = operations.filter(
+    (operation) => String(operation.kind).toLowerCase() === 'command',
+  );
+  if (commands.length) {
     const heading = document.createElement('h3');
-    heading.textContent = op.title;
-    const opDescription = document.createElement('p');
-    opDescription.textContent = op.description;
-    const metadata = document.createElement('small');
-    metadata.textContent = `${op.kind} · ${op.capability}`;
-    const form = operationForm(op.input_example ?? {});
-    const run = document.createElement('button');
-    run.type = 'button';
-    const command = String(op.kind).toLocaleLowerCase() === 'command';
-    run.className = command ? 'soft-button' : 'link-button';
-    run.textContent = command ? 'Run command' : 'Run query';
-    const output = document.createElement('pre');
-    output.hidden = true;
-    const copyOutput = document.createElement('button');
-    copyOutput.type = 'button';
-    copyOutput.className = 'link-button';
-    copyOutput.textContent = 'Copy result';
-    copyOutput.hidden = true;
-    copyOutput.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(output.textContent);
-        toast('Operation result copied');
-      } catch {
-        toast('Clipboard unavailable. Select the result manually.');
-      }
-    };
-    run.onclick = async () => {
-      run.disabled = true;
-      output.hidden = false;
-      copyOutput.hidden = true;
-      output.textContent = 'Working…';
-      try {
-        const input = form.read();
-        const result = await pluginOperation(pluginId, op.id, input);
-        output.textContent = JSON.stringify(result, null, 2);
-        copyOutput.hidden = false;
-      } catch (error) {
-        output.textContent = errorMessage(error, 'The operation failed.');
-      } finally {
-        run.disabled = false;
-      }
-    };
-    card.append(heading, opDescription, metadata, form.root, run, output, copyOutput);
-    host.append(card);
+    heading.className = 'workspace-section-heading';
+    heading.textContent = 'Management';
+    const actions = document.createElement('div');
+    actions.className = 'plugin-action-grid';
+    for (const operation of commands) {
+      const card = ui.card([], { interactive: true, className: 'plugin-action-card' });
+      const operationTitle = document.createElement('h3');
+      operationTitle.textContent = operation.title;
+      const operationDescription = document.createElement('p');
+      operationDescription.textContent = operation.description;
+      const manage = ui.button('Manage', {
+        variant: 'ghost',
+        onClick: () => renderCleanOperationEditor(pluginId, pageTitle, operation, target),
+      });
+      card.append(operationTitle, operationDescription, manage);
+      actions.append(card);
+    }
+    host.append(heading, actions);
+  } else if (pluginId !== 'vpn.core') {
+    host.append(
+      ui.emptyState(
+        'No actions available',
+        'This integration is installed and ready. Its available controls appear here when a provider exposes a guided workflow.',
+        { icon: 'check' },
+      ),
+    );
   }
   target.append(host);
 }
