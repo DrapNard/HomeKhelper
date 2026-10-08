@@ -83,6 +83,13 @@ Development evidence: this gate passed on 2026-10-07 against the current
 pre-release tree. It is not a release sign-off for another artifact: a release
 candidate must rerun the command and attach its own digest and complete log.
 
+The complete development matrix was also rerun on 2026-10-08 after the
+generation-recovery correction: the initial matrix completed through the
+generation gate, that gate was fixed and rerun on a fresh Btrfs VM, and the
+remaining container, backup, VPN, DNS, proxy and three-node gates passed on
+the same disposable acceptance VM set. This is useful regression evidence, not
+a replacement for one uninterrupted candidate-artifact release record.
+
 ## Provider and product exclusions
 
 The following are **not** silently covered by the final Linux laboratory and
