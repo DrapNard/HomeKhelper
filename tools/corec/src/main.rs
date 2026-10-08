@@ -16,7 +16,7 @@ use std::{
     process::Command as ProcessCommand,
     time::Duration,
 };
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
 const GENERATION_FORMAT_VERSION: u32 = 2;
@@ -97,6 +97,11 @@ enum Command {
         unit: String,
         #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
         health_url: String,
+        /// Health endpoint used after a failed activation has restored the prior generation.
+        /// This is independent from `health_url` so an intentionally failed candidate probe
+        /// cannot make a healthy recovered daemon look unavailable.
+        #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
+        recovery_health_url: String,
     },
     /// Activate a signed generation through the macOS launchd supervisor. Managed SQLite state
     /// is copied to a private rollback directory before migrations; this is deliberately not an
@@ -125,6 +130,9 @@ enum Command {
         plist: PathBuf,
         #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
         health_url: String,
+        /// Health endpoint used after a failed activation has restored the prior generation.
+        #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
+        recovery_health_url: String,
     },
     Rollback {
         #[arg(long, default_value = "/var/lib/homekhelper-generations")]
@@ -923,6 +931,35 @@ struct SystemdActivationHooks {
     snapshots: BtrfsSnapshotFs,
     unit: String,
     health_url: Url,
+    recovery_health_url: Url,
+}
+
+struct HealthEndpointConfig {
+    candidate: String,
+    recovery: String,
+}
+
+/// Generation health probes must never be redirected to an arbitrary host. Both the candidate
+/// and recovery probes use this exact boundary; they may differ only in the loopback port so a
+/// deliberately failed candidate probe cannot mask a successful rollback.
+fn loopback_health_url(value: &str) -> Result<Url> {
+    let health_url = Url::parse(value).context("invalid health URL")?;
+    let loopback_host = match health_url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        Some(Host::Domain(_)) | None => false,
+    };
+    if health_url.scheme() != "http"
+        || !loopback_host
+        || health_url.path() != "/api/v1/health"
+        || health_url.query().is_some()
+        || health_url.fragment().is_some()
+        || health_url.username() != ""
+        || health_url.password().is_some()
+    {
+        bail!("generation health URL must be a plain loopback /api/v1/health HTTP URL")
+    }
+    Ok(health_url)
 }
 
 impl SystemdActivationHooks {
@@ -934,22 +971,13 @@ impl SystemdActivationHooks {
         managed_parent: PathBuf,
         snapshot_dir: PathBuf,
         unit: String,
-        health_url: String,
+        health_endpoints: HealthEndpointConfig,
     ) -> Result<Self> {
         if unit != "homekhelperd.service" {
             bail!("only homekhelperd.service may be controlled by corec")
         }
-        let health_url = Url::parse(&health_url).context("invalid health URL")?;
-        if health_url.scheme() != "http"
-            || !matches!(health_url.host_str(), Some("127.0.0.1") | Some("::1"))
-            || health_url.path() != "/api/v1/health"
-            || health_url.query().is_some()
-            || health_url.fragment().is_some()
-            || health_url.username() != ""
-            || health_url.password().is_some()
-        {
-            bail!("generation health URL must be a plain loopback /api/v1/health HTTP URL")
-        }
+        let health_url = loopback_health_url(&health_endpoints.candidate)?;
+        let recovery_health_url = loopback_health_url(&health_endpoints.recovery)?;
         Ok(Self {
             generation_root,
             state_db: state_db.unwrap_or_else(|| state_subvolume.join("homekhelper.db")),
@@ -957,6 +985,7 @@ impl SystemdActivationHooks {
             snapshots: BtrfsSnapshotFs::new(managed_parent, snapshot_dir)?,
             unit,
             health_url,
+            recovery_health_url,
         })
     }
 
@@ -968,7 +997,7 @@ impl SystemdActivationHooks {
         _managed_parent: PathBuf,
         _snapshot_dir: PathBuf,
         _unit: String,
-        _health_url: String,
+        _health_endpoints: HealthEndpointConfig,
     ) -> Result<Self> {
         bail!("systemd generation activation is only available on Linux")
     }
@@ -999,10 +1028,9 @@ impl SystemdActivationHooks {
         format!("{prefix}-{}", Uuid::new_v4())
     }
 
-    fn health_once(&self) -> Result<()> {
-        let host = self.health_url.host_str().context("health URL host")?;
-        let port = self
-            .health_url
+    fn health_once(&self, health_url: &Url) -> Result<()> {
+        let host = health_url.host_str().context("health URL host")?;
+        let port = health_url
             .port_or_known_default()
             .context("health URL port")?;
         let address = (host, port)
@@ -1015,7 +1043,7 @@ impl SystemdActivationHooks {
         stream.write_all(
             format!(
                 "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-                self.health_url.path(),
+                health_url.path(),
                 host
             )
             .as_bytes(),
@@ -1026,6 +1054,19 @@ impl SystemdActivationHooks {
             bail!("generation health endpoint did not return HTTP 200")
         }
         Ok(())
+    }
+
+    fn wait_for_health(&self, health_url: &Url) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut last_error = None;
+        while std::time::Instant::now() < deadline {
+            match self.health_once(health_url) {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = Some(error),
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("health check timed out")))
     }
 }
 
@@ -1085,20 +1126,11 @@ impl ActivationHooks for SystemdActivationHooks {
     }
 
     fn health_check(&mut self, _: Uuid) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        let mut last_error = None;
-        while std::time::Instant::now() < deadline {
-            match self.health_once() {
-                Ok(()) => return Ok(()),
-                Err(error) => last_error = Some(error),
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("health check timed out")))
+        self.wait_for_health(&self.health_url)
     }
 
     fn recovery_health_check(&mut self, _: Option<Uuid>) -> Result<()> {
-        self.health_check(Uuid::nil())
+        self.wait_for_health(&self.recovery_health_url)
     }
 
     fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
@@ -1132,6 +1164,7 @@ struct LaunchdActivationHooks {
     plist: PathBuf,
     runtime_link: PathBuf,
     health_url: Url,
+    recovery_health_url: Url,
     working_state: Option<StateBackup>,
 }
 
@@ -1310,9 +1343,10 @@ impl LaunchdActivationHooks {
         state_directory: PathBuf,
         label: String,
         plist: PathBuf,
-        health_url: String,
+        health_endpoints: HealthEndpointConfig,
     ) -> Result<Self> {
-        validate_launchd_activation_config(&label, &plist, &health_url)?;
+        validate_launchd_activation_config(&label, &plist, &health_endpoints.candidate)?;
+        let recovery_health_url = loopback_health_url(&health_endpoints.recovery)?;
         let state_directory = fs::canonicalize(state_directory)
             .context("canonicalize managed launchd state directory")?;
         if !state_db.starts_with(&state_directory) {
@@ -1325,7 +1359,8 @@ impl LaunchdActivationHooks {
             label,
             plist,
             runtime_link: PathBuf::from("/Library/Application Support/HomeKhelper/current-daemon"),
-            health_url: Url::parse(&health_url)?,
+            health_url: loopback_health_url(&health_endpoints.candidate)?,
+            recovery_health_url,
             working_state: None,
         })
     }
@@ -1337,7 +1372,7 @@ impl LaunchdActivationHooks {
         _state_directory: PathBuf,
         _label: String,
         _plist: PathBuf,
-        _health_url: String,
+        _health_endpoints: HealthEndpointConfig,
     ) -> Result<Self> {
         bail!("launchd generation activation is only available on macOS")
     }
@@ -1445,10 +1480,9 @@ impl LaunchdActivationHooks {
         Ok(())
     }
 
-    fn health_once(&self) -> Result<()> {
-        let host = self.health_url.host_str().context("health URL host")?;
-        let port = self
-            .health_url
+    fn health_once(&self, health_url: &Url) -> Result<()> {
+        let host = health_url.host_str().context("health URL host")?;
+        let port = health_url
             .port_or_known_default()
             .context("health URL port")?;
         let address = (host, port)
@@ -1461,7 +1495,7 @@ impl LaunchdActivationHooks {
         stream.write_all(
             format!(
                 "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-                self.health_url.path(),
+                health_url.path(),
                 host
             )
             .as_bytes(),
@@ -1473,6 +1507,22 @@ impl LaunchdActivationHooks {
         }
         Ok(())
     }
+
+    fn wait_for_health(&self, health_url: &Url) -> Result<()> {
+        // `bootstrap system` returns once launchd has accepted the plist, not once the daemon
+        // has bound its listener. Keep activation bounded, but give both candidate and recovery
+        // services a realistic window to become observable.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut last_error = None;
+        while std::time::Instant::now() < deadline {
+            match self.health_once(health_url) {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = Some(error),
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("health check timed out")))
+    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1483,17 +1533,7 @@ fn validate_launchd_activation_config(label: &str, plist: &Path, health_url: &st
     if plist != Path::new("/Library/LaunchDaemons/org.homekhelper.daemon.plist") {
         bail!("launchd generation activation plist is fixed")
     }
-    let health_url = Url::parse(health_url).context("invalid health URL")?;
-    if health_url.scheme() != "http"
-        || !matches!(health_url.host_str(), Some("127.0.0.1") | Some("::1"))
-        || health_url.path() != "/api/v1/health"
-        || health_url.query().is_some()
-        || health_url.fragment().is_some()
-        || health_url.username() != ""
-        || health_url.password().is_some()
-    {
-        bail!("generation health URL must be a plain loopback /api/v1/health HTTP URL")
-    }
+    loopback_health_url(health_url)?;
     Ok(())
 }
 
@@ -1562,25 +1602,11 @@ impl ActivationHooks for LaunchdActivationHooks {
     }
 
     fn health_check(&mut self, _: Uuid) -> Result<()> {
-        // `bootstrap system` returns once launchd has accepted the plist, not once the
-        // daemon has bound its listener.  On a freshly booted or busy Mac, launchd can
-        // defer that first execution long enough to exceed the Linux-oriented 15-second
-        // gate.  Keep activation bounded, but give both the candidate and a rollback
-        // service a realistic window to become observable.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let mut last_error = None;
-        while std::time::Instant::now() < deadline {
-            match self.health_once() {
-                Ok(()) => return Ok(()),
-                Err(error) => last_error = Some(error),
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("health check timed out")))
+        self.wait_for_health(&self.health_url)
     }
 
     fn recovery_health_check(&mut self, _: Option<Uuid>) -> Result<()> {
-        if self.health_check(Uuid::nil()).is_ok() {
+        if self.wait_for_health(&self.recovery_health_url).is_ok() {
             return Ok(());
         }
 
@@ -1590,7 +1616,7 @@ impl ActivationHooks for LaunchdActivationHooks {
         // a fixed kickstart is safe and makes the recovery outcome deterministic.
         let target = self.service_target();
         self.launchctl(&["kickstart", "-k", &target], true)?;
-        self.health_check(Uuid::nil())
+        self.wait_for_health(&self.recovery_health_url)
     }
 
     fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
@@ -1964,6 +1990,7 @@ fn main() -> Result<()> {
             snapshot_dir,
             unit,
             health_url,
+            recovery_health_url,
         } => {
             #[cfg(unix)]
             // SAFETY: `geteuid` has no pointer arguments or memory safety preconditions.
@@ -1977,7 +2004,10 @@ fn main() -> Result<()> {
                 managed_parent,
                 snapshot_dir,
                 unit,
-                health_url,
+                HealthEndpointConfig {
+                    candidate: health_url,
+                    recovery: recovery_health_url,
+                },
             )?;
             activate_transactionally(&root, id, &mut hooks)?;
             println!("activated {id} through the systemd generation supervisor")
@@ -1990,6 +2020,7 @@ fn main() -> Result<()> {
             label,
             plist,
             health_url,
+            recovery_health_url,
         } => {
             #[cfg(unix)]
             // SAFETY: `geteuid` has no pointer arguments or memory safety preconditions.
@@ -2002,7 +2033,10 @@ fn main() -> Result<()> {
                 state_directory,
                 label,
                 plist,
-                health_url,
+                HealthEndpointConfig {
+                    candidate: health_url,
+                    recovery: recovery_health_url,
+                },
             )?;
             activate_transactionally(&root, id, &mut hooks)?;
             println!("activated {id} through the launchd generation supervisor")
@@ -2039,6 +2073,15 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn generation_health_urls_are_loopback_only() {
+        assert!(loopback_health_url("http://127.0.0.1:9080/api/v1/health").is_ok());
+        assert!(loopback_health_url("http://[::1]:9080/api/v1/health").is_ok());
+        assert!(loopback_health_url("https://127.0.0.1/api/v1/health").is_err());
+        assert!(loopback_health_url("http://localhost/api/v1/health").is_err());
+        assert!(loopback_health_url("http://127.0.0.1/api/v1/other").is_err());
+    }
 
     #[cfg(unix)]
     #[test]

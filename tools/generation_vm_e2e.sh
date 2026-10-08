@@ -265,7 +265,8 @@ printf '%s\n' 'activated and health-checked the first signed generation'
 # selected pointer and Btrfs state, then restart the previously healthy generation.
 if "$artifacts/corec" activate-systemd "$second_id" --root "$generation_root" \
   --state-subvolume "$state_subvolume" --managed-parent "$mount_root" \
-  --snapshot-dir snapshots --health-url http://127.0.0.1:19081/api/v1/health >"$artifacts/failure.log" 2>&1; then
+  --snapshot-dir snapshots --health-url http://127.0.0.1:19081/api/v1/health \
+  --recovery-health-url http://127.0.0.1:9080/api/v1/health >"$artifacts/failure.log" 2>&1; then
   printf '%s\n' 'activation unexpectedly passed an unreachable health endpoint' >&2
   exit 1
 fi
