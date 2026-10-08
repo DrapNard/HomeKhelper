@@ -2813,6 +2813,13 @@ function pluginToolDescription(pluginId, title) {
     'storage.core': 'Volumes and managed storage',
     'storage.apfs': 'Managed APFS workload volumes',
     'storage.format': 'Prepare an approved disk for use',
+    'raid.core': 'Array health and attached storage',
+    'lvm.core': 'Logical volumes and capacity',
+    'zfs.core': 'ZFS pools and datasets',
+    'smart.core': 'Drive health information',
+    'backup.sftp': 'Pinned off-site backup destinations',
+    'backup.smb': 'Backup destinations on approved SMB mounts',
+    'sync.core': 'Managed folder synchronization',
     'containers.docker': 'Docker workloads and networks',
     'containers.podman': 'Podman workloads and networks',
     'containers.apple': 'Apple Container workloads',
@@ -5225,11 +5232,7 @@ function managerHeading(kicker, title, actionLabel, action) {
   const headingTitle = document.createElement('h2');
   headingTitle.textContent = title;
   details.append(eyebrow, headingTitle);
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'soft-button';
-  button.textContent = actionLabel;
-  button.onclick = action;
+  const button = ui.button(actionLabel, { variant: 'primary', onClick: action });
   heading.append(details, button);
   return heading;
 }
@@ -5245,10 +5248,11 @@ function applyAppsFormPrimitives(form) {
 
 function managerTextField(labelText, name, value = '', options = {}) {
   const label = document.createElement('label');
-  label.className = 'field-label';
+  label.className = 'field-label ui-field';
   label.textContent = labelText;
   const input = document.createElement(options.multiline ? 'textarea' : 'input');
   input.name = name;
+  input.className = 'ui-field-control';
   input.value = value;
   if (!options.multiline) input.type = options.type || 'text';
   if (options.placeholder) input.placeholder = options.placeholder;
@@ -5385,7 +5389,7 @@ async function renderSharesManager(root) {
   }
   for (const share of shares) {
     const card = document.createElement('article');
-    card.className = 'app-manager-card';
+    card.className = 'ui-card ui-card--interactive ui-animate-in app-manager-card';
     const top = document.createElement('div');
     top.className = 'app-manager-top';
     const icon = document.createElement('div');
@@ -5544,7 +5548,9 @@ async function renderBackupsManager(root) {
   }
   for (const job of jobs) {
     const card = document.createElement('article');
-    card.className = 'app-manager-card' + (job.enabled ? '' : ' disabled');
+    card.className =
+      'ui-card ui-card--interactive ui-animate-in app-manager-card' +
+      (job.enabled ? '' : ' disabled');
     const top = document.createElement('div');
     top.className = 'app-manager-top';
     const icon = document.createElement('div');
@@ -5697,75 +5703,6 @@ function humanizeField(value) {
   return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-function operationForm(example) {
-  const root = document.createElement('div');
-  root.className = 'operation-form';
-  const raw = document.createElement('details');
-  raw.className = 'operation-raw';
-  const summary = document.createElement('summary');
-  summary.textContent = 'Advanced JSON input';
-  const textarea = document.createElement('textarea');
-  textarea.spellcheck = false;
-  textarea.value = JSON.stringify(example ?? {}, null, 2);
-  raw.append(summary, textarea);
-
-  if (!simpleOperationExample(example)) {
-    root.append(raw);
-    return {
-      root,
-      read: () => JSON.parse(textarea.value || '{}'),
-    };
-  }
-
-  const fields = [];
-  for (const [name, initial] of Object.entries(example)) {
-    const label = document.createElement('label');
-    label.className = 'field-label';
-    label.textContent = humanizeField(name);
-    const input = document.createElement('input');
-    input.name = name;
-    if (typeof initial === 'boolean') {
-      input.type = 'checkbox';
-      input.checked = initial;
-      label.className = 'checkbox-label';
-      label.prepend(input);
-    } else {
-      input.type = typeof initial === 'number' ? 'number' : 'text';
-      input.value = initial == null ? '' : String(initial);
-      if (typeof initial === 'number') input.step = 'any';
-      if (name.includes('url') || name === 'endpoint') input.inputMode = 'url';
-      if (/(password|secret|token|api_?key)$/i.test(name)) {
-        input.type = 'password';
-        input.autocomplete = 'off';
-      }
-      label.append(input);
-    }
-    fields.push({ name, initial, input });
-    root.append(label);
-  }
-  if (!fields.length) {
-    const hint = document.createElement('p');
-    hint.className = 'operation-empty-input';
-    hint.textContent = 'This operation needs no input.';
-    root.append(hint);
-  }
-  root.append(raw);
-  return {
-    root,
-    read: () => {
-      if (raw.open) return JSON.parse(textarea.value || '{}');
-      return Object.fromEntries(
-        fields.map(({ name, initial, input }) => {
-          if (typeof initial === 'boolean') return [name, input.checked];
-          if (typeof initial === 'number') return [name, Number(input.value)];
-          if (initial === null) return [name, input.value || null];
-          return [name, input.value];
-        }),
-      );
-    },
-  };
-}
-
 function appendOperationResult(target, result) {
   const resultCard = document.createElement('div');
   resultCard.className = 'operation-result';
@@ -5892,6 +5829,86 @@ async function renderVpnProviderSummary(target) {
   target.append(section);
 }
 
+function queryHeading(title) {
+  return title.replace(/^list\s+/i, '').replace(/\s+plans?$/i, '');
+}
+
+function recordSummary(record) {
+  if (record == null || typeof record !== 'object' || Array.isArray(record)) {
+    return { title: String(record ?? 'Not available'), details: [] };
+  }
+  const title =
+    record.name ||
+    record.title ||
+    record.label ||
+    record.device ||
+    record.mount_point ||
+    record.path ||
+    record.id ||
+    'Configured item';
+  const ignored = new Set(['id', 'name', 'title', 'label', 'device', 'mount_point', 'path']);
+  const details = Object.entries(record)
+    .filter(
+      ([key, value]) =>
+        !ignored.has(key) &&
+        !/(secret|password|token|credential|private.?key)/i.test(key) &&
+        (value == null || ['string', 'number', 'boolean'].includes(typeof value)),
+    )
+    .slice(0, 3)
+    .map(([key, value]) => `${humanizeField(key)}: ${value == null ? 'Not set' : value}`);
+  return { title: String(title), details };
+}
+
+async function renderPluginInventory(pluginId, operations, target) {
+  const queries = operations.filter(
+    (operation) =>
+      String(operation.kind).toLowerCase() === 'query' &&
+      simpleOperationExample(operation.input_example ?? {}) &&
+      Object.keys(operation.input_example ?? {}).length === 0,
+  );
+  if (!queries.length || pluginId === 'vpn.core') return false;
+  const results = await Promise.all(
+    queries.map(async (operation) => {
+      try {
+        return [operation, await pluginOperation(pluginId, operation.id, {})];
+      } catch (error) {
+        if (error.status === 403) return [operation, null];
+        throw error;
+      }
+    }),
+  );
+  let rendered = false;
+  for (const [operation, result] of results) {
+    const records = Array.isArray(result)
+      ? result
+      : result && typeof result === 'object'
+        ? [result]
+        : [];
+    if (!records.length) continue;
+    const heading = document.createElement('h3');
+    heading.className = 'workspace-section-heading';
+    heading.textContent = queryHeading(operation.title);
+    const grid = document.createElement('section');
+    grid.className = 'provider-summary-grid';
+    for (const record of records.slice(0, 24)) {
+      const summary = recordSummary(record);
+      const card = ui.card([], { className: 'provider-summary-card' });
+      const title = document.createElement('h3');
+      title.textContent = summary.title;
+      card.append(icon('info'), title);
+      for (const detail of summary.details) {
+        const text = document.createElement('p');
+        text.textContent = detail;
+        card.append(text);
+      }
+      grid.append(card);
+    }
+    target.append(heading, grid);
+    rendered = true;
+  }
+  return rendered;
+}
+
 async function renderPluginWorkspace(pluginId, pageTitle, target) {
   const operations = await json(`/api/v1/plugins/${encodeURIComponent(pluginId)}/operations`);
   target.replaceChildren();
@@ -5905,6 +5922,8 @@ async function renderPluginWorkspace(pluginId, pageTitle, target) {
   host.append(heading, description);
   if (pluginId === 'vpn.core') {
     await renderVpnProviderSummary(host);
+  } else {
+    await renderPluginInventory(pluginId, operations, host);
   }
   const commands = operations.filter(
     (operation) => String(operation.kind).toLowerCase() === 'command',
