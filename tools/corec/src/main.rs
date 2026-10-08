@@ -2219,6 +2219,7 @@ mod tests {
         fail_snapshot: bool,
         fail_migrations: bool,
         fail_health: bool,
+        fail_recovery_health: bool,
     }
 
     impl ActivationHooks for TestActivationHooks {
@@ -2249,6 +2250,14 @@ mod tests {
             self.events.push(format!("health:{generation}"));
             if self.fail_health {
                 bail!("health check failed")
+            }
+            Ok(())
+        }
+
+        fn recovery_health_check(&mut self, generation: Option<Uuid>) -> Result<()> {
+            self.events.push(format!("recovery-health:{generation:?}"));
+            if self.fail_recovery_health {
+                bail!("recovery health check failed")
             }
             Ok(())
         }
@@ -2822,7 +2831,9 @@ mod tests {
             fail_health: true,
             ..Default::default()
         };
-        assert!(activate_transactionally(&install_root, second_id, &mut hooks).is_err());
+        let error = activate_transactionally(&install_root, second_id, &mut hooks)
+            .expect_err("the deliberately unhealthy candidate must roll back");
+        assert!(format!("{error:#}").contains("was rolled back"));
         assert_eq!(
             read_pointer(&install_root, "current").unwrap(),
             Some(first_id)
@@ -2837,9 +2848,48 @@ mod tests {
                 format!("health:{second_id}"),
                 "restore:managed-state".into(),
                 format!("restart:Some({first_id})"),
-                format!("health:{first_id}"),
+                format!("recovery-health:Some({first_id})"),
             ]
         );
+        fs::remove_dir_all(first).unwrap();
+        fs::remove_dir_all(second).unwrap();
+        remove_install_root(&install_root);
+    }
+
+    #[test]
+    fn transactional_activation_reports_a_failed_recovery_health_gate() {
+        let first = temp_dir("transactional-recovery-first");
+        let second = temp_dir("transactional-recovery-second");
+        let install_root = temp_dir("transactional-recovery-root");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("daemon"), b"first").unwrap();
+        fs::write(second.join("daemon"), b"second").unwrap();
+        let first_id = build(&first, &key()).unwrap();
+        let second_id = build(&second, &key()).unwrap();
+        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        activate(&install_root, first_id).unwrap();
+
+        let mut hooks = TestActivationHooks {
+            fail_health: true,
+            fail_recovery_health: true,
+            ..Default::default()
+        };
+        let error = activate_transactionally(&install_root, second_id, &mut hooks)
+            .expect_err("a recovered daemon must still pass its own health gate");
+        assert!(format!("{error:#}").contains("rollback also failed"));
+        assert_eq!(
+            read_pointer(&install_root, "current").unwrap(),
+            Some(first_id)
+        );
+        assert_eq!(read_pointer(&install_root, "previous").unwrap(), None);
+        assert!(
+            hooks
+                .events
+                .contains(&format!("recovery-health:Some({first_id})"))
+        );
+
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
         remove_install_root(&install_root);
@@ -2908,6 +2958,7 @@ mod tests {
                 format!("migrate:{id}"),
                 "restore:managed-state".into(),
                 "restart:None".into(),
+                "recovery-health:None".into(),
             ]
         );
         fs::remove_dir_all(source).unwrap();
