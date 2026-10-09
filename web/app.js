@@ -5266,8 +5266,8 @@ function managerTextField(labelText, name, value = '', options = {}) {
 
 function shareEditor(root, existing = null) {
   const editor = document.createElement('section');
-  editor.className = 'card manager-editor';
-  const heading = document.createElement('h3');
+  editor.className = 'ui-card ui-animate-in manager-editor';
+  const heading = document.createElement('h2');
   heading.textContent = existing ? `Edit ${existing.name}` : 'Create a share';
   const help = document.createElement('p');
   help.className = 'plugin-console-intro';
@@ -5288,10 +5288,11 @@ function shareEditor(root, existing = null) {
     }),
   );
   const protocolLabel = document.createElement('label');
-  protocolLabel.className = 'field-label';
+  protocolLabel.className = 'field-label ui-field';
   protocolLabel.textContent = 'Protocol';
   const protocol = document.createElement('select');
   protocol.name = 'protocol';
+  protocol.className = 'ui-field-control';
   for (const value of ['smb', 'nfs', 'webdav']) {
     const option = document.createElement('option');
     option.value = value;
@@ -5325,15 +5326,11 @@ function shareEditor(root, existing = null) {
   feedback.hidden = true;
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
-  const cancel = document.createElement('button');
-  cancel.type = 'button';
-  cancel.className = 'link-button';
-  cancel.textContent = 'Cancel';
-  cancel.onclick = () => renderSharesManager(root).catch((error) => renderPluginError(root, error));
-  const save = document.createElement('button');
-  save.type = 'submit';
-  save.className = 'soft-button';
-  save.textContent = 'Save share';
+  const cancel = ui.button('Cancel', {
+    variant: 'ghost',
+    onClick: () => renderSharesManager(root).catch((error) => renderPluginError(root, error)),
+  });
+  const save = ui.button('Save share', { variant: 'primary', type: 'submit' });
   actions.append(cancel, save);
   form.append(feedback, actions);
   form.onsubmit = async (event) => {
@@ -5411,15 +5408,8 @@ async function renderSharesManager(root) {
       : 'No client restriction configured.';
     const controls = document.createElement('div');
     controls.className = 'app-manager-controls';
-    const edit = document.createElement('button');
-    edit.type = 'button';
-    edit.className = 'link-button';
-    edit.textContent = 'Edit';
-    edit.onclick = () => shareEditor(root, share);
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.className = 'link-button danger-button';
-    remove.textContent = 'Remove';
+    const edit = ui.button('Edit', { variant: 'ghost', onClick: () => shareEditor(root, share) });
+    const remove = ui.button('Remove', { variant: 'danger' });
     remove.onclick = async () => {
       if (!window.confirm(`Remove the ${share.name} definition? Its files are kept.`)) return;
       remove.disabled = true;
@@ -5442,8 +5432,8 @@ async function renderSharesManager(root) {
 
 function backupEditor(root, existing = null) {
   const editor = document.createElement('section');
-  editor.className = 'card manager-editor';
-  const heading = document.createElement('h3');
+  editor.className = 'ui-card ui-animate-in manager-editor';
+  const heading = document.createElement('h2');
   heading.textContent = existing ? `Edit ${existing.name}` : 'Create backup job';
   const help = document.createElement('p');
   help.className = 'plugin-console-intro';
@@ -5486,16 +5476,11 @@ function backupEditor(root, existing = null) {
   feedback.hidden = true;
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
-  const cancel = document.createElement('button');
-  cancel.type = 'button';
-  cancel.className = 'link-button';
-  cancel.textContent = 'Cancel';
-  cancel.onclick = () =>
-    renderBackupsManager(root).catch((error) => renderPluginError(root, error));
-  const save = document.createElement('button');
-  save.type = 'submit';
-  save.className = 'soft-button';
-  save.textContent = 'Save backup job';
+  const cancel = ui.button('Cancel', {
+    variant: 'ghost',
+    onClick: () => renderBackupsManager(root).catch((error) => renderPluginError(root, error)),
+  });
+  const save = ui.button('Save backup job', { variant: 'primary', type: 'submit' });
   actions.append(cancel, save);
   form.append(feedback, actions);
   form.onsubmit = async (event) => {
@@ -5568,10 +5553,7 @@ async function renderBackupsManager(root) {
     paths.textContent = `${job.source} → ${job.destination} · ${job.keep_versions ?? 'all'} version(s)`;
     const controls = document.createElement('div');
     controls.className = 'app-manager-controls';
-    const run = document.createElement('button');
-    run.type = 'button';
-    run.className = 'link-button';
-    run.textContent = 'Run now';
+    const run = ui.button('Run now', { variant: 'ghost' });
     run.onclick = async () => {
       if (!window.confirm(`Run ${job.name} now? This will create a backup version.`)) return;
       run.disabled = true;
@@ -5584,20 +5566,12 @@ async function renderBackupsManager(root) {
         run.disabled = false;
       }
     };
-    const edit = document.createElement('button');
-    edit.type = 'button';
-    edit.className = 'link-button';
-    edit.textContent = 'Edit';
-    edit.onclick = () => backupEditor(root, job);
-    const versions = document.createElement('button');
-    versions.type = 'button';
-    versions.className = 'link-button';
-    versions.textContent = 'Versions';
-    versions.onclick = () => backupVersionsEditor(root, job);
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.className = 'link-button danger-button';
-    remove.textContent = 'Remove';
+    const edit = ui.button('Edit', { variant: 'ghost', onClick: () => backupEditor(root, job) });
+    const versions = ui.button('Versions', {
+      variant: 'ghost',
+      onClick: () => backupVersionsEditor(root, job),
+    });
+    const remove = ui.button('Remove', { variant: 'danger' });
     remove.onclick = async () => {
       if (!window.confirm(`Remove ${job.name}? Existing backup versions are kept.`)) return;
       remove.disabled = true;
@@ -5621,16 +5595,15 @@ async function renderBackupsManager(root) {
 async function backupVersionsEditor(root, job) {
   root.replaceChildren();
   const editor = document.createElement('section');
-  editor.className = 'settings-panel';
+  editor.className = 'apps-manager ui-animate-in';
   const heading = document.createElement('div');
   heading.className = 'section-title';
   const title = document.createElement('h2');
   title.textContent = `${job.name} · versions`;
-  const back = document.createElement('button');
-  back.type = 'button';
-  back.className = 'link-button';
-  back.textContent = 'Back to backups';
-  back.onclick = () => renderBackupsManager(root);
+  const back = ui.button('Back to backups', {
+    variant: 'ghost',
+    onClick: () => renderBackupsManager(root),
+  });
   heading.append(title, back);
   editor.append(heading);
   try {
@@ -5642,14 +5615,10 @@ async function backupVersionsEditor(root, job) {
       editor.append(empty);
     }
     for (const version of versions) {
-      const row = document.createElement('div');
-      row.className = 'setting-row';
-      const label = document.createElement('span');
+      const row = ui.card([], { className: 'backup-version-card' });
+      const label = document.createElement('strong');
       label.textContent = `Version ${version.version}`;
-      const restore = document.createElement('button');
-      restore.type = 'button';
-      restore.className = 'soft-button';
-      restore.textContent = 'Restore';
+      const restore = ui.button('Restore', { variant: 'primary' });
       restore.onclick = async () => {
         const destination = window.prompt(
           'Restore into a new managed folder (for example restored/documents):',

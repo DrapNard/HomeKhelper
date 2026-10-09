@@ -1585,6 +1585,14 @@ dialog form {
   min-height: 34px;
   padding: 6px 10px;
 }
+.backup-version-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-top: 10px;
+  padding: 13px 15px;
+}
 .manager-editor .manager-form .ui-field-control,
 .manager-editor .manager-fieldset .ui-field-control {
   box-sizing: border-box;
