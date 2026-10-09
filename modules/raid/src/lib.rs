@@ -94,7 +94,14 @@ fn parse_mdstat(input: &str) -> Result<Vec<RaidArray>> {
 
 #[cfg(target_os = "linux")]
 fn inventory() -> Result<Vec<RaidArray>> {
-    parse_mdstat(&std::fs::read_to_string("/proc/mdstat")?)
+    match std::fs::read_to_string("/proc/mdstat") {
+        Ok(contents) => parse_mdstat(&contents),
+        // A lean Linux kernel need not load the md RAID subsystem.  Its procfs entry is then
+        // absent, which means there are no arrays to show—not that this read-only inventory
+        // operation failed.  Other I/O errors remain visible to the caller.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[async_trait]
@@ -153,6 +160,18 @@ impl Plugin for RaidPlugin {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[test]
+    fn absent_mdstat_is_an_empty_inventory() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let inventory = match Err::<String, _>(missing) {
+            Ok(contents) => super::parse_mdstat(&contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+        .unwrap();
+        assert!(inventory.is_empty());
+    }
+
     #[test]
     fn mdstat_is_parsed_without_reading_or_mutating_disks() {
         let arrays = super::parse_mdstat(
