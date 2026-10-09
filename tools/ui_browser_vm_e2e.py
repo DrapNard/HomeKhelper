@@ -737,6 +737,51 @@ def main() -> None:
         )
         if management_workspaces != {"checked": ["backup.sftp", "storage.core", "storage.raid", "sync.core"]}:
             raise RuntimeError(f"management workspace presentation failed: {management_workspaces}")
+        managed_editors = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    const waitFor = async (predicate, description, timeout = 5000) => {
+                      const deadline = Date.now() + timeout;
+                      while (Date.now() < deadline) {
+                        if (predicate()) return;
+                        await delay(50);
+                      }
+                      throw new Error(`${description} did not render in time`);
+                    };
+                    const expectedPlugins = new Set(['shares.core', 'backup.core']);
+                    const contributions = await fetch('/api/v1/ui/contributions').then(response => response.json());
+                    const pages = contributions.filter(([plugin, item]) => expectedPlugins.has(plugin)
+                      && (item.type === 'page' || item.type === 'workspace_page'));
+                    if (pages.length !== expectedPlugins.size) {
+                      throw new Error(`Expected guided workspaces were unavailable: ${pages.map(([plugin]) => plugin)}`);
+                    }
+                    const checked = [];
+                    for (const [plugin, item] of pages) {
+                      const card = [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
+                        .find(candidate => candidate.querySelector('h3')?.textContent.trim() === item.title);
+                      const open = card && [...card.querySelectorAll('button')]
+                        .find(button => button.textContent.trim() === 'Open tool');
+                      if (!open) throw new Error(`${plugin} is not available from the grouped tools`);
+                      open.click();
+                      await waitFor(
+                        () => document.querySelector('#plugin-page .apps-manager h2')?.textContent.trim() === item.title,
+                        `${plugin} guided workspace`,
+                      );
+                      const page = document.querySelector('#plugin-page');
+                      const action = page.querySelector('.apps-manager > .file-browser-heading .ui-button');
+                      if (!action || page.querySelector('pre, textarea')) {
+                        throw new Error(`${plugin} does not use the shared management primitives`);
+                      }
+                      checked.push(plugin);
+                    }
+                    return JSON.stringify({ checked: checked.sort() });
+                })()""",
+            )
+        )
+        if managed_editors != {"checked": ["backup.core", "shares.core"]}:
+            raise RuntimeError(f"guided workspace presentation failed: {managed_editors}")
         # Use a distinct Chromium profile so this is a real ordinary-user browser session, not an
         # administrator API assertion wearing the same cookie.
         verify_restricted_apps_workspace("browser e2e reset password")
