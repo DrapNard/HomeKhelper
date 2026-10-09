@@ -640,6 +640,57 @@ def main() -> None:
         }
         if interaction != expected:
             raise RuntimeError(f"browser interaction flow failed: {interaction}")
+        plugin_workspace = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    const waitFor = async (predicate, description, timeout = 5000) => {
+                      const deadline = Date.now() + timeout;
+                      while (Date.now() < deadline) {
+                        if (predicate()) return;
+                        await delay(50);
+                      }
+                      throw new Error(`${description} did not render in time`);
+                    };
+                    const home = [...document.querySelectorAll('#nav button')]
+                      .find(button => button.getAttribute('aria-label') === 'Home');
+                    home.click();
+                    await waitFor(
+                      () => [...document.querySelectorAll('#plugin-tools .plugin-tool-card h3')]
+                        .some(heading => heading.textContent.trim() === 'VPN'),
+                      'VPN tool card',
+                    );
+                    const card = [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
+                      .find(candidate => candidate.querySelector('h3')?.textContent.trim() === 'VPN');
+                    const open = [...card.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Open tool');
+                    open.click();
+                    await waitFor(
+                      () => document.querySelector('#plugin-page .plugin-workspace h2')?.textContent.trim() === 'VPN',
+                      'VPN workspace',
+                    );
+                    const workspace = document.querySelector('#plugin-page .plugin-workspace');
+                    const text = workspace.textContent;
+                    return JSON.stringify({
+                      workspace: Boolean(workspace),
+                      providerSummary: text.includes('Tailscale / Headscale') && text.includes('WireGuard'),
+                      rawDebugHidden: !text.includes('Advanced JSON') && !text.includes('Run query')
+                        && !workspace.querySelector('pre, textarea'),
+                      groupedTools: [...document.querySelectorAll('#plugin-tools .plugin-tool-tab')]
+                        .some(tab => tab.textContent.includes('Connectivity')),
+                    });
+                })()""",
+            )
+        )
+        expected_plugin_workspace = {
+            "workspace": True,
+            "providerSummary": True,
+            "rawDebugHidden": True,
+            "groupedTools": True,
+        }
+        if plugin_workspace != expected_plugin_workspace:
+            raise RuntimeError(f"plugin workspace presentation failed: {plugin_workspace}")
         # Use a distinct Chromium profile so this is a real ordinary-user browser session, not an
         # administrator API assertion wearing the same cookie.
         verify_restricted_apps_workspace("browser e2e reset password")
