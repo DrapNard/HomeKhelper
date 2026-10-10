@@ -9,6 +9,23 @@ readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
+
+require_disposable_vm() {
+    if [[ ! -r $ssh_key || ! -r $ssh_known_hosts ]]; then
+        printf '%s\n' "no provisioned disposable VM found at: $vm_root" >&2
+        printf '%s\n' 'run `make vm-provision` first, or set HOMEKHELPER_VM_ROOT and HOMEKHELPER_VM_SSH_PORT for an existing disposable VM.' >&2
+        exit 2
+    fi
+    if ! ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" true; then
+        printf '%s\n' "the declared disposable VM is not reachable: $ssh_target:$ssh_port" >&2
+        printf '%s\n' 'provision it again or select a reachable disposable VM; this test will not use a host machine.' >&2
+        exit 2
+    fi
+}
+
+require_disposable_vm
+
 readonly artifact_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-install-artifacts.XXXXXX")
 readonly artifact_name=$(basename "$artifact_root")
 readonly remote_root='/tmp/homekhelper-installer-e2e'
