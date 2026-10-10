@@ -29,8 +29,13 @@ cleanup() {
   rm -rf -- "$test_root" "$app_root"
 }
 trap cleanup EXIT
+export DEBIAN_FRONTEND=noninteractive
 command -v certutil >/dev/null || { apt-get update >/dev/null; apt-get install --yes libnss3-tools >/dev/null; }
 command -v nginx >/dev/null || { apt-get update >/dev/null; apt-get install --yes nginx >/dev/null; }
+# The virtual-authenticator flow is browser-level coverage.  A newly provisioned Debian VM does
+# not include Chromium, so install it in the guest when needed rather than relying on another
+# optional UI test having run first.
+command -v chromium >/dev/null || { apt-get update >/dev/null; apt-get install --yes chromium >/dev/null; }
 openssl req -x509 -new -nodes -newkey rsa:2048 -keyout "$test_root/key.pem" -out "$test_root/cert.pem" \
   -days 1 -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1
 cat > "$test_root/nginx.conf" <<EOF
