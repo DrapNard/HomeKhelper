@@ -3446,7 +3446,7 @@ async function openManagedFileWith(root, path, openerPlugin, opener) {
   close.onclick = () => editor.replaceChildren();
   heading.append(title, close);
   const description = document.createElement('p');
-  description.className = 'plugin-console-intro';
+  description.className = 'workspace-intro';
   description.textContent = opener.description;
   const output = document.createElement('pre');
   output.className = 'file-open-output';
@@ -4019,7 +4019,7 @@ async function renderAppsManager(root) {
   headingActions.append(importCatalog, importCompose, addStack, add);
   heading.append(title, headingActions);
   const intro = document.createElement('p');
-  intro.className = 'plugin-console-intro';
+  intro.className = 'workspace-intro';
   intro.textContent =
     'Application launchers are personal entry points to services you are allowed to use. Removing a launcher does not delete an app workload.';
   shell.append(heading, intro);
@@ -4359,7 +4359,7 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   const title = document.createElement('h2');
   title.textContent = `Manage ${stack.name}`;
   const help = document.createElement('p');
-  help.className = 'plugin-console-intro';
+  help.className = 'workspace-intro';
   help.textContent =
     'Manage the runtime workloads behind this stack. Container data is retained unless it is separately and explicitly purged.';
   const runtimePlugin = runtimePluginId(stack.runtime);
@@ -4497,11 +4497,11 @@ function renderContainerLogs(root, stack, catalog, runtimeOperations, id) {
   const title = document.createElement('h2');
   title.textContent = `${id} logs`;
   const hint = document.createElement('p');
-  hint.className = 'plugin-console-intro';
+  hint.className = 'workspace-intro';
   hint.textContent =
     'The runtime returns a bounded recent log window. Refresh performs one on-demand request.';
   const output = document.createElement('pre');
-  output.className = 'plugin-console-output';
+  output.className = 'runtime-log-output';
   output.textContent = 'Loading…';
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
@@ -4558,7 +4558,7 @@ function renderCatalogDeploymentEditor(root, entry) {
   const title = document.createElement('h2');
   title.textContent = `Deploy ${entry.name}`;
   const help = document.createElement('p');
-  help.className = 'plugin-console-intro';
+  help.className = 'workspace-intro';
   help.textContent =
     'Review the immutable image and launcher before HomeKhelper creates and starts this workload.';
   editor.append(title, help);
@@ -4812,7 +4812,7 @@ function renderComposeImportEditor(root) {
   const title = document.createElement('h2');
   title.textContent = 'Import constrained Compose';
   const help = document.createElement('p');
-  help.className = 'plugin-console-intro';
+  help.className = 'workspace-intro';
   help.textContent =
     'Imports immutable-image service metadata into the application catalog. It does not deploy, start, or grant extra host access to a workload.';
   const form = document.createElement('form');
@@ -4909,7 +4909,7 @@ function renderCatalogImportEditor(root) {
   const title = document.createElement('h2');
   title.textContent = 'Import reviewed catalog';
   const help = document.createElement('p');
-  help.className = 'plugin-console-intro';
+  help.className = 'workspace-intro';
   help.textContent =
     'Import a local JSON catalog bundle. Entries use immutable image digests and are inserted atomically; existing entries are never replaced.';
   const form = document.createElement('form');
@@ -5089,7 +5089,7 @@ function renderStackEditor(root, apps, catalog, runtimeOperations) {
   const title = document.createElement('h2');
   title.textContent = 'Create application stack';
   const help = document.createElement('p');
-  help.className = 'plugin-console-intro';
+  help.className = 'workspace-intro';
   help.textContent =
     'A stack receives one isolated runtime network. Apple Container networking requires macOS 26 or later. Its application IDs remain under their existing ACLs.';
   const form = document.createElement('form');
@@ -5270,7 +5270,7 @@ function shareEditor(root, existing = null) {
   const heading = document.createElement('h2');
   heading.textContent = existing ? `Edit ${existing.name}` : 'Create a share';
   const help = document.createElement('p');
-  help.className = 'plugin-console-intro';
+  help.className = 'workspace-intro';
   help.textContent =
     'A share points to an existing folder below the managed share root. Saving a definition never deletes files.';
   const form = document.createElement('form');
@@ -5371,7 +5371,7 @@ async function renderSharesManager(root) {
     managerHeading('Network storage', 'Shares', '+ Create share', () => shareEditor(root)),
   );
   const intro = document.createElement('p');
-  intro.className = 'plugin-console-intro';
+  intro.className = 'workspace-intro';
   intro.textContent =
     'Configure SMB, NFS, or WebDAV definitions for managed folders. A deployed privileged provider applies transport configuration; this page never writes system files directly.';
   shell.append(intro);
@@ -5436,7 +5436,7 @@ function backupEditor(root, existing = null) {
   const heading = document.createElement('h2');
   heading.textContent = existing ? `Edit ${existing.name}` : 'Create backup job';
   const help = document.createElement('p');
-  help.className = 'plugin-console-intro';
+  help.className = 'workspace-intro';
   help.textContent =
     'Backups copy an existing managed source to a versioned managed destination. The source and destination are always relative managed paths.';
   const form = document.createElement('form');
@@ -5518,7 +5518,7 @@ async function renderBackupsManager(root) {
     managerHeading('Protected copies', 'Backups', '+ Create backup job', () => backupEditor(root)),
   );
   const intro = document.createElement('p');
-  intro.className = 'plugin-console-intro';
+  intro.className = 'workspace-intro';
   intro.textContent =
     'Manage local versioned backup jobs. Running a job copies its selected managed source; it does not touch arbitrary host paths.';
   shell.append(intro);
@@ -5713,7 +5713,7 @@ function renderCleanOperationEditor(pluginId, title, operation, target) {
   const heading = document.createElement('h2');
   heading.textContent = operation.title;
   const description = document.createElement('p');
-  description.className = 'plugin-console-intro';
+  description.className = 'workspace-intro';
   description.textContent = operation.description;
   const example = operation.input_example ?? {};
   if (!simpleOperationExample(example)) {
@@ -5886,7 +5886,7 @@ async function renderPluginWorkspace(pluginId, pageTitle, target) {
   const heading = document.createElement('h2');
   heading.textContent = pageTitle;
   const description = document.createElement('p');
-  description.className = 'plugin-console-intro';
+  description.className = 'workspace-intro';
   description.textContent = pluginToolDescription(pluginId, pageTitle);
   host.append(heading, description);
   if (pluginId === 'vpn.core') {
