@@ -46,6 +46,7 @@ separate steps make the scope observable before any guest mutation.
 | OIDC baseline | Pinned Keycloak and Kanidm containers exercise HTTPS authorization-code + PKCE browser flows, group mapping and no external-admin elevation | `HOMEKHELPER_RUN_KEYCLOAK_VM_E2E=1 make keycloak-oidc-vm-e2e` and `HOMEKHELPER_RUN_KANIDM_VM_E2E=1 make kanidm-oidc-vm-e2e` |
 | Users, groups, UI customization and mobile/keyboard behavior | Chromium on the disposable Debian guest | `make ui-vm-e2e` |
 | Passkeys | HTTPS WebAuthn registration and authentication through Chromium's virtual authenticator | `HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e` |
+| Local account recovery | Root-only `homectl recovery` reset revokes sessions, rejects the old password and accepts the replacement | `HOMEKHELPER_RUN_RECOVERY_VM_E2E=1 HOMEKHELPER_VM_ADMIN_PASSWORD='...' make recovery-vm-e2e` |
 | SecretStore fallback, permissions and rotation | Installed daemon account writes and rotates opaque secrets | `make secrets-vm-e2e` |
 | Managed files and SnapshotFS | Real Btrfs snapshot lifecycle on the explicitly named guest disk | `HOMEKHELPER_RUN_BTRFS_VM_E2E=1 make btrfs-vm-e2e` |
 | Destructive storage boundary | Exact erase confirmation and typed Btrfs formatting of a temporary guest loop device; a mismatched confirmation is refused before `mkfs` | `HOMEKHELPER_RUN_STORAGE_FORMAT_VM_E2E=1 tools/storage_format_vm_e2e.sh` |

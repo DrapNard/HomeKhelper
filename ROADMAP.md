@@ -45,7 +45,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Done:** passkey account-management UI for registration, listing and self-revocation; the
   HTTPS Chromium virtual-authenticator gate verifies registration and subsequent login from a
   freshly provisioned Debian VM.
-- **Planned:** local-account recovery UX and full elevation/2FA policy.
+- **Done:** physical local-account recovery through root-only `homectl recovery reset-password`.
+  Its disposable-VM gate proves that reset revokes the prior browser session and password before
+  accepting the replacement credential.
+- **Planned:** browser-delivered recovery flow and full elevation/2FA policy.
 - **Planned:** broader TLS proxy, rate-limit and session deployment testing.
 
 ## Phase 2 — plugin and generation trust
@@ -206,9 +209,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 V0 needs all of the following:
 
 1. Supported Linux install/upgrade/recovery tests on Btrfs, including snapshot rollback.
-2. OIDC browser coverage for Keycloak and Kanidm; local-account recovery remains. Passkey
-   registration, login and self-revocation have HTTPS browser coverage. Authentik is an optional
-   compatibility provider, not a V0 dependency.
+2. OIDC browser coverage for Keycloak and Kanidm. Passkey registration, login and self-revocation
+   have HTTPS browser coverage; physical local-account recovery has a disposable-VM gate.
+   Authentik is an optional compatibility provider, not a V0 dependency.
 3. `identity.oidc-provider`: keep registered-client, Authorization Code + PKCE, consent, signed
    token, revocation and relying-party isolation coverage in the release candidate gate.
 4. Complete helper failure/rollback/audit coverage for shares, storage and VPN.
