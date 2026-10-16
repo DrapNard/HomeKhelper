@@ -257,10 +257,10 @@ pub struct ComposeService {
 #[serde(deny_unknown_fields)]
 struct ComposeDocument {
     #[serde(default)]
-    version: Option<serde_yaml::Value>,
+    version: Option<serde_json::Value>,
     services: BTreeMap<String, ComposeServiceInput>,
     #[serde(default)]
-    networks: BTreeMap<String, serde_yaml::Value>,
+    networks: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     volumes: BTreeMap<String, Option<ComposeManagedVolumeDefinition>>,
 }
@@ -304,7 +304,21 @@ struct ComposeServiceInput {
 /// Compose subset. Host bind mounts, environment literals, command overrides, privileged mode,
 /// and extension keys are intentionally not accepted; they need typed HomeKhelper equivalents.
 pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
-    let parsed: ComposeDocument = serde_yaml::from_str(document)
+    if document.len() > 1024 * 1024 {
+        return Err(anyhow!("Compose document must contain at most 1 MiB"));
+    }
+    let options = serde_saphyr::options! {
+        budget: serde_saphyr::budget! {
+            max_depth: 32,
+            max_events: 32_768,
+            max_nodes: 16_384,
+            max_total_scalar_bytes: 1024 * 1024,
+            max_aliases: 128,
+            max_anchors: 128,
+            max_documents: 1,
+        },
+    };
+    let parsed: ComposeDocument = serde_saphyr::from_str_with_options(document, options)
         .map_err(|error| anyhow!("Compose document is not in the supported subset: {error}"))?;
     let _ = parsed.version;
     if parsed.services.is_empty()
@@ -1617,6 +1631,24 @@ mod tests {
                 exposure: NetworkExposure::Internal,
             });
         assert!(AppsPlugin::validate_stack_members(&stack, &[app], &[entry]).is_ok());
+    }
+
+    #[test]
+    fn compose_parser_rejects_ambiguous_and_resource_amplifying_documents() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let duplicate =
+            format!("services:\n  web:\n    image: {image}\n    image: alpine:latest\n");
+        assert!(parse_compose_subset(&duplicate).is_err());
+        let oversized = " ".repeat(1024 * 1024 + 1);
+        assert!(parse_compose_subset(&oversized).is_err());
+        let nested = format!(
+            "services:\n  web:\n    image: {image}\nnetworks:\n  private: {}0{}\n",
+            "[".repeat(64),
+            "]".repeat(64)
+        );
+        assert!(parse_compose_subset(&nested).is_err());
+        let multiple = format!("services:\n  web:\n    image: {image}\n---\nservices: {{}}\n");
+        assert!(parse_compose_subset(&multiple).is_err());
     }
 
     #[test]
