@@ -26,6 +26,7 @@ release-preflight: check test security-audit perf
 
 test:
 	cargo test --workspace
+	python3 tools/acceptance_harness_test.py
 
 security-audit:
 	cargo audit
