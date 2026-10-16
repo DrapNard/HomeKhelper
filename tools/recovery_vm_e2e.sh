@@ -26,10 +26,33 @@ readonly administrator='recovery-e2e-admin'
 readonly original_password=$(printf '%s' "$1" | base64 --decode)
 readonly replacement_password=$(openssl rand -base64 36 | tr -d '\n')
 readonly jar=$(mktemp)
+readonly state_root=$(mktemp -d /var/lib/homekhelper/recovery-e2e.XXXXXXXX)
+readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
+readonly override_file="$override_directory/recovery-e2e.conf"
+test ! -e "$override_file"
+override_installed=false
 cleanup() {
+  if [[ $override_installed == true ]]; then
+    rm -f -- "$override_file"
+    systemctl daemon-reload
+    systemctl restart homekhelperd.service
+  fi
   rm -f -- "$jar"
+  rm -rf -- "$state_root"
 }
 trap cleanup EXIT
+
+chown homekhelper:homekhelper "$state_root"
+install --directory --mode=0755 "$override_directory"
+printf '[Service]\nEnvironment=HOMEKHELPER_STATE_PATH=%s/homekhelper.db\n' "$state_root" > "$override_file"
+override_installed=true
+systemctl daemon-reload
+systemctl restart homekhelperd.service
+for attempt in $(seq 1 50); do
+  curl --silent --fail http://127.0.0.1:9080/api/v1/health >/dev/null && break
+  sleep 0.1
+done
+curl --silent --fail http://127.0.0.1:9080/api/v1/health >/dev/null
 
 json_payload() {
   python3 - "$@" <<'PY'
@@ -39,8 +62,7 @@ print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2]))))
 PY
 }
 
-# This gate is deliberately run only against a fresh disposable VM.  Accepting an existing
-# account would make a missing recovery credential look like a successful test.
+# A separate state database keeps recovery independent of existing test accounts.
 bootstrap=$(json_payload username "$administrator" display_name 'Recovery E2E Administrator' password "$original_password")
 bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
   --header 'content-type: application/json' --data "$bootstrap" \
@@ -55,6 +77,7 @@ curl --fail --silent --cookie-jar "$jar" --header 'content-type: application/jso
 # acknowledgement.  It is executed as root in the guest, never over the HTTP API.
 printf '%s' "$replacement_password" |
   /usr/bin/homectl recovery reset-password "$administrator" \
+    --state-path "$state_root/homekhelper.db" \
     --i-understand-this-resets-local-access >/dev/null
 
 # The browser session issued before recovery is revoked, as is the prior password.

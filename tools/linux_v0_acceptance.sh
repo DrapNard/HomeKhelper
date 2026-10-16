@@ -25,9 +25,33 @@ readonly requested_device=$HOMEKHELPER_BTRFS_VM_DEVICE
 }
 
 cd "$root_directory"
+readonly record_directory=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-acceptance-record.XXXXXXXX")
+readonly results_file="$record_directory/results.tsv"
+git rev-parse HEAD > "$record_directory/commit.txt"
+git status --porcelain > "$record_directory/worktree.txt"
+printf 'step\tstatus\texit_code\telapsed_seconds\tcommand\n' > "$results_file"
+printf 'Acceptance records: %s\n' "$record_directory"
+step_number=0
 run() {
+    local started exit_code status log_file command_label
+    step_number=$((step_number + 1))
+    started=$SECONDS
+    log_file=$(printf '%s/%02d.log' "$record_directory" "$step_number")
+    printf -v command_label '%q ' "$@"
     printf '\n==> %s\n' "$*"
-    "$@"
+    if "$@" 2>&1 | tee "$log_file"; then
+        exit_code=0
+        status=passed
+    else
+        exit_code=$?
+        status=failed
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$step_number" "$status" "$exit_code" \
+        "$((SECONDS - started))" "$command_label" >> "$results_file"
+    if (( exit_code != 0 )); then
+        printf 'Acceptance stopped at step %s; records retained in %s\n' "$step_number" "$record_directory" >&2
+        exit "$exit_code"
+    fi
 }
 
 # The installer deliberately leaves a new appliance without an account.  All following VM
@@ -65,7 +89,7 @@ bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
 printf 'bootstrap:%s' "$bootstrap_status"
 REMOTE
 )
-    [[ $result == login:200 || $result == bootstrap:201 || $result == bootstrap:409 ]] || {
+    [[ $result == login:200 || $result == bootstrap:201 ]] || {
         printf 'could not bootstrap disposable VM administrator (%s)\n' "$result" >&2
         return 1
     }
@@ -77,6 +101,7 @@ run make release-preflight
 # These operate only inside the explicitly supplied guest. `install` is repeated first so every
 # later assertion covers the binaries built from this candidate checkout.
 run make install-vm-e2e
+run env HOMEKHELPER_RUN_RECOVERY_VM_E2E=1 make recovery-vm-e2e
 run env HOMEKHELPER_RUN_BUILDD_VM_E2E=1 make buildd-vm-e2e
 run bootstrap_acceptance_administrator
 run make policy-vm-e2e

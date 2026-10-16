@@ -32,9 +32,11 @@ HOMEKHELPER_BTRFS_VM_DEVICE=/dev/vdb \
 tools/linux_v0_acceptance.sh
 ```
 
-The command refuses to run without the explicit opt-in.  It does **not** create
-an administrator, provision a VM, or select a disk for the caller.  Those
-separate steps make the scope observable before any guest mutation.
+The command refuses to run without the explicit opt-in. It provisions no VM and
+selects no disk for the caller. After installation it creates the dedicated
+integration administrator using the supplied password, or verifies that this
+account already accepts that password. The recovery gate uses a separate
+temporary state database and restores the normal daemon configuration afterwards.
 
 ## Core mandatory matrix
 
@@ -112,3 +114,9 @@ For every passing candidate, attach the candidate commit, artifact SHA-256,
 Debian image identity, each command's output, elapsed time, and explicit list
 of enabled providers.  Any command failure, timeout or skipped mandatory row
 blocks V0 sign-off.  Do not substitute a previous run from another commit.
+
+The orchestrator prints a temporary record directory at startup. It preserves
+the source commit, working-tree status, numbered command logs and a `results.tsv`
+table containing each completed step's status, exit code and elapsed seconds.
+These records survive failures. Artifact digests, image identity and enabled
+providers must still be attached before release sign-off.
