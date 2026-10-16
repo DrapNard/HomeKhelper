@@ -124,5 +124,7 @@ blocks V0 sign-off.  Do not substitute a previous run from another commit.
 The orchestrator prints a temporary record directory at startup. It preserves
 the source commit, working-tree status, numbered command logs and a `results.tsv`
 table containing each completed step's status, exit code and elapsed seconds.
-These records survive failures. Artifact digests, image identity and enabled
-providers must still be attached before release sign-off.
+These records survive failures. After installation it also writes `artifacts.sha256`
+for the installed debug binaries and release daemon, and `debian-image.sha512`
+when the provisioner's base image is available. Enabled providers and the digest
+of the final distributed release archive must still be attached before sign-off.

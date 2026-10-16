@@ -101,6 +101,13 @@ run make release-preflight
 # These operate only inside the explicitly supplied guest. `install` is repeated first so every
 # later assertion covers the binaries built from this candidate checkout.
 run make install-vm-e2e
+# Preserve the identities of the exact binaries copied by the installer, plus the release
+# daemon used by the generation gate. This records built artifacts without copying credentials.
+sha256sum target/debug/{homekhelperd,homekhelper-privileged,homekhelper-webdav,homekhelper-generation-resolver,homekhelper-buildd,homectl,corec} \
+    target/release/homekhelperd > "$record_directory/artifacts.sha256"
+if [[ -f "$HOMEKHELPER_VM_ROOT/debian-13-genericcloud-amd64.qcow2" ]]; then
+    sha512sum "$HOMEKHELPER_VM_ROOT/debian-13-genericcloud-amd64.qcow2" > "$record_directory/debian-image.sha512"
+fi
 run env HOMEKHELPER_RUN_RECOVERY_VM_E2E=1 make recovery-vm-e2e
 run env HOMEKHELPER_RUN_BUILDD_VM_E2E=1 make buildd-vm-e2e
 run bootstrap_acceptance_administrator
