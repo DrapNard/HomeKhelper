@@ -139,6 +139,11 @@ run tools/caddy_vm_e2e.sh
 # This final gate provisions and destroys its own separate three-node laboratory; it never shares
 # the single-VM disk above. It is intentionally last because it is the longest and most complete
 # topology assertion.
-run env HOMEKHELPER_RUN_NODES_THREE_VM_E2E=1 tools/nodes_three_vm_e2e.sh
+# QCOW2 writes from three guests can exhaust a shared /tmp tmpfs during package installation.
+# Keep the topology's regular files in the user's cache unless the caller selected another root.
+readonly topology_root_directory="${HOMEKHELPER_NODES_THREE_VM_ROOT_DIRECTORY:-${XDG_CACHE_HOME:-$HOME/.cache}/homekhelper/vm-tests}"
+mkdir -p -- "$topology_root_directory"
+run env HOMEKHELPER_RUN_NODES_THREE_VM_E2E=1 \
+    HOMEKHELPER_NODES_THREE_VM_ROOT_DIRECTORY="$topology_root_directory" tools/nodes_three_vm_e2e.sh
 
 printf '%s\n' 'Linux V0 acceptance laboratory passed. Record this exact commit and all command output for sign-off.'

@@ -66,6 +66,12 @@ temporary state database and restores the normal daemon configuration afterwards
 Debian guests, three private point-to-point QEMU links and one Btrfs QCOW2 disk
 per node.  The host has no route into the test LAN.
 
+The full orchestrator puts these QCOW2 files beneath
+`${XDG_CACHE_HOME:-$HOME/.cache}/homekhelper/vm-tests` by default, so guest package
+installation does not exhaust a shared `/tmp` tmpfs. Set
+`HOMEKHELPER_NODES_THREE_VM_ROOT_DIRECTORY` to select another directory. Only
+the run's newly created guest directories are removed during cleanup.
+
 | Requirement | Assertion in the topology gate |
 | --- | --- |
 | Independent mesh | All pairwise enrollments and pinned HTTPS transports are created; endpoint advertisements are signed and delivered over the private links. |
