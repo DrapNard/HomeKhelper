@@ -1,0 +1,11 @@
+[Unit]
+Description=HomeKhelper storage mount propagation root
+Before=homekhelperd.service
+
+[Mount]
+# A self-bind gives HomeKhelper a narrowly scoped shared mount root. Storage providers mount
+# volumes below this path in the host namespace; the daemon's slave namespace receives them.
+What=/mnt/homekhelper/storage
+Where=/mnt/homekhelper/storage
+Type=none
+Options=bind,rshared

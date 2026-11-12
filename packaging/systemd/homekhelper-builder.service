@@ -1,0 +1,46 @@
+[Unit]
+Description=HomeKhelper remote plugin generation builder
+Documentation=https://github.com/HomeKhelper/HomeKhelper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=homekhelper-builder
+Group=homekhelper-builder
+UMask=0077
+Environment=HOMEKHELPER_BUILDER_BASE_CACHE=/var/cache/homekhelper-builder/bases
+Environment=HOMEKHELPER_BUILDER_STATE_DIRECTORY=/var/lib/homekhelper-builder
+Environment=HOMEKHELPER_BUILDER_AUTH_TOKEN_FILE=/etc/homekhelper-builder/auth.token
+EnvironmentFile=-/etc/homekhelper-builder/builder.env
+ExecStart=/usr/bin/corec builder-serve
+Restart=on-failure
+RestartSec=3s
+StateDirectory=homekhelper-builder
+StateDirectoryMode=0700
+CacheDirectory=homekhelper-builder/bases
+CacheDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/homekhelper-builder /var/cache/homekhelper-builder
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+
+[Install]
+WantedBy=multi-user.target

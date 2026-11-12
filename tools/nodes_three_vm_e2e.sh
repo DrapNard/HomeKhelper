@@ -6,7 +6,9 @@
 #
 # Covers: independent mesh, primary-secondary policy delivery, three-peer HTTPS enrollment,
 # real unprivileged API/session/CSRF ACL checks for apps and files (including deny precedence),
-# latency-aware endpoint choice/failover, private DNS desired state + resolver, internal and
+# same-origin browser WebSocket forwarding with a source-signed grant and authorized echo,
+# multi-client endpoint distribution/stickiness/restart/failover, authenticated RTT measurement,
+# private DNS desired state + resolver, internal and
 # externally-labelled (but private-LAN-only) reverse proxy publications, and Btrfs volume
 # isolation.  Proxy routing is intentionally *not* an authorization boundary: the final user
 # checks hit each node's HomeKhelper API, where the central ACL remains enforced.
@@ -22,17 +24,79 @@ readonly run_id="${HOMEKHELPER_NODES_THREE_VM_RUN_ID:-$$}"
 # filesystem without ever selecting a host block device.  Callers that want tmpfs isolation may
 # still explicitly set HOMEKHELPER_NODES_THREE_VM_ROOT_DIRECTORY=/tmp.
 readonly vm_root_directory="${HOMEKHELPER_NODES_THREE_VM_ROOT_DIRECTORY:-${TMPDIR:-/tmp}}"
+readonly topology_image_mode="${HOMEKHELPER_NODES_THREE_VM_MODE:-online}"
+readonly preflight_only="${HOMEKHELPER_NODES_THREE_VM_PREFLIGHT_ONLY:-0}"
+[[ $preflight_only == 0 || $preflight_only == 1 ]] || { echo 'HOMEKHELPER_NODES_THREE_VM_PREFLIGHT_ONLY must be 0 or 1' >&2; exit 2; }
+readonly preserve_failure_diagnostics="${HOMEKHELPER_NODES_THREE_VM_PRESERVE_FAILURE_DIAGNOSTICS:-0}"
+[[ $preserve_failure_diagnostics == 0 || $preserve_failure_diagnostics == 1 ]] || {
+    echo 'HOMEKHELPER_NODES_THREE_VM_PRESERVE_FAILURE_DIAGNOSTICS must be 0 or 1' >&2
+    exit 2
+}
+readonly offline_base_image="${HOMEKHELPER_NODES_THREE_VM_BASE_IMAGE:-}"
+readonly offline_base_image_sha256="${HOMEKHELPER_NODES_THREE_VM_BASE_IMAGE_SHA256:-}"
 readonly vm_a="${HOMEKHELPER_NODES_THREE_VM_A_ROOT:-$vm_root_directory/homekhelper-three-a-$run_id}"
 readonly vm_b="${HOMEKHELPER_NODES_THREE_VM_B_ROOT:-$vm_root_directory/homekhelper-three-b-$run_id}"
 readonly vm_c="${HOMEKHELPER_NODES_THREE_VM_C_ROOT:-$vm_root_directory/homekhelper-three-c-$run_id}"
+readonly offline_preflight_root="$vm_root_directory/homekhelper-three-preflight-$run_id"
+readonly supplied_candidate_directory="${HOMEKHELPER_NODES_THREE_VM_SIGNED_CANDIDATE_DIR:-}"
 readonly port_a="${HOMEKHELPER_NODES_THREE_VM_A_SSH_PORT:-2251}"
 readonly port_b="${HOMEKHELPER_NODES_THREE_VM_B_SSH_PORT:-2252}"
 readonly port_c="${HOMEKHELPER_NODES_THREE_VM_C_SSH_PORT:-2253}"
-readonly password=$(openssl rand -base64 24 | tr -d '\n')
-readonly certificates=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-three-node-certs.XXXXXX")
+readonly offline_preflight_port="${HOMEKHELPER_NODES_THREE_VM_PREFLIGHT_SSH_PORT:-2250}"
+password=$(openssl rand -base64 24 | tr -d '\n')
+certificates=''
+candidate_artifact_directory=''
+candidate_artifact_owned=false
+
+case "$topology_image_mode" in
+    online)
+        if [[ -n $offline_base_image || -n $offline_base_image_sha256 ]]; then
+            [[ -n $offline_base_image && -n $offline_base_image_sha256 ]] || {
+                echo 'a cached Debian image in online mode requires both its path and SHA-256' >&2
+                exit 2
+            }
+            [[ -f $offline_base_image && ! -L $offline_base_image ]] || {
+                echo 'cached Debian QCOW image must be a regular, non-symlink file' >&2
+                exit 2
+            }
+            [[ $offline_base_image_sha256 =~ ^[[:xdigit:]]{64}$ ]] || {
+                echo 'cached Debian QCOW SHA-256 must be 64 hexadecimal characters' >&2
+                exit 2
+            }
+        fi
+        ;;
+    offline)
+        [[ -n $offline_base_image && -n $offline_base_image_sha256 ]] || {
+            echo 'offline mode requires HOMEKHELPER_NODES_THREE_VM_BASE_IMAGE and HOMEKHELPER_NODES_THREE_VM_BASE_IMAGE_SHA256' >&2
+            exit 2
+        }
+        [[ -f $offline_base_image && ! -L $offline_base_image ]] || {
+            echo 'offline Debian QCOW image must be a regular, non-symlink file' >&2
+            exit 2
+        }
+        [[ $offline_base_image_sha256 =~ ^[[:xdigit:]]{64}$ ]] || {
+            echo 'offline Debian QCOW SHA-256 must be 64 hexadecimal characters' >&2
+            exit 2
+        }
+        ;;
+    *)
+        echo 'HOMEKHELPER_NODES_THREE_VM_MODE must be online or offline' >&2
+        exit 2
+        ;;
+esac
+offline_mode=0
+if [[ $topology_image_mode == offline ]]; then offline_mode=1; fi
+readonly offline_mode
 
 for required in openssl qemu-img; do command -v "$required" >/dev/null || { echo "missing $required" >&2; exit 1; }; done
 [[ ! -e $vm_a && ! -e $vm_b && ! -e $vm_c ]] || { echo 'refusing to reuse a three-node test directory' >&2; exit 2; }
+if [[ $offline_mode == 1 ]]; then
+    [[ ! -e $offline_preflight_root ]] || { echo 'refusing to reuse an offline preflight VM directory' >&2; exit 2; }
+    [[ $offline_preflight_port != "$port_a" && $offline_preflight_port != "$port_b" && $offline_preflight_port != "$port_c" ]] || {
+        echo 'offline preflight SSH port must differ from all three guest ports' >&2
+        exit 2
+    }
+fi
 
 shutdown_vm() {
     local root=$1 port=$2
@@ -42,12 +106,60 @@ shutdown_vm() {
     if [[ -s $root/qemu.pid ]] && kill -0 "$(<"$root/qemu.pid")" 2>/dev/null; then kill "$(<"$root/qemu.pid")" 2>/dev/null || true; fi
     rm -rf -- "$root"
 }
-cleanup() { shutdown_vm "$vm_c" "$port_c"; shutdown_vm "$vm_b" "$port_b"; shutdown_vm "$vm_a" "$port_a"; rm -rf -- "$certificates"; }
+cleanup() {
+    local status=$?
+    if [[ $offline_mode == 1 ]]; then
+        shutdown_vm "$offline_preflight_root" "$offline_preflight_port"
+    fi
+    if (( status != 0 )) && [[ $preserve_failure_diagnostics == 1 ]]; then
+        local diagnostic_directory="$vm_root_directory/homekhelper-three-diagnostics-$run_id"
+        install --directory --mode 0700 "$diagnostic_directory"
+        for spec in "a:$vm_a:$port_a" "b:$vm_b:$port_b" "c:$vm_c:$port_c"; do
+            IFS=: read -r name root port <<< "$spec"
+            if [[ -s $root/qemu.pid ]] && kill -0 "$(<"$root/qemu.pid")" 2>/dev/null; then
+                ssh_vm "$root" "$port" 'journalctl --no-pager -u homekhelperd -n 80; tail -n 40 /var/log/nginx/error.log 2>/dev/null || true' \
+                    >"$diagnostic_directory/node-$name.log" 2>&1 || true
+            fi
+        done
+        printf 'Preserved node and proxy diagnostic tails at %s\n' "$diagnostic_directory" >&2
+    fi
+    shutdown_vm "$vm_c" "$port_c"
+    shutdown_vm "$vm_b" "$port_b"
+    shutdown_vm "$vm_a" "$port_a"
+    [[ -z $certificates ]] || rm -rf -- "$certificates"
+    if [[ $candidate_artifact_owned == true ]]; then
+        rm -rf -- "$candidate_artifact_directory"
+    fi
+    unset password
+}
 trap cleanup EXIT
+certificates=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-three-node-certs.XXXXXX")
+if [[ -n $supplied_candidate_directory ]]; then
+    candidate_artifact_directory=$(cd -- "$supplied_candidate_directory" && pwd)
+else
+    candidate_artifact_directory=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-three-node-candidate.XXXXXX")
+    candidate_artifact_owned=true
+fi
 
 ssh_vm() {
     local root=$1 port=$2; shift 2
     ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$root/known_hosts" -i "$root/id_ed25519" -p "$port" root@127.0.0.1 "$@"
+}
+ssh_vm_with_password() {
+    local root=$1 port=$2 key value environment=''
+    shift 2
+    while (($#)); do
+        (($# >= 2)) || { echo 'missing value for remote environment key' >&2; return 2; }
+        key=$1 value=$2
+        shift 2
+        [[ $key =~ ^[A-Z_][A-Z0-9_]*$ ]] || { echo 'invalid remote environment key' >&2; return 2; }
+        printf -v statement 'export %s=%q\n' "$key" "$value"
+        environment+=$statement
+    done
+    # Keep the bootstrap password out of the remote command line and environment assignment.
+    # NUL is not valid in the generated base64 value, so it provides an unambiguous first field.
+    { printf '%s\0' "$password"; printf '%s' "$environment"; cat; } | ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$root/known_hosts" -i "$root/id_ed25519" -p "$port" root@127.0.0.1 \
+        'IFS= read -r -d "" PASSWORD; export PASSWORD; exec bash -s'
 }
 copy_vm() {
     local root=$1 port=$2 source=$3 destination=$4
@@ -55,17 +167,111 @@ copy_vm() {
 }
 provision() {
     local root=$1 name=$2 port=$3 links=$4
-    HOMEKHELPER_PROVISION_VM=1 HOMEKHELPER_VM_ROOT="$root" HOMEKHELPER_VM_NAME="$name" HOMEKHELPER_VM_HOSTNAME="$name" HOMEKHELPER_VM_SSH_PORT="$port" HOMEKHELPER_VM_BTRFS_DISK_SIZE=2G HOMEKHELPER_VM_LAN_LINKS="$links" "$root_directory/tools/provision_debian13_vm.sh"
-    HOMEKHELPER_VM_ROOT="$root" HOMEKHELPER_VM_SSH_PORT="$port" "$root_directory/tools/install_vm_e2e.sh"
+    HOMEKHELPER_PROVISION_VM=1 HOMEKHELPER_VM_IMAGE_MODE="$topology_image_mode" \
+        HOMEKHELPER_VM_BASE_IMAGE="$offline_base_image" \
+        HOMEKHELPER_VM_BASE_IMAGE_SHA256="$offline_base_image_sha256" \
+        HOMEKHELPER_VM_ROOT="$root" HOMEKHELPER_VM_NAME="$name" \
+        HOMEKHELPER_VM_HOSTNAME="$name" HOMEKHELPER_VM_SSH_PORT="$port" \
+        HOMEKHELPER_VM_BTRFS_DISK_SIZE=2G HOMEKHELPER_VM_LAN_LINKS="$links" \
+        "$root_directory/tools/provision_debian13_vm.sh"
+    verify_vm_network "$root" 2 "$offline_mode"
+    if [[ $topology_image_mode == offline ]]; then
+        verify_offline_guest_dependencies "$root" "$port"
+    fi
+    HOMEKHELPER_VM_ROOT="$root" HOMEKHELPER_VM_SSH_PORT="$port" \
+        HOMEKHELPER_VM_OFFLINE="$offline_mode" \
+        HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_artifact_directory" \
+        "$root_directory/tools/install_vm_e2e.sh"
+}
+
+verify_offline_guest_dependencies() {
+    local root=$1 port=$2
+    ssh_vm "$root" "$port" 'bash -s' <<'REMOTE'
+set -euo pipefail
+packages=(acl nginx dnsmasq dnsutils btrfs-progs python3-websockets curl openssl)
+commands=(setfacl nginx dnsmasq dig mkfs.btrfs btrfs python3 curl openssl systemctl journalctl ip)
+for package in "${packages[@]}"; do
+    status=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)
+    [[ $status == installed ]] || { printf 'offline guest missing required package: %s\n' "$package" >&2; exit 2; }
+done
+for command in "${commands[@]}"; do
+    command -v "$command" >/dev/null || { printf 'offline guest missing required command: %s\n' "$command" >&2; exit 2; }
+done
+python3 -c 'import websockets' || { echo 'offline guest is missing Python websockets' >&2; exit 2; }
+REMOTE
+}
+verify_vm_network() {
+    local root=$1 expected_socket_links=$2 require_restricted_user_network=$3
+    local pid_file="$root/qemu.pid"
+    [[ -s $pid_file ]] || { echo "missing QEMU pid file for $root" >&2; return 1; }
+    python3 - "$pid_file" "$expected_socket_links" "$require_restricted_user_network" <<'PY'
+import pathlib, sys
+pid = pathlib.Path(sys.argv[1]).read_text().strip()
+args = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+args = [arg.decode(errors="replace") for arg in args if arg]
+sockets = [arg for arg in args if arg.startswith("socket,id=homekhelperlan")]
+expected = int(sys.argv[2])
+if len(sockets) != expected:
+    raise SystemExit(f"expected {expected} private socket NICs, found {len(sockets)}: {sockets}")
+for endpoint in sockets:
+    if not ("listen=127.0.0.1:" in endpoint or "connect=127.0.0.1:" in endpoint):
+        raise SystemExit(f"QEMU socket NIC is not loopback-only: {endpoint}")
+if sys.argv[3] == "1":
+    restricted = any(
+        arg.startswith("user,restrict=on,")
+        and "hostfwd=tcp:127.0.0.1:" in arg
+        for arg in args
+    )
+    if not restricted:
+        raise SystemExit("offline QEMU user NIC must use restrict=on and loopback-only SSH forwarding")
+PY
 }
 
 # AB, AC and BC are distinct /30 QEMU point-to-point links.  There is no bridge, tap device or
 # route on the host.  This gives every node independent direct paths to the other two nodes.
+# Before provisioning the topology, boot one temporary isolated guest from the supplied image
+# and verify that every package/tool required by the 3VM scenario is already installed. This
+# catches an incompatible cache before creating the three test guests and never runs apt.
+if [[ $offline_mode == 1 ]]; then
+    HOMEKHELPER_PROVISION_VM=1 HOMEKHELPER_VM_IMAGE_MODE=offline \
+        HOMEKHELPER_VM_BASE_IMAGE="$offline_base_image" \
+        HOMEKHELPER_VM_BASE_IMAGE_SHA256="$offline_base_image_sha256" \
+        HOMEKHELPER_VM_ROOT="$offline_preflight_root" \
+        HOMEKHELPER_VM_NAME=nodes-three-preflight \
+        HOMEKHELPER_VM_HOSTNAME=nodes-three-preflight \
+        HOMEKHELPER_VM_SSH_PORT="$offline_preflight_port" \
+        "$root_directory/tools/provision_debian13_vm.sh"
+    verify_vm_network "$offline_preflight_root" 0 1
+    verify_offline_guest_dependencies "$offline_preflight_root" "$offline_preflight_port"
+    shutdown_vm "$offline_preflight_root" "$offline_preflight_port"
+    if [[ $preflight_only == 1 ]]; then
+        echo 'Offline three-node image preflight passed; no topology guests were provisioned.'
+        exit 0
+    fi
+fi
+
+# All three guests consume one exact signed candidate. The default path creates a candidate for
+# standalone use; acceptance can supply its already verified record to keep every gate on the
+# identical artifact.
+if [[ -n $supplied_candidate_directory ]]; then
+    "$root_directory/tools/candidate_artifact.sh" verify "$candidate_artifact_directory"
+elif [[ $offline_mode == 1 ]]; then
+    (cd -- "$root_directory" && CARGO_NET_OFFLINE=true cargo build --locked --jobs 1 --release -p homekhelperd)
+    CARGO_NET_OFFLINE=true "$root_directory/tools/candidate_artifact.sh" create "$candidate_artifact_directory"
+else
+    (cd -- "$root_directory" && cargo build --locked --jobs 1 --release -p homekhelperd)
+    "$root_directory/tools/candidate_artifact.sh" create "$candidate_artifact_directory"
+fi
+
 provision "$vm_a" nodes-three-a "$port_a" 'listen,25370,192.168.251.1/30,52:54:00:25:01:01;listen,25371,192.168.251.5/30,52:54:00:25:02:01'
 provision "$vm_b" nodes-three-b "$port_b" 'connect,25370,192.168.251.2/30,52:54:00:25:01:02;listen,25372,192.168.251.9/30,52:54:00:25:03:01'
 provision "$vm_c" nodes-three-c "$port_c" 'connect,25371,192.168.251.6/30,52:54:00:25:02:02;connect,25372,192.168.251.10/30,52:54:00:25:03:02'
 
-openssl req -x509 -new -nodes -newkey rsa:2048 -days 1 -sha256 -keyout "$certificates/ca.key" -out "$certificates/ca.pem" -subj '/CN=HomeKhelper three node test CA' >/dev/null 2>&1
+openssl req -x509 -new -nodes -newkey rsa:2048 -days 1 -sha256 \
+    -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout "$certificates/ca.key" -out "$certificates/ca.pem" \
+    -subj '/CN=HomeKhelper three node test CA' >/dev/null 2>&1
 make_cert() {
     local name=$1 ips=$2 san=''
     openssl req -new -nodes -newkey rsa:2048 -sha256 -keyout "$certificates/$name.key" -out "$certificates/$name.csr" -subj "/CN=$name.nodes.test" >/dev/null 2>&1
@@ -88,11 +294,24 @@ configure_node() {
     copy_vm "$root" "$port" "$certificates/$name.key" /etc/homekhelper-three.key
     IFS=, read -r -a bind_addresses <<< "$binds"
     for bind in "${bind_addresses[@]}"; do nginx_listens+="    listen $bind:9443 ssl;"$'\n'; done
-    ssh_vm "$root" "$port" "NGINX_LISTENS=$(printf '%q' "$nginx_listens") NODE_LINKS=$(printf '%q' "$links") PASSWORD=$(printf '%q' "$password") bash -s" <<'REMOTE'
+    ssh_vm_with_password "$root" "$port" OFFLINE_MODE "$offline_mode" NGINX_LISTENS "$nginx_listens" NODE_LINKS "$links" <<'REMOTE'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-apt-get update --quiet
-apt-get install --yes --quiet nginx dnsmasq dnsutils btrfs-progs
+# scp preserves the private 0600 mode created by openssl. The CA certificate is public and the
+# unprivileged daemon must be able to read it when initializing the node transport.
+chmod 0644 /etc/homekhelper-three-ca.pem
+# Debian's first-boot unattended-upgrades service may still hold dpkg's lock when a
+# freshly provisioned guest reaches this point. Wait for that boundedly instead of
+# failing the three-node run on an initialization race.
+if [[ $OFFLINE_MODE == 1 ]]; then
+    for package in acl nginx dnsmasq dnsutils btrfs-progs python3-websockets curl openssl; do
+        status=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)
+        [[ $status == installed ]] || { printf 'offline guest missing required package: %s\n' "$package" >&2; exit 2; }
+    done
+else
+    apt-get -o DPkg::Lock::Timeout=300 update --quiet
+    apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet nginx dnsmasq dnsutils btrfs-progs python3-websockets
+fi
 # Generic cloud images occasionally defer an additional socket NIC's static cloud-init address
 # until a later boot. The topology cannot depend on that timing. Bind the explicitly supplied
 # private /30s to the matching test-range MAC addresses in this guest only; no host interface,
@@ -111,7 +330,13 @@ cat > /etc/nginx/sites-available/homekhelper-three <<EOF
 server {
 ${NGINX_LISTENS}    ssl_certificate /etc/homekhelper-three.pem;
     ssl_certificate_key /etc/homekhelper-three.key;
-    location / { proxy_pass http://127.0.0.1:9080; }
+    location / {
+        proxy_pass http://127.0.0.1:9080;
+        proxy_set_header Host \$http_host;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
 }
 EOF
 rm -f /etc/nginx/sites-enabled/default; ln -s /etc/nginx/sites-available/homekhelper-three /etc/nginx/sites-enabled/homekhelper-three
@@ -148,8 +373,9 @@ configure_node "$vm_c" "$port_c" node-c 192.168.251.6,192.168.251.10 '192.168.25
 
 post_plugin() {
     local root=$1 port=$2 plugin=$3 operation=$4 payload=$5 encoded
+    printf 'NODES_E2E_OPERATION node=%s plugin=%s operation=%s\n' "$root" "$plugin" "$operation" >&2
     encoded=$(printf %s "$payload" | base64 -w0)
-    ssh_vm "$root" "$port" "PLUGIN=$(printf '%q' "$plugin") OP=$(printf '%q' "$operation") BODY=$(printf '%q' "$encoded") PASSWORD=$(printf '%q' "$password") bash -s" <<'REMOTE'
+    ssh_vm_with_password "$root" "$port" PLUGIN "$plugin" OP "$operation" BODY "$encoded" <<'REMOTE'
 set -euo pipefail
 jar=$(mktemp); trap 'rm -f "$jar"' EXIT
 login=$(curl -fsS -c "$jar" -H content-type:application/json --data "$(python3 - "$PASSWORD" <<'PY'
@@ -161,7 +387,7 @@ printf %s "$BODY" | base64 -d | curl -fsS -b "$jar" -H "x-csrf-token: $csrf" -H 
 REMOTE
 }
 post() { post_plugin "$1" "$2" nodes.core "$3" "$4"; }
-token() { ssh_vm "$1" "$2" "PASSWORD=$(printf '%q' "$password") bash -s" <<'REMOTE'
+token() { ssh_vm_with_password "$1" "$2" <<'REMOTE'
 set -euo pipefail; jar=$(mktemp); trap 'rm -f "$jar"' EXIT
 login=$(curl -fsS -c "$jar" -H content-type:application/json --data "$(python3 - "$PASSWORD" <<'PY'
 import json,sys; print(json.dumps({'username':'three-admin','password':sys.argv[1]}))
@@ -179,7 +405,7 @@ put_secret() { printf %s "$4" | ssh_vm "$1" "$2" "runuser -u homekhelper -- /usr
 # unexpectedly allowed or denied.
 run_acl_fixture() {
     local root=$1 port=$2 fixture=$3
-    ssh_vm "$root" "$port" "FIXTURE=$(printf '%q' "$fixture") PASSWORD=$(printf '%q' "$password") bash -s" <<'REMOTE'
+    ssh_vm_with_password "$root" "$port" FIXTURE "$fixture" <<'REMOTE'
 set -euo pipefail
 
 admin_jar=$(mktemp)
@@ -254,13 +480,27 @@ case "$FIXTURE" in
     # Node A grants the group one app and one file, then adds same-priority explicit denies.
     # The deny rules must win and must not leak into Node B's independent policy state.
     create_user_and_group mesh-user mesh-family
+    for username in mesh-user-2 mesh-user-3 mesh-user-4 mesh-user-5; do
+      admin_post /api/v1/users "$(python3 - "$username" <<'PY'
+import json,sys
+print(json.dumps({'username':sys.argv[1], 'display_name':'Three node balancing user', 'password':'three-node-user-password', 'administrator':False}))
+PY
+)" >/dev/null
+      admin_post /api/v1/groups/mesh-family/members "$(python3 - "$username" <<'PY'
+import json,sys
+print(json.dumps({'username':sys.argv[1], 'member':True}))
+PY
+)" >/dev/null
+    done
     admin_post /api/v1/plugins/apps.core/operations/upsert '{"id":"mesh-allowed","name":"Mesh allowed","url":"https://allowed.mesh.test","embed_url":null,"icon":null,"enabled":true}' >/dev/null
     admin_post /api/v1/plugins/apps.core/operations/upsert '{"id":"mesh-denied","name":"Mesh denied","url":"https://denied.mesh.test","embed_url":null,"icon":null,"enabled":true}' >/dev/null
+    admin_post /api/v1/plugins/apps.core/operations/upsert '{"id":"mesh-open","name":"Cross-node app","url":"https://local.mesh.test","embed_url":null,"icon":null,"enabled":true}' >/dev/null
     admin_post /api/v1/plugins/files.core/operations/write_text '{"path":"mesh/allowed.txt","content":"mesh-allowed"}' >/dev/null
     admin_post /api/v1/plugins/files.core/operations/write_text '{"path":"mesh/denied.txt","content":"mesh-denied"}' >/dev/null
     for rule in \
       '{"id":"mesh-app-space","priority":100,"subject":{"group":"mesh-family"},"resource":"plugin:apps.core","action":"plugin.view","effect":"allow"}' \
       '{"id":"mesh-app-allowed","priority":100,"subject":{"group":"mesh-family"},"resource":"app:mesh-allowed","action":"app.view","effect":"allow"}' \
+      '{"id":"mesh-app-open","priority":100,"subject":{"group":"mesh-family"},"resource":"app:mesh-open","action":"app.open","effect":"allow"}' \
       '{"id":"mesh-app-denied-allow","priority":100,"subject":{"group":"mesh-family"},"resource":"app:mesh-denied","action":"app.view","effect":"allow"}' \
       '{"id":"mesh-app-denied","priority":100,"subject":{"group":"mesh-family"},"resource":"app:mesh-denied","action":"app.view","effect":"deny"}' \
       '{"id":"mesh-files-allow","priority":100,"subject":{"group":"mesh-family"},"resource":"file:/mesh/*","action":"files.read","effect":"allow"}' \
@@ -274,6 +514,13 @@ case "$FIXTURE" in
     # The same local identity on Node B receives no ACL.  Mesh endpoint discovery must not
     # replicate ordinary policy: a user cannot inherit A's grants merely by sharing a username.
     create_user_and_group mesh-user mesh-family
+    for username in mesh-user-2 mesh-user-3 mesh-user-4 mesh-user-5; do
+      admin_post /api/v1/users "$(python3 - "$username" <<'PY'
+import json,sys
+print(json.dumps({'username':sys.argv[1], 'display_name':'Three node balancing user', 'password':'three-node-user-password', 'administrator':False}))
+PY
+)" >/dev/null
+    done
     admin_post /api/v1/plugins/apps.core/operations/upsert '{"id":"mesh-b-private","name":"Mesh B private","url":"https://private.mesh.test","embed_url":null,"icon":null,"enabled":true}' >/dev/null
     admin_post /api/v1/plugins/files.core/operations/write_text '{"path":"mesh/allowed.txt","content":"node-b-private"}' >/dev/null
     user_login mesh-user
@@ -311,6 +558,291 @@ esac
 REMOTE
 }
 
+# Policy changes are delivered by the primary's event-driven replication worker. Poll only through
+# authenticated ACL reads of the expected local result; a guessed manual export sequence could
+# already have been consumed by automatic delivery and would not test this path.
+wait_for_policy_replication() {
+    local root=$1 port=$2 attempt
+    for attempt in {1..15}; do
+        if run_acl_fixture "$root" "$port" secondary-assert >/dev/null 2>&1; then
+            printf 'primary policy became effective on %s after %s check(s)\n' "$root" "$attempt"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "primary policy did not become effective on $root within 30 seconds" >&2
+    return 1
+}
+
+enable_secure_browser_routing() {
+    local root=$1 port=$2
+    ssh_vm "$root" "$port" 'set -euo pipefail
+override=/etc/systemd/system/homekhelperd.service.d/three-node.conf
+grep -qx "Environment=HOMEKHELPER_EXTERNAL_TLS=true" "$override" || printf "%s\\n" "Environment=HOMEKHELPER_EXTERNAL_TLS=true" >> "$override"
+systemctl daemon-reload
+systemctl restart homekhelperd
+for attempt in {1..30}; do
+    if curl -fsS http://127.0.0.1:9080/api/v1/health >/dev/null; then exit 0; fi
+    sleep 1
+done
+systemctl --no-pager --full status homekhelperd >&2 || true
+journalctl --no-pager -u homekhelperd -n 80 >&2 || true
+exit 1'
+}
+
+disable_secure_browser_routing() {
+    local root=$1 port=$2
+    ssh_vm "$root" "$port" 'set -euo pipefail
+override=/etc/systemd/system/homekhelperd.service.d/three-node.conf
+sed -i "/^Environment=HOMEKHELPER_EXTERNAL_TLS=true$/d" "$override"
+systemctl daemon-reload
+systemctl restart homekhelperd
+for attempt in {1..30}; do
+    if curl -fsS http://127.0.0.1:9080/api/v1/health >/dev/null; then exit 0; fi
+    sleep 1
+done
+systemctl --no-pager --full status homekhelperd >&2 || true
+journalctl --no-pager -u homekhelperd -n 80 >&2 || true
+exit 1'
+}
+
+set_cross_node_app_acl() {
+    local root=$1 port=$2 effect=$3
+    ssh_vm_with_password "$root" "$port" EFFECT "$effect" <<'REMOTE'
+set -euo pipefail
+jar=$(mktemp); trap 'rm -f -- "$jar"' EXIT
+login=$(curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -c "$jar" \
+    -H content-type:application/json --data "$(python3 - "$PASSWORD" <<'PY'
+import json,sys
+print(json.dumps({'username':'three-admin','password':sys.argv[1]}))
+PY
+)" https://192.168.251.2:9443/api/v1/auth/login)
+csrf=$(printf %s "$login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
+curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -b "$jar" \
+    -H "x-csrf-token: $csrf" -H content-type:application/json \
+    --data "$(python3 - "$EFFECT" <<'PY'
+import json,sys
+print(json.dumps({'id':'cross-node-open-allow','priority':100,'subject':{'group':'mesh-family'},'resource':'app:mesh-open','action':'app.open','effect':'allow'}))
+PY
+)" https://192.168.251.2:9443/api/v1/policy/rules >/dev/null
+if [[ $EFFECT == deny ]]; then
+    curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -b "$jar" \
+        -H "x-csrf-token: $csrf" -H content-type:application/json \
+        --data '{"id":"cross-node-open-deny","priority":100,"subject":{"group":"mesh-family"},"resource":"app:mesh-open","action":"app.open","effect":"deny"}' \
+        https://192.168.251.2:9443/api/v1/policy/rules >/dev/null
+else
+    curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -b "$jar" \
+        -H "x-csrf-token: $csrf" -X DELETE https://192.168.251.2:9443/api/v1/policy/rules/cross-node-open-deny >/dev/null
+fi
+REMOTE
+}
+
+set_source_cross_node_app_acl() {
+    local root=$1 port=$2 effect=$3
+    ssh_vm_with_password "$root" "$port" EFFECT "$effect" <<'REMOTE'
+set -euo pipefail
+jar=$(mktemp); trap 'rm -f -- "$jar"' EXIT
+login=$(curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -c "$jar" \
+    -H content-type:application/json --data "$(python3 - "$PASSWORD" <<'PY'
+import json,sys
+print(json.dumps({'username':'three-admin','password':sys.argv[1]}))
+PY
+)" https://192.168.251.1:9443/api/v1/auth/login)
+csrf=$(printf %s "$login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
+if [[ $EFFECT == deny ]]; then
+    curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -b "$jar" \
+        -H "x-csrf-token: $csrf" -H content-type:application/json \
+        --data '{"id":"cross-node-source-deny","priority":100,"subject":{"group":"mesh-family"},"resource":"app:mesh-open","action":"app.open","effect":"deny"}' \
+        https://192.168.251.1:9443/api/v1/policy/rules >/dev/null
+else
+    curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -b "$jar" \
+        -H "x-csrf-token: $csrf" -X DELETE \
+        https://192.168.251.1:9443/api/v1/policy/rules/cross-node-source-deny >/dev/null
+fi
+REMOTE
+}
+
+run_cross_node_app_open() {
+    local source_root=$1 source_port=$2 expected_status=$3 replay=${4:-false}
+    ssh_vm_with_password "$source_root" "$source_port" EXPECTED_STATUS "$expected_status" REPLAY "$replay" <<'REMOTE'
+set -euo pipefail
+jar=$(mktemp); handoff_file=$(mktemp); form_file=$(mktemp); headers=$(mktemp); body=$(mktemp)
+trap 'rm -f -- "$jar" "$handoff_file" "$form_file" "$headers" "$body"' EXIT
+login=$(curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -c "$jar" \
+    -H content-type:application/json --data "$(python3 - <<'PY'
+import json
+print(json.dumps({'username':'mesh-user','password':'three-node-user-password'}))
+PY
+)" https://192.168.251.1:9443/api/v1/auth/login)
+csrf=$(printf %s "$login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
+open_status=$(curl --silent --show-error --cacert /etc/homekhelper-three-ca.pem -o "$body" -w '%{http_code}' \
+    -b "$jar" -H "x-csrf-token: $csrf" -H content-type:application/json --data '{}' \
+    https://192.168.251.1:9443/api/v1/apps/mesh-open/open)
+[[ $open_status == 200 ]] || { echo "source app-open returned HTTP $open_status: $(cat "$body")" >&2; exit 1; }
+python3 - "$body" <<'PY'
+import json,sys
+result=json.load(open(sys.argv[1]))
+assert result['mode']=='handoff', result
+assert result['handoff']['audience_node_id']=='node-b', result
+assert result['handoff']['resource']=='app:mesh-open', result
+assert result['handoff']['action']=='app.open', result
+assert result['handoff']['endpoint']=='https://192.168.251.2:9443/', result
+assert result['redemption_url']=='https://192.168.251.2:9443/api/v1/apps/mesh-open/redeem', result
+with open(sys.argv[1]+'.handoff','w') as output:
+    json.dump(result['handoff'],output,separators=(',',':'))
+PY
+mv "$body.handoff" "$handoff_file"
+python3 - "$handoff_file" "$form_file" <<'PY'
+import json,sys,urllib.parse
+handoff=json.load(open(sys.argv[1]))
+with open(sys.argv[2],'w') as output:
+    output.write(urllib.parse.urlencode({'handoff':json.dumps(handoff,separators=(',',':'))}))
+PY
+chmod 600 "$handoff_file" "$form_file"
+redemption_url=https://192.168.251.2:9443/api/v1/apps/mesh-open/redeem
+redeem_status=$(curl --silent --show-error --cacert /etc/homekhelper-three-ca.pem -D "$headers" -o "$body" -w '%{http_code}' \
+    -H content-type:application/x-www-form-urlencoded --data-binary "@$form_file" "$redemption_url")
+[[ $redeem_status == "$EXPECTED_STATUS" ]] || { echo "destination app-open returned HTTP $redeem_status, expected $EXPECTED_STATUS: $(cat "$body")" >&2; exit 1; }
+if [[ $EXPECTED_STATUS == 303 ]]; then
+    tr -d '\r' < "$headers" | grep -qi '^location: https://192.168.251.2:9443/$' || { cat "$headers" >&2; exit 1; }
+    if [[ $REPLAY == true ]]; then
+        replay_status=$(curl --silent --show-error --cacert /etc/homekhelper-three-ca.pem -o "$body" -w '%{http_code}' \
+            -H content-type:application/x-www-form-urlencoded --data-binary "@$form_file" "$redemption_url")
+        [[ $replay_status == 403 ]] || { echo "app-open handoff replay returned HTTP $replay_status, expected 403" >&2; exit 1; }
+    fi
+fi
+REMOTE
+}
+
+start_node_proxy_upstream() {
+    local root=$1 port=$2 node_label=$3
+    ssh_vm "$root" "$port" "NODE_LABEL=$(printf '%q' "$node_label") bash -s" <<'REMOTE'
+set -euo pipefail
+cat > /tmp/homekhelper-proxy-echo.py <<'PY'
+import asyncio
+import os
+from http import HTTPStatus
+from websockets.legacy.server import serve
+
+async def process_request(path, headers):
+    if path == "/ready":
+        return HTTPStatus.OK, [("Content-Length", "2")], b"ok"
+    if path.startswith("/health"):
+        cookie = headers.get("Cookie", "")
+        body = f"{os.environ['NODE_LABEL']}|{path}|{cookie}".encode()
+        return HTTPStatus.OK, [
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("Set-Cookie", "proxy_app=isolated; Domain=localhost; Path=/; HttpOnly"),
+            ("Content-Length", str(len(body))),
+        ], body
+    return None
+
+async def echo(websocket, _path):
+    async for message in websocket:
+        if isinstance(message, str):
+            await websocket.send(f"{os.environ['NODE_LABEL']}|{message}")
+        else:
+            await websocket.send(message)
+
+async def main():
+    async with serve(
+        echo,
+        "127.0.0.1",
+        18901,
+        process_request=process_request,
+        origins=["http://127.0.0.1:18901"],
+        subprotocols=["hkh-e2e-v1"],
+        max_size=1024 * 1024,
+    ):
+        await asyncio.Future()
+
+asyncio.run(main())
+PY
+nohup python3 /tmp/homekhelper-proxy-echo.py >/tmp/homekhelper-proxy-echo.log 2>&1 </dev/null &
+for attempt in {1..20}; do
+    if curl -fsS "http://127.0.0.1:18901/ready" >/dev/null; then exit 0; fi
+    sleep 0.25
+done
+cat /tmp/homekhelper-proxy-echo.log >&2
+exit 1
+REMOTE
+    post_plugin "$root" "$port" apps.core upsert \
+        '{"id":"mesh-open","name":"Cross-node app","url":"http://127.0.0.1:18901/","embed_url":null,"icon":null,"enabled":true}' >/dev/null
+}
+
+run_cross_node_app_proxy() {
+    local source_root=$1 source_port=$2 expected_status=$3
+    ssh_vm_with_password "$source_root" "$source_port" EXPECTED_STATUS "$expected_status" <<'REMOTE'
+set -euo pipefail
+jar=$(mktemp); headers=$(mktemp); body=$(mktemp)
+trap 'rm -f -- "$jar" "$headers" "$body"' EXIT
+login=$(curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -c "$jar" \
+    -H content-type:application/json --data "$(python3 - <<'PY'
+import json
+print(json.dumps({'username':'mesh-user','password':'three-node-user-password'}))
+PY
+)" https://192.168.251.1:9443/api/v1/auth/login)
+printf '192.168.251.1\tFALSE\t/\tTRUE\t0\tapp_session\tvisible-to-app\n' >> "$jar"
+status=$(curl --silent --show-error --cacert /etc/homekhelper-three-ca.pem \
+    -D "$headers" -o "$body" -w '%{http_code}' -b "$jar" \
+    "https://192.168.251.1:9443/api/v1/apps/mesh-open/proxy/health?source=mesh")
+[[ $status == "$EXPECTED_STATUS" ]] || { echo "cross-node proxy returned HTTP $status, expected $EXPECTED_STATUS: $(cat "$body")" >&2; exit 1; }
+if [[ $EXPECTED_STATUS == 200 ]]; then
+    grep -Fq 'node-b|/health?source=mesh|app_session=visible-to-app' "$body" || { cat "$body" >&2; exit 1; }
+    tr -d '\r' < "$headers" | grep -qi '^set-cookie: proxy_app=isolated; HttpOnly; Path=/api/v1/apps/mesh-open/proxy$' || { cat "$headers" >&2; exit 1; }
+    ! grep -qi 'homekhelper_session=' "$body" || { echo 'HomeKhelper session cookie reached the app' >&2; exit 1; }
+fi
+REMOTE
+}
+
+run_balanced_proxy_request() {
+    local source_root=$1 source_port=$2 username=$3 expected_node=$4
+    ssh_vm_with_password "$source_root" "$source_port" USERNAME "$username" EXPECTED_NODE "$expected_node" <<'REMOTE'
+set -euo pipefail
+jar=$(mktemp); body=$(mktemp)
+trap 'rm -f -- "$jar" "$body"' EXIT
+curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -c "$jar" \
+    -H content-type:application/json --data "$(python3 - "$USERNAME" <<'PY'
+import json,sys
+print(json.dumps({'username':sys.argv[1],'password':'three-node-user-password'}))
+PY
+)" https://192.168.251.1:9443/api/v1/auth/login >/dev/null
+printf '192.168.251.1\tFALSE\t/\tTRUE\t0\tapp_session\tvisible-to-app\n' >> "$jar"
+curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -b "$jar" \
+    -o "$body" 'https://192.168.251.1:9443/api/v1/apps/mesh-open/proxy/health?source=mesh'
+python3 - "$body" "$EXPECTED_NODE" <<'PY'
+import sys
+actual=open(sys.argv[1]).read()
+expected=f"{sys.argv[2]}|/health?source=mesh|app_session=visible-to-app"
+assert actual == expected, (actual, expected)
+PY
+printf '%s routed to %s\n' "$USERNAME" "$EXPECTED_NODE"
+REMOTE
+}
+
+run_cross_node_app_websocket() {
+    local source_root=$1 source_port=$2 expected_status=$3
+    copy_vm "$source_root" "$source_port" "$root_directory/tools/nodes_websocket_probe.py" /tmp/homekhelper-nodes-websocket-probe.py
+    if ! ssh_vm "$source_root" "$source_port" "EXPECTED_STATUS=$(printf '%q' "$expected_status") bash -s" <<'REMOTE'
+set -euo pipefail
+jar=$(mktemp); trap 'rm -f -- "$jar"' EXIT
+curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -c "$jar" \
+    -H content-type:application/json --data '{"username":"mesh-user","password":"three-node-user-password"}' \
+    https://192.168.251.1:9443/api/v1/auth/login >/dev/null
+session=$(awk -F '\t' '$6 == "homekhelper_session" { print $7 }' "$jar")
+test -n "$session"
+printf '%s\n' "$session" | python3 /tmp/homekhelper-nodes-websocket-probe.py "$EXPECTED_STATUS"
+REMOTE
+    then
+        ssh_vm "$source_root" "$source_port" 'python3 /tmp/homekhelper-nodes-websocket-probe.py --parse-diagnostics < /tmp/homekhelper-websocket-probe-diagnostics.jsonl' >&2 || true
+        ssh_vm "$source_root" "$source_port" 'journalctl --no-pager -u homekhelperd -n 60 >&2'
+        ssh_vm "$vm_b" "$port_b" 'journalctl --no-pager -u homekhelperd -n 60 >&2'
+        ssh_vm "$source_root" "$source_port" 'printf "--- source nginx errors ---\\n"; tail -n 80 /var/log/nginx/error.log 2>/dev/null || true'
+        ssh_vm "$vm_b" "$port_b" 'printf "--- destination nginx errors ---\\n"; tail -n 80 /var/log/nginx/error.log 2>/dev/null || true; printf "--- app WebSocket fixture ---\\n"; cat /tmp/homekhelper-proxy-echo.log 2>/dev/null || true'
+        return 1
+    fi
+}
+
 # Configure independent mesh first, enroll all pairs, then give each edge a pinned TLS transport.
 for spec in "a:$vm_a:$port_a:node-a" "b:$vm_b:$port_b:node-b" "c:$vm_c:$port_c:node-c"; do IFS=: read -r _ root port node <<< "$spec"; post "$root" "$port" configure "{\"mode\":\"mesh\",\"local_node_id\":\"$node\",\"master_node_id\":null}" >/dev/null; done
 req_a=$(post "$vm_a" "$port_a" create_enrollment_request '{}'); req_b=$(post "$vm_b" "$port_b" create_enrollment_request '{}'); req_c=$(post "$vm_c" "$port_c" create_enrollment_request '{}')
@@ -333,14 +865,74 @@ run_acl_fixture "$vm_a" "$port_a" mesh-primary
 run_acl_fixture "$vm_b" "$port_b" mesh-independent
 run_acl_fixture "$vm_c" "$port_c" mesh-independent
 
-# Mesh delivery uses real signed HTTPS transport. B observes A as closest (8ms), then chooses C
-# (40ms) after A is explicitly withdrawn. This is latency-aware load distribution/failover; it
-# is not a claim of blind round-robin traffic balancing.
+# Exercise browser app opening end to end: the redirect handoff still requires B local ACL, while
+# signed direct proxy tickets carry A authorization across both HTTP and WebSocket requests. Private Nginx
+# TLS origins cover Secure cookies, CSRF, HTTPS handoff POST and replay rejection.
+post "$vm_b" "$port_b" publish_endpoint_to_peer '{"node_id":"node-a","resource":"app:mesh-open","endpoint":"https://192.168.251.2:9443/","latency_millis":1}' >/dev/null
+enable_secure_browser_routing "$vm_a" "$port_a"
+enable_secure_browser_routing "$vm_b" "$port_b"
+start_node_proxy_upstream "$vm_b" "$port_b" node-b
+start_node_proxy_upstream "$vm_c" "$port_c" node-c
+set_cross_node_app_acl "$vm_b" "$port_b" deny
+run_cross_node_app_open "$vm_a" "$port_a" 403
+# The mesh source grant authorizes the signed ticket even while B's independent local ACL denies.
+# The HTTP response and WS echo both carry Node B's label, proving the transports reached the
+# same selected candidate while the destination ACL remains a deny.
+run_cross_node_app_proxy "$vm_a" "$port_a" 200
+run_cross_node_app_websocket "$vm_a" "$port_a" 101
+# A source denial must still block both transports on the same selected B endpoint.
+set_source_cross_node_app_acl "$vm_a" "$port_a" deny
+run_cross_node_app_proxy "$vm_a" "$port_a" 403
+run_cross_node_app_websocket "$vm_a" "$port_a" 403
+set_source_cross_node_app_acl "$vm_a" "$port_a" allow
+set_cross_node_app_acl "$vm_b" "$port_b" allow
+run_cross_node_app_open "$vm_a" "$port_a" 303 true
+run_cross_node_app_proxy "$vm_a" "$port_a" 200
+run_cross_node_app_websocket "$vm_a" "$port_a" 101
+
+# Balance distinct sessions across both eligible app providers, then prove affinity survives a
+# latency reorder and daemon restart. With one existing session on B, least-assigned selection
+# chooses C, then equal assignments use deterministic latency-aware tie breaking.
+post "$vm_c" "$port_c" publish_endpoint_to_peer '{"node_id":"node-a","resource":"app:mesh-open","endpoint":"https://192.168.251.6:9443/","latency_millis":2}' >/dev/null
+run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-2 node-c
+run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-3 node-b
+run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-4 node-c
+run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-5 node-b
+# Reorder the advertised latency while keeping both signed routes within the eligibility envelope.
+post "$vm_b" "$port_b" publish_endpoint_to_peer '{"node_id":"node-a","resource":"app:mesh-open","endpoint":"https://192.168.251.2:9443/","latency_millis":20}' >/dev/null
+post "$vm_c" "$port_c" publish_endpoint_to_peer '{"node_id":"node-a","resource":"app:mesh-open","endpoint":"https://192.168.251.6:9443/","latency_millis":1}' >/dev/null
+run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-3 node-b
+ssh_vm "$vm_a" "$port_a" 'systemctl restart homekhelperd; for attempt in {1..30}; do if curl -fsS --connect-timeout 1 --max-time 2 http://127.0.0.1:9080/api/v1/health >/dev/null; then exit 0; fi; sleep 1; done; exit 1'
+run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-3 node-b
+post "$vm_a" "$port_a" report_endpoint_failure '{"node_id":"node-b","resource":"app:mesh-open"}' | grep -q '"withdrawn":true'
+run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-3 node-c
+disable_secure_browser_routing "$vm_a" "$port_a"
+disable_secure_browser_routing "$vm_b" "$port_b"
+
+# Mesh delivery and transitive endpoint discovery use real signed HTTPS transport. C advertises
+# only to A; B must discover C's signed hint through A before it can select either route. B then
+# measures both providers, selects the closest one, and fails over after withdrawing that hint.
+# This is latency-aware route selection/failover, not blind round-robin traffic balancing.
+post "$vm_c" "$port_c" publish_endpoint_to_peer '{"node_id":"node-a","resource":"app:shared","endpoint":"https://192.168.251.6:9443/","latency_millis":40}' >/dev/null
 post "$vm_a" "$port_a" publish_endpoint_to_mesh '{"resource":"app:shared","endpoint":"https://192.168.251.1:9443/","latency_millis":8}' >/dev/null
-post "$vm_c" "$port_c" publish_endpoint_to_mesh '{"resource":"app:shared","endpoint":"https://192.168.251.6:9443/","latency_millis":40}' >/dev/null
-post "$vm_b" "$port_b" select_endpoint '{"resource":"app:shared"}' | grep -q '"node_id":"node-a"'
-post "$vm_b" "$port_b" report_endpoint_failure '{"node_id":"node-a","resource":"app:shared"}' | grep -q '"withdrawn":true'
-post "$vm_b" "$port_b" select_endpoint '{"resource":"app:shared"}' | grep -q '"node_id":"node-c"'
+discovery=$(post "$vm_b" "$port_b" discover_endpoints '{"resource":"app:shared"}')
+# `advertisements_imported` counts new rows, not every valid advertisement returned. A's
+# broadcast has already delivered its own row to B, and C's row is reachable both directly and
+# transitively through A, so exactly one new row is expected here.
+printf '%s' "$discovery" | python3 -c 'import json,sys; result=json.load(sys.stdin); assert result["complete"] and result["peers_queried"]==2 and result["advertisements_imported"]==1, result'
+advertisements=$(post "$vm_b" "$port_b" list_endpoint_advertisements '{"resource":"app:shared"}')
+printf '%s' "$advertisements" | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert {row["node_id"] for row in rows}=={"node-a","node-c"}, rows'
+measurements=$(post "$vm_b" "$port_b" measure_endpoint_latencies '{"resource":"app:shared"}')
+printf '%s' "$measurements" | python3 -c 'import json,sys; rows=json.load(sys.stdin)["observations"]; assert len(rows)==2 and all(row["reachable"] for row in rows), rows'
+selected=$(post "$vm_b" "$port_b" select_endpoint '{"resource":"app:shared"}')
+selected_node=$(printf '%s' "$selected" | python3 -c 'import json,sys; result=json.load(sys.stdin); assert result["latency_source"]=="measured", result; print(result["node_id"])')
+case "$selected_node" in
+  node-a) failed_over_to=node-c ;;
+  node-c) failed_over_to=node-a ;;
+  *) echo "unexpected measured endpoint: $selected_node" >&2; exit 1 ;;
+esac
+post "$vm_b" "$port_b" report_endpoint_failure "{\"node_id\":\"$selected_node\",\"resource\":\"app:shared\"}" | grep -q '"withdrawn":true'
+post "$vm_b" "$port_b" select_endpoint '{"resource":"app:shared"}' | grep -q "\"node_id\":\"$failed_over_to\""
 
 # Node A is the sole primary below. A signed snapshot reaches both secondaries; a secondary must
 # reject an outbound authoritative sync. This distinguishes primary-secondary from the mesh above.
@@ -353,11 +945,9 @@ post "$vm_c" "$port_c" configure '{"mode":"master_slave","local_node_id":"node-c
 run_acl_fixture "$vm_b" "$port_b" secondary-local-identity
 run_acl_fixture "$vm_c" "$port_c" secondary-local-identity
 run_acl_fixture "$vm_a" "$port_a" primary-policy
-post "$vm_a" "$port_a" sync_policy_to_peer '{"node_id":"node-b","sequence":1}' | grep -q '"authority_node_id":"node-a"'
-post "$vm_a" "$port_a" sync_policy_to_peer '{"node_id":"node-c","sequence":1}' | grep -q '"authority_node_id":"node-a"'
 if post "$vm_b" "$port_b" sync_policy_to_peer '{"node_id":"node-c","sequence":2}' >/dev/null 2>&1; then echo 'secondary unexpectedly became a policy authority' >&2; exit 1; fi
-run_acl_fixture "$vm_b" "$port_b" secondary-assert
-run_acl_fixture "$vm_c" "$port_c" secondary-assert
+wait_for_policy_replication "$vm_b" "$port_b"
+wait_for_policy_replication "$vm_c" "$port_c"
 
 # Store custom DNS and two separately-labelled proxy publications in desired state. The real
 # dnsmasq/nginx reachability checks remain private-LAN-only; "external_tls" here means an
@@ -446,4 +1036,4 @@ ssh_vm "$vm_a" "$port_a" 'test -f /var/lib/homekhelper-three-volumes/app-data/no
 ssh_vm "$vm_b" "$port_b" 'test "$(cat /var/lib/homekhelper-three-volumes/app-data/node-marker)" = nodes-three-b'
 ssh_vm "$vm_c" "$port_c" 'test "$(cat /var/lib/homekhelper-three-volumes/app-data/node-marker)" = nodes-three-c'
 
-printf '%s\n' 'Three-node isolated mesh/primary-secondary, latency failover, private DNS/proxy intent, and Btrfs-volume isolation gate passed.'
+printf '%s\n' 'Three-node isolated mesh/primary-secondary, HTTP+WebSocket ACLs, balanced sticky app sessions, latency failover, private DNS/proxy intent, and Btrfs-volume isolation gate passed.'

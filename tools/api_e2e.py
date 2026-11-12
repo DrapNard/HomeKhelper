@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Authentication and API smoke test against an isolated HomeKhelper daemon.
 
-The daemon runs in a temporary directory and this script does not invoke any share,
-mount, privileged-helper, or managed-file operation.
+The daemon runs in a temporary directory. File transfer coverage writes only beneath that
+temporary daemon's managed-files root; the script never invokes shares, mounts, the privileged
+helper, or any physical storage operation.
 """
 from __future__ import annotations
 
+import base64
 import http.cookiejar
 import json
 import os
@@ -45,6 +47,7 @@ def request(
     payload: dict | None = None,
     csrf: str | None = None,
     method: str | None = None,
+    extra_headers: dict[str, str] | None = None,
 ):
     headers = {}
     data = None
@@ -53,6 +56,8 @@ def request(
         data = json.dumps(payload).encode()
     if csrf:
         headers["X-CSRF-Token"] = csrf
+    if extra_headers:
+        headers.update(extra_headers)
     return opener.open(
         urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=headers, method=method),
         timeout=2,
@@ -81,17 +86,23 @@ def wait_for_health(process: subprocess.Popen[bytes], stderr) -> None:
 def isolated_daemon(state_dir: str, external_tls: bool = False):
     """Start the daemon and always require a clean SIGTERM shutdown."""
     with tempfile.TemporaryFile() as stderr:
+        child_env = dict(os.environ)
+        child_env.pop("HOMEKHELPER_EXTERNAL_FIREWALL", None)
+        child_env.update(
+            {
+                "HOMEKHELPER_LISTEN": f"127.0.0.1:{SERVER_PORT}",
+                "HOMEKHELPER_NODES_ENABLED": "true",
+                "RUST_BACKTRACE": "0",
+            }
+        )
+        if external_tls:
+            child_env["HOMEKHELPER_EXTERNAL_TLS"] = "true"
         process = subprocess.Popen(
             [str(BINARY)],
             cwd=state_dir,
             stdout=subprocess.DEVNULL,
             stderr=stderr,
-            env={
-                **os.environ,
-                "HOMEKHELPER_LISTEN": f"127.0.0.1:{SERVER_PORT}",
-                "RUST_BACKTRACE": "0",
-                **({"HOMEKHELPER_EXTERNAL_TLS": "true"} if external_tls else {}),
-            },
+            env=child_env,
         )
         try:
             yield process, stderr
@@ -129,6 +140,7 @@ def expect_authenticated_websocket(cookies: http.cookiejar.CookieJar) -> None:
         "Upgrade: websocket\r\n"
         "Sec-WebSocket-Version: 13\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        f"Origin: http://127.0.0.1:{SERVER_PORT}\r\n"
         f"Cookie: {cookie}\r\n"
         "\r\n"
     ).encode()
@@ -223,6 +235,14 @@ def main() -> int:
                     raise RuntimeError("web shell does not safely render plugin navigation titles")
                 if "openEmbeddedApp(app)" not in source:
                     raise RuntimeError("web shell is missing the safe embedded-app action")
+                if (
+                    "Interrupted backups" not in source
+                    or "list_staging" not in source
+                    or "recover_staging" not in source
+                    or "Publish version" not in source
+                    or "Discard partial" not in source
+                ):
+                    raise RuntimeError("web shell is missing interrupted-backup recovery actions")
             expect_status(lambda: request(opener, "/favicon.ico"), 204)
             with request(opener, "/favicon.svg") as response:
                 if response.headers.get_content_type() != "image/svg+xml" or b"<svg" not in response.read():
@@ -265,6 +285,63 @@ def main() -> int:
             csrf = login["csrf_token"]
             if "token" in login:
                 raise RuntimeError("browser login response exposed the HttpOnly session token")
+            with request(
+                opener,
+                "/api/v1/plugins/network.external-exposure/operations/plan",
+                {},
+                login["csrf_token"],
+            ) as response:
+                exposure_plan = json.load(response)
+            if (
+                not isinstance(exposure_plan.get("port_forwards"), list)
+                or not isinstance(exposure_plan.get("firewall_bindings"), list)
+                or not isinstance(exposure_plan.get("dns_targets"), list)
+                or exposure_plan.get("firewall_provider") != "firewall.unconfigured"
+            ):
+                raise RuntimeError("loopback external exposure plan is malformed or unexpectedly enabled")
+            try:
+                request(
+                    opener,
+                    "/api/v1/plugins/network.external-exposure/operations/apply_firewall",
+                    {},
+                    login["csrf_token"],
+                )
+            except urllib.error.HTTPError as error:
+                details = json.loads(error.read().decode("utf-8"))
+                if error.code != 403 or "elevation token required" not in details.get("error", ""):
+                    raise RuntimeError("protected firewall operation did not require elevation") from error
+            else:
+                raise RuntimeError("protected firewall operation ran without elevation")
+            try:
+                with request(
+                    opener,
+                    "/api/v1/auth/host-access-token/challenge",
+                    {"password": "e2e-password-is-long-enough"},
+                    login["csrf_token"],
+                ) as response:
+                    elevation = json.load(response)
+            except urllib.error.HTTPError as error:
+                raise RuntimeError(
+                    "password-only loopback step-up failed: "
+                    + error.read().decode("utf-8", errors="replace")
+                ) from error
+            elevation_token = elevation.get("token")
+            if not elevation_token or elevation.get("requires_passkey"):
+                raise RuntimeError("password-only loopback step-up did not issue a scoped token")
+            try:
+                request(
+                    opener,
+                    "/api/v1/plugins/network.external-exposure/operations/apply_firewall",
+                    {},
+                    login["csrf_token"],
+                    extra_headers={"X-HomeKhelper-Host-Access-Token": elevation_token},
+                )
+            except urllib.error.HTTPError as error:
+                details = json.loads(error.read().decode("utf-8"))
+                if error.code != 400 or "firewall provider is disabled" not in details.get("error", ""):
+                    raise RuntimeError("disabled loopback firewall provider did not fail closed") from error
+            else:
+                raise RuntimeError("disabled loopback firewall provider unexpectedly applied rules")
             for attribute in ["HttpOnly", "SameSite=Strict", "Path=/"]:
                 if attribute not in session_cookie:
                     raise RuntimeError(f"browser session cookie is missing {attribute}")
@@ -291,6 +368,53 @@ def main() -> int:
             if restored.get("csrf_token") != csrf or "token" in restored:
                 raise RuntimeError("browser session restore did not safely recover the CSRF token")
             expect_authenticated_websocket(cookies)
+            with request(
+                opener,
+                "/api/v1/plugins/files.core/operations/write_text",
+                {"path": "api-e2e/chunks.txt", "content": "managed-file-chunk"},
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response).get("written") != "api-e2e/chunks.txt":
+                    raise RuntimeError("temporary managed-file fixture was not written")
+            chunked_content = bytearray()
+            for offset in (0, 7, 14):
+                with request(
+                    opener,
+                    "/api/v1/plugins/files.core/operations/read_chunk",
+                    {"path": "api-e2e/chunks.txt", "offset": offset, "limit": 7},
+                    restored["csrf_token"],
+                ) as response:
+                    chunk = json.load(response)
+                chunked_content.extend(base64.b64decode(chunk["base64"], validate=True))
+                if chunk["size"] != 18 or chunk["next_offset"] != min(offset + 7, 18):
+                    raise RuntimeError("managed-file chunk response has invalid boundaries")
+            if chunked_content != b"managed-file-chunk":
+                raise RuntimeError("authorized managed-file chunks did not reconstruct the source")
+            with request(
+                opener,
+                "/api/v1/plugins/nodes.core/operations/configure",
+                {"mode": "mesh", "local_node_id": "api-e2e-node", "master_node_id": None},
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response).get("local_node_id") != "api-e2e-node":
+                    raise RuntimeError("node configuration operation did not persist the local identity")
+            with request(
+                opener,
+                "/api/v1/plugins/nodes.core/operations/list_endpoint_advertisements",
+                {"resource": "app:api-e2e"},
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response) != []:
+                    raise RuntimeError("new isolated node unexpectedly has endpoint advertisements")
+            with request(
+                opener,
+                "/api/v1/plugins/nodes.core/operations/discover_endpoints",
+                {"resource": "app:api-e2e"},
+                restored["csrf_token"],
+            ) as response:
+                discovery = json.load(response)
+            if discovery.get("complete") is not False or discovery.get("peers_queried") != 0:
+                raise RuntimeError("unconfigured node discovery did not fail cleanly without peer contact")
             with request(opener, "/api/v1/ui/preferences", csrf=restored["csrf_token"]) as response:
                 preferences = json.load(response)
             if preferences.get("theme") != "light":
@@ -357,6 +481,92 @@ def main() -> int:
                 contributions = json.load(response)
                 if any(plugin_id == "vpn.tailnet" for plugin_id, _ in contributions):
                     raise RuntimeError("disabled Tailnet policy bridge appeared in the web UI")
+                archive_actions = [
+                    item
+                    for plugin_id, item in contributions
+                    if plugin_id == "archive.core" and item.get("type") == "file_action"
+                ]
+                if not any(
+                    item.get("id") == "zip.create"
+                    and item.get("download_result_field") == "created"
+                    and item.get("directories") is True
+                    for item in archive_actions
+                ):
+                    raise RuntimeError(
+                        "managed file explorer is missing its declared folder ZIP download action"
+                    )
+            backup_source = Path(state_dir) / "files" / "api-e2e-backup-source"
+            backup_source.mkdir(parents=True)
+            (backup_source / "recovery.txt").write_text("verified backup recovery", encoding="utf-8")
+            backup_job = {
+                "id": "api-recovery",
+                "name": "API recovery test",
+                "source": "files/api-e2e-backup-source",
+                "destination": "api-e2e-recovery",
+                "enabled": True,
+                "keep_versions": None,
+            }
+            with request(
+                opener,
+                "/api/v1/plugins/backup.core/operations/upsert",
+                backup_job,
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response)["id"] != backup_job["id"]:
+                    raise RuntimeError("backup recovery fixture job was not persisted")
+            with request(
+                opener,
+                "/api/v1/plugins/backup.core/operations/run",
+                {"id": backup_job["id"]},
+                restored["csrf_token"],
+            ) as response:
+                backup_result = json.load(response)
+            backup_version = backup_result["version"]
+            backup_destination = Path(state_dir) / "data" / "backups" / "api-e2e-recovery"
+            completed_backup = backup_destination / backup_version
+            interrupted_backup = backup_destination / f".{backup_version}.staging"
+            completed_backup.rename(interrupted_backup)
+            with request(
+                opener,
+                "/api/v1/plugins/backup.core/operations/list_staging",
+                {"id": backup_job["id"]},
+                restored["csrf_token"],
+            ) as response:
+                staged_versions = json.load(response)
+            if staged_versions != [{"version": backup_version, "verified": True}]:
+                raise RuntimeError("backup API did not identify and verify the interrupted version")
+            bad_confirmation = {
+                "id": backup_job["id"],
+                "version": backup_version,
+                "action": "publish",
+                "confirmation": "RECOVER BACKUP api-recovery VERSION incorrect ACTION PUBLISH",
+            }
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/plugins/backup.core/operations/recover_staging",
+                    bad_confirmation,
+                    restored["csrf_token"],
+                ),
+                400,
+            )
+            if not interrupted_backup.is_dir() or completed_backup.exists():
+                raise RuntimeError("rejected backup recovery modified the staged or final version")
+            with request(
+                opener,
+                "/api/v1/plugins/backup.core/operations/recover_staging",
+                {
+                    "id": backup_job["id"],
+                    "version": backup_version,
+                    "action": "publish",
+                    "confirmation": f"RECOVER BACKUP api-recovery VERSION {backup_version} ACTION PUBLISH",
+                },
+                restored["csrf_token"],
+            ) as response:
+                if json.load(response) != {"version": backup_version, "action": "publish"}:
+                    raise RuntimeError("backup API did not publish the verified interrupted version")
+            if not (completed_backup / "recovery.txt").is_file() or interrupted_backup.exists():
+                raise RuntimeError("backup API recovery did not atomically publish its staged payload")
             browser_cookie = next(
                 (item.value for item in cookies if item.name == "homekhelper_session"),
                 None,
@@ -688,6 +898,62 @@ def main() -> int:
             expect_status(lambda: request(opener, "/api/v1/policy/rules", allow_rule, csrf), 200)
             invalid_rule = {**allow_rule, "id": "invalid-rule", "resource": "plugin:*:apps*"}
             expect_status(lambda: request(opener, "/api/v1/policy/rules", invalid_rule, csrf), 400)
+            editable_rule = {
+                "id": "e2e-editable-acl-rule",
+                "priority": 100,
+                "subject": {"user": "limiteduser"},
+                "resource": "app:limited-app",
+                "action": "app.view",
+                "effect": "allow",
+            }
+            expect_status(lambda: request(opener, "/api/v1/policy/rules", editable_rule, csrf), 200)
+            edited_rule = {**editable_rule, "priority": 25, "effect": "deny"}
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/policy/rules/e2e-editable-acl-rule",
+                    edited_rule,
+                    csrf,
+                    method="PUT",
+                ),
+                200,
+            )
+            with request(opener, "/api/v1/policy/rules", csrf=csrf) as response:
+                current_rule = next(
+                    rule for rule in json.load(response) if rule["id"] == "e2e-editable-acl-rule"
+                )
+            if current_rule != edited_rule:
+                raise RuntimeError("ACL replacement did not persist the edited rule")
+            mismatched_rule = {**edited_rule, "id": "another-rule"}
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/policy/rules/e2e-editable-acl-rule",
+                    mismatched_rule,
+                    csrf,
+                    method="PUT",
+                ),
+                400,
+            )
+            expect_status(
+                lambda: request(
+                    limited_opener,
+                    "/api/v1/policy/rules/e2e-editable-acl-rule",
+                    edited_rule,
+                    limited_csrf,
+                    method="PUT",
+                ),
+                403,
+            )
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/policy/rules/e2e-editable-acl-rule",
+                    csrf=csrf,
+                    method="DELETE",
+                ),
+                200,
+            )
             expect_status(
                 lambda: request(
                     limited_opener,
@@ -916,7 +1182,8 @@ def main() -> int:
                     raise RuntimeError("external TLS deployment did not send HSTS")
     print(
         "API E2E passed: auth, browser CSRF and WebSocket restore, bearer/browser isolation, "
-        "operations, safe NFS rejection, ACL deny precedence, preferences, first-run bootstrap, "
+        "ACL-checked file chunks, operations, safe NFS rejection, ACL deny precedence, preferences, "
+        "verified backup interruption recovery, first-run bootstrap, "
         "logout, user safety, throttle, audit log, and external-TLS HSTS"
     )
     return 0

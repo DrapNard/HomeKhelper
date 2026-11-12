@@ -1,10 +1,24 @@
+mod application_proxy;
+mod external_exposure;
+mod openvscode;
+mod openvscode_gateway;
+mod plugin_builder;
+
 use anyhow::{Context, Result};
+use application_proxy::NodeApplicationProxy;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use external_exposure::CoreExternalExposureIntegration;
 use homekhelper_api::{
     ApiState, ExternalPluginController, ExternalPluginStatus, GenerationArtifactFile,
     GenerationJobController, GenerationJobStatus, OidcApiConfiguration,
-    OidcProviderApiConfiguration, PasskeyApiConfiguration, router,
+    OidcProviderApiConfiguration, OpenVsCodeApiController, OpenVsCodeApiSession,
+    OpenVsCodeCommitError as ApiOpenVsCodeCommitError,
+    OpenVsCodeCommitOutcome as ApiOpenVsCodeCommitOutcome, PasskeyApiConfiguration,
+    PluginBuilderTrustKeyStatus, router,
 };
+use homekhelper_backup_source::AppVolumeSnapshotManager;
+#[cfg(target_os = "linux")]
+use homekhelper_backup_source::unix_helper::UnixSocketAppVolumeSnapshotManager;
 use homekhelper_config::Config;
 use homekhelper_core::Core;
 #[cfg(target_os = "macos")]
@@ -13,11 +27,15 @@ use homekhelper_module_apps::AppsPlugin;
 use homekhelper_module_archive::ArchivePlugin;
 use homekhelper_module_audit::AuditPlugin;
 use homekhelper_module_backup::BackupPlugin;
+#[cfg(target_os = "linux")]
+use homekhelper_module_backup_removable::BackupRemovablePlugin;
+use homekhelper_module_backup_s3::BackupS3Plugin;
 use homekhelper_module_backup_sftp::{BackupSftpPlugin, OpenSshSftpAdapter};
 #[cfg(target_os = "linux")]
 use homekhelper_module_backup_smb::BackupSmbPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_devices::DevicesPlugin;
+use homekhelper_module_dns_cloudflare::{CloudflareConfig, CloudflareDnsPlugin};
 use homekhelper_module_dns_core::DnsCorePlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_dns_dnsmasq::{DnsmasqPlugin, UnixSocketDnsmasqApplier, dnsmasq_available};
@@ -25,6 +43,11 @@ use homekhelper_module_dns_filter::DnsFilterPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_dns_unbound::{UnboundPlugin, UnixSocketUnboundApplier, unbound_available};
 use homekhelper_module_docker::DockerPlugin;
+use homekhelper_module_docker_hub::DockerHubStorePlugin;
+use homekhelper_module_external_exposure::{
+    ExternalExposurePlugin, FirewallProvider, NatProvider, ReadOnlyFirewallProvider,
+    ReadOnlyNatProvider, UnixSocketFirewallProvider,
+};
 use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_files_host::{HostFilesPlugin, UnixSocketHostFilesystemApplier};
 #[cfg(target_os = "linux")]
@@ -36,11 +59,14 @@ use homekhelper_module_macos_virtualization::MacosVirtualizationPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_monitoring::MonitoringPlugin;
 #[cfg(target_os = "linux")]
+use homekhelper_module_nat_pcp::{PcpConfig, PcpNatProvider};
+#[cfg(target_os = "linux")]
 use homekhelper_module_network::NetworkPlugin;
 use homekhelper_module_nodes::{HttpsNodeTransport, NodesPlugin};
 use homekhelper_module_nodes_mesh::NodesMeshPlugin;
 use homekhelper_module_nodes_primary_secondary::NodesPrimarySecondaryPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
+use homekhelper_module_office_preview::OfficePreviewPlugin;
 use homekhelper_module_openvpn::{OpenVpnPlugin, UnixSocketOpenVpnApplier};
 use homekhelper_module_podman::PodmanPlugin;
 #[cfg(target_os = "linux")]
@@ -62,6 +88,10 @@ use homekhelper_module_storage::StoragePlugin;
 use homekhelper_module_storage_apfs::ApfsPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_storage_format::{StorageFormatPlugin, UnixSocketStorageFormatter};
+#[cfg(target_os = "linux")]
+use homekhelper_module_storage_luks::{StorageLuksPlugin, UnixSocketLuksManager};
+#[cfg(target_os = "linux")]
+use homekhelper_module_storage_mount::{StorageMountPlugin, UnixSocketStorageMountManager};
 use homekhelper_module_sync::SyncPlugin;
 use homekhelper_module_system::{SystemPlugin, UnixSocketPowerController};
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
@@ -77,22 +107,27 @@ use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_oidc_provider::OidcProviderService;
 use homekhelper_plugin_api::{Plugin, validate_plugin_package_version};
 use homekhelper_plugin_runtime::{NativePluginLoader, TrustedDigestVerifier};
-use homekhelper_privileged::{PrivilegedRequest, PrivilegedResponse};
+use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
 use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
 use homekhelper_wasm_runtime::{
-    WasmCapabilities, WasmCapability, WasmLimits, WasmPlugin, WasmRuntime,
+    WasmCapabilities, WasmCapability, WasmLimits, WasmPlugin, WasmPluginOptions, WasmRuntime,
 };
 use homekhelper_webauthn::PasskeyService;
+use openvscode::{
+    ManagedOpenVsCodeWorkspaceStore, OpenVsCodeCommitError, OpenVsCodeSessions,
+    UnixSocketOpenVsCodeProvider,
+};
+use openvscode_gateway::{OpenVsCodeGateway, OpenVsCodeGatewaySessions};
+use plugin_builder::PluginBuilderClient;
 use sha2::Digest;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
+    io::Write,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{error, info};
@@ -108,6 +143,58 @@ fn managed_files_root(state_path: &Path) -> PathBuf {
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.join("files"))
         .unwrap_or_else(|| PathBuf::from("files"))
+}
+
+struct OpenVsCodeApiAdapter {
+    sessions: Arc<OpenVsCodeSessions>,
+}
+
+#[async_trait::async_trait]
+impl OpenVsCodeApiController for OpenVsCodeApiAdapter {
+    async fn start(
+        &self,
+        subject: &str,
+        selected_file: &str,
+        authorizer: Arc<dyn homekhelper_plugin_api::InvocationAuthorizer>,
+        context: homekhelper_plugin_api::TrustedPolicyContext,
+    ) -> Result<OpenVsCodeApiSession> {
+        let session = self
+            .sessions
+            .start(subject, selected_file, authorizer.as_ref(), &context)
+            .await?;
+        Ok(OpenVsCodeApiSession {
+            id: session.id.to_string(),
+            launch_url: format!("{}/?__hk_ticket={}", session.origin, session.launch_token),
+            origin: session.origin,
+            launch_token: session.launch_token,
+            expires_in_seconds: session.expires_in_seconds,
+        })
+    }
+
+    async fn stop(&self, id: &str, subject: &str) -> Result<bool> {
+        let id = uuid::Uuid::parse_str(id).context("invalid OpenVSCode session id")?;
+        self.sessions.stop(id, subject).await
+    }
+
+    async fn commit(
+        &self,
+        id: &str,
+        subject: &str,
+        authorizer: Arc<dyn homekhelper_plugin_api::InvocationAuthorizer>,
+        context: homekhelper_plugin_api::TrustedPolicyContext,
+    ) -> std::result::Result<ApiOpenVsCodeCommitOutcome, ApiOpenVsCodeCommitError> {
+        let id = uuid::Uuid::parse_str(id).map_err(|_| ApiOpenVsCodeCommitError::Denied)?;
+        match self
+            .sessions
+            .commit(id, subject, authorizer.as_ref(), &context)
+            .await
+        {
+            Ok(true) => Ok(ApiOpenVsCodeCommitOutcome::Saved),
+            Ok(false) => Ok(ApiOpenVsCodeCommitOutcome::Conflict),
+            Err(OpenVsCodeCommitError::Denied) => Err(ApiOpenVsCodeCommitError::Denied),
+            Err(OpenVsCodeCommitError::Failed(_)) => Err(ApiOpenVsCodeCommitError::Failed),
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -127,6 +214,11 @@ struct GenerationManifest {
     #[serde(flatten)]
     unsigned: UnsignedGenerationManifest,
     signature: String,
+}
+
+#[derive(serde::Deserialize)]
+struct GenerationIdentity {
+    id: uuid::Uuid,
 }
 
 struct VerifiedGeneration {
@@ -156,12 +248,19 @@ struct ExternalPluginManifest {
     payload: PathBuf,
     #[serde(default)]
     export: Option<String>,
+    /// Optional flat WASM operation ABI version. Omitted values preserve the legacy v1 contract.
+    #[serde(default)]
+    invocation_abi_version: Option<u32>,
+    #[serde(default)]
+    input_schema: Option<serde_json::Value>,
     #[serde(default)]
     capabilities: Vec<String>,
     #[serde(default)]
     fuel: Option<u64>,
     #[serde(default)]
     max_memory_bytes: Option<usize>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, String>,
 }
 
 const fn default_external_plugin_api_version() -> u32 {
@@ -274,8 +373,8 @@ fn wasm_capabilities(names: &[String]) -> Result<WasmCapabilities> {
     Ok(WasmCapabilities::new(grants))
 }
 
-fn generation_plugin_manifest_paths(generation: &VerifiedGeneration) -> Vec<String> {
-    generation
+fn generation_plugin_manifest_paths(generation: &VerifiedGeneration) -> Result<Vec<String>> {
+    let paths = generation
         .manifest
         .unsigned
         .payload_sha256
@@ -288,7 +387,140 @@ fn generation_plugin_manifest_paths(generation: &VerifiedGeneration) -> Vec<Stri
                     .is_some_and(|extension| extension == "json")
         })
         .cloned()
-        .collect()
+        .collect::<Vec<_>>();
+    let mut manifests = BTreeMap::<String, (String, ExternalPluginManifest)>::new();
+    for path in paths {
+        let manifest: ExternalPluginManifest =
+            serde_json::from_slice(&fs::read(generation.directory.join(&path))?)?;
+        validate_generation_plugin_manifest(generation, &manifest)?;
+        let id = manifest.id.clone();
+        if manifests.insert(id.clone(), (path, manifest)).is_some() {
+            anyhow::bail!("generation declares duplicate external plugin {id}")
+        }
+    }
+    let mut marks = BTreeMap::<String, u8>::new();
+    let mut order = Vec::with_capacity(manifests.len());
+
+    fn visit(
+        id: &str,
+        manifests: &BTreeMap<String, (String, ExternalPluginManifest)>,
+        marks: &mut BTreeMap<String, u8>,
+        order: &mut Vec<String>,
+    ) -> Result<()> {
+        match marks.get(id).copied().unwrap_or_default() {
+            2 => return Ok(()),
+            1 => anyhow::bail!("external plugin dependency cycle includes {id}"),
+            _ => {}
+        }
+        marks.insert(id.to_owned(), 1);
+        let manifest = &manifests[id].1;
+        for (dependency, requirement) in &manifest.dependencies {
+            let dependency_manifest = &manifests
+                .get(dependency)
+                .with_context(|| format!("plugin {id} requires missing plugin {dependency}"))?
+                .1;
+            let requirement = semver::VersionReq::parse(requirement)
+                .with_context(|| format!("invalid version requirement for {dependency}"))?;
+            let version = semver::Version::parse(&dependency_manifest.version)
+                .context("dependency plugin version is invalid")?;
+            if !requirement.matches(&version) {
+                anyhow::bail!(
+                    "plugin {id} requires {dependency} {requirement}, but generation provides {version}"
+                )
+            }
+            visit(dependency, manifests, marks, order)?;
+        }
+        marks.insert(id.to_owned(), 2);
+        order.push(id.to_owned());
+        Ok(())
+    }
+
+    for id in manifests.keys() {
+        visit(id, &manifests, &mut marks, &mut order)?;
+    }
+    Ok(order
+        .into_iter()
+        .map(|id| manifests[&id].0.clone())
+        .collect())
+}
+
+/// Verify that a signed plugin-removal artifact is precisely the active immutable generation
+/// with only the requested plugin manifest and payload removed.
+fn validate_plugin_removal_generation(
+    base: &VerifiedGeneration,
+    plugin_id: &str,
+    expected_generation_id: uuid::Uuid,
+    staged_directory: &Path,
+) -> Result<()> {
+    let mut removed_paths = BTreeSet::new();
+    for manifest_path in generation_plugin_manifest_paths(base)? {
+        let manifest: ExternalPluginManifest =
+            serde_json::from_slice(&fs::read(base.directory.join(&manifest_path))?)?;
+        if manifest.id == plugin_id {
+            removed_paths.insert(manifest_path);
+            removed_paths.insert(manifest.payload.to_string_lossy().into_owned());
+        }
+    }
+    if removed_paths.len() != 2 {
+        anyhow::bail!("plugin removal target is not present exactly once in the base generation")
+    }
+
+    let manifest_path = staged_directory.join("generation.json");
+    let metadata = fs::symlink_metadata(&manifest_path).context("inspect removal generation")?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 1024 * 1024 {
+        anyhow::bail!("removal generation manifest is not a bounded regular file")
+    }
+    let candidate: GenerationManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let base_unsigned = &base.manifest.unsigned;
+    if candidate.unsigned.id != expected_generation_id
+        || candidate.unsigned.id == base_unsigned.id
+        || candidate.unsigned.format_version != base_unsigned.format_version
+        || candidate.unsigned.homekhelper_version != base_unsigned.homekhelper_version
+        || candidate.unsigned.target_os != base_unsigned.target_os
+        || candidate.unsigned.target_arch != base_unsigned.target_arch
+        || candidate.unsigned.source_digest != base_unsigned.source_digest
+        || candidate.unsigned.signing_public_key != base_unsigned.signing_public_key
+    {
+        anyhow::bail!("plugin removal generation does not match the active generation identity")
+    }
+    let trusted_bytes = decode_hex(&base_unsigned.signing_public_key)?;
+    let trusted: [u8; 32] = trusted_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("active generation signing key has an invalid length"))?;
+    let key = VerifyingKey::from_bytes(&trusted)?;
+    let signature = Signature::from_slice(&decode_hex(&candidate.signature)?)?;
+    key.verify(&serde_json::to_vec(&candidate.unsigned)?, &signature)
+        .context("verify plugin removal generation signature")?;
+
+    let mut expected_payloads = base_unsigned.payload_sha256.clone();
+    for path in removed_paths {
+        if expected_payloads.remove(&path).is_none() {
+            anyhow::bail!("plugin removal target has an unsigned payload path")
+        }
+    }
+    if candidate.unsigned.payload_sha256 != expected_payloads {
+        anyhow::bail!("plugin removal changed unrelated generation payloads")
+    }
+    for (relative, expected) in &candidate.unsigned.payload_sha256 {
+        let relative_path = Path::new(relative);
+        if relative_path.is_absolute()
+            || relative_path
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            anyhow::bail!("plugin removal generation contains an unsafe payload path")
+        }
+        let path = staged_directory.join(relative_path);
+        let metadata = fs::symlink_metadata(&path).context("inspect removal payload")?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            anyhow::bail!("plugin removal payload is not a regular file")
+        }
+        let actual = format!("{:x}", sha2::Sha256::digest(fs::read(path)?));
+        if actual != *expected {
+            anyhow::bail!("plugin removal changed an unrelated generation payload")
+        }
+    }
+    Ok(())
 }
 
 fn external_plugin_is_enabled(core: &Core, id: &str) -> Result<bool> {
@@ -340,6 +572,8 @@ fn validate_generation_plugin_manifest(
     match manifest.kind {
         ExternalPluginKind::Native => {
             if manifest.export.is_some()
+                || manifest.invocation_abi_version.is_some()
+                || manifest.input_schema.is_some()
                 || !manifest.capabilities.is_empty()
                 || manifest.fuel.is_some()
                 || manifest.max_memory_bytes.is_some()
@@ -351,6 +585,18 @@ fn validate_generation_plugin_manifest(
             let export = manifest.export.as_deref().unwrap_or_default();
             if export.is_empty() || export.len() > 128 {
                 anyhow::bail!("WASM plugin has no valid export")
+            }
+            if manifest
+                .invocation_abi_version
+                .is_some_and(|version| !matches!(version, 1 | 2))
+            {
+                anyhow::bail!("WASM invocation ABI version is unsupported")
+            }
+            if let Some(schema) = &manifest.input_schema {
+                if manifest.invocation_abi_version != Some(2) {
+                    anyhow::bail!("WASM input schema requires invocation ABI v2")
+                }
+                homekhelper_plugin_api::validate_operation_input_schema(schema)?;
             }
             let mut limits = WasmLimits::default();
             if let Some(fuel) = manifest.fuel {
@@ -410,15 +656,31 @@ async fn register_generation_plugin(
             if let Some(memory) = manifest.max_memory_bytes {
                 limits.max_memory_bytes = memory;
             }
-            let plugin = WasmPlugin::new(
-                manifest.id,
-                manifest.name,
-                manifest.version,
-                fs::read(payload)?,
-                export,
-                wasm_capabilities(&manifest.capabilities)?,
+            let module = fs::read(payload)?;
+            let options = WasmPluginOptions {
+                capabilities: wasm_capabilities(&manifest.capabilities)?,
+                invocation_abi_version: manifest.invocation_abi_version.unwrap_or(1),
                 limits,
-            )?;
+            };
+            let plugin = match manifest.input_schema {
+                Some(schema) => WasmPlugin::new_with_input_schema(
+                    manifest.id,
+                    manifest.name,
+                    manifest.version,
+                    module,
+                    export,
+                    options,
+                    schema,
+                )?,
+                None => WasmPlugin::new_with_options(
+                    manifest.id,
+                    manifest.name,
+                    manifest.version,
+                    module,
+                    export,
+                    options,
+                )?,
+            };
             core.plugins.register(Arc::new(plugin)).await?;
         }
     }
@@ -429,12 +691,28 @@ async fn register_generation_plugins(
     core: &Arc<Core>,
     generation: &VerifiedGeneration,
 ) -> Result<()> {
-    for manifest_path in generation_plugin_manifest_paths(generation) {
+    let mut loaded = std::collections::BTreeSet::new();
+    for manifest_path in generation_plugin_manifest_paths(generation)? {
         let manifest: ExternalPluginManifest =
             serde_json::from_slice(&fs::read(generation.directory.join(&manifest_path))?)?;
         validate_generation_plugin_manifest(generation, &manifest)?;
         if external_plugin_is_enabled(core, &manifest.id)? {
+            let unavailable = manifest
+                .dependencies
+                .keys()
+                .filter(|dependency| !loaded.contains(*dependency))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !unavailable.is_empty() {
+                tracing::warn!(
+                    plugin = %manifest.id,
+                    dependencies = ?unavailable,
+                    "enabled external plugin was not loaded because a dependency is disabled"
+                );
+                continue;
+            }
             register_generation_plugin(core, generation, &manifest_path).await?;
+            loaded.insert(manifest.id);
         }
     }
     Ok(())
@@ -451,12 +729,13 @@ struct ExternalPluginCatalogEntry {
     name: String,
     version: String,
     kind: String,
+    dependencies: BTreeMap<String, String>,
 }
 
 impl GenerationPluginController {
     fn new(core: Arc<Core>, generation: Arc<VerifiedGeneration>) -> Result<Self> {
         let mut manifests = BTreeMap::new();
-        for path in generation_plugin_manifest_paths(&generation) {
+        for path in generation_plugin_manifest_paths(&generation)? {
             let manifest: ExternalPluginManifest =
                 serde_json::from_slice(&fs::read(generation.directory.join(&path))?)?;
             validate_generation_plugin_manifest(&generation, &manifest)?;
@@ -472,6 +751,7 @@ impl GenerationPluginController {
                         name: manifest.name,
                         version: manifest.version,
                         kind: kind.into(),
+                        dependencies: manifest.dependencies,
                     },
                 )
                 .is_some()
@@ -488,6 +768,37 @@ impl GenerationPluginController {
             manifests,
         })
     }
+
+    async fn load_enabled_dependents(&self) {
+        let paths = match generation_plugin_manifest_paths(&self.generation) {
+            Ok(paths) => paths,
+            Err(error) => {
+                tracing::warn!(error = %error, "could not inspect plugin dependencies after enablement");
+                return;
+            }
+        };
+        for path in paths {
+            let result = async {
+                let manifest: ExternalPluginManifest =
+                    serde_json::from_slice(&fs::read(self.generation.directory.join(&path))?)?;
+                if self.core.plugins.get(&manifest.id).is_some()
+                    || !external_plugin_is_enabled(&self.core, &manifest.id)?
+                    || manifest
+                        .dependencies
+                        .keys()
+                        .any(|dependency| self.core.plugins.get(dependency).is_none())
+                {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                register_generation_plugin(&self.core, &self.generation, &path).await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(plugin_manifest = %path, error = %error, "could not load an enabled dependent plugin");
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -496,13 +807,31 @@ impl ExternalPluginController for GenerationPluginController {
         self.manifests
             .iter()
             .map(|(id, entry)| {
+                let enabled = external_plugin_is_enabled(&self.core, id)?;
+                let loaded = self.core.plugins.get(id).is_some();
+                let mut enabled_dependents = Vec::new();
+                for (dependent_id, dependent) in &self.manifests {
+                    if dependent.dependencies.contains_key(id)
+                        && external_plugin_is_enabled(&self.core, dependent_id)?
+                    {
+                        enabled_dependents.push(dependent_id.clone());
+                    }
+                }
+                let mut dependencies_ready = true;
+                for dependency in entry.dependencies.keys() {
+                    dependencies_ready &= external_plugin_is_enabled(&self.core, dependency)?
+                        && self.core.plugins.get(dependency).is_some();
+                }
                 Ok(ExternalPluginStatus {
                     id: id.clone(),
                     name: entry.name.clone(),
                     version: entry.version.clone(),
                     kind: entry.kind.clone(),
-                    enabled: external_plugin_is_enabled(&self.core, id)?,
-                    loaded: self.core.plugins.get(id).is_some(),
+                    enabled,
+                    loaded,
+                    dependencies: entry.dependencies.keys().cloned().collect(),
+                    enabled_dependents,
+                    dependencies_ready,
                 })
             })
             .collect()
@@ -513,25 +842,86 @@ impl ExternalPluginController for GenerationPluginController {
     }
 
     async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
-        let manifest_path = self
+        let entry = self
             .manifests
             .get(id)
-            .map(|entry| entry.manifest_path.as_str())
             .context("not an external generation plugin")?;
+        let manifest_path = entry.manifest_path.as_str();
         if enabled {
-            if self.core.plugins.get(id).is_none() {
+            for dependency in entry.dependencies.keys() {
+                if !external_plugin_is_enabled(&self.core, dependency)? {
+                    anyhow::bail!("enable required plugin {dependency} before enabling {id}")
+                }
+                if self.core.plugins.get(dependency).is_none() {
+                    anyhow::bail!(
+                        "required plugin {dependency} is marked enabled but is not loaded"
+                    )
+                }
+            }
+        } else {
+            for (dependent_id, dependent) in &self.manifests {
+                if dependent.dependencies.contains_key(id)
+                    && external_plugin_is_enabled(&self.core, dependent_id)?
+                {
+                    anyhow::bail!(
+                        "cannot disable {id} while enabled plugin {dependent_id} depends on it"
+                    )
+                }
+            }
+        }
+        if enabled {
+            let was_loaded = self.core.plugins.get(id).is_some();
+            if !was_loaded {
                 register_generation_plugin(&self.core, &self.generation, manifest_path).await?;
             }
-            self.core
+            if let Err(error) = self
+                .core
                 .state
-                .put(EXTERNAL_PLUGIN_STATE_NAMESPACE, id, "enabled")?;
+                .put(EXTERNAL_PLUGIN_STATE_NAMESPACE, id, "enabled")
+            {
+                if !was_loaded && let Err(rollback_error) = self.core.plugins.unregister(id).await {
+                    anyhow::bail!(
+                        "could not persist plugin enable state ({error}); also failed to unload the plugin: {rollback_error}"
+                    )
+                }
+                return Err(error).context("could not persist plugin enable state");
+            }
+            self.load_enabled_dependents().await;
         } else {
-            if self.core.plugins.get(id).is_some() {
+            let was_loaded = self.core.plugins.get(id).is_some();
+            if was_loaded {
                 self.core.plugins.unregister(id).await?;
             }
-            self.core
+            if let Err(error) = self
+                .core
                 .state
-                .put(EXTERNAL_PLUGIN_STATE_NAMESPACE, id, "disabled")?;
+                .put(EXTERNAL_PLUGIN_STATE_NAMESPACE, id, "disabled")
+            {
+                if was_loaded
+                    && let Err(rollback_error) =
+                        register_generation_plugin(&self.core, &self.generation, manifest_path)
+                            .await
+                {
+                    anyhow::bail!(
+                        "could not persist plugin disable state ({error}); also failed to reload the plugin: {rollback_error}"
+                    )
+                }
+                return Err(error).context("could not persist plugin disable state");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_removal(&self, id: &str) -> Result<()> {
+        if !self.manifests.contains_key(id) {
+            anyhow::bail!("plugin is not present in the active generation")
+        }
+        if let Some((dependent_id, _)) = self
+            .manifests
+            .iter()
+            .find(|(_, dependent)| dependent.dependencies.contains_key(id))
+        {
+            anyhow::bail!("plugin {id} is required by installed plugin {dependent_id}")
         }
         Ok(())
     }
@@ -540,15 +930,60 @@ impl ExternalPluginController for GenerationPluginController {
 const GENERATION_JOB_FORMAT_VERSION: u32 = 1;
 const MAX_GENERATION_JOB_FILES: usize = 4096;
 
+#[cfg(target_os = "macos")]
+fn default_build_results_directory() -> PathBuf {
+    PathBuf::from("/Library/Application Support/HomeKhelper/build-results")
+}
+#[cfg(not(target_os = "macos"))]
+fn default_build_results_directory() -> PathBuf {
+    PathBuf::from("/var/lib/homekhelper-build-results")
+}
+
+#[cfg(unix)]
+fn result_file_is_trusted(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (cfg!(test) || metadata.uid() == 0)
+        && metadata.mode() & 0o022 == 0
+        && metadata.mode() & 0o004 != 0
+}
+
+#[cfg(not(unix))]
+fn result_file_is_trusted(_: &fs::Metadata) -> bool {
+    false
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct GenerationJobFile {
     format_version: u32,
     activate: bool,
+    #[serde(default)]
+    plugin_operation: Option<String>,
+    #[serde(default)]
+    plugin_id: Option<String>,
+    #[serde(default)]
+    version_requirement: Option<String>,
+    /// Exact generation bound into the trusted builder request for replay-safe retries.
+    #[serde(default)]
+    builder_base_generation_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    builder_base_generation_pinned: bool,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    generation_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct GenerationJobResultFile {
-    generation_id: uuid::Uuid,
+    job_id: uuid::Uuid,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    generation_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 /// Daemon-side intake for signed-generation jobs. It stores only regular files below the daemon
@@ -558,23 +993,97 @@ struct UnixSocketGenerationJobController {
     inbox: PathBuf,
     results: PathBuf,
     socket: PathBuf,
+    plugin_builder: Option<PluginBuilderClient>,
+    base_generation_id: Option<uuid::Uuid>,
+    base_generation: Option<Arc<VerifiedGeneration>>,
+    generation_mutation_lock: tokio::sync::Mutex<()>,
+    install_locks: tokio::sync::Mutex<HashMap<uuid::Uuid, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl UnixSocketGenerationJobController {
     fn new(state_path: &Path, socket: impl Into<PathBuf>) -> Self {
         let state_root = state_path.parent().unwrap_or_else(|| Path::new("."));
+        let results = if cfg!(test) {
+            state_root.join("build-results-fixture")
+        } else {
+            std::env::var_os("HOMEKHELPER_BUILD_RESULTS")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_build_results_directory)
+        };
+        #[cfg(test)]
+        let _ = fs::create_dir_all(&results);
         Self {
             inbox: state_root.join("build-inbox"),
-            // Completion receipts are non-authoritative status data. The privileged worker
-            // writes them in the daemon-owned inbox after `corec` has verified the real,
-            // root-owned generation store.
-            results: state_root.join("build-inbox/build-results"),
+            // This root-owned directory is outside daemon-writable state and generation payloads.
+            // The daemon only reads worker receipts; the fixed worker is their sole writer.
+            results,
             socket: socket.into(),
+            plugin_builder: None,
+            base_generation_id: None,
+            base_generation: None,
+            generation_mutation_lock: tokio::sync::Mutex::new(()),
+            install_locks: tokio::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn with_plugin_builder(
+        mut self,
+        plugin_builder: PluginBuilderClient,
+        base_generation_id: Option<uuid::Uuid>,
+    ) -> Self {
+        self.plugin_builder = Some(plugin_builder);
+        self.base_generation_id = base_generation_id;
+        self
+    }
+
+    fn with_active_generation(mut self, generation: Arc<VerifiedGeneration>) -> Self {
+        self.base_generation_id = Some(generation.manifest.unsigned.id);
+        self.base_generation = Some(generation);
+        self
+    }
+
+    async fn install_lock(&self, id: uuid::Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.install_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(id, Arc::downgrade(&lock));
+        lock
     }
 
     fn job_path(&self, id: uuid::Uuid) -> PathBuf {
         self.inbox.join(format!("{id}.json"))
+    }
+
+    async fn start_generation_job(&self, id: uuid::Uuid) -> Result<GenerationJobStatus> {
+        let job = self.read_job(id)?;
+        let current_status = self.status(id, &job);
+        if matches!(current_status.state.as_str(), "completed" | "installing") {
+            return Ok(current_status);
+        }
+        if !self
+            .inbox
+            .join(id.to_string())
+            .join("generation/generation.json")
+            .is_file()
+        {
+            anyhow::bail!("generation artifact is not staged")
+        }
+        let generation_id = self.staged_generation_id(id)?;
+        self.update_job(id, "installing", Some(generation_id), None)?;
+        if let Err(error) = self.start_worker(id).await {
+            self.update_job(
+                id,
+                "failed",
+                Some(generation_id),
+                Some(format!("Deployment failed; inspect homekhelper-buildd@{id}.service in the server journal.")),
+            )?;
+            return Err(error);
+        }
+        let job = self.update_job(id, "installing", Some(generation_id), None)?;
+        Ok(self.status(id, &job))
     }
 
     fn read_job(&self, id: uuid::Uuid) -> Result<GenerationJobFile> {
@@ -591,16 +1100,45 @@ impl UnixSocketGenerationJobController {
     }
 
     fn status(&self, id: uuid::Uuid, job: &GenerationJobFile) -> GenerationJobStatus {
-        let result = self.results.join(format!("{id}.json"));
-        if let Ok(bytes) = fs::read(&result)
-            && let Ok(result) = serde_json::from_slice::<GenerationJobResultFile>(&bytes)
+        if let Some(result) = self
+            .read_result(id)
+            .filter(|result| result.generation_id == job.generation_id)
         {
-            return GenerationJobStatus {
-                id: id.to_string(),
-                activate: job.activate,
-                state: "completed".into(),
-                generation_id: Some(result.generation_id.to_string()),
-            };
+            let generation_id = result
+                .generation_id
+                .or(job.generation_id)
+                .map(|id| id.to_string());
+            if result.state.as_deref() == Some("failed") {
+                return GenerationJobStatus {
+                    id: id.to_string(),
+                    activate: job.activate,
+                    state: "failed".into(),
+                    generation_id,
+                    message: result.message.or_else(|| {
+                        Some("Deployment failed; inspect the server journal for details.".into())
+                    }),
+                    plugin_id: job.plugin_id.clone(),
+                    version_requirement: job.version_requirement.clone(),
+                    plugin_operation: job.plugin_operation.clone(),
+                };
+            }
+            if generation_id.is_some()
+                && result
+                    .state
+                    .as_deref()
+                    .is_none_or(|state| state == "completed")
+            {
+                return GenerationJobStatus {
+                    id: id.to_string(),
+                    activate: job.activate,
+                    state: "completed".into(),
+                    generation_id,
+                    message: None,
+                    plugin_id: job.plugin_id.clone(),
+                    version_requirement: job.version_requirement.clone(),
+                    plugin_operation: job.plugin_operation.clone(),
+                };
+            }
         }
         let artifact = self
             .inbox
@@ -609,13 +1147,110 @@ impl UnixSocketGenerationJobController {
         GenerationJobStatus {
             id: id.to_string(),
             activate: job.activate,
-            state: if artifact.is_file() {
+            state: if let Some(state) = &job.state {
+                state.clone()
+            } else if artifact.is_file() {
                 "staged".into()
             } else {
                 "draft".into()
             },
-            generation_id: None,
+            generation_id: job.generation_id.map(|id| id.to_string()),
+            message: job.message.clone(),
+            plugin_id: job.plugin_id.clone(),
+            version_requirement: job.version_requirement.clone(),
+            plugin_operation: job
+                .plugin_operation
+                .clone()
+                .or_else(|| job.plugin_id.as_ref().map(|_| "install".into())),
         }
+    }
+
+    fn read_result(&self, id: uuid::Uuid) -> Option<GenerationJobResultFile> {
+        let path = self.results.join(format!("{id}.json"));
+        self.valid_result_directory().ok()?;
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.len() > 4096
+            || !result_file_is_trusted(&metadata)
+        {
+            return None;
+        }
+        let result: GenerationJobResultFile = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        (result.job_id == id).then_some(result)
+    }
+
+    fn valid_result_directory(&self) -> Result<()> {
+        let metadata = fs::symlink_metadata(&self.results)
+            .context("inspect root-owned generation result directory")?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            anyhow::bail!("generation result directory must be a real directory")
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (!cfg!(test) && metadata.uid() != 0)
+                || metadata.mode() & 0o022 != 0
+                || (!cfg!(test) && metadata.mode() & 0o005 != 0o005)
+            {
+                anyhow::bail!(
+                    "generation result directory must be root-owned and not writable by group or others"
+                )
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_job(&self, id: uuid::Uuid, job: &GenerationJobFile) -> Result<()> {
+        let path = self.job_path(id);
+        let temporary = self
+            .inbox
+            .join(format!(".{id}.{}.tmp", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec(job)?;
+        let result = (|| -> Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, &path)?;
+            fs::File::open(&self.inbox)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
+    }
+
+    fn update_job(
+        &self,
+        id: uuid::Uuid,
+        state: &str,
+        generation_id: Option<uuid::Uuid>,
+        message: Option<String>,
+    ) -> Result<GenerationJobFile> {
+        let mut job = self.read_job(id)?;
+        job.state = Some(state.to_owned());
+        job.generation_id = generation_id;
+        job.message = message;
+        self.persist_job(id, &job)?;
+        Ok(job)
+    }
+
+    fn staged_generation_id(&self, id: uuid::Uuid) -> Result<uuid::Uuid> {
+        let manifest = self
+            .inbox
+            .join(id.to_string())
+            .join("generation/generation.json");
+        let metadata = fs::symlink_metadata(&manifest).context("inspect staged generation")?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 1024 * 1024
+        {
+            anyhow::bail!("staged generation manifest is not a bounded regular file")
+        }
+        let manifest: GenerationIdentity = serde_json::from_slice(&fs::read(manifest)?)?;
+        Ok(manifest.id)
     }
 
     fn artifact_destination(&self, id: uuid::Uuid, path: &str) -> Result<PathBuf> {
@@ -692,20 +1327,383 @@ impl GenerationJobController for UnixSocketGenerationJobController {
         Ok(jobs)
     }
 
+    fn plugin_builder_configured(&self) -> bool {
+        self.plugin_builder.is_some()
+    }
+
+    fn plugin_builder_trust_status(&self) -> Result<Vec<PluginBuilderTrustKeyStatus>> {
+        self.plugin_builder
+            .as_ref()
+            .context("trusted plugin builder is not configured")?
+            .trust_status()
+            .map(|keys| {
+                keys.into_iter()
+                    .map(|key| PluginBuilderTrustKeyStatus {
+                        label: key.label,
+                        fingerprint: key.fingerprint,
+                        active: key.active,
+                        added_at_unix_seconds: key.added_at_unix_seconds,
+                    })
+                    .collect()
+            })
+    }
+
+    fn add_plugin_builder_trust_key(
+        &self,
+        label: &str,
+        public_key_base64: &str,
+        fingerprint_confirmation: &str,
+    ) -> Result<PluginBuilderTrustKeyStatus> {
+        let key = self
+            .plugin_builder
+            .as_ref()
+            .context("trusted plugin builder is not configured")?
+            .add_trusted_key(label, public_key_base64, fingerprint_confirmation)?;
+        Ok(PluginBuilderTrustKeyStatus {
+            label: key.label,
+            fingerprint: key.fingerprint,
+            active: key.active,
+            added_at_unix_seconds: key.added_at_unix_seconds,
+        })
+    }
+
+    fn revoke_plugin_builder_trust_key(
+        &self,
+        fingerprint: &str,
+    ) -> Result<PluginBuilderTrustKeyStatus> {
+        let key = self
+            .plugin_builder
+            .as_ref()
+            .context("trusted plugin builder is not configured")?
+            .revoke_trusted_key(fingerprint)?;
+        Ok(PluginBuilderTrustKeyStatus {
+            label: key.label,
+            fingerprint: key.fingerprint,
+            active: key.active,
+            added_at_unix_seconds: key.added_at_unix_seconds,
+        })
+    }
+
+    async fn install_plugin(
+        &self,
+        raw_job_id: &str,
+        plugin_id: &str,
+        version_requirement: &str,
+    ) -> Result<GenerationJobStatus> {
+        let _mutation_guard = self.generation_mutation_lock.lock().await;
+        let id = uuid::Uuid::parse_str(raw_job_id).context("invalid plugin installation job ID")?;
+        let lock = self.install_lock(id).await;
+        let _guard = lock.lock().await;
+        self.valid_result_directory()?;
+        fs::create_dir_all(&self.inbox)?;
+        let job_path = self.job_path(id);
+        let mut job = if job_path.exists() {
+            let job = self.read_job(id)?;
+            if job.plugin_id.as_deref() != Some(plugin_id)
+                || job.version_requirement.as_deref() != Some(version_requirement)
+            {
+                anyhow::bail!("job ID is already bound to a different plugin request")
+            }
+            job
+        } else {
+            let job = GenerationJobFile {
+                format_version: GENERATION_JOB_FORMAT_VERSION,
+                activate: true,
+                plugin_operation: Some("install".into()),
+                plugin_id: Some(plugin_id.to_owned()),
+                version_requirement: Some(version_requirement.to_owned()),
+                builder_base_generation_id: self.base_generation_id,
+                builder_base_generation_pinned: true,
+                state: Some("building".into()),
+                generation_id: None,
+                message: None,
+            };
+            self.persist_job(id, &job)?;
+            job
+        };
+        // Older persisted jobs predate explicit builder-base persistence. Pin their base on
+        // their first post-upgrade retry so subsequent retries use the same signed request.
+        if !job.builder_base_generation_pinned {
+            job.builder_base_generation_id = self.base_generation_id;
+            job.builder_base_generation_pinned = true;
+            self.persist_job(id, &job)?;
+        }
+        if self.read_result(id).is_some() || job.state.as_deref() == Some("completed") {
+            return Ok(self.status(id, &job));
+        }
+        // The browser generated this UUID before the request, so it can recover by polling even
+        // if activation restarts the daemon before the original POST receives a response.
+        let current_status = self.status(id, &job);
+        if current_status.state == "completed" {
+            return Ok(current_status);
+        }
+        if current_status.state == "installing" {
+            return Ok(current_status);
+        }
+        if job.builder_base_generation_id != self.base_generation_id {
+            self.update_job(
+                id,
+                "failed",
+                job.generation_id,
+                Some(
+                    "Plugin install job is bound to a stale base generation; create a new job."
+                        .into(),
+                ),
+            )?;
+            anyhow::bail!("plugin install retry is bound to a different base generation")
+        }
+        let builder = self
+            .plugin_builder
+            .as_ref()
+            .context("trusted plugin builder is not configured")?;
+        let artifact_exists = self
+            .inbox
+            .join(id.to_string())
+            .join("generation/generation.json")
+            .is_file();
+        if !artifact_exists {
+            job.state = Some("building".into());
+            job.message = None;
+            self.persist_job(id, &job)?;
+            let (expected_generation_id, files) = match builder
+                .build_generation_with_request_id(
+                    plugin_id,
+                    version_requirement,
+                    job.builder_base_generation_id,
+                    id,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    self.update_job(
+                        id,
+                        "failed",
+                        None,
+                        Some("Trusted builder request failed. Retry this job or inspect server logs.".into()),
+                    )?;
+                    return Err(error);
+                }
+            };
+            if job
+                .generation_id
+                .is_some_and(|previous| previous != expected_generation_id)
+            {
+                self.update_job(
+                    id,
+                    "failed",
+                    job.generation_id,
+                    Some("Retry returned a different signed generation for this job ID.".into()),
+                )?;
+                anyhow::bail!("plugin builder retry changed the generation for an existing job")
+            }
+            job.generation_id = Some(expected_generation_id);
+            job.state = Some("staging".into());
+            self.persist_job(id, &job)?;
+            self.stage(raw_job_id, files).await?;
+            let actual_generation_id = self.staged_generation_id(id)?;
+            if actual_generation_id != expected_generation_id {
+                self.update_job(
+                    id,
+                    "failed",
+                    Some(expected_generation_id),
+                    Some("Builder response did not match the signed generation manifest.".into()),
+                )?;
+                anyhow::bail!("trusted builder response generation ID mismatch")
+            }
+        } else {
+            let actual_generation_id = self.staged_generation_id(id)?;
+            if job.generation_id != Some(actual_generation_id) {
+                self.update_job(
+                    id,
+                    "failed",
+                    job.generation_id,
+                    Some("Staged plugin generation does not match the job's verified ID.".into()),
+                )?;
+                anyhow::bail!("staged plugin generation ID does not match persisted job metadata")
+            }
+        }
+        job.state = Some("staged".into());
+        job.message = None;
+        self.persist_job(id, &job)?;
+        self.start_generation_job(id).await
+    }
+
+    async fn remove_plugin(
+        &self,
+        raw_job_id: &str,
+        plugin_id: &str,
+    ) -> Result<GenerationJobStatus> {
+        let _mutation_guard = self.generation_mutation_lock.lock().await;
+        let id = uuid::Uuid::parse_str(raw_job_id).context("invalid plugin removal job ID")?;
+        let base_generation_id = self
+            .base_generation_id
+            .context("plugin removal requires an active signed generation")?;
+        let base_generation = self
+            .base_generation
+            .as_ref()
+            .context("plugin removal requires a verified active generation")?;
+        let lock = self.install_lock(id).await;
+        let _guard = lock.lock().await;
+        self.valid_result_directory()?;
+        fs::create_dir_all(&self.inbox)?;
+        let job_path = self.job_path(id);
+        let mut job = if job_path.exists() {
+            let job = self.read_job(id)?;
+            if job.plugin_operation.as_deref() != Some("remove")
+                || job.plugin_id.as_deref() != Some(plugin_id)
+                || job.version_requirement.is_some()
+            {
+                anyhow::bail!("job ID is already bound to a different generation request")
+            }
+            job
+        } else {
+            let job = GenerationJobFile {
+                format_version: GENERATION_JOB_FORMAT_VERSION,
+                activate: true,
+                plugin_operation: Some("remove".into()),
+                plugin_id: Some(plugin_id.to_owned()),
+                version_requirement: None,
+                builder_base_generation_id: Some(base_generation_id),
+                builder_base_generation_pinned: true,
+                state: Some("building".into()),
+                generation_id: None,
+                message: None,
+            };
+            self.persist_job(id, &job)?;
+            job
+        };
+        if !job.builder_base_generation_pinned {
+            job.builder_base_generation_id = Some(base_generation_id);
+            job.builder_base_generation_pinned = true;
+            self.persist_job(id, &job)?;
+        }
+        if self.read_result(id).is_some() || job.state.as_deref() == Some("completed") {
+            return Ok(self.status(id, &job));
+        }
+        let current_status = self.status(id, &job);
+        if current_status.state == "completed" {
+            return Ok(current_status);
+        }
+        if current_status.state == "installing" {
+            return Ok(current_status);
+        }
+        if job.builder_base_generation_id != Some(base_generation_id) {
+            self.update_job(
+                id,
+                "failed",
+                job.generation_id,
+                Some(
+                    "Plugin removal job is bound to a stale base generation; create a new job."
+                        .into(),
+                ),
+            )?;
+            anyhow::bail!("plugin removal retry is bound to a different base generation")
+        }
+        let builder = self
+            .plugin_builder
+            .as_ref()
+            .context("trusted plugin builder is not configured")?;
+        let staged_directory = self.inbox.join(id.to_string()).join("generation");
+        let artifact_exists = staged_directory.join("generation.json").is_file();
+        if !artifact_exists {
+            job.state = Some("building".into());
+            job.message = None;
+            self.persist_job(id, &job)?;
+            let (expected_generation_id, files) = match builder
+                .remove_plugin_with_request_id(
+                    plugin_id,
+                    job.builder_base_generation_id.expect("validated above"),
+                    id,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    self.update_job(
+                        id,
+                        "failed",
+                        None,
+                        Some(
+                            "Trusted builder could not create a plugin removal generation.".into(),
+                        ),
+                    )?;
+                    return Err(error);
+                }
+            };
+            if job
+                .generation_id
+                .is_some_and(|previous| previous != expected_generation_id)
+            {
+                self.update_job(
+                    id,
+                    "failed",
+                    job.generation_id,
+                    Some("Retry returned a different signed generation for this job ID.".into()),
+                )?;
+                anyhow::bail!("plugin removal retry changed the signed generation for one job")
+            }
+            job.generation_id = Some(expected_generation_id);
+            job.state = Some("staging".into());
+            self.persist_job(id, &job)?;
+            self.stage(raw_job_id, files).await?;
+            let actual_generation_id = self.staged_generation_id(id)?;
+            if actual_generation_id != expected_generation_id {
+                self.update_job(
+                    id,
+                    "failed",
+                    Some(expected_generation_id),
+                    Some("Builder response did not match the signed generation manifest.".into()),
+                )?;
+                anyhow::bail!("plugin removal builder generation ID mismatch")
+            }
+        } else if job.generation_id != Some(self.staged_generation_id(id)?) {
+            self.update_job(
+                id,
+                "failed",
+                job.generation_id,
+                Some("Staged removal generation does not match its recorded ID.".into()),
+            )?;
+            anyhow::bail!("staged plugin removal generation ID mismatch")
+        }
+        if let Err(error) = validate_plugin_removal_generation(
+            base_generation,
+            plugin_id,
+            job.generation_id
+                .context("plugin removal generation ID is missing")?,
+            &staged_directory,
+        ) {
+            self.update_job(
+                id,
+                "failed",
+                job.generation_id,
+                Some("Removal artifact changed files outside the selected plugin.".into()),
+            )?;
+            return Err(error).context("validate precise plugin removal artifact");
+        }
+        job.state = Some("staged".into());
+        job.message = None;
+        self.persist_job(id, &job)?;
+        self.start_generation_job(id).await
+    }
+
     async fn create(&self, activate: bool) -> Result<GenerationJobStatus> {
         fs::create_dir_all(&self.inbox)?;
-        // The completion receipt is written by the root worker but read by this daemon. The
-        // directory must therefore be created under the daemon identity before the worker runs.
-        fs::create_dir_all(&self.results)?;
-        #[cfg(unix)]
-        fs::set_permissions(&self.results, fs::Permissions::from_mode(0o700))?;
+        self.valid_result_directory()?;
         let id = uuid::Uuid::new_v4();
         let job = GenerationJobFile {
             format_version: GENERATION_JOB_FORMAT_VERSION,
             activate,
+            plugin_operation: None,
+            plugin_id: None,
+            version_requirement: None,
+            builder_base_generation_id: None,
+            builder_base_generation_pinned: false,
+            state: None,
+            generation_id: None,
+            message: None,
         };
-        let job_path = self.job_path(id);
-        fs::write(&job_path, serde_json::to_vec(&job)?)?;
+        self.persist_job(id, &job)?;
         Ok(self.status(id, &job))
     }
 
@@ -751,18 +1749,9 @@ impl GenerationJobController for UnixSocketGenerationJobController {
     }
 
     async fn start(&self, raw_id: &str) -> Result<GenerationJobStatus> {
+        let _mutation_guard = self.generation_mutation_lock.lock().await;
         let id = uuid::Uuid::parse_str(raw_id).context("invalid generation job id")?;
-        let job = self.read_job(id)?;
-        if !self
-            .inbox
-            .join(id.to_string())
-            .join("generation/generation.json")
-            .is_file()
-        {
-            anyhow::bail!("generation artifact is not staged")
-        }
-        self.start_worker(id).await?;
-        Ok(self.status(id, &job))
+        self.start_generation_job(id).await
     }
 }
 
@@ -780,6 +1769,87 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn optional_utf8_environment(name: &str) -> Result<Option<String>> {
+    std::env::var_os(name)
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{name} must be valid UTF-8"))
+        })
+        .transpose()
+}
+
+fn cloudflare_dns_configuration_from_environment() -> Result<Option<CloudflareConfig>> {
+    let zone_id = optional_utf8_environment("HOMEKHELPER_DNS_CLOUDFLARE_ZONE_ID")?;
+    let zone_name = optional_utf8_environment("HOMEKHELPER_DNS_CLOUDFLARE_ZONE_NAME")?;
+    let token_secret_key = optional_utf8_environment("HOMEKHELPER_DNS_CLOUDFLARE_TOKEN_KEY")?;
+    match (zone_id, zone_name, token_secret_key) {
+        (None, None, None) => Ok(None),
+        (Some(zone_id), Some(zone_name), Some(token_secret_key)) => Ok(Some(CloudflareConfig {
+            zone_id,
+            zone_name,
+            token_secret_key,
+        })),
+        _ => anyhow::bail!(
+            "Cloudflare DNS requires HOMEKHELPER_DNS_CLOUDFLARE_ZONE_ID, HOMEKHELPER_DNS_CLOUDFLARE_ZONE_NAME, and HOMEKHELPER_DNS_CLOUDFLARE_TOKEN_KEY together"
+        ),
+    }
+}
+
+fn external_firewall_enabled_from_environment() -> Result<bool> {
+    match std::env::var("HOMEKHELPER_EXTERNAL_FIREWALL") {
+        Ok(provider) if provider == "iptables" => Ok(true),
+        Ok(_) => anyhow::bail!(
+            "HOMEKHELPER_EXTERNAL_FIREWALL supports only the explicit value `iptables`"
+        ),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(error) => Err(error).context("read external firewall provider setting"),
+    }
+}
+
+fn external_nat_provider_from_environment(
+    state: StateStore,
+) -> Result<(Arc<dyn NatProvider>, bool)> {
+    match std::env::var("HOMEKHELPER_EXTERNAL_NAT") {
+        Ok(provider) if provider == "pcp" => {
+            #[cfg(target_os = "linux")]
+            {
+                let config = PcpConfig::from_environment()?;
+                Ok((Arc::new(PcpNatProvider::new(config, state)), true))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = state;
+                anyhow::bail!("the PCP router NAT provider is currently available only on Linux")
+            }
+        }
+        Ok(_) => anyhow::bail!(
+            "HOMEKHELPER_EXTERNAL_NAT supports only the explicit value `pcp`; omit it for manual router configuration"
+        ),
+        Err(std::env::VarError::NotPresent) => Ok((Arc::new(ReadOnlyNatProvider), false)),
+        Err(error) => Err(error).context("read external NAT provider setting"),
+    }
+}
+
+fn external_public_dns_provider_from_environment() -> Result<Option<String>> {
+    match std::env::var("HOMEKHELPER_EXTERNAL_DNS_PROVIDER") {
+        Ok(provider)
+            if provider.starts_with("dns.")
+                && provider.len() <= 96
+                && provider.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                }) =>
+        {
+            Ok(Some(provider))
+        }
+        Ok(_) => anyhow::bail!(
+            "HOMEKHELPER_EXTERNAL_DNS_PROVIDER must name an explicitly installed dns.* provider"
+        ),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error).context("read external public DNS provider setting"),
     }
 }
 
@@ -829,6 +1899,9 @@ async fn main() -> Result<()> {
         .register(Arc::new(ArchivePlugin::new(&managed_files_root)))
         .await?;
     core.plugins
+        .register(Arc::new(OfficePreviewPlugin::new(&managed_files_root)))
+        .await?;
+    core.plugins
         .register(Arc::new(NotificationsPlugin::default()))
         .await?;
     core.plugins
@@ -839,6 +1912,20 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(DnsCorePlugin::default()))
         .await?;
+    if let Some(cloudflare_config) = cloudflare_dns_configuration_from_environment()? {
+        let secrets_root = config
+            .state_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("secrets");
+        let secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
+        core.plugins
+            .register(Arc::new(CloudflareDnsPlugin::new(
+                cloudflare_config,
+                secrets,
+            )?))
+            .await?;
+    }
     core.plugins
         .register(Arc::new(DnsFilterPlugin::default()))
         .await?;
@@ -881,9 +1968,49 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(ReverseProxyPlugin::default()))
         .await?;
-    core.plugins.register(Arc::new(VpnCorePlugin)).await?;
+    let (nat_provider, nat_enabled) = external_nat_provider_from_environment(state_store.clone())?;
+    let integration_nat_provider = nat_provider.clone();
+    let public_dns_provider = external_public_dns_provider_from_environment()?;
+    let external_firewall_enabled = external_firewall_enabled_from_environment()?;
+    let firewall_provider: Arc<dyn FirewallProvider> = if external_firewall_enabled {
+        #[cfg(target_os = "linux")]
+        {
+            let socket = config
+                .privileged_socket
+                .clone()
+                .context("external firewall provider requires the privileged helper socket")?;
+            Arc::new(UnixSocketFirewallProvider::new(socket))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::bail!("the iptables external firewall provider is available only on Linux")
+        }
+    } else {
+        Arc::new(ReadOnlyFirewallProvider)
+    };
+    let external_exposure =
+        ExternalExposurePlugin::with_firewall(nat_provider, firewall_provider.clone());
     core.plugins
-        .register(Arc::new(VpnDnsPlugin::default()))
+        .register(Arc::new(external_exposure.with_integration(Arc::new(
+            CoreExternalExposureIntegration::with_public_dns_provider(
+                core.clone(),
+                integration_nat_provider,
+                firewall_provider,
+                nat_enabled,
+                public_dns_provider,
+            ),
+        ))))
+        .await?;
+    core.plugins.register(Arc::new(VpnCorePlugin)).await?;
+    let vpn_dns_secrets_root = config
+        .state_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("secrets");
+    core.plugins
+        .register(Arc::new(VpnDnsPlugin::with_secret_store(Arc::from(
+            platform_default(vpn_dns_secrets_root),
+        ))))
         .await?;
     #[cfg(target_os = "linux")]
     if config.caddy_runtime {
@@ -998,23 +2125,57 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&managed_data_root).context("create managed data root")?;
     let backup_data_root = managed_data_root.join("backups");
     let sync_data_root = managed_data_root.join("sync");
-    core.plugins
-        .register(Arc::new(BackupPlugin::new(
-            &managed_data_root,
-            &backup_data_root,
-        )))
-        .await?;
+    #[cfg(target_os = "linux")]
+    let app_volume_snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>> = if config
+        .backup_app_volume_snapshots
+    {
+        use std::os::unix::fs::FileTypeExt;
+        match config.privileged_socket.as_ref() {
+            Some(socket)
+                if std::fs::symlink_metadata(socket)
+                    .is_ok_and(|metadata| metadata.file_type().is_socket()) =>
+            {
+                Some(Arc::new(UnixSocketAppVolumeSnapshotManager::new(
+                    socket.clone(),
+                )))
+            }
+            _ => {
+                tracing::warn!(
+                    "app-volume backups are disabled because the configured privileged helper socket is unavailable"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let app_volume_snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>> = None;
+
+    let mut backup = BackupPlugin::new(&managed_data_root, &backup_data_root)
+        .with_files_root(&managed_files_root);
+    if let Some(manager) = app_volume_snapshot_manager.clone() {
+        backup = backup.with_snapshot_manager(manager);
+    }
+    core.plugins.register(Arc::new(backup)).await?;
     let sftp_secrets_root = config
         .state_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("secrets");
     let sftp: Arc<dyn Plugin> = match OpenSshSftpAdapter::system() {
-        Some(adapter) => Arc::new(BackupSftpPlugin::with_secret_store_and_adapter(
-            &managed_data_root,
-            Arc::from(platform_default(sftp_secrets_root)),
-            Arc::new(adapter),
-        )),
+        Some(adapter) => {
+            let mut plugin = BackupSftpPlugin::with_secret_store_and_adapter(
+                &managed_data_root,
+                Arc::from(platform_default(sftp_secrets_root)),
+                Arc::new(adapter),
+            )
+            .with_files_root(&managed_files_root);
+            if let Some(manager) = app_volume_snapshot_manager.clone() {
+                plugin = plugin.with_snapshot_manager(manager);
+            }
+            Arc::new(plugin)
+        }
         None => {
             tracing::warn!(
                 "OpenSSH SFTP tools are unavailable; backup.sftp transfers will fail closed"
@@ -1023,20 +2184,62 @@ async fn main() -> Result<()> {
         }
     };
     core.plugins.register(sftp).await?;
+    let s3_secrets_root = config
+        .state_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("secrets");
+    let s3_ca_certificate =
+        std::env::var_os("HOMEKHELPER_S3_CA_CERTIFICATE").map(std::path::PathBuf::from);
+    let mut s3 = BackupS3Plugin::with_secret_store_and_ca(
+        &managed_data_root,
+        Arc::from(platform_default(s3_secrets_root)),
+        s3_ca_certificate.as_deref(),
+    )?
+    .with_files_root(&managed_files_root);
+    if let Some(manager) = app_volume_snapshot_manager.clone() {
+        s3 = s3.with_snapshot_manager(manager);
+    }
+    core.plugins.register(Arc::new(s3)).await?;
     #[cfg(target_os = "linux")]
-    core.plugins
-        .register(Arc::new(BackupSmbPlugin::new(
-            &managed_data_root,
-            managed_data_root.join("smb-mounts"),
-        )))
-        .await?;
+    {
+        let mut smb =
+            BackupSmbPlugin::new(&managed_data_root, managed_data_root.join("smb-mounts"))
+                .with_files_root(&managed_files_root);
+        if let Some(manager) = app_volume_snapshot_manager.clone() {
+            smb = smb.with_snapshot_manager(manager);
+        }
+        core.plugins.register(Arc::new(smb)).await?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut removable =
+            BackupRemovablePlugin::new(&managed_data_root, "/mnt/homekhelper/storage")
+                .with_files_root(&managed_files_root);
+        if let Some(manager) = app_volume_snapshot_manager.clone() {
+            removable = removable.with_snapshot_manager(manager);
+        }
+        core.plugins.register(Arc::new(removable)).await?;
+    }
     core.plugins
         .register(Arc::new(SyncPlugin::new(
             &managed_data_root,
             &sync_data_root,
         )))
         .await?;
-    core.plugins.register(Arc::new(StoragePlugin)).await?;
+    core.plugins
+        .register(Arc::new(StoragePlugin::with_helper_socket(
+            config.privileged_socket.clone(),
+        )))
+        .await?;
+    #[cfg(target_os = "linux")]
+    if let Some(socket) = config.privileged_socket.as_ref() {
+        core.plugins
+            .register(Arc::new(StorageMountPlugin::new(Arc::new(
+                UnixSocketStorageMountManager::new(socket.clone()),
+            ))))
+            .await?;
+    }
     #[cfg(target_os = "macos")]
     core.plugins
         .register(Arc::new(ApfsPlugin::new(config.privileged_socket.clone())))
@@ -1052,6 +2255,26 @@ async fn main() -> Result<()> {
                         .expect("validated storage format socket"),
                 ),
             ))))
+            .await?;
+    }
+    #[cfg(target_os = "linux")]
+    if config.storage_luks_runtime {
+        let secrets_root = config
+            .state_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("secrets");
+        let secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
+        core.plugins
+            .register(Arc::new(StorageLuksPlugin::new(
+                secrets,
+                Arc::new(UnixSocketLuksManager::new(
+                    config
+                        .privileged_socket
+                        .as_ref()
+                        .expect("validated LUKS helper socket"),
+                )),
+            )))
             .await?;
     }
     #[cfg(target_os = "linux")]
@@ -1115,13 +2338,22 @@ async fn main() -> Result<()> {
     }
     if config.docker_runtime {
         if DockerPlugin::is_available() {
+            let secrets_root = config
+                .state_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("secrets");
             core.plugins
-                .register(Arc::new(DockerPlugin::new(
+                .register(Arc::new(DockerPlugin::with_secret_store(
                     config
                         .privileged_socket
                         .as_ref()
                         .expect("validated Docker socket"),
+                    Arc::from(platform_default(secrets_root)),
                 )))
+                .await?;
+            core.plugins
+                .register(Arc::new(DockerHubStorePlugin::default()))
                 .await?;
         } else {
             tracing::warn!("Docker runtime was requested but /usr/bin/docker is unavailable");
@@ -1129,9 +2361,15 @@ async fn main() -> Result<()> {
     }
     if config.podman_runtime {
         if PodmanPlugin::is_available() {
+            let secrets_root = config
+                .state_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("secrets");
             core.plugins
-                .register(Arc::new(PodmanPlugin::new(
+                .register(Arc::new(PodmanPlugin::with_secret_store(
                     config.privileged_socket.clone().unwrap_or_default(),
+                    Arc::from(platform_default(secrets_root)),
                 )))
                 .await?;
         } else {
@@ -1143,10 +2381,16 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     if config.apple_container_runtime {
         if AppleContainerPlugin::is_available() {
+            let secrets_root = config
+                .state_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("secrets");
             core.plugins
-                .register(Arc::new(AppleContainerPlugin::with_apfs_helper(
-                    config.privileged_socket.clone(),
-                )))
+                .register(Arc::new(
+                    AppleContainerPlugin::with_apfs_helper(config.privileged_socket.clone())
+                        .with_secret_store(Arc::from(platform_default(secrets_root))),
+                ))
                 .await?;
         } else {
             tracing::warn!(
@@ -1168,19 +2412,95 @@ async fn main() -> Result<()> {
         register_generation_plugins(&core, &controller.generation).await?;
     }
 
+    let active_generation = external_plugins
+        .as_ref()
+        .map(|controller| Arc::clone(&controller.generation));
+    let active_generation_id = active_generation
+        .as_ref()
+        .map(|generation| generation.manifest.unsigned.id);
+    let plugin_builder = match (
+        config.plugin_builder_url.as_deref(),
+        config.plugin_builder_public_key.as_deref(),
+        config.plugin_builder_token_file.as_deref(),
+    ) {
+        (Some(endpoint), Some(public_key), Some(token_file)) => {
+            let trust_store_path = config
+                .state_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("plugin-builder-trust.json");
+            Some(PluginBuilderClient::new_with_trust_store(
+                endpoint,
+                public_key,
+                token_file,
+                config.plugin_builder_ca_certificate.as_deref(),
+                &trust_store_path,
+            )?)
+        }
+        _ => None,
+    };
+    let openvscode_sessions = if config.openvscode_runtime {
+        let settings = config
+            .openvscode
+            .as_ref()
+            .expect("validated OpenVSCode settings");
+        let helper_socket = config
+            .privileged_socket
+            .as_ref()
+            .expect("validated OpenVSCode helper socket");
+        let runtime = if config.podman_runtime {
+            ContainerRuntime::Podman
+        } else {
+            ContainerRuntime::Docker
+        };
+        let workspaces = Arc::new(ManagedOpenVsCodeWorkspaceStore::new(
+            managed_files_root.clone(),
+        ));
+        let provider = Arc::new(UnixSocketOpenVsCodeProvider::for_workspace_store(
+            helper_socket,
+            runtime,
+            &workspaces,
+        ));
+        Some(Arc::new(OpenVsCodeSessions::new(
+            provider,
+            workspaces,
+            settings.image.clone(),
+            settings.origin_suffix.clone(),
+            settings.public_port,
+        )?))
+    } else {
+        None
+    };
     let mut api_state = ApiState::new(
         Arc::clone(&core),
         config.dev_bootstrap_auth,
         config.external_tls,
     )
     .with_trusted_proxy_ips(config.trusted_proxy_ips.clone());
+    if let Some(sessions) = openvscode_sessions.as_ref() {
+        api_state = api_state.with_openvscode(Arc::new(OpenVsCodeApiAdapter {
+            sessions: Arc::clone(sessions),
+        }));
+    }
     if let Some(controller) = external_plugins {
         api_state = api_state.with_external_plugins(controller);
     }
+    if config.nodes_enabled {
+        api_state = api_state.with_application_proxy(Arc::new(NodeApplicationProxy::new(
+            Arc::clone(&core),
+            config.nodes_transport_ca_certificate.as_deref(),
+        )?));
+    }
     if let Some(helper_socket) = config.privileged_socket.as_ref() {
-        api_state = api_state.with_generation_jobs(Arc::new(
-            UnixSocketGenerationJobController::new(&config.state_path, helper_socket),
-        ));
+        let mut controller =
+            UnixSocketGenerationJobController::new(&config.state_path, helper_socket);
+        if let Some(builder) = plugin_builder {
+            controller = controller.with_plugin_builder(builder, active_generation_id);
+        }
+        if let Some(generation) = active_generation {
+            controller = controller.with_active_generation(generation);
+        }
+        api_state = api_state.with_generation_jobs(Arc::new(controller));
     }
     if let Some(oidc) = config.oidc {
         let secrets_root = config
@@ -1237,17 +2557,56 @@ async fn main() -> Result<()> {
         });
     }
     let app = router(api_state);
+    let gateway = if let (Some(sessions), Some(settings)) =
+        (openvscode_sessions.as_ref(), config.openvscode.as_ref())
+    {
+        let gateway_sessions: Arc<dyn OpenVsCodeGatewaySessions> = sessions.clone();
+        let gateway = OpenVsCodeGateway::new(
+            settings.origin_suffix.clone(),
+            settings.public_port,
+            gateway_sessions,
+        )?;
+        let listener = tokio::net::TcpListener::bind(settings.gateway_listen).await?;
+        Some((listener, gateway, settings.gateway_listen))
+    } else {
+        None
+    };
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let openvscode_reaper = openvscode_sessions
+        .as_ref()
+        .map(OpenVsCodeSessions::spawn_expiry_reaper);
+    let gateway_task = gateway.map(|(gateway_listener, gateway, gateway_address)| {
+        info!(address=%gateway_address, "OpenVSCode isolated-origin gateway started");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(gateway_listener, gateway.router()).await {
+                error!(error = %error, "OpenVSCode gateway stopped unexpectedly");
+            }
+        })
+    });
     info!(address=%config.listen, "HomeKhelper daemon started");
-    axum::serve(
+    let server_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .await;
+    if let Some(task) = gateway_task {
+        task.abort();
+        let _ = task.await;
+    }
+    if let Some(sessions) = openvscode_sessions.as_ref()
+        && let Err(error) = sessions.shutdown_all().await
+    {
+        error!(error = %error, "OpenVSCode graceful-shutdown cleanup failed");
+    }
+    if let Some(reaper) = openvscode_reaper {
+        reaper.abort();
+        let _ = reaper.await;
+    }
     if let Err(error) = core.plugins.shutdown().await {
         error!(error = %error, "one or more plugins did not stop cleanly");
     }
+    server_result?;
     Ok(())
 }
 
@@ -1269,6 +2628,211 @@ mod tests {
             "homekhelper-daemon-generation-{}",
             uuid::Uuid::new_v4()
         ))
+    }
+
+    fn generation_with_plugins(
+        plugins: &[(&str, &str, serde_json::Value)],
+    ) -> (PathBuf, VerifiedGeneration) {
+        let root = temporary_root();
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        let mut payloads = BTreeMap::new();
+        for (id, version, dependencies) in plugins {
+            let manifest_path = format!("plugins/{id}.json");
+            let payload_path = format!("plugins/payloads/{id}.wasm");
+            let manifest = serde_json::json!({
+                "format_version": 1,
+                "plugin_api_version": EXTERNAL_PLUGIN_API_VERSION,
+                "id": id,
+                "name": id,
+                "version": version,
+                "kind": "wasm",
+                "payload": payload_path,
+                "export": "run",
+                "dependencies": dependencies,
+            });
+            fs::write(
+                root.join(&manifest_path),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            payloads.insert(manifest_path, "00".into());
+            payloads.insert(payload_path, "00".into());
+        }
+        let generation = VerifiedGeneration {
+            directory: root.clone(),
+            manifest: GenerationManifest {
+                unsigned: UnsignedGenerationManifest {
+                    id: uuid::Uuid::new_v4(),
+                    format_version: 2,
+                    homekhelper_version: "test".into(),
+                    target_os: std::env::consts::OS.into(),
+                    target_arch: std::env::consts::ARCH.into(),
+                    source_digest: String::new(),
+                    payload_sha256: payloads,
+                    signing_public_key: String::new(),
+                },
+                signature: String::new(),
+            },
+        };
+        (root, generation)
+    }
+
+    fn signed_generation_fixture(
+        directory: &Path,
+        generation_id: uuid::Uuid,
+        signing_key: &SigningKey,
+        plugins: &[(&str, &str)],
+    ) -> VerifiedGeneration {
+        fs::create_dir_all(directory.join("plugins/payloads")).unwrap();
+        let mut payload_sha256 = BTreeMap::new();
+        for (id, payload) in plugins {
+            let manifest_path = format!("plugins/{id}.json");
+            let payload_path = format!("plugins/payloads/{id}.wasm");
+            let plugin_manifest = serde_json::json!({
+                "format_version": 1,
+                "plugin_api_version": EXTERNAL_PLUGIN_API_VERSION,
+                "id": id,
+                "name": id,
+                "version": "1.0.0",
+                "kind": "wasm",
+                "payload": payload_path,
+                "export": "run",
+                "dependencies": {},
+            });
+            let manifest_bytes = serde_json::to_vec(&plugin_manifest).unwrap();
+            fs::write(directory.join(&manifest_path), &manifest_bytes).unwrap();
+            fs::write(directory.join(&payload_path), payload.as_bytes()).unwrap();
+            payload_sha256.insert(
+                manifest_path,
+                format!("{:x}", sha2::Sha256::digest(&manifest_bytes)),
+            );
+            payload_sha256.insert(
+                payload_path,
+                format!("{:x}", sha2::Sha256::digest(payload.as_bytes())),
+            );
+        }
+        let unsigned = UnsignedGenerationManifest {
+            id: generation_id,
+            format_version: 2,
+            homekhelper_version: "test".into(),
+            target_os: std::env::consts::OS.into(),
+            target_arch: std::env::consts::ARCH.into(),
+            source_digest: "test-source-digest".into(),
+            payload_sha256,
+            signing_public_key: hex(&signing_key.verifying_key().to_bytes()),
+        };
+        let signature = hex(&signing_key
+            .sign(&serde_json::to_vec(&unsigned).unwrap())
+            .to_bytes());
+        fs::write(
+            directory.join("generation.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": unsigned.id,
+                "format_version": unsigned.format_version,
+                "homekhelper_version": unsigned.homekhelper_version,
+                "target_os": unsigned.target_os,
+                "target_arch": unsigned.target_arch,
+                "source_digest": unsigned.source_digest,
+                "payload_sha256": unsigned.payload_sha256,
+                "signing_public_key": unsigned.signing_public_key,
+                "signature": signature,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        VerifiedGeneration {
+            directory: directory.into(),
+            manifest: GenerationManifest {
+                unsigned,
+                signature,
+            },
+        }
+    }
+
+    #[test]
+    fn signed_generation_plugins_validate_dependency_ranges_and_order() {
+        let (root, generation) = generation_with_plugins(&[
+            ("consumer", "1.0.0", serde_json::json!({"provider": "^2.0"})),
+            ("provider", "2.1.0", serde_json::json!({})),
+        ]);
+        assert_eq!(
+            generation_plugin_manifest_paths(&generation).unwrap(),
+            vec!["plugins/provider.json", "plugins/consumer.json"]
+        );
+        fs::remove_dir_all(root).unwrap();
+
+        let (root, generation) = generation_with_plugins(&[
+            ("consumer", "1.0.0", serde_json::json!({"provider": "^3.0"})),
+            ("provider", "2.1.0", serde_json::json!({})),
+        ]);
+        assert!(generation_plugin_manifest_paths(&generation).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plugin_removal_generation_preserves_all_unrelated_signed_payloads() {
+        let root = temporary_root();
+        let signing_key = SigningKey::from_bytes(&[41; 32]);
+        let base = signed_generation_fixture(
+            &root.join("base"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[
+                ("example.notify", "notify-wasm"),
+                ("example.files", "files-wasm"),
+            ],
+        );
+        let candidate = signed_generation_fixture(
+            &root.join("candidate"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[("example.files", "files-wasm")],
+        );
+        assert!(
+            validate_plugin_removal_generation(
+                &base,
+                "example.notify",
+                candidate.manifest.unsigned.id,
+                &candidate.directory,
+            )
+            .is_ok()
+        );
+
+        let changed_candidate = signed_generation_fixture(
+            &root.join("changed"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[("example.files", "changed-files-wasm")],
+        );
+        assert!(
+            validate_plugin_removal_generation(
+                &base,
+                "example.notify",
+                changed_candidate.manifest.unsigned.id,
+                &changed_candidate.directory,
+            )
+            .is_err()
+        );
+
+        let unremoved_candidate = signed_generation_fixture(
+            &root.join("unremoved"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[
+                ("example.notify", "notify-wasm"),
+                ("example.files", "files-wasm"),
+            ],
+        );
+        assert!(
+            validate_plugin_removal_generation(
+                &base,
+                "example.notify",
+                unremoved_candidate.manifest.unsigned.id,
+                &unremoved_candidate.directory,
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1303,14 +2867,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(staged.state, "staged");
+        let job_id = staged.id.parse::<uuid::Uuid>().unwrap();
+        let expected_generation_id =
+            uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let mut staged_job = controller.read_job(job_id).unwrap();
+        staged_job.generation_id = Some(expected_generation_id);
+        staged_job.state = Some("installing".into());
+        controller.persist_job(job_id, &staged_job).unwrap();
         let receipt = root
-            .join("build-inbox/build-results")
+            .join("build-results-fixture")
             .join(format!("{}.json", staged.id));
         fs::write(
-            receipt,
+            &receipt,
             format!(
-                r#"{{"job_id":"{}","generation_id":"00000000-0000-0000-0000-000000000002","activated":false}}"#,
+                r#"{{"job_id":"{}","state":"completed","generation_id":"00000000-0000-0000-0000-000000000002"}}"#,
                 staged.id
+            ),
+        )
+        .unwrap();
+        let pending = controller
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|status| status.id == staged.id)
+            .unwrap();
+        assert_eq!(pending.state, "installing");
+        assert_eq!(
+            pending.generation_id.as_deref(),
+            Some("00000000-0000-0000-0000-000000000001")
+        );
+        fs::write(
+            &receipt,
+            format!(
+                r#"{{"job_id":"{}","state":"completed","generation_id":"{}"}}"#,
+                staged.id, expected_generation_id
             ),
         )
         .unwrap();
@@ -1323,7 +2913,7 @@ mod tests {
         assert_eq!(completed.state, "completed");
         assert_eq!(
             completed.generation_id.as_deref(),
-            Some("00000000-0000-0000-0000-000000000002")
+            Some("00000000-0000-0000-0000-000000000001")
         );
         let invalid = controller.create(false).await.unwrap();
         assert!(
@@ -1357,6 +2947,239 @@ mod tests {
                 .await
                 .is_err()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_plugin_install_requests_share_a_per_job_lock() {
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let controller = Arc::new(UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            root.join("unused.sock"),
+        ));
+        let id = uuid::Uuid::new_v4();
+        let first_lock = controller.install_lock(id).await;
+        let second_lock = controller.install_lock(id).await;
+        assert!(Arc::ptr_eq(&first_lock, &second_lock));
+
+        let guard = first_lock.lock().await;
+        let (started, completed) = tokio::sync::oneshot::channel();
+        let waiting_lock = Arc::clone(&second_lock);
+        let task = tokio::spawn(async move {
+            let _guard = waiting_lock.lock().await;
+            let _ = started.send(());
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), completed)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        task.await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn generation_mutations_share_a_global_lock() {
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let controller = Arc::new(UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            root.join("unused.sock"),
+        ));
+        let guard = controller.generation_mutation_lock.lock().await;
+        let (started, completed) = tokio::sync::oneshot::channel();
+        let controller_for_task = Arc::clone(&controller);
+        let task = tokio::spawn(async move {
+            let _guard = controller_for_task.generation_mutation_lock.lock().await;
+            let _ = started.send(());
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), completed)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        task.await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_generation_start_does_not_restart_an_active_job() {
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let controller = UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            root.join("missing-privileged.sock"),
+        );
+        fs::create_dir_all(&controller.inbox).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let job = GenerationJobFile {
+            format_version: GENERATION_JOB_FORMAT_VERSION,
+            activate: true,
+            plugin_operation: Some("remove".into()),
+            plugin_id: Some("example.notify".into()),
+            version_requirement: None,
+            builder_base_generation_id: None,
+            builder_base_generation_pinned: false,
+            state: Some("installing".into()),
+            generation_id: Some(uuid::Uuid::new_v4()),
+            message: None,
+        };
+        controller.persist_job(id, &job).unwrap();
+
+        let status = controller.start_generation_job(id).await.unwrap();
+        assert_eq!(status.state, "installing");
+        assert!(!controller.inbox.join(id.to_string()).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_install_metadata_is_durable_and_bound_to_its_job_id() {
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let base_generation_id = uuid::Uuid::new_v4();
+        let mut controller = UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            root.join("unused.sock"),
+        );
+        controller.base_generation_id = Some(base_generation_id);
+        fs::create_dir_all(&controller.inbox).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let job = GenerationJobFile {
+            format_version: GENERATION_JOB_FORMAT_VERSION,
+            activate: true,
+            plugin_operation: Some("install".into()),
+            plugin_id: Some("example.notify".into()),
+            version_requirement: Some("^1.2.0".into()),
+            builder_base_generation_id: Some(base_generation_id),
+            builder_base_generation_pinned: true,
+            state: Some("building".into()),
+            generation_id: None,
+            message: None,
+        };
+        controller.persist_job(id, &job).unwrap();
+        let recovered = controller.read_job(id).unwrap();
+        let status = controller.status(id, &recovered);
+        assert_eq!(status.id, id.to_string());
+        assert_eq!(status.plugin_id.as_deref(), Some("example.notify"));
+        assert_eq!(status.version_requirement.as_deref(), Some("^1.2.0"));
+        assert_eq!(status.state, "building");
+        assert_eq!(
+            recovered.builder_base_generation_id,
+            Some(base_generation_id)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plugin_install_retry_rejects_a_changed_base_generation() {
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let old_base = uuid::Uuid::new_v4();
+        let current_base = uuid::Uuid::new_v4();
+        let mut controller = UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            root.join("unused.sock"),
+        );
+        controller.base_generation_id = Some(current_base);
+        fs::create_dir_all(&controller.inbox).unwrap();
+        fs::create_dir_all(&controller.results).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let job = GenerationJobFile {
+            format_version: GENERATION_JOB_FORMAT_VERSION,
+            activate: true,
+            plugin_operation: Some("install".into()),
+            plugin_id: Some("example.notify".into()),
+            version_requirement: Some("^1.2.0".into()),
+            builder_base_generation_id: Some(old_base),
+            builder_base_generation_pinned: true,
+            state: Some("failed".into()),
+            generation_id: None,
+            message: None,
+        };
+        controller.persist_job(id, &job).unwrap();
+
+        let error = match controller
+            .install_plugin(&id.to_string(), "example.notify", "^1.2.0")
+            .await
+        {
+            Ok(_) => panic!("stale base generation must reject a plugin install retry"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("different base generation"));
+        let recovered = controller.read_job(id).unwrap();
+        assert_eq!(recovered.builder_base_generation_id, Some(old_base));
+        assert_eq!(recovered.state.as_deref(), Some("failed"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_generation_worker_is_reported_in_job_status() {
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let controller = UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            root.join("missing-privileged.sock"),
+        );
+        let job = controller.create(false).await.unwrap();
+        let generation_id = uuid::Uuid::new_v4();
+        controller
+            .stage(
+                &job.id,
+                vec![GenerationArtifactFile {
+                    path: "generation.json".into(),
+                    contents: serde_json::to_vec(&serde_json::json!({ "id": generation_id }))
+                        .unwrap(),
+                }],
+            )
+            .await
+            .unwrap();
+
+        assert!(controller.start(&job.id).await.is_err());
+        let failed = controller
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|status| status.id == job.id)
+            .unwrap();
+        assert_eq!(failed.state, "failed");
+        let generation_id = generation_id.to_string();
+        assert_eq!(
+            failed.generation_id.as_deref(),
+            Some(generation_id.as_str())
+        );
+        assert!(failed.message.unwrap().contains("server journal"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn generation_status_reader_ignores_a_symlink_without_following_it() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let controller = UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            root.join("unused.sock"),
+        );
+        let job = controller.create(false).await.unwrap();
+        let id = uuid::Uuid::parse_str(&job.id).unwrap();
+        let protected_file = root.join("protected.txt");
+        fs::write(&protected_file, "leave this intact").unwrap();
+        symlink(
+            &protected_file,
+            controller.results.join(format!("{id}.json")),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(protected_file).unwrap(),
+            "leave this intact"
+        );
+        assert_eq!(controller.list().unwrap()[0].state, "draft");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1431,8 +3254,27 @@ mod tests {
         let payload_directory = plugin_directory.join("payloads");
         fs::create_dir_all(&payload_directory).unwrap();
         let payload_path = payload_directory.join("example.wasm");
+        let dependency_payload_path = payload_directory.join("provider.wasm");
         fs::write(
             &payload_path,
+            wat::parse_str(
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func (export "alloc") (param i32) (result i32) i32.const 32)
+                    (func (export "run") (param $pointer i32) (param $length i32) (result i64)
+                        local.get $length
+                        i64.extend_i32_u
+                        i64.const 32
+                        i64.shl
+                        local.get $pointer
+                        i64.extend_i32_u
+                        i64.or))"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &dependency_payload_path,
             wat::parse_str(r#"(module (func (export "run")))"#).unwrap(),
         )
         .unwrap();
@@ -1447,6 +3289,23 @@ mod tests {
                 "kind": "wasm",
                 "payload": "plugins/payloads/example.wasm",
                 "export": "run",
+                "invocation_abi_version": 2,
+                "capabilities": [],
+                "dependencies": {"provider.wasm": "^1.0.0"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            plugin_directory.join("provider.wasm.json"),
+            serde_json::json!({
+                "format_version": 1,
+                "id": "provider.wasm",
+                "name": "Provider WASM",
+                "version": "1.0.0",
+                "kind": "wasm",
+                "payload": "plugins/payloads/provider.wasm",
+                "export": "run",
                 "capabilities": [],
             })
             .to_string(),
@@ -1455,7 +3314,12 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[13; 32]);
         let public_key = signing_key.verifying_key().to_bytes();
         let mut payload_sha256 = BTreeMap::new();
-        for relative in ["plugins/example.wasm.json", "plugins/payloads/example.wasm"] {
+        for relative in [
+            "plugins/example.wasm.json",
+            "plugins/payloads/example.wasm",
+            "plugins/provider.wasm.json",
+            "plugins/payloads/provider.wasm",
+        ] {
             payload_sha256.insert(
                 relative.to_owned(),
                 format!(
@@ -1501,17 +3365,37 @@ mod tests {
         register_generation_plugins(&core, &generation)
             .await
             .unwrap();
-        assert_eq!(core.plugins.list().len(), 1);
-        assert_eq!(core.plugins.list()[0].id, "example.wasm");
+        assert_eq!(core.plugins.list().len(), 2);
+        assert!(core.plugins.get("provider.wasm").is_some());
+        assert!(core.plugins.get("example.wasm").is_some());
         let plugin = core.plugins.get("example.wasm").unwrap();
-        assert_eq!(
-            plugin.invoke("run", serde_json::Value::Null).await.unwrap(),
-            serde_json::json!({"status":"completed"})
-        );
+        let input = serde_json::json!({"payload":"round trip through signed generation"});
+        assert_eq!(plugin.invoke("run", input.clone()).await.unwrap(), input);
         let controller =
             GenerationPluginController::new(Arc::clone(&core), Arc::new(generation)).unwrap();
+        let statuses = controller.list().unwrap();
+        let example_status = statuses
+            .iter()
+            .find(|status| status.id == "example.wasm")
+            .unwrap();
+        assert_eq!(example_status.dependencies, ["provider.wasm"]);
+        assert!(example_status.dependencies_ready);
+        assert!(example_status.enabled_dependents.is_empty());
+        let provider_status = statuses
+            .iter()
+            .find(|status| status.id == "provider.wasm")
+            .unwrap();
+        assert_eq!(provider_status.enabled_dependents, ["example.wasm"]);
+        assert!(
+            controller
+                .set_enabled("provider.wasm", false)
+                .await
+                .is_err()
+        );
         controller.set_enabled("example.wasm", false).await.unwrap();
         assert!(core.plugins.get("example.wasm").is_none());
+        assert!(core.plugins.get("provider.wasm").is_some());
+        core.plugins.unregister("provider.wasm").await.unwrap();
         register_generation_plugins(&core, &controller.generation)
             .await
             .unwrap();

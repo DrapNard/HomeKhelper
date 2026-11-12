@@ -32,13 +32,31 @@ readonly override_file="$override_directory/recovery-e2e.conf"
 test ! -e "$override_file"
 override_installed=false
 cleanup() {
+  local status=$? health_ready=false
+  trap - EXIT
   if [[ $override_installed == true ]]; then
     rm -f -- "$override_file"
-    systemctl daemon-reload
-    systemctl restart homekhelperd.service
+    systemctl daemon-reload || status=1
+    if systemctl restart homekhelperd.service; then
+      for attempt in $(seq 1 50); do
+        if curl --silent --fail http://127.0.0.1:9080/api/v1/health >/dev/null; then
+          health_ready=true
+          break
+        fi
+        sleep 0.1
+      done
+    else
+      status=1
+    fi
+    if [[ $health_ready != true ]]; then
+      systemctl --no-pager --full status homekhelperd.service >&2 || true
+      journalctl --no-pager -u homekhelperd.service -n 80 >&2 || true
+      status=1
+    fi
   fi
   rm -f -- "$jar"
   rm -rf -- "$state_root"
+  exit "$status"
 }
 trap cleanup EXIT
 

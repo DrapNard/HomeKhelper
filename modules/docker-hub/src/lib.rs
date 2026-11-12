@@ -1,0 +1,476 @@
+//! Optional, read-only Docker Hub discovery for the Apps catalog.
+//!
+//! Search and tag resolution use fixed Docker Hub endpoints. Nothing returned by the provider is
+//! executable: the caller still has to save a digest-pinned definition through `apps.core` and
+//! pass its normal ACL/preflight before deploying it.
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use homekhelper_plugin_api::{OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier};
+use reqwest::{Client, Url, header};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+
+const HUB_SEARCH_API: &str = "https://hub.docker.com/v2/search/repositories/";
+const REGISTRY: &str = "https://registry-1.docker.io";
+const AUTH: &str = "https://auth.docker.io/token";
+const MAX_RESPONSE: usize = 512 * 1024;
+const SEARCH_PAGE: u32 = 1;
+const SEARCH_PAGE_SIZE: usize = 25;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HubResult {
+    pub repository: String,
+    pub description: String,
+    pub stars: u64,
+    pub official: bool,
+}
+
+#[async_trait]
+pub trait DockerHubApi: Send + Sync {
+    async fn search(&self, query: &str) -> Result<Vec<HubResult>>;
+    async fn resolve(&self, repository: &str, tag: &str) -> Result<String>;
+}
+
+pub struct HttpDockerHubApi {
+    client: Client,
+}
+
+impl HttpDockerHubApi {
+    pub fn new() -> Result<Self> {
+        let client = Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(8))
+            .user_agent("HomeKhelper-DockerHub/1")
+            .build()
+            .context("build Docker Hub client")?;
+        Ok(Self { client })
+    }
+
+    async fn bounded_json(&self, response: reqwest::Response) -> Result<Value> {
+        if !response.status().is_success() {
+            bail!(
+                "Docker Hub request failed with status {}",
+                response.status()
+            );
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE as u64)
+        {
+            bail!("Docker Hub response exceeds the size limit")
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("read Docker Hub response")?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE {
+                bail!("Docker Hub response exceeds the size limit")
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).context("parse Docker Hub response")
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    token: Option<String>,
+    access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchPage {
+    results: Vec<SearchResult>,
+}
+
+#[derive(Deserialize)]
+struct SearchResult {
+    repo_name: String,
+    #[serde(default)]
+    short_description: Option<String>,
+    #[serde(default)]
+    star_count: u64,
+    #[serde(default)]
+    is_official: bool,
+}
+
+#[async_trait]
+impl DockerHubApi for HttpDockerHubApi {
+    async fn search(&self, query: &str) -> Result<Vec<HubResult>> {
+        validate_query(query)?;
+        let url = search_url(query)?;
+        let value = self
+            .bounded_json(
+                self.client
+                    .get(url)
+                    .send()
+                    .await
+                    .context("search Docker Hub")?,
+            )
+            .await?;
+        let page: SearchPage =
+            serde_json::from_value(value).context("parse Docker Hub repository search results")?;
+        if page.results.len() > SEARCH_PAGE_SIZE {
+            bail!("Docker Hub returned more search results than the configured page limit")
+        }
+        page.results
+            .into_iter()
+            .map(|result| {
+                let repository = canonical_repository(&result.repo_name)?;
+                let description = result
+                    .short_description
+                    .unwrap_or_default()
+                    .chars()
+                    .take(240)
+                    .collect();
+                Ok(HubResult {
+                    official: result.is_official,
+                    repository,
+                    description,
+                    stars: result.star_count,
+                })
+            })
+            .collect()
+    }
+
+    async fn resolve(&self, repository: &str, tag: &str) -> Result<String> {
+        let repository = canonical_repository(repository)?;
+        validate_tag(tag)?;
+        let mut auth_url = Url::parse(AUTH)?;
+        auth_url
+            .query_pairs_mut()
+            .append_pair("service", "registry.docker.io")
+            .append_pair("scope", &format!("repository:{repository}:pull"));
+        let auth_response = self
+            .client
+            .get(auth_url)
+            .send()
+            .await
+            .context("request anonymous Docker Hub token")?;
+        let token_body = self.bounded_json(auth_response).await?;
+        let token: TokenResponse = serde_json::from_value(token_body)?;
+        let token = token
+            .token
+            .or(token.access_token)
+            .filter(|value| !value.is_empty() && value.len() <= 8192)
+            .ok_or_else(|| anyhow!("Docker Hub did not return an anonymous pull token"))?;
+        let url = Url::parse(&format!("{REGISTRY}/v2/{repository}/manifests/{tag}"))?;
+        let response = self
+            .client
+            .head(url)
+            .bearer_auth(token)
+            .header(
+                header::ACCEPT,
+                "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json",
+            )
+            .send()
+            .await
+            .context("resolve Docker Hub image digest")?;
+        if !response.status().is_success() {
+            bail!(
+                "Docker Hub tag lookup failed with status {}",
+                response.status()
+            );
+        }
+        let digest = response
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|value| value.to_str().ok())
+            .filter(|digest| valid_digest(digest))
+            .ok_or_else(|| anyhow!("Docker Hub response did not contain a valid SHA-256 digest"))?;
+        Ok(format!("{repository}@{digest}"))
+    }
+}
+
+pub struct DockerHubStorePlugin {
+    api: Box<dyn DockerHubApi>,
+}
+
+impl Default for DockerHubStorePlugin {
+    fn default() -> Self {
+        Self::new(HttpDockerHubApi::new().expect("fixed Docker Hub client config is valid"))
+    }
+}
+
+impl DockerHubStorePlugin {
+    pub fn new(api: impl DockerHubApi + 'static) -> Self {
+        Self { api: Box::new(api) }
+    }
+}
+
+#[async_trait]
+impl Plugin for DockerHubStorePlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "docker-hub.store".into(),
+            name: "Docker Hub app store".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+            tier: PluginTier::CompileTime,
+            platforms: vec!["linux".into()],
+        }
+    }
+
+    fn operations(&self) -> Vec<PluginOperation> {
+        vec![
+            PluginOperation {
+                id: "search".into(),
+                title: "Search Docker Hub images".into(),
+                description: "Search public Docker Hub repositories by phrase; results are metadata only and are not installed workloads.".into(),
+                kind: OperationKind::Query,
+                capability: "app.catalog.view".into(),
+                input_example: serde_json::json!({"query":"media server"}),
+            },
+            PluginOperation {
+                id: "resolve".into(),
+                title: "Resolve image tag to digest".into(),
+                description: "Resolve a selected Docker Hub tag to an immutable SHA-256 image digest.".into(),
+                kind: OperationKind::Query,
+                capability: "app.catalog.view".into(),
+                input_example: serde_json::json!({"repository":"library/nginx","tag":"latest"}),
+            },
+        ]
+    }
+
+    fn operation_resource(&self, operation: &str, input: &Value) -> Result<String> {
+        match operation {
+            "search" => {
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("Docker Hub search accepts only a search phrase")
+                }
+                validate_query(input.get("query").and_then(Value::as_str).unwrap_or(""))?
+            }
+            "resolve" => {
+                if input.as_object().is_none_or(|object| object.len() != 2) {
+                    bail!("Docker Hub tag resolution accepts only a repository and tag")
+                }
+                canonical_repository(
+                    input
+                        .get("repository")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )?;
+                validate_tag(input.get("tag").and_then(Value::as_str).unwrap_or(""))?;
+            }
+            _ => bail!("unknown Docker Hub operation"),
+        }
+        Ok("plugin:docker-hub.store".into())
+    }
+
+    async fn invoke(&self, operation: &str, input: Value) -> Result<Value> {
+        match operation {
+            "search" => {
+                self.operation_resource(operation, &input)?;
+                let query = input.get("query").and_then(Value::as_str).unwrap_or("");
+                validate_query(query)?;
+                Ok(serde_json::to_value(self.api.search(query).await?)?)
+            }
+            "resolve" => {
+                self.operation_resource(operation, &input)?;
+                let repository = canonical_repository(
+                    input
+                        .get("repository")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )?;
+                let tag = input.get("tag").and_then(Value::as_str).unwrap_or("");
+                validate_tag(tag)?;
+                Ok(serde_json::json!({"image":self.api.resolve(&repository, tag).await?}))
+            }
+            _ => bail!("unknown Docker Hub operation"),
+        }
+    }
+}
+
+fn validate_query(query: &str) -> Result<()> {
+    let query = query.trim();
+    if query.is_empty()
+        || query.len() > 100
+        || query.contains("://")
+        || query.chars().any(char::is_control)
+    {
+        bail!("enter a Docker Hub search phrase of 1 to 100 characters")
+    }
+    Ok(())
+}
+
+fn search_url(query: &str) -> Result<Url> {
+    validate_query(query)?;
+    let mut url = Url::parse(HUB_SEARCH_API)?;
+    url.query_pairs_mut()
+        .append_pair("query", query.trim())
+        .append_pair("page", &SEARCH_PAGE.to_string())
+        .append_pair("page_size", &SEARCH_PAGE_SIZE.to_string());
+    Ok(url)
+}
+
+fn canonical_repository(repository: &str) -> Result<String> {
+    let repository = repository.trim();
+    let namespace = repository.split('/').next().unwrap_or_default();
+    if repository.is_empty()
+        || repository.len() > 255
+        || repository.starts_with('/')
+        || repository.ends_with('/')
+        || repository.contains("//")
+        || (repository.contains('/') && namespace.contains('.'))
+        || repository.split('/').any(|part| {
+            part.is_empty()
+                || part.len() > 128
+                || matches!(part, "." | "..")
+                || !part.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'.' | b'_' | b'-')
+                })
+        })
+    {
+        bail!("Docker Hub repository name is invalid")
+    }
+    Ok(if repository.contains('/') {
+        repository.to_owned()
+    } else {
+        format!("library/{repository}")
+    })
+}
+
+fn validate_tag(tag: &str) -> Result<()> {
+    if tag.is_empty()
+        || tag.len() > 128
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        bail!("Docker Hub tag is invalid")
+    }
+    Ok(())
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct FakeHub(Mutex<Vec<String>>);
+    #[async_trait]
+    impl DockerHubApi for FakeHub {
+        async fn search(&self, query: &str) -> Result<Vec<HubResult>> {
+            self.0.lock().unwrap().push(format!("search:{query}"));
+            Ok(vec![HubResult {
+                repository: "library/nginx".into(),
+                description: "web server".into(),
+                stars: 1,
+                official: true,
+            }])
+        }
+        async fn resolve(&self, repository: &str, tag: &str) -> Result<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("resolve:{repository}:{tag}"));
+            Ok(format!("{repository}@sha256:{}", "a".repeat(64)))
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_returns_discoverable_and_pinned_images_without_network() {
+        let fake = FakeHub(Mutex::new(Vec::new()));
+        let plugin = DockerHubStorePlugin::new(fake);
+        let results = plugin
+            .invoke("search", serde_json::json!({"query":"nginx"}))
+            .await
+            .unwrap();
+        assert_eq!(results[0]["repository"], "library/nginx");
+        let resolved = plugin
+            .invoke(
+                "resolve",
+                serde_json::json!({"repository":"nginx","tag":"latest"}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resolved["image"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("@sha256:{}", "a".repeat(64)))
+        );
+    }
+
+    #[test]
+    fn rejects_url_shaped_inputs_and_mutable_digest_results() {
+        assert!(validate_query("https://127.0.0.1/").is_err());
+        assert!(validate_query("   ").is_err());
+        assert!(validate_query(&"x".repeat(101)).is_err());
+        assert!(canonical_repository("evil.example/x").is_err());
+        assert!(validate_tag("latest;curl").is_err());
+        assert!(!valid_digest("sha256:latest"));
+        assert!(valid_digest(&format!("sha256:{}", "f".repeat(64))));
+    }
+
+    #[test]
+    fn search_phrases_allow_spaces_without_becoming_repository_paths() {
+        assert!(validate_query("media server").is_ok());
+        assert!(validate_query("postgres database").is_ok());
+        assert!(validate_query("linuxserver jellyfin").is_ok());
+    }
+
+    #[test]
+    fn search_url_is_fixed_and_limits_pagination() {
+        let url = search_url("media server").unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("hub.docker.com"));
+        assert_eq!(url.path(), "/v2/search/repositories/");
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query.get("query").map(String::as_str), Some("media server"));
+        assert_eq!(query.get("page").map(String::as_str), Some("1"));
+        assert_eq!(query.get("page_size").map(String::as_str), Some("25"));
+        assert!(search_url("https://example.invalid").is_err());
+    }
+
+    #[test]
+    fn search_response_is_mapped_to_canonical_safe_repositories() {
+        let page: SearchPage = serde_json::from_value(serde_json::json!({
+            "count": 2,
+            "next": "https://attacker.invalid/?page=2",
+            "results": [
+                {"repo_name":"nginx","short_description":"web server","star_count":123,"is_official":true},
+                {"repo_name":"linuxserver/jellyfin","short_description":"media server","star_count":42,"is_official":false}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(page.results.len(), 2);
+        assert_eq!(
+            canonical_repository(&page.results[0].repo_name).unwrap(),
+            "library/nginx"
+        );
+        assert_eq!(page.results[0].star_count, 123);
+        assert!(page.results[0].is_official);
+        assert_eq!(
+            canonical_repository(&page.results[1].repo_name).unwrap(),
+            "linuxserver/jellyfin"
+        );
+        assert!(!page.results[1].is_official);
+        assert_eq!(
+            SEARCH_PAGE, 1,
+            "the provider does not follow Docker Hub's next URL"
+        );
+        assert_eq!(SEARCH_PAGE_SIZE, 25);
+    }
+
+    #[test]
+    fn malformed_repository_names_from_search_results_are_rejected() {
+        assert!(canonical_repository("attacker.example/images").is_err());
+        assert!(canonical_repository("library/../../etc").is_err());
+    }
+}

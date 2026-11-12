@@ -1,15 +1,31 @@
+#[cfg(target_os = "linux")]
+use anyhow::Context;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
+#[cfg(target_os = "linux")]
+use homekhelper_privileged::{
+    ManagedBackupSnapshotCleanup, ManagedVolumeCopy, ManagedVolumeCopyRecovery,
+    ManagedVolumeCopyRollback, ManagedVolumeRetirement, ManagedVolumeRoot, PrivilegedRequest,
+    PrivilegedResponse,
+};
 use serde::Serialize;
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct StorageDevice {
     pub id: String,
     pub size_bytes: u64,
     pub rotational: Option<bool>,
+    /// Live Linux block major:minor, used by destructive providers to detect device replacement
+    /// between inventory and the privileged operation. Not a hardware serial number.
+    pub identity: Option<String>,
 }
 
 /// A mounted filesystem discovered from the live operating-system view.  This is intentionally
@@ -26,13 +42,99 @@ pub struct StorageFilesystem {
     pub managed_workloads: bool,
     pub snapshots: bool,
     pub subvolumes: bool,
+    /// `None` means the platform's discovery API did not expose a reliable volume-level value.
+    pub read_only: Option<bool>,
+    /// Active filesystem-wide compression mount option, when the OS reports one. A forced
+    /// Btrfs policy is prefixed with `force:` (for example, `force:zstd:3`). This is not the
+    /// per-subvolume policy used for managed application data.
+    pub active_mount_compression: Option<String>,
+    pub note: String,
+}
+
+/// Read-only assessment of the filesystem which would contain a managed workload path. The
+/// target path need not exist yet; callers must still repeat filesystem and ACL checks at the
+/// point of mutation.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ManagedWorkloadTarget {
+    pub path: String,
+    pub mount_path: String,
+    pub filesystem_type: String,
+    pub eligible: bool,
+    pub read_only: Option<bool>,
+    pub volume_strategy: String,
+    pub compression_support: String,
+    pub snapshots: bool,
     pub note: String,
 }
 
 /// Read-only, on-demand device inventory. Storage mutation, pools, RAID, and ZFS remain
 /// separate privileged provider plugins; the core daemon never treats persisted metadata as
 /// evidence that a device is currently attached.
-pub struct StoragePlugin;
+#[derive(Default)]
+pub struct StoragePlugin {
+    #[cfg(target_os = "linux")]
+    helper_socket: Option<PathBuf>,
+}
+
+impl StoragePlugin {
+    pub fn with_helper_socket(socket: Option<PathBuf>) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                helper_socket: socket,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = socket;
+            Self::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn call_helper(&self, request: PrivilegedRequest) -> Result<PrivilegedResponse> {
+        self.call_helper_with_timeout(request, Duration::from_secs(5))
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn call_helper_with_timeout(
+        &self,
+        request: PrivilegedRequest,
+        timeout: Duration,
+    ) -> Result<PrivilegedResponse> {
+        let socket = self
+            .helper_socket
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("privileged storage helper is unavailable"))?;
+        let bytes = serde_json::to_vec(&request)?;
+        if bytes.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("managed storage request exceeds the privileged helper limit")
+        }
+        let response = tokio::time::timeout(timeout, async {
+            let mut stream = tokio::net::UnixStream::connect(socket).await?;
+            stream.write_all(&bytes).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                bail!("privileged storage response exceeds its limit")
+            }
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<PrivilegedResponse>(&response)?)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("privileged storage helper timed out"))??;
+        match response {
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged storage request rejected: {message}")
+            }
+            response => Ok(response),
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn parse_sectors(value: &str) -> Result<u64> {
@@ -64,10 +166,23 @@ fn inventory() -> Result<Vec<StorageDevice>> {
                 "1" => Some(true),
                 _ => None,
             });
+        let identity = std::fs::metadata(PathBuf::from("/dev").join(&id))
+            .ok()
+            .and_then(|metadata| {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                metadata.file_type().is_block_device().then(|| {
+                    format!(
+                        "{}:{}",
+                        libc::major(metadata.rdev()),
+                        libc::minor(metadata.rdev())
+                    )
+                })
+            });
         devices.push(StorageDevice {
             id,
             size_bytes,
             rotational,
+            identity,
         });
     }
     devices.sort_by(|left, right| left.id.cmp(&right.id));
@@ -133,12 +248,36 @@ fn filesystem_inventory_from_mountinfo(input: &str) -> Vec<StorageFilesystem> {
         let after: Vec<_> = after_separator.split_whitespace().collect();
         // mountinfo has: id parent major:minor root mount-point options [optional...] -
         // filesystem source super-options. We only need root/mount-point and the post-dash data.
-        if before.len() < 5 || after.len() < 2 {
+        if before.len() < 6 || after.len() < 2 {
             continue;
         }
         let filesystem_type = after[0];
         let (support, managed_workloads, snapshots, subvolumes, note) =
             filesystem_support(filesystem_type);
+        let mount_options: Vec<_> = before[5].split(',').collect();
+        let super_options: Vec<_> = after
+            .last()
+            .copied()
+            .unwrap_or_default()
+            .split(',')
+            .collect();
+        let active_mount_compression = if filesystem_type == "btrfs" {
+            // `compress-force` is a distinct Btrfs mount policy. Expose it explicitly so the
+            // storage UI does not report a forced policy as absent (or as ordinary `compress`).
+            // The returned value is intentionally a display value, not a policy to replay.
+            super_options.iter().rev().find_map(|option| {
+                option
+                    .strip_prefix("compress=")
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        option
+                            .strip_prefix("compress-force=")
+                            .map(|value| format!("force:{value}"))
+                    })
+            })
+        } else {
+            None
+        };
         filesystems.push(StorageFilesystem {
             source: unescape_mount_field(after[1]),
             mount_path: unescape_mount_field(before[4]),
@@ -147,11 +286,70 @@ fn filesystem_inventory_from_mountinfo(input: &str) -> Vec<StorageFilesystem> {
             managed_workloads,
             snapshots,
             subvolumes,
+            read_only: Some(mount_options.contains(&"ro")),
+            active_mount_compression,
             note: note.into(),
         });
     }
     filesystems.sort_by(|left, right| left.mount_path.cmp(&right.mount_path));
     filesystems
+}
+
+fn inspect_managed_workload_target(
+    filesystems: &[StorageFilesystem],
+    path: &str,
+) -> Result<ManagedWorkloadTarget> {
+    use std::path::{Component, Path};
+
+    let target = Path::new(path);
+    if !target.is_absolute()
+        || target.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::CurDir | Component::Prefix(_)
+            )
+        })
+    {
+        bail!("managed workload path must be a normalized absolute path")
+    }
+    let filesystem = filesystems
+        .iter()
+        .filter(|filesystem| target.starts_with(Path::new(&filesystem.mount_path)))
+        .max_by_key(|filesystem| Path::new(&filesystem.mount_path).components().count())
+        .ok_or_else(|| anyhow::anyhow!("no mounted filesystem contains the requested path"))?;
+    let eligible = filesystem.managed_workloads && filesystem.read_only != Some(true);
+    let volume_strategy = match filesystem.filesystem_type.as_str() {
+        "btrfs" => "isolated_btrfs_subvolume",
+        "apfs" => "dedicated_apfs_volume",
+        _ => "managed_directory_without_native_subvolume",
+    };
+    let compression_support = match filesystem.filesystem_type.as_str() {
+        "btrfs" => "per_volume_btrfs_policy",
+        "apfs" => "apfs_volume_policy_only",
+        _ => "filesystem_does_not_provide_managed_compression",
+    };
+    let note = if filesystem.read_only == Some(true) {
+        "The containing filesystem is mounted read-only. Choose another storage root."
+    } else if !filesystem.managed_workloads {
+        "This filesystem is not approved for HomeKhelper-managed workloads."
+    } else if filesystem.filesystem_type == "btrfs" {
+        "Btrfs supports isolated workload subvolumes; select the per-volume compression policy when creating the volume."
+    } else if filesystem.filesystem_type == "apfs" {
+        "APFS supports dedicated workload volumes. Compression and snapshot guarantees are platform-provider capabilities."
+    } else {
+        "Compatibility filesystem: workloads can use managed directories, but native subvolume, compression, and snapshot guarantees are unavailable."
+    };
+    Ok(ManagedWorkloadTarget {
+        path: path.into(),
+        mount_path: filesystem.mount_path.clone(),
+        filesystem_type: filesystem.filesystem_type.clone(),
+        eligible,
+        read_only: filesystem.read_only,
+        volume_strategy: volume_strategy.into(),
+        compression_support: compression_support.into(),
+        snapshots: filesystem.snapshots,
+        note: note.into(),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -245,6 +443,7 @@ fn macos_devices(value: &serde_json::Value) -> Result<Vec<StorageDevice>> {
             id: id.into(),
             size_bytes,
             rotational: None,
+            identity: None,
         });
     }
     result.sort_by(|left, right| left.id.cmp(&right.id));
@@ -285,6 +484,7 @@ pub fn apfs_inventory_json() -> Result<serde_json::Value> {
             } else {
                 point.into()
             };
+            volume["ReadOnlyVolume"] = info["ReadOnlyVolume"].clone();
         }
     }
     Ok(value)
@@ -308,16 +508,83 @@ fn filesystem_inventory() -> Result<Vec<StorageFilesystem>> {
             let source = volume["DeviceIdentifier"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("diskutil APFS device identifier is missing"))?;
+            let roles = volume["Roles"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("diskutil APFS volume roles are missing"))?;
+            let is_managed_workload = apfs_managed_workload(
+                mount_path,
+                &roles
+                    .iter()
+                    .map(|role| role.as_str())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| anyhow::anyhow!("diskutil APFS volume role is invalid"))?,
+            );
+            let (support, managed_workloads, note) = if is_managed_workload {
+                (
+                    "recommended",
+                    true,
+                    "Dedicated HomeKhelper APFS workload volume. Snapshot operations remain limited to the APFS provider capabilities.",
+                )
+            } else {
+                (
+                    "compatibility",
+                    false,
+                    "Visible APFS volume; managed workload allocation requires an enrolled dedicated volume from storage.apfs.",
+                )
+            };
             filesystems.push(StorageFilesystem {
-                source: format!("/dev/{source}"), mount_path: mount_path.into(),
-                filesystem_type: "apfs".into(), support: "recommended".into(),
-                managed_workloads: true, snapshots: false, subvolumes: false,
-                note: "APFS uses dedicated managed volumes; snapshot capabilities are provided separately by SnapshotFS.".into(),
+                source: format!("/dev/{source}"),
+                mount_path: mount_path.into(),
+                filesystem_type: "apfs".into(),
+                support: support.into(),
+                managed_workloads,
+                snapshots: false,
+                subvolumes: false,
+                read_only: volume["ReadOnlyVolume"].as_bool(),
+                active_mount_compression: None,
+                note: note.into(),
             });
         }
     }
     filesystems.sort_by(|left, right| left.mount_path.cmp(&right.mount_path));
     Ok(filesystems)
+}
+
+/// Only a path reserved by the privileged APFS provider can identify a HomeKhelper-managed
+/// workload volume. APFS exposes ordinary user, system, recovery, and preboot volumes in the
+/// same inventory, so filesystem type alone must never make an arbitrary mounted volume eligible.
+#[cfg(any(target_os = "macos", test))]
+fn apfs_managed_mount_path(mount_path: &str) -> bool {
+    use std::path::{Component, Path};
+
+    const ROOT: &str = "/Library/Application Support/HomeKhelper/apfs";
+    let path = Path::new(mount_path);
+    let Ok(relative) = path.strip_prefix(ROOT) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let Some(Component::Normal(id)) = components.next() else {
+        return false;
+    };
+    if components.next().is_some() {
+        return false;
+    }
+    let Some(id) = id.to_str() else {
+        return false;
+    };
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn apfs_managed_workload(mount_path: &str, roles: &[&str]) -> bool {
+    apfs_managed_mount_path(mount_path) && roles.is_empty()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -362,7 +629,7 @@ impl Plugin for StoragePlugin {
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![
+        let operations = vec![
             PluginOperation {
                 id: "list".into(),
                 title: "List storage devices".into(),
@@ -381,16 +648,246 @@ impl Plugin for StoragePlugin {
                 capability: "storage.view".into(),
                 input_example: serde_json::json!({}),
             },
-        ]
+            PluginOperation {
+                id: "inspect_workload_target".into(),
+                title: "Inspect application storage target".into(),
+                description: "Resolve the live mounted filesystem for an absolute managed-workload path and show its Btrfs/APFS/compatibility capabilities without changing storage.".into(),
+                kind: OperationKind::Query,
+                capability: "storage.view".into(),
+                input_example: serde_json::json!({"path":"/var/lib/homekhelper/apps/example/data"}),
+            },
+        ];
+        #[cfg(target_os = "linux")]
+        let operations = {
+            let mut operations = operations;
+            if self.helper_socket.is_some() {
+                operations.extend([
+                PluginOperation {
+                    id: "list_backup_snapshot_leases".into(),
+                    title: "Review backup snapshot leases".into(),
+                    description: "Show helper-owned read-only app-volume snapshots that may need cleanup after an interrupted backup. Paths and host filesystem details are never exposed.".into(),
+                    kind: OperationKind::Query,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({}),
+                },
+                PluginOperation {
+                    id: "cleanup_backup_snapshot_lease".into(),
+                    title: "Clean up an old backup snapshot".into(),
+                    description: "Remove one snapshot lease at least 24 hours old after confirming its backup job is no longer running. This is irreversible; active jobs must not be cleaned up.".into(),
+                    kind: OperationKind::Command,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({
+                        "lease_id":"123e4567-e89b-42d3-a456-426614174000",
+                        "confirmation":"CLEAN UP STALE BACKUP SNAPSHOT 123e4567-e89b-42d3-a456-426614174000"
+                    }),
+                },
+                PluginOperation {
+                    id: "preflight_managed_volume_copy".into(),
+                    title: "Check managed-volume migration access".into(),
+                    description: "Authorize a managed-volume copy without touching its source or destination.".into(),
+                    kind: OperationKind::Query,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({"runtime":"docker","container":"media-server","volume":"config","source_root":"default","target_root":"fast-storage","compression":"zstd","confirmation":"COPY MANAGED VOLUME media-server/config FROM default TO fast-storage"}),
+                },
+                PluginOperation {
+                    id: "list_workload_roots".into(),
+                    title: "List managed workload roots".into(),
+                    description: "Show the registered storage roots used by Docker and Podman managed volumes.".into(),
+                    kind: OperationKind::Query,
+                    capability: "storage.view".into(),
+                    input_example: serde_json::json!({}),
+                },
+                PluginOperation {
+                    id: "register_workload_root".into(),
+                    title: "Register a Btrfs workload root".into(),
+                    description: "Create the reserved HomeKhelper container-volume directory on a writable Btrfs mount. The helper verifies the live mount and never formats it.".into(),
+                    kind: OperationKind::Command,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({"id":"fast-storage","mount_path":"/mnt/data"}),
+                },
+                PluginOperation {
+                    id: "unregister_workload_root".into(),
+                    title: "Unregister an empty workload root".into(),
+                    description: "Remove a storage-root registration only when its managed directory is empty. Workload data is never recursively deleted.".into(),
+                    kind: OperationKind::Command,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({"id":"fast-storage"}),
+                },
+                PluginOperation {
+                    id: "copy_managed_volume".into(),
+                    title: "Copy a managed application volume".into(),
+                    description: "Copy a stopped application's Btrfs subvolume to another registered Btrfs root. The original remains intact until you verify the copy and separately remove it.".into(),
+                    kind: OperationKind::Command,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({
+                        "runtime":"docker",
+                        "container":"media-server",
+                        "volume":"config",
+                        "source_root":"default",
+                        "target_root":"fast-storage",
+                        "compression":"zstd",
+                        "confirmation":"COPY MANAGED VOLUME media-server/config FROM default TO fast-storage"
+                    }),
+                },
+                PluginOperation {
+                    id: "recover_managed_volume_copies".into(),
+                    title: "Recover interrupted volume copies".into(),
+                    description: "Remove only temporary Btrfs snapshots or receive subvolumes left by an interrupted copy. Final volume data and the original source are never deleted.".into(),
+                    kind: OperationKind::Command,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({
+                        "runtime":"docker",
+                        "container":"media-server",
+                        "source_root":"default",
+                        "target_root":"fast-storage",
+                        "confirmation":"RECOVER MANAGED VOLUME COPIES media-server FROM default TO fast-storage"
+                    }),
+                },
+                PluginOperation {
+                    id: "rollback_managed_volume_copy".into(),
+                    title: "Roll back a copied volume".into(),
+                    description: "Remove only a copied destination whose Btrfs UUID matches the receipt returned by that copy. The original source must still exist and the workload must be absent.".into(),
+                    kind: OperationKind::Command,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({
+                        "runtime":"docker",
+                        "container":"media-server",
+                        "volume":"config",
+                        "source_root":"default",
+                        "target_root":"fast-storage",
+                        "target_subvolume_uuid":"123e4567-e89b-42d3-a456-426614174000",
+                        "confirmation":"ROLL BACK MANAGED VOLUME COPY media-server/config FROM default TO fast-storage UUID 123e4567-e89b-42d3-a456-426614174000"
+                    }),
+                },
+                PluginOperation {
+                    id: "retire_managed_volume".into(),
+                    title: "Retire the old application volume".into(),
+                    description: "After verifying the migrated copy, remove exactly the old source Btrfs subvolume. The workload must be stopped or removed; the target copy is checked and never deleted. This is irreversible and requires the full confirmation phrase.".into(),
+                    kind: OperationKind::Command,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({
+                        "runtime":"docker",
+                        "container":"media-server",
+                        "volume":"config",
+                        "source_root":"default",
+                        "target_root":"fast-storage",
+                        "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage"
+                    }),
+                },
+                ]);
+            }
+            operations
+        };
+        operations
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        #[cfg(target_os = "linux")]
+        match operation {
+            "list_workload_roots" if input.is_null() || input == &serde_json::json!({}) => {
+                return Ok("plugin:storage.core/workload-roots".into());
+            }
+            "register_workload_root" => {
+                if !input.is_object()
+                    || input.as_object().is_some_and(|object| {
+                        object.len() != 2
+                            || !object.contains_key("id")
+                            || !object.contains_key("mount_path")
+                    })
+                {
+                    bail!("register_workload_root requires only id and mount_path")
+                }
+                let id = input["id"]
+                    .as_str()
+                    .context("workload root id is missing")?;
+                homekhelper_privileged::validate_managed_volume_root_id(id)?;
+                let mount_path = input["mount_path"]
+                    .as_str()
+                    .context("workload root mount_path is missing")?;
+                homekhelper_privileged::validate_managed_volume_mount_path(std::path::Path::new(
+                    mount_path,
+                ))?;
+                return Ok(format!("storage:workload-root:{id}"));
+            }
+            "unregister_workload_root" => {
+                if !input.is_object()
+                    || input
+                        .as_object()
+                        .is_some_and(|object| object.len() != 1 || !object.contains_key("id"))
+                {
+                    bail!("unregister_workload_root requires only id")
+                }
+                let id = input["id"]
+                    .as_str()
+                    .context("workload root id is missing")?;
+                homekhelper_privileged::validate_managed_volume_root_id(id)?;
+                return Ok(format!("storage:workload-root:{id}"));
+            }
+            "copy_managed_volume" | "preflight_managed_volume_copy" => {
+                let copy: ManagedVolumeCopy = serde_json::from_value(input.clone())
+                    .context("copy_managed_volume input is invalid")?;
+                homekhelper_privileged::validate_managed_volume_copy(&copy)?;
+                return Ok(format!(
+                    "storage:workload-volume:{}/{}",
+                    copy.container, copy.volume
+                ));
+            }
+            "recover_managed_volume_copies" => {
+                let recovery: ManagedVolumeCopyRecovery = serde_json::from_value(input.clone())
+                    .context("recover_managed_volume_copies input is invalid")?;
+                homekhelper_privileged::validate_managed_volume_copy_recovery(&recovery)?;
+                return Ok(format!(
+                    "storage:workload-volume:{}/recovery",
+                    recovery.container
+                ));
+            }
+            "rollback_managed_volume_copy" => {
+                let rollback: ManagedVolumeCopyRollback = serde_json::from_value(input.clone())
+                    .context("rollback_managed_volume_copy input is invalid")?;
+                homekhelper_privileged::validate_managed_volume_copy_rollback(&rollback)?;
+                return Ok(format!(
+                    "storage:workload-volume:{}/{}",
+                    rollback.container, rollback.volume
+                ));
+            }
+            "retire_managed_volume" => {
+                let retirement: ManagedVolumeRetirement = serde_json::from_value(input.clone())
+                    .context("retire_managed_volume input is invalid")?;
+                homekhelper_privileged::validate_managed_volume_retirement(&retirement)?;
+                return Ok(format!(
+                    "storage:workload-volume:{}/{}",
+                    retirement.container, retirement.volume
+                ));
+            }
+            _ => {}
+        }
+        if operation == "inspect_workload_target" {
+            if !input.is_object()
+                || input
+                    .as_object()
+                    .is_some_and(|object| object.len() != 1 || !object.contains_key("path"))
+                || input["path"].as_str().is_none()
+            {
+                bail!("inspect_workload_target requires only an absolute path")
+            }
+            return Ok("plugin:storage.core/filesystems".into());
+        }
         if input.is_null() || input == &serde_json::json!({}) {
             return match operation {
                 "list" => Ok("plugin:storage.core".into()),
                 "list_filesystems" => Ok("plugin:storage.core/filesystems".into()),
+                "list_backup_snapshot_leases" => Ok("plugin:storage.core/backup-snapshots".into()),
                 _ => bail!("unknown storage operation or invalid input"),
             };
+        }
+        if operation == "cleanup_backup_snapshot_lease" {
+            let cleanup: ManagedBackupSnapshotCleanup = serde_json::from_value(input.clone())
+                .context("cleanup_backup_snapshot_lease input is invalid")?;
+            homekhelper_privileged::validate_managed_backup_snapshot_cleanup(&cleanup)?;
+            return Ok(format!(
+                "plugin:storage.core/backup-snapshot:{}",
+                cleanup.lease_id
+            ));
         }
         bail!("unknown storage operation or invalid input")
     }
@@ -401,9 +898,208 @@ impl Plugin for StoragePlugin {
             "list" => Ok(serde_json::to_value(
                 tokio::task::spawn_blocking(inventory).await??,
             )?),
+            #[cfg(target_os = "linux")]
+            "list_backup_snapshot_leases" => {
+                match self
+                    .call_helper(PrivilegedRequest::ListManagedBackupSnapshots)
+                    .await?
+                {
+                    PrivilegedResponse::ManagedBackupSnapshots { leases } => {
+                        Ok(serde_json::to_value(leases)?)
+                    }
+                    _ => bail!("privileged storage helper returned an unexpected response"),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "cleanup_backup_snapshot_lease" => {
+                let cleanup: ManagedBackupSnapshotCleanup = serde_json::from_value(input)?;
+                match self
+                    .call_helper(PrivilegedRequest::CleanupManagedBackupSnapshot {
+                        cleanup: cleanup.clone(),
+                    })
+                    .await?
+                {
+                    PrivilegedResponse::ManagedBackupSnapshotCleaned {
+                        lease_id,
+                        already_released,
+                    } => Ok(serde_json::json!({
+                        "lease_id":lease_id,
+                        "already_released":already_released
+                    })),
+                    _ => bail!("privileged storage helper returned an unexpected response"),
+                }
+            }
             "list_filesystems" => Ok(serde_json::to_value(
                 tokio::task::spawn_blocking(filesystem_inventory).await??,
             )?),
+            "inspect_workload_target" => {
+                let path = input["path"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("managed workload path is missing"))?
+                    .to_owned();
+                let filesystems = tokio::task::spawn_blocking(filesystem_inventory).await??;
+                Ok(serde_json::to_value(inspect_managed_workload_target(
+                    &filesystems,
+                    &path,
+                )?)?)
+            }
+            #[cfg(target_os = "linux")]
+            "list_workload_roots" => match self
+                .call_helper(PrivilegedRequest::ListManagedVolumeRoots)
+                .await?
+            {
+                PrivilegedResponse::ManagedVolumeRoots { roots } => {
+                    Ok(serde_json::to_value(roots)?)
+                }
+                _ => bail!("privileged storage helper returned an unexpected response"),
+            },
+            #[cfg(target_os = "linux")]
+            "register_workload_root" => {
+                let id = input["id"]
+                    .as_str()
+                    .context("workload root id is missing")?;
+                let mount_path = input["mount_path"]
+                    .as_str()
+                    .context("workload root mount_path is missing")?;
+                match self
+                    .call_helper(PrivilegedRequest::RegisterManagedVolumeRoot {
+                        id: id.to_owned(),
+                        mount_path: PathBuf::from(mount_path),
+                    })
+                    .await?
+                {
+                    PrivilegedResponse::ManagedVolumeRoots { roots } => {
+                        let root: &ManagedVolumeRoot = roots
+                            .first()
+                            .context("privileged storage helper returned no registered root")?;
+                        Ok(serde_json::to_value(root)?)
+                    }
+                    _ => bail!("privileged storage helper returned an unexpected response"),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "unregister_workload_root" => {
+                let id = input["id"]
+                    .as_str()
+                    .context("workload root id is missing")?;
+                match self
+                    .call_helper(PrivilegedRequest::UnregisterManagedVolumeRoot {
+                        id: id.to_owned(),
+                    })
+                    .await?
+                {
+                    PrivilegedResponse::Applied => Ok(serde_json::json!({"removed":true})),
+                    _ => bail!("privileged storage helper returned an unexpected response"),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "preflight_managed_volume_copy" => {
+                let copy: ManagedVolumeCopy = serde_json::from_value(input)?;
+                Ok(
+                    serde_json::json!({"authorized":true,"container":copy.container,"volume":copy.volume}),
+                )
+            }
+            #[cfg(target_os = "linux")]
+            "copy_managed_volume" => {
+                let copy: ManagedVolumeCopy = serde_json::from_value(input)?;
+                match self
+                    .call_helper_with_timeout(
+                        PrivilegedRequest::CopyManagedVolume { copy: copy.clone() },
+                        Duration::from_secs(24 * 60 * 60),
+                    )
+                    .await?
+                {
+                    PrivilegedResponse::ManagedVolumeCopied {
+                        container,
+                        volume,
+                        source_root,
+                        target_root,
+                        target_subvolume_uuid,
+                    } => Ok(serde_json::json!({
+                        "container":container,
+                        "volume":volume,
+                        "source_root":source_root,
+                        "target_root":target_root,
+                        "source_retained":true,
+                        "target_subvolume_uuid":target_subvolume_uuid
+                    })),
+                    _ => bail!("privileged storage helper returned an unexpected response"),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "recover_managed_volume_copies" => {
+                let recovery: ManagedVolumeCopyRecovery = serde_json::from_value(input)?;
+                match self
+                    .call_helper(PrivilegedRequest::RecoverManagedVolumeCopies {
+                        recovery: recovery.clone(),
+                    })
+                    .await?
+                {
+                    PrivilegedResponse::ManagedVolumeCopiesRecovered {
+                        container,
+                        source_root,
+                        target_root,
+                        removed_subvolumes,
+                    } => Ok(serde_json::json!({
+                        "container":container,
+                        "source_root":source_root,
+                        "target_root":target_root,
+                        "removed_subvolumes":removed_subvolumes
+                    })),
+                    _ => bail!("privileged storage helper returned an unexpected response"),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "rollback_managed_volume_copy" => {
+                let rollback: ManagedVolumeCopyRollback = serde_json::from_value(input)?;
+                match self
+                    .call_helper(PrivilegedRequest::RollbackManagedVolumeCopy {
+                        rollback: rollback.clone(),
+                    })
+                    .await?
+                {
+                    PrivilegedResponse::ManagedVolumeCopyRolledBack {
+                        container,
+                        volume,
+                        source_root,
+                        target_root,
+                        already_rolled_back,
+                    } => Ok(serde_json::json!({
+                        "container":container,
+                        "volume":volume,
+                        "source_root":source_root,
+                        "target_root":target_root,
+                        "already_rolled_back":already_rolled_back,
+                        "source_retained":true
+                    })),
+                    _ => bail!("privileged storage helper returned an unexpected response"),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "retire_managed_volume" => {
+                let retirement: ManagedVolumeRetirement = serde_json::from_value(input)?;
+                match self
+                    .call_helper(PrivilegedRequest::RetireManagedVolume {
+                        retirement: retirement.clone(),
+                    })
+                    .await?
+                {
+                    PrivilegedResponse::ManagedVolumeRetired {
+                        container,
+                        volume,
+                        source_root,
+                        target_root,
+                    } => Ok(serde_json::json!({
+                        "container":container,
+                        "volume":volume,
+                        "source_root":source_root,
+                        "target_root":target_root,
+                        "source_retired":true,
+                        "target_retained":true
+                    })),
+                    _ => bail!("privileged storage helper returned an unexpected response"),
+                }
+            }
             _ => bail!("unknown storage operation or invalid input"),
         }
     }
@@ -411,6 +1107,29 @@ impl Plugin for StoragePlugin {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_reserved_uuid_apfs_mount_paths_are_managed_workload_roots() {
+        assert!(super::apfs_managed_mount_path(
+            "/Library/Application Support/HomeKhelper/apfs/00000000-0000-0000-0000-000000000001"
+        ));
+        let managed_path =
+            "/Library/Application Support/HomeKhelper/apfs/00000000-0000-0000-0000-000000000001";
+        assert!(super::apfs_managed_workload(managed_path, &[]));
+        assert!(!super::apfs_managed_workload(managed_path, &["System"]));
+        assert!(!super::apfs_managed_workload(managed_path, &["Data"]));
+        for path in [
+            "/",
+            "/System/Volumes/Data",
+            "/Volumes/Family",
+            "/Library/Application Support/HomeKhelper/apfs",
+            "/Library/Application Support/HomeKhelper/apfs/not-a-uuid",
+            "/Library/Application Support/HomeKhelper/apfs/00000000-0000-0000-0000-000000000001/nested",
+            "/Library/Application Support/HomeKhelper/apfs/../other/00000000-0000-0000-0000-000000000001",
+        ] {
+            assert!(!super::apfs_managed_mount_path(path), "accepted {path}");
+        }
+    }
+
     #[test]
     fn macos_inventory_preserves_live_disk_identity_and_capacity() {
         let devices = super::macos_devices(&serde_json::json!({"AllDisksAndPartitions":[{"DeviceIdentifier":"disk0","Size":4096}]})).unwrap();
@@ -431,17 +1150,20 @@ mod tests {
     #[test]
     fn classifies_btrfs_and_compatibility_filesystems_from_live_format() {
         let inventory = super::filesystem_inventory_from_mountinfo(
-            "31 22 0:28 / /srv/homekhelper rw,relatime - btrfs /dev/vdb rw\n\
+            "31 22 0:28 / /srv/homekhelper rw,relatime - btrfs /dev/vdb rw,compress=zstd:3\n\
              32 22 0:29 / /media/exchange rw,relatime - ntfs3 /dev/sdc1 rw\n\
-             33 22 0:30 / /var/lib/data rw,relatime - ext4 /dev/vda2 rw\n",
+             33 22 0:30 / /var/lib/data rw,relatime - ext4 /dev/vda2 rw\n\
+             34 22 0:31 / /srv/readonly ro,relatime - btrfs /dev/vdc ro\n",
         );
-        assert_eq!(inventory.len(), 3);
+        assert_eq!(inventory.len(), 4);
         let btrfs = inventory
             .iter()
             .find(|filesystem| filesystem.filesystem_type == "btrfs")
             .unwrap();
         assert_eq!(btrfs.support, "recommended");
         assert!(btrfs.managed_workloads && btrfs.snapshots && btrfs.subvolumes);
+        assert_eq!(btrfs.read_only, Some(false));
+        assert_eq!(btrfs.active_mount_compression.as_deref(), Some("zstd:3"));
         assert_eq!(
             inventory
                 .iter()
@@ -456,5 +1178,673 @@ mod tests {
             .unwrap();
         assert!(ext4.managed_workloads);
         assert!(!ext4.snapshots && !ext4.subvolumes);
+        let readonly_target =
+            super::inspect_managed_workload_target(&inventory, "/srv/readonly/apps/example/data")
+                .unwrap();
+        assert_eq!(readonly_target.mount_path, "/srv/readonly");
+        assert!(!readonly_target.eligible);
+        let btrfs_target = super::inspect_managed_workload_target(
+            &inventory,
+            "/srv/homekhelper/apps/example/data",
+        )
+        .unwrap();
+        assert!(btrfs_target.eligible);
+        assert_eq!(btrfs_target.volume_strategy, "isolated_btrfs_subvolume");
+        assert_eq!(btrfs_target.compression_support, "per_volume_btrfs_policy");
+        assert!(btrfs_target.snapshots);
+        assert!(super::inspect_managed_workload_target(&inventory, "srv/homekhelper/app").is_err());
+        assert!(
+            super::inspect_managed_workload_target(&inventory, "/srv/homekhelper/../etc").is_err()
+        );
+        assert!(
+            super::inspect_managed_workload_target(&inventory, "/srv/homekhelper2/data").is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reports_btrfs_compress_force_without_confusing_it_with_regular_compression() {
+        let inventory = super::filesystem_inventory_from_mountinfo(
+            "31 22 0:28 / /srv/forced rw,relatime - btrfs /dev/vdb rw,compress-force=zstd:3\n\
+             32 22 0:29 / /srv/ordinary rw,relatime - btrfs /dev/vdc rw,compress=zstd:1\n",
+        );
+
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(
+            inventory[0].active_mount_compression.as_deref(),
+            Some("force:zstd:3")
+        );
+        assert_eq!(
+            inventory[1].active_mount_compression.as_deref(),
+            Some("zstd:1")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workload_target_query_has_a_narrow_input_contract() {
+        use homekhelper_plugin_api::Plugin;
+
+        let plugin = super::StoragePlugin::default();
+        assert_eq!(
+            plugin
+                .operation_resource(
+                    "inspect_workload_target",
+                    &serde_json::json!({"path":"/srv/apps"}),
+                )
+                .unwrap(),
+            "plugin:storage.core/filesystems"
+        );
+        assert!(
+            plugin
+                .operation_resource(
+                    "inspect_workload_target",
+                    &serde_json::json!({"path":"/srv/apps","device":"/dev/sda"}),
+                )
+                .is_err()
+        );
+        assert!(
+            plugin
+                .operation_resource("inspect_workload_target", &serde_json::json!({"path":123}),)
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workload_root_operations_are_opt_in_and_resource_scoped() {
+        use homekhelper_plugin_api::Plugin;
+
+        let disabled = super::StoragePlugin::default();
+        assert!(
+            disabled
+                .operations()
+                .iter()
+                .all(|operation| operation.id != "register_workload_root")
+        );
+
+        let enabled = super::StoragePlugin::with_helper_socket(Some(
+            "/run/homekhelper/privileged.sock".into(),
+        ));
+        let operations = enabled.operations();
+        assert!(operations.iter().any(|operation| {
+            operation.id == "register_workload_root" && operation.capability == "storage.manage"
+        }));
+        assert!(operations.iter().any(|operation| {
+            operation.id == "retire_managed_volume" && operation.capability == "storage.manage"
+        }));
+        assert_eq!(
+            enabled
+                .operation_resource(
+                    "register_workload_root",
+                    &serde_json::json!({"id":"fast-storage","mount_path":"/mnt/data"}),
+                )
+                .unwrap(),
+            "storage:workload-root:fast-storage"
+        );
+        assert!(
+            enabled
+                .operation_resource(
+                    "register_workload_root",
+                    &serde_json::json!({"id":"default","mount_path":"/mnt/data"}),
+                )
+                .is_err()
+        );
+        let retirement = serde_json::json!({
+            "runtime":"podman",
+            "container":"media-server",
+            "volume":"config",
+            "source_root":"default",
+            "target_root":"fast-storage",
+            "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage"
+        });
+        assert_eq!(
+            enabled
+                .operation_resource("retire_managed_volume", &retirement)
+                .unwrap(),
+            "storage:workload-volume:media-server/config"
+        );
+        let rollback = serde_json::json!({
+            "runtime":"podman",
+            "container":"media-server",
+            "volume":"config",
+            "source_root":"default",
+            "target_root":"fast-storage",
+            "target_subvolume_uuid":"123e4567-e89b-42d3-a456-426614174000",
+            "confirmation":"ROLL BACK MANAGED VOLUME COPY media-server/config FROM default TO fast-storage UUID 123e4567-e89b-42d3-a456-426614174000"
+        });
+        assert_eq!(
+            enabled
+                .operation_resource("rollback_managed_volume_copy", &rollback)
+                .unwrap(),
+            "storage:workload-volume:media-server/config"
+        );
+        assert_eq!(
+            enabled
+                .operation_resource("list_backup_snapshot_leases", &serde_json::json!({}))
+                .unwrap(),
+            "plugin:storage.core/backup-snapshots"
+        );
+        assert_eq!(
+            enabled
+                .operation_resource(
+                    "cleanup_backup_snapshot_lease",
+                    &serde_json::json!({
+                        "lease_id":"123e4567-e89b-42d3-a456-426614174000",
+                        "confirmation":"CLEAN UP STALE BACKUP SNAPSHOT 123e4567-e89b-42d3-a456-426614174000"
+                    }),
+                )
+                .unwrap(),
+            "plugin:storage.core/backup-snapshot:123e4567-e89b-42d3-a456-426614174000"
+        );
+        assert!(
+            enabled
+                .operation_resource(
+                    "retire_managed_volume",
+                    &serde_json::json!({
+                        "runtime":"podman",
+                        "container":"media-server",
+                        "volume":"config",
+                        "source_root":"default",
+                        "target_root":"fast-storage",
+                        "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config"
+                    }),
+                )
+                .is_err()
+        );
+        assert!(
+            enabled
+                .operation_resource(
+                    "register_workload_root",
+                    &serde_json::json!({"id":"fast-storage","mount_path":"/","device":"/dev/sda"}),
+                )
+                .is_err()
+        );
+        assert_eq!(
+            enabled
+                .operation_resource(
+                    "unregister_workload_root",
+                    &serde_json::json!({"id":"fast-storage"}),
+                )
+                .unwrap(),
+            "storage:workload-root:fast-storage"
+        );
+        assert_eq!(
+            enabled
+                .operation_resource(
+                    "copy_managed_volume",
+                    &serde_json::json!({
+                        "runtime":"docker",
+                        "container":"media-server",
+                        "volume":"config",
+                        "source_root":"default",
+                        "target_root":"fast-storage",
+                        "compression":"zstd",
+                        "confirmation":"COPY MANAGED VOLUME media-server/config FROM default TO fast-storage"
+                    }),
+                )
+                .unwrap(),
+            "storage:workload-volume:media-server/config"
+        );
+        assert!(
+            enabled
+                .operation_resource(
+                    "copy_managed_volume",
+                    &serde_json::json!({
+                        "runtime":"docker",
+                        "container":"media-server",
+                        "volume":"config",
+                        "source_root":"default",
+                        "target_root":"fast-storage",
+                        "confirmation":"COPY MANAGED VOLUME wrong"
+                    }),
+                )
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_volume_copy_forwards_roots_compression_and_retained_source() {
+        use homekhelper_plugin_api::Plugin;
+        use homekhelper_privileged::{
+            ContainerRuntime, ContainerVolumeBtrfsCompression, PrivilegedRequest,
+            PrivilegedResponse,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let socket = std::path::Path::new("/tmp").join(format!(
+            "hks-storage-copy-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+            match request {
+                PrivilegedRequest::CopyManagedVolume { copy } => {
+                    assert_eq!(copy.runtime, ContainerRuntime::Podman);
+                    assert_eq!(copy.container, "media-app");
+                    assert_eq!(copy.volume, "config");
+                    assert_eq!(copy.source_root, "default");
+                    assert_eq!(copy.target_root, "fast-btrfs");
+                    assert_eq!(
+                        copy.compression,
+                        Some(ContainerVolumeBtrfsCompression::Zstd)
+                    );
+                    assert_eq!(
+                        copy.confirmation,
+                        "COPY MANAGED VOLUME media-app/config FROM default TO fast-btrfs"
+                    );
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::ManagedVolumeCopied {
+                        container: "media-app".into(),
+                        volume: "config".into(),
+                        source_root: "default".into(),
+                        target_root: "fast-btrfs".into(),
+                        target_subvolume_uuid: "123e4567-e89b-42d3-a456-426614174000".into(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let plugin = super::StoragePlugin::with_helper_socket(Some(socket.clone()));
+        let result = plugin
+            .invoke(
+                "copy_managed_volume",
+                serde_json::json!({
+                    "runtime":"podman",
+                    "container":"media-app",
+                    "volume":"config",
+                    "source_root":"default",
+                    "target_root":"fast-btrfs",
+                    "compression":"zstd",
+                    "confirmation":"COPY MANAGED VOLUME media-app/config FROM default TO fast-btrfs"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "container":"media-app",
+                "volume":"config",
+                "source_root":"default",
+                "target_root":"fast-btrfs",
+                "source_retained":true,
+                "target_subvolume_uuid":"123e4567-e89b-42d3-a456-426614174000"
+            })
+        );
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_volume_copy_rollback_forwards_receipt_and_retains_source() {
+        use homekhelper_plugin_api::Plugin;
+        use homekhelper_privileged::{
+            ContainerRuntime, ManagedVolumeCopyRollback, PrivilegedRequest, PrivilegedResponse,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let receipt = "123e4567-e89b-42d3-a456-426614174000";
+        let socket = std::env::temp_dir().join(format!(
+            "hks-storage-copy-rollback-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            match serde_json::from_slice::<PrivilegedRequest>(&bytes).unwrap() {
+                PrivilegedRequest::RollbackManagedVolumeCopy { rollback } => {
+                    assert_eq!(rollback.runtime, ContainerRuntime::Podman);
+                    assert_eq!(rollback.container, "media-app");
+                    assert_eq!(rollback.volume, "config");
+                    assert_eq!(rollback.source_root, "default");
+                    assert_eq!(rollback.target_root, "fast-btrfs");
+                    assert_eq!(rollback.target_subvolume_uuid, receipt);
+                    assert_eq!(
+                        rollback.confirmation,
+                        "ROLL BACK MANAGED VOLUME COPY media-app/config FROM default TO fast-btrfs UUID 123e4567-e89b-42d3-a456-426614174000"
+                    );
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::ManagedVolumeCopyRolledBack {
+                        container: "media-app".into(),
+                        volume: "config".into(),
+                        source_root: "default".into(),
+                        target_root: "fast-btrfs".into(),
+                        already_rolled_back: false,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let plugin = super::StoragePlugin::with_helper_socket(Some(socket.clone()));
+        let result = plugin
+            .invoke(
+                "rollback_managed_volume_copy",
+                serde_json::to_value(ManagedVolumeCopyRollback {
+                    runtime: ContainerRuntime::Podman,
+                    container: "media-app".into(),
+                    volume: "config".into(),
+                    source_root: "default".into(),
+                    target_root: "fast-btrfs".into(),
+                    target_subvolume_uuid: receipt.into(),
+                    confirmation: format!(
+                        "ROLL BACK MANAGED VOLUME COPY media-app/config FROM default TO fast-btrfs UUID {receipt}"
+                    ),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "container":"media-app",
+                "volume":"config",
+                "source_root":"default",
+                "target_root":"fast-btrfs",
+                "already_rolled_back":false,
+                "source_retained":true
+            })
+        );
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_volume_retirement_sends_only_confirmed_source_identity() {
+        use homekhelper_plugin_api::Plugin;
+        use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let socket = std::env::temp_dir().join(format!(
+            "hks-storage-retire-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+            match request {
+                PrivilegedRequest::RetireManagedVolume { retirement } => {
+                    assert_eq!(retirement.runtime, ContainerRuntime::Podman);
+                    assert_eq!(retirement.container, "media-app");
+                    assert_eq!(retirement.volume, "config");
+                    assert_eq!(retirement.source_root, "default");
+                    assert_eq!(retirement.target_root, "fast-btrfs");
+                    assert_eq!(
+                        retirement.confirmation,
+                        "RETIRE OLD MANAGED VOLUME media-app/config FROM default AFTER COPY TO fast-btrfs"
+                    );
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::ManagedVolumeRetired {
+                        container: "media-app".into(),
+                        volume: "config".into(),
+                        source_root: "default".into(),
+                        target_root: "fast-btrfs".into(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let plugin = super::StoragePlugin::with_helper_socket(Some(socket.clone()));
+        let result = plugin
+            .invoke(
+                "retire_managed_volume",
+                serde_json::json!({
+                    "runtime":"podman",
+                    "container":"media-app",
+                    "volume":"config",
+                    "source_root":"default",
+                    "target_root":"fast-btrfs",
+                    "confirmation":"RETIRE OLD MANAGED VOLUME media-app/config FROM default AFTER COPY TO fast-btrfs"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "container":"media-app",
+                "volume":"config",
+                "source_root":"default",
+                "target_root":"fast-btrfs",
+                "source_retired":true,
+                "target_retained":true
+            })
+        );
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn backup_snapshot_inventory_and_cleanup_use_typed_helper_requests() {
+        use homekhelper_plugin_api::Plugin;
+        use homekhelper_privileged::{
+            ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLeaseSummary,
+            ManagedBackupVolumeSource, PrivilegedRequest, PrivilegedResponse,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let lease_id = "123e4567-e89b-42d3-a456-426614174000";
+        let socket = std::env::temp_dir().join(format!(
+            "hks-storage-snapshot-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<PrivilegedRequest>(&bytes).unwrap(),
+                PrivilegedRequest::ListManagedBackupSnapshots
+            ));
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::ManagedBackupSnapshots {
+                        leases: vec![ManagedBackupSnapshotLeaseSummary {
+                            lease_id: lease_id.into(),
+                            source: ManagedBackupVolumeSource {
+                                storage_root_id: "fast-btrfs".into(),
+                                app_id: "media-server".into(),
+                                volume_id: "config".into(),
+                                quiesce_runtime: None,
+                            },
+                            created_at_unix_seconds: 1_800_000_000,
+                        }],
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            match serde_json::from_slice::<PrivilegedRequest>(&bytes).unwrap() {
+                PrivilegedRequest::CleanupManagedBackupSnapshot { cleanup } => {
+                    assert_eq!(cleanup.lease_id, lease_id);
+                    assert_eq!(
+                        cleanup.confirmation,
+                        "CLEAN UP STALE BACKUP SNAPSHOT 123e4567-e89b-42d3-a456-426614174000"
+                    );
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::ManagedBackupSnapshotCleaned {
+                        lease_id: lease_id.into(),
+                        already_released: false,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let plugin = super::StoragePlugin::with_helper_socket(Some(socket.clone()));
+        let inventory = plugin
+            .invoke("list_backup_snapshot_leases", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(inventory[0]["lease_id"], lease_id);
+        assert_eq!(inventory[0]["source"]["volume_id"], "config");
+        assert_eq!(inventory[0]["created_at_unix_seconds"], 1_800_000_000_u64);
+        assert!(inventory[0].get("snapshot_path").is_none());
+
+        let cleanup = ManagedBackupSnapshotCleanup {
+            lease_id: lease_id.into(),
+            confirmation: format!("CLEAN UP STALE BACKUP SNAPSHOT {lease_id}"),
+        };
+        let result = plugin
+            .invoke(
+                "cleanup_backup_snapshot_lease",
+                serde_json::to_value(cleanup).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({"lease_id":lease_id,"already_released":false})
+        );
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_volume_recovery_forwards_only_confirmed_root_pair() {
+        use homekhelper_plugin_api::Plugin;
+        use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let socket = std::path::Path::new("/tmp").join(format!(
+            "hks-storage-recovery-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+            match request {
+                PrivilegedRequest::RecoverManagedVolumeCopies { recovery } => {
+                    assert_eq!(recovery.runtime, ContainerRuntime::Docker);
+                    assert_eq!(recovery.container, "media-app");
+                    assert_eq!(recovery.source_root, "default");
+                    assert_eq!(recovery.target_root, "fast-btrfs");
+                    assert_eq!(
+                        recovery.confirmation,
+                        "RECOVER MANAGED VOLUME COPIES media-app FROM default TO fast-btrfs"
+                    );
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::ManagedVolumeCopiesRecovered {
+                        container: "media-app".into(),
+                        source_root: "default".into(),
+                        target_root: "fast-btrfs".into(),
+                        removed_subvolumes: 2,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let plugin = super::StoragePlugin::with_helper_socket(Some(socket.clone()));
+        let result = plugin
+            .invoke(
+                "recover_managed_volume_copies",
+                serde_json::json!({
+                    "runtime":"docker",
+                    "container":"media-app",
+                    "source_root":"default",
+                    "target_root":"fast-btrfs",
+                    "confirmation":"RECOVER MANAGED VOLUME COPIES media-app FROM default TO fast-btrfs"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "container":"media-app",
+                "source_root":"default",
+                "target_root":"fast-btrfs",
+                "removed_subvolumes":2
+            })
+        );
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
     }
 }

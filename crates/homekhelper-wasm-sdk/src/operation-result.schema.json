@@ -1,0 +1,13 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "json": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "json"
+  ],
+  "title": "operation-result",
+  "type": "object"
+}

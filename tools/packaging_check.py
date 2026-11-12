@@ -6,14 +6,16 @@ from __future__ import annotations
 import configparser
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def check_systemd() -> None:
-    parser = configparser.ConfigParser(interpolation=None)
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
     parser.optionxform = str
     parser.read(ROOT / "packaging/systemd/homekhelperd.service")
     service = parser["Service"]
@@ -33,6 +35,9 @@ def check_systemd() -> None:
         "RestrictRealtime": "yes",
         "SystemCallArchitectures": "native",
         "StateDirectory": "homekhelper",
+        # Storage providers mount in the host namespace. The daemon must receive those mount
+        # events while keeping its own mount changes private to the service.
+        "MountFlags": "slave",
         "SystemCallFilter": "~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap",
     }
     for key, value in expected.items():
@@ -46,6 +51,111 @@ def check_systemd() -> None:
         raise RuntimeError("systemd unit must resolve the generation only in its privileged pre-start")
     if service.get("ExecStart") != "/usr/bin/homekhelper-generation-resolver --execute":
         raise RuntimeError("systemd unit must use the fixed generation resolver executable")
+
+
+def check_component_worker_systemd() -> None:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.read(ROOT / "packaging/systemd/homekhelperd.service")
+    daemon = parser["Service"]
+    if daemon.get("MemoryDenyWriteExecute") != "yes":
+        raise RuntimeError("component support must preserve daemon W^X enforcement")
+    if "homekhelper-wasm-component-worker.socket" in daemon.get("Wants", "") \
+        or "homekhelper-wasm-component-worker.socket" in daemon.get("After", ""):
+        raise RuntimeError("the default daemon unit must not depend on the optional component worker")
+    if "HOMEKHELPER_WASM_COMPONENT_SOCKET=/run/homekhelper/wasm-component.sock" not in daemon.get(
+        "Environment", ""
+    ):
+        raise RuntimeError("daemon and component worker socket paths must match")
+
+    parser.read(ROOT / "packaging/systemd/homekhelper-wasm-component-worker.service")
+    worker = parser["Service"]
+    expected_worker = {
+        "User": "homekhelper-wasm",
+        "Group": "homekhelper-wasm",
+        "ExecStart": "/usr/bin/homekhelper-wasm-component-worker --socket-worker",
+        "MemoryDenyWriteExecute": "no",
+        "MemoryMax": "512M",
+        "RestrictAddressFamilies": "AF_UNIX",
+        "PrivateNetwork": "yes",
+        "NoNewPrivileges": "yes",
+        "CapabilityBoundingSet": "",
+    }
+    for key, value in expected_worker.items():
+        if worker.get(key) != value:
+            raise RuntimeError(f"isolated component worker must set {key}={value}")
+
+    parser.read(ROOT / "packaging/systemd/homekhelper-wasm-component-worker.socket")
+    socket = parser["Socket"]
+    if socket.get("ListenStream") != "/run/homekhelper/wasm-component.sock":
+        raise RuntimeError("component worker socket path does not match the daemon")
+    if socket.get("SocketGroup") != "homekhelper" or socket.get("SocketMode") != "0660":
+        raise RuntimeError("component worker socket must grant access only to the daemon group")
+    if socket.get("Service") != "homekhelper-wasm-component-worker.service":
+        raise RuntimeError("component socket must activate the isolated worker service")
+
+
+def check_optional_builder_deployment() -> None:
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    parser.optionxform = str
+    parser.read(ROOT / "packaging/systemd/homekhelper-builder.service")
+    builder = parser["Service"]
+    expected = {
+        "User": "homekhelper-builder",
+        "Group": "homekhelper-builder",
+        "UMask": "0077",
+        "NoNewPrivileges": "yes",
+        "PrivateTmp": "yes",
+        "PrivateDevices": "yes",
+        "ProtectSystem": "strict",
+        "ProtectHome": "yes",
+        "RestrictNamespaces": "yes",
+        "MemoryDenyWriteExecute": "yes",
+        "ExecStart": "/usr/bin/corec builder-serve",
+    }
+    for key, value in expected.items():
+        if builder.get(key) != value:
+            raise RuntimeError(f"remote builder service must set {key}={value}")
+    if "--bind" in builder.get("ExecStart", ""):
+        raise RuntimeError("builder service must not override its loopback-only default bind")
+
+    daemon = configparser.ConfigParser(interpolation=None, strict=False)
+    daemon.optionxform = str
+    daemon.read(ROOT / "packaging/systemd/homekhelperd.service")
+    environment_files = daemon["Service"].get("EnvironmentFile", "").splitlines()
+    if "-/etc/homekhelper/builder-client.env" not in environment_files:
+        raise RuntimeError("remote builder client configuration must be optional and absent by default")
+
+    installer = (ROOT / "packaging/install-debian.sh").read_text()
+    if "systemctl enable homekhelper-builder.service" in installer or "enable --now homekhelper-builder.service" in installer:
+        raise RuntimeError("default installation must leave the optional builder disabled")
+    setup = (ROOT / "packaging/homekhelper-builder-setup.sh").read_text()
+    for required in (
+        "corec builder-keygen", "corec builder-public-key", "corec builder-import-base",
+        "systemctl enable --now homekhelper-builder.service",
+        "HOMEKHELPER_PLUGIN_BUILDER_URL", "HTTPS_URL",
+    ):
+        if required not in setup:
+            raise RuntimeError(f"explicit builder deployment flow is missing {required}")
+    proxy = (ROOT / "packaging/reverse-proxy/nginx/homekhelper-builder.conf").read_text()
+    for required in ("listen 443 ssl", "allow 203.0.113.10/32", "deny all", "127.0.0.1:9444"):
+        if required not in proxy:
+            raise RuntimeError(f"builder HTTPS example is missing {required}")
+    client = (ROOT / "crates/homekhelper-daemon/src/plugin_builder.rs").read_text()
+    for required in (
+        'endpoint.scheme() != "https"',
+        "reqwest::redirect::Policy::none()",
+        "verify_build_response",
+        "verify_removal_response",
+    ):
+        if required not in client:
+            raise RuntimeError(f"remote builder client is missing transport/integrity enforcement: {required}")
+    server = (ROOT / "tools/corec/src/builder_server.rs").read_text()
+    if "if !config.bind.ip().is_loopback()" not in server or "has_valid_bearer_token" not in server:
+        raise RuntimeError("builder must enforce loopback binding and bearer authentication")
+    corec = (ROOT / "tools/corec/src/main.rs").read_text()
+    if 'default_value = "127.0.0.1:9444"' not in corec:
+        raise RuntimeError("remote builder default bind must remain loopback-only")
 
 
 def check_privileged_systemd() -> None:
@@ -65,7 +175,7 @@ def check_privileged_systemd() -> None:
         "NoNewPrivileges": "no",
         "RemoveIPC": "yes",
         "PrivateTmp": "no",
-        "PrivateDevices": "yes",
+        "PrivateDevices": "no",
         "ProtectSystem": "no",
         "ProtectHome": "no",
         "ProtectClock": "yes",
@@ -96,6 +206,13 @@ def check_privileged_systemd() -> None:
     # path validation itself.
     if service.get("ReadWritePaths") not in (None, ""):
         raise RuntimeError("host-files helper must not claim a partial ReadWritePaths sandbox")
+    if service.get("ExecStartPost") != "/usr/bin/homekhelper-privileged restore-startup-state":
+        raise RuntimeError("privileged helper must restore owned startup firewall and storage state")
+    unit = parser["Unit"]
+    if not {"netfilter-persistent.service", "nftables.service"}.issubset(
+        set(unit.get("After", "").split())
+    ):
+        raise RuntimeError("privileged helper must restore owned firewall state after distro firewall services")
 
 
 def check_webdav_systemd() -> None:
@@ -147,6 +264,7 @@ def check_debian_installer() -> None:
         'btrfs subvolume create "$state_directory"',
         "exists but is not a Btrfs subvolume",
         "btrfs-progs is required for a Btrfs installation",
+        "the Debian acl package is required for managed Btrfs backup snapshots (install acl)",
         "--artifacts must be a non-symbolic-link directory",
         "missing executable artifact",
         "systemd-analyze verify",
@@ -154,20 +272,388 @@ def check_debian_installer() -> None:
         "homekhelper-generation-resolver",
         "homectl corec",
         "readonly generation_directory='/var/lib/homekhelper-generations'",
+        "readonly privileged_state_directory='/var/lib/homekhelper-privileged'",
+        "validate_root_0700_directory \"$privileged_state_directory\"",
+        "mv -- \"$legacy_container_directory\" \"$destination\"",
+        "homekhelper-container-root-migration-v1",
+        "both legacy and new container roots exist; preserve both",
         "install --directory --owner root --group root --mode 0755 \"$generation_directory\"",
         "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0700 \"$state_directory\"",
         "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0750 \"$share_directory\"",
         "install --directory --owner root --group root --mode 0755 /etc/samba/smb.conf.d /etc/exports.d",
         "systemctl restart homekhelper-privileged.service",
         "systemctl restart homekhelperd.service",
+        'recovery_helper="$template_directory/recover-debian-install.sh"',
+        '"$recovery_helper" --recover',
+        "format homekhelper-installer-recovery-v1",
+        "Preserved recovery snapshot:",
+        "install_atomically \"$recovery_helper\" \"$recovery_target\" 0755",
+        "readonly rollback_directory=$(mktemp -d /var/tmp/homekhelper-installer-rollback.XXXXXXXX)",
+        'cp -a -- "$target" "$rollback_directory/$key"',
+        'rm -rf -- "$rollback_directory"',
+        'refusing to replace a symbolic-link install destination',
+        "HomeKhelper installer rollback restored the previous files and service state.",
+        'cmp --silent -- "${target_sources[$target]}" "$target"',
     )
     for expected in required:
         if expected not in installer:
             raise RuntimeError(f"Debian installer is missing required safety invariant: {expected}")
-    forbidden = ("rm -rf", "mkfs", "parted", "fdisk", "curl |", "wget |")
+    health_start = installer.index("wait_for_daemon_health() {")
+    health_end = installer.index("\n}", health_start)
+    health_check = installer[health_start:health_end]
+    if "return 1" not in health_check or "\n    exit " in health_check or "\n    fail " in health_check:
+        raise RuntimeError(
+            "daemon health checker must return failure so the installer EXIT rollback can finish"
+        )
+    if not installer.index('cp -a -- "$target" "$rollback_directory/$key"') < installer.index(
+        "transaction_started=true"
+    ):
+        raise RuntimeError("installer must capture existing targets before beginning replacement")
+    if not installer.index('mv -f -- "$manifest_temporary" "$rollback_directory/manifest"') < installer.index(
+        "transaction_started=true"
+    ):
+        raise RuntimeError("installer must persist a complete recovery manifest before replacing targets")
+    mutation_start = installer.index("transaction_started=true")
+    if not mutation_start < installer.index(
+        'install_atomically "$recovery_helper" "$recovery_target" 0755', mutation_start
+    ) < installer.index('for binary in "${managed_binaries[@]}"', mutation_start):
+        raise RuntimeError("recovery helper must be installed before other package payloads")
+    if 'trap \'finish_install "$?"\' EXIT' not in installer:
+        raise RuntimeError("installer must route explicit exit failures through the rollback handler")
+    rollback_start = installer.index("finish_install() {")
+    rollback_end = installer.index("\ninstall_atomically() {", rollback_start)
+    rollback = installer[rollback_start:rollback_end]
+    if "unit_index = ${#state_units[@]} - 1" not in rollback:
+        raise RuntimeError("rollback must stop only units captured for this install transaction")
+    if 'for unit in "${state_units[@]}"; do' not in rollback:
+        raise RuntimeError("rollback must restore active state only for captured units")
+    stop_start = rollback.index("unit_index = ${#state_units[@]} - 1")
+    stop_end = rollback.index("for target in", stop_start)
+    if "homekhelper-wasm-component-worker.socket" in rollback[stop_start:stop_end]:
+        raise RuntimeError("legacy package rollback must not stop an uncaptured component worker")
+    forbidden = ("rm -rf /", "rm -rf -- /", "mkfs", "parted", "fdisk", "curl |", "wget |")
     for unsafe in forbidden:
         if unsafe in installer:
             raise RuntimeError(f"Debian installer must not contain destructive command: {unsafe}")
+
+
+def check_privileged_state_boundary() -> None:
+    """Keep privileged durable state outside the daemon's writable systemd paths."""
+    daemon_unit = (ROOT / "packaging/systemd/homekhelperd.service").read_text()
+    if "/var/lib/homekhelper-privileged" in daemon_unit:
+        raise RuntimeError("daemon unit must not receive access to privileged state")
+    helper = (ROOT / "crates/homekhelper-privileged/src/main.rs").read_text()
+    for expected in (
+        'const PRIVILEGED_STATE_DIRECTORY: &str = "/var/lib/homekhelper-privileged"',
+        '"/var/lib/homekhelper-privileged/wireguard-interfaces"',
+        '"/var/lib/homekhelper-privileged/containers"',
+        '"/var/lib/homekhelper-privileged/external-firewall.json"',
+        "libc::O_NOFOLLOW | libc::O_CLOEXEC",
+        "mode() & 0o777 != 0o600",
+        "legacy-imports-complete-v1",
+        "migrate_legacy_privileged_state_at(",
+    ):
+        if expected not in helper:
+            raise RuntimeError(f"privileged helper is missing state boundary invariant: {expected}")
+    recovery = (ROOT / "packaging/recover-debian-install.sh").read_text()
+    for expected in (
+        "container-root-migration-v1.pending",
+        "homekhelper-container-root-migration-v1",
+        "legacy_container=\"$root_directory/var/lib/homekhelper/privileged-containers\"",
+        "new_container=\"$root_directory/var/lib/homekhelper-privileged/containers\"",
+    ):
+        if expected not in recovery:
+            raise RuntimeError(f"installer recovery is missing container-state migration: {expected}")
+    firewall_docs = (ROOT / "docs/plugins/external-firewall.md").read_text()
+    if "/var/lib/homekhelper-privileged/external-firewall.json" not in firewall_docs:
+        raise RuntimeError("external firewall docs do not use the protected state path")
+    for script in (
+        "tools/external_firewall_vm_e2e.sh",
+        "tools/docker_vm_e2e.sh",
+        "tools/podman_vm_e2e.sh",
+        "tools/container_btrfs_vm_e2e.sh",
+        "tools/container_ui_vm_e2e.sh",
+    ):
+        if "/var/lib/homekhelper/privileged-containers" in (ROOT / script).read_text():
+            raise RuntimeError(f"VM fixture still expects the legacy container root: {script}")
+
+
+def check_daemon_storage_mountpoint() -> None:
+    """Keep the daemon's systemd writable path present before namespace setup."""
+    unit = (ROOT / "packaging/systemd/homekhelperd.service").read_text()
+    installer = (ROOT / "packaging/install-debian.sh").read_text()
+    expected_path = "/mnt/homekhelper/storage"
+    if f"ReadWritePaths={expected_path}" not in unit:
+        raise RuntimeError("daemon unit storage path changed without matching installer coverage")
+    required = (
+        f"readonly storage_mount_directory='{expected_path}'",
+        '[[ ! -L $directory ]] || fail "storage mount path must not contain symbolic links:',
+        '[[ ! -e $directory || -d $directory ]] || fail "storage mount path component is not a directory:',
+        "ensure_root_mount_parent /mnt",
+        "ensure_root_mount_parent /mnt/homekhelper",
+        'install --directory --owner root --group "$service_group" --mode 0750',
+        '"$storage_mount_directory"',
+        'if ! findmnt --noheadings --mountpoint "$storage_mount_directory"',
+        "unmounted storage path must be root-owned",
+        "unmounted storage path must not be group/world writable",
+    )
+    for expected in required:
+        if expected not in installer:
+            raise RuntimeError(f"Debian installer does not safely prepare the daemon storage path: {expected}")
+    preparation = installer.index("ensure_root_mount_parent /mnt\n")
+    service_install = installer.index('install_atomically "$template_directory/systemd/$unit"')
+    service_start = installer.index("systemctl restart homekhelperd.service")
+    if not preparation < service_install < service_start:
+        raise RuntimeError("daemon storage mountpoint must exist before units are installed or started")
+
+
+def check_storage_mount_propagation() -> None:
+    """Require host storage mounts to propagate into the daemon's one-way slave namespace."""
+    daemon = (ROOT / "packaging/systemd/homekhelperd.service").read_text()
+    mount = (ROOT / "packaging/systemd/mnt-homekhelper-storage.mount").read_text()
+    installer = (ROOT / "packaging/install-debian.sh").read_text()
+    recovery = (ROOT / "packaging/recover-debian-install.sh").read_text()
+    required_daemon = (
+        "Requires=mnt-homekhelper-storage.mount",
+        "After=network-online.target homekhelper-privileged.service mnt-homekhelper-storage.mount",
+        "MountFlags=slave",
+    )
+    for expected in required_daemon:
+        if expected not in daemon:
+            raise RuntimeError(f"daemon must depend on the shared storage root and remain slave: {expected}")
+    required_mount = (
+        "What=/mnt/homekhelper/storage",
+        "Where=/mnt/homekhelper/storage",
+        "Type=none",
+        "Options=bind,rshared",
+    )
+    for expected in required_mount:
+        if expected not in mount:
+            raise RuntimeError(f"storage propagation mount must set {expected}")
+    if "mnt-homekhelper-storage.mount" not in installer:
+        raise RuntimeError("Debian installer must manage and verify the storage propagation mount")
+    if "etc/systemd/system/mnt-homekhelper-storage.mount" not in recovery:
+        raise RuntimeError("installer recovery must recognize the storage propagation mount unit")
+
+
+def check_daemon_unit_in_isolated_root() -> None:
+    """Parse the service against a temporary root, never the host filesystem."""
+    analyzer = shutil.which("systemd-analyze")
+    if analyzer is None:
+        return
+    unit = ROOT / "packaging/systemd/homekhelperd.service"
+    with tempfile.TemporaryDirectory(prefix="homekhelper-systemd-root-") as directory:
+        root = Path(directory)
+        unit_path = root / "etc/systemd/system/homekhelperd.service"
+        mount_unit_path = root / "etc/systemd/system/mnt-homekhelper-storage.mount"
+        resolver = root / "usr/bin/homekhelper-generation-resolver"
+        mountpoint = root / "mnt/homekhelper/storage"
+        unit_path.parent.mkdir(parents=True)
+        resolver.parent.mkdir(parents=True)
+        mountpoint.mkdir(parents=True)
+        (root / "var/lib/homekhelper").mkdir(parents=True)
+        shutil.copy2(unit, unit_path)
+        shutil.copy2(ROOT / "packaging/systemd/mnt-homekhelper-storage.mount", mount_unit_path)
+        resolver.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        resolver.chmod(0o755)
+        result = subprocess.run(
+            [
+                analyzer,
+                f"--root={root}",
+                "verify",
+                "/etc/systemd/system/homekhelperd.service",
+                "/etc/systemd/system/mnt-homekhelper-storage.mount",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode:
+            raise RuntimeError(
+                "daemon unit failed systemd-analyze in an isolated root fixture: "
+                f"{result.stderr.strip()}"
+            )
+
+
+def check_release_trust_root() -> None:
+    """Prevent world-writable trust roots or key files from authorizing releases."""
+    attestation = (ROOT / "tools/release_attest.sh").read_text()
+    for expected in (
+        "require_trust_directory \"$trust_directory\"",
+        'require_trust_directory "$trust_directory" mutate',
+        "require_trusted_key_file \"$trusted_key\" \"$trust_owner\"",
+        "trust directory must not be group/world writable",
+        "trusted key file must not be group/world writable",
+        "trusted key owner must match its trust directory",
+        "fingerprint PUBLIC_KEY",
+        "EXPECTED_SHA256_FINGERPRINT",
+        "public-key fingerprint does not match the independently verified fingerprint",
+        "trust-add now requires an independently verified SHA-256 fingerprint",
+    ):
+        if expected not in attestation:
+            raise RuntimeError(f"release trust-root hardening is missing: {expected}")
+    if not attestation.index('install -m 0644 -- "$public_key" "$temporary_key"') < attestation.index(
+        'actual_fingerprint=$(public_key_fingerprint "$temporary_key")'
+    ) < attestation.index('mv -- "$temporary_key" "$destination"'):
+        raise RuntimeError("trust import must fingerprint the copied key before making it trusted")
+    test = (ROOT / "tools/release_attest_test.sh").read_text()
+    if "wrong-fingerprint" not in test or "legacy import command" not in test:
+        raise RuntimeError("release trust import tests must cover bad pins and legacy command migration")
+
+
+def check_verified_debian_release_path() -> None:
+    """Require the production wrapper to authenticate and confine archive extraction."""
+    wrapper = (ROOT / "packaging/install-verified-debian.sh").read_text()
+    verifier = (ROOT / "packaging/verify-release.sh").read_text()
+    for expected in (
+        "--archive RELEASE.tar",
+        "--trust-directory /etc/homekhelper/release-trust",
+        '"$verify_helper"',
+        'source "$input_validator"',
+        'homekhelper_validate_release_inputs "$archive" "$manifest" "$signature"',
+        "homekhelper_copy_release_inputs",
+        '"$installer" --artifacts "$artifacts"',
+        "mktemp -d /var/tmp/homekhelper-install.XXXXXXXX",
+        '"$work_directory/release.tar"',
+        '"$work_directory/release.manifest"',
+        '"$work_directory/release.sig"',
+        "--allow-unsupported-filesystem)",
+    ):
+        if expected not in wrapper:
+            raise RuntimeError(f"verified Debian release wrapper is missing: {expected}")
+    if not wrapper.index("homekhelper_validate_release_inputs") < wrapper.index(
+        "homekhelper_copy_release_inputs"
+    ) < wrapper.index('"$verify_helper"'):
+        raise RuntimeError("release inputs must be size-checked and bounded before verification")
+    input_validator = (ROOT / "packaging/release-inputs.sh").read_text()
+    for expected in ("4294967296", "65536", "4096", "! -L $path", 'head -c "$((maximum + 1))"'):
+        if expected not in input_validator:
+            raise RuntimeError(f"verified release input bounds are missing: {expected}")
+    verify_position = verifier.index('"$attester" verify')
+    extract_position = verifier.index("tar --extract --file")
+    if verify_position >= extract_position:
+        raise RuntimeError("release signature must be checked before archive extraction")
+    for expected in (
+        "archive contains an invalid path character",
+        "archive may contain only regular files and directories",
+        "archive contains duplicate members",
+        "release target $release_target does not match this Linux host",
+        "component worker binary requires both its service and socket units",
+        'sha256sum --check --strict ARTIFACTS.sha256',
+    ):
+        if expected not in verifier:
+            raise RuntimeError(f"verified release extraction is missing: {expected}")
+    packager = (ROOT / "tools/release_package.sh").read_text()
+    if '"$source_root/packaging/release-inputs.sh"' not in packager:
+        raise RuntimeError("Linux release package must include the verified installer input validator")
+    candidate = (ROOT / "tools/candidate_artifact.sh").read_text()
+    vm_installer = (ROOT / "tools/install_vm_e2e.sh").read_text()
+    verified_vm_installer = (ROOT / "tools/verified_install_vm_e2e.sh").read_text()
+    package_test = (ROOT / "tools/release_package_test.sh").read_text()
+    for expected in (
+        "artifact_directory/homekhelper-wasm-component-worker",
+        "binaries+=(homekhelper-wasm-component-worker)",
+        "packaging/systemd/homekhelper-wasm-component-worker.service",
+        "packaging/systemd/homekhelper-wasm-component-worker.socket",
+    ):
+        if expected not in packager:
+            raise RuntimeError(f"release packager does not gate the optional component worker: {expected}")
+    for script_name, script in (("candidate artifact builder", candidate), ("installer VM builder", vm_installer)):
+        if "HOMEKHELPER_BUILD_WASM_COMPONENT_WORKER" not in script or "--features worker" not in script:
+            raise RuntimeError(f"{script_name} must expose an explicit opt-in Wasmtime worker build")
+    if "default Linux package contains only the flat Core-WASM runtime" not in package_test:
+        raise RuntimeError("release-package test must cover the worker-free default artifact set")
+    for expected in (
+        "packaging/release-inputs.sh",
+        "oversized-archive.log",
+        "oversized-manifest.log",
+        "oversized-signature.log",
+        "installed artifacts: verified (",
+    ):
+        if expected not in verified_vm_installer:
+            raise RuntimeError(f"signed installer VM test omits: {expected}")
+    recovery_helper = (ROOT / "packaging/recover-debian-install.sh").read_text()
+    for expected in (
+        "homekhelper-installer-recovery-v1",
+        "multiple unfinished transactions exist; preserve them and recover manually",
+        "snapshot files exist without a complete manifest; preserving them for manual recovery",
+        "recovery snapshot digest mismatch",
+        "leaving changed file untouched after interrupted install",
+        "systemctl restart",
+        "restored daemon health endpoint returned a non-ok response",
+        "restored daemon did not answer its local health endpoint after 30 attempts",
+        "for health_attempt in {1..30}",
+    ):
+        if expected not in recovery_helper:
+            raise RuntimeError(f"installer recovery helper is missing safety check: {expected}")
+    diagnostics = (ROOT / "tools/installed_diagnostics.sh").read_text()
+    if "interrupted install snapshot exists" not in diagnostics:
+        raise RuntimeError("installed diagnostics must direct operators to pending recovery")
+    recovery_test = ROOT / "tools/installer_recovery_test.sh"
+    if not recovery_test.is_file():
+        raise RuntimeError("temporary-root interrupted installer recovery regression is missing")
+    vm_test = (ROOT / "tools/verified_install_vm_e2e.sh").read_text()
+    for expected in (
+        "HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E",
+        "[[ $HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E == 1 ]]",
+        "HOMEKHELPER_SIGNED_CANDIDATE_DIR",
+        'candidate_artifact.sh" verify "$candidate_directory"',
+        'candidate packaging differs from the current worktree',
+        "candidate archive contains an unsafe path",
+        "candidate archive contains an unexpected path",
+        "candidate archive may contain only files and directories",
+        "recover-debian-install.sh",
+        "ssh_host == 127.0.0.1",
+        "systemd-detect-virt --vm",
+        'test "$VERSION_ID" = 13',
+        "/var/lib/homekhelper-generations/current",
+        '"$release_attester" sign',
+        '"$trust" --enable',
+        "release archive digest does not match signed manifest",
+        "broken-release.tar",
+        "rollback restored the previous files and service state",
+        "homekhelper-wasm-component-worker.socket",
+        "component worker service must be socket-activated",
+        "previous_active_states",
+        "previous_enable_states",
+        "installed_unit_modes",
+        '"${expected_hashes[$binary]}"',
+        "diagnostics-pending.log",
+        "interrupted install snapshot exists",
+        'homekhelper-reproducible-archive.sh',
+        "/usr/lib/homekhelper/recover-debian-install.sh --recover",
+        "signed candidate install, diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery passed",
+    ):
+        if expected not in vm_test:
+            raise RuntimeError(f"signed installer VM coverage is missing: {expected}")
+    candidate_gate = (ROOT / "tools/verified_install_candidate_vm_e2e.sh").read_text()
+    for expected in (
+        "HOMEKHELPER_RUN_VERIFIED_INSTALL_CANDIDATE_VM_E2E",
+        "/tmp/homekhelper-verified-candidate.XXXXXXXX",
+        "CARGO_BUILD_JOBS=1",
+        "CARGO_NET_OFFLINE=true",
+        "candidate_artifact.sh\" create",
+        "verified_install_vm_e2e.sh",
+        "candidate_artifact.sh\" verify",
+    ):
+        if expected not in candidate_gate:
+            raise RuntimeError(f"fresh signed candidate VM gate is missing: {expected}")
+    candidate_builder = (ROOT / "tools/candidate_artifact.sh").read_text()
+    for expected in (
+        'readonly signing_key="$stage_directory/.candidate-signing-key.pem"',
+        'cp -- "$root_directory/LICENSE" "$stage_directory/LICENSE"',
+        '"$stage_directory/packaging/homekhelper-release-attest.sh"',
+        '"$stage_directory/packaging/homekhelper-diagnostics.sh"',
+        '"$stage_directory/packaging/homekhelper-reproducible-archive.sh"',
+        "LICENSE packaging target/debug target/release",
+    ):
+        if expected not in candidate_builder:
+            raise RuntimeError(f"candidate artifact does not capture ephemeral signed install inputs: {expected}")
+    if not (ROOT / "tools/candidate_artifact_test.sh").is_file():
+        raise RuntimeError("local fake-Cargo candidate artifact regression is missing")
+    harness = (ROOT / "tools/linux_v0_acceptance.sh").read_text()
+    if 'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$record_directory"' not in harness:
+        raise RuntimeError("full Linux acceptance must pass its signed candidate into installer E2E")
 
 
 def check_launchd() -> None:
@@ -266,9 +752,17 @@ def check_shell_syntax() -> None:
 
 def main() -> None:
     check_systemd()
+    check_component_worker_systemd()
+    check_optional_builder_deployment()
     check_privileged_systemd()
     check_webdav_systemd()
     check_debian_installer()
+    check_privileged_state_boundary()
+    check_daemon_storage_mountpoint()
+    check_storage_mount_propagation()
+    check_daemon_unit_in_isolated_root()
+    check_release_trust_root()
+    check_verified_debian_release_path()
     check_launchd()
     check_macos_installer()
     check_shell_syntax()

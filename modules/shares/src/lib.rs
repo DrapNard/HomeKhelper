@@ -79,6 +79,7 @@ pub trait ShareApplier: Send + Sync {
 #[async_trait]
 pub trait SambaAccountApplier: Send + Sync {
     async fn apply_account(&self, account: SambaAccountApply) -> Result<()>;
+    async fn remove_account(&self, username: String) -> Result<()>;
 }
 
 /// Typed client for the separately deployed privileged helper. The daemon never executes a
@@ -150,6 +151,38 @@ impl SambaAccountApplier for UnixSocketShareApplier {
         .await
         .context("privileged Samba helper did not respond within five seconds")?
     }
+
+    async fn remove_account(&self, username: String) -> Result<()> {
+        let request = serde_json::to_vec(&PrivilegedRequest::RemoveSambaAccounts {
+            usernames: vec![username],
+        })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("Samba account removal request exceeds the privileged helper limit")
+        }
+        tokio::time::timeout(HELPER_REQUEST_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|error| anyhow!("connect to privileged Samba helper: {error}"))?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            match serde_json::from_slice(&response)
+                .map_err(|error| anyhow!("invalid privileged Samba response: {error}"))?
+            {
+                PrivilegedResponse::Applied => Ok(()),
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged Samba account removal rejected: {message}")
+                }
+                _ => bail!("privileged Samba helper returned an unexpected response"),
+            }
+        })
+        .await
+        .context("privileged Samba helper did not respond within five seconds")?
+    }
 }
 
 #[async_trait]
@@ -187,7 +220,28 @@ impl ShareApplier for UnixSocketShareApplier {
                     bail!("privileged share helper returned an unexpected host filesystem response")
                 }
                 PrivilegedResponse::StorageFormatted { .. }
-                | PrivilegedResponse::ApfsVolumeManaged { .. } => {
+                | PrivilegedResponse::StorageMounted { .. }
+                | PrivilegedResponse::StorageUnmounted { .. }
+                | PrivilegedResponse::StorageMountRecovered { .. }
+                | PrivilegedResponse::StorageMounts { .. }
+                | PrivilegedResponse::LuksFormatted { .. }
+                | PrivilegedResponse::LuksOpened { .. }
+                | PrivilegedResponse::LuksClosed { .. }
+                | PrivilegedResponse::LuksStatus { .. }
+                | PrivilegedResponse::LuksKeyRotated { .. }
+                | PrivilegedResponse::LuksRecoveryKeyEnrolled { .. }
+                | PrivilegedResponse::LuksRecoveryKeyRemoved { .. }
+                | PrivilegedResponse::LuksRecoveryKeyRotated { .. }
+                | PrivilegedResponse::ApfsVolumeManaged { .. }
+                | PrivilegedResponse::ManagedVolumeRoots { .. }
+                | PrivilegedResponse::ManagedVolumeCopied { .. }
+                | PrivilegedResponse::ManagedVolumeCopiesRecovered { .. }
+                | PrivilegedResponse::ManagedVolumeCopyRolledBack { .. }
+                | PrivilegedResponse::ManagedVolumeRetired { .. }
+                | PrivilegedResponse::ManagedBackupSnapshotCreated { .. }
+                | PrivilegedResponse::ManagedBackupSnapshotReleased { .. }
+                | PrivilegedResponse::ManagedBackupSnapshots { .. }
+                | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. } => {
                     bail!("privileged share helper returned an unexpected storage response")
                 }
                 PrivilegedResponse::PowerScheduled { .. } => {
@@ -326,6 +380,53 @@ impl SharesPlugin {
             .await
     }
 
+    async fn remove_samba_account(&self, username: &str, confirmation: &str) -> Result<()> {
+        if !samba_username(username) {
+            bail!("Samba account username is invalid")
+        }
+        if confirmation != format!("remove-samba-account:{username}") {
+            bail!("Samba account removal confirmation does not match the username")
+        }
+        let store = self.store()?;
+        let value = store
+            .get(SAMBA_ACCOUNTS_NAMESPACE, username)?
+            .ok_or_else(|| anyhow!("Samba account plan does not exist"))?;
+        let plan: SambaAccountPlan = serde_json::from_str(&value)?;
+        Self::validate_samba_account(&plan)?;
+        let password_reference_is_shared = store
+            .list(SAMBA_ACCOUNTS_NAMESPACE)?
+            .into_iter()
+            .filter(|(other_username, _)| other_username != username)
+            .map(|(_, value)| serde_json::from_str::<SambaAccountPlan>(&value))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .any(|other| other.password_secret_key == plan.password_secret_key);
+        if self.list()?.iter().any(|share| {
+            matches!(share.protocol, ShareProtocol::Smb)
+                && share.allowed_users.iter().any(|user| user == username)
+        }) {
+            bail!("Samba account is still authorized for one or more SMB shares")
+        }
+
+        // Remove the authentication identity first. If SecretStore or SQLite cleanup fails, the
+        // desired account plan remains available for an idempotent retry, while no further share
+        // definition can authorize this user. The narrow helper never removes the Unix identity.
+        self.samba_account_applier
+            .as_ref()
+            .ok_or_else(|| anyhow!("Samba account privileged provider is unavailable"))?
+            .remove_account(plan.username.clone())
+            .await?;
+        if !password_reference_is_shared {
+            self.secrets
+                .as_ref()
+                .ok_or_else(|| anyhow!("Samba SecretStore access is unavailable"))?
+                .delete("shares.samba", &plan.password_secret_key)
+                .await?;
+        }
+        store.delete(SAMBA_ACCOUNTS_NAMESPACE, username)?;
+        Ok(())
+    }
+
     fn managed_path(&self, value: &str) -> Result<PathBuf> {
         let relative = Path::new(value);
         if value.is_empty()
@@ -456,6 +557,11 @@ fn portable_identifier(value: &str) -> bool {
 fn samba_username(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
+        && value != "root"
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -589,6 +695,14 @@ impl Plugin for SharesPlugin {
                 capability: "share.manage".into(),
                 input_example: serde_json::json!({"username":"family"}),
             },
+            PluginOperation {
+                id: "remove_samba_account".into(),
+                title: "Remove Samba account".into(),
+                description: "Remove the Samba passdb identity and its stored password reference. The local Unix user and files are not removed; accounts still allowed by a share cannot be removed.".into(),
+                kind: OperationKind::Command,
+                capability: "share.manage".into(),
+                input_example: serde_json::json!({"username":"family","confirmation":"remove-samba-account:family"}),
+            },
         ]
     }
 
@@ -603,7 +717,7 @@ impl Plugin for SharesPlugin {
                     .ok_or_else(|| anyhow!("share id is required"))?;
                 Ok(format!("share:{id}"))
             }
-            "upsert_samba_account" | "provision_samba_account" => {
+            "upsert_samba_account" | "provision_samba_account" | "remove_samba_account" => {
                 let username = input
                     .get("username")
                     .and_then(serde_json::Value::as_str)
@@ -670,6 +784,18 @@ impl Plugin for SharesPlugin {
                 self.provision_samba_account(username).await?;
                 Ok(serde_json::json!({"provisioned": username}))
             }
+            "remove_samba_account" => {
+                let username = input
+                    .get("username")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("Samba account username is required"))?;
+                let confirmation = input
+                    .get("confirmation")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("Samba account removal confirmation is required"))?;
+                self.remove_samba_account(username, confirmation).await?;
+                Ok(serde_json::json!({"removed": username, "unix_identity_preserved": true}))
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -686,6 +812,7 @@ mod tests {
         collections::BTreeMap,
         sync::Arc,
         sync::Mutex,
+        sync::atomic::{AtomicBool, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -693,7 +820,7 @@ mod tests {
 
     struct RejectingApplier;
 
-    struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>);
+    struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>, AtomicBool);
 
     #[async_trait]
     impl SecretStore for TestSecrets {
@@ -716,6 +843,9 @@ mod tests {
                 .cloned())
         }
         async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
+            if self.1.load(Ordering::SeqCst) {
+                bail!("injected SecretStore delete failure")
+            }
             self.0
                 .lock()
                 .unwrap()
@@ -726,10 +856,67 @@ mod tests {
 
     struct CapturingSambaAccountApplier(Mutex<Vec<SambaAccountApply>>);
 
+    #[derive(Default)]
+    struct CapturingSambaAccountLifecycle {
+        provisioned: Mutex<Vec<SambaAccountApply>>,
+        removed: Mutex<Vec<String>>,
+        active: Mutex<BTreeMap<String, String>>,
+        fail_next_provision_before_commit: AtomicBool,
+        fail_next_provision_after_commit: AtomicBool,
+        fail_next_remove_before_commit: AtomicBool,
+        fail_next_remove_after_commit: AtomicBool,
+    }
+
     #[async_trait]
     impl SambaAccountApplier for CapturingSambaAccountApplier {
         async fn apply_account(&self, account: SambaAccountApply) -> Result<()> {
             self.0.lock().unwrap().push(account);
+            Ok(())
+        }
+
+        async fn remove_account(&self, _: String) -> Result<()> {
+            bail!("account removal was not expected in this test")
+        }
+    }
+
+    #[async_trait]
+    impl SambaAccountApplier for CapturingSambaAccountLifecycle {
+        async fn apply_account(&self, account: SambaAccountApply) -> Result<()> {
+            if self
+                .fail_next_provision_before_commit
+                .swap(false, Ordering::SeqCst)
+            {
+                bail!("injected provision failure before helper commit")
+            }
+            self.provisioned.lock().unwrap().push(account.clone());
+            self.active
+                .lock()
+                .unwrap()
+                .insert(account.username.clone(), account.password);
+            if self
+                .fail_next_provision_after_commit
+                .swap(false, Ordering::SeqCst)
+            {
+                bail!("injected provision response loss after helper commit")
+            }
+            Ok(())
+        }
+
+        async fn remove_account(&self, username: String) -> Result<()> {
+            if self
+                .fail_next_remove_before_commit
+                .swap(false, Ordering::SeqCst)
+            {
+                bail!("injected removal failure before helper commit")
+            }
+            self.removed.lock().unwrap().push(username.clone());
+            self.active.lock().unwrap().remove(&username);
+            if self
+                .fail_next_remove_after_commit
+                .swap(false, Ordering::SeqCst)
+            {
+                bail!("injected removal response loss after helper commit")
+            }
             Ok(())
         }
     }
@@ -791,17 +978,30 @@ mod tests {
 
         item.allowed_users = vec!["family\ninclude = /etc/shadow".into()];
         assert!(SharesPlugin::validate(&item).is_err());
+        item.allowed_users = vec!["root".into()];
+        assert!(SharesPlugin::validate(&item).is_err());
 
         item = share(ShareProtocol::Nfs);
         item.allowed_clients = vec!["192.0.2.0/24".into()];
         item.allowed_users = vec!["family".into()];
         assert!(SharesPlugin::validate(&item).is_err());
+
+        assert!(
+            SharesPlugin::validate_samba_account(&SambaAccountPlan {
+                username: "-option".into(),
+                password_secret_key: "password".into(),
+            })
+            .is_err()
+        );
     }
 
     #[tokio::test]
     async fn samba_account_plan_keeps_password_out_of_state_and_resolves_it_only_on_provision() {
         let state = StateStore::open(":memory:").unwrap();
-        let secrets = Arc::new(TestSecrets(Mutex::new(BTreeMap::new())));
+        let secrets = Arc::new(TestSecrets(
+            Mutex::new(BTreeMap::new()),
+            AtomicBool::new(false),
+        ));
         let account_applier = Arc::new(CapturingSambaAccountApplier(Mutex::new(Vec::new())));
         let plugin = SharesPlugin::with_share_and_samba_appliers(
             root(),
@@ -858,6 +1058,355 @@ mod tests {
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].username, "family");
         assert_eq!(applied[0].password, "correct horse battery staple");
+    }
+
+    #[tokio::test]
+    async fn samba_account_lifecycle_retries_after_commit_and_secret_cleanup_failures() {
+        let state = StateStore::open(":memory:").unwrap();
+        let secrets = Arc::new(TestSecrets(
+            Mutex::new(BTreeMap::new()),
+            AtomicBool::new(false),
+        ));
+        secrets
+            .put("shares.samba", "family-password", b"secret")
+            .await
+            .unwrap();
+        let accounts = Arc::new(CapturingSambaAccountLifecycle::default());
+        let plugin = SharesPlugin::with_share_and_samba_appliers(
+            root(),
+            Arc::new(RejectingApplier),
+            secrets.clone(),
+            accounts.clone(),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let plan = SambaAccountPlan {
+            username: "family".into(),
+            password_secret_key: "family-password".into(),
+        };
+        state
+            .put(
+                SAMBA_ACCOUNTS_NAMESPACE,
+                "family",
+                &serde_json::to_string(&plan).unwrap(),
+            )
+            .unwrap();
+
+        // A rejection before commit must leave no active identity and preserve retry inputs.
+        accounts
+            .fail_next_provision_before_commit
+            .store(true, Ordering::SeqCst);
+        assert!(
+            plugin
+                .invoke(
+                    "provision_samba_account",
+                    serde_json::json!({"username":"family"}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(!accounts.active.lock().unwrap().contains_key("family"));
+        assert!(
+            state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            secrets
+                .get("shares.samba", "family-password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Simulate the helper committing the Samba identity while its response is lost.
+        accounts
+            .fail_next_provision_after_commit
+            .store(true, Ordering::SeqCst);
+        assert!(
+            plugin
+                .invoke(
+                    "provision_samba_account",
+                    serde_json::json!({"username":"family"}),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            accounts
+                .active
+                .lock()
+                .unwrap()
+                .get("family")
+                .map(String::as_str),
+            Some("secret")
+        );
+        assert!(
+            state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            secrets
+                .get("shares.samba", "family-password")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"secret".as_slice())
+        );
+        plugin
+            .invoke(
+                "provision_samba_account",
+                serde_json::json!({"username":"family"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accounts.provisioned.lock().unwrap().len(), 2);
+
+        // A rejected removal must preserve the active identity, plan, and secret.
+        accounts
+            .fail_next_remove_before_commit
+            .store(true, Ordering::SeqCst);
+        let remove = serde_json::json!({
+            "username":"family",
+            "confirmation":"remove-samba-account:family"
+        });
+        assert!(
+            plugin
+                .invoke("remove_samba_account", remove.clone())
+                .await
+                .is_err()
+        );
+        assert!(accounts.active.lock().unwrap().contains_key("family"));
+        assert!(
+            state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            secrets
+                .get("shares.samba", "family-password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // A remove can also commit in the helper and lose its reply. The desired plan and
+        // password reference must survive so cleanup is retryable and idempotent.
+        accounts
+            .fail_next_remove_after_commit
+            .store(true, Ordering::SeqCst);
+        assert!(
+            plugin
+                .invoke("remove_samba_account", remove.clone())
+                .await
+                .is_err()
+        );
+        assert!(!accounts.active.lock().unwrap().contains_key("family"));
+        assert!(
+            state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            secrets
+                .get("shares.samba", "family-password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Then make SecretStore cleanup fail after the helper confirms removal.
+        secrets.1.store(true, Ordering::SeqCst);
+        assert!(
+            plugin
+                .invoke("remove_samba_account", remove.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            secrets
+                .get("shares.samba", "family-password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        secrets.1.store(false, Ordering::SeqCst);
+        plugin.invoke("remove_samba_account", remove).await.unwrap();
+        assert!(
+            state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            secrets
+                .get("shares.samba", "family-password")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            &*accounts.removed.lock().unwrap(),
+            &["family", "family", "family"]
+        );
+    }
+
+    #[tokio::test]
+    async fn samba_account_removal_requires_confirmation_and_revokes_only_unreferenced_accounts() {
+        let state = StateStore::open(":memory:").unwrap();
+        let secrets = Arc::new(TestSecrets(
+            Mutex::new(BTreeMap::new()),
+            AtomicBool::new(false),
+        ));
+        secrets
+            .put("shares.samba", "family-password", b"secret")
+            .await
+            .unwrap();
+        let accounts = Arc::new(CapturingSambaAccountLifecycle::default());
+        let plugin = SharesPlugin::with_share_and_samba_appliers(
+            root(),
+            Arc::new(RejectingApplier),
+            secrets.clone(),
+            accounts.clone(),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let plan = SambaAccountPlan {
+            username: "family".into(),
+            password_secret_key: "family-password".into(),
+        };
+        state
+            .put(
+                SAMBA_ACCOUNTS_NAMESPACE,
+                "family",
+                &serde_json::to_string(&plan).unwrap(),
+            )
+            .unwrap();
+
+        assert!(
+            plugin
+                .invoke(
+                    "remove_samba_account",
+                    serde_json::json!({"username":"family","confirmation":"wrong"}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(accounts.removed.lock().unwrap().is_empty());
+
+        state
+            .put(
+                SHARES_NAMESPACE,
+                "family-media",
+                &serde_json::to_string(&Share {
+                    id: "family-media".into(),
+                    name: "Family media".into(),
+                    path: "media".into(),
+                    protocol: ShareProtocol::Smb,
+                    read_only: false,
+                    allowed_clients: Vec::new(),
+                    allowed_users: vec!["family".into()],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(plugin
+            .invoke(
+                "remove_samba_account",
+                serde_json::json!({"username":"family","confirmation":"remove-samba-account:family"}),
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("still authorized"));
+        assert!(accounts.removed.lock().unwrap().is_empty());
+        assert!(
+            state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .is_some()
+        );
+
+        state.delete(SHARES_NAMESPACE, "family-media").unwrap();
+        state
+            .put(
+                SAMBA_ACCOUNTS_NAMESPACE,
+                "family-friend",
+                &serde_json::to_string(&SambaAccountPlan {
+                    username: "family-friend".into(),
+                    password_secret_key: "family-password".into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let result = plugin
+            .invoke(
+                "remove_samba_account",
+                serde_json::json!({"username":"family","confirmation":"remove-samba-account:family"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["unix_identity_preserved"], true);
+        assert_eq!(&*accounts.removed.lock().unwrap(), &["family"]);
+        assert!(
+            state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family-friend")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            secrets
+                .get("shares.samba", "family-password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        plugin
+            .invoke(
+                "remove_samba_account",
+                serde_json::json!({"username":"family-friend","confirmation":"remove-samba-account:family-friend"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            &*accounts.removed.lock().unwrap(),
+            &["family", "family-friend"]
+        );
+        assert!(
+            secrets
+                .get("shares.samba", "family-password")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -979,13 +1528,22 @@ mod tests {
                 &serde_json::to_string(&existing).unwrap(),
             )
             .unwrap();
+        let original_json = state.get(SHARES_NAMESPACE, &existing.id).unwrap();
         let replacement = Share {
             read_only: true,
             ..existing.clone()
         };
         assert!(plugin.upsert(replacement).await.is_err());
+        assert_eq!(
+            state.get(SHARES_NAMESPACE, &existing.id).unwrap(),
+            original_json
+        );
         assert_eq!(plugin.list().unwrap()[0].read_only, existing.read_only);
         assert!(plugin.remove(&existing.id).await.is_err());
+        assert_eq!(
+            state.get(SHARES_NAMESPACE, &existing.id).unwrap(),
+            original_json
+        );
         assert_eq!(plugin.list().unwrap()[0].id, existing.id);
         fs::remove_dir_all(root).unwrap();
     }

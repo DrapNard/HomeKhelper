@@ -12,9 +12,9 @@ readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 
-cargo build -p homekhelperd
+env CARGO_BUILD_JOBS=1 cargo build -p homekhelperd -p homectl
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
-  target/debug/homekhelperd tools/ui_browser_vm_e2e.py tools/passkey_browser_vm_e2e.py "$ssh_target:/tmp/"
+  target/debug/homekhelperd target/debug/homectl tools/ui_browser_vm_e2e.py tools/passkey_browser_vm_e2e.py "$ssh_target:/tmp/"
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<'REMOTE'
 set -euo pipefail
@@ -30,6 +30,33 @@ cleanup() {
 }
 trap cleanup EXIT
 export DEBIAN_FRONTEND=noninteractive
+# The browser E2E runs the daemon as the exact unprivileged service identity used by the package.
+# Provision only that account on a pristine guest, then fail closed if an existing account differs.
+if ! getent group homekhelper >/dev/null; then
+  groupadd --system homekhelper
+fi
+if ! getent passwd homekhelper >/dev/null; then
+  useradd --system --gid homekhelper --home-dir /nonexistent --shell /usr/sbin/nologin homekhelper
+fi
+IFS=: read -r account_name _ account_uid account_gid _ account_home account_shell \
+  < <(getent passwd homekhelper)
+IFS=: read -r group_name _ service_gid _ < <(getent group homekhelper)
+[[ $account_name == homekhelper && $group_name == homekhelper ]] || {
+  printf '%s\n' 'The passkey VM service identity lookup returned an unexpected account or group.' >&2
+  exit 1
+}
+[[ $account_uid =~ ^[0-9]+$ && $account_uid -ge 1 && $account_uid -le 999 ]] || {
+  printf '%s\n' 'The passkey VM service account must have a non-root system UID (1–999).' >&2
+  exit 1
+}
+[[ $account_gid =~ ^[0-9]+$ && $account_gid == "$service_gid" && $account_gid -ge 1 && $account_gid -le 999 ]] || {
+  printf '%s\n' 'The passkey VM service account must use its matching system group as primary group.' >&2
+  exit 1
+}
+[[ $account_home == /nonexistent && $account_shell == /usr/sbin/nologin ]] || {
+  printf '%s\n' 'The passkey VM service account must have no home access and a non-login shell.' >&2
+  exit 1
+}
 command -v certutil >/dev/null || { apt-get update >/dev/null; apt-get install --yes libnss3-tools >/dev/null; }
 command -v nginx >/dev/null || { apt-get update >/dev/null; apt-get install --yes nginx >/dev/null; }
 # The virtual-authenticator flow is browser-level coverage.  A newly provisioned Debian VM does
@@ -41,7 +68,7 @@ openssl req -x509 -new -nodes -newkey rsa:2048 -keyout "$test_root/key.pem" -out
 cat > "$test_root/nginx.conf" <<EOF
 pid $test_root/nginx.pid;
 events { worker_connections 32; }
-http { server { listen 127.0.0.1:$https_port ssl; ssl_certificate $test_root/cert.pem; ssl_certificate_key $test_root/key.pem; location / { proxy_pass http://127.0.0.1:$daemon_port; proxy_set_header Host \$host; } } }
+http { server { listen 127.0.0.1:$https_port ssl; ssl_certificate $test_root/cert.pem; ssl_certificate_key $test_root/key.pem; location / { proxy_pass http://127.0.0.1:$daemon_port; proxy_set_header Host \$http_host; } } }
 EOF
 chown homekhelper:homekhelper "$app_root"
 install -o homekhelper -g homekhelper -m 0755 /tmp/homekhelperd "$app_root/homekhelperd"
@@ -50,6 +77,24 @@ echo $! > "$app_root/daemon.pid"
 for _ in $(seq 1 30); do curl --fail --silent "http://127.0.0.1:$daemon_port/api/v1/health" >/dev/null && break; sleep 1; done
 nginx -c "$test_root/nginx.conf" -p "$test_root"
 password=$(openssl rand -base64 30)
-HOMEKHELPER_PASSKEY_BASE_URL="https://localhost:$https_port" HOMEKHELPER_PASSKEY_CA_CERTIFICATE="$test_root/cert.pem" HOMEKHELPER_PASSKEY_TEST_PASSWORD="$password" python3 /tmp/passkey_browser_vm_e2e.py
+bootstrap=$(python3 - "$password" <<'PY'
+import json
+import sys
+print(json.dumps({"username": "passkey-test", "display_name": "Passkey Test", "password": sys.argv[1]}))
+PY
+)
+bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --header 'content-type: application/json' --data "$bootstrap" \
+  "http://127.0.0.1:$daemon_port/api/v1/auth/bootstrap")
+test "$bootstrap_status" = 201
+recovery_code=$(/tmp/homectl recovery issue-browser-code passkey-test \
+  --state-path "$app_root/homekhelper.db" \
+  --i-understand-this-issues-a-password-reset-code)
+[[ $recovery_code =~ ^[A-Fa-f0-9]{64}$ ]]
+HOMEKHELPER_PASSKEY_BASE_URL="https://localhost:$https_port" \
+  HOMEKHELPER_PASSKEY_CA_CERTIFICATE="$test_root/cert.pem" \
+  HOMEKHELPER_PASSKEY_TEST_PASSWORD="$password" \
+  HOMEKHELPER_PASSKEY_RECOVERY_CODE="$recovery_code" \
+  python3 /tmp/passkey_browser_vm_e2e.py
 REMOTE
 printf '%s\n' 'Reproducible HTTPS passkey VM integration test passed.'

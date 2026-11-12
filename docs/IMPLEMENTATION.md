@@ -39,20 +39,37 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   invocation; LVM mutation remains a separate privileged provider.
 - `power.ups` — optional NUT status snapshot provider with a fixed client command and an explicit
   UPS endpoint; it cannot issue UPS actions and has no polling loop.
-- `storage.raid` — Linux md RAID health inventory read from `/proc/mdstat` on demand; it never
-  assembles, creates, or mutates arrays.
+- `storage.raid` — Linux md RAID inventory from `/proc/mdstat` and macOS AppleRAID membership
+  discovery through `diskutil` on demand; it never assembles, creates, or mutates arrays. AppleRAID
+  health counters remain unavailable; the provider does not infer health from membership. macOS
+  inventory is capped at 128 entries and a 30-second total deadline.
 - `devices.core` — Linux USB and PCI/PCIe inventory read from sysfs only when requested; device
   mutation, driver binding, and hotplug handling remain separate privileged features.
 - `nodes.core` — optional persisted mesh/master-slave membership model with public node identities,
   revocation, and peer-signed short-lived HTTPS endpoint advertisements. Endpoint selection prefers
-  the lowest advertised latency among valid peers, but remains only a routing hint: it does not
-  establish a network or grant resource access until a transport provider is installed.
-- `vpn.wireguard` — optional Linux, secret-free WireGuard status provider. It reads only
-  interface names and peer handshake times, and persists strictly validated interface plans with
-  opaque SecretStore key references rather than private keys. A plan has no live network effect;
-  future typed privileged operations own activation and rollback.
-- `vpn.openvpn` — optional local OpenVPN management-socket status provider. It is activated
-  only with an absolute socket path and can only issue the fixed read-only `status 3` query.
+  fresh authenticated round-trip measurements gathered explicitly on demand; signed advertised
+  latency remains a fallback when no recent measurement exists. Observations expire after 30
+  seconds, failed peers are temporarily excluded, and probes are bounded by peer count, concurrency,
+  response size, cache size, and timeout. No idle polling is used. Endpoint choice remains only a
+  routing hint and does not establish a network or grant resource access. New hints use signed V2
+  per-resource monotonic revisions and issue times; receivers reject stale replays, same-sequence
+  equivocation, and V1 downgrades while retaining verification for stored V1 hints for backward
+  compatibility.
+  Explicit endpoint discovery relays only hints the advertising peer can verify against its own
+  enrolled peer keys.
+- `vpn.wireguard` — optional Linux provider. It reads secret-free interface/handshake status,
+  persists validated plans with opaque SecretStore references, and activates only through the
+  typed privileged helper. Updates snapshot and restore the owned interface on failure. Explicitly
+  interface-bound `vpn.dns` assignments apply resolver addresses and split domains through
+  `resolvectl` on that WireGuard link only; removal and rollback revert only that owned link.
+- `vpn.openvpn` — optional Linux server/client provider. Typed plans resolve opaque SecretStore
+  references transiently, then the helper stages root-only volatile credentials and systemd
+  restarts with rollback. Server and client profiles use separate runtime directories. The local
+  management socket is restricted to the fixed read-only `status 3` query. Explicitly client-bound
+  OpenVPN `vpn.dns` assignments apply only to that client's generated tunnel link through
+  `resolvectl`; apply failures restore the prior link DNS state, and client removal reverts it.
+  Tailnet DNS remains unsupported until that provider has a scoped resolver consumer. Neither
+  transport writes global resolver state.
 - `virtualization.kvm` — optional Linux KVM capability discovery. It is absent unless enabled and
   `/dev/kvm` is a character device; VM lifecycle remains a future typed privileged provider.
 - `virtualization.macos` — optional macOS discovery of Apple's documented Virtualization
@@ -63,6 +80,12 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   summary; Tailnet context enriches central ACL evaluation but never replaces it.
 - `vpn.reverse-proxy` — validated persisted records for independently revocable VPN-only and
   external-TLS publications. It has no listener or network side effect by itself.
+- Publications created from the app deployment form record their selected adapter. Editing an
+  installed workload updates only routes whose upstream matches a Compose-managed published host
+  port; unrelated/manual route targets are preserved. A removed or ambiguous managed port is rejected
+  before runtime mutation. The edit reapplies only the selected adapter; a failed apply restores the
+  previous publication and the workload editor's rollback path restores the prior workload. Legacy
+  routes without an adapter are assigned automatically only when exactly one adapter is installed.
 - `vpn.reverse-proxy.caddy` — optional Linux Caddy provider. It is registered only when
   `HOMEKHELPER_CADDY_RUNTIME=true`, a restricted helper socket, and `/usr/bin/caddy` are present.
   The helper requires an administrator-owned Caddyfile to import its dedicated include, validates
@@ -101,7 +124,9 @@ integration coverage remain required before a stable release.
 - Generic typed plugin operations (`query` / `command`) with per-operation capabilities and input examples.
 - Generic API invocation routes, allowing plugins to become useful without bespoke HTTP endpoints.
 - `apps.core` now persists application entries in SQLite state.
-- `files.core` provides managed-root file operations with traversal and symlink escape protection.
+- `files.core` provides managed-root file operations with traversal protection and rejects
+  ambiguous path spellings and all symlink components so ACL resource names cannot alias another
+  managed object. Large browser downloads use bounded 1 MiB chunks with authorization on each read.
 - The web shell includes a generic operation console foundation so declarative plugins can be usable without a custom frontend.
 - `nodes.mesh` — optional mesh-mode view/provider. It can operate only when `nodes.core` is
   configured for mesh mode; tunnel enrollment is deliberately delegated to a VPN provider.

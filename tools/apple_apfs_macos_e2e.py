@@ -102,7 +102,7 @@ def run(args):
         operation("containers.apple", "ensure_network", {"id": network})
         # No fresh step-up means no APFS allocation is authorized, even for an administrator.
         operation("containers.apple", "create", deployment, expected=403)
-        headers["x-homekhelper-host-access-token"] = request("/api/v1/auth/host-access-token", {"password": password})["token"]
+        headers["x-homekhelper-host-access-token"] = request("/api/v1/auth/host-access-token/challenge", {"password": password})["token"]
         operation("containers.apple", "create", deployment)
         allocated = workload = True
         operation("containers.apple", "start", {"id": container_id})

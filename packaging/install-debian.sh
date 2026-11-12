@@ -7,20 +7,29 @@ umask 022
 readonly service_user='homekhelper'
 readonly service_group='homekhelper'
 readonly state_directory='/var/lib/homekhelper'
+readonly privileged_state_directory='/var/lib/homekhelper-privileged'
+readonly legacy_container_directory="$state_directory/privileged-containers"
 readonly generation_directory='/var/lib/homekhelper-generations'
 readonly share_directory='/srv/homekhelper/shares'
+readonly storage_mount_directory='/mnt/homekhelper/storage'
 readonly unit_directory='/etc/systemd/system'
 readonly binary_directory='/usr/bin'
+readonly installed_inventory='/usr/lib/homekhelper/installed-artifacts.sha256'
+readonly install_lock_directory='/run/homekhelper-installer'
+readonly install_lock_path="$install_lock_directory/installer.lock"
 artifacts=''
 enable_services=false
 allow_unsupported_filesystem=false
+recover_only=false
 
 usage() {
     cat <<'USAGE'
 Usage: sudo packaging/install-debian.sh --artifacts DIRECTORY [--enable] [--allow-unsupported-filesystem]
+       sudo packaging/install-debian.sh --recover
 
 DIRECTORY must contain executable homekhelperd, homekhelper-privileged,
-homekhelper-webdav, homekhelper-generation-resolver, homekhelper-buildd, homectl, and corec binaries built for this
+homekhelper-webdav, homekhelper-generation-resolver, homekhelper-buildd,
+homectl, and corec binaries built for this
 host.
 USAGE
 }
@@ -30,10 +39,71 @@ fail() {
     exit 1
 }
 
+validate_root_0700_directory() {
+    local directory=$1 owner mode
+    [[ -d $directory && ! -L $directory ]] || fail "privileged state path is not a real directory: $directory"
+    owner=$(stat --format '%u' "$directory")
+    mode=$(stat --format '%a' "$directory")
+    [[ $owner == 0 && $mode == 700 ]] \
+        || fail "privileged state directory must be root:root mode 0700: $directory"
+}
+
+migrate_legacy_container_directory() {
+    local destination="$privileged_state_directory/containers" owner mode marker="$privileged_state_directory/container-root-migration-v1.pending"
+    if [[ -L $legacy_container_directory ]]; then
+        fail "legacy container state is a symlink; preserve it and follow the privileged-state recovery instructions"
+    fi
+    if [[ -e $legacy_container_directory ]]; then
+        [[ -d $legacy_container_directory ]] \
+            || fail "legacy container state is not a directory; preserve it and follow the privileged-state recovery instructions"
+        owner=$(stat --format '%u' "$legacy_container_directory")
+        mode=$(stat --format '%a' "$legacy_container_directory")
+        [[ $owner == 0 && $mode == 700 ]] \
+            || fail "legacy container state is not root:root mode 0700; preserve it and follow the privileged-state recovery instructions"
+        [[ ! -e $destination && ! -L $destination ]] \
+            || fail "both legacy and new container roots exist; preserve both and resolve the migration manually"
+        [[ ! -e $marker && ! -L $marker ]] \
+            || fail 'an interrupted container-root migration needs recovery before retrying'
+        (umask 077; printf '%s\n' 'homekhelper-container-root-migration-v1' > "$marker")
+        sync -f "$marker"
+        sync -f "$privileged_state_directory"
+        mv -- "$legacy_container_directory" "$destination"
+        sync -f "$privileged_state_directory"
+        sync -f "$state_directory"
+        legacy_container_migrated=true
+    elif [[ ! -e $destination && ! -L $destination ]]; then
+        install --directory --owner root --group root --mode 0700 "$destination"
+    fi
+    validate_root_0700_directory "$destination"
+}
+
+wait_for_daemon_health() {
+    local attempt health
+    for attempt in {1..30}; do
+        if command -v curl >/dev/null 2>&1; then
+            if health=$(curl --silent --show-error --fail --connect-timeout 1 --max-time 2 \
+                http://127.0.0.1:9080/api/v1/health 2>/dev/null) \
+                && grep --fixed-strings --quiet '"status":"ok"' <<<"$health"; then
+                return 0
+            fi
+        elif (exec 3<>/dev/tcp/127.0.0.1/9080) 2>/dev/null; then
+            # Keep installations without curl supported while still waiting for the daemon's
+            # loopback listener to accept connections.
+            return 0
+        fi
+        sleep 1
+    done
+    systemctl --no-pager --full status homekhelperd.service >&2 || true
+    journalctl --no-pager -u homekhelperd.service -n 80 >&2 || true
+    printf '%s\n' 'error: homekhelperd did not become healthy within 30 seconds' >&2
+    return 1
+}
+
 while (($#)); do
     case "$1" in
         --artifacts) (($# >= 2)) || fail '--artifacts requires a directory'; artifacts=$2; shift 2 ;;
         --enable) enable_services=true; shift ;;
+        --recover) recover_only=true; shift ;;
         --allow-unsupported-filesystem) allow_unsupported_filesystem=true; shift ;;
         --help) usage; exit 0 ;;
         *) fail "unknown argument: $1" ;;
@@ -41,7 +111,43 @@ while (($#)); do
 done
 
 [[ $EUID -eq 0 ]] || fail 'run this installer as root'
+command -v flock >/dev/null || fail 'flock is required to serialize installer and recovery transactions'
+[[ -d /run && ! -L /run ]] || fail '/run must be a real directory'
+if [[ -e $install_lock_directory || -L $install_lock_directory ]]; then
+    [[ -d $install_lock_directory && ! -L $install_lock_directory ]] \
+        || fail 'installer lock directory is not a real directory'
+    [[ $(stat --format '%u' "$install_lock_directory") == 0 \
+        && $(stat --format '%a' "$install_lock_directory") == 700 ]] \
+        || fail 'installer lock directory must be root-owned with mode 0700'
+else
+    install --directory --owner root --group root --mode 0700 "$install_lock_directory"
+fi
+[[ ! -e $install_lock_path && ! -L $install_lock_path ]] \
+    || [[ -f $install_lock_path && ! -L $install_lock_path ]] \
+    || fail 'installer lock path is not a regular file'
+exec {install_lock_fd}> "$install_lock_path"
+chmod 0600 "$install_lock_path"
+flock --nonblock "$install_lock_fd" \
+    || fail 'another HomeKhelper install or recovery transaction is already running'
+template_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+recovery_helper="$template_directory/recover-debian-install.sh"
+[[ -f $recovery_helper && ! -L $recovery_helper && -x $recovery_helper ]] \
+    || fail 'installer recovery helper is missing'
+if [[ $recover_only == true ]]; then
+    [[ -z $artifacts && $enable_services == false && $allow_unsupported_filesystem == false ]] \
+        || fail '--recover cannot be combined with install options'
+    "$recovery_helper" --recover --lock-held
+    exit 0
+fi
+# A previous process may have been killed after replacing a file. Replay its saved snapshot
+# before preparing a new transaction or touching any installation paths.
+"$recovery_helper" --recover --lock-held
 [[ -n $artifacts && -d $artifacts && ! -L $artifacts ]] || fail '--artifacts must be a non-symbolic-link directory'
+[[ ! -L /var/lib/homekhelper-build-results ]] || fail 'generation result directory must not be a symbolic link'
+for directory in /mnt /mnt/homekhelper "$storage_mount_directory"; do
+    [[ ! -L $directory ]] || fail "storage mount path must not contain symbolic links: $directory"
+    [[ ! -e $directory || -d $directory ]] || fail "storage mount path component is not a directory: $directory"
+done
 if [[ -r /etc/os-release ]]; then
     # shellcheck disable=SC1091
     . /etc/os-release
@@ -50,6 +156,7 @@ fi
 command -v systemctl >/dev/null || fail 'systemd is required'
 command -v systemd-analyze >/dev/null || fail 'systemd-analyze is required'
 command -v findmnt >/dev/null || fail 'findmnt is required'
+command -v setfacl >/dev/null || fail 'the Debian acl package is required for managed Btrfs backup snapshots (install acl)'
 
 filesystem=$(findmnt --noheadings --output FSTYPE --target "$(dirname "$state_directory")" | tr -d '[:space:]')
 if [[ $filesystem != btrfs && $allow_unsupported_filesystem != true ]]; then
@@ -65,9 +172,37 @@ for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper
     candidate="$artifacts/$binary"
     [[ -f $candidate && ! -L $candidate && -x $candidate ]] || fail "missing executable artifact: $candidate"
 done
+if [[ -e $artifacts/homekhelper-wasm-component-worker || -L $artifacts/homekhelper-wasm-component-worker ]]; then
+    [[ -f $artifacts/homekhelper-wasm-component-worker \
+        && ! -L $artifacts/homekhelper-wasm-component-worker \
+        && -x $artifacts/homekhelper-wasm-component-worker ]] \
+        || fail 'optional component worker artifact is unsafe'
+fi
 
-template_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-buildd@.service homekhelper-openvpn@.service homekhelper-openvpn-client@.service; do
+managed_binaries=(homekhelperd homekhelper-privileged homekhelper-webdav \
+    homekhelper-generation-resolver homekhelper-buildd homectl corec)
+if [[ -f $artifacts/homekhelper-wasm-component-worker ]]; then
+    managed_binaries+=(homekhelper-wasm-component-worker)
+fi
+managed_units=(homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service \
+    mnt-homekhelper-storage.mount \
+    homekhelper-buildd@.service homekhelper-builder.service \
+    homekhelper-openvpn@.service homekhelper-openvpn-client@.service)
+worker_units_present=false
+worker_service="$template_directory/systemd/homekhelper-wasm-component-worker.service"
+worker_socket="$template_directory/systemd/homekhelper-wasm-component-worker.socket"
+if [[ -e $worker_service || -L $worker_service || -e $worker_socket || -L $worker_socket ]]; then
+    [[ -f $worker_service && ! -L $worker_service && -f $worker_socket && ! -L $worker_socket ]] \
+        || fail 'component worker service and socket templates must be supplied together'
+    [[ -f $artifacts/homekhelper-wasm-component-worker ]] \
+        || fail 'component worker units require the component worker executable'
+    managed_units+=(homekhelper-wasm-component-worker.service homekhelper-wasm-component-worker.socket)
+    worker_units_present=true
+fi
+if [[ -f $artifacts/homekhelper-wasm-component-worker && $worker_units_present != true ]]; then
+    fail 'component worker executable requires its service and socket templates'
+fi
+for unit in "${managed_units[@]}"; do
     [[ -f "$template_directory/systemd/$unit" && ! -L "$template_directory/systemd/$unit" ]] || fail "missing service template: $unit"
 done
 
@@ -76,6 +211,59 @@ if ! id --user "$service_user" >/dev/null 2>&1; then
     useradd --system --gid "$service_group" --home-dir /nonexistent --shell /usr/sbin/nologin "$service_user"
 fi
 id --groups --name "$service_user" | tr ' ' '\n' | grep --fixed-strings --quiet "$service_group" || usermod --append --groups "$service_group" "$service_user"
+if ! getent group homekhelper-builder >/dev/null; then
+    groupadd --system homekhelper-builder
+fi
+if ! id --user homekhelper-builder >/dev/null 2>&1; then
+    useradd --system --gid homekhelper-builder --home-dir /nonexistent \
+        --shell /usr/sbin/nologin homekhelper-builder
+fi
+if [[ $worker_units_present == true ]]; then
+    if ! getent group homekhelper-wasm >/dev/null; then
+        groupadd --system homekhelper-wasm
+    fi
+    if ! id --user homekhelper-wasm >/dev/null 2>&1; then
+        useradd --system --gid homekhelper-wasm --home-dir /nonexistent \
+            --shell /usr/sbin/nologin homekhelper-wasm
+    fi
+    [[ $(id --group --name homekhelper-wasm) == homekhelper-wasm ]] \
+        || fail 'component worker account must use its dedicated system group'
+    [[ $(getent passwd homekhelper-wasm | cut -d: -f6) == /nonexistent \
+        && $(getent passwd homekhelper-wasm | cut -d: -f7) == /usr/sbin/nologin ]] \
+        || fail 'component worker account must have no home and no interactive shell'
+fi
+
+# The daemon unit's ReadWritePaths must exist before systemd creates its mount namespace.
+# Protect every existing parent from replacement and never chmod/chown an active mounted volume.
+ensure_root_mount_parent() {
+    local directory=$1 owner mode
+    if [[ ! -e $directory ]]; then
+        install --directory --owner root --group root --mode 0755 "$directory"
+    fi
+    [[ -d $directory && ! -L $directory ]] || fail "storage path parent is not a real directory: $directory"
+    owner=$(stat --format '%u' "$directory")
+    mode=$(stat --format '%a' "$directory")
+    [[ $owner == 0 ]] || fail "storage path parent must be root-owned: $directory"
+    (( (8#$mode & 0022) == 0 )) || fail "storage path parent must not be group/world writable: $directory"
+}
+
+ensure_root_mount_parent /mnt
+ensure_root_mount_parent /mnt/homekhelper
+if [[ ! -e $storage_mount_directory ]]; then
+    install --directory --owner root --group "$service_group" --mode 0750 \
+        "$storage_mount_directory"
+fi
+[[ -d $storage_mount_directory && ! -L $storage_mount_directory ]] \
+    || fail "storage mount path is not a real directory: $storage_mount_directory"
+if ! findmnt --noheadings --mountpoint "$storage_mount_directory" >/dev/null 2>&1; then
+    # An unmounted directory must remain under root control. Its permissions are left intact
+    # when it already exists, so an upgrade never changes access to data stored there.
+    storage_owner=$(stat --format '%u' "$storage_mount_directory")
+    storage_mode=$(stat --format '%a' "$storage_mount_directory")
+    [[ $storage_owner == 0 ]] || fail 'unmounted storage path must be root-owned'
+    (( (8#$storage_mode & 0022) == 0 )) \
+        || fail 'unmounted storage path must not be group/world writable'
+fi
 
 if [[ $filesystem == btrfs ]]; then
     if [[ ! -e $state_directory ]]; then
@@ -85,31 +273,255 @@ fi
 install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory"
 install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory/files"
 install --directory --owner "$service_user" --group "$service_group" --mode 0700 "$state_directory/build-inbox"
-# This directory is deliberately outside the daemon's write surface. The privileged helper
-# derives all container bind-mount sources below it, so a compromised daemon cannot replace a
-# managed volume with a symlink to an arbitrary host path.
-install --directory --owner root --group root --mode 0700 "$state_directory/privileged-containers"
+# Privileged helper state lives outside the daemon's StateDirectory. Validate existing state
+# instead of silently chmod/chowning it during an upgrade.
+if [[ -e $privileged_state_directory || -L $privileged_state_directory ]]; then
+    validate_root_0700_directory "$privileged_state_directory"
+else
+    install --directory --owner root --group root --mode 0700 "$privileged_state_directory"
+    validate_root_0700_directory "$privileged_state_directory"
+fi
+# Root worker receipts live outside daemon-writable state and immutable generations. The
+# daemon can read this root-owned directory but cannot modify it.
+install --directory --owner root --group root --mode 0755 /var/lib/homekhelper-build-results
+# The container root is created or migrated only after both services are stopped below.
 install --directory --owner root --group root --mode 0755 "$generation_directory"
 install --directory --owner "$service_user" --group "$service_group" --mode 0750 "$share_directory"
 install --directory --owner root --group "$service_group" --mode 0750 /etc/homekhelper
+install --directory --owner root --group root --mode 0755 /usr/lib/homekhelper
 # These typed provider include directories must exist before the privileged helper starts: its
 # systemd sandbox permits only these paths and rejects missing ReadWritePaths at namespace setup.
 install --directory --owner root --group root --mode 0755 /etc/samba/smb.conf.d /etc/exports.d
-for binary in homekhelperd homekhelper-privileged homekhelper-webdav homekhelper-generation-resolver homekhelper-buildd homectl corec; do
-    install --owner root --group root --mode 0755 "$artifacts/$binary" "$binary_directory/$binary"
+install_targets=()
+declare -A target_sources=()
+for binary in "${managed_binaries[@]}"; do
+    target="$binary_directory/$binary"
+    install_targets+=("$target")
+    target_sources[$target]="$artifacts/$binary"
 done
-for unit in homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service homekhelper-buildd@.service homekhelper-openvpn@.service homekhelper-openvpn-client@.service; do
-    install --owner root --group root --mode 0644 "$template_directory/systemd/$unit" "$unit_directory/$unit"
+for unit in "${managed_units[@]}"; do
+    target="$unit_directory/$unit"
+    install_targets+=("$target")
+    target_sources[$target]="$template_directory/systemd/$unit"
 done
+recovery_target='/usr/lib/homekhelper/recover-debian-install.sh'
+install_targets+=("$recovery_target")
+target_sources[$recovery_target]="$recovery_helper"
+install_targets+=("$installed_inventory")
+
+# Snapshot every destination before replacing any executable or service file. Only regular files
+# are replaceable; symlinks and special files are refused so rollback never has to guess what a
+# destination aliases. The private backup lives on the system temp filesystem and is removed on
+# either commit or rollback.
+readonly rollback_directory=$(mktemp -d /var/tmp/homekhelper-installer-rollback.XXXXXXXX)
+trap 'rm -rf -- "$rollback_directory"' EXIT
+chmod 0700 "$rollback_directory"
+transaction_started=false
+transaction_committed=false
+legacy_container_migrated=false
+declare -A target_was_present=()
+declare -A active_before=()
+declare -A enabled_before=()
+pending_install_file=''
+for target in "${install_targets[@]}"; do
+    [[ ! -L $target ]] || fail "refusing to replace a symbolic-link install destination: $target"
+    [[ ! -e $target || -f $target ]] || fail "refusing to replace a non-file install destination: $target"
+    key=${target//\//_}
+    if [[ -f $target ]]; then
+        cp -a -- "$target" "$rollback_directory/$key"
+        target_was_present[$target]=true
+    else
+        target_was_present[$target]=false
+    fi
+done
+state_units=(homekhelper-privileged.service homekhelperd.service homekhelper-builder.service)
+if [[ $worker_units_present == true ]]; then
+    state_units+=(homekhelper-wasm-component-worker.service homekhelper-wasm-component-worker.socket)
+fi
+for unit in "${state_units[@]}"; do
+    if systemctl is-active --quiet "$unit"; then active_before[$unit]=true; else active_before[$unit]=false; fi
+    enabled_before[$unit]=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+done
+
+# Make a complete, strictly parsed recovery journal durable before the first target is changed.
+# A crash while writing this temporary journal is safe: transaction_started is still false and
+# the recovery helper ignores journal-less staging directories.
+inventory_source="$rollback_directory/installed-artifacts.sha256.source"
+{
+    for binary in "${managed_binaries[@]}"; do
+        digest=$(sha256sum -- "${target_sources[$binary_directory/$binary]}" | cut -d' ' -f1)
+        printf '%s  usr/bin/%s\n' "$digest" "$binary"
+    done
+    for unit in "${managed_units[@]}"; do
+        digest=$(sha256sum -- "${target_sources[$unit_directory/$unit]}" | cut -d' ' -f1)
+        printf '%s  etc/systemd/system/%s\n' "$digest" "$unit"
+    done
+} > "$inventory_source"
+chmod 0600 "$inventory_source"
+target_sources[$installed_inventory]="$inventory_source"
+
+manifest_temporary="$rollback_directory/manifest.tmp"
+{
+    printf '%s\n' 'format homekhelper-installer-recovery-v1'
+    for target in "${install_targets[@]}"; do
+        relative_target=${target#/}
+        key=${target//\//_}
+        source_digest=$(sha256sum -- "${target_sources[$target]}" | cut -d' ' -f1)
+        if [[ ${target_was_present[$target]} == true ]]; then
+            backup_digest=$(sha256sum -- "$rollback_directory/$key" | cut -d' ' -f1)
+            printf 'file %s present %s %s\n' "$relative_target" "$source_digest" "$backup_digest"
+        else
+            printf 'file %s absent %s -\n' "$relative_target" "$source_digest"
+        fi
+    done
+    for unit in "${state_units[@]}"; do
+        active_state=inactive
+        [[ ${active_before[$unit]} == true ]] && active_state=active
+        printf 'service %s %s %s\n' "$unit" "$active_state" "${enabled_before[$unit]:-not-found}"
+    done
+    printf '%s\n' ready
+} > "$manifest_temporary"
+mv -f -- "$manifest_temporary" "$rollback_directory/manifest"
+
+finish_install() {
+    local status=$1 rollback_failed=false unit target key temporary_restore enabled_state
+    trap - EXIT ERR INT TERM HUP
+    set +e
+    if [[ -n $pending_install_file ]]; then
+        rm -f -- "$pending_install_file"
+        pending_install_file=''
+    fi
+    if (( status != 0 )) && [[ $transaction_started == true && $transaction_committed != true ]]; then
+        printf '%s\n' 'HomeKhelper installer failed; restoring the previous executable and unit set.' >&2
+        # Stop only the units whose state was captured for this transaction. In particular, a
+        # legacy package without the optional worker must not stop a worker left by an earlier
+        # release, because that worker is outside this installer transaction.
+        for ((unit_index = ${#state_units[@]} - 1; unit_index >= 0; unit_index--)); do
+            unit=${state_units[$unit_index]}
+            systemctl stop "$unit" >/dev/null 2>&1 || true
+        done
+        if [[ $legacy_container_migrated == true \
+            && ! -e $legacy_container_directory && ! -L $legacy_container_directory \
+            && -d $privileged_state_directory/containers \
+            && ! -L $privileged_state_directory/containers ]]; then
+            mv -- "$privileged_state_directory/containers" "$legacy_container_directory" \
+                || rollback_failed=true
+            rm -f -- "$privileged_state_directory/container-root-migration-v1.pending" \
+                || rollback_failed=true
+            sync -f "$privileged_state_directory" || rollback_failed=true
+        fi
+        for target in "${install_targets[@]}"; do
+            key=${target//\//_}
+            if [[ ${target_was_present[$target]} == true ]]; then
+                temporary_restore=$(mktemp "$(dirname -- "$target")/.homekhelper-rollback.XXXXXXXX") || {
+                    rollback_failed=true
+                    continue
+                }
+                if ! cp -a -- "$rollback_directory/$key" "$temporary_restore" \
+                    || ! mv -f -- "$temporary_restore" "$target"; then
+                    rm -f -- "$temporary_restore"
+                    rollback_failed=true
+                fi
+            elif [[ -e $target || -L $target ]]; then
+                # An originally absent path may have been created concurrently. Remove it only if
+                # it still exactly matches the candidate file this transaction was installing.
+                if [[ -f $target && ! -L $target ]] && cmp --silent -- "${target_sources[$target]}" "$target"; then
+                    rm -f -- "$target" || rollback_failed=true
+                else
+                    printf 'Rollback left an unrecognized file untouched: %s\n' "$target" >&2
+                    rollback_failed=true
+                fi
+            fi
+        done
+        systemctl daemon-reload >/dev/null 2>&1 || rollback_failed=true
+        for unit in "${state_units[@]}"; do
+            enabled_state=${enabled_before[$unit]:-}
+            case "$enabled_state" in
+                enabled) systemctl enable "$unit" >/dev/null 2>&1 || rollback_failed=true ;;
+                enabled-runtime) systemctl enable --runtime "$unit" >/dev/null 2>&1 || rollback_failed=true ;;
+                disabled|not-found) systemctl disable "$unit" >/dev/null 2>&1 || true ;;
+                *) : ;; # Preserve static, linked and masked states exactly as captured.
+            esac
+        done
+        for unit in "${state_units[@]}"; do
+            if [[ ${active_before[$unit]:-false} == true ]]; then
+                systemctl restart "$unit" >/dev/null 2>&1 || rollback_failed=true
+            else
+                systemctl stop "$unit" >/dev/null 2>&1 || true
+            fi
+        done
+        if [[ ${active_before[homekhelperd.service]:-false} == true ]] \
+            && ! wait_for_daemon_health; then
+            rollback_failed=true
+        fi
+        if [[ $rollback_failed == true ]]; then
+            printf '%s\n' 'HomeKhelper installer rollback could not restore all prior files/services; inspect the service journal.' >&2
+            status=1
+        else
+            printf '%s\n' 'HomeKhelper installer rollback restored the previous files and service state.' >&2
+        fi
+    fi
+    if [[ $rollback_failed == true ]]; then
+        printf 'Preserved recovery snapshot: %s\n' "$rollback_directory" >&2
+    else
+        rm -rf -- "$rollback_directory"
+        if (( status == 0 )) || [[ $legacy_container_migrated == true ]]; then
+            rm -f -- "$privileged_state_directory/container-root-migration-v1.pending"
+            sync -f "$privileged_state_directory"
+        fi
+    fi
+    exit "$status"
+}
+
+install_atomically() {
+    local source=$1 target=$2 mode=$3
+    pending_install_file=$(mktemp "$(dirname -- "$target")/.homekhelper-install.XXXXXXXX") || return 1
+    install --owner root --group root --mode "$mode" -- "$source" "$pending_install_file" || return 1
+    mv -f -- "$pending_install_file" "$target" || return 1
+    pending_install_file=''
+}
+
+trap 'finish_install "$?"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+transaction_started=true
+# Install the recovery code before writing the container migration marker, so an interrupted
+# migration is always interpreted by a recovery helper that understands that marker.
+install_atomically "$recovery_helper" "$recovery_target" 0755
+# The legacy directory's parent was daemon-writable, so stop both services before inspecting or
+# moving it. The old tree is accepted only with a root-owned, mode-0700 top directory and the new
+# root must be absent. The move preserves all data; rollback moves it back if installation fails.
+if [[ -e $legacy_container_directory || -L $legacy_container_directory ]]; then
+    systemctl stop homekhelperd.service homekhelper-privileged.service
+fi
+migrate_legacy_container_directory
+for binary in "${managed_binaries[@]}"; do
+    install_atomically "$artifacts/$binary" "$binary_directory/$binary" 0755
+done
+for unit in "${managed_units[@]}"; do
+    install_atomically "$template_directory/systemd/$unit" "$unit_directory/$unit" 0644
+done
+install_atomically "$inventory_source" "$installed_inventory" 0644
 
 # OpenVPN is an optional provider. Its template units are installed so an explicit provider
 # activation can use them later, but `systemd-analyze verify` resolves ExecStart eagerly and
 # would otherwise reject a minimal installation where `/usr/sbin/openvpn` is intentionally
 # absent. The mandatory daemon units are always verified; OpenVPN units are verified once their
 # optional binary exists.
-systemd-analyze verify "$unit_directory/homekhelperd.service" "$unit_directory/homekhelper-privileged.service" "$unit_directory/homekhelper-webdav.service"
+systemd-analyze verify "$unit_directory/homekhelperd.service" \
+    "$unit_directory/homekhelper-privileged.service" \
+    "$unit_directory/homekhelper-builder.service" \
+    "$unit_directory/homekhelper-webdav.service" \
+    "$unit_directory/mnt-homekhelper-storage.mount"
 if [[ -x /usr/sbin/openvpn ]]; then
     systemd-analyze verify "$unit_directory/homekhelper-openvpn@.service" "$unit_directory/homekhelper-openvpn-client@.service"
+fi
+if [[ $worker_units_present == true ]]; then
+    systemd-analyze verify \
+        "$unit_directory/homekhelper-wasm-component-worker.service" \
+        "$unit_directory/homekhelper-wasm-component-worker.socket"
 fi
 systemctl daemon-reload
 if [[ $enable_services == true ]]; then
@@ -119,10 +531,30 @@ if [[ $enable_services == true ]]; then
     systemctl enable homekhelper-privileged.service homekhelperd.service
     systemctl restart homekhelper-privileged.service
     systemctl restart homekhelperd.service
+    if [[ $worker_units_present == true ]]; then
+        # The component process is activated only through its restricted Unix socket.
+        systemctl enable --now homekhelper-wasm-component-worker.socket
+    fi
     systemctl is-active --quiet homekhelper-privileged.service
     systemctl is-active --quiet homekhelperd.service
+    wait_for_daemon_health
+elif [[ ${active_before[homekhelper-privileged.service]:-false} == true \
+    || ${active_before[homekhelperd.service]:-false} == true ]]; then
+    # A migration stops the old processes before moving state. Restore their previously active
+    # state even when this invocation was not asked to enable a fresh installation.
+    [[ ${active_before[homekhelper-privileged.service]:-false} != true ]] \
+        || systemctl restart homekhelper-privileged.service
+    [[ ${active_before[homekhelperd.service]:-false} != true ]] \
+        || systemctl restart homekhelperd.service
+fi
+if [[ ${active_before[homekhelper-builder.service]:-false} == true ]]; then
+    # Upgrade the optional builder only when the operator had already enabled it. An inactive,
+    # disabled builder remains untouched on ordinary installation and daemon restart.
+    systemctl restart homekhelper-builder.service
+    systemctl is-active --quiet homekhelper-builder.service
 fi
 if [[ $filesystem != btrfs ]]; then
     printf '%s\n' "warning: installed on ${filesystem:-unknown}; SnapshotFS guarantees are unavailable." >&2
 fi
+transaction_committed=true
 printf '%s\n' 'HomeKhelper installation completed.'

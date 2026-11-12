@@ -1,0 +1,58 @@
+name: macOS Native Providers
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  native-provider-unit:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: 1
+      RUST_TEST_THREADS: 1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: 1.97.1
+
+      - name: Record native runner and Rust target
+        run: |
+          sw_vers
+          uname -a
+          rustc -vV
+          cargo -V
+
+      # Compile every workspace target on macOS so unsupported platform branches are caught even
+      # when the executable isn't part of a provider's unit test suite. This only compiles code.
+      - name: Compile workspace for the native macOS target
+        run: cargo check --locked --workspace --all-targets
+
+      # These suites exercise native macOS code and fixture-backed parsing only. They do not
+      # create, mount, format, snapshot, or delete physical storage, and do not alter networking.
+      - name: Test native macOS provider units
+        run: >-
+          cargo test --locked --lib --no-fail-fast
+          -p homekhelper-platform
+          -p homekhelper-secrets
+          -p homekhelper-snapshotfs
+          -p homekhelper-module-storage
+          -p homekhelper-module-storage-apfs
+          -p homekhelper-module-raid
+          -p homekhelper-module-network
+          -p homekhelper-module-monitoring
+          -p homekhelper-module-devices
+          -p homekhelper-module-shares
+          -p homekhelper-module-vpn-core
+          -p homekhelper-module-vpn-dns
+          -p homekhelper-module-reverse-proxy
+          -p homekhelper-module-apple-container

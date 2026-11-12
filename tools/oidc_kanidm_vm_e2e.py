@@ -12,7 +12,7 @@ import socket
 import subprocess
 import time
 
-from ui_browser_vm_e2e import DevTools, evaluate, page_websocket_url
+from ui_browser_vm_e2e import DevTools, connect_browser, evaluate, start_chromium
 
 
 BASE_URL = os.environ["HOMEKHELPER_OIDC_BASE_URL"]
@@ -25,8 +25,11 @@ CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
 def wait_for_origin(devtools: DevTools, origin: str, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if evaluate(devtools, "document.location.origin") == origin:
-            return
+        try:
+            if evaluate(devtools, "document.location.origin") == origin:
+                return
+        except RuntimeError:
+            pass
         time.sleep(0.2)
     raise RuntimeError(f"browser did not navigate to the expected origin {origin}")
 
@@ -64,32 +67,22 @@ def main() -> None:
     reservation.bind(("127.0.0.1", 0))
     debug_port = reservation.getsockname()[1]
     reservation.close()
-    process = subprocess.Popen(
-        [
-            CHROMIUM,
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            f"--user-data-dir={profile}",
-            "--remote-debugging-address=127.0.0.1",
-            f"--remote-debugging-port={debug_port}",
-            BASE_URL,
-        ],
-        env={**os.environ, "HOME": str(profile)},
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    process, stderr_path = start_chromium(
+        profile,
+        debug_port,
+        BASE_URL,
+        chromium=CHROMIUM,
+        environment={**os.environ, "HOME": str(profile)},
     )
     devtools: DevTools | None = None
     try:
-        for _ in range(50):
-            try:
-                devtools = DevTools(page_websocket_url(debug_port))
-                break
-            except OSError:
-                time.sleep(0.1)
-        if devtools is None:
-            raise RuntimeError("Chromium DevTools endpoint did not start")
+        devtools = connect_browser(
+            process,
+            debug_port,
+            BASE_URL,
+            stderr_path,
+            "Kanidm Chromium DevTools endpoint did not start",
+        )
         devtools.command("Page.enable")
         devtools.command("Page.navigate", url=f"{BASE_URL}/api/v1/auth/oidc/kanidm/start")
         wait_for_origin(devtools, ISSUER_ORIGIN, 20)

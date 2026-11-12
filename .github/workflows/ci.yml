@@ -82,6 +82,62 @@ jobs:
       - run: cargo build --release -p homekhelperd
       - run: python3 tools/perf_budget.py --enforce
 
+  reproducible-release-binaries:
+    # This intentionally performs two clean optimized builds. Keep it separate from the normal
+    # preflight so its cost is visible, while still requiring byte-identical release executables
+    # for every pushed or reviewed source tree.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: 1.97.1
+      - run: CARGO_BUILD_JOBS=1 nice -n 19 taskset -c 0 make reproducibility-check
+
+  linux-aarch64-release-staging:
+    # Build and package on native ARM64 so this validates the release target rather than merely
+    # checking that Cargo accepts its target triple. The unsigned staging archive is never a
+    # release artifact; the release owner must still sign it through the documented process.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: 1.97.1
+      - name: Build release workspace natively
+        run: cargo build --release --workspace --locked --jobs 1
+      - name: Check ARM64 executables and assemble staging archive
+        env:
+          RELEASE_VERSION: 0.0.0-ci.${{ github.run_id }}.${{ github.run_attempt }}
+        run: |
+          set -Eeuo pipefail
+          readonly artifacts="$RUNNER_TEMP/homekhelper-linux-aarch64"
+          readonly archive="$RUNNER_TEMP/homekhelper-$RELEASE_VERSION-linux-aarch64.tar"
+          [[ $(uname -m) == aarch64 ]] || {
+            printf 'expected a native AArch64 runner, got: %s\n' "$(uname -m)" >&2
+            exit 1
+          }
+          mkdir -m 0700 "$artifacts"
+          for binary in homekhelperd homekhelper-privileged homekhelper-webdav \
+              homekhelper-generation-resolver homekhelper-buildd homectl corec; do
+            install -m 0755 "target/release/$binary" "$artifacts/$binary"
+            description=$(file -b "$artifacts/$binary")
+            [[ $description == *ELF* && $description == *aarch64* ]] || {
+              printf 'expected an AArch64 ELF executable for %s, got: %s\n' \
+                "$binary" "$description" >&2
+              exit 1
+            }
+          done
+          git config user.name 'HomeKhelper CI'
+          git config user.email 'homekhelper-ci@users.noreply.github.com'
+          git tag --annotate "v$RELEASE_VERSION" --message "temporary ARM64 package check"
+          tools/release_package.sh "$artifacts" "$RELEASE_VERSION" linux-aarch64 "$archive"
+          mkdir -m 0700 "$RUNNER_TEMP/homekhelper-package-check"
+          tar --extract --file "$archive" --directory "$RUNNER_TEMP/homekhelper-package-check"
+          package="$RUNNER_TEMP/homekhelper-package-check/homekhelper-$RELEASE_VERSION-linux-aarch64"
+          grep --fixed-strings --quiet 'target linux-aarch64' "$package/RELEASE-METADATA.txt"
+          (cd "$package" && sha256sum --check --strict ARTIFACTS.sha256)
+
   security-audit:
     runs-on: ubuntu-latest
     permissions:

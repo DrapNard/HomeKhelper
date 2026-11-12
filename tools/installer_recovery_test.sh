@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Exercise interrupted Debian install recovery inside a temporary root with local command stubs.
+set -Eeuo pipefail
+
+readonly repository_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly recovery_helper="$repository_root/packaging/recover-debian-install.sh"
+readonly temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-installer-recovery.XXXXXXXX")
+readonly stubs="$temporary_root/stubs"
+trap 'rm -rf -- "$temporary_root"' EXIT
+mkdir -p -- "$stubs"
+
+cat > "$stubs/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_SYSTEMCTL_LOG"
+case "${1:-}" in
+    is-active) [[ ${TEST_SERVICE_ACTIVE:-yes} == yes ]] ;;
+    *) exit 0 ;;
+esac
+STUB
+cat > "$stubs/curl" <<'STUB'
+#!/usr/bin/env bash
+if (( ${TEST_CURL_FAILURES:-0} > 0 )); then
+    count=0
+    [[ ! -f ${TEST_CURL_COUNT_FILE:-} ]] || read -r count < "$TEST_CURL_COUNT_FILE"
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$TEST_CURL_COUNT_FILE"
+    if (( count <= TEST_CURL_FAILURES )); then
+        printf '%s\n' 'curl: connection refused' >&2
+        exit 7
+    fi
+fi
+printf '%s\n' "${TEST_HEALTH:-{\"status\":\"ok\"}}"
+STUB
+chmod 0755 "$stubs/systemctl" "$stubs/curl"
+
+sha() { sha256sum -- "$1" | cut -d' ' -f1; }
+make_fixture() {
+    local root=$1 transaction=$2 directory
+    directory="$root/var/tmp/$transaction"
+    mkdir -p -- "$root/usr/bin" "$root/usr/lib/homekhelper" \
+        "$root/etc/systemd/system" "$directory"
+    chmod 0700 "$directory"
+
+    printf '%s\n' 'previous daemon' > "$root/usr/bin/homekhelperd"
+    chmod 0711 "$root/usr/bin/homekhelperd"
+    cp -a -- "$root/usr/bin/homekhelperd" "$directory/_usr_bin_homekhelperd"
+    printf '%s\n' 'new daemon' > "$root/usr/bin/homekhelperd"
+    chmod 0755 "$root/usr/bin/homekhelperd"
+
+    printf '%s\n' 'new resolver' > "$root/usr/bin/homekhelper-generation-resolver"
+    chmod 0755 "$root/usr/bin/homekhelper-generation-resolver"
+
+    printf '%s\n' 'previous artifact inventory' > "$root/usr/lib/homekhelper/installed-artifacts.sha256"
+    chmod 0644 "$root/usr/lib/homekhelper/installed-artifacts.sha256"
+    cp -a -- "$root/usr/lib/homekhelper/installed-artifacts.sha256" \
+        "$directory/_usr_lib_homekhelper_installed-artifacts.sha256"
+    printf '%s\n' 'candidate artifact inventory' > "$root/usr/lib/homekhelper/installed-artifacts.sha256"
+
+    printf '%s\n' 'old daemon unit' > "$root/etc/systemd/system/homekhelperd.service"
+    chmod 0640 "$root/etc/systemd/system/homekhelperd.service"
+    cp -a -- "$root/etc/systemd/system/homekhelperd.service" \
+        "$directory/_etc_systemd_system_homekhelperd.service"
+    printf '%s\n' 'new daemon unit' > "$root/etc/systemd/system/homekhelperd.service"
+    chmod 0644 "$root/etc/systemd/system/homekhelperd.service"
+
+    printf '%s\n' 'new shared storage mount unit' \
+        > "$root/etc/systemd/system/mnt-homekhelper-storage.mount"
+    chmod 0644 "$root/etc/systemd/system/mnt-homekhelper-storage.mount"
+
+    {
+        printf '%s\n' 'format homekhelper-installer-recovery-v1'
+        printf 'file usr/bin/homekhelperd present %s %s\n' \
+            "$(sha "$root/usr/bin/homekhelperd")" "$(sha "$directory/_usr_bin_homekhelperd")"
+        printf 'file usr/bin/homekhelper-generation-resolver absent %s -\n' \
+            "$(sha "$root/usr/bin/homekhelper-generation-resolver")"
+        printf 'file usr/lib/homekhelper/installed-artifacts.sha256 present %s %s\n' \
+            "$(sha "$root/usr/lib/homekhelper/installed-artifacts.sha256")" \
+            "$(sha "$directory/_usr_lib_homekhelper_installed-artifacts.sha256")"
+        printf 'file usr/bin/homekhelper-privileged absent %s -\n' "$(sha /bin/true)"
+        printf 'file usr/lib/homekhelper/recover-debian-install.sh absent %s -\n' "$(sha /bin/true)"
+        printf 'file etc/systemd/system/homekhelper-privileged.service absent %s -\n' "$(sha /bin/true)"
+        printf 'file etc/systemd/system/homekhelperd.service present %s %s\n' \
+            "$(sha "$root/etc/systemd/system/homekhelperd.service")" \
+            "$(sha "$directory/_etc_systemd_system_homekhelperd.service")"
+        printf 'file etc/systemd/system/mnt-homekhelper-storage.mount absent %s -\n' \
+            "$(sha "$root/etc/systemd/system/mnt-homekhelper-storage.mount")"
+        printf '%s\n' 'service homekhelper-privileged.service active enabled'
+        printf '%s\n' 'service homekhelperd.service active enabled'
+        printf '%s\n' ready
+    } > "$directory/manifest"
+    chmod 0600 "$directory/manifest"
+}
+
+export PATH="$stubs:$PATH"
+export TEST_SYSTEMCTL_LOG="$temporary_root/systemctl.log"
+: > "$TEST_SYSTEMCTL_LOG"
+readonly success_root="$temporary_root/success-root"
+readonly success_transaction='homekhelper-installer-rollback.fixture'
+mkdir -p -- "$success_root"
+make_fixture "$success_root" "$success_transaction"
+"$recovery_helper" --recover --root "$success_root" > "$temporary_root/recovery.out"
+grep -Fxq 'previous daemon' "$success_root/usr/bin/homekhelperd"
+[[ $(stat -c '%a' "$success_root/usr/bin/homekhelperd") == 711 ]]
+grep -Fxq 'old daemon unit' "$success_root/etc/systemd/system/homekhelperd.service"
+[[ ! -e $success_root/etc/systemd/system/mnt-homekhelper-storage.mount ]]
+grep -Fxq 'previous artifact inventory' \
+    "$success_root/usr/lib/homekhelper/installed-artifacts.sha256"
+[[ ! -e $success_root/usr/bin/homekhelper-generation-resolver ]]
+[[ ! -e $success_root/var/tmp/$success_transaction ]]
+grep -Fxq 'daemon-reload' "$TEST_SYSTEMCTL_LOG"
+grep -Fxq 'restart homekhelperd.service' "$TEST_SYSTEMCTL_LOG"
+grep -Fxq 'enable homekhelperd.service' "$TEST_SYSTEMCTL_LOG"
+grep -Fxq 'stop homekhelper-privileged.service' "$TEST_SYSTEMCTL_LOG"
+
+# A daemon can take several seconds to bind its health endpoint after systemd reports it started.
+readonly delayed_root="$temporary_root/delayed-root"
+readonly delayed_transaction='homekhelper-installer-rollback.delayed'
+readonly delayed_curl_count="$temporary_root/delayed-curl-count"
+mkdir -p -- "$delayed_root"
+make_fixture "$delayed_root" "$delayed_transaction"
+TEST_CURL_FAILURES=3 TEST_CURL_COUNT_FILE="$delayed_curl_count" \
+    "$recovery_helper" --recover --root "$delayed_root" \
+    > "$temporary_root/delayed-recovery.out"
+[[ $(<"$delayed_curl_count") == 4 ]]
+grep -Fq 'restored daemon health endpoint passed after 4 attempt(s)' \
+    "$temporary_root/delayed-recovery.out"
+[[ ! -e $delayed_root/var/tmp/$delayed_transaction ]]
+
+# Standalone recovery must not inspect or replay a snapshot while another installer owns the
+# appliance transaction lock.
+readonly locked_root="$temporary_root/locked-root"
+mkdir -p -- "$locked_root/run/homekhelper-installer"
+chmod 0700 -- "$locked_root/run/homekhelper-installer"
+exec {test_lock_fd}> "$locked_root/run/homekhelper-installer/installer.lock"
+flock --nonblock "$test_lock_fd"
+if "$recovery_helper" --recover --root "$locked_root" >"$temporary_root/locked.out" 2>&1; then
+    printf '%s\n' 'recovery proceeded while another installer held the transaction lock' >&2
+    exit 1
+fi
+grep -Fq 'another HomeKhelper install or recovery transaction is already running' \
+    "$temporary_root/locked.out"
+exec {test_lock_fd}>&-
+"$recovery_helper" --recover --root "$locked_root"
+
+# Refuse to remove a changed file at a path that was absent before the interrupted install.
+readonly conflict_root="$temporary_root/conflict-root"
+readonly conflict_transaction='homekhelper-installer-rollback.conflict'
+mkdir -p -- "$conflict_root"
+make_fixture "$conflict_root" "$conflict_transaction"
+printf '%s\n' 'operator data' > "$conflict_root/usr/bin/homekhelper-generation-resolver"
+commands_before_conflict=$(wc -l < "$TEST_SYSTEMCTL_LOG")
+if "$recovery_helper" --recover --root "$conflict_root" > /dev/null 2>&1; then
+    printf '%s\n' 'recovery deleted an unrecognized file at an originally absent path' >&2
+    exit 1
+fi
+[[ $(wc -l < "$TEST_SYSTEMCTL_LOG") == "$commands_before_conflict" ]]
+grep -Fxq 'operator data' "$conflict_root/usr/bin/homekhelper-generation-resolver"
+[[ -d $conflict_root/var/tmp/$conflict_transaction ]]
+
+# Snapshot corruption is detected before any service is stopped or any target is modified.
+readonly corrupt_root="$temporary_root/corrupt-snapshot-root"
+readonly corrupt_transaction='homekhelper-installer-rollback.corrupt'
+mkdir -p -- "$corrupt_root"
+make_fixture "$corrupt_root" "$corrupt_transaction"
+printf '%s\n' 'corrupt snapshot bytes' \
+    >> "$corrupt_root/var/tmp/$corrupt_transaction/_usr_bin_homekhelperd"
+commands_before_corruption=$(wc -l < "$TEST_SYSTEMCTL_LOG")
+if "$recovery_helper" --recover --root "$corrupt_root" > "$temporary_root/corrupt.out" 2>&1; then
+    printf '%s\n' 'recovery accepted a snapshot with an invalid content digest' >&2
+    exit 1
+fi
+grep -Fq 'recovery snapshot digest mismatch: usr/bin/homekhelperd' "$temporary_root/corrupt.out"
+[[ $(wc -l < "$TEST_SYSTEMCTL_LOG") == "$commands_before_corruption" ]]
+grep -Fxq 'new daemon' "$corrupt_root/usr/bin/homekhelperd"
+[[ -d $corrupt_root/var/tmp/$corrupt_transaction ]]
+
+# A journal-less snapshot is ambiguous; recovery preserves it for manual inspection.
+readonly ambiguous_root="$temporary_root/ambiguous-root"
+readonly ambiguous_directory="$ambiguous_root/var/tmp/homekhelper-installer-rollback.ambiguous"
+mkdir -p -- "$ambiguous_directory"
+chmod 0700 "$ambiguous_directory"
+printf '%s\n' 'valuable snapshot' > "$ambiguous_directory/_usr_bin_homekhelperd"
+if "$recovery_helper" --recover --root "$ambiguous_root" > /dev/null 2>&1; then
+    printf '%s\n' 'recovery accepted a snapshot with no manifest' >&2
+    exit 1
+fi
+test -f "$ambiguous_directory/_usr_bin_homekhelperd"
+
+# Interrupted-install evidence must be reported before an inventory mismatch caused by a partial
+# binary replacement, so the diagnostic directs the operator to recovery.
+readonly pending_diagnostics_root="$temporary_root/pending-diagnostics-root"
+readonly pending_diagnostics_directory="$pending_diagnostics_root/var/tmp/homekhelper-installer-rollback.partial"
+mkdir -p -- "$pending_diagnostics_root/usr/bin" "$pending_diagnostics_directory"
+printf '%s\n' 'partially replaced daemon' > "$pending_diagnostics_root/usr/bin/homekhelperd"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$pending_diagnostics_root" \
+    "$repository_root/tools/installed_diagnostics.sh" \
+    > "$temporary_root/pending-diagnostics.out" 2>&1; then
+    printf '%s\n' 'diagnostics ignored an interrupted transaction' >&2
+    exit 1
+fi
+grep -Fq 'an interrupted install snapshot exists' "$temporary_root/pending-diagnostics.out"
+
+# A service that starts but fails its health gate keeps its snapshot for another recovery attempt.
+readonly unhealthy_root="$temporary_root/unhealthy-root"
+readonly unhealthy_transaction='homekhelper-installer-rollback.unhealthy'
+mkdir -p -- "$unhealthy_root"
+make_fixture "$unhealthy_root" "$unhealthy_transaction"
+if TEST_HEALTH='{"status":"unavailable"}' "$recovery_helper" --recover \
+    --root "$unhealthy_root" > "$temporary_root/unhealthy.out" 2>&1; then
+    printf '%s\n' 'recovery accepted an unhealthy restored daemon' >&2
+    exit 1
+fi
+grep -Fq 'restored daemon health endpoint returned a non-ok response: {"status":"unavailable"}' \
+    "$temporary_root/unhealthy.out"
+grep -Fxq 'previous daemon' "$unhealthy_root/usr/bin/homekhelperd"
+[[ -d $unhealthy_root/var/tmp/$unhealthy_transaction ]]
+
+printf '%s\n' 'interrupted install restoration, permissions, service state and fail-closed conflict handling passed in temporary roots.'

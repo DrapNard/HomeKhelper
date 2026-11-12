@@ -38,6 +38,20 @@ pub struct UnixSocketUnboundApplier {
     socket: PathBuf,
 }
 
+fn convert_forward_zones(assignments: Vec<VpnDnsAssignment>) -> Vec<UnboundForwardZone> {
+    // A local resolver cannot tell which VPN transport a query arrived through. Applying a
+    // transport-specific assignment here would leak split-DNS policy onto every local query.
+    // WireGuard-specific assignments are applied by the selected interface's link resolver.
+    assignments
+        .into_iter()
+        .filter(|assignment| assignment.transport == VpnDnsTransport::Any)
+        .map(|assignment| UnboundForwardZone {
+            domain: assignment.domain,
+            resolvers: assignment.resolvers,
+        })
+        .collect()
+}
+
 impl UnixSocketUnboundApplier {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
@@ -65,16 +79,7 @@ impl UnboundApplier for UnixSocketUnboundApplier {
                 allow: rule.allow,
             })
             .collect();
-        // A local resolver has no trustworthy knowledge of which VPN transport a request came
-        // through. Only provider-neutral `any` intent may become a local forward-zone.
-        let forward_zones = assignments
-            .into_iter()
-            .filter(|assignment| assignment.transport == VpnDnsTransport::Any)
-            .map(|assignment| UnboundForwardZone {
-                domain: assignment.domain,
-                resolvers: assignment.resolvers,
-            })
-            .collect();
+        let forward_zones = convert_forward_zones(assignments);
         let request = serde_json::to_vec(&PrivilegedRequest::ApplyUnbound {
             records,
             filter_rules,
@@ -253,7 +258,12 @@ mod tests {
             .unwrap();
         let vpn = VpnDnsPlugin::default();
         vpn.init(context).await.unwrap();
-        for (id, transport) in [("any", "any"), ("wireguard", "wireguard")] {
+        for (id, transport) in [
+            ("any", "any"),
+            ("tailnet", "tailnet"),
+            ("wireguard", "wireguard"),
+            ("openvpn", "openvpn"),
+        ] {
             vpn.invoke("upsert", serde_json::json!({"id":id,"domain":format!("{id}.example.test"),"resolvers":["100.64.0.53"],"transport":transport})).await.unwrap();
         }
         let applier = Arc::new(RecordingApplier::default());
@@ -269,6 +279,33 @@ mod tests {
         assert_eq!(
             *applier.0.lock().unwrap(),
             (1, 1, vec!["any.example.test".to_owned()])
+        );
+    }
+
+    #[test]
+    fn local_forward_zones_only_include_provider_neutral_assignments() {
+        let assignments = [
+            ("any", VpnDnsTransport::Any),
+            ("tailnet", VpnDnsTransport::Tailnet),
+            ("wireguard", VpnDnsTransport::Wireguard),
+            ("openvpn", VpnDnsTransport::Openvpn),
+        ]
+        .into_iter()
+        .map(|(name, transport)| VpnDnsAssignment {
+            id: name.into(),
+            domain: format!("{name}.example.test"),
+            resolvers: vec!["100.64.0.53".parse().unwrap()],
+            transport,
+            interface_id: None,
+        })
+        .collect();
+
+        assert_eq!(
+            convert_forward_zones(assignments),
+            vec![UnboundForwardZone {
+                domain: "any.example.test".into(),
+                resolvers: vec!["100.64.0.53".parse().unwrap()],
+            }]
         );
     }
 }

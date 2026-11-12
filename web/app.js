@@ -151,6 +151,15 @@ let fileBrowserView = 'list';
 let fileShowHidden = false;
 let fileSort = { field: 'name', ascending: true };
 const fileTabStates = new Map();
+let fileContextInvoker = null;
+let openVsCodeReadiness = { ready: false, reason: 'checking' };
+let openVsCodeSessionState = (() => {
+  try {
+    return JSON.parse(sessionStorage.getItem('homekhelper.openvscode-session') || 'null');
+  } catch {
+    return null;
+  }
+})();
 let fileFavorites = JSON.parse(localStorage.getItem('homekhelper.file-favorites') || '[]');
 let hostFileBrowserPath = '/';
 let appsUnavailable = false;
@@ -186,9 +195,12 @@ function renderWorkspaceTabs() {
   const root = document.querySelector('#workspace-tabs');
   root.replaceChildren();
   for (const tab of workspaceTabs) {
+    const shell = document.createElement('div');
+    shell.className = `workspace-tab-shell${tab.id === activeView ? ' active' : ''}`;
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = `workspace-tab${tab.id === activeView ? ' active' : ''}`;
+    button.className = 'workspace-tab';
+    if (tab.id === activeView) button.setAttribute('aria-current', 'page');
     button.append(icon(tab.route === 'files' ? 'folder' : tab.route === 'apps' ? 'grid' : 'plug'));
     const label = document.createElement('span');
     label.textContent = tab.label;
@@ -198,9 +210,11 @@ function renderWorkspaceTabs() {
       else selectView(tab.route, tab.label, tab.id);
     };
     if (tab.closable) {
-      const close = document.createElement('span');
+      const close = document.createElement('button');
+      close.type = 'button';
       close.className = 'workspace-tab-close';
       close.textContent = '×';
+      close.setAttribute('aria-label', `Close ${tab.label} tab`);
       close.title = `Close ${tab.label}`;
       close.onclick = (event) => {
         event.stopPropagation();
@@ -215,10 +229,30 @@ function renderWorkspaceTabs() {
           renderWorkspaceTabs();
         }
       };
-      button.append(close);
+      shell.append(button, close);
+    } else {
+      shell.append(button);
     }
-    root.append(button);
+    root.append(shell);
   }
+}
+
+function tabDestination(index, count, key) {
+  if (!count) return undefined;
+  if (key === 'ArrowRight') return (index + 1) % count;
+  if (key === 'ArrowLeft') return (index - 1 + count) % count;
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  return undefined;
+}
+
+function menuFocusDestination(index, count, key) {
+  if (!count) return undefined;
+  if (key === 'ArrowDown') return (index + 1) % count;
+  if (key === 'ArrowUp') return (index - 1 + count) % count;
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  return undefined;
 }
 
 function openWorkspaceTab(id, route, label) {
@@ -303,7 +337,13 @@ function applyTheme() {
 function applySidebarState() {
   document.body.classList.toggle('sidebar-collapsed', prefs.sidebarCollapsed);
   const button = document.querySelector('#sidebar-collapse');
-  if (button) button.title = prefs.sidebarCollapsed ? 'Expand navigation' : 'Collapse navigation';
+  if (button) {
+    const label = prefs.sidebarCollapsed ? 'Expand navigation' : 'Collapse navigation';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    const srLabel = button.querySelector('.sr-only');
+    if (srLabel) srLabel.textContent = label;
+  }
 }
 function setCurrentSubject(subject) {
   currentSubject = subject;
@@ -363,6 +403,7 @@ function renderNav() {
   for (const [id, iconName, label] of orderedNavDefaults()) {
     if (!prefs.nav[id] || !defaultNavIsAvailable(id)) continue;
     const b = document.createElement('button');
+    b.type = 'button';
     b.className = 'nav-item' + (id === activeWorkspaceRoute() ? ' active' : '');
     const text = document.createElement('span');
     text.textContent = label;
@@ -415,6 +456,7 @@ function renderSettings(
       button.className = 'ui-icon-button';
       button.textContent = text;
       button.title = title;
+      button.setAttribute('aria-label', `${title} ${label}`);
       const position = prefs.navOrder.indexOf(id);
       button.disabled = position + offset < 0 || position + offset >= prefs.navOrder.length;
       button.onclick = () => {
@@ -606,7 +648,15 @@ async function json(url, options = {}) {
     throw new Error('Sign in required');
   }
   if (!r.ok) {
-    const error = new Error(await r.text());
+    const body = await r.text();
+    let message = body;
+    try {
+      const payload = JSON.parse(body);
+      if (typeof payload.error === 'string') message = payload.error;
+    } catch {
+      // Some proxy and static-server errors are plain text; keep those messages readable.
+    }
+    const error = new Error(message || `Request failed (${r.status})`);
     error.status = r.status;
     throw error;
   }
@@ -643,13 +693,15 @@ async function dashboardApps() {
 
 async function refresh() {
   try {
-    const [health, plugins, performance, ui, apps] = await Promise.all([
+    const [health, plugins, performance, ui, apps, editorStatus] = await Promise.all([
       json('/api/v1/health'),
       json('/api/v1/plugins'),
       json('/api/v1/performance'),
       optionalJson('/api/v1/ui/contributions', []),
       dashboardApps(),
+      optionalJson('/api/v1/openvscode/status', { ready: false, reason: 'unavailable' }),
     ]);
+    openVsCodeReadiness = editorStatus;
     pluginUi = ui;
     visiblePluginIds = new Set(plugins.map((plugin) => plugin.id));
     installedApps = apps.filter((app) => app.enabled);
@@ -720,12 +772,11 @@ function renderApps(apps) {
     details.append(name, status);
     const actions = document.createElement('div');
     actions.className = 'app-actions';
-    const open = document.createElement('a');
+    const open = document.createElement('button');
+    open.type = 'button';
     open.className = 'link-button';
-    open.href = app.url;
-    open.target = '_blank';
-    open.rel = 'noopener noreferrer';
     open.textContent = 'Open';
+    open.onclick = () => openApplication(app);
     actions.append(open);
     if (app.embed_url) {
       const embed = document.createElement('button');
@@ -739,12 +790,76 @@ function renderApps(apps) {
     root.append(card);
   }
 }
-function openEmbeddedApp(app) {
+
+async function requestAppOpen(app) {
+  return await json(`/api/v1/apps/${encodeURIComponent(app.id)}/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+}
+
+function submitAppHandoff(targetWindow, redemptionUrl, handoff) {
+  const destination = new URL(redemptionUrl, window.location.href);
+  if (destination.protocol !== 'https:') throw new Error('Node redemption requires HTTPS.');
+  const doc = targetWindow.document;
+  doc.open();
+  doc.write(
+    '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Opening app…</title><body></body>',
+  );
+  doc.close();
+  const form = doc.createElement('form');
+  form.method = 'post';
+  form.action = destination.href;
+  const payload = doc.createElement('input');
+  payload.type = 'hidden';
+  payload.name = 'handoff';
+  payload.value = JSON.stringify(handoff);
+  form.append(payload);
+  doc.body.append(form);
+  targetWindow.opener = null;
+  form.submit();
+}
+
+async function openApplication(app) {
+  const destination = window.open('about:blank', '_blank');
+  if (destination) destination.opener = null;
+  try {
+    const result = await requestAppOpen(app);
+    if (result.mode === 'handoff') {
+      submitAppHandoff(destination || window, result.redemption_url, result.handoff);
+      return;
+    }
+    const targetUrl = new URL(result.url, window.location.href);
+    if (!['http:', 'https:'].includes(targetUrl.protocol)) throw new Error('Unsupported app URL.');
+    if (destination) destination.location.replace(targetUrl.href);
+    else window.location.assign(targetUrl.href);
+  } catch (error) {
+    destination?.close();
+    toast(errorMessage(error, 'Could not open this application.'));
+  }
+}
+
+async function openEmbeddedApp(app) {
   const dialog = document.querySelector('#embed-app-dialog');
   document.querySelector('#embed-app-title').textContent = app.name;
   const frame = document.querySelector('#embed-app-frame');
-  frame.src = app.embed_url;
-  dialog.showModal();
+  try {
+    const result = await requestAppOpen(app);
+    if (result.mode === 'handoff') {
+      toast('This application is hosted on another node and will open in a new tab.');
+      const destination = window.open('about:blank', '_blank');
+      if (destination) submitAppHandoff(destination, result.redemption_url, result.handoff);
+      else submitAppHandoff(window, result.redemption_url, result.handoff);
+      return;
+    }
+    const embedUrl = new URL(app.embed_url, window.location.href);
+    if (!['http:', 'https:'].includes(embedUrl.protocol)) throw new Error('Unsupported embed URL.');
+    frame.src = embedUrl.href;
+    dialog.showModal();
+  } catch (error) {
+    toast(errorMessage(error, 'Could not open this application.'));
+  }
 }
 document.querySelector('#embed-app-dialog').addEventListener('close', () => {
   document.querySelector('#embed-app-frame').src = 'about:blank';
@@ -815,6 +930,7 @@ function selectCustomizeTab(name) {
     const selected = tab.dataset.customizeTab === name;
     tab.classList.toggle('active', selected);
     tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
   });
   document.querySelectorAll('[data-customize-section]').forEach((section) => {
     section.hidden = section.dataset.customizeSection !== name;
@@ -825,11 +941,7 @@ document.querySelectorAll('[data-customize-tab]').forEach((tab) => {
   tab.onkeydown = (event) => {
     const tabs = [...document.querySelectorAll('[data-customize-tab]')];
     const index = tabs.indexOf(tab);
-    let destination;
-    if (event.key === 'ArrowRight') destination = (index + 1) % tabs.length;
-    if (event.key === 'ArrowLeft') destination = (index - 1 + tabs.length) % tabs.length;
-    if (event.key === 'Home') destination = 0;
-    if (event.key === 'End') destination = tabs.length - 1;
+    const destination = tabDestination(index, tabs.length, event.key);
     if (destination === undefined) return;
     event.preventDefault();
     const next = tabs[destination];
@@ -880,10 +992,7 @@ function commandEntries() {
       icon: (app.icon || app.name).slice(0, 1).toUpperCase(),
       label: app.name,
       detail: app.embed_url ? 'Open or embed application' : 'Open application',
-      open: () => {
-        if (app.embed_url) openEmbeddedApp(app);
-        else window.open(app.url, '_blank', 'noopener,noreferrer');
-      },
+      open: () => openApplication(app),
     });
   }
   for (const [plugin, item] of pluginUi) {
@@ -1086,6 +1195,7 @@ function selectSettingsTab(name) {
     const selected = tab.dataset.settingsTab === name;
     tab.classList.toggle('active', selected);
     tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
   });
   document.querySelectorAll('[data-settings-section]').forEach((section) => {
     section.hidden = section.dataset.settingsSection !== name;
@@ -1096,11 +1206,7 @@ document.querySelectorAll('[data-settings-tab]').forEach((tab) => {
   tab.onkeydown = (event) => {
     const tabs = [...document.querySelectorAll('[data-settings-tab]')];
     const index = tabs.indexOf(tab);
-    let destination;
-    if (event.key === 'ArrowRight') destination = (index + 1) % tabs.length;
-    if (event.key === 'ArrowLeft') destination = (index - 1 + tabs.length) % tabs.length;
-    if (event.key === 'Home') destination = 0;
-    if (event.key === 'End') destination = tabs.length - 1;
+    const destination = tabDestination(index, tabs.length, event.key);
     if (destination === undefined) return;
     event.preventDefault();
     const next = tabs[destination];
@@ -1328,21 +1434,47 @@ function renderExternalPlugins(root, plugins) {
     const name = document.createElement('strong');
     name.textContent = plugin.name;
     const description = document.createElement('span');
-    description.textContent = `${plugin.id} · ${plugin.kind} · v${plugin.version} · ${plugin.loaded ? 'loaded' : 'unloaded'}`;
+    const dependencies = Array.isArray(plugin.dependencies) ? plugin.dependencies : [];
+    const enabledDependents = Array.isArray(plugin.enabled_dependents)
+      ? plugin.enabled_dependents
+      : [];
+    const state = plugin.loaded
+      ? 'loaded'
+      : plugin.enabled
+        ? 'enabled · waiting for dependencies'
+        : 'unloaded';
+    const dependencySummary = dependencies.length
+      ? ` · requires ${dependencies.join(', ')}${plugin.dependencies_ready ? '' : ' (not ready)'}`
+      : '';
+    const dependentSummary = enabledDependents.length
+      ? ` · required by ${enabledDependents.join(', ')}`
+      : '';
+    description.textContent = `${plugin.id} · ${plugin.kind} · v${plugin.version} · ${state}${dependencySummary}${dependentSummary}`;
     details.append(name, description);
     const button = document.createElement('button');
-    button.className = plugin.enabled
-      ? 'ui-button ui-button--ghost'
-      : 'ui-button ui-button--primary';
+    button.className =
+      plugin.enabled && plugin.loaded
+        ? 'ui-button ui-button--ghost'
+        : 'ui-button ui-button--primary';
     button.type = 'button';
-    button.textContent = plugin.enabled ? 'Disable' : 'Enable';
+    button.textContent =
+      plugin.enabled && plugin.loaded ? 'Disable' : plugin.enabled ? 'Retry load' : 'Enable';
+    const blockedByDependency =
+      !plugin.loaded && dependencies.length > 0 && !plugin.dependencies_ready;
+    const blockedByDependent = plugin.enabled && enabledDependents.length > 0;
+    button.disabled = Boolean(blockedByDependency || blockedByDependent);
+    if (blockedByDependency) {
+      button.title = `Enable its dependencies first: ${dependencies.join(', ')}`;
+    } else if (blockedByDependent) {
+      button.title = `Enabled plugins depend on this plugin: ${enabledDependents.join(', ')}`;
+    }
     button.onclick = async () => {
       button.disabled = true;
       try {
         await json(`/api/v1/plugins/${encodeURIComponent(plugin.id)}/enabled`, {
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ enabled: !plugin.enabled }),
+          body: JSON.stringify({ enabled: !(plugin.enabled && plugin.loaded) }),
         });
         toast(`${plugin.name} ${plugin.enabled ? 'disabled' : 'enabled'}.`);
         const updated = await json('/api/v1/plugins/external');
@@ -1368,6 +1500,71 @@ function bytesToBase64(bytes) {
   return btoa(output);
 }
 
+function pendingPluginInstallJobs() {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem('homekhelper.pendingPluginInstall') || 'null');
+    const jobs = Array.isArray(stored) ? stored : stored ? [stored] : [];
+    return jobs.filter((job) => job && typeof job.id === 'string');
+  } catch {
+    return [];
+  }
+}
+
+function rememberPendingPluginInstall(job) {
+  const jobs = pendingPluginInstallJobs().filter((entry) => entry.id !== job.id);
+  jobs.push(job);
+  sessionStorage.setItem('homekhelper.pendingPluginInstall', JSON.stringify(jobs.slice(-32)));
+}
+
+function forgetPendingPluginInstall(jobId) {
+  const jobs = pendingPluginInstallJobs().filter((job) => job.id !== jobId);
+  if (jobs.length) {
+    sessionStorage.setItem('homekhelper.pendingPluginInstall', JSON.stringify(jobs));
+  } else {
+    sessionStorage.removeItem('homekhelper.pendingPluginInstall');
+  }
+}
+
+function isTerminalGenerationJob(job) {
+  return Boolean(job && ['completed', 'failed'].includes(job.state));
+}
+
+function watchPluginInstallStatus(root, notice, jobId) {
+  const dialog = document.querySelector('#server-settings-dialog');
+  let delayMs = 2000;
+
+  const poll = async () => {
+    if (!notice.isConnected || !dialog?.open) return;
+
+    try {
+      const jobs = await json('/api/v1/generations/jobs');
+      if (!notice.isConnected || !dialog.open) return;
+
+      const job = jobs.find((candidate) => candidate.id === jobId);
+      if (isTerminalGenerationJob(job)) {
+        forgetPendingPluginInstall(jobId);
+        renderGenerationJobs(root, jobs);
+        return;
+      }
+
+      const verb = job?.plugin_operation === 'remove' ? 'removal' : 'install';
+      notice.textContent = job
+        ? `Plugin ${verb} ${job.plugin_id || 'request'} is ${job.state}; checking automatically.`
+        : 'Plugin generation is waiting for the builder; checking automatically.';
+      delayMs = 2000;
+    } catch (error) {
+      if (!notice.isConnected || !dialog.open) return;
+      notice.textContent =
+        `Install status check failed; retrying automatically. ${errorMessage(error, '')}`.trim();
+      delayMs = Math.min(delayMs * 2, 30_000);
+    }
+
+    if (notice.isConnected && dialog.open) window.setTimeout(poll, delayMs);
+  };
+
+  window.setTimeout(poll, delayMs);
+}
+
 function renderGenerationJobs(root, jobs) {
   root.replaceChildren();
   const heading = document.createElement('div');
@@ -1380,6 +1577,31 @@ function renderGenerationJobs(root, jobs) {
     'Import a signed generation folder. HomeKhelper copies it into protected staging, verifies every signature and payload hash, then activates it only when requested.';
   heading.append(title);
   root.append(heading, intro);
+  renderPluginBuilderInstall(root);
+
+  for (const pendingPluginJob of pendingPluginInstallJobs()) {
+    const recovered = jobs.find((job) => job.id === pendingPluginJob.id);
+    const notice = document.createElement('p');
+    notice.className = 'hint';
+    const operation = pendingPluginJob.operation === 'remove' ? 'removal' : 'install';
+    notice.textContent = recovered
+      ? `Recovered plugin ${operation} ${recovered.plugin_id || pendingPluginJob.plugin_id}: ${recovered.state}.`
+      : `Plugin ${operation} ${pendingPluginJob.plugin_id} is waiting for a status update.`;
+    root.append(notice);
+    if (isTerminalGenerationJob(recovered)) {
+      forgetPendingPluginInstall(pendingPluginJob.id);
+    } else {
+      watchPluginInstallStatus(root, notice, pendingPluginJob.id);
+      const refresh = settingsLaunchButton('Check install status', async () => {
+        try {
+          renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+        } catch (error) {
+          toast(errorMessage(error, 'Generation status is unavailable.'));
+        }
+      });
+      root.append(refresh);
+    }
+  }
 
   const activateLabel = document.createElement('label');
   activateLabel.className = 'checkbox-label';
@@ -1433,6 +1655,11 @@ function renderGenerationJobs(root, jobs) {
       renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
     } catch (error) {
       toast(errorMessage(error, 'Signed generation deployment failed.'));
+      try {
+        renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+      } catch {
+        // Preserve the deployment error if the status refresh is unavailable.
+      }
     } finally {
       upload.disabled = false;
     }
@@ -1454,7 +1681,7 @@ function renderGenerationJobs(root, jobs) {
     const id = document.createElement('strong');
     id.textContent = job.generation_id || job.id;
     const status = document.createElement('span');
-    status.textContent = `${job.state}${job.activate ? ' · activation requested' : ' · install only'}`;
+    status.textContent = `${job.state}${job.activate ? ' · activation requested' : ' · install only'}${job.message ? ` · ${job.message}` : ''}`;
     details.append(id, status);
     row.append(details);
     root.append(row);
@@ -1468,6 +1695,394 @@ function settingsLaunchButton(label, callback) {
   button.textContent = label;
   button.onclick = callback;
   return button;
+}
+
+function renderPluginBuilderInstall(root) {
+  const section = ui.card([], { className: 'settings-section' });
+  const heading = document.createElement('h3');
+  heading.textContent = 'Install a plugin';
+  const description = document.createElement('p');
+  description.className = 'access-intro';
+  description.textContent =
+    'Request a plugin generation from the server-configured trusted builder. HomeKhelper verifies the builder response and signed generation before activation.';
+  const state = document.createElement('p');
+  state.className = 'muted-copy';
+  state.textContent = 'Checking trusted builder…';
+  section.append(heading, description, state);
+  root.append(section);
+
+  json('/api/v1/generations/plugin-builder')
+    .then(async (builder) => {
+      if (!builder.configured) {
+        state.textContent =
+          'Plugin installation is unavailable until an administrator configures a trusted builder on the server.';
+        return;
+      }
+      state.remove();
+      renderPluginBuilderTrust(root, builder.trusted_keys || []);
+      const form = document.createElement('form');
+      form.className = 'settings-form';
+      const updateLabel = document.createElement('label');
+      updateLabel.textContent = 'Update an installed plugin';
+      const updatePlugin = document.createElement('select');
+      updatePlugin.className = 'ui-field-control';
+      const noUpdate = document.createElement('option');
+      noUpdate.value = '';
+      noUpdate.textContent = 'Install a new plugin';
+      updatePlugin.append(noUpdate);
+      const installedPlugins = await json('/api/v1/plugins/external').catch(() => []);
+      const installedPluginIds = new Set(
+        installedPlugins.map((plugin) => plugin.id).filter((id) => typeof id === 'string'),
+      );
+      for (const plugin of installedPlugins) {
+        if (typeof plugin.id !== 'string') continue;
+        const option = document.createElement('option');
+        option.value = plugin.id;
+        option.textContent = `${plugin.name} (${plugin.id} · v${plugin.version})`;
+        updatePlugin.append(option);
+      }
+      updateLabel.append(updatePlugin);
+      const pluginLabel = document.createElement('label');
+      pluginLabel.textContent = 'Plugin ID';
+      const pluginId = document.createElement('input');
+      pluginId.required = true;
+      pluginId.maxLength = 128;
+      pluginId.pattern = '[A-Za-z0-9._-]+';
+      pluginId.placeholder = 'example.notify';
+      pluginLabel.append(pluginId);
+      const versionLabel = document.createElement('label');
+      versionLabel.textContent = 'Version requirement';
+      const version = document.createElement('input');
+      version.required = true;
+      version.maxLength = 128;
+      version.value = '*';
+      version.placeholder = '^1.2.0';
+      versionLabel.append(version);
+      const install = document.createElement('button');
+      install.type = 'submit';
+      install.className = 'ui-button ui-button--primary';
+      install.textContent = 'Build and install';
+      const syncActionLabel = () => {
+        const isUpdate = installedPluginIds.has(pluginId.value.trim());
+        install.textContent = isUpdate ? 'Build plugin update' : 'Build and install';
+      };
+      updatePlugin.addEventListener('change', () => {
+        pluginId.value = updatePlugin.value;
+        syncActionLabel();
+      });
+      pluginId.addEventListener('input', () => {
+        if (pluginId.value.trim() !== updatePlugin.value) updatePlugin.value = '';
+        syncActionLabel();
+      });
+      form.append(updateLabel, pluginLabel, versionLabel, install);
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (!form.reportValidity()) return;
+        install.disabled = true;
+        const jobId = crypto.randomUUID();
+        const installRequest = {
+          id: jobId,
+          plugin_id: pluginId.value.trim(),
+          version_requirement: version.value.trim(),
+        };
+        rememberPendingPluginInstall(installRequest);
+        try {
+          const job = await json('/api/v1/generations/plugins/install', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              job_id: jobId,
+              plugin_id: pluginId.value.trim(),
+              version_requirement: version.value.trim(),
+            }),
+          });
+          toast(
+            `Plugin ${installedPluginIds.has(installRequest.plugin_id) ? 'update' : 'installation'} ${job.state}: ${job.generation_id || ''}`.trim(),
+          );
+          renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+        } catch (error) {
+          toast(errorMessage(error, 'Plugin installation failed.'));
+          try {
+            renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+          } catch {
+            // Preserve the install error if the status refresh is unavailable.
+          }
+        } finally {
+          install.disabled = false;
+        }
+      });
+      section.append(form);
+
+      if (installedPlugins.length) {
+        const removal = document.createElement('form');
+        removal.className = 'settings-form';
+        const removeHeading = document.createElement('h4');
+        removeHeading.textContent = 'Remove an installed plugin';
+        const removeDescription = document.createElement('p');
+        removeDescription.className = 'muted-copy';
+        removeDescription.textContent =
+          'Removal builds a new signed generation. The active and previous generations remain available for rollback.';
+        const removeLabel = document.createElement('label');
+        removeLabel.textContent = 'Plugin';
+        const removePlugin = document.createElement('select');
+        removePlugin.className = 'ui-field-control';
+        removePlugin.required = true;
+        const choosePlugin = document.createElement('option');
+        choosePlugin.value = '';
+        choosePlugin.textContent = 'Choose an installed plugin';
+        removePlugin.append(choosePlugin);
+        const removeBlocks = new Map();
+        for (const plugin of installedPlugins) {
+          if (typeof plugin.id !== 'string') continue;
+          const dependents = installedPlugins
+            .filter(
+              (candidate) =>
+                Array.isArray(candidate.dependencies) && candidate.dependencies.includes(plugin.id),
+            )
+            .map((candidate) => candidate.id);
+          const option = document.createElement('option');
+          option.value = plugin.id;
+          option.textContent = `${plugin.name} (${plugin.id} · v${plugin.version})${dependents.length ? ` — required by ${dependents.join(', ')}` : ''}`;
+          option.disabled = dependents.length > 0;
+          removePlugin.append(option);
+          if (dependents.length) removeBlocks.set(plugin.id, dependents);
+        }
+        removeLabel.append(removePlugin);
+        const removeWarning = document.createElement('p');
+        removeWarning.className = 'hint';
+        removeWarning.setAttribute('role', 'status');
+        const removeButton = document.createElement('button');
+        removeButton.type = 'submit';
+        removeButton.className = 'ui-button ui-button--danger';
+        removeButton.textContent = 'Build removal generation';
+        removeButton.disabled = true;
+        removePlugin.addEventListener('change', () => {
+          const dependents = removeBlocks.get(removePlugin.value);
+          removeWarning.textContent = dependents
+            ? `Remove dependent plugins first: ${dependents.join(', ')}.`
+            : 'The previous generation remains available for rollback.';
+          removeButton.disabled = !removePlugin.value || Boolean(dependents);
+        });
+        removal.append(removeHeading, removeDescription, removeLabel, removeWarning, removeButton);
+        removal.addEventListener('submit', async (event) => {
+          event.preventDefault();
+          const pluginIdToRemove = removePlugin.value;
+          if (!pluginIdToRemove || !removal.reportValidity()) return;
+          if (
+            !window.confirm(
+              `Remove ${pluginIdToRemove} from the next signed generation? The current generation remains available for rollback.`,
+            )
+          )
+            return;
+          removeButton.disabled = true;
+          const jobId = crypto.randomUUID();
+          rememberPendingPluginInstall({
+            id: jobId,
+            plugin_id: pluginIdToRemove,
+            operation: 'remove',
+          });
+          try {
+            const job = await json('/api/v1/generations/plugins/remove', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                job_id: jobId,
+                plugin_id: pluginIdToRemove,
+                confirmation: `REMOVE PLUGIN ${pluginIdToRemove}`,
+              }),
+            });
+            toast(`Plugin removal ${job.state}: ${job.generation_id || ''}`.trim());
+            renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+          } catch (error) {
+            toast(errorMessage(error, 'Plugin removal failed.'));
+            try {
+              renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+            } catch {
+              // Preserve the removal error if the status refresh is unavailable.
+            }
+          } finally {
+            removeButton.disabled = !removePlugin.value;
+          }
+        });
+        section.append(removal);
+      }
+    })
+    .catch((error) => {
+      state.textContent = errorMessage(error, 'Trusted builder status is unavailable.');
+    });
+}
+
+function renderPluginBuilderTrust(root, trustedKeys) {
+  const card = ui.card([], { className: 'settings-section' });
+  const heading = document.createElement('h3');
+  heading.textContent = 'Builder signing keys';
+  const intro = document.createElement('p');
+  intro.className = 'access-intro';
+  intro.textContent =
+    'Manage the public keys allowed to sign plugin build responses. Add a replacement key before revoking the old one to keep rotation available.';
+  const list = document.createElement('div');
+  list.className = 'plugin-trust-list';
+  const renderKeys = (keys) => {
+    list.replaceChildren();
+    const activeCount = keys.filter((key) => key.active).length;
+    if (!keys.length) {
+      const empty = document.createElement('p');
+      empty.className = 'muted-copy';
+      empty.textContent = 'No trusted signing keys are available.';
+      list.append(empty);
+      return;
+    }
+    for (const key of keys) {
+      const row = document.createElement('div');
+      row.className = 'plugin-trust-row';
+      const details = document.createElement('div');
+      const label = document.createElement('strong');
+      label.textContent = key.label;
+      const fingerprint = document.createElement('code');
+      fingerprint.textContent = key.fingerprint;
+      const state = document.createElement('span');
+      state.className = key.active ? 'status-pill status-pill--success' : 'status-pill';
+      state.textContent = key.active ? 'Active' : 'Revoked';
+      details.append(label, state, fingerprint);
+      row.append(details);
+      if (key.active) {
+        const revoke = settingsLaunchButton('Revoke', async () => {
+          if (activeCount <= 1) return;
+          if (
+            !window.confirm(
+              `Revoke the builder signing key “${key.label}”? New responses signed by it will be rejected.`,
+            )
+          )
+            return;
+          revoke.disabled = true;
+          try {
+            await json(
+              `/api/v1/generations/plugin-builder/trust/${encodeURIComponent(key.fingerprint)}`,
+              {
+                method: 'DELETE',
+              },
+            );
+            const latest = await json('/api/v1/generations/plugin-builder');
+            renderKeys(latest.trusted_keys || []);
+            toast('Builder signing key revoked.');
+          } catch (error) {
+            toast(errorMessage(error, 'Could not revoke the builder signing key.'));
+            revoke.disabled = false;
+          }
+        });
+        revoke.classList.add('ui-button--danger');
+        revoke.disabled = activeCount <= 1;
+        revoke.title =
+          activeCount <= 1
+            ? 'At least one active signing key is required.'
+            : 'Revoke this public signing key';
+        row.append(revoke);
+      }
+      list.append(row);
+    }
+  };
+  renderKeys(trustedKeys);
+
+  const form = document.createElement('form');
+  form.className = 'settings-form plugin-trust-form';
+  const title = document.createElement('h4');
+  title.textContent = 'Add a public key';
+  const labelField = document.createElement('label');
+  labelField.textContent = 'Key label';
+  const labelInput = document.createElement('input');
+  labelInput.className = 'ui-field-control';
+  labelInput.required = true;
+  labelInput.maxLength = 64;
+  labelInput.autocomplete = 'off';
+  labelInput.placeholder = 'Builder key 2026';
+  labelField.append(labelInput);
+  const keyField = document.createElement('label');
+  keyField.textContent = 'Ed25519 public key (Base64)';
+  const keyInput = document.createElement('textarea');
+  keyInput.className = 'ui-field-control';
+  keyInput.required = true;
+  keyInput.maxLength = 128;
+  keyInput.rows = 2;
+  keyInput.spellcheck = false;
+  keyInput.autocomplete = 'off';
+  keyInput.placeholder = 'Public key only';
+  keyField.append(keyInput);
+  const expected = document.createElement('p');
+  expected.className = 'muted-copy';
+  expected.textContent = 'Enter a public key to calculate its SHA-256 fingerprint.';
+  const confirmationField = document.createElement('label');
+  confirmationField.textContent = 'Confirm SHA-256 fingerprint';
+  const confirmation = document.createElement('input');
+  confirmation.className = 'ui-field-control';
+  confirmation.required = true;
+  confirmation.maxLength = 64;
+  confirmation.pattern = '[a-f0-9]{64}';
+  confirmation.autocomplete = 'off';
+  confirmation.spellcheck = false;
+  confirmation.placeholder = 'Type the 64-character fingerprint shown above';
+  confirmationField.append(confirmation);
+  const status = document.createElement('p');
+  status.className = 'muted-copy';
+  status.setAttribute('role', 'status');
+  let calculatedFingerprint = '';
+  let fingerprintRequest = 0;
+  keyInput.addEventListener('input', async () => {
+    const requestId = ++fingerprintRequest;
+    calculatedFingerprint = '';
+    confirmation.value = '';
+    try {
+      const binary = atob(keyInput.value.trim());
+      if (binary.length !== 32) throw new Error('Expected a 32-byte Ed25519 public key.');
+      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      if (requestId !== fingerprintRequest) return;
+      calculatedFingerprint = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(
+        '',
+      );
+      expected.textContent = `SHA-256: ${calculatedFingerprint}`;
+    } catch {
+      expected.textContent = 'Enter a valid Base64-encoded 32-byte Ed25519 public key.';
+    }
+  });
+  const add = document.createElement('button');
+  add.type = 'submit';
+  add.className = 'ui-button ui-button--primary';
+  add.textContent = 'Add trusted key';
+  form.append(title, labelField, keyField, expected, confirmationField, status, add);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!form.reportValidity()) return;
+    if (!calculatedFingerprint || confirmation.value.trim() !== calculatedFingerprint) {
+      toast('The fingerprint confirmation must exactly match the calculated SHA-256 value.');
+      return;
+    }
+    add.disabled = true;
+    status.textContent = 'Adding public signing key…';
+    try {
+      await json('/api/v1/generations/plugin-builder/trust', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          label: labelInput.value.trim(),
+          public_key_base64: keyInput.value.trim(),
+          fingerprint_confirmation: confirmation.value.trim(),
+        }),
+      });
+      const latest = await json('/api/v1/generations/plugin-builder');
+      renderKeys(latest.trusted_keys || []);
+      form.reset();
+      calculatedFingerprint = '';
+      expected.textContent = 'Enter a public key to calculate its SHA-256 fingerprint.';
+      status.textContent = '';
+      toast('Public signing key added. Both active keys remain trusted during rotation.');
+    } catch (error) {
+      status.textContent = errorMessage(error, 'Could not add the public signing key.');
+    } finally {
+      add.disabled = false;
+    }
+  });
+  card.append(heading, intro, list, form);
+  root.append(card);
 }
 
 function renderServerApps(root) {
@@ -1757,11 +2372,32 @@ document.querySelector('#host-access-form').onsubmit = async (event) => {
   error.hidden = true;
   submit.disabled = true;
   try {
-    const result = await json('/api/v1/auth/host-access-token', {
+    const challenge = await json('/api/v1/auth/host-access-token/challenge', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ password: form.get('password') }),
     });
+    let result = challenge;
+    if (challenge.requires_passkey) {
+      if (!challenge.ceremony_id || !challenge.public_key || !navigator.credentials?.get) {
+        throw new Error('A supported passkey is required to unlock protected system access.');
+      }
+      const credential = await navigator.credentials.get({
+        publicKey: publicKeyOptionsFromJson(challenge.public_key),
+      });
+      if (!credential) throw new Error('No passkey was selected.');
+      result = await json('/api/v1/auth/host-access-token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ceremony_id: challenge.ceremony_id,
+          credential: credentialToJson(credential),
+        }),
+      });
+    }
+    if (!result.token || !Number.isFinite(result.expires_at_unix)) {
+      throw new Error('The server did not return a valid elevation token.');
+    }
     sessionStorage.setItem(hostAccessTokenKey, result.token);
     sessionStorage.setItem(hostAccessExpiryKey, String(result.expires_at_unix));
     document.querySelector('#host-access-dialog').close();
@@ -1778,6 +2414,28 @@ document.querySelector('#host-access-form').onsubmit = async (event) => {
     submit.disabled = false;
   }
 };
+
+function focusAdminRowAction(root, index, preferredLabel) {
+  const rows = [...root.querySelectorAll('.setting-row')];
+  const selected = rows[Math.max(0, Math.min(index, rows.length - 1))];
+  const buttons = [...(selected?.querySelectorAll('.setting-row-actions button') || [])];
+  const target =
+    buttons.find((button) => button.getAttribute('aria-label') === preferredLabel) ||
+    buttons[0] ||
+    root.querySelector('.section-title button');
+  target?.focus();
+}
+
+function focusAdminNamedAction(root, datasetKey, value, label) {
+  const rows = [...root.querySelectorAll('.setting-row')];
+  const index = rows.findIndex((row) => row.dataset[datasetKey] === value);
+  focusAdminRowAction(root, index, label);
+}
+
+function focusAdminError(error) {
+  error.setAttribute('tabindex', '-1');
+  error.focus();
+}
 
 function renderServerUsers(users) {
   const root = document.querySelector('#server-users');
@@ -1800,6 +2458,12 @@ function renderServerUsers(users) {
   for (const user of users) {
     const row = document.createElement('div');
     row.className = 'setting-row';
+    row.dataset.username = user.username;
+    row.setAttribute('role', 'group');
+    row.setAttribute(
+      'aria-label',
+      `User ${user.display_name}, ${user.username}${user.enabled ? '' : ', disabled'}${user.roles.includes('administrator') ? ', administrator' : ''}`,
+    );
     const details = document.createElement('div');
     const name = document.createElement('strong');
     name.textContent = user.display_name;
@@ -1812,16 +2476,22 @@ function renderServerUsers(users) {
     membership.className = 'ui-button ui-button--ghost';
     membership.type = 'button';
     membership.textContent = 'Groups';
+    membership.setAttribute('aria-label', `Manage groups for ${user.username}`);
     membership.onclick = () => openMembershipEditor(user);
     const password = document.createElement('button');
     password.className = 'ui-button ui-button--ghost';
     password.type = 'button';
     password.textContent = 'Reset password';
+    password.setAttribute('aria-label', `Reset password for ${user.username}`);
     password.onclick = () => openPasswordReset(user);
     const enabled = document.createElement('button');
     enabled.className = 'ui-button ui-button--ghost';
     enabled.type = 'button';
     enabled.textContent = user.enabled ? 'Disable' : 'Enable';
+    enabled.setAttribute(
+      'aria-label',
+      `${user.enabled ? 'Disable' : 'Enable'} user ${user.username}`,
+    );
     enabled.onclick = async () => {
       if (
         user.enabled &&
@@ -1836,6 +2506,12 @@ function renderServerUsers(users) {
           body: JSON.stringify({ enabled: !user.enabled }),
         });
         renderServerUsers(await json('/api/v1/users'));
+        focusAdminNamedAction(
+          root,
+          'username',
+          user.username,
+          `${user.enabled ? 'Enable' : 'Disable'} user ${user.username}`,
+        );
         toast(user.enabled ? 'User disabled' : 'User enabled');
       } catch (error) {
         toast(errorMessage(error, 'The user could not be updated.'));
@@ -1845,14 +2521,17 @@ function renderServerUsers(users) {
     remove.className = 'ui-button ui-button--danger';
     remove.type = 'button';
     remove.textContent = 'Delete';
+    remove.setAttribute('aria-label', `Delete user ${user.username}`);
     remove.onclick = async () => {
       const confirmed = window.confirm(
         `Delete ${user.username}? This immediately revokes that user's access.`,
       );
       if (!confirmed) return;
       try {
+        const rowIndex = [...root.querySelectorAll('.setting-row')].indexOf(row);
         await json(`/api/v1/users/${encodeURIComponent(user.username)}`, { method: 'DELETE' });
         renderServerUsers(await json('/api/v1/users'));
+        focusAdminRowAction(root, rowIndex);
         toast('User deleted');
       } catch (error) {
         toast(errorMessage(error, 'The user could not be deleted.'));
@@ -1897,6 +2576,7 @@ document.querySelector('#reset-user-password-form').onsubmit = async (event) => 
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The password could not be reset.');
     error.hidden = false;
+    focusAdminError(error);
   } finally {
     submit.disabled = false;
   }
@@ -1969,11 +2649,17 @@ function renderServerGroups(groups) {
   for (const group of groups) {
     const row = document.createElement('div');
     row.className = 'setting-row';
+    row.dataset.groupName = group.name;
+    const members = serverUsers.filter((user) => user.groups.includes(group.name));
+    row.setAttribute('role', 'group');
+    row.setAttribute(
+      'aria-label',
+      `Group ${group.display_name}, ${group.name}, ${members.length} member${members.length === 1 ? '' : 's'}`,
+    );
     const name = document.createElement('span');
     name.textContent = group.display_name;
     const id = document.createElement('strong');
     id.textContent = group.name;
-    const members = serverUsers.filter((user) => user.groups.includes(group.name));
     const memberSummary = document.createElement('small');
     memberSummary.className = 'group-members-summary';
     memberSummary.textContent = members.length
@@ -1985,19 +2671,23 @@ function renderServerGroups(groups) {
     manageMembers.className = 'ui-button ui-button--ghost';
     manageMembers.type = 'button';
     manageMembers.textContent = 'Members';
+    manageMembers.setAttribute('aria-label', `Manage members of ${group.display_name}`);
     manageMembers.onclick = () => openGroupMembersEditor(group);
     const remove = document.createElement('button');
     remove.className = 'ui-button ui-button--danger';
     remove.type = 'button';
     remove.textContent = 'Delete';
+    remove.setAttribute('aria-label', `Delete group ${group.display_name}`);
     remove.onclick = async () => {
       const confirmed = window.confirm(
         `Delete ${group.display_name}? This also removes the group from every user.`,
       );
       if (!confirmed) return;
       try {
+        const rowIndex = [...root.querySelectorAll('.setting-row')].indexOf(row);
         await json(`/api/v1/groups/${encodeURIComponent(group.name)}`, { method: 'DELETE' });
         renderServerGroups(await json('/api/v1/groups'));
+        focusAdminRowAction(root, rowIndex);
         renderServerUsers(await json('/api/v1/users'));
         toast('Group deleted');
       } catch (error) {
@@ -2047,7 +2737,18 @@ function openGroupMembersEditor(group) {
 function subjectLabel(subject) {
   if (subject === 'everyone') return 'everyone';
   const [[kind, value]] = Object.entries(subject);
+  if (kind === 'context' && value && typeof value === 'object') {
+    return `context:${value.key}=${value.value}`;
+  }
   return `${kind}:${value}`;
+}
+
+function updateAclSubjectFields(form = document.querySelector('#create-acl-rule-form')) {
+  const kind = form.elements.subject_kind.value;
+  const contextField = document.querySelector('#acl-subject-key-field');
+  const valueLabel = document.querySelector('#acl-subject-value-label');
+  contextField.hidden = kind !== 'context';
+  valueLabel.textContent = kind === 'context' ? 'Context value' : 'Subject value';
 }
 
 function renderAclRules(rules) {
@@ -2072,22 +2773,55 @@ function renderAclRules(rules) {
   for (const rule of rules) {
     const row = document.createElement('div');
     row.className = 'setting-row';
+    row.dataset.ruleId = rule.id;
     const description = document.createElement('span');
     description.textContent = `${rule.effect} · ${subjectLabel(rule.subject)} · ${rule.resource} · ${rule.action}`;
+    row.setAttribute('role', 'group');
+    row.setAttribute('aria-label', `Access rule ${rule.id}: ${description.textContent}`);
+    const edit = document.createElement('button');
+    edit.className = 'ui-button ui-button--ghost';
+    edit.type = 'button';
+    edit.textContent = 'Edit';
+    edit.setAttribute('aria-label', `Edit access rule ${rule.id}`);
+    edit.onclick = () => {
+      const [kind, value] =
+        rule.subject === 'everyone' ? ['everyone', ''] : Object.entries(rule.subject)[0];
+      openRuleDialog({
+        editing: true,
+        id: rule.id,
+        priority: rule.priority,
+        subjectKind: kind,
+        subjectValue: kind === 'context' ? value.value : value,
+        subjectKey: kind === 'context' ? value.key : '',
+        resource: rule.resource,
+        action: rule.action,
+        effect: rule.effect,
+      });
+    };
     const remove = document.createElement('button');
     remove.className = 'ui-button ui-button--danger';
     remove.type = 'button';
     remove.textContent = 'Remove';
+    remove.setAttribute('aria-label', `Remove access rule ${rule.id}`);
     remove.onclick = async () => {
+      const confirmed = window.confirm(
+        `Remove access rule ${rule.id}? This takes effect immediately and may change who can access ${rule.resource}.`,
+      );
+      if (!confirmed) return;
       try {
+        const rowIndex = [...root.querySelectorAll('.setting-row')].indexOf(row);
         await json(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' });
         renderAclRules(await json('/api/v1/policy/rules'));
+        focusAdminRowAction(root, rowIndex);
         toast('Access rule removed');
       } catch (error) {
         toast(errorMessage(error, 'The access rule could not be removed.'));
       }
     };
-    row.append(description, remove);
+    const actions = document.createElement('div');
+    actions.className = 'ui-inline setting-row-actions';
+    actions.append(edit, remove);
+    row.append(description, actions);
     root.append(row);
   }
 }
@@ -2122,6 +2856,12 @@ function openRuleDialog(seed = {}) {
   const dialog = document.querySelector('#create-acl-rule-dialog');
   const form = document.querySelector('#create-acl-rule-form');
   form.reset();
+  const editing = seed.editing === true;
+  form.dataset.editing = editing ? 'true' : '';
+  form.elements.id.readOnly = editing;
+  document.querySelector('#acl-rule-dialog-title').textContent = editing
+    ? 'Edit ACL rule'
+    : 'Create ACL rule';
   // The Apps listing is a separate, deliberately narrow plugin boundary.  Quick access creates
   // this prerequisite alongside an app-specific allow rule, so an administrator does not need
   // to discover an unrelated plugin ACL before a family account can see its permitted launcher.
@@ -2130,9 +2870,12 @@ function openRuleDialog(seed = {}) {
   form.elements.priority.value = String(seed.priority ?? 100);
   form.elements.subject_kind.value = seed.subjectKind || 'group';
   form.elements.subject_value.value = seed.subjectValue || '';
+  form.elements.subject_key.value = seed.subjectKey || '';
   form.elements.resource.value = seed.resource || '';
   form.elements.action.value = seed.action || 'plugin.view';
   form.elements.effect.value = seed.effect || 'allow';
+  form.elements.subject_kind.onchange = () => updateAclSubjectFields(form);
+  updateAclSubjectFields(form);
   document.querySelector('#create-acl-rule-error').hidden = true;
   dialog.showModal();
 }
@@ -2302,6 +3045,7 @@ document.querySelector('#create-user-form').onsubmit = async (event) => {
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The user could not be created.');
     error.hidden = false;
+    focusAdminError(error);
   }
 };
 
@@ -2330,6 +3074,7 @@ document.querySelector('#create-group-form').onsubmit = async (event) => {
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The group could not be created.');
     error.hidden = false;
+    focusAdminError(error);
   }
 };
 
@@ -2362,6 +3107,7 @@ document.querySelector('#group-membership-form').onsubmit = async (event) => {
   } catch (reason) {
     error.textContent = errorMessage(reason, 'Group membership could not be saved.');
     error.hidden = false;
+    focusAdminError(error);
   }
 };
 document.querySelectorAll('[data-action="close-manage-group-members"]').forEach((button) => {
@@ -2404,6 +3150,7 @@ document.querySelector('#manage-group-members-form').onsubmit = async (event) =>
   } catch (reason) {
     error.textContent = errorMessage(reason, 'Group membership could not be saved.');
     error.hidden = false;
+    focusAdminError(error);
   } finally {
     submit.disabled = false;
   }
@@ -2418,26 +3165,43 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
   const error = document.querySelector('#create-acl-rule-error');
   error.hidden = true;
   const subjectKind = form.get('subject_kind');
-  const subjectValue = form.get('subject_value').trim();
+  const subjectValue = String(form.get('subject_value') ?? '').trim();
+  const subjectKey = String(form.get('subject_key') ?? '').trim();
   if (subjectKind !== 'everyone' && !subjectValue) {
     error.textContent = 'A subject value is required for this rule.';
     error.hidden = false;
+    focusAdminError(error);
+    return;
+  }
+  if (subjectKind === 'context' && !subjectKey) {
+    error.textContent = 'A trusted context key is required for this rule.';
+    error.hidden = false;
+    focusAdminError(error);
     return;
   }
   try {
     const rule = {
       id: form.get('id').trim(),
       priority: Number(form.get('priority')),
-      subject: subjectKind === 'everyone' ? 'everyone' : { [subjectKind]: subjectValue },
+      subject:
+        subjectKind === 'everyone'
+          ? 'everyone'
+          : subjectKind === 'context'
+            ? { context: { key: subjectKey, value: subjectValue } }
+            : { [subjectKind]: subjectValue },
       resource: form.get('resource').trim(),
       action: form.get('action').trim(),
       effect: form.get('effect'),
     };
-    await json('/api/v1/policy/rules', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(rule),
-    });
+    const editingId = formElement.dataset?.editing === 'true' ? rule.id : '';
+    await json(
+      editingId ? `/api/v1/policy/rules/${encodeURIComponent(editingId)}` : '/api/v1/policy/rules',
+      {
+        method: editingId ? 'PUT' : 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(rule),
+      },
+    );
     if (formElement.dataset.ensureAppsWorkspace === 'true') {
       const rules = await json('/api/v1/policy/rules');
       const hasWorkspaceAccess = rules.some(
@@ -2468,10 +3232,11 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
     }
     document.querySelector('#create-acl-rule-dialog').close();
     renderAclRules(await json('/api/v1/policy/rules'));
-    toast('Access rule saved');
+    toast(editingId ? 'Access rule updated' : 'Access rule saved');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The access rule could not be saved.');
     error.hidden = false;
+    focusAdminError(error);
   }
 };
 function selectView(id, label, tabId = id) {
@@ -2521,6 +3286,7 @@ function errorMessage(reason, fallback) {
 applyTheme();
 applySidebarState();
 hydrateStaticIcons();
+document.querySelectorAll('.login-error').forEach((node) => node.setAttribute('role', 'alert'));
 document.querySelector('#sidebar-collapse').onclick = () => {
   prefs.sidebarCollapsed = !prefs.sidebarCollapsed;
   applySidebarState();
@@ -2755,6 +3521,56 @@ document.querySelector('#login-form').onsubmit = async (event) => {
   }
 };
 
+document.querySelector('#browser-recovery-open').onclick = () => {
+  const username = document.querySelector('#login-username').value.trim();
+  document.querySelector('#browser-recovery-form').elements.username.value = username;
+  document.querySelector('#login-dialog').close();
+  document.querySelector('#browser-recovery-dialog').showModal();
+};
+
+document.querySelector('#browser-recovery-cancel').onclick = () => {
+  document.querySelector('#browser-recovery-dialog').close();
+  showLogin();
+};
+
+document.querySelector('#browser-recovery-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const values = new FormData(form);
+  const error = document.querySelector('#browser-recovery-error');
+  error.hidden = true;
+  if (values.get('new_password') !== values.get('password_confirmation')) {
+    error.textContent = 'Passwords do not match.';
+    error.hidden = false;
+    return;
+  }
+
+  try {
+    const response = await fetch('/api/v1/auth/recovery/password', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        username: values.get('username'),
+        recovery_code: values.get('recovery_code'),
+        new_password: values.get('new_password'),
+      }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(result.error || 'The recovery code could not be used.');
+    }
+    document.querySelector('#browser-recovery-dialog').close();
+    document.querySelector('#login-username').value = values.get('username');
+    document.querySelector('#login-password').value = '';
+    showLogin();
+    toast('Password reset. Sign in with your new password.');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'The password could not be reset.');
+    error.hidden = false;
+  }
+};
+
 document.querySelector('#passkey-login').onclick = async () => {
   const error = document.querySelector('#login-error');
   error.hidden = true;
@@ -2881,28 +3697,51 @@ function renderPluginTools() {
   }
   const tabs = document.createElement('div');
   tabs.className = 'plugin-tool-tabs';
+  tabs.setAttribute('role', 'tablist');
+  tabs.setAttribute('aria-label', 'Application categories');
+  tabs.setAttribute('aria-orientation', 'horizontal');
   const panes = document.createElement('div');
   panes.className = 'plugin-tool-panes';
   let first = true;
   const orderedGroups = [...groups.values()].sort(
     (left, right) => (left.workspace.order || 0) - (right.workspace.order || 0),
   );
-  for (const { workspace, entries } of orderedGroups) {
+  orderedGroups.forEach(({ workspace, entries }, index) => {
     entries.sort(([, left], [, right]) => left.title.localeCompare(right.title));
     const tab = document.createElement('button');
     tab.type = 'button';
     tab.className = 'plugin-tool-tab ui-segmented-button' + (first ? ' active' : '');
+    tab.id = `plugin-category-tab-${index}`;
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', String(first));
+    tab.setAttribute('aria-controls', `plugin-category-panel-${index}`);
+    tab.tabIndex = first ? 0 : -1;
     tab.append(icon(workspace.icon), document.createTextNode(workspace.title));
     const pane = document.createElement('div');
     pane.className = 'plugin-tools-grid';
+    pane.id = `plugin-category-panel-${index}`;
+    pane.setAttribute('role', 'tabpanel');
+    pane.setAttribute('aria-labelledby', tab.id);
+    pane.tabIndex = 0;
     pane.hidden = !first;
     tab.onclick = () => {
-      tabs
-        .querySelectorAll('button')
-        .forEach((button) => button.classList.toggle('active', button === tab));
+      tabs.querySelectorAll('[role="tab"]').forEach((button) => {
+        const selected = button === tab;
+        button.classList.toggle('active', selected);
+        button.setAttribute('aria-selected', String(selected));
+        button.tabIndex = selected ? 0 : -1;
+      });
       panes
         .querySelectorAll(':scope > div')
         .forEach((candidate) => (candidate.hidden = candidate !== pane));
+    };
+    tab.onkeydown = (event) => {
+      const destination = tabDestination(index, orderedGroups.length, event.key);
+      if (destination === undefined) return;
+      event.preventDefault();
+      const nextTab = tabs.querySelectorAll('[role="tab"]')[destination];
+      nextTab.focus();
+      nextTab.click();
     };
     tabs.append(tab);
     panes.append(pane);
@@ -2934,7 +3773,7 @@ function renderPluginTools() {
       pane.append(card);
     }
     first = false;
-  }
+  });
   root.append(tabs, panes);
 }
 
@@ -2957,6 +3796,14 @@ async function selectPluginPage(pluginId, title, tabId = `plugin:${pluginId}`) {
     }
     if (pluginId === 'backup.core') {
       await renderBackupsManager(page);
+      return;
+    }
+    if (pluginId === 'backup.sftp') {
+      await renderSftpBackupsManager(page);
+      return;
+    }
+    if (pluginId === 'network.external-exposure') {
+      await renderExternalExposureWorkspace(page);
       return;
     }
     if (pluginId === 'files.host') {
@@ -2993,6 +3840,7 @@ function renderPluginError(target, error) {
   }
   const message = document.createElement('p');
   message.className = 'login-error';
+  message.setAttribute('role', 'alert');
   message.textContent = errorMessage(error, 'The plugin page could not be loaded.');
   target.append(message);
 }
@@ -3014,7 +3862,25 @@ function fileIconName(entry) {
     ['rs', 'js', 'ts', 'json', 'toml', 'yaml', 'yml', 'html', 'css', 'py', 'sh'].includes(extension)
   )
     return 'code';
-  if (['txt', 'md', 'pdf', 'doc', 'docx'].includes(extension)) return 'document';
+  if (
+    [
+      'txt',
+      'md',
+      'pdf',
+      'doc',
+      'docx',
+      'csv',
+      'tsv',
+      'xls',
+      'xlsx',
+      'ppt',
+      'pptx',
+      'odt',
+      'ods',
+      'odp',
+    ].includes(extension)
+  )
+    return 'document';
   return 'file';
 }
 
@@ -3030,18 +3896,47 @@ function displayBytes(bytes) {
   return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`;
 }
 
-function downloadManagedFile(path, name) {
-  return fileOperation('read_binary', { path }).then((result) => {
+async function downloadManagedFile(path, name) {
+  const chunkBytes = 1024 * 1024;
+  const maximumBytes = 512 * 1024 * 1024;
+  const chunks = [];
+  let expectedSize;
+  let offset = 0;
+  do {
+    const result = await fileOperation('read_chunk', { path, offset, limit: chunkBytes });
+    if (!Number.isSafeInteger(result.size) || result.size < 0 || result.size > maximumBytes) {
+      throw new Error('Browser downloads are limited to 512 MiB.');
+    }
+    if (expectedSize !== undefined && result.size !== expectedSize) {
+      throw new Error('File size changed during download. Retry after the file stops changing.');
+    }
+    expectedSize = result.size;
     const binary = atob(result.base64);
     const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes]));
+    if (
+      bytes.length > chunkBytes ||
+      bytes.length > expectedSize - offset ||
+      result.next_offset !== offset + bytes.length
+    ) {
+      throw new Error('The server returned an invalid file chunk.');
+    }
+    if (offset < expectedSize && bytes.length === 0) {
+      throw new Error('The file changed before the download finished.');
+    }
+    chunks.push(bytes);
+    offset = result.next_offset;
+  } while (offset < expectedSize);
+
+  const url = URL.createObjectURL(new Blob(chunks));
+  try {
     const link = document.createElement('a');
     link.href = url;
     link.download = name;
     link.click();
-    URL.revokeObjectURL(url);
-    toast(`Downloading ${name}`);
-  });
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+  toast(`Downloading ${name}`);
 }
 
 function uploadManagedFiles(root, files) {
@@ -3232,13 +4127,16 @@ async function renderHostFileBrowser(root) {
     list.append(empty);
   }
   for (const entry of entries) {
+    const openers = entry.kind === 'file' ? hostFileOpeners(entry.name) : [];
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'file-row';
     row.title = entry.directory
       ? `Open folder ${entry.name}`
-      : `Open ${entry.name}; right-click for file actions`;
-    row.disabled = entry.kind !== 'directory';
+      : openers.length
+        ? `Preview ${entry.name} with ${openers[0][1].title}`
+        : `No installed previewer supports ${entry.name}`;
+    row.disabled = entry.kind !== 'directory' && openers.length === 0;
     const iconWrap = document.createElement('span');
     iconWrap.className = 'file-row-icon';
     iconWrap.append(icon(entry.kind === 'directory' ? 'folder' : 'file'));
@@ -3248,8 +4146,12 @@ async function renderHostFileBrowser(root) {
     detail.textContent = entry.kind === 'directory' ? 'Folder' : entry.kind;
     row.append(iconWrap, label, detail);
     row.onclick = () => {
-      hostFileBrowserPath = entry.path;
-      renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
+      if (entry.kind === 'directory') {
+        hostFileBrowserPath = entry.path;
+        renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
+      } else if (openers.length) {
+        openHostFileWith(entry.path, entry.name, openers[0][0], openers[0][1]);
+      }
     };
     list.append(row);
   }
@@ -3260,17 +4162,28 @@ async function renderHostFileBrowser(root) {
 function hostTextFileCreationForm(root) {
   const form = document.createElement('form');
   form.className = 'file-create-form';
+  const nameLabel = document.createElement('label');
+  nameLabel.className = 'field-label';
+  nameLabel.append(document.createTextNode('File name'));
   const name = document.createElement('input');
+  name.type = 'text';
+  name.name = 'filename';
   name.required = true;
   name.maxLength = 255;
   name.placeholder = 'File name';
+  nameLabel.append(name);
+  const contentLabel = document.createElement('label');
+  contentLabel.className = 'field-label';
+  contentLabel.append(document.createTextNode('File contents'));
   const content = document.createElement('textarea');
+  content.name = 'content';
   content.required = true;
   content.maxLength = 512 * 1024;
   content.placeholder = 'Text file contents';
+  contentLabel.append(content);
   const cancel = ui.button('Cancel', { variant: 'ghost', onClick: () => form.remove() });
   const submit = ui.button('Write file', { variant: 'primary', type: 'submit', icon: 'file' });
-  form.append(name, content, cancel, submit);
+  form.append(nameLabel, contentLabel, cancel, submit);
   form.onsubmit = async (event) => {
     event.preventDefault();
     const filename = name.value.trim();
@@ -3420,15 +4333,40 @@ function closeFileContextMenu() {
   const menu = document.querySelector('#file-context-menu');
   menu.hidden = true;
   menu.replaceChildren();
+  menu.onkeydown = null;
+  menu.removeAttribute('aria-label');
+  fileContextInvoker = null;
 }
 
 function managedFileOpeners(name) {
-  const extension = name.includes('.') ? name.split('.').pop().toLocaleLowerCase() : '';
+  const extension = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  if (!extension) return [];
   return pluginUi.filter(
     ([, item]) =>
       item.type === 'file_opener' &&
       item.targets?.includes('managed') &&
-      item.extensions?.includes(extension),
+      item.extensions?.some((value) => value.replace(/^\./, '').toLowerCase() === extension),
+  );
+}
+
+function hostFileOpeners(name) {
+  const extension = name.includes('.') ? name.split('.').pop().toLocaleLowerCase() : '';
+  if (!extension) return [];
+  return pluginUi.filter(
+    ([, item]) =>
+      item.type === 'file_opener' &&
+      item.targets?.includes('host') &&
+      item.extensions?.some((value) => value.replace(/^\./, '').toLocaleLowerCase() === extension),
+  );
+}
+
+function managedFileActions(entry) {
+  const extension = entry.name.includes('.') ? entry.name.split('.').pop().toLocaleLowerCase() : '';
+  return pluginUi.filter(
+    ([, item]) =>
+      item.type === 'file_action' &&
+      item.targets?.includes('managed') &&
+      (entry.directory ? item.directories : item.extensions?.includes(extension)),
   );
 }
 
@@ -3448,7 +4386,7 @@ async function openManagedFileWith(root, path, openerPlugin, opener) {
   const description = document.createElement('p');
   description.className = 'workspace-intro';
   description.textContent = opener.description;
-  const output = document.createElement('pre');
+  const output = document.createElement('div');
   output.className = 'file-open-output';
   output.textContent = 'Opening…';
   editor.append(heading, description, output);
@@ -3461,21 +4399,192 @@ async function openManagedFileWith(root, path, openerPlugin, opener) {
         body: JSON.stringify({ path }),
       },
     );
-    output.textContent = JSON.stringify(result, null, 2);
+    if (
+      result &&
+      typeof result === 'object' &&
+      !Array.isArray(result) &&
+      Object.hasOwn(result, 'component_tree')
+    ) {
+      appendOperationResult(output, result, openerPlugin);
+    } else {
+      const data = document.createElement('pre');
+      data.textContent = JSON.stringify(result, null, 2);
+      output.replaceChildren(data);
+    }
   } catch (error) {
     output.textContent = errorMessage(error, 'The selected file opener could not open this file.');
   }
 }
 
-function openFileContextMenu(event, root, entry, path) {
+async function openHostFileWith(path, name, openerPlugin, opener) {
+  if (!hostFilesystemElevationActive()) {
+    toast('Unlock system files before opening this item.');
+    return;
+  }
+  const editor = document.querySelector('#file-editor-dialog');
+  editor.replaceChildren();
+  editor.showModal();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.id = 'file-editor-title';
+  title.textContent = name;
+  editor.setAttribute('aria-labelledby', title.id);
+  const close = ui.button('Close preview', { variant: 'ghost', onClick: () => editor.close() });
+  heading.append(title, close);
+  const description = document.createElement('p');
+  description.className = 'hint';
+  description.textContent = opener.description;
+  const output = document.createElement('div');
+  output.className = 'file-open-output';
+  output.setAttribute('role', 'status');
+  output.setAttribute('aria-live', 'polite');
+  output.textContent = 'Preparing a protected preview…';
+  editor.append(heading, description, output);
+  try {
+    const result = await json(
+      `/api/v1/plugins/${encodeURIComponent(openerPlugin)}/operations/${encodeURIComponent(opener.operation)}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-homekhelper-host-access-token': sessionStorage.getItem(hostAccessTokenKey),
+        },
+        body: JSON.stringify({ path }),
+      },
+    );
+    appendOperationResult(output, result, openerPlugin);
+    output.setAttribute('role', 'region');
+    output.removeAttribute('aria-live');
+  } catch (error) {
+    output.textContent = errorMessage(error, 'The system file could not be previewed.');
+  }
+}
+
+function saveOpenVsCodeSessionState() {
+  if (openVsCodeSessionState) {
+    sessionStorage.setItem(
+      'homekhelper.openvscode-session',
+      JSON.stringify(openVsCodeSessionState),
+    );
+  } else {
+    sessionStorage.removeItem('homekhelper.openvscode-session');
+  }
+}
+
+function renderOpenVsCodeSession(root, path, launchUrl = null) {
+  const editor = root.querySelector('#file-editor');
+  editor.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'OpenVSCode editor';
+  heading.append(title);
+  const description = document.createElement('p');
+  description.className = 'workspace-intro';
+  description.textContent = `Editing a private copy of /${path}. Changes reach the managed file only when you publish them.`;
+  const actions = document.createElement('div');
+  actions.className = 'file-editor-actions';
+  if (launchUrl) {
+    const launch = document.createElement('a');
+    launch.className = 'ui-button ui-button--primary';
+    launch.href = launchUrl;
+    launch.target = '_blank';
+    launch.rel = 'noopener noreferrer';
+    launch.textContent = 'Open editor in a new tab';
+    actions.append(launch);
+  } else {
+    const unavailable = document.createElement('p');
+    unavailable.textContent =
+      'This session is already open or its one-time launch link has expired.';
+    actions.append(unavailable);
+  }
+  const save = ui.button('Publish changes', {
+    variant: 'primary',
+    onClick: async () => {
+      save.disabled = true;
+      try {
+        const result = await json(
+          `/api/v1/openvscode/sessions/${encodeURIComponent(openVsCodeSessionState.id)}/commit`,
+          { method: 'POST' },
+        );
+        toast(
+          result.conflict
+            ? 'The managed file changed after editing started. The editor copy is kept for manual recovery.'
+            : 'Editor changes published to the managed file.',
+        );
+      } catch (error) {
+        toast(errorMessage(error, 'Could not publish editor changes.'));
+      } finally {
+        save.disabled = false;
+      }
+    },
+  });
+  const stop = ui.button('Stop editor and discard its copy', {
+    variant: 'ghost',
+    onClick: async () => {
+      stop.disabled = true;
+      try {
+        const result = await json(
+          `/api/v1/openvscode/sessions/${encodeURIComponent(openVsCodeSessionState.id)}`,
+          { method: 'DELETE' },
+        );
+        if (!result.stopped) throw new Error('This editor session has already expired.');
+        openVsCodeSessionState = null;
+        saveOpenVsCodeSessionState();
+        editor.replaceChildren();
+        toast('Editor stopped and its temporary copy removed.');
+      } catch (error) {
+        toast(errorMessage(error, 'Could not stop the editor session.'));
+        stop.disabled = false;
+      }
+    },
+  });
+  actions.append(save, stop);
+  editor.append(heading, description, actions);
+}
+
+async function startOpenVsCodeSession(root, path) {
+  if (openVsCodeSessionState) {
+    if (openVsCodeSessionState.path !== path) {
+      toast('Stop the existing editor session before opening another file.');
+      return;
+    }
+    renderOpenVsCodeSession(root, path);
+    return;
+  }
+  renderOpenVsCodeSession(root, path, null);
+  const editor = root.querySelector('#file-editor');
+  const progress = document.createElement('p');
+  progress.textContent = 'Checking file permissions and starting the private editor…';
+  editor.append(progress);
+  try {
+    const session = await json('/api/v1/openvscode/sessions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ selected_file: path }),
+    });
+    openVsCodeSessionState = { id: session.id, path };
+    saveOpenVsCodeSessionState();
+    renderOpenVsCodeSession(root, path, session.launch_url);
+  } catch (error) {
+    editor.replaceChildren();
+    toast(errorMessage(error, 'Could not start OpenVSCode for this file.'));
+  }
+}
+
+function openFileContextMenu(event, root, entry, path, invoker = null) {
   event.preventDefault();
   const menu = document.querySelector('#file-context-menu');
+  fileContextInvoker = invoker;
+  menu.setAttribute('aria-label', `Actions for ${entry.name}`);
   menu.replaceChildren();
-  const action = (label, callback, dangerous = false) => {
+  const action = (label, callback, dangerous = false, disabled = false) => {
     const button = document.createElement('button');
     button.type = 'button';
-    button.role = 'menuitem';
+    button.setAttribute('role', 'menuitem');
     button.className = dangerous ? 'danger-button' : '';
+    button.disabled = disabled;
     button.textContent = label;
     button.onclick = () => {
       closeFileContextMenu();
@@ -3498,6 +4607,24 @@ function openFileContextMenu(event, root, entry, path) {
         toast(errorMessage(error, 'Could not download this file.')),
       ),
     );
+    if (openVsCodeSessionState?.id && openVsCodeSessionState.path === path) {
+      action('Manage OpenVSCode session', () => renderOpenVsCodeSession(root, path));
+    } else if (openVsCodeReadiness.ready) {
+      action('Edit a private copy in OpenVSCode', () =>
+        startOpenVsCodeSession(root, path).catch((error) =>
+          toast(errorMessage(error, 'Could not start OpenVSCode.')),
+        ),
+      );
+    } else {
+      const unavailableReason =
+        {
+          checking: 'Checking OpenVSCode availability…',
+          not_configured: 'OpenVSCode is not configured',
+          permission_required: 'OpenVSCode is not enabled for this account',
+          unavailable: 'OpenVSCode readiness is unavailable',
+        }[openVsCodeReadiness.reason] || 'OpenVSCode is not ready';
+      action(unavailableReason, () => {}, false, true);
+    }
   }
   if (entry.directory) {
     const favorite = fileFavorites.includes(path);
@@ -3526,6 +4653,41 @@ function openFileContextMenu(event, root, entry, path) {
       ),
     );
   }
+  for (const [plugin, contribution] of managedFileActions(entry)) {
+    action(contribution.title, async () => {
+      try {
+        const result = await json(
+          `/api/v1/plugins/${encodeURIComponent(plugin)}/operations/${encodeURIComponent(contribution.operation)}`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ path }),
+          },
+        );
+        if (contribution.download_result_field) {
+          const downloadPath = result[contribution.download_result_field];
+          if (typeof downloadPath !== 'string' || !downloadPath || downloadPath.startsWith('/')) {
+            throw new Error('The plugin returned an invalid managed download path.');
+          }
+          const downloadName = downloadPath.split('/').pop();
+          if (!downloadName || downloadName === '.' || downloadName === '..') {
+            throw new Error('The plugin returned an invalid managed download filename.');
+          }
+          await downloadManagedFile(downloadPath, downloadName);
+        }
+        toast(
+          result.created
+            ? `Created ${result.created}`
+            : result.extracted_to
+              ? `Extracted to ${result.extracted_to}`
+              : `${contribution.title} completed`,
+        );
+        await renderFileBrowser(root);
+      } catch (error) {
+        toast(errorMessage(error, `${contribution.title} failed.`));
+      }
+    });
+  }
   action('Properties & permissions', () => openFileProperties(path, entry));
   action(
     'Delete',
@@ -3545,8 +4707,42 @@ function openFileContextMenu(event, root, entry, path) {
   const maxY = window.innerHeight - 230;
   menu.style.left = `${Math.max(8, Math.min(event.clientX, maxX))}px`;
   menu.style.top = `${Math.max(8, Math.min(event.clientY, maxY))}px`;
+  menu.onkeydown = (keyEvent) => {
+    if (keyEvent.key === 'Escape') {
+      keyEvent.preventDefault();
+      keyEvent.stopPropagation();
+      const invokerToRestore = fileContextInvoker;
+      closeFileContextMenu();
+      if (invokerToRestore?.isConnected) invokerToRestore.focus();
+      return;
+    }
+    const items = [...menu.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+    const index = items.indexOf(document.activeElement);
+    const destination = menuFocusDestination(index, items.length, keyEvent.key);
+    if (destination === undefined) return;
+    keyEvent.preventDefault();
+    items[destination].focus();
+  };
   menu.hidden = false;
   menu.querySelector('button')?.focus();
+}
+
+function policyPatternMatches(pattern, resource) {
+  const wildcard = pattern.indexOf('*');
+  if (wildcard < 0) return pattern === resource;
+  const prefix = pattern.slice(0, wildcard);
+  const suffix = pattern.slice(wildcard + 1);
+  return resource.startsWith(prefix) && resource.endsWith(suffix);
+}
+
+function filePolicyRuleApplies(rule, resource, directory) {
+  if (policyPatternMatches(rule.resource, resource)) return true;
+  if (!directory) return false;
+  const subtreePrefix = `${resource}/`;
+  return (
+    rule.resource.startsWith(subtreePrefix) ||
+    policyPatternMatches(rule.resource, `${subtreePrefix}__homekhelper_permission_probe__`)
+  );
 }
 
 async function openFileProperties(path, entry) {
@@ -3563,11 +4759,8 @@ async function openFileProperties(path, entry) {
   try {
     const rules = await json('/api/v1/policy/rules');
     root.replaceChildren();
-    const applicable = rules.filter(
-      (rule) =>
-        rule.resource === resource ||
-        rule.resource === scopedResource ||
-        rule.resource === 'file:/*',
+    const applicable = rules.filter((rule) =>
+      filePolicyRuleApplies(rule, resource, entry.directory),
     );
     if (!applicable.length) {
       const empty = document.createElement('p');
@@ -3623,12 +4816,34 @@ document.addEventListener('keydown', (event) => {
 
 async function renderFileEditor(root, path, name) {
   const editor = document.querySelector('#file-editor-dialog');
+  editor.mediaPreviewToken = undefined;
+  const extension = name.includes('.') ? name.split('.').pop().toLocaleLowerCase() : '';
+  if (['csv', 'tsv'].includes(extension)) {
+    await renderManagedCsvPreview(editor, path, name, extension === 'tsv' ? '\t' : ',');
+    return;
+  }
+  const officeOpener = managedFileOpeners(name).find(([pluginId]) => pluginId === 'office.preview');
+  if (officeOpener) {
+    await renderManagedOfficePreview(editor, path, name, officeOpener[0], officeOpener[1]);
+    return;
+  }
+  if (['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp'].includes(extension)) {
+    renderOfficeDocumentDownload(editor, path, name);
+    return;
+  }
+  const media = managedMediaDescriptor(name);
+  if (media) {
+    await renderManagedMediaPreview(editor, path, name, media);
+    return;
+  }
   editor.replaceChildren();
   editor.showModal();
   const heading = document.createElement('div');
   heading.className = 'section-title';
   const title = document.createElement('h2');
   title.textContent = name;
+  title.id = 'file-editor-title';
+  editor.setAttribute('aria-labelledby', title.id);
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'link-button';
@@ -3719,6 +4934,398 @@ async function renderFileEditor(root, path, name) {
       remove.disabled = false;
     }
   };
+}
+
+function parseCsvPreview(source, maxRows = 1000, maxColumns = 100, delimiter = ',') {
+  if (
+    typeof delimiter !== 'string' ||
+    delimiter.length !== 1 ||
+    ['"', '\r', '\n'].includes(delimiter)
+  ) {
+    throw new Error('The spreadsheet delimiter is invalid.');
+  }
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let quoted = false;
+  let truncated = false;
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source[index];
+    if (quoted) {
+      if (character === '"' && source[index + 1] === '"') {
+        cell += '"';
+        index += 1;
+      } else if (character === '"') {
+        quoted = false;
+      } else {
+        cell += character;
+      }
+      continue;
+    }
+    if (character === '"' && cell.length === 0) {
+      quoted = true;
+    } else if (character === delimiter) {
+      if (row.length >= maxColumns - 1) {
+        throw new Error(`CSV preview supports up to ${maxColumns} columns per row.`);
+      }
+      row.push(cell);
+      cell = '';
+    } else if (character === '\n' || character === '\r') {
+      row.push(cell);
+      cell = '';
+      if (row.some((value) => value.length > 0)) rows.push(row);
+      row = [];
+      if (character === '\r' && source[index + 1] === '\n') index += 1;
+      if (rows.length >= maxRows) {
+        truncated = index + 1 < source.length;
+        break;
+      }
+    } else {
+      cell += character;
+    }
+  }
+  if (quoted) throw new Error('This CSV file has an unclosed quoted field.');
+  if (!truncated && (cell.length > 0 || row.length > 0)) {
+    row.push(cell);
+    if (row.some((value) => value.length > 0)) rows.push(row);
+  }
+  const columnCount = Math.min(maxColumns, Math.max(0, ...rows.map((values) => values.length)));
+  return {
+    rows: rows.map((values) => [
+      ...values.slice(0, columnCount),
+      ...Array(Math.max(0, columnCount - values.length)).fill(''),
+    ]),
+    truncated,
+  };
+}
+
+async function readManagedCsvText(path) {
+  const maximumBytes = 2 * 1024 * 1024;
+  const chunkBytes = 256 * 1024;
+  const chunks = [];
+  let expectedSize;
+  let offset = 0;
+  do {
+    const result = await fileOperation('read_chunk', { path, offset, limit: chunkBytes });
+    if (!Number.isSafeInteger(result.size) || result.size < 0 || result.size > maximumBytes) {
+      throw new Error('CSV preview is limited to 2 MiB. Download the file to view it instead.');
+    }
+    if (expectedSize !== undefined && result.size !== expectedSize) {
+      throw new Error('The file changed while loading. Close the preview and retry.');
+    }
+    expectedSize = result.size;
+    const binary = atob(result.base64);
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    if (
+      bytes.length > chunkBytes ||
+      bytes.length > expectedSize - offset ||
+      result.next_offset !== offset + bytes.length
+    ) {
+      throw new Error('The server returned an invalid CSV preview chunk.');
+    }
+    if (offset < expectedSize && bytes.length === 0)
+      throw new Error('The CSV file changed before loading finished.');
+    chunks.push(bytes);
+    offset = result.next_offset;
+  } while (offset < expectedSize);
+  const bytes = new Uint8Array(offset);
+  let cursor = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, cursor);
+    cursor += chunk.length;
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error('This CSV file is not valid UTF-8 text.');
+  }
+}
+
+async function renderManagedCsvPreview(editor, path, name, delimiter = ',') {
+  editor.replaceChildren();
+  editor.showModal();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.id = 'file-editor-title';
+  title.textContent = name;
+  editor.setAttribute('aria-labelledby', title.id);
+  const close = ui.button('Close preview', { variant: 'ghost', onClick: () => editor.close() });
+  heading.append(title, close);
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.textContent = 'Loading a read-only spreadsheet preview…';
+  const surface = document.createElement('div');
+  surface.className = 'csv-preview';
+  editor.append(heading, status, surface);
+  try {
+    const parsed = parseCsvPreview(await readManagedCsvText(path), 1000, 100, delimiter);
+    if (!parsed.rows.length) {
+      status.textContent = 'This CSV file has no rows.';
+      return;
+    }
+    const table = document.createElement('table');
+    table.className = 'csv-preview-table';
+    const caption = document.createElement('caption');
+    caption.textContent = `Read-only ${delimiter === '\t' ? 'TSV' : 'CSV'} spreadsheet preview of ${name}`;
+    table.append(caption);
+    const head = document.createElement('thead');
+    const headerRow = document.createElement('tr');
+    for (const value of parsed.rows[0]) {
+      const cell = document.createElement('th');
+      cell.scope = 'col';
+      cell.textContent = value;
+      headerRow.append(cell);
+    }
+    head.append(headerRow);
+    table.append(head);
+    const body = document.createElement('tbody');
+    for (const values of parsed.rows.slice(1)) {
+      const row = document.createElement('tr');
+      for (const value of values) {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.append(cell);
+      }
+      body.append(row);
+    }
+    table.append(body);
+    surface.replaceChildren(table);
+    status.textContent = `${parsed.rows.length} row(s) shown${parsed.truncated ? ' · preview limited to the first 1,000 rows' : ''}. This view is read-only.`;
+  } catch (error) {
+    status.textContent = errorMessage(error, 'Could not load the CSV preview.');
+  }
+}
+
+async function renderManagedOfficePreview(editor, path, name, openerPlugin, opener) {
+  editor.replaceChildren();
+  editor.showModal();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.id = 'file-editor-title';
+  title.textContent = name;
+  editor.setAttribute('aria-labelledby', title.id);
+  const close = ui.button('Close preview', { variant: 'ghost', onClick: () => editor.close() });
+  heading.append(title, close);
+  const description = document.createElement('p');
+  description.className = 'hint';
+  description.textContent = opener.description;
+  const output = document.createElement('div');
+  output.className = 'file-open-output';
+  output.setAttribute('role', 'status');
+  output.setAttribute('aria-live', 'polite');
+  output.textContent = 'Preparing a safe, read-only preview…';
+  editor.append(heading, description, output);
+  try {
+    const result = await json(
+      `/api/v1/plugins/${encodeURIComponent(openerPlugin)}/operations/${encodeURIComponent(opener.operation)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path }),
+      },
+    );
+    appendOperationResult(output, result, openerPlugin);
+    output.setAttribute('role', 'region');
+    output.removeAttribute('aria-live');
+  } catch (error) {
+    output.textContent = errorMessage(error, 'The Office document could not be previewed.');
+  }
+}
+
+function renderOfficeDocumentDownload(editor, path, name) {
+  editor.replaceChildren();
+  editor.showModal();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.id = 'file-editor-title';
+  title.textContent = name;
+  editor.setAttribute('aria-labelledby', title.id);
+  const close = ui.button('Close preview', { variant: 'ghost', onClick: () => editor.close() });
+  heading.append(title, close);
+  const message = document.createElement('p');
+  message.className = 'workspace-intro';
+  message.textContent =
+    'This Office document format does not have an in-browser preview. Download the file to open it with a trusted office application.';
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  const download = ui.button('Download document', { variant: 'primary', icon: 'download' });
+  download.onclick = async () => {
+    download.disabled = true;
+    status.textContent = 'Preparing a bounded download…';
+    try {
+      await downloadManagedFile(path, name);
+      status.textContent = `Download started for ${name}.`;
+    } catch (error) {
+      status.textContent = errorMessage(error, 'The document could not be downloaded.');
+    } finally {
+      download.disabled = false;
+    }
+  };
+  editor.append(heading, message, status, download);
+}
+
+function managedMediaDescriptor(name) {
+  const extension = name.includes('.') ? name.split('.').pop().toLocaleLowerCase() : '';
+  const rasterImages = {
+    avif: 'image/avif',
+    bmp: 'image/bmp',
+    gif: 'image/gif',
+    jpeg: 'image/jpeg',
+    jpg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+  };
+  const audio = {
+    flac: 'audio/flac',
+    m4a: 'audio/mp4',
+    mp3: 'audio/mpeg',
+    oga: 'audio/ogg',
+    ogg: 'audio/ogg',
+    wav: 'audio/wav',
+  };
+  const video = {
+    m4v: 'video/mp4',
+    mov: 'video/quicktime',
+    mp4: 'video/mp4',
+    ogv: 'video/ogg',
+    webm: 'video/webm',
+  };
+  if (extension === 'pdf') return { kind: 'pdf', mime: 'application/pdf' };
+  if (rasterImages[extension]) return { kind: 'image', mime: rasterImages[extension] };
+  if (audio[extension]) return { kind: 'audio', mime: audio[extension] };
+  if (video[extension]) return { kind: 'video', mime: video[extension] };
+  return null;
+}
+
+async function readManagedMediaBlob(path, descriptor) {
+  const maximumBytes = 64 * 1024 * 1024;
+  const chunkBytes = 1024 * 1024;
+  const chunks = [];
+  let expectedSize;
+  let offset = 0;
+  do {
+    const result = await fileOperation('read_chunk', { path, offset, limit: chunkBytes });
+    if (!Number.isSafeInteger(result.size) || result.size < 0 || result.size > maximumBytes) {
+      throw new Error('Preview is limited to 64 MiB. Download the file to open it instead.');
+    }
+    if (expectedSize !== undefined && result.size !== expectedSize) {
+      throw new Error('File size changed while loading the preview. Close it and retry.');
+    }
+    expectedSize = result.size;
+    const binary = atob(result.base64);
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    if (
+      bytes.length > chunkBytes ||
+      bytes.length > expectedSize - offset ||
+      result.next_offset !== offset + bytes.length
+    ) {
+      throw new Error('The server returned an invalid preview chunk.');
+    }
+    if (offset < expectedSize && bytes.length === 0) {
+      throw new Error('The file changed before the preview finished loading.');
+    }
+    chunks.push(bytes);
+    offset = result.next_offset;
+  } while (offset < expectedSize);
+  const blob = new Blob(chunks, { type: descriptor.mime });
+  if (descriptor.kind === 'pdf') {
+    const header = new Uint8Array(await blob.slice(0, 5).arrayBuffer());
+    if (header.length !== 5 || String.fromCharCode(...header) !== '%PDF-') {
+      throw new Error('This file does not contain a valid PDF header. Download it to inspect it.');
+    }
+  }
+  return blob;
+}
+
+async function renderManagedMediaPreview(editor, path, name, descriptor) {
+  editor.replaceChildren();
+  editor.showModal();
+  const previewToken = {};
+  editor.mediaPreviewToken = previewToken;
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = name;
+  title.id = 'file-editor-title';
+  editor.setAttribute('aria-labelledby', title.id);
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'link-button';
+  close.textContent = 'Close preview';
+  let previewUrl;
+  const dispose = () => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = undefined;
+    if (editor.mediaPreviewToken === previewToken) editor.mediaPreviewToken = undefined;
+  };
+  close.onclick = () => {
+    dispose();
+    editor.close();
+  };
+  editor.addEventListener('close', dispose, { once: true });
+  heading.append(title, close);
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.id = 'file-media-preview-status';
+  status.textContent = 'Loading a local preview…';
+  const surface = document.createElement('div');
+  surface.className = `file-media-preview${descriptor.kind === 'pdf' ? ' file-media-preview--document' : ''}`;
+  editor.append(heading, status, surface);
+  try {
+    const blob = await readManagedMediaBlob(path, descriptor);
+    if (!editor.open || editor.mediaPreviewToken !== previewToken) return;
+    previewUrl = URL.createObjectURL(blob);
+    const media = document.createElement(
+      descriptor.kind === 'image' ? 'img' : descriptor.kind === 'pdf' ? 'object' : descriptor.kind,
+    );
+    media.className = 'file-media-preview__content';
+    media.controls = descriptor.kind !== 'image';
+    media.preload = 'metadata';
+    media.setAttribute(
+      'aria-label',
+      `${descriptor.kind[0].toUpperCase()}${descriptor.kind.slice(1)} preview for ${name}`,
+    );
+    media.setAttribute('aria-describedby', status.id);
+    if (descriptor.kind === 'image') media.alt = name;
+    if (descriptor.kind === 'pdf') {
+      media.type = descriptor.mime;
+      media.data = previewUrl;
+      media.title = `${name} PDF preview`;
+      const fallback = document.createElement('a');
+      fallback.href = previewUrl;
+      fallback.download = name;
+      fallback.textContent = 'Download PDF';
+      media.append(fallback);
+    } else {
+      media.src = previewUrl;
+    }
+    media.addEventListener(
+      'error',
+      () => {
+        if (!editor.open || editor.mediaPreviewToken !== previewToken) return;
+        status.textContent = `${descriptor.kind[0].toUpperCase()}${descriptor.kind.slice(1)} preview could not be opened. Download the original file instead.`;
+        const fallback = document.createElement('a');
+        fallback.href = previewUrl;
+        fallback.download = name;
+        fallback.textContent = 'Download original file';
+        surface.append(fallback);
+      },
+      { once: true },
+    );
+    surface.replaceChildren(media);
+    status.textContent = `${descriptor.kind[0].toUpperCase()}${descriptor.kind.slice(1)} preview · ${displayBytes(blob.size)}`;
+  } catch (error) {
+    status.textContent = errorMessage(error, 'Could not load this preview.');
+  }
 }
 
 async function renderFileBrowser(root) {
@@ -3897,6 +5504,9 @@ async function renderFileBrowser(root) {
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'file-row';
+    row.setAttribute('aria-haspopup', 'menu');
+    row.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');
+    row.title = `Open ${entry.name}; press Shift+F10 for actions`;
     const iconWrap = document.createElement('span');
     iconWrap.className = 'file-row-icon';
     iconWrap.append(icon(fileIconName(entry)));
@@ -3917,7 +5527,7 @@ async function renderFileBrowser(root) {
         renderFileEditor(root, path, entry.name).catch((error) => renderPluginError(root, error));
       }
     };
-    row.oncontextmenu = (event) => openFileContextMenu(event, root, entry, path);
+    row.oncontextmenu = (event) => openFileContextMenu(event, root, entry, path, row);
     row.onkeydown = (event) => {
       if (event.key === 'F2') {
         event.preventDefault();
@@ -3947,6 +5557,7 @@ async function renderFileBrowser(root) {
         root,
         entry,
         path,
+        row,
       );
     };
     list.append(row);
@@ -3980,8 +5591,276 @@ async function renderFileBrowser(root) {
   workspace.append(list, places);
   const pathbar = fileBreadcrumb(root, fileBrowserPath);
   pathbar.classList.add('file-pathbar');
-  shell.append(workspace, pathbar);
+  const fileOpener = document.createElement('section');
+  fileOpener.id = 'file-editor';
+  fileOpener.className = 'file-editor';
+  fileOpener.setAttribute('aria-live', 'polite');
+  shell.append(workspace, pathbar, fileOpener);
   root.append(shell);
+}
+
+function renderDockerHubDiscovery(root) {
+  const section = document.createElement('section');
+  section.className = 'ui-card ui-animate-in manager-editor docker-hub-discovery';
+  const title = document.createElement('h2');
+  title.textContent = 'Discover Docker Hub images';
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent =
+    'Search public Docker Hub images by words such as media server or nginx, choose a repository and tag, then resolve it to an immutable digest. This adds a reviewed definition to your catalog; it does not install or run the image.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const queryField = managerTextField('Search Docker Hub', 'query', '', {
+    required: true,
+    type: 'search',
+    placeholder: 'media server, postgres, nginx…',
+  });
+  const query = queryField.querySelector('input');
+  query.maxLength = 100;
+  const search = document.createElement('button');
+  search.type = 'submit';
+  search.className = 'ui-button ui-button--primary';
+  search.textContent = 'Search';
+  const results = document.createElement('div');
+  results.className = 'docker-hub-results';
+  results.setAttribute('aria-label', 'Docker Hub search results');
+  const feedback = document.createElement('p');
+  feedback.className = 'ui-alert ui-alert--danger';
+  feedback.setAttribute('role', 'status');
+  feedback.hidden = true;
+  form.append(queryField, search, feedback, results);
+  const selected = document.createElement('form');
+  selected.className = 'manager-form';
+  selected.hidden = true;
+  const selectedHeading = document.createElement('h3');
+  const selectedDetails = document.createElement('p');
+  selectedDetails.className = 'hint';
+  const tagField = managerTextField('Image tag', 'tag', 'latest', { required: true, type: 'text' });
+  const tagInput = tagField.querySelector('input');
+  tagInput.maxLength = 128;
+  tagInput.pattern = '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}';
+  const nameField = managerTextField('Catalog name', 'name', '', { required: true, type: 'text' });
+  const nameInput = nameField.querySelector('input');
+  nameInput.maxLength = 128;
+  const descriptionField = managerTextField('Description', 'description', '', { type: 'text' });
+  const descriptionInput = descriptionField.querySelector('input');
+  descriptionInput.maxLength = 2048;
+  const resolve = document.createElement('button');
+  resolve.type = 'button';
+  resolve.className = 'ui-button ui-button--ghost';
+  resolve.textContent = 'Resolve immutable digest';
+  const pinResult = document.createElement('p');
+  pinResult.className = 'hint';
+  pinResult.setAttribute('aria-live', 'polite');
+  const save = document.createElement('button');
+  save.type = 'submit';
+  save.className = 'ui-button ui-button--primary';
+  save.textContent = 'Add to catalog';
+  save.disabled = true;
+  const selectedFeedback = document.createElement('p');
+  selectedFeedback.className = 'ui-alert ui-alert--danger';
+  selectedFeedback.setAttribute('role', 'status');
+  selectedFeedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  actions.append(resolve, save);
+  selected.append(
+    selectedHeading,
+    selectedDetails,
+    tagField,
+    nameField,
+    descriptionField,
+    pinResult,
+    selectedFeedback,
+    actions,
+  );
+
+  let selectedRepository = '';
+  let resolvedImage = '';
+  let searchRequestId = 0;
+  let resolveRequestId = 0;
+  const status = (target, message, isError = true) => {
+    target.textContent = message;
+    target.hidden = !message;
+    target.classList.toggle('ui-alert--danger', isError);
+    target.classList.toggle('ui-alert--success', !isError);
+  };
+  const selectRepository = (item) => {
+    resolveRequestId += 1;
+    resolve.disabled = false;
+    selectedRepository = item.repository;
+    resolvedImage = '';
+    selected.hidden = false;
+    selectedHeading.textContent = item.repository;
+    selectedDetails.textContent = `${item.official ? 'Official image' : 'Community image'} · ${item.stars} stars${item.description ? ` · ${item.description}` : ''}`;
+    nameInput.value = item.repository
+      .split('/')
+      .at(-1)
+      .replace(/[^a-zA-Z0-9_-]/g, '-')
+      .slice(0, 128);
+    descriptionInput.value = item.description || '';
+    pinResult.textContent = '';
+    save.disabled = true;
+    status(selectedFeedback, '');
+    tagInput.focus();
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const searchText = query.value.trim();
+    if (search.disabled || !searchText || searchText.length > 100) return;
+    const requestId = ++searchRequestId;
+    resolveRequestId += 1;
+    selectedRepository = '';
+    resolvedImage = '';
+    selected.hidden = true;
+    resolve.disabled = false;
+    search.disabled = true;
+    query.disabled = true;
+    results.replaceChildren();
+    status(feedback, 'Searching Docker Hub…', false);
+    try {
+      const matches = await pluginOperation('docker-hub.store', 'search', { query: searchText });
+      if (requestId !== searchRequestId) return;
+      status(
+        feedback,
+        matches.length
+          ? `${matches.length} image${matches.length === 1 ? '' : 's'} found.`
+          : 'No matching images found.',
+        false,
+      );
+      for (const item of matches) {
+        const row = document.createElement('article');
+        row.className = 'docker-hub-result';
+        const details = document.createElement('div');
+        const repository = document.createElement('strong');
+        repository.textContent = item.repository;
+        const summary = document.createElement('span');
+        summary.textContent = `${item.official ? 'Official' : 'Community'} · ${item.stars} stars${item.description ? ` · ${item.description}` : ''}`;
+        details.append(repository, summary);
+        const choose = document.createElement('button');
+        choose.type = 'button';
+        choose.className = 'ui-button ui-button--ghost';
+        choose.textContent = 'Choose';
+        choose.setAttribute('aria-label', `Choose ${item.repository}`);
+        choose.onclick = () => selectRepository(item);
+        row.append(details, choose);
+        results.append(row);
+      }
+    } catch (error) {
+      if (requestId === searchRequestId) {
+        status(feedback, errorMessage(error, 'Docker Hub search failed.'));
+      }
+    } finally {
+      if (requestId === searchRequestId) {
+        search.disabled = false;
+        query.disabled = false;
+      }
+    }
+  };
+  tagInput.addEventListener('input', () => {
+    resolveRequestId += 1;
+    resolvedImage = '';
+    pinResult.textContent = '';
+    save.disabled = true;
+    resolve.disabled = false;
+    status(selectedFeedback, '');
+  });
+  resolve.onclick = async () => {
+    if (resolve.disabled || !selectedRepository || !selected.checkValidity()) {
+      selected.reportValidity();
+      return;
+    }
+    const requestId = ++resolveRequestId;
+    const repository = selectedRepository;
+    const tag = tagInput.value.trim();
+    resolve.disabled = true;
+    save.disabled = true;
+    status(selectedFeedback, 'Resolving the selected tag to its image digest…', false);
+    pinResult.textContent = '';
+    try {
+      const result = await pluginOperation('docker-hub.store', 'resolve', {
+        repository,
+        tag,
+      });
+      if (
+        requestId !== resolveRequestId ||
+        repository !== selectedRepository ||
+        tag !== tagInput.value.trim()
+      ) {
+        return;
+      }
+      if (!/^.+@sha256:[a-fA-F0-9]{64}$/.test(result.image)) {
+        throw new Error('The provider did not return a valid immutable image digest.');
+      }
+      resolvedImage = result.image;
+      pinResult.textContent = `Pinned image: ${resolvedImage}`;
+      status(
+        selectedFeedback,
+        'Tag resolved. Review the name and description, then add the pinned definition to the catalog.',
+        false,
+      );
+      save.disabled = false;
+    } catch (error) {
+      if (requestId === resolveRequestId) {
+        status(selectedFeedback, errorMessage(error, 'Could not resolve this Docker Hub tag.'));
+      }
+    } finally {
+      if (requestId === resolveRequestId) resolve.disabled = false;
+    }
+  };
+  selected.onsubmit = async (event) => {
+    event.preventDefault();
+    if (!resolvedImage || !selectedRepository || !selected.checkValidity()) {
+      selected.reportValidity();
+      return;
+    }
+    const name = nameInput.value.trim();
+    const description = descriptionInput.value.trim();
+    if (!name || name.length > 128 || description.length > 2048) return;
+    const id = selectedRepository
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 128);
+    if (
+      !id ||
+      !window.confirm(
+        `Add ${name} to the Applications catalog pinned to ${resolvedImage}? This saves a definition only; you can review its deployment settings before installing it.`,
+      )
+    )
+      return;
+    save.disabled = true;
+    status(selectedFeedback, 'Checking catalog access…', false);
+    try {
+      const candidate = {
+        manifest_version: 1,
+        id,
+        name,
+        runtime: 'docker',
+        description,
+        package: { format_version: 1, image: resolvedImage },
+      };
+      const currentCatalog = await pluginOperation('apps.core', 'list_catalog', {});
+      if (currentCatalog.some((entry) => entry.id === id)) {
+        throw new Error(
+          'A catalog entry already uses this ID. Choose a distinct catalog name or edit that entry directly.',
+        );
+      }
+      await pluginOperation('apps.core', 'preflight_catalog', { id });
+      await pluginOperation('apps.core', 'upsert_catalog', candidate);
+      toast('Pinned image definition added to the catalog.');
+      await renderAppsManager(root);
+      await refresh();
+    } catch (error) {
+      status(
+        selectedFeedback,
+        errorMessage(error, 'Could not add this definition to the catalog.'),
+      );
+      save.disabled = false;
+    }
+  };
+  section.append(title, help, form, selected);
+  return section;
 }
 
 async function renderAppsManager(root) {
@@ -4023,6 +5902,9 @@ async function renderAppsManager(root) {
   intro.textContent =
     'Application launchers are personal entry points to services you are allowed to use. Removing a launcher does not delete an app workload.';
   shell.append(heading, intro);
+  if (visiblePluginIds?.has('docker-hub.store')) {
+    shell.append(renderDockerHubDiscovery(root));
+  }
   const apps = await json('/api/v1/plugins/apps.core/operations/list', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -4086,12 +5968,11 @@ async function renderAppsManager(root) {
     top.append(icon, details);
     const controls = document.createElement('div');
     controls.className = 'app-manager-controls';
-    const open = document.createElement('a');
+    const open = document.createElement('button');
+    open.type = 'button';
     open.className = 'ui-button ui-button--ghost';
-    open.href = app.url;
-    open.target = '_blank';
-    open.rel = 'noopener noreferrer';
     open.textContent = 'Open';
+    open.onclick = () => openApplication(app);
     const edit = document.createElement('button');
     edit.type = 'button';
     edit.className = 'ui-button ui-button--ghost';
@@ -4159,7 +6040,7 @@ async function renderAppsManager(root) {
     catalogTitle.textContent = 'Catalog';
     const catalogHint = document.createElement('span');
     catalogHint.className = 'hint';
-    catalogHint.textContent = 'Declarative, immutable workload definitions';
+    catalogHint.textContent = 'Declarative workload definitions';
     catalogHeading.append(catalogTitle, catalogHint);
     const catalogGrid = document.createElement('section');
     catalogGrid.className = 'apps-manager-grid';
@@ -4198,6 +6079,45 @@ async function renderAppsManager(root) {
         ? 'This catalog entry needs a runtime operation unsupported by the installed platform.'
         : 'Review and deploy this immutable workload.';
       deploy.onclick = () => renderCatalogDeploymentEditor(root, entry);
+      const installed = apps.some((app) => app.id === entry.id);
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'ui-button ui-button--ghost';
+      edit.textContent = 'Edit definition';
+      edit.title = installed
+        ? 'Edit the definition and safely replace the installed workload.'
+        : 'Edit this catalog definition.';
+      edit.onclick = () => renderCatalogPackageEditor(root, entry, installed);
+      const update = document.createElement('button');
+      update.type = 'button';
+      update.className = 'ui-button ui-button--ghost';
+      update.textContent = 'Update image';
+      const requiredUpdateOperations = [
+        'list',
+        'list_networks',
+        'pull_image',
+        'stop',
+        'remove',
+        'create',
+        'start',
+        'restart',
+        ...(entry.package?.deployment?.networks?.length ? ['ensure_network'] : []),
+        ...(entry.runtime !== 'apple_container' &&
+        (entry.package?.deployment?.networks?.length || 0) > 1
+          ? ['connect_network']
+          : []),
+      ];
+      update.disabled =
+        !installed ||
+        !entry.package ||
+        !runtimeSupports(runtimeOperations, entry.runtime, ...requiredUpdateOperations);
+      update.title = !installed
+        ? 'Deploy this catalog entry before updating its image.'
+        : !runtimeSupports(runtimeOperations, entry.runtime, ...requiredUpdateOperations)
+          ? 'The installed runtime does not support the complete update and rollback workflow.'
+          : 'Pull a new immutable image, replace this workload, and retain its managed volumes.';
+      update.onclick = () => renderCatalogImageUpdateEditor(root, entry);
+      update.hidden = !installed;
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'ui-button ui-button--danger';
@@ -4215,7 +6135,7 @@ async function renderAppsManager(root) {
           remove.disabled = false;
         }
       };
-      controls.append(deploy, remove);
+      controls.append(deploy, edit, update, remove);
       card.append(name, metadata, description, controls);
       catalogGrid.append(card);
     }
@@ -4264,6 +6184,17 @@ async function renderAppsManager(root) {
       manage.className = 'ui-button ui-button--primary';
       manage.textContent = 'Manage workloads';
       manage.onclick = () => renderStackManagementEditor(root, stack, catalog, runtimeOperations);
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'ui-button ui-button--ghost';
+      edit.textContent = 'Edit stack';
+      edit.disabled =
+        stack.runtime === 'apple_container' ||
+        !runtimeSupports(runtimeOperations, stack.runtime, 'connect_network', 'disconnect_network');
+      edit.title = edit.disabled
+        ? 'This runtime cannot safely change stack membership after deployment.'
+        : 'Change the stack name or its network members.';
+      edit.onclick = () => renderStackEditor(root, apps, catalog, runtimeOperations, stack);
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'ui-button ui-button--danger';
@@ -4283,7 +6214,7 @@ async function renderAppsManager(root) {
           remove.disabled = false;
         }
       };
-      controls.append(manage, remove);
+      controls.append(manage, edit, remove);
       card.append(name, metadata, controls);
       stackGrid.append(card);
     }
@@ -4405,7 +6336,23 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     logs.textContent = 'Logs';
     logs.disabled = !runtimeSupports(runtimeOperations, stack.runtime, 'logs');
     logs.onclick = () => renderContainerLogs(root, stack, catalog, runtimeOperations, id);
-    controls.append(logs);
+    const removeWorkload = document.createElement('button');
+    removeWorkload.type = 'button';
+    removeWorkload.className = 'ui-button ui-button--danger';
+    removeWorkload.textContent = 'Remove app';
+    removeWorkload.disabled = !runtimeSupports(
+      runtimeOperations,
+      stack.runtime,
+      'list',
+      'stop',
+      'remove',
+    );
+    removeWorkload.title = removeWorkload.disabled
+      ? 'The installed runtime cannot safely remove this workload.'
+      : 'Remove this workload and update its stack metadata. Managed data is a separate choice.';
+    removeWorkload.onclick = () =>
+      renderStackWorkloadRemovalEditor(root, stack, id, catalog, runtimeOperations);
+    controls.append(logs, removeWorkload);
     item.append(name, image, controls);
     workloads.append(item);
   }
@@ -4421,7 +6368,7 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   const warning = document.createElement('p');
   warning.className = 'ui-alert ui-alert--danger';
   warning.textContent =
-    'This stops and removes the containers, the isolated network, stack metadata, and launchers. Managed volumes remain on disk and require a separate irreversible purge for each workload.';
+    'This stops and removes the containers, isolated network, stack metadata, and launchers. Managed data is retained unless you separately enable its permanent purge below.';
   const acknowledge = document.createElement('label');
   acknowledge.className = 'field-label checkbox-field';
   const acknowledgement = document.createElement('input');
@@ -4429,18 +6376,62 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   acknowledgement.name = 'acknowledge';
   acknowledge.append(
     acknowledgement,
-    document.createTextNode(
-      ' I understand that workloads will be removed and data will be retained.',
-    ),
+    document.createTextNode(' I understand that workloads and stack metadata will be removed.'),
   );
   const confirmation = managerTextField('Confirmation', 'confirmation', '', {
     required: true,
     placeholder: `REMOVE STACK ${stack.id}`,
     autocomplete: 'off',
   });
+  let purgePlan = [];
+  let purgePlanError = null;
+  try {
+    purgePlan = planStackManagedVolumePurge(stack.app_ids, stack.runtime, catalog);
+  } catch (error) {
+    purgePlanError = error;
+  }
+  const purgeManagedData = document.createElement('label');
+  purgeManagedData.className = 'field-label checkbox-field';
+  const purgeManagedDataInput = document.createElement('input');
+  purgeManagedDataInput.type = 'checkbox';
+  purgeManagedDataInput.name = 'purge-managed-data';
+  purgeManagedDataInput.disabled =
+    Boolean(purgePlanError) ||
+    !['docker', 'podman'].includes(stack.runtime) ||
+    purgePlan.length === 0 ||
+    !runtimeSupports(runtimeOperations, stack.runtime, 'purge_managed_volumes');
+  let purgeManagedDataMessage =
+    ' Permanently purge each workload’s declared managed volumes after stopping it.';
+  if (purgePlanError) {
+    purgeManagedDataMessage =
+      ' Volume declarations could not be verified; data purge is unavailable.';
+  } else if (
+    !['docker', 'podman'].includes(stack.runtime) ||
+    !runtimeSupports(runtimeOperations, stack.runtime, 'purge_managed_volumes')
+  ) {
+    purgeManagedDataMessage = ' This runtime cannot safely purge managed volumes.';
+  } else if (purgePlan.length === 0) {
+    purgeManagedDataMessage = ' No declared managed volumes are available to purge.';
+  }
+  purgeManagedData.append(purgeManagedDataInput, document.createTextNode(purgeManagedDataMessage));
+  const purgeConfirmation = managerTextField('Data purge confirmation', 'purge-confirmation', '', {
+    required: false,
+    placeholder: `PURGE STACK DATA ${stack.id}`,
+    autocomplete: 'off',
+  });
+  purgeConfirmation.hidden = true;
+  purgeManagedDataInput.addEventListener('change', () => {
+    purgeConfirmation.hidden = !purgeManagedDataInput.checked;
+    const input = purgeConfirmation.querySelector('input');
+    if (input) input.required = purgeManagedDataInput.checked;
+  });
   const feedback = document.createElement('p');
   feedback.className = 'ui-alert ui-alert--danger';
   feedback.hidden = true;
+  const preview = document.createElement('section');
+  preview.className = 'manager-form';
+  preview.hidden = true;
+  let reconciliationPlan = null;
   const remove = document.createElement('button');
   remove.type = 'button';
   remove.className = 'ui-button ui-button--danger';
@@ -4448,45 +6439,319 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   remove.disabled = !runtimeSupports(
     runtimeOperations,
     stack.runtime,
+    'list',
+    'list_networks',
     'stop',
     'remove',
     'remove_network',
   );
   remove.title = remove.disabled
-    ? 'The installed runtime does not expose the complete safe decommission operation.'
+    ? 'The runtime must expose inventory, lifecycle, and network operations before decommission is available.'
     : '';
   remove.onclick = async () => {
     feedback.hidden = true;
     if (
       !acknowledgement.checked ||
-      confirmation.querySelector('input')?.value !== `REMOVE STACK ${stack.id}`
+      confirmation.querySelector('input')?.value !== `REMOVE STACK ${stack.id}` ||
+      (purgeManagedDataInput.checked &&
+        purgeConfirmation.querySelector('input')?.value !== `PURGE STACK DATA ${stack.id}`)
     ) {
-      feedback.textContent = `Confirm with REMOVE STACK ${stack.id} and acknowledge the retained-data warning.`;
+      feedback.textContent = purgeManagedDataInput.checked
+        ? `Confirm with REMOVE STACK ${stack.id} and PURGE STACK DATA ${stack.id}.`
+        : `Confirm with REMOVE STACK ${stack.id} and acknowledge the removal.`;
       feedback.hidden = false;
       return;
     }
     remove.disabled = true;
     const completed = [];
+    const purged = [];
+    let purgedManagedVolumes = [];
     try {
-      for (const id of stack.app_ids) {
+      // Read both inventories before mutating anything. A retry after a partial failure can then
+      // safely skip workloads/networks already removed; malformed or denied inventory fails
+      // before the first destructive operation.
+      const containerInventory = new Set(
+        parseRuntimeContainerNames(await pluginOperation(runtimePlugin, 'list', {})),
+      );
+      const networkInventory = new Set(
+        parseRuntimeNetworkNamesStrict(await pluginOperation(runtimePlugin, 'list_networks', {})),
+      );
+      const plan = planStackDecommission(
+        stack.app_ids,
+        stack.network,
+        containerInventory,
+        networkInventory,
+      );
+      completed.push(...plan.containersAlreadyAbsent);
+      for (const id of plan.containersToRemove) {
         await pluginOperation(runtimePlugin, 'stop', { id });
         await pluginOperation(runtimePlugin, 'remove', { id });
         completed.push(id);
       }
-      await pluginOperation(runtimePlugin, 'remove_network', { id: stack.network });
+      if (plan.removeNetwork) {
+        await pluginOperation(runtimePlugin, 'remove_network', { id: stack.network });
+      }
+      if (purgeManagedDataInput.checked) {
+        // Keep stack/catalog metadata until every explicit data purge succeeds. This lets an
+        // administrator retry a partial device/I/O failure without reconstructing volume paths.
+        for (const workload of purgePlan) {
+          const workloadPurged = await purgeDeclaredManagedVolumes(runtimePlugin, [workload]);
+          purgedManagedVolumes.push(...workloadPurged);
+          purged.push(workload.id);
+        }
+      }
       await pluginOperation('apps.core', 'remove_stack', { id: stack.id });
       for (const id of stack.app_ids) await pluginOperation('apps.core', 'remove', { id });
-      toast(`Removed ${stack.name}; managed data for ${completed.join(', ')} was retained.`);
+      toast(
+        purgeManagedDataInput.checked
+          ? `Removed ${stack.name}; purged declared data for ${purged.join(', ') || 'no workloads'}.`
+          : `Removed ${stack.name}; managed data for ${completed.join(', ')} was retained.`,
+      );
       await renderAppsManager(root);
       await refresh();
     } catch (error) {
-      feedback.textContent = `${errorMessage(error, 'Could not decommission this stack.')} Completed workloads: ${completed.join(', ') || 'none'}. Review the runtime and retry only the remaining cleanup.`;
+      const partialPurge = Array.isArray(error.completedManagedVolumes)
+        ? ` Volumes already confirmed purged: ${[...purgedManagedVolumes, ...error.completedManagedVolumes].join(', ') || 'none'}; failed volume: ${error.failedManagedVolume || 'unknown'}.`
+        : '';
+      feedback.textContent = `${errorMessage(error, 'Could not decommission this stack.')} Removed workloads: ${completed.join(', ') || 'none'}. Purged data: ${purged.join(', ') || 'none'}.${partialPurge} Stack metadata is retained when data purge is incomplete so you can retry safely.`;
       feedback.hidden = false;
       remove.disabled = false;
     }
   };
-  decommission.append(summary, warning, acknowledge, confirmation, feedback, remove);
+  decommission.append(
+    summary,
+    warning,
+    acknowledge,
+    confirmation,
+    purgeManagedData,
+    purgeConfirmation,
+    feedback,
+    remove,
+  );
   editor.append(title, help, workloads, decommission, back);
+  root.append(editor);
+}
+
+// Purge one declared managed volume per helper request. Besides making progress visible, this
+// keeps each privileged operation small and lets a confirmed retry recover cleanly if the helper
+// removed a volume but its response was lost: purging an already absent declared path is safe.
+async function purgeDeclaredManagedVolumes(runtimePlugin, workloads, invoke = pluginOperation) {
+  const completed = [];
+  for (const workload of workloads) {
+    for (const volume of workload.volumes) {
+      const label = `${workload.id}:${volume.name}`;
+      const request = {
+        id: workload.id,
+        volumes: [volume],
+        confirmation: `PURGE MANAGED VOLUMES ${workload.id}`,
+      };
+      try {
+        await invoke(runtimePlugin, 'purge_managed_volumes', request);
+      } catch (firstError) {
+        try {
+          // The privileged operation is path-confined and idempotent for a declared path that
+          // is already absent. Re-read through the helper once to resolve response-loss cases.
+          await invoke(runtimePlugin, 'purge_managed_volumes', request);
+        } catch (retryError) {
+          retryError.completedManagedVolumes = completed.slice();
+          retryError.failedManagedVolume = label;
+          retryError.cause ??= firstError;
+          throw retryError;
+        }
+      }
+      completed.push(label);
+    }
+  }
+  return completed;
+}
+
+function renderStackWorkloadRemovalEditor(root, stack, workloadId, catalog, runtimeOperations) {
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'ui-card ui-animate-in manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = `Remove ${workloadId}`;
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent =
+    'The container will be stopped and removed, its reverse-proxy routes will be retired, then HomeKhelper will remove its launcher and update the stack. Managed data stays on disk unless you explicitly choose to purge it.';
+  const warning = ui.alert(
+    'Removing a container does not erase its managed data. A data purge permanently deletes only the declared HomeKhelper volumes for this workload.',
+    { variant: 'warning', icon: 'warning' },
+  );
+  const acknowledge = document.createElement('label');
+  acknowledge.className = 'field-label checkbox-field';
+  const acknowledged = document.createElement('input');
+  acknowledged.type = 'checkbox';
+  acknowledge.append(
+    acknowledged,
+    document.createTextNode(' I understand that this removes the running application workload.'),
+  );
+  const confirmation = managerTextField('Removal confirmation', 'remove-confirmation', '', {
+    required: true,
+    placeholder: `REMOVE APPLICATION ${workloadId}`,
+    autocomplete: 'off',
+  });
+  let purgePlan = [];
+  let purgePlanError = null;
+  try {
+    purgePlan = planStackManagedVolumePurge([workloadId], stack.runtime, catalog);
+  } catch (error) {
+    purgePlanError = error;
+  }
+  const purgeLabel = document.createElement('label');
+  purgeLabel.className = 'field-label checkbox-field';
+  const purge = document.createElement('input');
+  purge.type = 'checkbox';
+  purge.disabled =
+    Boolean(purgePlanError) ||
+    !['docker', 'podman'].includes(stack.runtime) ||
+    purgePlan.length === 0 ||
+    !runtimeSupports(runtimeOperations, stack.runtime, 'purge_managed_volumes');
+  let purgeMessage = ' Also permanently purge this application’s declared managed data.';
+  if (purgePlanError) {
+    purgeMessage = ' Volume declarations could not be verified; data purge is unavailable.';
+  } else if (!['docker', 'podman'].includes(stack.runtime)) {
+    purgeMessage = ' This runtime does not expose a safe managed-data purge.';
+  } else if (purgePlan.length === 0) {
+    purgeMessage = ' This application has no declared managed volumes.';
+  } else if (!runtimeSupports(runtimeOperations, stack.runtime, 'purge_managed_volumes')) {
+    purgeMessage = ' This runtime does not expose a safe managed-data purge.';
+  }
+  purgeLabel.append(purge, document.createTextNode(purgeMessage));
+  const purgeConfirmation = managerTextField('Data purge confirmation', 'purge-confirmation', '', {
+    required: false,
+    placeholder: `PURGE APPLICATION DATA ${workloadId}`,
+    autocomplete: 'off',
+  });
+  purgeConfirmation.hidden = true;
+  purge.addEventListener('change', () => {
+    purgeConfirmation.hidden = !purge.checked;
+    const input = purgeConfirmation.querySelector('input');
+    if (input) input.required = purge.checked;
+  });
+  const feedback = document.createElement('p');
+  feedback.className = 'ui-alert ui-alert--danger';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'ui-button ui-button--ghost';
+  back.textContent = 'Cancel';
+  back.onclick = () => renderStackManagementEditor(root, stack, catalog, runtimeOperations);
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'ui-button ui-button--danger';
+  remove.textContent = 'Remove application';
+  remove.disabled = !runtimeSupports(runtimeOperations, stack.runtime, 'list', 'stop', 'remove');
+  remove.onclick = async () => {
+    feedback.hidden = true;
+    if (
+      !acknowledged.checked ||
+      confirmation.querySelector('input')?.value !== `REMOVE APPLICATION ${workloadId}` ||
+      (purge.checked &&
+        purgeConfirmation.querySelector('input')?.value !== `PURGE APPLICATION DATA ${workloadId}`)
+    ) {
+      feedback.textContent = purge.checked
+        ? `Confirm with REMOVE APPLICATION ${workloadId} and PURGE APPLICATION DATA ${workloadId}.`
+        : `Confirm with REMOVE APPLICATION ${workloadId} and acknowledge the removal.`;
+      feedback.hidden = false;
+      return;
+    }
+    remove.disabled = true;
+    back.disabled = true;
+    const runtimePlugin = runtimePluginId(stack.runtime);
+    let workloadStopped = false;
+    let workloadRemoved = false;
+    let dataPurged = false;
+    let purgedManagedVolumes = [];
+    let proxyRemovalPlan = [];
+    let proxyRoutesRemoved = false;
+    try {
+      proxyRemovalPlan = await planAppProxyRouteRemoval(workloadId);
+      if (proxyRemovalPlan.length) {
+        await removeAppProxyRoutePlan(proxyRemovalPlan);
+        proxyRoutesRemoved = true;
+      }
+      const runtimeRemoval = await removeRuntimeWorkloadWithCompensation(
+        runtimePlugin,
+        workloadId,
+      );
+      workloadStopped = runtimeRemoval.wasRunning && !runtimeRemoval.removed;
+      workloadRemoved = true;
+      if (purge.checked) {
+        purgedManagedVolumes = await purgeDeclaredManagedVolumes(runtimePlugin, purgePlan);
+        dataPurged = true;
+      }
+      try {
+        await pluginOperation('apps.core', 'retire_workload', { id: workloadId });
+      } catch (error) {
+        // A response can be lost after the atomic SQLite transaction committed. Read back the
+        // launcher before deciding whether the operation failed and should be retried.
+        const [applications, stacks] = await Promise.all([
+          pluginOperation('apps.core', 'list', {}),
+          pluginOperation('apps.core', 'list_stacks', {}),
+        ]);
+        if (!composeRetirementMetadataIsAbsent(applications, stacks, workloadId)) {
+          throw error;
+        }
+      }
+
+      let networkRetained = false;
+      if (
+        stack.app_ids.length === 1 &&
+        runtimeSupports(runtimeOperations, stack.runtime, 'list_networks', 'remove_network')
+      ) {
+        try {
+          const stacks = await pluginOperation('apps.core', 'list_stacks', {});
+          if (!Array.isArray(stacks)) throw new Error('Stack inventory is malformed.');
+          const stillUsed = stacks.some((item) => item?.network === stack.network);
+          if (!stillUsed) {
+            await pluginOperation(runtimePlugin, 'remove_network', { id: stack.network });
+          }
+        } catch {
+          // Do not turn successful application/data removal into a failed operation if an
+          // unmanaged workload still uses the isolated network. The runtime inventory remains
+          // available from the Apps workspace for later cleanup.
+          networkRetained = true;
+        }
+      }
+      toast(
+        `${workloadId} removed${dataPurged ? ' with its managed data' : '; managed data retained'}${networkRetained ? '; its network remains in use' : ''}.`,
+      );
+      await renderAppsManager(root);
+      await refresh();
+    } catch (error) {
+      let proxyRecoveryMessage = '';
+      if (proxyRoutesRemoved && !workloadRemoved) {
+        try {
+          await restoreAppProxyRoutePlan(proxyRemovalPlan);
+        } catch (proxyError) {
+          proxyRecoveryMessage = ` Reverse-proxy route restoration also failed: ${errorMessage(proxyError, 'inspect the app route before retrying')}.`;
+        }
+      }
+      const purgeProgress = Array.isArray(error.completedManagedVolumes)
+        ? ` Managed volumes already purged: ${error.completedManagedVolumes.join(', ') || 'none'}; the failed volume was ${error.failedManagedVolume || 'not identified'}. You can retry safely.`
+        : '';
+      feedback.textContent = `${errorMessage(error, 'Could not remove this application.')}${workloadRemoved ? (dataPurged ? ' The workload and selected managed data were removed; application metadata remains if the final metadata step failed.' : ' The workload was removed; managed data may be partially purged. You can safely retry.') : error.workloadRestored ? ' The workload was restarted; managed data and app metadata are unchanged.' : error.workloadStopped ? ' The workload remains stopped because automatic restart failed. Managed data and app metadata are unchanged.' : workloadStopped ? ' The workload is stopped but remains present; managed data and app metadata are unchanged. You can retry removal.' : ''}${purgeProgress}${proxyRecoveryMessage}`;
+      feedback.hidden = false;
+      remove.disabled = false;
+      back.disabled = false;
+    }
+  };
+  actions.append(back, remove);
+  editor.append(
+    title,
+    help,
+    warning,
+    acknowledge,
+    confirmation,
+    purgeLabel,
+    purgeConfirmation,
+    feedback,
+    actions,
+  );
   root.append(editor);
 }
 
@@ -4533,6 +6798,99 @@ function renderContainerLogs(root, stack, catalog, runtimeOperations, id) {
   load();
 }
 
+function catalogDeploymentProxyPublications(entry, configuration) {
+  if (!configuration?.enabled) return [];
+  const providerId = configuration.providerId;
+  if (!['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'].includes(providerId)) {
+    throw new Error('Choose an installed Caddy or Traefik provider.');
+  }
+  if (!visiblePluginIds?.has('vpn.reverse-proxy') || !visiblePluginIds.has(providerId)) {
+    throw new Error('The selected reverse-proxy provider is unavailable.');
+  }
+  const exposure = configuration.exposure;
+  if (!['vpn', 'external', 'both'].includes(exposure)) {
+    throw new Error('Choose VPN-only, external HTTPS, or both exposures.');
+  }
+  const hostname = String(configuration.hostname || '').trim();
+  if (!hostname) throw new Error('Enter a hostname for the proxy publication.');
+  const publishedPort = catalogPublishedPorts(entry.package?.deployment || {}).find(
+    (port) => port.protocol === 'tcp',
+  );
+  if (!publishedPort) {
+    throw new Error('This workload has no published TCP port for a reverse-proxy route.');
+  }
+  const publications = [];
+  if (exposure === 'vpn' || exposure === 'both') {
+    publications.push({
+      id: `${entry.id}-vpn`,
+      app_id: entry.id,
+      provider_id: providerId,
+      hostname,
+      bind_address: String(configuration.vpnBind || '').trim(),
+      upstream_port: publishedPort.host_port,
+      mode: 'vpn_only',
+    });
+  }
+  if (exposure === 'external' || exposure === 'both') {
+    publications.push({
+      id: `${entry.id}-external`,
+      app_id: entry.id,
+      provider_id: providerId,
+      hostname,
+      bind_address: String(configuration.externalBind || '').trim(),
+      upstream_port: publishedPort.host_port,
+      mode: 'external_tls',
+    });
+  }
+  return publications;
+}
+
+async function preflightCatalogDeploymentProxy(publications) {
+  if (!publications.length) return;
+  const current = await pluginOperation('vpn.reverse-proxy', 'list', {});
+  if (!Array.isArray(current))
+    throw new Error('Reverse proxy returned an invalid publication list.');
+  const existingIds = new Set(current.map((item) => item?.id).filter(Boolean));
+  const providers = new Set();
+  for (const publication of publications) {
+    if (existingIds.has(publication.id)) {
+      throw new Error(
+        `Proxy publication ${publication.id} already exists. Resolve it before deployment.`,
+      );
+    }
+    existingIds.add(publication.id);
+    await pluginOperation('vpn.reverse-proxy', 'preflight_upsert', publication);
+    providers.add(publication.provider_id);
+  }
+  for (const providerId of providers) {
+    await pluginOperation(providerId, 'preflight_apply', {});
+  }
+}
+
+async function applyCatalogDeploymentProxy(publications) {
+  if (!publications.length) return;
+  const attempted = [];
+  try {
+    for (const publication of publications) {
+      // Record before the request: the server may persist the route and lose its response.
+      attempted.push(publication);
+      await pluginOperation('vpn.reverse-proxy', 'upsert', publication);
+    }
+    for (const providerId of new Set(publications.map((item) => item.provider_id))) {
+      await pluginOperation(providerId, 'apply', {});
+    }
+  } catch (error) {
+    try {
+      await removeComposeProxyPublications(attempted);
+    } catch (rollbackError) {
+      throw new Error(
+        `${errorMessage(error, 'Could not apply the reverse-proxy route.')} Route rollback was incomplete: ${errorMessage(rollbackError, 'inspect proxy publications before retrying')}.`,
+      );
+    }
+    throw error;
+  }
+}
+
 function renderCatalogDeploymentEditor(root, entry) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
@@ -4546,7 +6904,6 @@ function renderCatalogDeploymentEditor(root, entry) {
     .filter((network) => network.exposure && network.exposure !== 'internal')
     .map((network) => `${network.name} (${network.exposure})`);
   const unsupported = [
-    ...(deployment.secret_environment?.length ? ['secret environment'] : []),
     ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
     ...(unsupportedExposures.length
       ? [`network exposure not yet materialized: ${unsupportedExposures.join(', ')}`]
@@ -4582,6 +6939,7 @@ function renderCatalogDeploymentEditor(root, entry) {
   image.textContent = `Image: ${entry.package.image}`;
   const primaryNetwork = networks[0]?.name || '';
   const publishedPorts = (deployment.ports || []).filter((port) => port.host_port);
+  const publishedTcpPorts = publishedPorts.filter((port) => port.protocol === 'tcp');
   if (networks.length) {
     const networkHint = document.createElement('p');
     networkHint.className = 'hint';
@@ -4603,7 +6961,7 @@ function renderCatalogDeploymentEditor(root, entry) {
   submit.className = 'ui-button ui-button--primary';
   submit.textContent = 'Deploy and start';
   actions.append(cancel, submit);
-  if (proxyAvailable && publishedPorts.length) {
+  if (proxyAvailable && publishedTcpPorts.length) {
     const proxy = document.createElement('fieldset');
     proxy.className = 'manager-fieldset';
     const legend = document.createElement('legend');
@@ -4711,9 +7069,32 @@ function renderCatalogDeploymentEditor(root, entry) {
     const runtimePlugin = runtimePluginId(runtime);
     submit.disabled = true;
     feedback.hidden = true;
-    const createdProxyPublicationIds = [];
-    let selectedProxyProvider = null;
+    let proxyPublications = [];
     try {
+      await pluginOperation('apps.core', 'preflight_workload', { id: entry.id });
+      if (fields.get('proxy_enabled') === 'on') {
+        proxyPublications = catalogDeploymentProxyPublications(entry, {
+          enabled: true,
+          providerId: String(fields.get('proxy_provider')),
+          exposure: String(fields.get('proxy_mode')),
+          hostname: String(fields.get('proxy_hostname')).trim(),
+          vpnBind: String(fields.get('proxy_vpn_bind')).trim(),
+          externalBind: String(fields.get('proxy_external_bind')).trim(),
+        });
+        await preflightCatalogDeploymentProxy(proxyPublications);
+      }
+      const secretCount = (deployment.secret_environment || []).length;
+      const secretNote = secretCount
+        ? ` The definition references ${secretCount} secret environment value${secretCount === 1 ? '' : 's'}; the runtime will apply its existing secret access policy.`
+        : '';
+      if (
+        !window.confirm(
+          `Deploy ${entry.name} from ${entry.package.image}? This will pull the immutable image, create the workload and start it.${secretNote}`,
+        )
+      ) {
+        submit.disabled = false;
+        return;
+      }
       await pluginOperation(runtimePlugin, 'pull_image', { image: entry.package.image });
       for (const network of networks) {
         await pluginOperation(runtimePlugin, 'ensure_network', { id: network.name });
@@ -4723,6 +7104,7 @@ function renderCatalogDeploymentEditor(root, entry) {
         image: entry.package.image,
         ports,
         volumes: deployment.volumes || [],
+        secret_environment: deployment.secret_environment || [],
       };
       if (runtime === 'apple_container') {
         createInput.networks = networks.map((network) => network.name);
@@ -4748,46 +7130,8 @@ function renderCatalogDeploymentEditor(root, entry) {
           enabled: true,
         });
         await pluginOperation(runtimePlugin, 'start', { id: entry.id });
-        if (fields.get('proxy_enabled') === 'on') {
-          const hostname = String(fields.get('proxy_hostname')).trim();
-          const provider = String(fields.get('proxy_provider'));
-          selectedProxyProvider = provider;
-          const mode = String(fields.get('proxy_mode'));
-          const upstreamPort = publishedPorts[0].host_port;
-          const publications = [];
-          if (mode === 'vpn' || mode === 'both') {
-            publications.push({
-              id: `${entry.id}-vpn`,
-              app_id: entry.id,
-              hostname,
-              bind_address: String(fields.get('proxy_vpn_bind')).trim(),
-              upstream_port: upstreamPort,
-              mode: 'vpn_only',
-            });
-          }
-          if (mode === 'external' || mode === 'both') {
-            publications.push({
-              id: `${entry.id}-external`,
-              app_id: entry.id,
-              hostname,
-              bind_address: String(fields.get('proxy_external_bind')).trim(),
-              upstream_port: upstreamPort,
-              mode: 'external_tls',
-            });
-          }
-          for (const publication of publications) {
-            await pluginOperation('vpn.reverse-proxy', 'upsert', publication);
-            createdProxyPublicationIds.push(publication.id);
-          }
-          await pluginOperation(provider, 'apply', {});
-        }
+        await applyCatalogDeploymentProxy(proxyPublications);
       } catch (error) {
-        for (const id of createdProxyPublicationIds.reverse()) {
-          await pluginOperation('vpn.reverse-proxy', 'remove', { id }).catch(() => {});
-        }
-        if (createdProxyPublicationIds.length && selectedProxyProvider) {
-          await pluginOperation(selectedProxyProvider, 'apply', {}).catch(() => {});
-        }
         await pluginOperation('apps.core', 'remove', { id: entry.id }).catch(() => {});
         await pluginOperation(runtimePlugin, 'remove', { id: entry.id }).catch(() => {});
         throw error;
@@ -4805,6 +7149,2279 @@ function renderCatalogDeploymentEditor(root, entry) {
   root.append(editor);
 }
 
+function deploymentEditorControl(labelText, value, options = {}) {
+  const label = document.createElement('label');
+  label.className = 'ui-field';
+  label.textContent = labelText;
+  const control = document.createElement(options.select ? 'select' : 'input');
+  control.className = 'ui-field-control';
+  control.dataset.deploymentField = options.field;
+  if (options.select) {
+    for (const choice of options.select) {
+      const option = document.createElement('option');
+      option.value = choice.value;
+      option.textContent = choice.label;
+      control.append(option);
+    }
+  } else {
+    control.type = options.type || 'text';
+    if (options.min != null) control.min = String(options.min);
+    if (options.max != null) control.max = String(options.max);
+    if (options.placeholder) control.placeholder = options.placeholder;
+  }
+  if (options.type === 'checkbox') {
+    control.checked = Boolean(value);
+    label.classList.add('deployment-check-field');
+  } else if (value != null) {
+    control.value = String(value);
+  }
+  label.append(control);
+  return label;
+}
+
+function deploymentEditor(rootDeploymentInput) {
+  const fieldset = document.createElement('fieldset');
+  fieldset.className = 'manager-fieldset deployment-fieldset';
+  const legend = document.createElement('legend');
+  legend.textContent = 'Deployment';
+  const intro = document.createElement('p');
+  intro.className = 'hint';
+  intro.textContent =
+    'Edit ports, HomeKhelper-managed storage, and app networks. Host paths and arbitrary runtime commands are not accepted.';
+  fieldset.append(legend, intro);
+
+  const collections = [
+    {
+      key: 'ports',
+      limit: 16,
+      title: 'Ports',
+      addLabel: 'Add port',
+      emptyLabel: 'No ports are published.',
+      create: () => ({ host_port: null, container_port: 8080, protocol: 'tcp' }),
+      controls: (item) => [
+        deploymentEditorControl('Host port (blank keeps it private)', item.host_port, {
+          field: 'host_port',
+          type: 'number',
+          min: 1,
+          max: 65535,
+        }),
+        deploymentEditorControl('Container port', item.container_port, {
+          field: 'container_port',
+          type: 'number',
+          min: 1,
+          max: 65535,
+        }),
+        deploymentEditorControl('Protocol', item.protocol || 'tcp', {
+          field: 'protocol',
+          select: [
+            { value: 'tcp', label: 'TCP' },
+            { value: 'udp', label: 'UDP' },
+          ],
+        }),
+      ],
+      read: (row, original) => {
+        const hostPort = row.querySelector('[data-deployment-field="host_port"]').value;
+        const containerPort = Number(
+          row.querySelector('[data-deployment-field="container_port"]').value,
+        );
+        if (!Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535) {
+          throw new Error('Container ports must be between 1 and 65535.');
+        }
+        if (
+          hostPort &&
+          (!/^\d+$/.test(hostPort) || Number(hostPort) > 65535 || Number(hostPort) < 1)
+        ) {
+          throw new Error(
+            'Host ports must be between 1 and 65535, or blank to keep the port private.',
+          );
+        }
+        return {
+          ...original,
+          host_port: hostPort ? Number(hostPort) : null,
+          container_port: containerPort,
+          protocol: row.querySelector('[data-deployment-field="protocol"]').value,
+        };
+      },
+    },
+    {
+      key: 'volumes',
+      limit: 32,
+      title: 'Managed storage',
+      addLabel: 'Add storage mount',
+      emptyLabel: 'No managed storage mounts are configured.',
+      create: () => ({ name: 'data', mount_path: '/data', read_only: false }),
+      controls: (item) => [
+        deploymentEditorControl('Volume name', item.name || '', {
+          field: 'name',
+          placeholder: 'config',
+        }),
+        deploymentEditorControl('Container mount path', item.mount_path || '', {
+          field: 'mount_path',
+          placeholder: '/config',
+        }),
+        deploymentEditorControl('Storage root ID', item.storage_root || '', {
+          field: 'storage_root',
+          placeholder: 'default',
+        }),
+        deploymentEditorControl('Compression', item.btrfs_compression || '', {
+          field: 'btrfs_compression',
+          select: [
+            { value: '', label: 'Use storage root default' },
+            { value: 'zstd', label: 'Zstandard' },
+            { value: 'lzo', label: 'LZO' },
+            { value: 'zlib', label: 'zlib' },
+          ],
+        }),
+        deploymentEditorControl('Read-only mount', item.read_only, {
+          field: 'read_only',
+          type: 'checkbox',
+        }),
+      ],
+      read: (row, original) => {
+        const name = row.querySelector('[data-deployment-field="name"]').value.trim();
+        const mountPath = row.querySelector('[data-deployment-field="mount_path"]').value.trim();
+        if (!name || !mountPath)
+          throw new Error('Each managed volume needs a name and mount path.');
+        const volume = {
+          ...original,
+          name,
+          mount_path: mountPath,
+          read_only: row.querySelector('[data-deployment-field="read_only"]').checked,
+        };
+        const storageRoot = row
+          .querySelector('[data-deployment-field="storage_root"]')
+          .value.trim();
+        const compression = row.querySelector('[data-deployment-field="btrfs_compression"]').value;
+        if (storageRoot) volume.storage_root = storageRoot;
+        else delete volume.storage_root;
+        if (compression) volume.btrfs_compression = compression;
+        else delete volume.btrfs_compression;
+        return volume;
+      },
+    },
+    {
+      key: 'networks',
+      limit: 16,
+      title: 'Networks',
+      addLabel: 'Add network',
+      emptyLabel: 'No app networks are declared.',
+      create: () => ({ name: 'app-private', exposure: 'internal' }),
+      controls: (item) => [
+        deploymentEditorControl('Network name', item.name || '', {
+          field: 'name',
+          placeholder: 'media-private',
+        }),
+        deploymentEditorControl('Exposure', item.exposure || 'internal', {
+          field: 'exposure',
+          select: [
+            { value: 'internal', label: 'Internal' },
+            { value: 'lan', label: 'Local network' },
+            { value: 'tailnet', label: 'Tailnet' },
+            { value: 'external', label: 'External' },
+          ],
+        }),
+      ],
+      read: (row, original) => {
+        const name = row.querySelector('[data-deployment-field="name"]').value.trim();
+        if (!name) throw new Error('Each app network needs a name.');
+        return {
+          ...original,
+          name,
+          exposure: row.querySelector('[data-deployment-field="exposure"]').value,
+        };
+      },
+    },
+  ];
+
+  const listByKey = new Map();
+  for (const collection of collections) {
+    const section = document.createElement('section');
+    section.className = 'deployment-collection';
+    const header = document.createElement('div');
+    header.className = 'deployment-collection-heading';
+    const heading = document.createElement('h3');
+    heading.textContent = collection.title;
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'ui-button ui-button--ghost deployment-add';
+    add.textContent = collection.addLabel;
+    const list = document.createElement('div');
+    list.className = 'deployment-collection-list';
+    list.dataset.deploymentList = collection.key;
+    header.append(heading, add);
+    section.append(header, list);
+    fieldset.append(section);
+    listByKey.set(collection.key, { collection, list, add });
+  }
+
+  const readSource = () => {
+    try {
+      const parsed = JSON.parse(rootDeploymentInput.value);
+      return parsed && !Array.isArray(parsed) && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const writeControls = () => {
+    const source = readSource();
+    if (!source) return;
+    try {
+      for (const { collection, list } of listByKey.values()) {
+        source[collection.key] = [...list.querySelectorAll('.deployment-row')].map((row) =>
+          collection.read(row, JSON.parse(row.dataset.original || '{}')),
+        );
+      }
+      rootDeploymentInput.value = JSON.stringify(source, null, 2);
+    } catch (error) {
+      rootDeploymentInput.setCustomValidity(error.message);
+    }
+  };
+  const renderControls = (source) => {
+    for (const { collection, list, add } of listByKey.values()) {
+      list.replaceChildren();
+      const entries = Array.isArray(source[collection.key]) ? source[collection.key] : [];
+      add.disabled = entries.length >= collection.limit;
+      add.title = add.disabled
+        ? `Maximum of ${collection.limit} ${collection.title.toLowerCase()}.`
+        : '';
+      if (entries.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'hint deployment-empty';
+        empty.textContent = collection.emptyLabel;
+        list.append(empty);
+      }
+      entries.forEach((item) => {
+        const row = document.createElement('div');
+        row.className = 'deployment-row';
+        row.dataset.original = JSON.stringify(item);
+        row.append(...collection.controls(item));
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'ui-button ui-button--ghost deployment-remove';
+        remove.textContent = 'Remove';
+        remove.setAttribute('aria-label', `Remove ${collection.title.toLowerCase()} entry`);
+        remove.addEventListener('click', () => {
+          row.remove();
+          writeControls();
+          if (list.querySelectorAll('.deployment-row').length === 0) {
+            const empty = document.createElement('p');
+            empty.className = 'hint deployment-empty';
+            empty.textContent = collection.emptyLabel;
+            list.append(empty);
+          }
+        });
+        row.append(remove);
+        list.append(row);
+        row.addEventListener('input', writeControls);
+        row.addEventListener('change', writeControls);
+      });
+    }
+  };
+
+  // Keep add-button listeners outside the row renderer so JSON edits never duplicate them.
+  for (const { collection, list, add } of listByKey.values()) {
+    add.addEventListener('click', () => {
+      const source = readSource() || {};
+      try {
+        source[collection.key] = [...list.querySelectorAll('.deployment-row')].map((row) =>
+          collection.read(row, JSON.parse(row.dataset.original || '{}')),
+        );
+      } catch (error) {
+        rootDeploymentInput.setCustomValidity(error.message);
+        return;
+      }
+      source[collection.key].push(collection.create());
+      rootDeploymentInput.value = JSON.stringify(source, null, 2);
+      rootDeploymentInput.setCustomValidity('');
+      renderControls(source);
+    });
+  }
+  rootDeploymentInput.addEventListener('input', () => {
+    const source = readSource();
+    if (source) {
+      rootDeploymentInput.setCustomValidity('');
+      renderControls(source);
+    }
+  });
+  const source = readSource();
+  renderControls(source || {});
+  return fieldset;
+}
+
+function renderCatalogPackageEditor(root, entry, installed) {
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'ui-card ui-animate-in manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = `Edit ${entry.name}`;
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent = installed
+    ? 'Changes to the image or deployment replace the running container. HomeKhelper keeps managed data and attempts to restore the previous definition if the replacement fails. Launcher URLs and existing reverse-proxy routes are not changed here.'
+    : 'Update the catalog metadata and reviewed deployment definition. The entry is not deployed until you choose Deploy.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const name = managerTextField('Application name', 'name', entry.name, {
+    required: true,
+    type: 'text',
+  });
+  name.querySelector('input').maxLength = 128;
+  const description = managerTextField('Description', 'description', entry.description, {
+    type: 'text',
+  });
+  description.querySelector('input').maxLength = 2048;
+  const fields = [name, description];
+  let imageInput = null;
+  let deploymentInput = null;
+  if (entry.package) {
+    const imageField = managerTextField(
+      'Immutable OCI image digest',
+      'image',
+      entry.package.image,
+      {
+        required: true,
+        type: 'text',
+        pattern: '.+@sha256:[a-fA-F0-9]{64}',
+        placeholder: 'registry.example/app@sha256:…',
+      },
+    );
+    imageInput = imageField.querySelector('input');
+    imageInput.maxLength = 1024;
+    const advancedDeployment = document.createElement('details');
+    advancedDeployment.className = 'deployment-advanced';
+    const advancedSummary = document.createElement('summary');
+    advancedSummary.textContent = 'Advanced deployment options';
+    const deploymentLabel = document.createElement('label');
+    deploymentLabel.className = 'ui-field';
+    deploymentLabel.textContent = 'Deployment definition (JSON)';
+    deploymentInput = document.createElement('textarea');
+    deploymentInput.className = 'ui-field-control';
+    deploymentInput.name = 'deployment';
+    deploymentInput.rows = 12;
+    deploymentInput.spellcheck = false;
+    deploymentInput.value = JSON.stringify(entry.package.deployment || {}, null, 2);
+    const deploymentControls = deploymentEditor(deploymentInput);
+    deploymentLabel.append(deploymentInput);
+    advancedDeployment.append(advancedSummary, deploymentLabel);
+    fields.push(imageField, deploymentControls, advancedDeployment);
+  }
+  const warning = document.createElement('p');
+  warning.className = 'ui-alert ui-alert--warning';
+  warning.hidden = !installed || !entry.package;
+  warning.textContent =
+    'The app may be unavailable briefly during replacement. Existing managed volumes are retained; new volume declarations are not removed if you later roll back.';
+  const feedback = document.createElement('p');
+  feedback.className = 'ui-alert ui-alert--danger';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'ui-button ui-button--ghost';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'ui-button ui-button--primary';
+  submit.textContent = installed ? 'Save and apply' : 'Save definition';
+  actions.append(cancel, submit);
+  form.append(...fields, warning, feedback, actions);
+  applyAppsFormPrimitives(form);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const fields = new FormData(form);
+    const nextEntry = {
+      ...entry,
+      name: String(fields.get('name')).trim(),
+      description: String(fields.get('description')).trim(),
+    };
+    if (!nextEntry.name || nextEntry.name.length > 128 || nextEntry.description.length > 2048) {
+      feedback.textContent = 'Enter a name and a description within the displayed limits.';
+      feedback.hidden = false;
+      return;
+    }
+    if (entry.package) {
+      const nextImage = imageInput.value.trim();
+      if (!/^.+@sha256:[a-fA-F0-9]{64}$/.test(nextImage) || nextImage.length > 1024) {
+        feedback.textContent =
+          'Enter an OCI image reference pinned to a 64-character SHA-256 digest.';
+        feedback.hidden = false;
+        return;
+      }
+      let nextDeployment;
+      try {
+        if (!deploymentInput.checkValidity()) {
+          throw new Error(deploymentInput.validationMessage || 'Review the deployment fields.');
+        }
+        nextDeployment = JSON.parse(deploymentInput.value);
+        if (
+          nextDeployment === null ||
+          Array.isArray(nextDeployment) ||
+          typeof nextDeployment !== 'object'
+        ) {
+          throw new Error('Deployment settings must be a JSON object.');
+        }
+      } catch (error) {
+        feedback.textContent = errorMessage(error, 'Deployment settings are not valid JSON.');
+        feedback.hidden = false;
+        return;
+      }
+      nextEntry.package = {
+        ...entry.package,
+        image: nextImage,
+        deployment: nextDeployment,
+      };
+    }
+
+    submit.disabled = true;
+    cancel.disabled = true;
+    feedback.hidden = true;
+    try {
+      if (
+        installed &&
+        entry.package &&
+        JSON.stringify(entry.package) !== JSON.stringify(nextEntry.package)
+      ) {
+        const nextDeployment = nextEntry.package.deployment || {};
+        const unsupported = [
+          ...(nextDeployment.privileged_access?.length ? ['privileged host access'] : []),
+          ...(nextDeployment.requested_capabilities?.length ? ['extra runtime capabilities'] : []),
+          ...(nextDeployment.networks || [])
+            .filter((network) => network.exposure && network.exposure !== 'internal')
+            .map((network) => `network exposure (${network.name})`),
+        ];
+        if (unsupported.length) {
+          throw new Error(
+            `Applying this definition is blocked until these settings are supported by the runtime: ${unsupported.join(', ')}.`,
+          );
+        }
+        const runtimePlugin = runtimePluginId(entry.runtime);
+        const nextVolumesByName = new Map(
+          (nextDeployment.volumes || []).map((volume) => [volume.name, volume]),
+        );
+        const volumeCopies = (entry.package?.deployment?.volumes || []).filter((volume) => {
+          const next = nextVolumesByName.get(volume.name);
+          return next && (volume.storage_root || 'default') !== (next.storage_root || 'default');
+        });
+        const message = volumeCopies.length
+          ? `Apply the revised ${entry.name} workload? The container will be replaced. ${volumeCopies.length} managed volume(s) will be copied to the selected storage root while the old data stays intact. The app will be briefly unavailable.`
+          : `Apply the revised ${entry.name} workload? The container will be replaced and existing managed data will be retained.`;
+        if (!window.confirm(message)) {
+          submit.disabled = false;
+          cancel.disabled = false;
+          return;
+        }
+        await updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin);
+      } else {
+        await pluginOperation('apps.core', 'upsert_catalog', nextEntry);
+      }
+      toast(installed ? `${nextEntry.name} definition saved.` : 'Catalog definition saved.');
+      await renderAppsManager(root);
+      await refresh();
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Could not save this catalog definition.');
+      feedback.hidden = false;
+      submit.disabled = false;
+      cancel.disabled = false;
+    }
+  };
+  editor.append(title, help, form);
+  root.append(editor);
+}
+
+function renderCatalogImageUpdateEditor(root, entry) {
+  const deployment = entry.package?.deployment || {};
+  const networks = deployment.networks || [];
+  const runtime = entry.runtime;
+  const runtimePlugin = runtimePluginId(runtime);
+  const unsupported = [
+    ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
+    ...(deployment.requested_capabilities?.length ? ['extra runtime capabilities'] : []),
+    ...networks
+      .filter((network) => network.exposure && network.exposure !== 'internal')
+      .map((network) => [`network exposure (${network.name})`]),
+  ].flat();
+
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'ui-card ui-animate-in manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = `Update ${entry.name}`;
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent =
+    'Pull a digest-pinned image, replace the container with the same declared ports, networks, and managed volumes, and preserve whether the workload was running. If replacement fails, HomeKhelper attempts to recreate the previous image and state.';
+  editor.append(title, help);
+
+  if (unsupported.length) {
+    const warning = document.createElement('p');
+    warning.className = 'ui-alert ui-alert--danger';
+    warning.textContent = `Update is blocked because this workload requests unsupported settings: ${unsupported.join(', ')}. No runtime changes were made.`;
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'ui-button ui-button--ghost';
+    back.textContent = 'Back to applications';
+    back.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+    editor.append(warning, back);
+    root.append(editor);
+    return;
+  }
+
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const current = document.createElement('p');
+  current.className = 'hint';
+  current.textContent = `Current image: ${entry.package.image}`;
+  const imageField = managerTextField('New immutable image digest', 'image', '', {
+    required: true,
+    type: 'text',
+    pattern: '.+@sha256:[a-fA-F0-9]{64}',
+    placeholder: 'registry.example/app@sha256:…',
+  });
+  const imageInput = imageField.querySelector('input');
+  imageInput.maxLength = 1024;
+  const warning = document.createElement('p');
+  warning.className = 'ui-alert ui-alert--warning';
+  warning.textContent =
+    'The workload will be unavailable briefly. Managed volumes are retained and never purged by this action. Keep a tested backup before updating applications with critical data.';
+  const feedback = document.createElement('p');
+  feedback.className = 'ui-alert ui-alert--danger';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'ui-button ui-button--ghost';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'ui-button ui-button--primary';
+  submit.textContent = 'Pull and update';
+  actions.append(cancel, submit);
+  form.append(current, imageField, warning, feedback, actions);
+  applyAppsFormPrimitives(form);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const nextImage = imageInput.value.trim();
+    if (!/^.+@sha256:[a-fA-F0-9]{64}$/.test(nextImage) || nextImage.length > 1024) {
+      feedback.textContent =
+        'Enter an OCI image reference pinned to a 64-character SHA-256 digest.';
+      feedback.hidden = false;
+      return;
+    }
+    if (nextImage === entry.package.image) {
+      feedback.textContent = 'This digest is already the catalog version.';
+      feedback.hidden = false;
+      return;
+    }
+    if (
+      !window.confirm(
+        `Update ${entry.name}? Its container will be replaced. Managed volumes are retained; rollback to the previous image and lifecycle state will be attempted if an update step fails.`,
+      )
+    ) {
+      return;
+    }
+
+    submit.disabled = true;
+    cancel.disabled = true;
+    feedback.hidden = true;
+    try {
+      const nextEntry = {
+        ...entry,
+        package: { ...entry.package, image: nextImage },
+      };
+      await updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin);
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Image update failed.');
+      feedback.hidden = false;
+      submit.disabled = false;
+      cancel.disabled = false;
+      return;
+    }
+    toast(`${entry.name} updated successfully.`);
+    await renderAppsManager(root).catch((error) => renderPluginError(root, error));
+    await refresh().catch((error) =>
+      toast(errorMessage(error, 'Updated, but dashboard refresh failed.')),
+    );
+  };
+  editor.append(form);
+  root.append(editor);
+}
+
+async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin) {
+  const deployment = nextEntry.package?.deployment || {};
+  const networks = deployment.networks || [];
+  const originalEntry = JSON.parse(JSON.stringify(entry));
+  const previousVolumes = entry.package?.deployment?.volumes || [];
+  const nextVolumes = deployment.volumes || [];
+  const nextVolumesByName = new Map(nextVolumes.map((volume) => [volume.name, volume]));
+  const volumeCopies = [];
+  for (const previous of previousVolumes) {
+    const next = nextVolumesByName.get(previous.name);
+    if (!next) {
+      throw new Error(
+        `Managed volume “${previous.name}” cannot be detached by editing the app. Keep it declared and use an explicit data-retirement workflow.`,
+      );
+    }
+    const sourceRoot = previous.storage_root || 'default';
+    const targetRoot = next.storage_root || 'default';
+    if (sourceRoot !== targetRoot) {
+      if (!['docker', 'podman'].includes(entry.runtime)) {
+        throw new Error('Managed volume migration is currently available for Docker and Podman.');
+      }
+      if (!visiblePluginIds?.has('storage.core')) {
+        throw new Error('Install and enable storage.core before changing an app storage root.');
+      }
+      volumeCopies.push({
+        runtime: entry.runtime,
+        container: entry.id,
+        volume: previous.name,
+        source_root: sourceRoot,
+        target_root: targetRoot,
+        compression: next.btrfs_compression || undefined,
+        confirmation: `COPY MANAGED VOLUME ${entry.id}/${previous.name} FROM ${sourceRoot} TO ${targetRoot}`,
+      });
+    }
+  }
+  const hadApfsAllocation = [entry, nextEntry].some((candidate) =>
+    (candidate.package?.deployment?.volumes || []).some((volume) => volume.apfs != null),
+  );
+  const imageChanged = entry.package.image !== nextEntry.package.image;
+  const backupContainerId = `hk-rb-${crypto.randomUUID().replaceAll('-', '').slice(0, 24)}`;
+  let originalContainerExisted = false;
+  let previousRenamed = false;
+  let proxyPlanApplied = false;
+  let proxyRoutePlan = [];
+  let catalogWriteAttempted = false;
+  let replacementPhaseAttempted = false;
+  let wasRunning = false;
+  const migrationReceipts = [];
+  let migrationReceiptWarning = '';
+  let volumeCopyAttempted = false;
+  try {
+    // Collect all fallible inventory and privilege checks before stopping the running service.
+    proxyRoutePlan = await planCatalogProxyRouteSync(
+      entry.id,
+      entry.package?.deployment || {},
+      nextEntry.package?.deployment || {},
+    );
+    const containerInventory = await pluginOperation(runtimePlugin, 'list', {});
+    originalContainerExisted = parseRuntimeContainerNames(containerInventory).includes(entry.id);
+    wasRunning =
+      originalContainerExisted &&
+      parseRuntimeContainerState(containerInventory, entry.id) === 'running';
+    const existingNetworks = networks.length
+      ? parseRuntimeNetworkNamesStrict(await pluginOperation(runtimePlugin, 'list_networks', {}))
+      : [];
+    const missingNetworks = networks
+      .map((network) => network.name)
+      .filter((name) => !existingNetworks.includes(name));
+    if (hadApfsAllocation) await confirmAdministratorElevation();
+    if (imageChanged) {
+      await pluginOperation(runtimePlugin, 'pull_image', { image: nextEntry.package.image });
+    }
+    for (const id of missingNetworks) {
+      await pluginOperation(runtimePlugin, 'ensure_network', { id });
+    }
+
+    if (originalContainerExisted && wasRunning) {
+      replacementPhaseAttempted = true;
+      await pluginOperation(runtimePlugin, 'stop', { id: entry.id });
+    }
+    if (originalContainerExisted) {
+      replacementPhaseAttempted = true;
+      await pluginOperation(runtimePlugin, 'rename', {
+        id: entry.id,
+        new_id: backupContainerId,
+      });
+      previousRenamed = true;
+    }
+    for (const copy of volumeCopies) {
+      let result;
+      // Even an error response can follow a completed copy, so staging recovery must run after
+      // the old workload is removed from its public runtime ID.
+      volumeCopyAttempted = true;
+      try {
+        result = await pluginOperation('storage.core', 'copy_managed_volume', copy);
+      } catch (copyError) {
+        migrationReceiptWarning = `copy result for ${copy.container}/${copy.volume} is ambiguous; any destination without a receipt was retained`;
+        throw copyError;
+      }
+      try {
+        migrationReceipts.push(managedVolumeCopyRollbackInput(copy, result));
+      } catch (receiptError) {
+        migrationReceiptWarning = `copy receipt for ${copy.container}/${copy.volume} was invalid; any destination without a matching receipt was retained`;
+        throw receiptError;
+      }
+    }
+    replacementPhaseAttempted = true;
+    await createCatalogWorkload(runtimePlugin, nextEntry, nextEntry.package.image, wasRunning);
+
+    catalogWriteAttempted = true;
+    await pluginOperation('apps.core', 'upsert_catalog', nextEntry);
+    await applyCatalogProxyRoutePlan(proxyRoutePlan);
+    proxyPlanApplied = true;
+    if (previousRenamed) {
+      await pluginOperation(runtimePlugin, 'remove', { id: backupContainerId });
+      previousRenamed = false;
+    }
+    return nextEntry;
+  } catch (error) {
+    if (!replacementPhaseAttempted) throw error;
+    let migrationRecoveryError = migrationReceiptWarning;
+    try {
+      const inventory = await pluginOperation(runtimePlugin, 'list', {});
+      const containerNames = parseRuntimeContainerNames(inventory);
+      const candidateExists = containerNames.includes(entry.id);
+      const backupExists = containerNames.includes(backupContainerId);
+      // The helper may have completed the final backup removal but lost its response. Once the
+      // candidate is live, proxy/catalog changes are committed, and the backup is absent, the
+      // transaction is complete; reversing it would destroy the only remaining workload.
+      if (previousRenamed && !backupExists && candidateExists && proxyPlanApplied) {
+        previousRenamed = false;
+        return nextEntry;
+      }
+      if (proxyPlanApplied) {
+        await applyCatalogProxyRoutePlan(
+          proxyRoutePlan.map((item) => ({
+            ...item,
+            previous: item.next,
+            next: item.previous,
+          })),
+        );
+      }
+      if (backupExists) {
+        if (candidateExists) {
+          await pluginOperation(runtimePlugin, 'stop', { id: entry.id }).catch(() => {});
+          await pluginOperation(runtimePlugin, 'remove', { id: entry.id });
+        }
+      } else if (originalContainerExisted && candidateExists && previousRenamed) {
+        throw new Error(
+          `The rollback container ${backupContainerId} is missing; refusing to replace the candidate.`,
+        );
+      } else if (!originalContainerExisted && candidateExists) {
+        await pluginOperation(runtimePlugin, 'stop', { id: entry.id }).catch(() => {});
+        await pluginOperation(runtimePlugin, 'remove', { id: entry.id });
+      }
+      // Both receipt rollback and interrupted-copy recovery require the workload to be absent
+      // under its public runtime ID. Keep the old container under its temporary ID until storage
+      // has completed its receipt and staging cleanup.
+      if (volumeCopyAttempted) {
+        const recoveryTargets = new Map();
+        for (const copy of volumeCopies) {
+          recoveryTargets.set(`${copy.source_root}\0${copy.target_root}`, copy);
+        }
+        for (const copy of recoveryTargets.values()) {
+          try {
+            await pluginOperation('storage.core', 'recover_managed_volume_copies', {
+              runtime: copy.runtime,
+              container: copy.container,
+              source_root: copy.source_root,
+              target_root: copy.target_root,
+              confirmation: `RECOVER MANAGED VOLUME COPIES ${copy.container} FROM ${copy.source_root} TO ${copy.target_root}`,
+            });
+          } catch (recoveryError) {
+            migrationRecoveryError = [
+              migrationRecoveryError,
+              errorMessage(recoveryError, 'interrupted volume-copy staging could not be removed'),
+            ]
+              .filter(Boolean)
+              .join('; ');
+          }
+        }
+        for (const rollback of [...migrationReceipts].reverse()) {
+          try {
+            await pluginOperation('storage.core', 'rollback_managed_volume_copy', rollback);
+          } catch (rollbackError) {
+            migrationRecoveryError = [
+              migrationRecoveryError,
+              `copied destination ${rollback.container}/${rollback.volume} was retained: ${errorMessage(rollbackError, 'receipt rollback failed')}`,
+            ]
+              .filter(Boolean)
+              .join('; ');
+          }
+        }
+      }
+      if (backupExists) {
+        await pluginOperation(runtimePlugin, 'rename', {
+          id: backupContainerId,
+          new_id: entry.id,
+        });
+        previousRenamed = false;
+        if (wasRunning) await pluginOperation(runtimePlugin, 'start', { id: entry.id });
+      } else if (originalContainerExisted && candidateExists && !previousRenamed) {
+        if (wasRunning) await pluginOperation(runtimePlugin, 'restart', { id: entry.id });
+      }
+      if (catalogWriteAttempted) {
+        const catalog = await pluginOperation('apps.core', 'list_catalog', {});
+        const persistedEntry = Array.isArray(catalog)
+          ? catalog.find((candidate) => candidate?.id === entry.id)
+          : null;
+        if (!persistedEntry) {
+          throw new Error('The catalog entry disappeared during rollback; its state is uncertain.');
+        }
+        if (JSON.stringify(persistedEntry) !== JSON.stringify(originalEntry)) {
+          await pluginOperation('apps.core', 'upsert_catalog', originalEntry);
+        }
+      }
+    } catch (rollbackError) {
+      throw new Error(
+        `${errorMessage(error, 'Image update failed.')} Automatic rollback also failed: ${errorMessage(rollbackError, 'runtime recovery could not be verified')}.${migrationRecoveryError ? ` Interrupted migration cleanup also failed: ${migrationRecoveryError}.` : ''} Inspect ${entry.id} in the runtime before retrying.`,
+      );
+    }
+    throw new Error(
+      `${errorMessage(error, 'Image update failed.')} The previous workload and its prior state were restored.${migrationRecoveryError ? ` Temporary migration data needs administrator recovery: ${migrationRecoveryError}.` : ''}`,
+    );
+  }
+}
+
+async function planCatalogProxyRouteSync(appId, previousDeployment, nextDeployment) {
+  if (!visiblePluginIds?.has('vpn.reverse-proxy')) return [];
+  const previousPorts = catalogPublishedPorts(previousDeployment);
+  const nextPorts = catalogPublishedPorts(nextDeployment);
+  const publications = await pluginOperation('vpn.reverse-proxy', 'list', {});
+  if (!Array.isArray(publications)) {
+    throw new Error('Reverse proxy returned an invalid publication list.');
+  }
+  const appPublications = publications.filter((publication) => publication?.app_id === appId);
+  const exposures = visiblePluginIds?.has('network.external-exposure')
+    ? await pluginOperation('network.external-exposure', 'list', {})
+    : [];
+  if (!Array.isArray(exposures)) {
+    throw new Error('External exposure returned an invalid intent list.');
+  }
+  if (!appPublications.length) return [];
+
+  const installedProviders = ['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'].filter(
+    (providerId) => visiblePluginIds.has(providerId),
+  );
+  return appPublications
+    .map((previous) => {
+      const previousMatches = previousPorts.filter(
+        (port) => port.host_port === previous.upstream_port,
+      );
+      // Preserve a deliberately configured upstream that is not one of this workload's
+      // published ports. The proxy may point at a sidecar or another managed service.
+      if (!previousMatches.length) return null;
+      if (previousMatches.length !== 1) {
+        throw new Error(
+          `Reverse proxy route ${previous.id} targets a host port published more than once. Edit the route or workload to remove the ambiguity before applying this workload.`,
+        );
+      }
+      const [previousPort] = previousMatches;
+
+      const unchangedPortMatches = nextPorts.filter(
+        (port) => port.host_port === previous.upstream_port,
+      );
+      if (unchangedPortMatches.length > 1) {
+        throw new Error(
+          `Reverse proxy route ${previous.id} would target a host port published more than once. Edit the workload to remove the ambiguity before applying it.`,
+        );
+      }
+      let [nextPort] = unchangedPortMatches;
+      if (!nextPort) {
+        const correspondingPorts = nextPorts.filter(
+          (port) =>
+            port.container_port === previousPort.container_port &&
+            port.protocol === previousPort.protocol,
+        );
+        if (correspondingPorts.length !== 1) {
+          throw new Error(
+            `Reverse proxy route ${previous.id} targets a published port that was removed or made ambiguous. Keep that port or edit the route before applying this workload.`,
+          );
+        }
+        [nextPort] = correspondingPorts;
+      }
+      if (!nextPort.host_port) {
+        throw new Error(
+          `Reverse proxy route ${previous.id} needs a published host port. No workload changes were made.`,
+        );
+      }
+      if (nextPort.host_port === previous.upstream_port) return null;
+
+      let providerId = previous.provider_id;
+      if (typeof providerId !== 'string' || !providerId) {
+        if (installedProviders.length !== 1) {
+          throw new Error(
+            `Reverse proxy route ${previous.id} has no recorded provider. Keep one provider installed or assign the route to a provider before changing this workload.`,
+          );
+        }
+        [providerId] = installedProviders;
+      }
+      if (!visiblePluginIds.has(providerId)) {
+        throw new Error(
+          `The reverse proxy provider for route ${previous.id} is not installed and visible. No workload changes were made.`,
+        );
+      }
+      const next = {
+        ...previous,
+        provider_id: providerId,
+        upstream_port: nextPort.host_port,
+      };
+      return JSON.stringify(previous) === JSON.stringify(next)
+        ? null
+        : { previous, next, providerId };
+    })
+    .filter(Boolean);
+}
+
+function catalogPublishedPorts(deployment) {
+  return (deployment.ports || [])
+    .filter(
+      (port) =>
+        Number.isInteger(port?.host_port) &&
+        port.host_port > 0 &&
+        port.host_port <= 65535 &&
+        Number.isInteger(port?.container_port) &&
+        port.container_port > 0 &&
+        port.container_port <= 65535,
+    )
+    .map((port) => ({
+      host_port: port.host_port,
+      container_port: port.container_port,
+      protocol: port.protocol === 'udp' ? 'udp' : 'tcp',
+    }));
+}
+
+async function applyCatalogProxyRoutePlan(plan) {
+  const changed = [];
+  const appliedProviders = new Set();
+  try {
+    for (const item of plan) {
+      // Stage the prior value before the write: the API response can be lost after SQLite
+      // commits, so restoring the old value is safe whether or not this write was observed.
+      changed.push(item);
+      await pluginOperation('vpn.reverse-proxy', 'upsert', item.next);
+      await pluginOperation(item.providerId, 'apply', {});
+      appliedProviders.add(item.providerId);
+    }
+  } catch (error) {
+    const rollbackErrors = [];
+    for (const item of changed.reverse()) {
+      try {
+        await pluginOperation('vpn.reverse-proxy', 'upsert', item.previous);
+        appliedProviders.add(item.providerId);
+      } catch (rollbackError) {
+        rollbackErrors.push(errorMessage(rollbackError, `could not restore ${item.previous.id}`));
+      }
+    }
+    for (const providerId of appliedProviders) {
+      try {
+        await pluginOperation(providerId, 'apply', {});
+      } catch (rollbackError) {
+        rollbackErrors.push(errorMessage(rollbackError, `could not restore ${providerId}`));
+      }
+    }
+    if (rollbackErrors.length) {
+      throw new Error(
+        `${errorMessage(error, 'Could not update the reverse proxy route.')} Route rollback failed: ${rollbackErrors.join('; ')}. Inspect proxy publications before retrying.`,
+      );
+    }
+    throw error;
+  }
+}
+
+async function planAppProxyRouteRemoval(appId) {
+  if (!visiblePluginIds?.has('vpn.reverse-proxy')) return [];
+  const [publications, exposures] = await Promise.all([
+    pluginOperation('vpn.reverse-proxy', 'list', {}),
+    visiblePluginIds.has('network.external-exposure')
+      ? pluginOperation('network.external-exposure', 'list', {})
+      : Promise.resolve([]),
+  ]);
+  if (!Array.isArray(publications)) {
+    throw new Error('Reverse proxy returned an invalid publication list.');
+  }
+  if (!Array.isArray(exposures)) {
+    throw new Error('External exposure provider returned an invalid exposure list.');
+  }
+  const appPublications = publications.filter((publication) => publication?.app_id === appId);
+  const installedProviders = ['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'].filter(
+    (providerId) => visiblePluginIds.has(providerId),
+  );
+  return appPublications.map((previous) => {
+    let providerId = previous.provider_id;
+    if (typeof providerId !== 'string' || !providerId) {
+      if (installedProviders.length !== 1) {
+        throw new Error(
+          `Reverse proxy route ${previous.id} has no recorded provider. Keep one provider installed or assign the route before removing this workload.`,
+        );
+      }
+      [providerId] = installedProviders;
+    }
+    if (!visiblePluginIds.has(providerId)) {
+      throw new Error(
+        `The reverse proxy provider for route ${previous.id} is not installed and visible. No workload changes were made.`,
+      );
+    }
+    return {
+      previous,
+      providerId,
+      exposure: exposures.find((exposure) => exposure.publication_id === previous.id) || null,
+    };
+  });
+}
+
+async function removeAppProxyRoutePlan(plan) {
+  const attempted = [];
+  const providers = new Set(plan.map((item) => item.providerId));
+  try {
+    for (const item of plan) {
+      // Stage before the request because a lost response may follow a committed deletion.
+      attempted.push(item);
+      if (item.exposure) {
+        await pluginOperation('network.external-exposure', 'disable', { id: item.exposure.id });
+        await pluginOperation('network.external-exposure', 'remove', { id: item.exposure.id });
+      }
+      await pluginOperation('vpn.reverse-proxy', 'remove', { id: item.previous.id });
+    }
+    for (const providerId of providers) {
+      await pluginOperation(providerId, 'apply', {});
+    }
+  } catch (error) {
+    try {
+      await restoreAppProxyRoutePlan(attempted);
+    } catch (rollbackError) {
+      throw new Error(
+        `${errorMessage(error, 'Could not remove app reverse-proxy routes.')} Route rollback failed: ${errorMessage(rollbackError, 'inspect the app routes before retrying')}.`,
+      );
+    }
+    throw error;
+  }
+}
+
+async function restoreAppProxyRoutePlan(plan) {
+  const errors = [];
+  const providers = new Set();
+  for (const item of [...plan].reverse()) {
+    providers.add(item.providerId);
+    try {
+      if (item.exposure) {
+        await pluginOperation('vpn.reverse-proxy', 'upsert', {
+          ...item.previous,
+          mode: 'vpn_only',
+        });
+        await pluginOperation('network.external-exposure', 'upsert', item.exposure);
+        await pluginOperation('network.external-exposure', 'apply', { id: item.exposure.id });
+      } else {
+        await pluginOperation('vpn.reverse-proxy', 'upsert', item.previous);
+      }
+    } catch (error) {
+      errors.push(errorMessage(error, `could not restore ${item.previous.id}`));
+    }
+  }
+  for (const providerId of providers) {
+    try {
+      if (!plan.some((item) => item.exposure && item.providerId === providerId)) {
+        await pluginOperation(providerId, 'apply', {});
+      }
+    } catch (error) {
+      errors.push(errorMessage(error, `could not reapply ${providerId}`));
+    }
+  }
+  if (errors.length) {
+    throw new Error(errors.join('; '));
+  }
+}
+
+async function createCatalogWorkload(runtimePlugin, entry, image, shouldStart = true) {
+  const createInput = catalogWorkloadCreateInput(entry, image);
+  await pluginOperation(runtimePlugin, 'create', createInput);
+  const networks = entry.package?.deployment?.networks || [];
+  if (entry.runtime !== 'apple_container') {
+    for (const network of networks.slice(1)) {
+      await pluginOperation(runtimePlugin, 'connect_network', {
+        id: entry.id,
+        network: network.name,
+      });
+    }
+  }
+  if (shouldStart) await pluginOperation(runtimePlugin, 'start', { id: entry.id });
+}
+
+function catalogWorkloadCreateInput(entry, image) {
+  const deployment = entry.package?.deployment || {};
+  const networks = deployment.networks || [];
+  const createInput = {
+    id: entry.id,
+    image,
+    ports: (deployment.ports || [])
+      .filter((port) => port.host_port)
+      .map((port) => ({
+        host_port: port.host_port,
+        container_port: port.container_port,
+        protocol: port.protocol,
+      })),
+    volumes: deployment.volumes || [],
+  };
+  createInput.secret_environment = deployment.secret_environment || [];
+  if (entry.runtime === 'apple_container') {
+    createInput.networks = networks.map((network) => network.name);
+  } else {
+    createInput.network = networks[0]?.name || undefined;
+  }
+  return createInput;
+}
+
+function composeReconciliationEntry(previous, desired, stacks) {
+  if (!previous?.package) return desired;
+  const oldDeployment = previous.package.deployment || {};
+  const nextDeployment = desired.package?.deployment || {};
+  if (oldDeployment.privileged_access?.length || oldDeployment.requested_capabilities?.length) {
+    throw new Error(
+      `${previous.id} uses host access or extra capabilities that constrained Compose cannot represent. Resolve that workload separately before reconciling it.`,
+    );
+  }
+  const memberships = stacks.filter((stack) => stack.app_ids.includes(previous.id));
+  if (memberships.some((stack) => stack.runtime !== desired.runtime)) {
+    throw new Error(`${previous.id} belongs to a stack with a different runtime.`);
+  }
+  const networks = [...(nextDeployment.networks || [])];
+  for (const stack of memberships) {
+    if (!networks.some((network) => network.name === stack.network)) {
+      networks.push({ name: stack.network, exposure: 'internal' });
+    }
+  }
+  const oldVolumes = oldDeployment.volumes || [];
+  const desiredVolumes = nextDeployment.volumes || [];
+  const oldByName = new Map(oldVolumes.map((volume) => [volume.name, volume]));
+  const mergedVolumes = desiredVolumes.map((volume) => {
+    const previousVolume = oldByName.get(volume.name);
+    if (!previousVolume) return volume;
+    oldByName.delete(volume.name);
+    return {
+      ...volume,
+      storage_root: volume.storage_root ?? previousVolume.storage_root,
+      btrfs_compression: volume.btrfs_compression ?? previousVolume.btrfs_compression,
+      apfs: volume.apfs ?? previousVolume.apfs,
+    };
+  });
+  // A Compose document may omit volumes that were added later in the catalog editor. Retain
+  // those declarations and mounts; removing data requires the separate confirmed purge flow.
+  mergedVolumes.push(...oldByName.values());
+  return {
+    ...desired,
+    package: {
+      ...desired.package,
+      deployment: {
+        ...nextDeployment,
+        networks,
+        volumes: mergedVolumes,
+        launcher: oldDeployment.launcher ?? nextDeployment.launcher,
+        requested_capabilities: oldDeployment.requested_capabilities || [],
+        privileged_access: oldDeployment.privileged_access || [],
+      },
+    },
+  };
+}
+
+function composeProxyPublicationInputs(item, configuration) {
+  if (!configuration?.enabled) return [];
+  const publishedPort = catalogPublishedPorts(item.next.package?.deployment || {}).find(
+    (port) => port.protocol === 'tcp',
+  );
+  if (!publishedPort) {
+    throw new Error(`${item.id} has no published host port for a reverse-proxy route.`);
+  }
+  const providerId = configuration.providerId;
+  if (!['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'].includes(providerId)) {
+    throw new Error('Choose an installed Caddy or Traefik provider.');
+  }
+  if (!visiblePluginIds?.has('vpn.reverse-proxy') || !visiblePluginIds.has(providerId)) {
+    throw new Error('The selected reverse-proxy provider is unavailable.');
+  }
+  const exposure = configuration.exposure;
+  if (!['vpn', 'external', 'both'].includes(exposure)) {
+    throw new Error('Choose VPN-only, external HTTPS, or both exposures.');
+  }
+  const hostname = String(configuration.hostname || '').trim();
+  if (!hostname) throw new Error('Enter a hostname for the proxy publication.');
+  const publications = [];
+  if (exposure === 'vpn' || exposure === 'both') {
+    const id = `${item.id}-vpn`;
+    if (id.length > 96) throw new Error(`${item.id} is too long for a VPN publication identifier.`);
+    publications.push({
+      id,
+      app_id: item.id,
+      provider_id: providerId,
+      hostname,
+      bind_address: String(configuration.vpnBind || '').trim(),
+      upstream_port: publishedPort.host_port,
+      mode: 'vpn_only',
+    });
+  }
+  if (exposure === 'external' || exposure === 'both') {
+    const id = `${item.id}-external`;
+    if (id.length > 96)
+      throw new Error(`${item.id} is too long for an external publication identifier.`);
+    const externalBind = String(configuration.externalBind || '').trim();
+    const publicAddress = String(configuration.publicAddress || '').trim();
+    const ipv4Pattern = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+    if (!ipv4Pattern.test(externalBind)) {
+      throw new Error('Enter the private LAN IPv4 address used by the external proxy listener.');
+    }
+    if (!ipv4Pattern.test(publicAddress)) {
+      throw new Error('Enter the public IPv4 address for the DNS record.');
+    }
+    publications.push({
+      id,
+      app_id: item.id,
+      provider_id: providerId,
+      hostname,
+      bind_address: externalBind,
+      upstream_port: publishedPort.host_port,
+      // The DNS/proxy saga activates this route only after the desired DNS record is applied.
+      mode: 'vpn_only',
+    });
+    item.proxyExposurePlan = [
+      {
+        id,
+        publication_id: id,
+        hostname,
+        public_address: publicAddress,
+        proxy_address: externalBind,
+        external_port: 443,
+        proxy_port: 443,
+        protocol: 'tcp',
+      },
+    ];
+  } else {
+    item.proxyExposurePlan = [];
+  }
+  return publications;
+}
+
+function validateComposeLauncherUrl(value, appId) {
+  if (typeof value !== 'string')
+    throw new Error(`Enter an HTTP or HTTPS launcher URL for ${appId}.`);
+  const url = value.trim();
+  try {
+    const parsed = new URL(url);
+    if (
+      !['http:', 'https:'].includes(parsed.protocol) ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    ) {
+      throw new Error('invalid URL');
+    }
+  } catch {
+    throw new Error(`Enter a valid HTTP or HTTPS launcher URL without credentials for ${appId}.`);
+  }
+  return url;
+}
+
+function managedVolumeCopyRollbackInput(copy, result) {
+  const uuid = result?.target_subvolume_uuid;
+  if (
+    result?.container !== copy.container ||
+    result?.volume !== copy.volume ||
+    result?.source_root !== copy.source_root ||
+    result?.target_root !== copy.target_root ||
+    typeof uuid !== 'string' ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid)
+  ) {
+    throw new Error(
+      `Storage did not return a matching Btrfs copy receipt for ${copy.container}/${copy.volume}.`,
+    );
+  }
+  return {
+    runtime: copy.runtime,
+    container: copy.container,
+    volume: copy.volume,
+    source_root: copy.source_root,
+    target_root: copy.target_root,
+    target_subvolume_uuid: uuid,
+    confirmation: `ROLL BACK MANAGED VOLUME COPY ${copy.container}/${copy.volume} FROM ${copy.source_root} TO ${copy.target_root} UUID ${uuid}`,
+  };
+}
+
+function renderComposeProxyFields(item) {
+  const providers = [
+    ['vpn.reverse-proxy.caddy', 'Caddy'],
+    ['vpn.reverse-proxy.traefik', 'Traefik'],
+  ].filter(([providerId]) => visiblePluginIds?.has(providerId));
+  const deployment = item.next.package?.deployment || {};
+  const publishedPorts = catalogPublishedPorts(deployment).filter(
+    (port) => port.protocol === 'tcp',
+  );
+  if (!visiblePluginIds?.has('vpn.reverse-proxy') || !providers.length || !publishedPorts.length) {
+    return null;
+  }
+
+  const fieldset = document.createElement('fieldset');
+  fieldset.className = 'manager-fieldset';
+  const legend = document.createElement('legend');
+  legend.textContent = 'Reverse proxy';
+  const hint = document.createElement('p');
+  hint.className = 'hint';
+  hint.textContent = `Optional. The route targets the first published port (${publishedPorts[0].host_port}). External HTTPS publication requires an explicitly selected public DNS provider and applies DNS before the proxy route.`;
+  const enabled = document.createElement('input');
+  enabled.type = 'checkbox';
+  const enabledLabel = document.createElement('label');
+  enabledLabel.className = 'check-label';
+  enabledLabel.append(
+    enabled,
+    document.createTextNode(' Publish this service through reverse proxy'),
+  );
+  const provider = document.createElement('select');
+  for (const [id, name] of providers) {
+    const option = document.createElement('option');
+    option.value = id;
+    option.textContent = name;
+    provider.append(option);
+  }
+  const providerLabel = document.createElement('label');
+  providerLabel.className = 'ui-field';
+  providerLabel.textContent = 'Provider';
+  providerLabel.append(provider);
+  const exposure = document.createElement('select');
+  for (const [value, label] of [
+    ['vpn', 'Internal / VPN only'],
+    ['external', 'External HTTPS'],
+    ['both', 'Internal and external'],
+  ]) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    exposure.append(option);
+  }
+  const exposureLabel = document.createElement('label');
+  exposureLabel.className = 'ui-field';
+  exposureLabel.textContent = 'Exposure';
+  exposureLabel.append(exposure);
+  const hostname = managerTextField('Hostname', 'proxy-hostname', '', {
+    placeholder: 'app.example.home',
+  });
+  const vpnBind = managerTextField('VPN bind address', 'proxy-vpn-bind', '', {
+    placeholder: '100.64.0.1',
+  });
+  const externalBind = managerTextField(
+    'Private LAN proxy bind address',
+    'proxy-external-bind',
+    '',
+    { placeholder: '192.168.1.10' },
+  );
+  const publicAddress = managerTextField(
+    'Public IPv4 address for DNS',
+    'proxy-public-address',
+    '',
+    { placeholder: '203.0.113.10' },
+  );
+  const fields = [providerLabel, exposureLabel, hostname, vpnBind, externalBind, publicAddress];
+  const updateVisibility = () => {
+    for (const field of fields) field.hidden = !enabled.checked;
+    hostname.querySelector('input').required = enabled.checked;
+    vpnBind.hidden = !enabled.checked || exposure.value === 'external';
+    vpnBind.querySelector('input').required = enabled.checked && exposure.value !== 'external';
+    externalBind.hidden = !enabled.checked || exposure.value === 'vpn';
+    externalBind.querySelector('input').required = enabled.checked && exposure.value !== 'vpn';
+    publicAddress.hidden = !enabled.checked || exposure.value === 'vpn';
+    publicAddress.querySelector('input').required = enabled.checked && exposure.value !== 'vpn';
+  };
+  enabled.onchange = updateVisibility;
+  exposure.onchange = updateVisibility;
+  updateVisibility();
+  fieldset.append(legend, hint, enabledLabel, ...fields);
+  return {
+    fieldset,
+    read: () => ({
+      enabled: enabled.checked,
+      providerId: provider.value,
+      exposure: exposure.value,
+      hostname: hostname.querySelector('input').value.trim(),
+      vpnBind: vpnBind.querySelector('input').value.trim(),
+      externalBind: externalBind.querySelector('input').value.trim(),
+      publicAddress: publicAddress.querySelector('input').value.trim(),
+    }),
+  };
+}
+
+function planComposeWorkloadChanges(
+  entries,
+  runtime,
+  catalog,
+  apps,
+  inventory,
+  stacks,
+  prefix,
+  networkInventory,
+) {
+  if (!['docker', 'podman'].includes(runtime)) {
+    throw new Error('Compose workload reconciliation currently supports Docker and Podman.');
+  }
+  if (!Array.isArray(entries) || !entries.length) {
+    throw new Error('Compose reconciliation returned no service definitions.');
+  }
+  const recordNames = (record) => {
+    const raw = record?.Names ?? record?.Name ?? record?.name ?? record?.names;
+    const values = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
+    return values
+      .filter((name) => typeof name === 'string')
+      .map((name) => name.trim().replace(/^\/+/, ''));
+  };
+  const ids = new Set();
+  const actions = [];
+  const catalogById = new Map(catalog.map((entry) => [entry.id, entry]));
+  const appsById = new Map();
+  for (const app of apps) {
+    if (appsById.has(app.id))
+      throw new Error(`Application inventory contains duplicate ${app.id}.`);
+    appsById.set(app.id, app);
+  }
+  const records = parseRuntimeJsonRecords(inventory, 'container');
+  const stack = stacks.find((candidate) => candidate.id === prefix) || null;
+  if (stack && stack.runtime !== runtime) {
+    throw new Error(
+      `Stack ${prefix} uses ${stack.runtime}; it cannot be reconciled with ${runtime}.`,
+    );
+  }
+  for (const desired of entries) {
+    if (desired.runtime !== runtime || ids.has(desired.id)) {
+      throw new Error(
+        `Compose service ${desired.id} has an ambiguous runtime or duplicate identifier.`,
+      );
+    }
+    ids.add(desired.id);
+    const matchingRecords = records.filter((record) => recordNames(record).includes(desired.id));
+    if (matchingRecords.length > 1) {
+      throw new Error(`Runtime inventory contains multiple workloads named ${desired.id}.`);
+    }
+    const previous = catalogById.get(desired.id) || null;
+    const app = appsById.get(desired.id) || null;
+    if (previous && previous.runtime !== runtime) {
+      throw new Error(
+        `Catalog entry ${desired.id} belongs to ${previous.runtime}, not ${runtime}.`,
+      );
+    }
+    if (app && !previous) {
+      throw new Error(`${desired.id} has a launcher but no catalog workload definition.`);
+    }
+    if (app && !previous.package) {
+      throw new Error(`${desired.id} is installed without a pinned catalog package.`);
+    }
+    if (!app && matchingRecords.length) {
+      throw new Error(
+        `${desired.id} exists in the runtime without a launcher; refusing to replace an ambiguous workload.`,
+      );
+    }
+    if (app && matchingRecords.length && previous?.package?.deployment) {
+      const capabilities = previous.package.deployment;
+      if (capabilities.privileged_access?.length || capabilities.requested_capabilities?.length) {
+        throw new Error(`${desired.id} has unsupported host access or capability settings.`);
+      }
+      parseRuntimeContainerState(inventory, desired.id);
+    }
+    const next = composeReconciliationEntry(previous, desired, stacks);
+    if (
+      stack &&
+      !next.package.deployment.networks.some((network) => network.name === stack.network)
+    ) {
+      next.package.deployment.networks.push({ name: stack.network, exposure: 'internal' });
+    }
+    const catalogChanged = !previous || JSON.stringify(previous) !== JSON.stringify(next);
+    const packageChanged =
+      !previous || JSON.stringify(previous.package) !== JSON.stringify(next.package);
+    const runtimePresent = matchingRecords.length === 1;
+    const action =
+      !app || !runtimePresent
+        ? 'create'
+        : packageChanged
+          ? 'update'
+          : catalogChanged
+            ? 'catalog'
+            : 'unchanged';
+    actions.push({
+      id: desired.id,
+      action,
+      app,
+      runtimePresent,
+      previous,
+      next,
+      packageChanged,
+      runtimeState: runtimePresent ? parseRuntimeContainerState(inventory, desired.id) : null,
+      launcherUrl: '',
+    });
+  }
+  const nextStack = stack
+    ? {
+        ...stack,
+        app_ids: [...new Set([...stack.app_ids, ...entries.map((entry) => entry.id)])],
+      }
+    : null;
+  const removalIds = new Set([
+    ...catalog
+      .filter((entry) => entry.runtime === runtime && entry.id.startsWith(`${prefix}-`))
+      .map((entry) => entry.id),
+    ...(stack?.app_ids || []),
+  ]);
+  for (const id of ids) removalIds.delete(id);
+  const removalCandidates = [...removalIds]
+    .sort((left, right) => left.localeCompare(right))
+    .map((id) => {
+      const previous = catalogById.get(id);
+      const app = appsById.get(id) || null;
+      const recordsForId = records.filter((record) => recordNames(record).includes(id));
+      if (!previous || previous.runtime !== runtime) {
+        throw new Error(
+          `Stack or Compose prefix contains ${id} without a matching ${runtime} catalog entry.`,
+        );
+      }
+      if (recordsForId.length > 1) {
+        throw new Error(`Runtime inventory contains multiple workloads named ${id}.`);
+      }
+      if (recordsForId.length && !previous.package) {
+        throw new Error(`${id} has a runtime workload but no pinned package for safe recovery.`);
+      }
+      const memberships = stacks.filter((candidate) => candidate.app_ids.includes(id));
+      if (!app && memberships.length) {
+        throw new Error(
+          `${id} has a stack membership without a launcher; repair its metadata first.`,
+        );
+      }
+      if (memberships.some((candidate) => candidate.runtime !== runtime)) {
+        throw new Error(`${id} belongs to a stack with a different runtime.`);
+      }
+      const networkNames = (previous.package?.deployment?.networks || []).map(
+        (network) => network.name,
+      );
+      const currentNetworkNames = parseRuntimeNetworkNamesStrict(networkInventory);
+      if (
+        recordsForId.length &&
+        networkNames.some((network) => !currentNetworkNames.includes(network))
+      ) {
+        throw new Error(
+          `${id} is attached to a declared network that is missing from the runtime.`,
+        );
+      }
+      return {
+        id,
+        previous,
+        app,
+        runtimePresent: recordsForId.length === 1,
+        orphan: !app || recordsForId.length === 0,
+        state: recordsForId.length ? parseRuntimeContainerState(inventory, id) : null,
+        memberships,
+      };
+    });
+  return {
+    runtime,
+    prefix,
+    actions,
+    previousStack: stack,
+    nextStack,
+    preservedStackMembers: (stack?.app_ids || []).filter((id) => !ids.has(id)),
+    removalCandidates,
+    catalogSnapshot: catalog,
+    appsSnapshot: apps,
+    stacksSnapshot: stacks,
+    inventorySnapshot: inventory,
+    networkSnapshot: parseRuntimeNetworkNamesStrict(networkInventory),
+  };
+}
+
+async function preflightComposeReconciliation(
+  plan,
+  selectedRemovals,
+  proxyConfigurations = new Map(),
+) {
+  const runtimePlugin = runtimePluginId(plan.runtime);
+  const [currentCatalog, currentApps, currentStacks, currentInventory, currentNetworks] =
+    await Promise.all([
+      pluginOperation('apps.core', 'list_catalog', {}),
+      pluginOperation('apps.core', 'list', {}),
+      pluginOperation('apps.core', 'list_stacks', {}),
+      pluginOperation(runtimePlugin, 'list', {}),
+      pluginOperation(runtimePlugin, 'list_networks', {}),
+    ]);
+  if (
+    JSON.stringify(currentCatalog) !== JSON.stringify(plan.catalogSnapshot) ||
+    JSON.stringify(currentApps) !== JSON.stringify(plan.appsSnapshot) ||
+    JSON.stringify(currentStacks) !== JSON.stringify(plan.stacksSnapshot)
+  ) {
+    throw new Error(
+      'Catalog, launcher, or stack state changed after preview. Plan it again before applying.',
+    );
+  }
+  const currentNames = parseRuntimeContainerNames(currentInventory);
+  const networkNames = new Set();
+  for (const item of plan.actions) {
+    const present = currentNames.includes(item.id);
+    if (present !== item.runtimePresent) {
+      throw new Error(
+        `Runtime state for ${item.id} changed after preview. Plan again before applying.`,
+      );
+    }
+    if (
+      present &&
+      item.runtimeState &&
+      parseRuntimeContainerState(currentInventory, item.id) !== item.runtimeState
+    ) {
+      throw new Error(
+        `Running state for ${item.id} changed after preview. Plan again before applying.`,
+      );
+    }
+  }
+  for (const candidate of plan.removalCandidates) {
+    if (currentNames.includes(candidate.id) !== candidate.runtimePresent) {
+      throw new Error(
+        `Runtime state for removal candidate ${candidate.id} changed after preview. Plan again before applying.`,
+      );
+    }
+    if (
+      candidate.runtimePresent &&
+      parseRuntimeContainerState(currentInventory, candidate.id) !== candidate.state
+    ) {
+      throw new Error(
+        `Running state for removal candidate ${candidate.id} changed after preview. Plan again before applying.`,
+      );
+    }
+  }
+  const newProxyConfigurations = plan.actions
+    .filter((item) => item.action === 'create' && !item.app)
+    .map((item) => ({ item, configuration: proxyConfigurations.get(item.id) }))
+    .filter(({ configuration }) => configuration?.enabled);
+  if (newProxyConfigurations.length) {
+    if (!visiblePluginIds?.has('vpn.reverse-proxy')) {
+      throw new Error(
+        'Install and enable the reverse-proxy core before publishing a Compose service.',
+      );
+    }
+    const publications = await pluginOperation('vpn.reverse-proxy', 'list', {});
+    if (!Array.isArray(publications))
+      throw new Error('Reverse proxy returned an invalid publication list.');
+    const publicationIds = new Set(
+      publications.map((publication) => publication?.id).filter(Boolean),
+    );
+    for (const { item, configuration } of newProxyConfigurations) {
+      item.proxyCreatePlan = composeProxyPublicationInputs(item, configuration);
+      for (const publication of item.proxyCreatePlan) {
+        if (publicationIds.has(publication.id)) {
+          throw new Error(
+            `Proxy publication ${publication.id} already exists. Edit or remove it before applying this Compose plan.`,
+          );
+        }
+        publicationIds.add(publication.id);
+        await pluginOperation('vpn.reverse-proxy', 'preflight_upsert', publication);
+        await pluginOperation(publication.provider_id, 'preflight_apply', {});
+      }
+      for (const exposure of item.proxyExposurePlan || []) {
+        await pluginOperation('network.external-exposure', 'preflight_upsert', exposure);
+        const publication = item.proxyCreatePlan.find(
+          (candidate) => candidate.id === exposure.publication_id,
+        );
+        if (!publication) throw new Error('External exposure is missing its proxy route plan.');
+        await pluginOperation('network.external-exposure', 'preflight_apply', {
+          exposure,
+          publication: { ...publication, mode: 'external_tls' },
+        });
+      }
+    }
+  }
+  for (const candidate of plan.removalCandidates.filter((item) => selectedRemovals.has(item.id))) {
+    await pluginOperation('apps.core', 'preflight_catalog', { id: candidate.id });
+    await pluginOperation('apps.core', 'preflight_workload', { id: candidate.id });
+    if (candidate.runtimePresent) {
+      await pluginOperation(runtimePlugin, 'preflight_create', {
+        id: candidate.id,
+        image: candidate.previous.package.image,
+        ...catalogWorkloadCreateInput(candidate.previous, candidate.previous.package.image),
+        secret_environment: candidate.previous.package.deployment?.secret_environment || [],
+      });
+      await pluginOperation(runtimePlugin, 'preflight_pull', {
+        image: candidate.previous.package.image,
+      });
+      for (const network of candidate.previous.package.deployment?.networks || []) {
+        networkNames.add(network.name);
+      }
+    }
+    candidate.proxyPlan = await planAppProxyRouteRemoval(candidate.id);
+    for (const route of candidate.proxyPlan) {
+      await pluginOperation('vpn.reverse-proxy', 'preflight_upsert', route.previous);
+      await pluginOperation(route.providerId, 'preflight_apply', {});
+      if (route.exposure) {
+        await pluginOperation('network.external-exposure', 'preflight_apply', {
+          id: route.exposure.id,
+        });
+      }
+    }
+    for (const stack of candidate.memberships) {
+      await pluginOperation('apps.core', 'preflight_stack', { id: stack.id });
+    }
+  }
+  const freshNetworkNames = parseRuntimeNetworkNamesStrict(currentNetworks);
+  if (JSON.stringify(freshNetworkNames) !== JSON.stringify(plan.networkSnapshot)) {
+    throw new Error('Runtime network state changed after preview. Plan again before applying.');
+  }
+  await pluginOperation(runtimePlugin, 'preflight_list', {});
+  for (const item of plan.actions) {
+    if (item.action === 'unchanged') continue;
+    await pluginOperation('apps.core', 'preflight_catalog', { id: item.id });
+    if (item.action === 'create') {
+      await pluginOperation('apps.core', 'preflight_workload', { id: item.id });
+    }
+    if (item.action === 'update' || item.action === 'create') {
+      const createInput = catalogWorkloadCreateInput(item.next, item.next.package.image);
+      createInput.secret_environment = item.next.package.deployment?.secret_environment || [];
+      await pluginOperation(runtimePlugin, 'preflight_create', createInput);
+      if (item.action === 'create' || item.previous.package.image !== item.next.package.image) {
+        await pluginOperation(runtimePlugin, 'preflight_pull', { image: item.next.package.image });
+      }
+      for (const network of item.next.package.deployment?.networks || []) {
+        networkNames.add(network.name);
+      }
+      if (item.action === 'update') {
+        const oldVolumes = item.previous.package?.deployment?.volumes || [];
+        const nextByName = new Map(
+          (item.next.package?.deployment?.volumes || []).map((volume) => [volume.name, volume]),
+        );
+        for (const volume of oldVolumes) {
+          const next = nextByName.get(volume.name);
+          if (next && (volume.storage_root || 'default') !== (next.storage_root || 'default')) {
+            if (!visiblePluginIds?.has('storage.core')) {
+              throw new Error(
+                'Install and enable storage.core before migrating a Compose workload volume.',
+              );
+            }
+            await pluginOperation('storage.core', 'preflight_managed_volume_copy', {
+              runtime: plan.runtime,
+              container: item.id,
+              volume: volume.name,
+              source_root: volume.storage_root || 'default',
+              target_root: next.storage_root || 'default',
+              compression: next.btrfs_compression || undefined,
+              confirmation: `COPY MANAGED VOLUME ${item.id}/${volume.name} FROM ${volume.storage_root || 'default'} TO ${next.storage_root || 'default'}`,
+            });
+          }
+        }
+      }
+    }
+    if ((item.action === 'update' || item.action === 'create') && item.previous?.package) {
+      const proxyPlan = await planCatalogProxyRouteSync(
+        item.id,
+        item.previous.package.deployment || {},
+        item.next.package?.deployment || {},
+      );
+      item.proxyPlan = proxyPlan;
+      for (const route of proxyPlan) {
+        await pluginOperation('vpn.reverse-proxy', 'preflight_upsert', route.next);
+        await pluginOperation(route.providerId, 'preflight_apply', {});
+      }
+    }
+  }
+  const existingNetworks = freshNetworkNames;
+  const missingNetworks = [...networkNames].filter((name) => !existingNetworks.includes(name));
+  for (const id of missingNetworks) {
+    await pluginOperation(runtimePlugin, 'preflight_network', { id });
+  }
+  if (
+    plan.nextStack &&
+    (JSON.stringify(plan.previousStack) !== JSON.stringify(plan.nextStack) ||
+      plan.removalCandidates.some(
+        (item) =>
+          selectedRemovals.has(item.id) &&
+          item.memberships.some((stack) => stack.id === plan.nextStack.id),
+      ))
+  ) {
+    await pluginOperation('apps.core', 'preflight_stack', { id: plan.nextStack.id });
+  }
+  return { existingNetworks, missingNetworks };
+}
+
+async function reconcileComposeWorkloads(
+  plan,
+  launcherUrls,
+  selectedRemovals = new Set(),
+  removalConfirmation = '',
+  proxyConfigurations = new Map(),
+) {
+  const runtimePlugin = runtimePluginId(plan.runtime);
+  for (const item of plan.actions) {
+    if (item.action === 'create' && !item.app) {
+      launcherUrls.set(item.id, validateComposeLauncherUrl(launcherUrls.get(item.id), item.id));
+    }
+  }
+  const confirmation = `REMOVE COMPOSE WORKLOADS ${plan.prefix}`;
+  if (selectedRemovals.size && removalConfirmation !== confirmation) {
+    throw new Error(`Confirm deletions by entering ${confirmation}.`);
+  }
+  const { existingNetworks, missingNetworks } = await preflightComposeReconciliation(
+    plan,
+    selectedRemovals,
+    proxyConfigurations,
+  );
+  const createdNetworks = [];
+  const applied = [];
+  let stackWriteAttempted = false;
+  let nextStack = plan.nextStack;
+  if (nextStack && selectedRemovals.size) {
+    nextStack = {
+      ...nextStack,
+      app_ids: nextStack.app_ids.filter((id) => !selectedRemovals.has(id)),
+    };
+  }
+  try {
+    const knownNetworks = new Set(existingNetworks);
+    for (const id of missingNetworks) {
+      try {
+        await pluginOperation(runtimePlugin, 'ensure_network', { id });
+        createdNetworks.push(id);
+        knownNetworks.add(id);
+      } catch (error) {
+        const refreshed = parseRuntimeNetworkNamesStrict(
+          await pluginOperation(runtimePlugin, 'list_networks', {}),
+        );
+        if (!refreshed.includes(id)) throw error;
+        knownNetworks.add(id);
+      }
+    }
+    for (const item of plan.actions) {
+      if (item.action === 'unchanged') continue;
+      if (item.action === 'update') {
+        await updateCatalogWorkloadWithRollback(item.previous, item.next, runtimePlugin);
+        applied.push(item);
+        continue;
+      }
+      if (item.action === 'catalog') {
+        await pluginOperation('apps.core', 'upsert_catalog', item.next);
+        applied.push(item);
+        continue;
+      }
+      await createComposeWorkload(
+        item,
+        runtimePlugin,
+        launcherUrls.get(item.id),
+        item.proxyCreatePlan || [],
+        item.proxyExposurePlan || [],
+      );
+      applied.push(item);
+      if (item.proxyPlan?.length) {
+        await applyCatalogProxyRoutePlan(item.proxyPlan);
+        item.proxyPlanApplied = true;
+      }
+    }
+    for (const candidate of plan.removalCandidates.filter((item) =>
+      selectedRemovals.has(item.id),
+    )) {
+      await retireComposeWorkload(candidate, runtimePlugin);
+      applied.push({ action: 'remove', ...candidate });
+    }
+    if (nextStack && JSON.stringify(plan.previousStack) !== JSON.stringify(nextStack)) {
+      stackWriteAttempted = true;
+      try {
+        await pluginOperation('apps.core', 'upsert_stack', nextStack);
+      } catch (error) {
+        const stacks = await pluginOperation('apps.core', 'list_stacks', {});
+        if (!Array.isArray(stacks) || !stacks.some((stack) => stackMatches(stack, nextStack))) {
+          throw error;
+        }
+      }
+    }
+    return {
+      created: plan.actions.filter((item) => item.action === 'create').length,
+      updated: plan.actions.filter((item) => item.action === 'update').length,
+      unchanged: plan.actions.filter((item) => item.action === 'unchanged').length,
+      preservedVolumes: plan.actions.reduce((count, item) => {
+        if (!item.previous?.package) return count;
+        const previous = item.previous.package.deployment?.volumes || [];
+        const declared = new Set(
+          item.next.package.deployment?.volumes?.map((volume) => volume.name) || [],
+        );
+        return count + previous.filter((volume) => !declared.has(volume.name)).length;
+      }, 0),
+    };
+  } catch (error) {
+    const rollbackErrors = [];
+    for (const item of [...applied].reverse()) {
+      try {
+        if (item.action === 'update') {
+          await updateCatalogWorkloadWithRollback(item.next, item.previous, runtimePlugin);
+        } else if (item.action === 'catalog') {
+          await pluginOperation('apps.core', 'upsert_catalog', item.previous);
+        } else if (item.action === 'create') {
+          await rollbackComposeCreateWorkload(item, runtimePlugin);
+        } else if (item.action === 'remove') {
+          await restoreComposeWorkload(item, runtimePlugin);
+        }
+      } catch (rollbackError) {
+        rollbackErrors.push(`${item.id}: ${errorMessage(rollbackError, 'rollback failed')}`);
+      }
+    }
+    if (stackWriteAttempted && plan.previousStack) {
+      try {
+        await pluginOperation('apps.core', 'upsert_stack', plan.previousStack);
+      } catch (rollbackError) {
+        rollbackErrors.push(
+          `stack ${plan.previousStack.id}: ${errorMessage(rollbackError, 'restore failed')}`,
+        );
+      }
+    }
+    for (const id of [...createdNetworks].reverse()) {
+      try {
+        await pluginOperation(runtimePlugin, 'remove_network', { id });
+      } catch (rollbackError) {
+        rollbackErrors.push(`network ${id}: ${errorMessage(rollbackError, 'cleanup failed')}`);
+      }
+    }
+    if (rollbackErrors.length) {
+      throw new Error(
+        `${errorMessage(error, 'Compose reconciliation failed.')} Rollback was incomplete: ${rollbackErrors.join('; ')}. Inspect the listed workloads and networks before retrying.`,
+      );
+    }
+    throw error;
+  }
+}
+
+async function removeComposeProxyPublications(publications, exposures = []) {
+  if (!publications.length && !exposures.length) return;
+  const errors = [];
+  const removedExposureIds = new Set();
+  for (const exposure of [...exposures].reverse()) {
+    try {
+      const current = await pluginOperation('network.external-exposure', 'list', {});
+      if (!Array.isArray(current)) throw new Error('invalid external exposure list');
+      if (!current.some((item) => item?.id === exposure.id)) {
+        removedExposureIds.add(exposure.id);
+        continue;
+      }
+      await pluginOperation('network.external-exposure', 'disable', { id: exposure.id });
+      await pluginOperation('network.external-exposure', 'remove', { id: exposure.id });
+      removedExposureIds.add(exposure.id);
+    } catch (error) {
+      errors.push(`exposure ${exposure.id}: ${errorMessage(error, 'disable or cleanup failed')}`);
+    }
+  }
+  const safePublications = publications.filter(
+    (publication) =>
+      !exposures.some((exposure) => exposure.publication_id === publication.id) ||
+      removedExposureIds.has(publication.id),
+  );
+  const providers = new Set(safePublications.map((publication) => publication.provider_id));
+  for (const publication of [...safePublications].reverse()) {
+    try {
+      await pluginOperation('vpn.reverse-proxy', 'remove', { id: publication.id });
+    } catch (error) {
+      try {
+        const current = await pluginOperation('vpn.reverse-proxy', 'list', {});
+        if (!Array.isArray(current) || current.some((route) => route?.id === publication.id)) {
+          throw error;
+        }
+      } catch (confirmationError) {
+        errors.push(
+          `route ${publication.id}: ${errorMessage(confirmationError, 'could not confirm removal')}`,
+        );
+      }
+    }
+  }
+  for (const providerId of providers) {
+    try {
+      await pluginOperation(providerId, 'apply', {});
+    } catch (error) {
+      errors.push(`${providerId}: ${errorMessage(error, 'provider reload failed')}`);
+    }
+  }
+  if (errors.length) throw new Error(errors.join('; '));
+}
+
+async function createComposeWorkload(
+  item,
+  runtimePlugin,
+  launcherUrl,
+  proxyPublications = [],
+  proxyExposureIntents = [],
+) {
+  launcherUrl = item.app?.url || validateComposeLauncherUrl(launcherUrl, item.id);
+  const appEntry = item.app || {
+    id: item.id,
+    name: item.next.name,
+    url: launcherUrl,
+    embed_url: null,
+    icon: null,
+    enabled: true,
+  };
+  await pluginOperation(runtimePlugin, 'pull_image', { image: item.next.package.image });
+  try {
+    await createCatalogWorkload(runtimePlugin, item.next, item.next.package.image, false);
+    await pluginOperation('apps.core', 'upsert', appEntry);
+    await pluginOperation('apps.core', 'upsert_catalog', item.next);
+    await pluginOperation(runtimePlugin, 'start', { id: item.id });
+    const attemptedPublications = [];
+    const attemptedExposures = [];
+    try {
+      for (const publication of proxyPublications) {
+        attemptedPublications.push(publication);
+        await pluginOperation('vpn.reverse-proxy', 'upsert', publication);
+      }
+      for (const exposure of proxyExposureIntents) {
+        attemptedExposures.push(exposure);
+        await pluginOperation('network.external-exposure', 'upsert', exposure);
+        await pluginOperation('network.external-exposure', 'apply', { id: exposure.id });
+      }
+      const exposureProviderIds = new Set(
+        proxyExposureIntents
+          .map(
+            (exposure) =>
+              proxyPublications.find((publication) => publication.id === exposure.publication_id)
+                ?.provider_id,
+          )
+          .filter(Boolean),
+      );
+      for (const providerId of new Set(
+        proxyPublications.map((publication) => publication.provider_id),
+      )) {
+        if (!exposureProviderIds.has(providerId)) await pluginOperation(providerId, 'apply', {});
+      }
+    } catch (error) {
+      try {
+        await removeComposeProxyPublications(attemptedPublications, attemptedExposures);
+      } catch (rollbackError) {
+        throw new Error(
+          `${errorMessage(error, 'Could not apply Compose proxy routes.')} Route rollback was incomplete: ${errorMessage(rollbackError, 'inspect proxy publications before retrying')}.`,
+        );
+      }
+      throw error;
+    }
+  } catch (error) {
+    const rollbackErrors = [];
+    try {
+      await rollbackComposeCreateWorkload(item, runtimePlugin);
+    } catch (rollbackError) {
+      rollbackErrors.push(errorMessage(rollbackError, 'workload restoration failed'));
+    }
+    if (rollbackErrors.length) {
+      throw new Error(
+        `${errorMessage(error, 'Could not create Compose workload.')} Cleanup failed: ${rollbackErrors.join('; ')}.`,
+      );
+    }
+    throw error;
+  }
+}
+
+async function rollbackComposeCreateWorkload(item, runtimePlugin) {
+  const errors = [];
+  if (item.proxyPlanApplied) {
+    try {
+      await applyCatalogProxyRoutePlan(
+        item.proxyPlan.map((route) => ({
+          ...route,
+          previous: route.next,
+          next: route.previous,
+        })),
+      );
+    } catch (error) {
+      errors.push(`proxy update: ${errorMessage(error, 'previous route restoration failed')}`);
+    }
+  }
+  try {
+    await removeComposeProxyPublications(item.proxyCreatePlan || [], item.proxyExposurePlan || []);
+  } catch (error) {
+    errors.push(`proxy: ${errorMessage(error, 'new route cleanup failed')}`);
+  }
+  try {
+    const inventory = await pluginOperation(runtimePlugin, 'list', {});
+    if (parseRuntimeContainerNames(inventory).includes(item.id)) {
+      await pluginOperation(runtimePlugin, 'stop', { id: item.id }).catch(() => {});
+      await pluginOperation(runtimePlugin, 'remove', { id: item.id });
+    }
+  } catch (error) {
+    errors.push(`runtime: ${errorMessage(error, 'candidate cleanup failed')}`);
+  }
+  try {
+    const apps = await pluginOperation('apps.core', 'list', {});
+    const current = Array.isArray(apps) && apps.find((app) => app?.id === item.id);
+    if (item.app) {
+      await pluginOperation('apps.core', 'upsert', item.app);
+    } else if (current) {
+      await pluginOperation('apps.core', 'remove', { id: item.id });
+    }
+  } catch (error) {
+    errors.push(`launcher: ${errorMessage(error, 'launcher restoration failed')}`);
+  }
+  try {
+    const catalog = await pluginOperation('apps.core', 'list_catalog', {});
+    const current = Array.isArray(catalog) && catalog.find((entry) => entry?.id === item.id);
+    if (item.previous) {
+      await pluginOperation('apps.core', 'upsert_catalog', item.previous);
+    } else if (current) {
+      await pluginOperation('apps.core', 'remove_catalog', { id: item.id });
+    }
+  } catch (error) {
+    errors.push(`catalog: ${errorMessage(error, 'catalog restoration failed')}`);
+  }
+  if (errors.length) throw new Error(errors.join('; '));
+}
+
+async function retireComposeWorkload(item, runtimePlugin) {
+  const proxyPlan = item.proxyPlan || [];
+  const removedRoutes = [];
+  let runtimeRemoved = false;
+  let metadataRetired = false;
+  let catalogRemoved = false;
+  try {
+    // Remove proxy routes before stopping the workload. The route helper reapplies each
+    // configured provider and compensates its own partial failures.
+    if (proxyPlan.length) {
+      await removeAppProxyRoutePlan(proxyPlan);
+      removedRoutes.push(...proxyPlan);
+    }
+    if (item.runtimePresent) {
+      const removal = await removeRuntimeWorkloadWithCompensation(runtimePlugin, item.id);
+      runtimeRemoved = removal.removed;
+    }
+    if (item.app || item.memberships.length) {
+      try {
+        await pluginOperation('apps.core', 'retire_workload', { id: item.id });
+      } catch (error) {
+        const [apps, stacks] = await Promise.all([
+          pluginOperation('apps.core', 'list', {}),
+          pluginOperation('apps.core', 'list_stacks', {}),
+        ]);
+        if (!composeRetirementMetadataIsAbsent(apps, stacks, item.id)) throw error;
+      }
+      metadataRetired = true;
+    }
+    try {
+      await pluginOperation('apps.core', 'remove_catalog', { id: item.id });
+    } catch (error) {
+      const catalog = await pluginOperation('apps.core', 'list_catalog', {});
+      if (!Array.isArray(catalog) || catalog.some((entry) => entry.id === item.id)) throw error;
+    }
+    catalogRemoved = true;
+  } catch (error) {
+    const rollbackErrors = [];
+    try {
+      const currentCatalog = await pluginOperation('apps.core', 'list_catalog', {});
+      if (catalogRemoved || !currentCatalog.some((entry) => entry.id === item.id)) {
+        await pluginOperation('apps.core', 'upsert_catalog', item.previous);
+      }
+    } catch (rollbackError) {
+      rollbackErrors.push(`catalog: ${errorMessage(rollbackError, 'restore failed')}`);
+    }
+    if (runtimeRemoved) {
+      try {
+        await createCatalogWorkload(
+          runtimePlugin,
+          item.previous,
+          item.previous.package.image,
+          false,
+        );
+        if (item.state === 'running') {
+          await pluginOperation(runtimePlugin, 'start', { id: item.id });
+        }
+      } catch (rollbackError) {
+        rollbackErrors.push(`runtime ${item.id}: ${errorMessage(rollbackError, 'restore failed')}`);
+      }
+    } else if (item.runtimePresent && item.state === 'running') {
+      try {
+        const inventory = await pluginOperation(runtimePlugin, 'list', {});
+        if (
+          parseRuntimeContainerNames(inventory).includes(item.id) &&
+          parseRuntimeContainerState(inventory, item.id) !== 'running'
+        ) {
+          await pluginOperation(runtimePlugin, 'start', { id: item.id });
+        }
+      } catch (rollbackError) {
+        rollbackErrors.push(`runtime ${item.id}: ${errorMessage(rollbackError, 'restart failed')}`);
+      }
+    }
+    if (metadataRetired) {
+      try {
+        if (item.app) await pluginOperation('apps.core', 'upsert', item.app);
+        for (const stack of item.memberships) {
+          await pluginOperation('apps.core', 'upsert_stack', stack);
+        }
+      } catch (rollbackError) {
+        rollbackErrors.push(`launcher or stack: ${errorMessage(rollbackError, 'restore failed')}`);
+      }
+    }
+    if (removedRoutes.length) {
+      try {
+        await restoreAppProxyRoutePlan(removedRoutes);
+      } catch (rollbackError) {
+        rollbackErrors.push(`proxy routes: ${errorMessage(rollbackError, 'restore failed')}`);
+      }
+    }
+    if (rollbackErrors.length) {
+      throw new Error(
+        `${errorMessage(error, 'Could not remove Compose workload.')} Rollback was incomplete: ${rollbackErrors.join('; ')}.`,
+      );
+    }
+    throw error;
+  }
+}
+
+function composeRetirementMetadataIsAbsent(apps, stacks, workloadId) {
+  return (
+    Array.isArray(apps) &&
+    !apps.some((app) => app?.id === workloadId) &&
+    Array.isArray(stacks) &&
+    !stacks.some((stack) => Array.isArray(stack?.app_ids) && stack.app_ids.includes(workloadId))
+  );
+}
+
+async function restoreComposeWorkload(item, runtimePlugin) {
+  const errors = [];
+  try {
+    await pluginOperation('apps.core', 'upsert_catalog', item.previous);
+  } catch (error) {
+    errors.push(`catalog: ${errorMessage(error, 'restore failed')}`);
+  }
+  if (item.runtimePresent) {
+    try {
+      await createCatalogWorkload(runtimePlugin, item.previous, item.previous.package.image, false);
+      if (item.state === 'running') {
+        await pluginOperation(runtimePlugin, 'start', { id: item.id });
+      }
+    } catch (error) {
+      errors.push(`runtime ${item.id}: ${errorMessage(error, 'restore failed')}`);
+    }
+  }
+  if (item.app || item.memberships.length) {
+    try {
+      if (item.app) await pluginOperation('apps.core', 'upsert', item.app);
+      for (const stack of item.memberships) {
+        await pluginOperation('apps.core', 'upsert_stack', stack);
+      }
+    } catch (error) {
+      errors.push(`launcher or stack: ${errorMessage(error, 'restore failed')}`);
+    }
+  }
+  if (item.proxyPlan?.length) {
+    try {
+      await restoreAppProxyRoutePlan(item.proxyPlan || []);
+    } catch (error) {
+      errors.push(`proxy routes: ${errorMessage(error, 'restore failed')}`);
+    }
+  }
+  if (errors.length) throw new Error(errors.join('; '));
+}
+
+async function removeComposeWorkload(item, runtimePlugin) {
+  try {
+    await removeComposeProxyPublications(item.proxyCreatePlan || [], item.proxyExposurePlan || []);
+  } catch (error) {
+    throw new Error(
+      `Workload cleanup was stopped because its proxy or DNS exposure could not be disabled safely: ${errorMessage(error, 'cleanup failed')}.`,
+    );
+  }
+  const inventory = await pluginOperation(runtimePlugin, 'list', {});
+  if (parseRuntimeContainerNames(inventory).includes(item.id)) {
+    await pluginOperation(runtimePlugin, 'stop', { id: item.id }).catch(() => {});
+    await pluginOperation(runtimePlugin, 'remove', { id: item.id });
+  }
+  const apps = await pluginOperation('apps.core', 'list', {});
+  if (Array.isArray(apps) && apps.some((app) => app?.id === item.id)) {
+    await pluginOperation('apps.core', 'remove', { id: item.id });
+  }
+  const catalog = await pluginOperation('apps.core', 'list_catalog', {});
+  const current = Array.isArray(catalog) && catalog.find((entry) => entry?.id === item.id);
+  if (current) {
+    if (item.previous) await pluginOperation('apps.core', 'upsert_catalog', item.previous);
+    else await pluginOperation('apps.core', 'remove_catalog', { id: item.id });
+  }
+}
+
 function renderComposeImportEditor(root) {
   root.replaceChildren();
   const editor = document.createElement('section');
@@ -4814,7 +9431,7 @@ function renderComposeImportEditor(root) {
   const help = document.createElement('p');
   help.className = 'workspace-intro';
   help.textContent =
-    'Imports immutable-image service metadata into the application catalog. It does not deploy, start, or grant extra host access to a workload.';
+    'Preview a digest-pinned service diff, provide a launcher URL for new services, and optionally create internal VPN or external HTTPS proxy routes. External routes use the configured DNS-to-proxy transaction.';
   const form = document.createElement('form');
   form.className = 'manager-form';
   const source = document.createElement('label');
@@ -4856,7 +9473,173 @@ function renderComposeImportEditor(root) {
   submit.className = 'ui-button ui-button--primary';
   submit.textContent = 'Import catalog entries';
   submit.disabled = runtime.options.length === 0;
-  actions.append(cancel, submit);
+  const previewButton = document.createElement('button');
+  previewButton.type = 'button';
+  previewButton.className = 'ui-button ui-button--secondary';
+  previewButton.textContent = 'Preview reconciliation';
+  previewButton.disabled = runtime.options.length === 0;
+  previewButton.onclick = async () => {
+    const [file] = chooser.files || [];
+    if (!file) {
+      feedback.textContent = 'Choose a Compose file first.';
+      feedback.hidden = false;
+      return;
+    }
+    previewButton.disabled = true;
+    feedback.hidden = true;
+    try {
+      if (file.size > 256 * 1024) throw new Error('Compose files are limited to 256 KiB.');
+      const fields = new FormData(form);
+      const selectedRuntime = String(fields.get('runtime'));
+      const prefix = String(fields.get('prefix')).trim();
+      const entries = await pluginOperation('apps.core', 'plan_compose', {
+        runtime: selectedRuntime,
+        prefix,
+        document: await file.text(),
+      });
+      const runtimePlugin = runtimePluginId(selectedRuntime);
+      const [catalog, apps, stacks, inventory, networks] = await Promise.all([
+        pluginOperation('apps.core', 'list_catalog', {}),
+        pluginOperation('apps.core', 'list', {}),
+        pluginOperation('apps.core', 'list_stacks', {}),
+        pluginOperation(runtimePlugin, 'list', {}),
+        pluginOperation(runtimePlugin, 'list_networks', {}),
+      ]);
+      reconciliationPlan = planComposeWorkloadChanges(
+        entries,
+        selectedRuntime,
+        catalog,
+        apps,
+        inventory,
+        stacks,
+        prefix,
+        networks,
+      );
+      preview.replaceChildren();
+      const summary = document.createElement('p');
+      summary.className = 'workspace-intro';
+      summary.textContent =
+        'Review the full service diff. Omitted services stay installed unless you select them below. Volumes omitted from YAML are retained; this action never purges volume data.';
+      preview.append(summary);
+      const proxyEditors = new Map();
+      for (const item of reconciliationPlan.actions) {
+        const row = document.createElement('div');
+        row.className = 'ui-card';
+        const label = document.createElement('strong');
+        label.textContent = `${item.id}: ${item.action}`;
+        row.append(label);
+        const detail = document.createElement('p');
+        detail.textContent =
+          item.action === 'update'
+            ? 'Image or deployment settings will change. Existing volumes omitted from the manifest remain attached.'
+            : item.action === 'create'
+              ? item.app
+                ? 'The missing container will be recreated from its pinned catalog definition. Its existing launcher settings are preserved.'
+                : 'A new container and launcher will be created.'
+              : item.action === 'catalog'
+                ? 'Catalog metadata will change; the running container will not be replaced.'
+                : 'No changes.';
+        row.append(detail);
+        if (item.action === 'create' && !item.app) {
+          const url = managerTextField('Launcher URL', `launcher-${item.id}`, '', {
+            required: true,
+            type: 'url',
+            placeholder: 'https://service.example',
+          });
+          row.append(url);
+          const proxyEditor = renderComposeProxyFields(item);
+          if (proxyEditor) {
+            row.append(proxyEditor.fieldset);
+            proxyEditors.set(item.id, proxyEditor);
+          }
+        }
+        preview.append(row);
+      }
+      if (reconciliationPlan.removalCandidates.length) {
+        const removalTitle = document.createElement('h3');
+        removalTitle.textContent = 'Services absent from this manifest';
+        preview.append(removalTitle);
+        const notice = document.createElement('p');
+        notice.textContent =
+          'These workloads are preserved by default. Select a service only if you explicitly want to remove its container, launcher, catalog entry, stack membership, and proxy routes. Managed volume data remains on disk.';
+        preview.append(notice);
+        for (const candidate of reconciliationPlan.removalCandidates) {
+          const label = document.createElement('label');
+          label.className = 'ui-field';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.dataset.composeRemoval = candidate.id;
+          checkbox.className = 'ui-field-control';
+          label.append(
+            checkbox,
+            document.createTextNode(
+              ` Remove ${candidate.id}${candidate.orphan ? ' (out of sync)' : candidate.state ? ` (${candidate.state})` : ' (catalog only)'}`,
+            ),
+          );
+          preview.append(label);
+        }
+        preview.append(
+          managerTextField('Confirm selected removals', 'removal-confirmation', '', {
+            placeholder: `REMOVE COMPOSE WORKLOADS ${prefix}`,
+          }),
+        );
+      }
+      const applyButton = document.createElement('button');
+      applyButton.type = 'button';
+      applyButton.className = 'ui-button ui-button--primary';
+      applyButton.textContent = 'Apply reconciliation';
+      applyButton.onclick = async () => {
+        if (!form.reportValidity()) return;
+        applyButton.disabled = true;
+        feedback.hidden = true;
+        try {
+          const launcherUrls = new Map();
+          const proxyConfigurations = new Map();
+          for (const item of reconciliationPlan.actions) {
+            if (item.action === 'create' && !item.app) {
+              const input = preview.querySelector(`[name="launcher-${CSS.escape(item.id)}"]`);
+              launcherUrls.set(item.id, input?.value.trim() || '');
+              const proxyEditor = proxyEditors.get(item.id);
+              if (proxyEditor) proxyConfigurations.set(item.id, proxyEditor.read());
+            }
+          }
+          const selectedRemovals = new Set(
+            [...preview.querySelectorAll('[data-compose-removal]:checked')].map(
+              (input) => input.dataset.composeRemoval,
+            ),
+          );
+          const confirmation =
+            preview.querySelector('[name="removal-confirmation"]')?.value.trim() || '';
+          const result = await reconcileComposeWorkloads(
+            reconciliationPlan,
+            launcherUrls,
+            selectedRemovals,
+            confirmation,
+            proxyConfigurations,
+          );
+          toast(
+            `Compose reconciled: ${result.created} created, ${result.updated} updated, ${result.unchanged} unchanged.`,
+          );
+          await renderAppsManager(root);
+        } catch (error) {
+          feedback.textContent = errorMessage(error, 'Compose reconciliation failed.');
+          feedback.hidden = false;
+          applyButton.disabled = false;
+        }
+      };
+      preview.append(applyButton);
+      preview.hidden = false;
+    } catch (error) {
+      reconciliationPlan = null;
+      preview.replaceChildren();
+      preview.hidden = true;
+      feedback.textContent = errorMessage(error, 'Could not plan Compose reconciliation.');
+      feedback.hidden = false;
+    } finally {
+      previewButton.disabled = false;
+    }
+  };
+  actions.append(cancel, previewButton, submit);
   if (!runtime.options.length) {
     const unavailable = document.createElement('p');
     unavailable.className = 'ui-alert ui-alert--danger';
@@ -4874,6 +9657,7 @@ function renderComposeImportEditor(root) {
     }),
     feedback,
     actions,
+    preview,
   );
   form.onsubmit = async (event) => {
     event.preventDefault();
@@ -4966,13 +9750,23 @@ async function pluginOperation(pluginId, operation, input) {
   const headers = { 'content-type': 'application/json' };
   const requiresElevation =
     ['files.host', 'storage.format'].includes(pluginId) ||
+    (pluginId === 'storage.luks' && operation !== 'status') ||
     (pluginId === 'storage.apfs' && input?.id !== undefined) ||
     (pluginId === 'containers.apple' &&
       Array.isArray(input?.volumes) &&
       input.volumes.some((volume) => volume.apfs != null)) ||
     (['containers.docker', 'containers.podman'].includes(pluginId) &&
       Array.isArray(input?.devices) &&
-      input.devices.length > 0);
+      input.devices.length > 0) ||
+    (pluginId === 'network.external-exposure' &&
+      [
+        'apply_nat',
+        'apply_firewall',
+        'rollback_firewall',
+        'apply',
+        'preflight_apply',
+        'disable',
+      ].includes(operation));
   if (requiresElevation) {
     await confirmAdministratorElevation();
     headers['x-homekhelper-host-access-token'] = sessionStorage.getItem(hostAccessTokenKey);
@@ -5045,6 +9839,197 @@ function parseRuntimeNetworkNames(result) {
   ].sort((left, right) => left.localeCompare(right));
 }
 
+function parseRuntimeJsonRecords(result, kind) {
+  const output = typeof result?.output === 'string' ? result.output.trim() : '';
+  if (!output) return [];
+  let records;
+  try {
+    records = JSON.parse(output);
+  } catch {
+    records = output.split('\n').map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        throw new Error(`Runtime returned malformed ${kind} inventory.`);
+      }
+    });
+  }
+  if (!Array.isArray(records)) records = [records];
+  if (records.some((record) => !record || typeof record !== 'object' || Array.isArray(record))) {
+    throw new Error(`Runtime returned malformed ${kind} inventory.`);
+  }
+  return records;
+}
+
+function parseRuntimeContainerNames(result) {
+  const names = [];
+  for (const record of parseRuntimeJsonRecords(result, 'container')) {
+    const raw = record.Names ?? record.Name ?? record.name ?? record.names;
+    const values = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
+    const normalized = values
+      .filter((name) => typeof name === 'string')
+      .map((name) => name.trim().replace(/^\/+/, ''))
+      .filter((name) => name.length > 0 && name.length <= 128);
+    if (normalized.length === 0) {
+      throw new Error('Runtime returned a container without a usable name.');
+    }
+    names.push(...normalized);
+  }
+  return [...new Set(names)];
+}
+
+function parseRuntimeContainerState(result, targetName) {
+  const matches = [];
+  for (const record of parseRuntimeJsonRecords(result, 'container')) {
+    const rawNames = record.Names ?? record.Name ?? record.name ?? record.names;
+    const names = (
+      Array.isArray(rawNames) ? rawNames : typeof rawNames === 'string' ? rawNames.split(',') : []
+    )
+      .filter((name) => typeof name === 'string')
+      .map((name) => name.trim().replace(/^\/+/, ''));
+    if (!names.includes(targetName)) continue;
+
+    const state = record.State ?? record.state;
+    const status = record.Status ?? record.status;
+    const raw = typeof state === 'string' ? state : typeof status === 'string' ? status : '';
+    const normalized = raw.trim().toLowerCase();
+    if (['running', 'up', 'started'].includes(normalized) || normalized.startsWith('up ')) {
+      matches.push('running');
+    } else if (
+      ['created', 'exited', 'stopped', 'dead'].includes(normalized) ||
+      /^(exited|stopped|created|dead)\b/.test(normalized)
+    ) {
+      matches.push('stopped');
+    } else {
+      throw new Error(`Runtime state for ${targetName} is not safely understood.`);
+    }
+  }
+  if (matches.length !== 1) {
+    throw new Error(`Expected exactly one runtime record for ${targetName}.`);
+  }
+  return matches[0];
+}
+
+async function removeRuntimeWorkloadWithCompensation(
+  runtimePlugin,
+  workloadId,
+  invoke = pluginOperation,
+) {
+  const initialInventory = await invoke(runtimePlugin, 'list', {});
+  if (!parseRuntimeContainerNames(initialInventory).includes(workloadId)) {
+    return { presentBefore: false, removed: false, wasRunning: false };
+  }
+
+  const wasRunning = parseRuntimeContainerState(initialInventory, workloadId) === 'running';
+  if (wasRunning) {
+    try {
+      await invoke(runtimePlugin, 'stop', { id: workloadId });
+    } catch (stopError) {
+      let afterStop;
+      try {
+        afterStop = await invoke(runtimePlugin, 'list', {});
+      } catch (inspectError) {
+        throw new Error(
+          `${errorMessage(stopError, 'Could not stop the workload.')}; its state could not be verified: ${errorMessage(inspectError, 'runtime inventory failed')}.`,
+        );
+      }
+      if (!parseRuntimeContainerNames(afterStop).includes(workloadId)) {
+        return { presentBefore: true, removed: true, wasRunning, responseLost: true };
+      }
+      if (parseRuntimeContainerState(afterStop, workloadId) === 'running') throw stopError;
+    }
+  }
+
+  try {
+    await invoke(runtimePlugin, 'remove', { id: workloadId });
+  } catch (removeError) {
+    const failure = removeError instanceof Error ? removeError : new Error(String(removeError));
+    let afterRemove;
+    try {
+      afterRemove = await invoke(runtimePlugin, 'list', {});
+    } catch (inspectError) {
+      throw new Error(
+        `${errorMessage(removeError, 'Could not remove the workload.')}; removal state could not be verified: ${errorMessage(inspectError, 'runtime inventory failed')}.`,
+      );
+    }
+    if (!parseRuntimeContainerNames(afterRemove).includes(workloadId)) {
+      return { presentBefore: true, removed: true, wasRunning, responseLost: true };
+    }
+    if (wasRunning && parseRuntimeContainerState(afterRemove, workloadId) === 'stopped') {
+      try {
+        await invoke(runtimePlugin, 'start', { id: workloadId });
+        failure.workloadRestored = true;
+      } catch (restartError) {
+        throw new Error(
+          `${errorMessage(failure, 'Could not remove the workload.')}; restart compensation also failed: ${errorMessage(restartError, 'runtime restart failed')}.`,
+        );
+      }
+    }
+    failure.workloadStopped = wasRunning;
+    throw failure;
+  }
+  return { presentBefore: true, removed: true, wasRunning };
+}
+
+function parseRuntimeNetworkNamesStrict(result) {
+  const names = [];
+  for (const record of parseRuntimeJsonRecords(result, 'network')) {
+    const name = record.Name ?? record.name;
+    if (typeof name !== 'string' || name.trim().length === 0 || name.trim().length > 128) {
+      throw new Error('Runtime returned a network without a usable name.');
+    }
+    names.push(name.trim());
+  }
+  return [...new Set(names)];
+}
+
+function planStackDecommission(appIds, network, containerInventory, networkInventory) {
+  return {
+    containersToRemove: appIds.filter((id) => containerInventory.has(id)),
+    containersAlreadyAbsent: appIds.filter((id) => !containerInventory.has(id)),
+    removeNetwork: networkInventory.has(network),
+  };
+}
+
+function planStackManagedVolumePurge(appIds, runtime, catalog) {
+  if (!['docker', 'podman'].includes(runtime)) return [];
+  const seen = new Set();
+  const workloads = [];
+  for (const id of appIds) {
+    if (typeof id !== 'string' || !id || seen.has(id)) {
+      throw new Error('Stack contains a missing or duplicate workload ID.');
+    }
+    seen.add(id);
+    const entry = catalog.find((candidate) => candidate.id === id);
+    if (!entry || entry.runtime !== runtime) {
+      throw new Error(`Workload ${id} is missing or uses a different runtime.`);
+    }
+    const volumes = entry.package?.deployment?.volumes ?? [];
+    if (!Array.isArray(volumes)) {
+      throw new Error(`Managed volume declarations for ${id} are invalid.`);
+    }
+    const declaredVolumes = volumes.map((volume) => {
+      if (
+        !volume ||
+        typeof volume.name !== 'string' ||
+        typeof volume.mount_path !== 'string' ||
+        (volume.storage_root != null && typeof volume.storage_root !== 'string') ||
+        volume.apfs != null
+      ) {
+        throw new Error(`Managed volume declarations for ${id} are incomplete.`);
+      }
+      const declared = {
+        name: volume.name,
+        mount_path: volume.mount_path,
+      };
+      if (volume.storage_root) declared.storage_root = volume.storage_root;
+      return declared;
+    });
+    if (declaredVolumes.length) workloads.push({ id, volumes: declaredVolumes });
+  }
+  return workloads;
+}
+
 function runtimePluginAvailable(runtime) {
   return visiblePluginIds?.has(runtimePluginId(runtime)) ?? false;
 }
@@ -5082,31 +10067,160 @@ function runtimeSupportsStack(runtimeOperations, runtime) {
   );
 }
 
-function renderStackEditor(root, apps, catalog, runtimeOperations) {
+async function reconcileStackMembership(stack, existingStack, operation = pluginOperation) {
+  const runtimePlugin = runtimePluginId(stack.runtime);
+  await operation(runtimePlugin, 'ensure_network', { id: stack.network });
+
+  const oldMembers = new Set(existingStack?.app_ids || []);
+  const newMembers = new Set(stack.app_ids);
+  const networkChanged = Boolean(existingStack && existingStack.network !== stack.network);
+  const added = [...newMembers].filter((id) => networkChanged || !oldMembers.has(id));
+  const removed = [...oldMembers].filter((id) => networkChanged || !newMembers.has(id));
+  const attachAttempts = [];
+  const detachAttempts = [];
+  try {
+    if (stack.runtime !== 'apple_container') {
+      for (const id of added) {
+        attachAttempts.push(id);
+        await operation(runtimePlugin, 'connect_network', { id, network: stack.network });
+      }
+    }
+    try {
+      await operation('apps.core', 'upsert_stack', stack);
+    } catch (writeError) {
+      // A timeout can happen after SQLite committed the upsert. Read back the exact record before
+      // deciding whether to compensate; otherwise retrying the form can obscure a successful save.
+      const currentStacks = await operation('apps.core', 'list_stacks', {});
+      if (
+        !Array.isArray(currentStacks) ||
+        !currentStacks.some((item) => stackMatches(item, stack))
+      ) {
+        throw writeError;
+      }
+    }
+    if (stack.runtime !== 'apple_container') {
+      for (const id of removed) {
+        detachAttempts.push(id);
+        await operation(runtimePlugin, 'disconnect_network', {
+          id,
+          network: existingStack.network,
+        });
+      }
+    }
+  } catch (error) {
+    const rollbackFailures = [];
+    const compensate = async (pluginId, operationId, input) => {
+      try {
+        await operation(pluginId, operationId, input);
+      } catch (rollbackError) {
+        rollbackFailures.push(rollbackError?.message || String(rollbackError));
+      }
+    };
+    try {
+      const currentStacks = await operation('apps.core', 'list_stacks', {});
+      if (!Array.isArray(currentStacks)) {
+        throw new Error('stack inventory is malformed');
+      }
+      const currentStack = currentStacks.find((item) => item?.id === stack.id);
+      if (stackMatches(currentStack, stack)) {
+        if (existingStack) {
+          await compensate('apps.core', 'upsert_stack', existingStack);
+        } else {
+          await compensate('apps.core', 'remove_stack', { id: stack.id });
+        }
+      } else if (
+        existingStack ? !stackMatches(currentStack, existingStack) : Boolean(currentStack)
+      ) {
+        throw new Error('stack metadata changed concurrently and was left untouched');
+      }
+    } catch (inspectionError) {
+      rollbackFailures.push(inspectionError?.message || String(inspectionError));
+    }
+    if (stack.runtime !== 'apple_container') {
+      // The privileged provider inspects the runtime's attachment map before each operation, so
+      // applying the inverse to every attempted mutation also recovers from a lost response after
+      // the runtime committed its state change.
+      for (const id of detachAttempts.reverse()) {
+        await compensate(runtimePlugin, 'connect_network', {
+          id,
+          network: existingStack.network,
+        });
+      }
+      for (const id of attachAttempts.reverse()) {
+        await compensate(runtimePlugin, 'disconnect_network', {
+          id,
+          network: stack.network,
+        });
+      }
+    }
+    if (rollbackFailures.length) {
+      const reason = error?.message || String(error);
+      throw new Error(
+        `Stack update failed: ${reason}. Rollback was incomplete: ${rollbackFailures.join('; ')}`,
+      );
+    }
+    throw error;
+  }
+}
+
+function stackMatches(left, right) {
+  return Boolean(
+    left &&
+    right &&
+    left.manifest_version === right.manifest_version &&
+    left.id === right.id &&
+    left.name === right.name &&
+    left.runtime === right.runtime &&
+    left.network === right.network &&
+    left.enabled === right.enabled &&
+    Array.isArray(left.app_ids) &&
+    Array.isArray(right.app_ids) &&
+    left.app_ids.length === right.app_ids.length &&
+    left.app_ids.every((id, index) => id === right.app_ids[index]),
+  );
+}
+
+function mergeVisibleStackMembership(existingStack, selectedAppIds, eligibleAppIds) {
+  const selected = [...new Set(selectedAppIds)];
+  if (!existingStack) return selected;
+  const eligible = new Set(eligibleAppIds);
+  const wanted = new Set(selected);
+  const previousIds = new Set(existingStack.app_ids);
+  const retained = existingStack.app_ids.filter((id) => !eligible.has(id) || wanted.has(id));
+  return [...retained, ...selected.filter((id) => !previousIds.has(id))];
+}
+
+function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack = null) {
   root.replaceChildren();
   const editor = document.createElement('section');
   editor.className = 'ui-card ui-animate-in manager-editor';
   const title = document.createElement('h2');
-  title.textContent = 'Create application stack';
+  title.textContent = existingStack ? `Edit ${existingStack.name}` : 'Create application stack';
   const help = document.createElement('p');
   help.className = 'workspace-intro';
   help.textContent =
-    'A stack receives one isolated runtime network. Apple Container networking requires macOS 26 or later. Its application IDs remain under their existing ACLs.';
+    'A stack receives one isolated runtime network. Editing membership attaches or detaches the selected workloads from that network; workload data and application ACLs are preserved.';
   const form = document.createElement('form');
   form.className = 'manager-form';
   form.append(
-    managerTextField('Stack identifier', 'id', '', {
+    managerTextField('Stack identifier', 'id', existingStack?.id || '', {
       required: true,
       pattern: '[A-Za-z0-9._-]+',
       placeholder: 'media',
+      readOnly: Boolean(existingStack),
     }),
-    managerTextField('Name', 'name', '', { required: true, placeholder: 'Media' }),
+    managerTextField('Name', 'name', existingStack?.name || '', {
+      required: true,
+      placeholder: 'Media',
+    }),
     managerTextField('Network name', 'network', '', {
       required: true,
       pattern: '[A-Za-z0-9._-]+',
       placeholder: 'media-private',
+      readOnly: existingStack?.runtime === 'apple_container',
     }),
   );
+  form.elements.network.value = existingStack?.network || '';
   const runtimeLabel = document.createElement('label');
   runtimeLabel.className = 'ui-field';
   runtimeLabel.textContent = 'Runtime';
@@ -5121,6 +10235,8 @@ function renderStackEditor(root, apps, catalog, runtimeOperations) {
     option.textContent = value[0].toUpperCase() + value.slice(1);
     runtime.append(option);
   }
+  runtime.value = existingStack?.runtime || runtime.value;
+  runtime.disabled = Boolean(existingStack);
   runtimeLabel.append(runtime);
   const appsLabel = document.createElement('label');
   appsLabel.className = 'ui-field';
@@ -5131,7 +10247,9 @@ function renderStackEditor(root, apps, catalog, runtimeOperations) {
   appIds.multiple = true;
   appIds.required = true;
   appIds.size = Math.min(Math.max(apps.length, 2), 8);
+  appIds.disabled = existingStack?.runtime === 'apple_container';
   const appsById = new Map(apps.map((app) => [app.id, app]));
+  let eligibleAppIds = new Set();
   const updateEligibleApps = () => {
     appIds.replaceChildren();
     const stackNetwork = String(form.elements.network?.value || '').trim();
@@ -5143,18 +10261,36 @@ function renderStackEditor(root, apps, catalog, runtimeOperations) {
         (runtime.value !== 'apple_container' ||
           entry.package.deployment?.networks?.some((network) => network.name === stackNetwork)),
     );
+    eligibleAppIds = new Set(eligible.map((entry) => entry.id));
     for (const entry of eligible) {
       const option = document.createElement('option');
       option.value = entry.id;
       option.textContent = appsById.get(entry.id).name;
+      option.selected = existingStack?.app_ids.includes(entry.id) || false;
       appIds.append(option);
     }
     appIds.required = eligible.length > 0;
-    appIds.disabled = eligible.length === 0;
+    appIds.disabled = existingStack?.runtime === 'apple_container' || eligible.length === 0;
   };
   runtime.onchange = updateEligibleApps;
   form.elements.network.oninput = updateEligibleApps;
   updateEligibleApps();
+  const hiddenExistingMembers = (existingStack?.app_ids || []).filter(
+    (id) => !eligibleAppIds.has(id),
+  );
+  if (hiddenExistingMembers.length && existingStack?.runtime !== 'apple_container') {
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = `${hiddenExistingMembers.length} existing stack member(s) are hidden by your access or deployment state and will be preserved when saving.`;
+    form.append(hint);
+  }
+  if (existingStack?.runtime === 'apple_container') {
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent =
+      'Apple Container workloads cannot be attached or detached from a network after creation, so this stack’s membership is read-only.';
+    form.append(note);
+  }
   appsLabel.append(appIds);
   const feedback = document.createElement('p');
   feedback.className = 'ui-alert ui-alert--danger';
@@ -5169,47 +10305,36 @@ function renderStackEditor(root, apps, catalog, runtimeOperations) {
   const save = document.createElement('button');
   save.type = 'submit';
   save.className = 'ui-button ui-button--primary';
-  save.textContent = 'Create stack';
+  save.textContent = existingStack ? 'Save changes' : 'Create stack';
   save.disabled = runtime.options.length === 0;
   actions.append(cancel, save);
   form.append(runtimeLabel, appsLabel, feedback, actions);
   form.onsubmit = async (event) => {
     event.preventDefault();
     const fields = new FormData(form);
-    const runtimeName = String(fields.get('runtime'));
-    const runtimePlugin = runtimePluginId(runtimeName);
+    const runtimeName = runtime.value;
     const network = String(fields.get('network')).trim();
     const stack = {
       manifest_version: 1,
       id: String(fields.get('id')).trim(),
       name: String(fields.get('name')).trim(),
       runtime: runtimeName,
-      app_ids: fields.getAll('app_ids').map(String),
+      app_ids:
+        appIds.disabled && existingStack
+          ? [...existingStack.app_ids]
+          : mergeVisibleStackMembership(
+              existingStack,
+              fields.getAll('app_ids').map(String),
+              eligibleAppIds,
+            ),
       network,
-      enabled: true,
+      enabled: existingStack?.enabled ?? true,
     };
     save.disabled = true;
     feedback.hidden = true;
     try {
-      await pluginOperation(runtimePlugin, 'ensure_network', { id: network });
-      const attached = [];
-      try {
-        if (runtimeName !== 'apple_container') {
-          for (const id of stack.app_ids) {
-            await pluginOperation(runtimePlugin, 'connect_network', { id, network });
-            attached.push(id);
-          }
-        }
-        await pluginOperation('apps.core', 'upsert_stack', stack);
-      } catch (error) {
-        for (const id of attached.reverse()) {
-          await pluginOperation(runtimePlugin, 'disconnect_network', { id, network }).catch(
-            () => {},
-          );
-        }
-        throw error;
-      }
-      toast('Application stack created');
+      await reconcileStackMembership(stack, existingStack);
+      toast(existingStack ? 'Application stack updated' : 'Application stack created');
       await renderAppsManager(root);
     } catch (error) {
       feedback.textContent = errorMessage(error, 'Could not create application stack.');
@@ -5252,6 +10377,7 @@ function managerTextField(labelText, name, value = '', options = {}) {
   label.textContent = labelText;
   const input = document.createElement(options.multiline ? 'textarea' : 'input');
   input.name = name;
+  if (options.readOnly) input.readOnly = true;
   input.className = 'ui-field-control';
   input.value = value;
   if (!options.multiline) input.type = options.type || 'text';
@@ -5308,6 +10434,16 @@ function shareEditor(root, existing = null) {
   readOnlyInput.name = 'read_only';
   readOnlyInput.checked = existing?.read_only ?? false;
   readOnly.append(readOnlyInput, ' Read-only');
+  const allowedUsers = managerTextField(
+    'Allowed Samba users',
+    'allowed_users',
+    (existing?.allowed_users || []).join(', '),
+    { multiline: true, placeholder: 'family, media-admin' },
+  );
+  allowedUsers.hidden = protocol.value !== 'smb';
+  protocol.addEventListener('change', () => {
+    allowedUsers.hidden = protocol.value !== 'smb';
+  });
   form.append(
     protocolLabel,
     readOnly,
@@ -5320,9 +10456,11 @@ function shareEditor(root, existing = null) {
         placeholder: '100.64.0.0/10, 192.168.1.20',
       },
     ),
+    allowedUsers,
   );
   const feedback = document.createElement('p');
   feedback.className = 'login-error';
+  feedback.setAttribute('role', 'alert');
   feedback.hidden = true;
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
@@ -5340,6 +10478,10 @@ function shareEditor(root, existing = null) {
       .split(/[\s,]+/)
       .map((client) => client.trim())
       .filter(Boolean);
+    const allowedSambaUsers = String(fields.get('allowed_users') || '')
+      .split(/[\s,]+/)
+      .map((username) => username.trim())
+      .filter(Boolean);
     save.disabled = true;
     feedback.hidden = true;
     try {
@@ -5350,6 +10492,7 @@ function shareEditor(root, existing = null) {
         protocol: fields.get('protocol'),
         read_only: fields.get('read_only') === 'on',
         allowed_clients: allowedClients,
+        allowed_users: fields.get('protocol') === 'smb' ? allowedSambaUsers : [],
       });
       toast('Share definition saved');
       await renderSharesManager(root);
@@ -5427,6 +10570,117 @@ async function renderSharesManager(root) {
     grid.append(card);
   }
   shell.append(grid);
+
+  const accountSection = document.createElement('section');
+  accountSection.className = 'ui-card ui-animate-in manager-editor';
+  const accountTitle = document.createElement('h3');
+  accountTitle.textContent = 'Samba accounts';
+  const accountHelp = document.createElement('p');
+  accountHelp.className = 'workspace-intro';
+  accountHelp.textContent =
+    'Accounts map to existing local users. Store or rotate passwords through SecretStore with homectl; Samba passwords are never shown here. Removing an account only removes its Samba login, not the local user or files.';
+  accountSection.append(accountTitle, accountHelp);
+  try {
+    const accounts = await pluginOperation('shares.core', 'list_samba_accounts', {});
+    const accountForm = document.createElement('form');
+    accountForm.className = 'manager-form';
+    accountForm.append(
+      managerTextField('Local username', 'username', '', {
+        required: true,
+        pattern: '[A-Za-z0-9_][A-Za-z0-9._-]{0,63}',
+        placeholder: 'family',
+      }),
+      managerTextField('SecretStore key', 'password_secret_key', '', {
+        required: true,
+        pattern: '[A-Za-z0-9._-]{1,128}',
+        placeholder: 'family-samba-password',
+      }),
+    );
+    const configure = ui.button('Save account plan', { variant: 'primary', type: 'submit' });
+    accountForm.append(configure);
+    accountForm.onsubmit = async (event) => {
+      event.preventDefault();
+      const fields = new FormData(accountForm);
+      configure.disabled = true;
+      try {
+        await pluginOperation('shares.core', 'upsert_samba_account', {
+          username: String(fields.get('username')).trim(),
+          password_secret_key: String(fields.get('password_secret_key')).trim(),
+        });
+        toast('Samba account plan saved');
+        await renderSharesManager(root);
+      } catch (error) {
+        toast(errorMessage(error, 'The Samba account could not be saved.'));
+        configure.disabled = false;
+      }
+    };
+    accountSection.append(accountForm);
+    if (accounts.length) {
+      const accountList = document.createElement('div');
+      accountList.className = 'apps-manager-grid';
+      for (const account of accounts) {
+        const card = document.createElement('article');
+        card.className = 'ui-card app-manager-card';
+        const username = document.createElement('strong');
+        username.textContent = account.username;
+        const description = document.createElement('p');
+        description.className = 'manager-card-detail';
+        description.textContent = 'Password reference is stored in SecretStore.';
+        const actions = document.createElement('div');
+        actions.className = 'app-manager-controls';
+        const provision = ui.button('Apply password', { variant: 'ghost' });
+        provision.onclick = async () => {
+          provision.disabled = true;
+          try {
+            await pluginOperation('shares.core', 'provision_samba_account', {
+              username: account.username,
+            });
+            toast('Samba account password applied');
+          } catch (error) {
+            toast(errorMessage(error, 'The Samba account could not be provisioned.'));
+          } finally {
+            provision.disabled = false;
+          }
+        };
+        const remove = ui.button('Remove Samba login', { variant: 'danger' });
+        remove.onclick = async () => {
+          const confirmation = `remove-samba-account:${account.username}`;
+          if (
+            !window.confirm(
+              `Remove ${account.username} from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.`,
+            )
+          ) {
+            return;
+          }
+          remove.disabled = true;
+          try {
+            await pluginOperation('shares.core', 'remove_samba_account', {
+              username: account.username,
+              confirmation,
+            });
+            toast('Samba login removed');
+            await renderSharesManager(root);
+          } catch (error) {
+            toast(errorMessage(error, 'The Samba account could not be removed.'));
+            remove.disabled = false;
+          }
+        };
+        actions.append(provision, remove);
+        card.append(username, description, actions);
+        accountList.append(card);
+      }
+      accountSection.append(accountList);
+    } else {
+      const empty = document.createElement('p');
+      empty.className = 'empty-app';
+      empty.textContent = 'No Samba account plans are configured.';
+      accountSection.append(empty);
+    }
+  } catch (error) {
+    if (error.status !== 403) throw error;
+    accountSection.hidden = true;
+  }
+  shell.append(accountSection);
   root.append(shell);
 }
 
@@ -5438,7 +10692,7 @@ function backupEditor(root, existing = null) {
   const help = document.createElement('p');
   help.className = 'workspace-intro';
   help.textContent =
-    'Backups copy an existing managed source to a versioned managed destination. The source and destination are always relative managed paths.';
+    'Backups copy a managed folder to a versioned destination. Prefix the source with files/ to select a folder from Files; unprefixed paths continue to use managed application data.';
   const form = document.createElement('form');
   form.className = 'manager-form';
   form.append(
@@ -5473,6 +10727,7 @@ function backupEditor(root, existing = null) {
   form.append(enabled);
   const feedback = document.createElement('p');
   feedback.className = 'login-error';
+  feedback.setAttribute('role', 'alert');
   feedback.hidden = true;
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
@@ -5589,7 +10844,931 @@ async function renderBackupsManager(root) {
     grid.append(card);
   }
   shell.append(grid);
+  if (visiblePluginIds?.has('backup.s3')) {
+    await renderS3BackupDestinations(shell, root);
+  }
   root.append(shell);
+}
+
+async function renderExternalExposureWorkspace(root) {
+  root.replaceChildren();
+  const workspace = document.createElement('section');
+  workspace.className = 'apps-manager ui-animate-in';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'External access plan';
+  const refresh = ui.button('Refresh plan', { variant: 'ghost', icon: 'arrowUp' });
+  heading.append(title, refresh);
+  const explanation = document.createElement('p');
+  explanation.className = 'workspace-intro';
+  explanation.textContent =
+    'Review and manage HTTPS exposures for installed reverse-proxy publications. Applying an exposure uses only explicitly configured proxy, DNS, PCP, and firewall providers; unsupported or missing providers fail closed.';
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  const planRoot = document.createElement('div');
+  const intentSection = document.createElement('section');
+  intentSection.className = 'ui-card';
+  const intentHeading = document.createElement('h3');
+  intentHeading.textContent = 'Exposure intents';
+  const intentHelp = document.createElement('p');
+  intentHelp.className = 'hint';
+  intentHelp.textContent =
+    'Each intent binds one proxy publication to a public IPv4 address and private LAN proxy address on TCP 443. Apply publishes through the explicitly selected public DNS provider; IPv6 is not supported here. PCP is optional, and router forwarding stays manual when PCP is not enabled.';
+  const intentStatus = document.createElement('p');
+  intentStatus.className = 'hint';
+  intentStatus.setAttribute('role', 'status');
+  intentStatus.setAttribute('aria-live', 'polite');
+  const intentList = document.createElement('div');
+  intentList.className = 'apps-manager-grid';
+  const intentForm = document.createElement('form');
+  intentForm.className = 'app-manager-editor-form';
+  const publicationSelect = document.createElement('select');
+  publicationSelect.required = true;
+  publicationSelect.setAttribute('aria-label', 'Reverse-proxy publication');
+  const publicAddressInput = document.createElement('input');
+  publicAddressInput.required = true;
+  publicAddressInput.type = 'text';
+  publicAddressInput.inputMode = 'decimal';
+  publicAddressInput.placeholder = 'Public IPv4 address';
+  publicAddressInput.setAttribute('aria-label', 'Public IPv4 address');
+  const saveIntent = ui.button('Save exposure intent', { variant: 'primary' });
+  saveIntent.type = 'submit';
+  intentForm.append(publicationSelect, publicAddressInput, saveIntent);
+  const intentData = { exposures: [], publications: [] };
+  const renderIntents = async () => {
+    intentStatus.textContent = 'Loading exposure intents…';
+    intentList.replaceChildren();
+    publicationSelect.replaceChildren();
+    try {
+      const [exposures, publications] = await Promise.all([
+        pluginOperation('network.external-exposure', 'list', {}),
+        visiblePluginIds?.has('vpn.reverse-proxy')
+          ? pluginOperation('vpn.reverse-proxy', 'list', {})
+          : Promise.resolve([]),
+      ]);
+      intentData.exposures = exposures;
+      intentData.publications = publications;
+      const available = publications.filter((item) =>
+        ['vpn_only', 'external_tls'].includes(item.mode),
+      );
+      for (const publication of available) {
+        const option = document.createElement('option');
+        option.value = publication.id;
+        option.textContent = `${publication.id} · ${publication.hostname}`;
+        publicationSelect.append(option);
+      }
+      if (!available.length) {
+        const option = document.createElement('option');
+        option.value = '';
+        option.textContent = 'Create a reverse-proxy publication first';
+        option.disabled = true;
+        option.selected = true;
+        publicationSelect.append(option);
+        saveIntent.disabled = true;
+      } else {
+        saveIntent.disabled = false;
+      }
+      for (const exposure of exposures) {
+        const publication = publications.find((item) => item.id === exposure.publication_id);
+        const card = ui.card([], { className: 'app-manager-card' });
+        const name = document.createElement('strong');
+        name.textContent = `${exposure.id} · ${exposure.hostname}`;
+        const details = document.createElement('p');
+        details.className = 'hint';
+        const active = publication?.mode === 'external_tls';
+        details.textContent = `Proxy: ${exposure.proxy_address}:443 · Public: ${exposure.public_address} · ${active ? 'Published' : 'Disabled'}`;
+        const controls = document.createElement('div');
+        controls.className = 'app-manager-controls';
+        const applyExposure = ui.button(active ? 'Applied' : 'Apply exposure', {
+          variant: 'primary',
+        });
+        applyExposure.disabled = active;
+        const disableExposure = ui.button('Disable exposure', { variant: 'danger' });
+        disableExposure.disabled = !active;
+        const removeExposure = ui.button('Remove intent', { variant: 'ghost' });
+        const result = document.createElement('p');
+        result.className = 'hint';
+        result.setAttribute('role', 'status');
+        result.setAttribute('aria-live', 'polite');
+        applyExposure.onclick = async () => {
+          if (
+            !window.confirm(
+              `Publish ${exposure.hostname} externally and synchronize its managed DNS record?`,
+            )
+          )
+            return;
+          applyExposure.disabled = true;
+          result.textContent = 'Applying proxy, optional PCP, and DNS changes…';
+          try {
+            await pluginOperation('network.external-exposure', 'apply', { id: exposure.id });
+            result.textContent = 'Exposure applied through configured providers.';
+          } catch (error) {
+            result.textContent = errorMessage(error, 'Exposure could not be applied.');
+          }
+          await renderIntents();
+          await renderPlan();
+        };
+        disableExposure.onclick = async () => {
+          if (!window.confirm(`Disable ${exposure.hostname} and remove its managed DNS record?`))
+            return;
+          disableExposure.disabled = true;
+          result.textContent = 'Disabling proxy, optional PCP, and DNS publication…';
+          try {
+            await pluginOperation('network.external-exposure', 'disable', { id: exposure.id });
+            result.textContent = 'Exposure disabled.';
+          } catch (error) {
+            result.textContent = errorMessage(error, 'Exposure could not be disabled.');
+          }
+          await renderIntents();
+          await renderPlan();
+        };
+        removeExposure.onclick = async () => {
+          if (active) {
+            result.textContent = 'Disable the exposure before removing its intent.';
+            return;
+          }
+          try {
+            await pluginOperation('network.external-exposure', 'remove', { id: exposure.id });
+            await renderIntents();
+            await renderPlan();
+          } catch (error) {
+            result.textContent = errorMessage(error, 'Exposure intent could not be removed.');
+          }
+        };
+        controls.append(applyExposure, disableExposure, removeExposure);
+        card.append(name, details, controls, result);
+        intentList.append(card);
+      }
+      intentStatus.textContent = `${exposures.length} exposure intent(s) · proxy ${visiblePluginIds?.has('vpn.reverse-proxy') ? 'available' : 'missing'} · public DNS provider selection is shown in the plan · PCP configuration is reflected by the plan.`;
+    } catch (error) {
+      intentStatus.textContent = errorMessage(error, 'Exposure intents could not be loaded.');
+    }
+  };
+  publicationSelect.onchange = () => {
+    const publication = intentData.publications.find((item) => item.id === publicationSelect.value);
+    if (!publication) return;
+    publicAddressInput.dataset.hostname = publication.hostname;
+    publicAddressInput.dataset.proxyAddress = publication.bind_address;
+  };
+  intentForm.onsubmit = async (event) => {
+    event.preventDefault();
+    const publication = intentData.publications.find((item) => item.id === publicationSelect.value);
+    if (!publication) return;
+    const exposure = {
+      id: publication.id,
+      publication_id: publication.id,
+      hostname: publication.hostname,
+      public_address: publicAddressInput.value.trim(),
+      proxy_address: publication.bind_address,
+      external_port: 443,
+      proxy_port: 443,
+      protocol: 'tcp',
+    };
+    saveIntent.disabled = true;
+    try {
+      await pluginOperation('network.external-exposure', 'upsert', exposure);
+      publicAddressInput.value = '';
+      await renderIntents();
+      await renderPlan();
+    } catch (error) {
+      intentStatus.textContent = errorMessage(error, 'Exposure intent was rejected.');
+    } finally {
+      saveIntent.disabled = false;
+    }
+  };
+  intentSection.append(intentHeading, intentHelp, intentStatus, intentForm, intentList);
+  const actions = document.createElement('div');
+  actions.className = 'app-manager-controls';
+  const applyFirewall = ui.button('Apply host firewall rules', { variant: 'primary' });
+  const rollbackFirewall = ui.button('Remove managed firewall rules', { variant: 'danger' });
+  const firewallStatus = document.createElement('p');
+  firewallStatus.className = 'hint';
+  firewallStatus.setAttribute('role', 'status');
+  firewallStatus.setAttribute('aria-live', 'polite');
+  actions.append(applyFirewall, rollbackFirewall);
+
+  const renderPlan = async () => {
+    refresh.disabled = true;
+    status.textContent = 'Loading the exposure plan…';
+    planRoot.replaceChildren();
+    applyFirewall.disabled = true;
+    rollbackFirewall.disabled = true;
+    try {
+      const plan = await pluginOperation('network.external-exposure', 'plan', {});
+      const provider = document.createElement('p');
+      provider.className = 'hint';
+      provider.textContent = `NAT provider: ${plan.nat_provider} · Host firewall provider: ${plan.firewall_provider}`;
+      intentStatus.textContent = `${intentData.exposures.length} exposure intent(s) · NAT ${plan.nat_provider === 'router.unconfigured' ? 'manual forwarding' : plan.nat_provider} · public DNS ${plan.public_dns_provider} · reverse proxy ${visiblePluginIds?.has('vpn.reverse-proxy') ? 'available' : 'unavailable'}.`;
+      const canApplyFirewall = plan.firewall_provider !== 'firewall.unconfigured';
+      applyFirewall.disabled = !canApplyFirewall;
+      rollbackFirewall.disabled = !canApplyFirewall;
+      const tableSection = (headingText, rows, columns, emptyText) => {
+        const section = document.createElement('section');
+        section.className = 'ui-card';
+        const sectionTitle = document.createElement('h3');
+        sectionTitle.textContent = headingText;
+        section.append(sectionTitle);
+        if (!rows.length) {
+          const empty = document.createElement('p');
+          empty.className = 'hint';
+          empty.textContent = emptyText;
+          section.append(empty);
+          return section;
+        }
+        const table = document.createElement('table');
+        table.className = 'csv-preview-table';
+        const head = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        for (const [key, label] of columns) {
+          const cell = document.createElement('th');
+          cell.scope = 'col';
+          cell.textContent = label;
+          headRow.append(cell);
+        }
+        head.append(headRow);
+        table.append(head);
+        const body = document.createElement('tbody');
+        for (const record of rows) {
+          const row = document.createElement('tr');
+          for (const [key] of columns) {
+            const cell = document.createElement('td');
+            cell.textContent = String(record[key] ?? '');
+            row.append(cell);
+          }
+          body.append(row);
+        }
+        table.append(body);
+        section.append(table);
+        return section;
+      };
+      planRoot.append(
+        provider,
+        tableSection(
+          plan.nat_provider === 'router.unconfigured'
+            ? 'Router port forwards · configure manually'
+            : `Router port forwards · ${plan.nat_provider}`,
+          plan.port_forwards || [],
+          [
+            ['exposure_id', 'Exposure'],
+            ['protocol', 'Protocol'],
+            ['external_port', 'Router port'],
+            ['internal_address', 'Proxy address'],
+            ['internal_port', 'Proxy port'],
+          ],
+          'No external HTTPS exposures are configured.',
+        ),
+        tableSection(
+          'Host firewall bindings',
+          plan.firewall_bindings || [],
+          [
+            ['exposure_id', 'Exposure'],
+            ['address', 'Private address'],
+            ['port', 'TCP port'],
+          ],
+          'No host firewall bindings are needed.',
+        ),
+        tableSection(
+          'Public DNS targets · synchronized on exposure apply',
+          plan.dns_targets || [],
+          [
+            ['hostname', 'Hostname'],
+            ['record_type', 'Record'],
+            ['value', 'Address'],
+          ],
+          'No DNS records are needed.',
+        ),
+      );
+      for (const note of plan.notes || []) {
+        const noteNode = document.createElement('p');
+        noteNode.className = 'hint';
+        noteNode.textContent = note;
+        planRoot.append(noteNode);
+      }
+      status.textContent = `Plan loaded · ${plan.port_forwards?.length || 0} router forward(s), ${plan.firewall_bindings?.length || 0} firewall binding(s), ${plan.dns_targets?.length || 0} DNS target(s).`;
+      if (!canApplyFirewall)
+        firewallStatus.textContent =
+          'Firewall changes are unavailable because no host firewall provider is enabled.';
+    } catch (error) {
+      status.textContent = errorMessage(error, 'The external access plan could not be loaded.');
+      planRoot.replaceChildren(
+        ui.alert(status.textContent, { variant: 'danger', icon: 'warning' }),
+      );
+    } finally {
+      refresh.disabled = false;
+    }
+  };
+  refresh.onclick = async () => {
+    await renderIntents();
+    await renderPlan();
+  };
+  applyFirewall.onclick = async () => {
+    if (
+      !window.confirm(
+        'Apply the exact private TCP 443 firewall bindings shown above? Router forwarding and DNS will remain unchanged.',
+      )
+    )
+      return;
+    applyFirewall.disabled = true;
+    firewallStatus.textContent = 'Applying managed host firewall rules…';
+    try {
+      const result = await pluginOperation('network.external-exposure', 'apply_firewall', {});
+      firewallStatus.textContent = `Firewall rules applied through ${result.provider}.`;
+    } catch (error) {
+      firewallStatus.textContent = errorMessage(error, 'Host firewall rules could not be applied.');
+    } finally {
+      await renderPlan();
+    }
+  };
+  rollbackFirewall.onclick = async () => {
+    if (
+      !window.confirm(
+        'Remove only HomeKhelper-managed external HTTPS firewall rules? Administrator-owned rules are preserved.',
+      )
+    )
+      return;
+    rollbackFirewall.disabled = true;
+    firewallStatus.textContent = 'Removing HomeKhelper-managed firewall rules…';
+    try {
+      const result = await pluginOperation('network.external-exposure', 'rollback_firewall', {});
+      firewallStatus.textContent = `Managed firewall rules removed through ${result.provider}.`;
+    } catch (error) {
+      firewallStatus.textContent = errorMessage(
+        error,
+        'Managed firewall rules could not be removed.',
+      );
+    } finally {
+      await renderPlan();
+    }
+  };
+  workspace.append(heading, explanation, intentSection, status, planRoot, actions, firewallStatus);
+  root.append(workspace);
+  await renderIntents();
+  await renderPlan();
+}
+
+function validSftpRestoreDestination(value) {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > 512 ||
+    /[\\\u0000-\u001f\u007f]/.test(value)
+  ) {
+    return false;
+  }
+  const relative = value.startsWith('files/') ? value.slice(6) : value;
+  return (
+    relative.length > 0 &&
+    relative.split('/').every((part) => part && part !== '.' && part !== '..')
+  );
+}
+
+async function renderSftpBackupsManager(root) {
+  root.replaceChildren();
+  const shell = document.createElement('div');
+  shell.className = 'apps-manager';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'SFTP backup destinations';
+  heading.append(title);
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  intro.textContent =
+    'Remote versions are unverified until their signed manifest is checked. Restore verifies the manifest and every downloaded file before publishing into a new managed folder. Existing data is never overwritten.';
+  const grid = document.createElement('section');
+  grid.className = 'apps-manager-grid';
+  grid.setAttribute('aria-busy', 'true');
+  grid.append(
+    ui.emptyState(
+      'Loading SFTP destinations',
+      'Fetching the destinations available to this account.',
+      { icon: 'server' },
+    ),
+  );
+  shell.append(heading, intro, grid);
+  root.append(shell);
+  try {
+    const plans = await pluginOperation('backup.sftp', 'list', {});
+    grid.replaceChildren();
+    grid.setAttribute('aria-busy', 'false');
+    if (!plans.length) {
+      grid.append(
+        ui.emptyState(
+          'No SFTP destinations configured',
+          'Add a destination in the SFTP settings before restoring a remote version.',
+          { icon: 'server' },
+        ),
+      );
+    }
+    for (const plan of plans) {
+      const card = ui.card([], { className: 'app-manager-card' });
+      const top = document.createElement('div');
+      top.className = 'app-manager-top';
+      const badge = document.createElement('div');
+      badge.className = 'app-icon';
+      badge.textContent = 'SFTP';
+      const summary = document.createElement('div');
+      const name = document.createElement('strong');
+      name.textContent = plan.name;
+      const location = document.createElement('span');
+      location.textContent = `${plan.username}@${plan.host}:${plan.port}${plan.remote_path}`;
+      summary.append(name, location);
+      top.append(badge, summary);
+      const status = document.createElement('p');
+      status.className = 'hint';
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+      status.textContent = plan.enabled
+        ? 'Ready to list remote versions.'
+        : 'This destination is disabled.';
+      const versionsButton = ui.button('Load versions', { variant: 'ghost', icon: 'archive' });
+      const versions = document.createElement('div');
+      versions.className = 'backup-s3-versions';
+      versions.hidden = true;
+      versionsButton.disabled = !plan.enabled;
+      versionsButton.onclick = async () => {
+        versionsButton.disabled = true;
+        status.textContent = 'Loading remote versions…';
+        versions.replaceChildren();
+        try {
+          const records = await pluginOperation('backup.sftp', 'versions', { id: plan.id });
+          versions.hidden = false;
+          status.textContent = `${records.length} remote version(s) found.`;
+          if (!records.length) {
+            versions.append(
+              ui.emptyState(
+                'No remote versions',
+                'Run an SFTP backup to publish the first version.',
+                { icon: 'archive' },
+              ),
+            );
+          }
+          for (const record of records) {
+            const row = ui.card([], { className: 'backup-version-card' });
+            const label = document.createElement('strong');
+            label.textContent = `Version ${record.id}`;
+            const integrity = document.createElement('p');
+            integrity.className = 'hint';
+            integrity.textContent = `Manifest status: ${record.integrity || 'unverified'}. Restore checks the signed manifest and file contents.`;
+            const verifyStatus = document.createElement('p');
+            verifyStatus.className = 'hint';
+            verifyStatus.setAttribute('role', 'status');
+            verifyStatus.setAttribute('aria-live', 'polite');
+            const controls = document.createElement('div');
+            controls.className = 'app-manager-controls';
+            const verify = ui.button('Verify manifest', { variant: 'ghost' });
+            verify.onclick = async () => {
+              verify.disabled = true;
+              verifyStatus.textContent = 'Checking the signed manifest…';
+              try {
+                const result = await pluginOperation('backup.sftp', 'verify_manifest', {
+                  id: plan.id,
+                  version_id: record.id,
+                });
+                verifyStatus.textContent = `Signature valid · ${result.files} file(s) · ${displayBytes(result.bytes)}. Payload contents have not been checked.`;
+              } catch (error) {
+                verifyStatus.textContent = errorMessage(
+                  error,
+                  'The remote manifest could not be verified.',
+                );
+              } finally {
+                verify.disabled = false;
+              }
+            };
+            const restoreForm = document.createElement('form');
+            restoreForm.className = 'manager-form';
+            const destinationLabel = document.createElement('label');
+            destinationLabel.className = 'ui-field';
+            destinationLabel.append(document.createTextNode('New restore folder'));
+            const destination = document.createElement('input');
+            destination.className = 'ui-field-control';
+            destination.name = 'destination';
+            destination.required = true;
+            destination.maxLength = 512;
+            destination.value = `files/restore-${plan.id}-${record.id.slice(-8)}`;
+            destination.setAttribute(
+              'aria-describedby',
+              `sftp-restore-help-${plan.id}-${record.id}`,
+            );
+            destinationLabel.append(destination);
+            const help = document.createElement('p');
+            help.className = 'hint';
+            help.id = `sftp-restore-help-${plan.id}-${record.id}`;
+            help.textContent =
+              'Use a new path under managed data, or prefix it with files/ to restore into Files. The parent folder must already exist.';
+            const restoreFeedback = document.createElement('p');
+            restoreFeedback.className = 'hint';
+            restoreFeedback.setAttribute('role', 'status');
+            restoreFeedback.setAttribute('aria-live', 'polite');
+            const restore = ui.button('Verify and restore', { variant: 'primary', type: 'submit' });
+            restoreForm.append(destinationLabel, help, restoreFeedback, restore);
+            restoreForm.onsubmit = async (event) => {
+              event.preventDefault();
+              const target = destination.value.trim();
+              if (!validSftpRestoreDestination(target)) {
+                restoreFeedback.textContent =
+                  'Enter a normalized managed folder path without empty, . or .. path segments.';
+                destination.focus();
+                return;
+              }
+              if (
+                !window.confirm(
+                  `Verify and restore this version into “${target}”? Existing data will not be overwritten.`,
+                )
+              )
+                return;
+              restore.disabled = true;
+              restoreFeedback.textContent = 'Verifying the signed manifest and restoring files…';
+              try {
+                const result = await pluginOperation('backup.sftp', 'restore', {
+                  id: plan.id,
+                  version_id: record.id,
+                  destination: target,
+                });
+                restoreFeedback.textContent = `Restored ${result.files_restored} file(s) into ${target}.`;
+                toast(`Restored ${result.files_restored} file(s) into ${target}`);
+              } catch (error) {
+                restoreFeedback.textContent = errorMessage(
+                  error,
+                  'The remote version could not be restored.',
+                );
+              } finally {
+                restore.disabled = false;
+              }
+            };
+            controls.append(verify);
+            row.append(label, integrity, controls, verifyStatus, restoreForm);
+            versions.append(row);
+          }
+        } catch (error) {
+          versions.hidden = false;
+          status.textContent = errorMessage(error, 'Remote versions could not be loaded.');
+        } finally {
+          versionsButton.disabled = !plan.enabled;
+        }
+      };
+      const controls = document.createElement('div');
+      controls.className = 'app-manager-controls';
+      controls.append(versionsButton);
+      card.append(top, status, controls, versions);
+      grid.append(card);
+    }
+  } catch (error) {
+    grid.replaceChildren(
+      ui.alert(errorMessage(error, 'SFTP destinations could not be loaded.'), {
+        variant: 'danger',
+        icon: 'warning',
+      }),
+    );
+    grid.setAttribute('aria-busy', 'false');
+  }
+}
+
+function validS3RestoreDestination(value) {
+  if (typeof value !== 'string') return false;
+  const name = value.startsWith('files/') ? value.slice(6) : value;
+  return (
+    name.length > 0 &&
+    name.length <= 128 &&
+    name !== '.' &&
+    name !== '..' &&
+    !/[\\/\u0000-\u001f\u007f]/.test(name)
+  );
+}
+
+function s3DestinationEditor(root, existing = null) {
+  const editor = document.createElement('section');
+  editor.className = 'ui-card ui-animate-in manager-editor';
+  const heading = document.createElement('h2');
+  heading.textContent = existing ? `Edit ${existing.name}` : 'Add an S3 destination';
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent =
+    'Use an HTTPS endpoint and SecretStore key references. Credential values must be added with homectl and are never entered or displayed here.';
+  const retentionHelp = document.createElement('p');
+  retentionHelp.className = 'hint';
+  retentionHelp.textContent =
+    'Retention deletes older remote backup versions after a successful upload. Leave blank to keep every version.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  form.append(
+    managerTextField('Identifier', 'id', existing?.id || '', {
+      required: true,
+      pattern: '[A-Za-z0-9._-]+',
+      placeholder: 'offsite',
+      readOnly: Boolean(existing),
+    }),
+    managerTextField('Name', 'name', existing?.name || '', { required: true }),
+    managerTextField('HTTPS endpoint', 'endpoint', existing?.endpoint || '', {
+      required: true,
+      type: 'url',
+      placeholder: 'https://s3.example.net',
+    }),
+    managerTextField('Region', 'region', existing?.region || 'us-east-1', { required: true }),
+    managerTextField('Bucket', 'bucket', existing?.bucket || '', { required: true }),
+    managerTextField('Object prefix (optional)', 'prefix', existing?.prefix || ''),
+    managerTextField(
+      'Access key SecretStore reference',
+      'access_key_secret_key',
+      existing?.access_key_secret_key || '',
+      { required: true, placeholder: 'offsite-access' },
+    ),
+    managerTextField(
+      'Secret key SecretStore reference',
+      'secret_key_secret_key',
+      existing?.secret_key_secret_key || '',
+      { required: true, placeholder: 'offsite-secret' },
+    ),
+    managerTextField(
+      'Maximum transfer size in bytes',
+      'max_transfer_bytes',
+      existing?.max_transfer_bytes ?? 8589934592,
+      { required: true, type: 'number', min: '1', max: '68719476736' },
+    ),
+    managerTextField(
+      'Completed versions to retain (optional)',
+      'keep_versions',
+      existing?.keep_versions ?? '',
+      {
+        type: 'number',
+        min: '1',
+        max: '10000',
+      },
+    ),
+  );
+  const enabled = document.createElement('label');
+  enabled.className = 'checkbox-label';
+  const enabledInput = document.createElement('input');
+  enabledInput.type = 'checkbox';
+  enabledInput.name = 'enabled';
+  enabledInput.checked = existing?.enabled ?? true;
+  enabled.append(enabledInput, ' Enabled');
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.setAttribute('role', 'alert');
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = ui.button('Cancel', {
+    variant: 'ghost',
+    onClick: () => renderBackupsManager(root).catch((error) => renderPluginError(root, error)),
+  });
+  const save = ui.button('Save destination', { variant: 'primary', type: 'submit' });
+  actions.append(cancel, save);
+  form.append(enabled, retentionHelp, feedback, actions);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const fields = new FormData(form);
+    const retention = String(fields.get('keep_versions') || '').trim();
+    if (
+      retention &&
+      Number(retention) !== (existing?.keep_versions ?? null) &&
+      !window.confirm(
+        `Keep only the newest ${retention} completed S3 versions? Older remote backup data will be deleted after successful uploads.`,
+      )
+    ) {
+      return;
+    }
+    save.disabled = true;
+    feedback.hidden = true;
+    try {
+      await pluginOperation('backup.s3', 'upsert', {
+        id: String(fields.get('id')).trim(),
+        name: String(fields.get('name')).trim(),
+        endpoint: String(fields.get('endpoint')).trim(),
+        region: String(fields.get('region')).trim(),
+        bucket: String(fields.get('bucket')).trim(),
+        prefix: String(fields.get('prefix')).trim(),
+        access_key_secret_key: String(fields.get('access_key_secret_key')).trim(),
+        secret_key_secret_key: String(fields.get('secret_key_secret_key')).trim(),
+        enabled: fields.get('enabled') === 'on',
+        allow_insecure_loopback: false,
+        max_transfer_bytes: Number(fields.get('max_transfer_bytes')),
+        keep_versions: retention ? Number(retention) : null,
+      });
+      toast(existing ? 'S3 destination updated' : 'S3 destination added');
+      await renderBackupsManager(root);
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'The S3 destination could not be saved.');
+      feedback.hidden = false;
+      save.disabled = false;
+    }
+  };
+  applyAppsFormPrimitives(form);
+  editor.append(heading, help, form);
+  root.replaceChildren(editor);
+}
+
+async function renderS3BackupDestinations(shell, root) {
+  const section = document.createElement('section');
+  section.className = 'backup-s3-section ui-animate-in';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'S3-compatible destinations';
+  const add = ui.button('+ Destination', {
+    variant: 'primary',
+    icon: 'plus',
+    onClick: () => s3DestinationEditor(root),
+  });
+  heading.append(title, add);
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent =
+    'Remote versions are verified before restore. Restores always publish into a new managed folder; existing data is never overwritten.';
+  section.append(heading, help);
+
+  let destinations;
+  try {
+    destinations = await pluginOperation('backup.s3', 'list', {});
+  } catch (error) {
+    const failed = ui.alert(errorMessage(error, 'S3 destinations could not be loaded.'), {
+      variant: 'danger',
+      icon: 'warning',
+    });
+    section.append(failed);
+    shell.append(section);
+    return;
+  }
+  const grid = document.createElement('div');
+  grid.className = 'apps-manager-grid';
+  if (!destinations.length) {
+    grid.append(
+      ui.emptyState(
+        'No S3 destinations configured',
+        'Configure a destination and reference credentials already stored in SecretStore. Use homectl secret put backup.s3 <key> --state-path <daemon-db> with each value supplied on stdin.',
+        { icon: 'server' },
+      ),
+    );
+  }
+  for (const destination of destinations) {
+    const card = ui.card([], { className: 'app-manager-card' });
+    const top = document.createElement('div');
+    top.className = 'app-manager-top';
+    const badge = document.createElement('div');
+    badge.className = 'app-icon';
+    badge.textContent = 'S3';
+    const summary = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = destination.name;
+    const location = document.createElement('span');
+    location.textContent = `${destination.bucket}${destination.prefix ? ` · ${destination.prefix}` : ''}`;
+    summary.append(name, location);
+    top.append(badge, summary);
+    const endpoint = document.createElement('p');
+    endpoint.className = 'manager-card-detail';
+    endpoint.textContent = destination.endpoint;
+    const controls = document.createElement('div');
+    controls.className = 'app-manager-controls';
+    const run = ui.button('Back up folder', { variant: 'primary', icon: 'upload' });
+    run.onclick = async () => {
+      const source = window
+        .prompt(
+          'Managed folder path to back up. Prefix with files/ to select from Files:',
+          'files/documents',
+        )
+        ?.trim();
+      if (!source) return;
+      if (!window.confirm(`Create an S3 backup of managed folder “${source}” now?`)) return;
+      run.disabled = true;
+      try {
+        const result = await pluginOperation('backup.s3', 'run', {
+          id: destination.id,
+          source,
+        });
+        toast(`S3 backup completed · ${result.files} file(s), ${displayBytes(result.bytes)}`);
+      } catch (error) {
+        toast(errorMessage(error, 'The S3 backup did not complete.'));
+      } finally {
+        run.disabled = false;
+      }
+    };
+    const edit = ui.button('Edit', {
+      variant: 'ghost',
+      icon: 'settings',
+      onClick: () => s3DestinationEditor(root, destination),
+    });
+    const remove = ui.button('Remove destination', { variant: 'danger' });
+    remove.onclick = async () => {
+      if (
+        !window.confirm(
+          `Remove the saved destination “${destination.name}”? This removes only HomeKhelper configuration and keeps every remote object.`,
+        )
+      ) {
+        return;
+      }
+      remove.disabled = true;
+      try {
+        await pluginOperation('backup.s3', 'remove', { id: destination.id });
+        toast('S3 destination removed; remote backups were kept');
+        await renderBackupsManager(root);
+      } catch (error) {
+        toast(errorMessage(error, 'The S3 destination could not be removed.'));
+        remove.disabled = false;
+      }
+    };
+    const versionsButton = ui.button('Versions', { variant: 'ghost', icon: 'archive' });
+    const versions = document.createElement('div');
+    versions.className = 'backup-s3-versions';
+    versions.hidden = true;
+    versionsButton.onclick = async () => {
+      versions.hidden = false;
+      const loading = document.createElement('p');
+      loading.className = 'hint';
+      loading.textContent = 'Loading remote versions…';
+      versions.replaceChildren(loading);
+      versionsButton.disabled = true;
+      try {
+        const records = await pluginOperation('backup.s3', 'versions', { id: destination.id });
+        versions.replaceChildren();
+        if (!records.length) {
+          versions.append(
+            ui.emptyState('No completed versions', 'Run a backup to create the first version.', {
+              icon: 'archive',
+            }),
+          );
+        }
+        for (const record of records) {
+          const row = ui.card([], { className: 'backup-version-card' });
+          const label = document.createElement('strong');
+          label.textContent = `Version ${record.version}`;
+          const actions = document.createElement('div');
+          actions.className = 'app-manager-controls';
+          const verify = ui.button('Verify', { variant: 'ghost' });
+          verify.onclick = async () => {
+            verify.disabled = true;
+            try {
+              const result = await pluginOperation('backup.s3', 'verify', {
+                id: destination.id,
+                version: record.version,
+              });
+              toast(
+                `Verified ${result.files_verified} file(s) · ${displayBytes(result.bytes_verified)}`,
+              );
+            } catch (error) {
+              toast(errorMessage(error, 'The remote version failed verification.'));
+            } finally {
+              verify.disabled = false;
+            }
+          };
+          const restore = ui.button('Restore', { variant: 'primary' });
+          restore.onclick = async () => {
+            const proposed = `files/restore-${destination.id}-${record.version.slice(0, 8)}`;
+            const target = window
+              .prompt(
+                'Restore into a new managed folder. Prefix with files/ to restore into Files:',
+                proposed,
+              )
+              ?.trim();
+            if (!target) return;
+            if (!validS3RestoreDestination(target)) {
+              toast('Choose one folder name; use files/<name> to restore into Files.');
+              return;
+            }
+            if (
+              !window.confirm(
+                `Verify and restore this version into “${target}”? Existing files will not be overwritten.`,
+              )
+            )
+              return;
+            restore.disabled = true;
+            try {
+              const result = await pluginOperation('backup.s3', 'restore', {
+                id: destination.id,
+                version: record.version,
+                destination: target,
+              });
+              toast(`Restored ${result.files_restored} file(s) into ${target}`);
+            } catch (error) {
+              toast(errorMessage(error, 'The remote version could not be restored.'));
+            } finally {
+              restore.disabled = false;
+            }
+          };
+          actions.append(verify, restore);
+          row.append(label, actions);
+          versions.append(row);
+        }
+      } catch (error) {
+        versions.replaceChildren(
+          ui.alert(errorMessage(error, 'Remote versions could not be loaded.'), {
+            variant: 'danger',
+            icon: 'warning',
+          }),
+        );
+      } finally {
+        versionsButton.disabled = false;
+      }
+    };
+    controls.append(run, versionsButton, edit, remove);
+    card.append(top, endpoint, controls, versions);
+    grid.append(card);
+  }
+  section.append(grid);
+  shell.append(section);
 }
 
 async function backupVersionsEditor(root, job) {
@@ -5621,8 +11800,8 @@ async function backupVersionsEditor(root, job) {
       const restore = ui.button('Restore', { variant: 'primary' });
       restore.onclick = async () => {
         const destination = window.prompt(
-          'Restore into a new managed folder (for example restored/documents):',
-          `restored/${job.id}-${version.version}`,
+          'Restore into a new managed folder. Prefix with files/ to restore into Files:',
+          `${job.source.startsWith('files/') ? 'files/' : ''}restore-${job.id}-${version.version}`,
         );
         if (!destination) return;
         restore.disabled = true;
@@ -5642,9 +11821,66 @@ async function backupVersionsEditor(root, job) {
       row.append(label, restore);
       editor.append(row);
     }
+    const stagingSection = document.createElement('section');
+    stagingSection.className = 'backup-staging-section';
+    const stagingTitle = document.createElement('h3');
+    stagingTitle.textContent = 'Interrupted backups';
+    const stagingHelp = document.createElement('p');
+    stagingHelp.className = 'hint';
+    stagingHelp.textContent =
+      'A verified attempt can be published as a backup version. An incomplete attempt can be discarded; the source files remain in place.';
+    stagingSection.append(stagingTitle, stagingHelp);
+    const stagedBackups = await pluginOperation('backup.core', 'list_staging', { id: job.id });
+    if (!stagedBackups.length) {
+      const empty = document.createElement('p');
+      empty.className = 'empty-app';
+      empty.textContent = 'No interrupted backup attempts.';
+      stagingSection.append(empty);
+    }
+    for (const staged of stagedBackups) {
+      const row = ui.card([], { className: 'backup-version-card' });
+      const summary = document.createElement('div');
+      const label = document.createElement('strong');
+      label.textContent = `Staged version ${staged.version}`;
+      const integrity = document.createElement('span');
+      integrity.className = 'hint';
+      integrity.textContent = staged.verified
+        ? 'Complete · integrity verified'
+        : 'Incomplete · cannot be published';
+      summary.append(label, integrity);
+      const recover = ui.button(staged.verified ? 'Publish version' : 'Discard partial', {
+        variant: staged.verified ? 'primary' : 'danger',
+      });
+      recover.onclick = async () => {
+        const action = staged.verified ? 'publish' : 'discard';
+        const confirmation = `RECOVER BACKUP ${job.id} VERSION ${staged.version} ACTION ${action.toUpperCase()}`;
+        const prompt = staged.verified
+          ? `Verify and publish staged version ${staged.version}? Existing versions will not be replaced.`
+          : `Discard incomplete staged version ${staged.version}? Source files remain in place.`;
+        if (!window.confirm(prompt)) return;
+        recover.disabled = true;
+        try {
+          await pluginOperation('backup.core', 'recover_staging', {
+            id: job.id,
+            version: staged.version,
+            action,
+            confirmation,
+          });
+          toast(staged.verified ? 'Verified backup version published' : 'Partial backup discarded');
+          await backupVersionsEditor(root, job);
+        } catch (error) {
+          toast(errorMessage(error, 'The interrupted backup could not be recovered.'));
+          recover.disabled = false;
+        }
+      };
+      row.append(summary, recover);
+      stagingSection.append(row);
+    }
+    editor.append(stagingSection);
   } catch (error) {
     const failed = document.createElement('p');
     failed.className = 'login-error';
+    failed.setAttribute('role', 'alert');
     failed.textContent = errorMessage(error, 'Could not load backup versions.');
     editor.append(failed);
   }
@@ -5672,7 +11908,436 @@ function humanizeField(value) {
   return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-function appendOperationResult(target, result) {
+function sanitizePluginComponentTree(value) {
+  const limits = { nodes: 0 };
+  const text = (value, label, maximum = 2048) => {
+    if (typeof value !== 'string' || value.length > maximum) {
+      throw new Error(`Plugin UI ${label} must be text under ${maximum} characters.`);
+    }
+    return value;
+  };
+  const operation = (value) => {
+    if (typeof value !== 'string' || value.length > 128 || !/^[A-Za-z0-9._-]+$/.test(value)) {
+      throw new Error('Plugin UI action has an invalid operation identifier.');
+    }
+    return value;
+  };
+  const fields = (value) => {
+    if (!Array.isArray(value) || value.length > 24) {
+      throw new Error('Plugin UI form has too many fields.');
+    }
+    const names = new Set();
+    return value.map((field) => {
+      if (!field || typeof field !== 'object' || Array.isArray(field)) {
+        throw new Error('Plugin UI form field is invalid.');
+      }
+      const name = text(field.name, 'field name', 64);
+      if (!/^[A-Za-z0-9._-]+$/.test(name) || names.has(name)) {
+        throw new Error('Plugin UI form field name is invalid or repeated.');
+      }
+      names.add(name);
+      const type = field.type || 'text';
+      if (!['text', 'number', 'password', 'checkbox', 'select'].includes(type)) {
+        throw new Error('Plugin UI form field type is unsupported.');
+      }
+      const fieldValue = field.value ?? (type === 'checkbox' ? false : '');
+      if (
+        type === 'number'
+          ? typeof fieldValue !== 'number' || !Number.isFinite(fieldValue)
+          : type === 'checkbox'
+            ? typeof fieldValue !== 'boolean'
+            : typeof fieldValue !== 'string' || fieldValue.length > 2048
+      ) {
+        throw new Error('Plugin UI form field default has the wrong type.');
+      }
+      let options = [];
+      if (type === 'select') {
+        if (
+          !Array.isArray(field.options) ||
+          field.options.length < 1 ||
+          field.options.length > 32
+        ) {
+          throw new Error('Plugin UI select options are invalid.');
+        }
+        options = field.options.map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new Error('Plugin UI select option is invalid.');
+          }
+          return {
+            label: text(item.label, 'option label', 128),
+            value: text(item.value, 'option value', 128),
+          };
+        });
+        if (!options.some((item) => item.value === fieldValue)) {
+          throw new Error('Plugin UI select default is not one of its options.');
+        }
+      }
+      return {
+        name,
+        label: text(field.label || humanizeField(name), 'field label', 128),
+        type,
+        value: fieldValue,
+        options,
+      };
+    });
+  };
+  const visit = (node, depth) => {
+    limits.nodes += 1;
+    if (limits.nodes > 256 || depth > 10) {
+      throw new Error('Plugin UI component tree exceeds its size or nesting limit.');
+    }
+    if (!node || typeof node !== 'object' || Array.isArray(node)) {
+      throw new Error('Plugin UI component is invalid.');
+    }
+    const children = (items) => {
+      if (!Array.isArray(items) || items.length > 64) {
+        throw new Error('Plugin UI component has too many children.');
+      }
+      return items.map((child) => visit(child, depth + 1));
+    };
+    switch (node.type) {
+      case 'text':
+        return {
+          type: 'text',
+          text: text(node.text, 'text'),
+          tone: ['body', 'muted', 'title'].includes(node.tone) ? node.tone : 'body',
+        };
+      case 'badge':
+        return {
+          type: 'badge',
+          text: text(node.text, 'badge text', 256),
+          tone: ['neutral', 'success', 'warning', 'danger'].includes(node.tone)
+            ? node.tone
+            : 'neutral',
+        };
+      case 'card':
+        return {
+          type: 'card',
+          title: node.title == null ? '' : text(node.title, 'card title', 256),
+          children: children(node.children || []),
+        };
+      case 'stack':
+        return {
+          type: 'stack',
+          direction: node.direction === 'horizontal' ? 'horizontal' : 'vertical',
+          children: children(node.children || []),
+        };
+      case 'progress': {
+        const maximum = node.max ?? 100;
+        if (
+          !Number.isFinite(node.value) ||
+          !Number.isFinite(maximum) ||
+          maximum <= 0 ||
+          node.value < 0
+        ) {
+          throw new Error('Plugin UI progress values are invalid.');
+        }
+        return {
+          type: 'progress',
+          label: node.label == null ? '' : text(node.label, 'progress label', 256),
+          value: Math.min(node.value, maximum),
+          max: maximum,
+        };
+      }
+      case 'table': {
+        if (
+          !Array.isArray(node.columns) ||
+          !node.columns.length ||
+          node.columns.length > 12 ||
+          !Array.isArray(node.rows) ||
+          node.rows.length > 100
+        ) {
+          throw new Error('Plugin UI table dimensions are invalid.');
+        }
+        const columns = node.columns.map((column) => text(column, 'table heading', 128));
+        const rows = node.rows.map((row) => {
+          if (!Array.isArray(row) || row.length !== columns.length)
+            throw new Error('Plugin UI table row does not match its columns.');
+          return row.map((cell) => text(String(cell ?? ''), 'table cell', 512));
+        });
+        return { type: 'table', columns, rows };
+      }
+      case 'button': {
+        const input = node.input ?? {};
+        if (!simpleOperationExample(input))
+          throw new Error('Plugin UI buttons accept only flat primitive operation input.');
+        return {
+          type: 'button',
+          label: text(node.label, 'button label', 128),
+          operation: operation(node.operation),
+          input,
+        };
+      }
+      case 'form':
+        return {
+          type: 'form',
+          title: node.title == null ? '' : text(node.title, 'form title', 256),
+          submit_label: text(node.submit_label || 'Run', 'form submit label', 64),
+          operation: operation(node.operation),
+          fields: fields(node.fields),
+        };
+      case 'tabs': {
+        if (!Array.isArray(node.items) || !node.items.length || node.items.length > 12) {
+          throw new Error('Plugin UI tab count is invalid.');
+        }
+        return {
+          type: 'tabs',
+          items: node.items.map((item) => ({
+            label: text(item.label, 'tab label', 128),
+            children: children(item.children || []),
+          })),
+        };
+      }
+      default:
+        throw new Error('Plugin UI component type is not supported.');
+    }
+  };
+  return visit(value, 0);
+}
+
+function renderPluginComponentTree(value, pluginId) {
+  const renderId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  let pluginTabGroupSequence = 0;
+  const tree = sanitizePluginComponentTree(value);
+  const renderChildren = (children, parent) =>
+    children.forEach((child) => parent.append(render(child)));
+  const actionFeedback = (node, parent, submit) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = submit ? 'ui-button ui-button--primary' : 'soft-button';
+    button.textContent = submit ? node.submit_label : node.label;
+    const feedback = document.createElement('div');
+    feedback.className = 'plugin-component-feedback';
+    feedback.setAttribute('role', 'status');
+    feedback.setAttribute('aria-live', 'polite');
+    button.onclick = async () => {
+      button.disabled = true;
+      feedback.textContent = 'Working…';
+      try {
+        const result = await pluginOperation(pluginId, node.operation, node.input);
+        appendOperationResult(feedback, result, pluginId);
+      } catch (error) {
+        feedback.textContent = errorMessage(error, 'The plugin action failed.');
+      } finally {
+        button.disabled = false;
+      }
+    };
+    parent.append(button, feedback);
+  };
+  const render = (node) => {
+    if (node.type === 'text') {
+      const element = document.createElement(node.tone === 'title' ? 'h3' : 'p');
+      element.className = `plugin-component-text plugin-component-text--${node.tone}`;
+      element.textContent = node.text;
+      return element;
+    }
+    if (node.type === 'badge') {
+      const element = document.createElement('span');
+      element.className = `plugin-component-badge plugin-component-badge--${node.tone}`;
+      element.textContent = node.text;
+      return element;
+    }
+    if (node.type === 'card' || node.type === 'stack') {
+      const element = document.createElement('section');
+      element.className =
+        node.type === 'card'
+          ? 'plugin-component-card'
+          : `plugin-component-stack plugin-component-stack--${node.direction}`;
+      if (node.title) {
+        const heading = document.createElement('h3');
+        heading.textContent = node.title;
+        element.append(heading);
+      }
+      renderChildren(node.children, element);
+      return element;
+    }
+    if (node.type === 'progress') {
+      const element = document.createElement('div');
+      element.className = 'plugin-component-progress';
+      if (node.label) {
+        const label = document.createElement('span');
+        label.textContent = node.label;
+        element.append(label);
+      }
+      const progress = document.createElement('progress');
+      progress.max = node.max;
+      progress.value = node.value;
+      progress.setAttribute('aria-label', node.label || 'Plugin progress');
+      element.append(progress);
+      return element;
+    }
+    if (node.type === 'table') {
+      const table = document.createElement('table');
+      table.className = 'plugin-component-table';
+      const head = document.createElement('thead');
+      const headerRow = document.createElement('tr');
+      node.columns.forEach((column) => {
+        const cell = document.createElement('th');
+        cell.scope = 'col';
+        cell.textContent = column;
+        headerRow.append(cell);
+      });
+      head.append(headerRow);
+      const body = document.createElement('tbody');
+      node.rows.forEach((row) => {
+        const tableRow = document.createElement('tr');
+        row.forEach((value) => {
+          const cell = document.createElement('td');
+          cell.textContent = value;
+          tableRow.append(cell);
+        });
+        body.append(tableRow);
+      });
+      table.append(head, body);
+      return table;
+    }
+    if (node.type === 'button') {
+      const container = document.createElement('div');
+      actionFeedback(node, container, false);
+      return container;
+    }
+    if (node.type === 'form') {
+      const form = document.createElement('form');
+      form.className = 'plugin-component-form';
+      if (node.title) {
+        const heading = document.createElement('h3');
+        heading.textContent = node.title;
+        form.append(heading);
+      }
+      const inputs = [];
+      node.fields.forEach((field) => {
+        const label = document.createElement('label');
+        label.textContent = field.label;
+        const input =
+          field.type === 'select'
+            ? document.createElement('select')
+            : document.createElement('input');
+        input.className = 'ui-field-control';
+        if (field.type === 'select') {
+          field.options.forEach((option) => {
+            const choice = document.createElement('option');
+            choice.value = option.value;
+            choice.textContent = option.label;
+            input.append(choice);
+          });
+          input.value = field.value;
+        } else if (field.type === 'checkbox') {
+          input.type = 'checkbox';
+          input.checked = field.value;
+        } else {
+          input.type = field.type;
+          input.value = String(field.value);
+          if (field.type === 'number') input.step = 'any';
+        }
+        label.append(input);
+        form.append(label);
+        inputs.push({ field, input });
+      });
+      const submitHost = document.createElement('div');
+      const button = document.createElement('button');
+      button.type = 'submit';
+      button.className = 'ui-button ui-button--primary';
+      button.textContent = node.submit_label;
+      const feedback = document.createElement('div');
+      feedback.className = 'plugin-component-feedback';
+      feedback.setAttribute('role', 'status');
+      feedback.setAttribute('aria-live', 'polite');
+      submitHost.append(button, feedback);
+      form.onsubmit = async (event) => {
+        event.preventDefault();
+        const emptyNumber = inputs.find(
+          ({ field, input: fieldInput }) =>
+            field.type === 'number' && fieldInput.value.trim() === '',
+        );
+        if (emptyNumber) {
+          feedback.textContent = `Enter a number for ${emptyNumber.field.label}.`;
+          return;
+        }
+        const input = Object.fromEntries(
+          inputs.map(({ field, input: fieldInput }) => [
+            field.name,
+            field.type === 'checkbox'
+              ? fieldInput.checked
+              : field.type === 'number'
+                ? Number(fieldInput.value)
+                : fieldInput.value,
+          ]),
+        );
+        button.disabled = true;
+        feedback.textContent = 'Working…';
+        try {
+          const result = await pluginOperation(pluginId, node.operation, input);
+          appendOperationResult(feedback, result, pluginId);
+        } catch (error) {
+          feedback.textContent = errorMessage(error, 'The plugin action failed.');
+        } finally {
+          button.disabled = false;
+        }
+      };
+      form.append(submitHost);
+      return form;
+    }
+    const tabs = document.createElement('div');
+    tabs.className = 'plugin-component-tabs';
+    const tabButtons = document.createElement('div');
+    tabButtons.setAttribute('role', 'tablist');
+    tabButtons.setAttribute('aria-label', 'Plugin sections');
+    const panel = document.createElement('div');
+    panel.className = 'plugin-component-tab-panel';
+    const groupId = `${renderId}-${++pluginTabGroupSequence}`;
+    panel.id = `plugin-tab-panel-${groupId}`;
+    panel.setAttribute('role', 'tabpanel');
+    panel.tabIndex = 0;
+    const selectPluginTab = (index) => {
+      const item = node.items[index];
+      for (const [candidateIndex, candidate] of [...tabButtons.children].entries()) {
+        const selected = candidateIndex === index;
+        candidate.setAttribute('aria-selected', String(selected));
+        candidate.tabIndex = selected ? 0 : -1;
+      }
+      panel.setAttribute('aria-labelledby', `plugin-tab-${groupId}-${index}`);
+      panel.replaceChildren();
+      renderChildren(item.children, panel);
+    };
+    node.items.forEach((item, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'soft-button';
+      button.id = `plugin-tab-${groupId}-${index}`;
+      button.setAttribute('aria-controls', panel.id);
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-selected', String(index === 0));
+      button.tabIndex = index === 0 ? 0 : -1;
+      button.textContent = item.label;
+      button.onclick = () => {
+        selectPluginTab(index);
+      };
+      button.onkeydown = (event) => {
+        const buttons = [...tabButtons.children];
+        const destination = tabDestination(index, buttons.length, event.key);
+        if (destination === undefined) return;
+        event.preventDefault();
+        selectPluginTab(destination);
+        buttons[destination].focus();
+      };
+      tabButtons.append(button);
+    });
+    if (node.items.length) selectPluginTab(0);
+    tabs.append(tabButtons, panel);
+    return tabs;
+  };
+  return render(tree);
+}
+
+function appendOperationResult(target, result, pluginId) {
+  if (result && typeof result === 'object' && !Array.isArray(result) && result.component_tree) {
+    try {
+      target.replaceChildren(renderPluginComponentTree(result.component_tree, pluginId));
+    } catch (error) {
+      target.textContent = errorMessage(error, 'The plugin returned an invalid UI component tree.');
+    }
+    return;
+  }
   const resultCard = document.createElement('div');
   resultCard.className = 'operation-result';
   if (Array.isArray(result)) {
@@ -5702,6 +12367,203 @@ function appendOperationResult(target, result) {
   target.replaceChildren(resultCard);
 }
 
+function pluginOperationSchemaFields(schema) {
+  if (
+    !schema ||
+    typeof schema !== 'object' ||
+    Array.isArray(schema) ||
+    schema.type !== 'object' ||
+    schema.additionalProperties !== false ||
+    !schema.properties ||
+    typeof schema.properties !== 'object' ||
+    Array.isArray(schema.properties) ||
+    Object.keys(schema.properties).length > 64 ||
+    (schema.required !== undefined &&
+      (!Array.isArray(schema.required) || schema.required.some((name) => typeof name !== 'string')))
+  ) {
+    throw new Error('This plugin declares an unsupported input schema.');
+  }
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  if ([...required].some((name) => !Object.hasOwn(schema.properties, name))) {
+    throw new Error('This plugin declares a required field that does not exist.');
+  }
+  return Object.entries(schema.properties).map(([name, property]) => {
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(name) || !property || typeof property !== 'object') {
+      throw new Error('This plugin declares an invalid input field.');
+    }
+    let type = property.type;
+    let itemType = null;
+    if (type === 'array') {
+      itemType = property.items?.type;
+      if (!['string', 'boolean', 'integer', 'number'].includes(itemType)) {
+        throw new Error('This plugin declares an unsupported array field.');
+      }
+    } else if (!['string', 'boolean', 'integer', 'number'].includes(type)) {
+      throw new Error('This plugin declares an unsupported input field type.');
+    }
+    return {
+      name,
+      type,
+      itemType,
+      required: required.has(name),
+      description: typeof property.description === 'string' ? property.description : '',
+    };
+  });
+}
+
+function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form, submit) {
+  let schemaFields;
+  try {
+    schemaFields = pluginOperationSchemaFields(operation.input_schema);
+  } catch (error) {
+    editor.append(
+      ui.alert(errorMessage(error, 'The plugin input schema is invalid.'), { variant: 'danger' }),
+    );
+    return;
+  }
+
+  const examples = simpleOperationExample(operation.input_example ?? {})
+    ? (operation.input_example ?? {})
+    : {};
+  const fields = [];
+  for (const field of schemaFields) {
+    const example = examples[field.name];
+    const validExample =
+      field.type === 'string'
+        ? typeof example === 'string'
+        : field.type === 'boolean'
+          ? typeof example === 'boolean'
+          : field.type === 'integer'
+            ? Number.isSafeInteger(example)
+            : field.type === 'number'
+              ? typeof example === 'number' && Number.isFinite(example)
+              : Array.isArray(example) &&
+                example.every((item) =>
+                  field.itemType === 'string'
+                    ? typeof item === 'string'
+                    : field.itemType === 'boolean'
+                      ? typeof item === 'boolean'
+                      : field.itemType === 'integer'
+                        ? Number.isSafeInteger(item)
+                        : typeof item === 'number' && Number.isFinite(item),
+                );
+    const initial = Object.hasOwn(examples, field.name) && validExample ? example : undefined;
+    let input;
+    if (field.type === 'boolean' && field.required) {
+      input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = typeof initial === 'boolean' ? initial : false;
+    } else if (field.type === 'boolean') {
+      input = document.createElement('select');
+      for (const [value, label] of [
+        ['', 'Not set'],
+        ['true', 'Enabled'],
+        ['false', 'Disabled'],
+      ]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        input.append(option);
+      }
+      input.value = typeof initial === 'boolean' ? String(initial) : '';
+    } else if (field.type === 'array') {
+      input = document.createElement('textarea');
+      input.rows = 3;
+      input.value = initial === undefined ? '' : JSON.stringify(initial, null, 2);
+      input.placeholder = '["value"]';
+    } else {
+      input = document.createElement('input');
+      input.type =
+        field.type === 'string' && /(password|secret|token|api_?key)$/i.test(field.name)
+          ? 'password'
+          : field.type === 'string'
+            ? 'text'
+            : 'number';
+      input.step = field.type === 'integer' ? '1' : 'any';
+      input.value = initial === undefined ? '' : String(initial);
+    }
+    input.name = field.name;
+    input.className = 'ui-field-control';
+    input.required = field.required && field.type !== 'boolean';
+    const label = document.createElement('label');
+    label.className = 'ui-field';
+    label.append(document.createTextNode(humanizeField(field.name)));
+    label.append(input);
+    if (field.description) {
+      const hint = document.createElement('span');
+      hint.className = 'hint';
+      hint.textContent = field.description;
+      label.append(hint);
+    }
+    form.append(label);
+    fields.push({ ...field, input });
+  }
+
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const input = {};
+    try {
+      for (const field of fields) {
+        const raw = field.input.value;
+        if (field.type === 'boolean') {
+          if (field.required) input[field.name] = field.input.checked;
+          else if (raw !== '') input[field.name] = raw === 'true';
+          continue;
+        }
+        if (field.type === 'array') {
+          if (!raw.trim() && !field.required) continue;
+          const value = JSON.parse(raw);
+          if (!Array.isArray(value))
+            throw new Error(`${humanizeField(field.name)} must be a JSON array.`);
+          const matchesItemType = (item) =>
+            field.itemType === 'string'
+              ? typeof item === 'string'
+              : field.itemType === 'boolean'
+                ? typeof item === 'boolean'
+                : field.itemType === 'integer'
+                  ? Number.isSafeInteger(item)
+                  : typeof item === 'number' && Number.isFinite(item);
+          if (!value.every(matchesItemType)) {
+            throw new Error(
+              `${humanizeField(field.name)} contains an invalid ${field.itemType} value.`,
+            );
+          }
+          input[field.name] = value;
+          continue;
+        }
+        if ((field.type === 'integer' || field.type === 'number') && raw.trim() === '') {
+          if (field.required) throw new Error(`Enter a number for ${humanizeField(field.name)}.`);
+          continue;
+        }
+        if (field.type === 'string' && raw === '' && !field.required) continue;
+        if (field.type === 'string') input[field.name] = raw;
+        else {
+          const value = Number(raw);
+          if (
+            !Number.isFinite(value) ||
+            (field.type === 'integer' && !Number.isSafeInteger(value))
+          ) {
+            throw new Error(`${humanizeField(field.name)} must be a valid ${field.type}.`);
+          }
+          input[field.name] = value;
+        }
+      }
+      const result = await pluginOperation(pluginId, operation.id, input);
+      appendOperationResult(feedback, result, pluginId);
+      toast('Changes saved');
+    } catch (error) {
+      feedback.replaceChildren(
+        ui.alert(errorMessage(error, 'The action could not be completed.'), {
+          variant: 'danger',
+          icon: 'warning',
+        }),
+      );
+    }
+  };
+  form.append(submit, feedback);
+  editor.append(form);
+}
+
 function renderCleanOperationEditor(pluginId, title, operation, target) {
   target.replaceChildren();
   const back = ui.button('Back', {
@@ -5715,6 +12577,18 @@ function renderCleanOperationEditor(pluginId, title, operation, target) {
   const description = document.createElement('p');
   description.className = 'workspace-intro';
   description.textContent = operation.description;
+  if (operation.input_schema) {
+    const schemaForm = document.createElement('form');
+    schemaForm.className = 'manager-form';
+    const feedback = document.createElement('div');
+    feedback.setAttribute('aria-live', 'polite');
+    const submit = ui.button('Run action', { variant: 'primary' });
+    submit.type = 'submit';
+    editor.append(heading, description);
+    renderSchemaOperationEditor(pluginId, operation, editor, feedback, schemaForm, submit);
+    target.append(back, editor);
+    return;
+  }
   const example = operation.input_example ?? {};
   if (!simpleOperationExample(example)) {
     const notice = ui.alert(
@@ -5762,7 +12636,7 @@ function renderCleanOperationEditor(pluginId, title, operation, target) {
         ]),
       );
       const result = await pluginOperation(pluginId, operation.id, input);
-      appendOperationResult(feedback, result);
+      appendOperationResult(feedback, result, pluginId);
       toast('Changes saved');
     } catch (error) {
       feedback.replaceChildren(
@@ -5777,6 +12651,281 @@ function renderCleanOperationEditor(pluginId, title, operation, target) {
   };
   editor.append(heading, description, form);
   target.append(back, editor);
+}
+
+const luksRecoveryFlows = [
+  {
+    id: 'enroll_recovery_key',
+    title: 'Add a recovery key',
+    confirmation: (device) => `ENROLL LUKS RECOVERY KEY ${device}`,
+    fields: [
+      ['current_secret_key', 'Current key reference'],
+      ['recovery_secret_key', 'Recovery key reference'],
+    ],
+    description:
+      'Add a separately stored recovery credential while keeping the current key active.',
+  },
+  {
+    id: 'rotate_recovery_key',
+    title: 'Replace a recovery key',
+    confirmation: (device) => `ROTATE LUKS RECOVERY KEY ${device}`,
+    fields: [
+      ['current_secret_key', 'Current key reference'],
+      ['old_recovery_secret_key', 'Existing recovery key reference'],
+      ['new_recovery_secret_key', 'Replacement recovery key reference'],
+    ],
+    description: 'Verify a replacement recovery credential before removing the previous one.',
+  },
+  {
+    id: 'remove_recovery_key',
+    title: 'Remove a recovery key',
+    confirmation: (device) => `REMOVE LUKS RECOVERY KEY ${device}`,
+    fields: [
+      ['current_secret_key', 'Current key reference'],
+      ['recovery_secret_key', 'Recovery key reference to remove'],
+    ],
+    description:
+      'Remove the selected recovery credential after confirming the current key still works.',
+  },
+];
+
+function validLuksSecretReference(value) {
+  return /^[A-Za-z0-9._-]{1,128}$/.test(value);
+}
+
+async function renderLuksRecoveryManager(operations, target) {
+  const declared = new Map(operations.map((operation) => [operation.id, operation]));
+  const flows = luksRecoveryFlows.filter((flow) => {
+    const example = declared.get(flow.id)?.input_example;
+    return (
+      example &&
+      ['device', 'device_identity', 'confirmation', ...flow.fields.map(([name]) => name)].every(
+        (name) => Object.hasOwn(example, name),
+      )
+    );
+  });
+  if (!flows.length) return;
+
+  const section = ui.card([], { className: 'luks-recovery-manager' });
+  const heading = document.createElement('h3');
+  heading.textContent = 'Recovery keys';
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  intro.textContent =
+    'Manage recovery credentials stored in SecretStore. Enter key references only; raw key material is never requested in this page.';
+  section.append(heading, intro);
+
+  const form = document.createElement('form');
+  form.className = 'manager-form luks-recovery-form';
+  const deviceField = ui.element('label', 'ui-field');
+  deviceField.append(document.createTextNode('Encrypted device'));
+  const device = document.createElement('select');
+  device.name = 'device';
+  device.required = true;
+  device.className = 'ui-field-control';
+  device.setAttribute('aria-label', 'Encrypted device');
+  deviceField.append(device);
+
+  const flowField = ui.element('label', 'ui-field');
+  flowField.append(document.createTextNode('Recovery-key action'));
+  const flowSelect = document.createElement('select');
+  flowSelect.name = 'flow';
+  flowSelect.required = true;
+  flowSelect.className = 'ui-field-control';
+  flowSelect.setAttribute('aria-label', 'Recovery-key action');
+  for (const flow of flows) {
+    const option = document.createElement('option');
+    option.value = flow.id;
+    option.textContent = flow.title;
+    flowSelect.append(option);
+  }
+  flowField.append(flowSelect);
+  const flowDescription = document.createElement('p');
+  flowDescription.className = 'hint luks-recovery-description';
+
+  const referenceFields = document.createElement('div');
+  referenceFields.className = 'luks-recovery-fields';
+  const confirmationHint = document.createElement('p');
+  confirmationHint.className = 'hint';
+  const confirmationField = ui.textField('Exact confirmation', 'confirmation', {
+    required: true,
+    placeholder: 'Select a device to see the required text',
+  });
+  const confirmationInput = confirmationField.querySelector('input');
+  confirmationInput.autocomplete = 'off';
+  confirmationInput.spellcheck = false;
+  const feedback = document.createElement('div');
+  feedback.setAttribute('aria-live', 'polite');
+  const submit = ui.button('Continue', { variant: 'primary' });
+  submit.type = 'submit';
+  form.append(
+    deviceField,
+    flowField,
+    flowDescription,
+    referenceFields,
+    confirmationHint,
+    confirmationField,
+    submit,
+    feedback,
+  );
+  section.append(form);
+
+  const renderReferenceFields = () => {
+    const flow = flows.find((candidate) => candidate.id === flowSelect.value) || flows[0];
+    flowDescription.textContent = flow.description;
+    referenceFields.replaceChildren();
+    for (const [name, label] of flow.fields) {
+      // Only reference names are accepted. The browser never asks for a credential value.
+      const field = ui.textField(label, name, {
+        required: true,
+        placeholder: 'SecretStore reference ID',
+      });
+      const input = field.querySelector('input');
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.pattern = '[A-Za-z0-9._-]{1,128}';
+      input.maxLength = 128;
+      referenceFields.append(field);
+    }
+    const expected = device.value ? flow.confirmation(device.value) : '';
+    confirmationHint.replaceChildren();
+    if (expected) {
+      confirmationHint.append(document.createTextNode('Type exactly: '));
+      const code = document.createElement('code');
+      code.textContent = expected;
+      confirmationHint.append(code);
+      confirmationInput.placeholder = expected;
+    } else {
+      confirmationInput.placeholder = 'Select a device to see the required text';
+    }
+    confirmationInput.value = '';
+  };
+  flowSelect.onchange = renderReferenceFields;
+  device.onchange = renderReferenceFields;
+  renderReferenceFields();
+
+  submit.disabled = true;
+  const loading = ui.alert('Loading live storage devices…', { variant: 'info' });
+  section.append(loading);
+  try {
+    const devices = await pluginOperation('storage.core', 'list', {});
+    device.replaceChildren();
+    const prompt = document.createElement('option');
+    prompt.value = '';
+    prompt.textContent = 'Choose an attached device';
+    prompt.disabled = true;
+    prompt.selected = true;
+    device.append(prompt);
+    for (const item of devices) {
+      if (!item || typeof item.id !== 'string' || typeof item.identity !== 'string') continue;
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.dataset.identity = item.identity;
+      option.textContent = `${item.id} · ${displayBytes(item.size_bytes || 0)}`;
+      device.append(option);
+    }
+    loading.remove();
+    if (!device.options.length || device.options.length === 1) {
+      device.disabled = true;
+      section.append(
+        ui.emptyState(
+          'No eligible device inventory',
+          'No attached block devices with a live identity were reported by Storage.',
+          { icon: 'folder' },
+        ),
+      );
+    } else {
+      device.disabled = false;
+      submit.disabled = false;
+    }
+  } catch (error) {
+    loading.replaceWith(
+      ui.alert(errorMessage(error, 'Live storage inventory is unavailable.'), {
+        variant: 'danger',
+        icon: 'warning',
+      }),
+    );
+  }
+
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    feedback.replaceChildren();
+    const selected = device.selectedOptions[0];
+    const flow = flows.find((candidate) => candidate.id === flowSelect.value);
+    if (!selected?.value || !selected.dataset.identity || !flow || !declared.has(flow.id)) {
+      feedback.append(
+        ui.alert('Choose a device and an available recovery-key action.', { variant: 'danger' }),
+      );
+      return;
+    }
+    const references = Object.fromEntries(
+      [...referenceFields.querySelectorAll('input')].map((input) => [
+        input.name,
+        input.value.trim(),
+      ]),
+    );
+    if (flow.fields.some(([name]) => !validLuksSecretReference(references[name]))) {
+      feedback.append(
+        ui.alert('Enter a valid SecretStore reference ID for every key.', { variant: 'danger' }),
+      );
+      return;
+    }
+    if (new Set(Object.values(references)).size !== flow.fields.length) {
+      feedback.append(
+        ui.alert('Use a different SecretStore reference for each key.', { variant: 'danger' }),
+      );
+      return;
+    }
+    const confirmation = flow.confirmation(selected.value);
+    if (confirmationInput.value !== confirmation) {
+      feedback.append(
+        ui.alert('The confirmation text does not match the selected device and action.', {
+          variant: 'danger',
+        }),
+      );
+      confirmationInput.focus();
+      return;
+    }
+    if (
+      !window.confirm(
+        `${flow.title} for ${selected.value}? HomeKhelper will resolve the selected SecretStore references and update LUKS keyslots.`,
+      )
+    ) {
+      return;
+    }
+    submit.disabled = true;
+    try {
+      const result = await pluginOperation('storage.luks', flow.id, {
+        device: `/dev/${selected.value}`,
+        device_identity: selected.dataset.identity,
+        ...references,
+        confirmation,
+      });
+      feedback.append(
+        ui.alert(
+          `${flow.title} completed for ${selected.value}. The SecretStore entries were kept.`,
+          { variant: 'success', icon: 'check' },
+        ),
+      );
+      toast(`${flow.title} completed`);
+      form.reset();
+      device.value = '';
+      flowSelect.value = flows[0].id;
+      renderReferenceFields();
+      // Do not render provider JSON or any secret value into the page.
+      void result;
+    } catch (error) {
+      feedback.append(
+        ui.alert(errorMessage(error, 'The recovery-key action could not be completed.'), {
+          variant: 'danger',
+          icon: 'warning',
+        }),
+      );
+    } finally {
+      submit.disabled = false;
+    }
+  };
+  target.append(section);
 }
 
 async function renderVpnProviderSummary(target) {
@@ -5894,9 +13043,13 @@ async function renderPluginWorkspace(pluginId, pageTitle, target) {
   } else {
     await renderPluginInventory(pluginId, operations, host);
   }
-  const commands = operations.filter(
-    (operation) => String(operation.kind).toLowerCase() === 'command',
-  );
+  if (pluginId === 'storage.luks') {
+    await renderLuksRecoveryManager(operations, host);
+  }
+  const recoveryFlowIds = new Set(luksRecoveryFlows.map((flow) => flow.id));
+  const commands = operations
+    .filter((operation) => String(operation.kind).toLowerCase() === 'command')
+    .filter((operation) => pluginId !== 'storage.luks' || !recoveryFlowIds.has(operation.id));
   if (commands.length) {
     const heading = document.createElement('h3');
     heading.className = 'workspace-section-heading';

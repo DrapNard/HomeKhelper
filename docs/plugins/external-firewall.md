@@ -1,0 +1,39 @@
+# Managed Linux external firewall rules
+
+The Linux external firewall provider is disabled by default. Enable it explicitly with
+`HOMEKHELPER_EXTERNAL_FIREWALL=iptables` in the daemon's service environment. The daemon also
+needs its configured privileged-helper socket. The exposed operation accepts only the reviewed
+HomeKhelper external HTTPS bindings: private destination addresses, TCP 443, and portable
+exposure identifiers. It does not accept arbitrary ports, chains, commands, or rule fragments.
+
+The root helper owns only INPUT rules carrying the fixed
+`homekhelper-managed-exposure:` comment marker. It reads the active IPv4 and IPv6 filter tables,
+rejects any marked rule with an unexpected shape, and reconciles the complete validated set.
+Rules without that marker are left untouched. Apply failure restores the previous managed set;
+rollback supplies an empty set and removes only those owned rules.
+
+After a successful apply, the helper atomically stores the typed desired set at
+`/var/lib/homekhelper-privileged/external-firewall.json` with root ownership and mode `0600`.
+The containing `/var/lib/homekhelper-privileged` directory is root-owned mode `0700`, separate
+from the daemon-writable `/var/lib/homekhelper` state directory. Startup checks both the parent
+and the opened file (without following symlinks) before replay.
+The privileged helper service replays the saved set at startup after the distro firewall restore
+services and before the daemon starts. This makes the managed set survive reboot without writing
+to administrator firewall configuration. To retire the saved set, use **Remove managed firewall
+rules** while the provider is enabled; that persists an empty set as well as removing current
+rules. Unsetting the environment option alone does not erase already applied rules or saved state.
+
+This provider uses iptables and ip6tables frontends. It does not manage nftables tables directly,
+persist arbitrary firewall policy, configure router NAT, or publish DNS. Those actions remain
+separate explicit providers. The rules are narrowly scoped to the listed proxy address and TCP
+443; they do not establish public router reachability by themselves.
+
+During upgrade, the helper imports the former state path only when it is a single-link regular
+root-owned mode-`0600` file and its complete typed contents pass the firewall policy checks. It
+copies the bytes atomically to the protected directory, retains a root-only migration backup, and
+leaves the original untouched. A durable root-only receipt prevents future re-import if the new
+state is later removed. Invalid or conflicting legacy files fail closed with recovery guidance.
+
+Unit tests exercise ownership parsing, failed reconciliation rollback, typed state persistence,
+startup replay, strict path checks and one-time migration with temporary files and fake apply
+closures. They never invoke iptables on the test host.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the Docker managed-volume coverage on an explicitly selected disposable Btrfs VM disk.
+# Run Docker and Podman managed-volume coverage on an explicitly selected disposable Btrfs VM disk.
 # The script will never format a host device, a mounted device, or the VM root device.
 set -euo pipefail
 
@@ -14,6 +14,8 @@ readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly btrfs_device="$HOMEKHELPER_BTRFS_VM_DEVICE"
+readonly registered_root_mount='/mnt/homekhelper-storage-root-e2e'
+readonly registered_root_subvolume='homekhelper-storage-root-e2e'
 
 [[ $HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E == 1 ]] || {
     printf '%s\n' 'HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E must equal 1' >&2
@@ -29,13 +31,68 @@ ssh_vm() {
         -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" "$@"
 }
 
+ensure_integration_admin() {
+    local remote_script
+    remote_script=$(cat <<'REMOTE'
+set -euo pipefail
+IFS= read -r -d '' password
+payload=$(printf '%s' "$password" | python3 -c \
+  'import json,sys; print(json.dumps({"username":"integration-admin","display_name":"Disposable Btrfs E2E Administrator","password":sys.stdin.read()}))')
+login_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --header 'content-type: application/json' --data "$payload" \
+  http://127.0.0.1:9080/api/v1/auth/login)
+if [ "$login_status" = 200 ]; then
+  exit 0
+fi
+if [ "$login_status" != 401 ]; then
+  printf 'Existing integration-admin login returned unexpected HTTP %s\n' "$login_status" >&2
+  exit 1
+fi
+bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --header 'content-type: application/json' --data "$payload" \
+  http://127.0.0.1:9080/api/v1/auth/bootstrap)
+if [ "$bootstrap_status" != 201 ] && [ "$bootstrap_status" != 409 ]; then
+  printf 'Integration-admin bootstrap returned unexpected HTTP %s\n' "$bootstrap_status" >&2
+  exit 1
+fi
+login_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --header 'content-type: application/json' --data "$payload" \
+  http://127.0.0.1:9080/api/v1/auth/login)
+if [ "$login_status" != 200 ]; then
+  printf 'Integration-admin login after bootstrap HTTP %s returned HTTP %s\n' \
+    "$bootstrap_status" "$login_status" >&2
+  exit 1
+fi
+printf 'Integration administrator is ready (bootstrap HTTP %s, login HTTP 200).\n' \
+  "$bootstrap_status"
+REMOTE
+)
+    ssh_vm "umask 077; cat > /run/homekhelper-storage-e2e-auth.sh" <<<"$remote_script"
+    if ! printf '%s\0' "$HOMEKHELPER_VM_ADMIN_PASSWORD" \
+        | ssh_vm 'bash /run/homekhelper-storage-e2e-auth.sh'; then
+        ssh_vm 'rm -f -- /run/homekhelper-storage-e2e-auth.sh' || true
+        return 1
+    fi
+    ssh_vm 'rm -f -- /run/homekhelper-storage-e2e-auth.sh'
+}
+
 cleanup() {
     # The mount hides a directory created by the installer; do not remove that directory or
     # touch another mount if setup never completed.
-    ssh_vm "bash -s -- '$btrfs_device'" <<'REMOTE' || true
+    ssh_vm "bash -s -- '$btrfs_device' '$registered_root_mount' '$registered_root_subvolume'" <<'REMOTE' || true
 set -euo pipefail
+trap 'status=$?; printf "Container Btrfs VM E2E failed at line %s (status %s)\\n" "$LINENO" "$status" >&2; exit "$status"' ERR
 device=$1
-root=/var/lib/homekhelper/privileged-containers
+registered_mount=$2
+registered_subvolume=$3
+root=/var/lib/homekhelper-privileged/containers
+if findmnt --mountpoint "$registered_mount" --noheadings >/dev/null 2>&1; then
+  umount "$registered_mount"
+fi
+if btrfs subvolume show "$root/$registered_subvolume" >/dev/null 2>&1; then
+  btrfs subvolume delete "$root/$registered_subvolume"
+fi
+rmdir "$registered_mount" 2>/dev/null || true
 if findmnt --mountpoint "$root" --noheadings --output SOURCE 2>/dev/null | grep --fixed-strings --quiet "$device"; then
   umount "$root"
 fi
@@ -43,27 +100,51 @@ REMOTE
 }
 trap cleanup EXIT
 
-ssh_vm "bash -s -- '$btrfs_device'" <<'REMOTE'
+ensure_integration_admin
+
+ssh_vm "bash -s -- '$btrfs_device' '$registered_root_mount' '$registered_root_subvolume'" <<'REMOTE'
 set -euo pipefail
 device=$1
-root=/var/lib/homekhelper/privileged-containers
+registered_mount=$2
+registered_subvolume=$3
+root=/var/lib/homekhelper-privileged/containers
 
 [[ $device =~ ^/dev/[A-Za-z0-9._-]+$ ]]
 test -b "$device"
+test "$(lsblk --nodeps --noheadings --output TYPE "$device" | tr -d '[:space:]')" = disk
+# Formatting is permitted only for a whole, empty guest disk. Reject partitions and mounted
+# descendants so an accidentally selected VM OS disk is never formatted.
+test "$(lsblk --noheadings --raw --output NAME "$device" | wc -l | tr -d '[:space:]')" = 1
+test -z "$(lsblk --noheadings --raw --output MOUNTPOINTS "$device" | tr -d '[:space:]')"
 test "$(findmnt --noheadings --output SOURCE /)" != "$device"
 ! findmnt --source "$device" --noheadings --output TARGET | grep --quiet .
+! findmnt --mountpoint "$root" --noheadings >/dev/null 2>&1
+! findmnt --mountpoint "$registered_mount" --noheadings >/dev/null 2>&1
+test ! -e "$registered_mount"
+test ! -e "$root/$registered_subvolume"
 install --directory --owner root --group root --mode 0700 "$root"
 test -z "$(find "$root" -mindepth 1 -maxdepth 1 -print -quit)"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --quiet
 apt-get install --yes --quiet btrfs-progs
-mkfs.btrfs --force --quiet "$device"
+device_filesystem=$(blkid --match-tag TYPE --output value "$device" 2>/dev/null || true)
+if [ -z "$device_filesystem" ]; then
+  mkfs.btrfs --force --quiet "$device"
+elif [ "$device_filesystem" != btrfs ]; then
+  printf 'Refusing to format guest device with existing filesystem type: %s\\n' "$device_filesystem" >&2
+  exit 1
+fi
 mount -t btrfs -o nosuid,nodev "$device" "$root"
 test "$(findmnt --mountpoint "$root" --noheadings --output FSTYPE)" = btrfs
 chown root:root "$root"
 chmod 0700 "$root"
+btrfs subvolume create "$root/$registered_subvolume" >/dev/null
+install --directory --owner root --group root --mode 0755 "$registered_mount"
+mount -t btrfs -o "nosuid,nodev,subvol=$registered_subvolume" "$device" "$registered_mount"
+test "$(findmnt --mountpoint "$registered_mount" --noheadings --output FSTYPE)" = btrfs
 REMOTE
 
 tools/docker_vm_e2e.sh
+tools/podman_vm_e2e.sh
 printf '%s\n' 'Container Btrfs lifecycle VM integration test passed.'

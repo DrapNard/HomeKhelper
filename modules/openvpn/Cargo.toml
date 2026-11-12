@@ -16,4 +16,5 @@ homekhelper-state = { path = "../../crates/homekhelper-state" }
 homekhelper-events = { path = "../../crates/homekhelper-events" }
 homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
 homekhelper-privileged = { path = "../../crates/homekhelper-privileged" }
+homekhelper-module-vpn-dns = { path = "../vpn-dns" }
 ipnet = "2"

@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+// Render the real plugin component-tree functions in Chromium's DOM, without an API or VM.
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const between = (startNeedle, endNeedle) => {
+  const start = source.indexOf(startNeedle);
+  const end = source.indexOf(endNeedle, start);
+  assert.ok(start >= 0 && end > start, `app.js contains ${startNeedle}`);
+  return source.slice(start, end);
+};
+const chromium = process.env.HOMEKHELPER_CHROMIUM ||
+  ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'].find(existsSync);
+if (!chromium) {
+  console.log('Plugin component-tree Chromium test skipped: Chromium is not installed.');
+  process.exit(0);
+}
+const temporaryDirectory = mkdtempSync(join(tmpdir(), 'homekhelper-plugin-tree-chromium-'));
+
+try {
+  const script = [
+    between('function simpleOperationExample(', 'function sanitizePluginComponentTree('),
+    between('function sanitizePluginComponentTree(', 'function renderPluginComponentTree('),
+    between('function renderPluginComponentTree(', 'function appendOperationResult('),
+    between('function appendOperationResult(', 'function pluginOperationSchemaFields('),
+    between('function pluginOperationSchemaFields(', 'function renderCleanOperationEditor('),
+    `const ui = {
+       alert: (message) => { const node = document.createElement('p'); node.textContent = message; return node; },
+       button: (label) => { const node = document.createElement('button'); node.textContent = label; return node; },
+     };
+     function toast() {}`,
+    `function errorMessage(error, fallback) { return error?.message || fallback; }`,
+    `window.calls = [];
+     window.pluginOperation = async (...args) => {
+       window.calls.push(args);
+       return { component_tree: { type: 'badge', text: 'Action complete', tone: 'success' } };
+     };
+     const target = document.querySelector('#result');
+     appendOperationResult(target, ${JSON.stringify({
+       component_tree: {
+         type: 'card',
+         title: 'Live plugin result',
+         children: [
+           { type: 'text', text: '<img src=x onerror=alert(1)>' },
+           { type: 'table', columns: ['State'], rows: [['Ready']] },
+           {
+             type: 'button',
+             label: 'Refresh',
+             operation: 'refresh_status',
+             input: { scope: 'summary' },
+           },
+         ],
+       },
+     })}, 'fixture.health');
+     window.runFixture = async () => {
+       const button = target.querySelector('button');
+       await button.onclick();
+       const card = target.querySelector('section.plugin-component-card');
+       const unsafeText = card.querySelector('p');
+       const table = card.querySelector('table');
+       const feedback = target.querySelector('.plugin-component-feedback');
+       const checks = {
+         title: card.querySelector('h3')?.textContent === 'Live plugin result',
+         unsafeMarkupRemainsText: unsafeText?.textContent === '<img src=x onerror=alert(1)>',
+         noInjectedImage: card.querySelector('img') === null,
+         tableRendered: table?.tBodies[0]?.rows[0]?.cells[0]?.textContent === 'Ready',
+         authorizedOperationCalled: JSON.stringify(window.calls[0]) === JSON.stringify(['fixture.health', 'refresh_status', { scope: 'summary' }]),
+         actionResultRendered: feedback?.querySelector('.plugin-component-badge')?.textContent === 'Action complete',
+       };
+       const schemaOperation = {
+         id: 'run_typed',
+         input_example: { path: 'documents', limit: 4, tags: ['daily'] },
+         input_schema: {
+           type: 'object',
+           additionalProperties: false,
+           required: ['path', 'limit', 'enabled', 'tags'],
+           properties: {
+             path: { type: 'string', description: 'Managed relative path.' },
+             limit: { type: 'integer' },
+             enabled: { type: 'boolean' },
+             tags: { type: 'array', items: { type: 'string' } },
+             optional: { type: 'boolean' },
+           },
+         },
+       };
+       const schemaEditor = document.createElement('section');
+       const schemaForm = document.createElement('form');
+       const schemaFeedback = document.createElement('div');
+       const schemaSubmit = document.createElement('button');
+       schemaSubmit.type = 'submit';
+       renderSchemaOperationEditor('fixture.schema', schemaOperation, schemaEditor, schemaFeedback, schemaForm, schemaSubmit);
+       schemaEditor.querySelector('[name="path"]').value = 'photos';
+       schemaEditor.querySelector('[name="limit"]').value = '7';
+       schemaEditor.querySelector('[name="enabled"]').checked = true;
+       schemaEditor.querySelector('[name="tags"]').value = '["family", "shared"]';
+       await schemaForm.onsubmit({ preventDefault() {} });
+       const typedInput = window.calls[1]?.[2];
+       checks.schemaInputsAreTyped =
+         typedInput?.path === 'photos' &&
+         typedInput?.limit === 7 &&
+         typedInput?.enabled === true &&
+         JSON.stringify(typedInput?.tags) === JSON.stringify(['family', 'shared']) &&
+         !Object.hasOwn(typedInput || {}, 'optional');
+       checks.schemaDescriptionRendered = [...schemaEditor.querySelectorAll('.hint')].some((node) => node.textContent === 'Managed relative path.');
+       checks.schemaResultRendered = schemaFeedback.querySelector('.plugin-component-badge')?.textContent === 'Action complete';
+       document.body.dataset.result = Object.values(checks).every(Boolean) ? 'passed' : JSON.stringify(checks);
+       document.body.dataset.checks = JSON.stringify(checks);
+     };
+     window.runFixture();`,
+  ].join('\n');
+  const htmlPath = join(temporaryDirectory, 'component-tree.html');
+  writeFileSync(
+    htmlPath,
+    `<!doctype html><html><head><meta charset="utf-8"><title>Plugin component test</title></head><body><main id="result"></main><script>${script}</script></body></html>`,
+  );
+
+  const result = spawnSync(
+    chromium,
+    [
+      '--headless',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--virtual-time-budget=1000',
+      '--dump-dom',
+      pathToFileURL(htmlPath).href,
+    ],
+    { encoding: 'utf8', timeout: 20_000 },
+  );
+  assert.equal(result.status, 0, result.stderr.slice(-4000));
+  assert.match(result.stdout, /data-result="passed"/, result.stdout.slice(-5000));
+  console.log(
+    'Chromium rendered the plugin component tree and schema-generated typed operation form.',
+  );
+} finally {
+  rmSync(temporaryDirectory, { recursive: true, force: true });
+}

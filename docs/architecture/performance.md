@@ -111,7 +111,10 @@ Simple plugin UI should be rendered from HomeKhelper's declarative UI model and 
 
 ## CI budget
 
-`tools/perf_budget.py` starts a release daemon, waits for the health API, and on Linux reads its resident memory directly from `/proc`.
+`tools/perf_budget.py` starts a release daemon three times in sequence and waits for the health API.
+It enforces the median startup time to avoid a single scheduler interruption dominating the result;
+the maximum sample remains visible in the output. On Linux it reads resident memory directly from
+`/proc` and reports the median across those runs.
 
 Run locally after building a release daemon:
 

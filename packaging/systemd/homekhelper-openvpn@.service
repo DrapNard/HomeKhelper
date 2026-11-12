@@ -14,6 +14,7 @@ UMask=0077
 ExecStart=/usr/sbin/openvpn --config /run/homekhelper/openvpn/%i/server.conf
 Restart=on-failure
 RestartSec=2s
+TimeoutStopSec=10s
 
 # OpenVPN needs TUN and route setup; the helper remains the authority that creates the immutable
 # runtime configuration.  This template has no EnvironmentFile, shell, arbitrary argv, or

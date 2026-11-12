@@ -1,0 +1,42 @@
+[Unit]
+Description=HomeKhelper isolated WebAssembly component worker
+Requires=homekhelper-wasm-component-worker.socket
+After=homekhelper-wasm-component-worker.socket
+
+[Service]
+Type=simple
+User=homekhelper-wasm
+Group=homekhelper-wasm
+UMask=0077
+ExecStart=/usr/bin/homekhelper-wasm-component-worker --socket-worker
+Restart=no
+TimeoutStopSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RemoveIPC=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+LockPersonality=yes
+# This isolated worker alone needs JIT executable mappings. homekhelperd keeps W^X enforcement.
+MemoryDenyWriteExecute=no
+MemoryMax=512M
+TasksMax=4
+
+[Install]
+WantedBy=multi-user.target

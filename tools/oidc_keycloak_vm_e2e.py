@@ -13,7 +13,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
-from ui_browser_vm_e2e import DevTools, evaluate, page_websocket_url
+from ui_browser_vm_e2e import DevTools, connect_browser, evaluate, start_chromium
 
 
 BASE_URL = os.environ.get("HOMEKHELPER_OIDC_BASE_URL", "http://127.0.0.1:9081")
@@ -28,7 +28,11 @@ def wait_for_location(devtools: DevTools, prefix: str, timeout: float) -> str:
     deadline = time.monotonic() + timeout
     location = "unknown"
     while time.monotonic() < deadline:
-        location = evaluate(devtools, "document.location.href")
+        try:
+            location = evaluate(devtools, "document.location.href")
+        except RuntimeError:
+            time.sleep(0.1)
+            continue
         if location.startswith(prefix):
             return location
         time.sleep(0.2)
@@ -45,7 +49,11 @@ def wait_for_home(devtools: DevTools, base_url: str, timeout: float) -> str:
     deadline = time.monotonic() + timeout
     location = "unknown"
     while time.monotonic() < deadline:
-        location = evaluate(devtools, "document.location.href")
+        try:
+            location = evaluate(devtools, "document.location.href")
+        except RuntimeError:
+            time.sleep(0.1)
+            continue
         current = urlsplit(location)
         if (
             current.scheme == expected.scheme
@@ -92,32 +100,22 @@ def run_attempt() -> None:
     reservation.bind(("127.0.0.1", 0))
     debug_port = reservation.getsockname()[1]
     reservation.close()
-    process = subprocess.Popen(
-        [
-            CHROMIUM,
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            f"--user-data-dir={profile}",
-            "--remote-debugging-address=127.0.0.1",
-            f"--remote-debugging-port={debug_port}",
-            BASE_URL,
-        ],
-        env={**os.environ, "HOME": str(profile)},
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    process, stderr_path = start_chromium(
+        profile,
+        debug_port,
+        BASE_URL,
+        chromium=CHROMIUM,
+        environment={**os.environ, "HOME": str(profile)},
     )
     devtools: DevTools | None = None
     try:
-        for _ in range(50):
-            try:
-                devtools = DevTools(page_websocket_url(debug_port))
-                break
-            except OSError:
-                time.sleep(0.1)
-        if devtools is None:
-            raise RuntimeError("Chromium DevTools endpoint did not start")
+        devtools = connect_browser(
+            process,
+            debug_port,
+            BASE_URL,
+            stderr_path,
+            "Keycloak Chromium DevTools endpoint did not start",
+        )
         devtools.command("Page.enable")
         devtools.command(
             "Page.navigate", url=f"{BASE_URL}/api/v1/auth/oidc/keycloak/start"

@@ -1,0 +1,445 @@
+//! Optional Linux mount provider. It accepts stable filesystem UUIDs and opaque volume ids;
+//! source paths, mountpoints and options are exclusively derived by the privileged helper.
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use homekhelper_plugin_api::{
+    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+};
+use homekhelper_privileged::{
+    ManagedStorageMount, PrivilegedRequest, PrivilegedResponse, StorageMountCommand,
+    StorageMountRecoveryCommand, StorageUnmountCommand,
+};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const HELPER_TIMEOUT: Duration = Duration::from_secs(65);
+
+#[async_trait]
+pub trait StorageMountManager: Send + Sync {
+    async fn mount(&self, command: StorageMountCommand) -> Result<PathBuf>;
+    async fn unmount(&self, command: StorageUnmountCommand) -> Result<bool>;
+    async fn recover(&self, command: StorageMountRecoveryCommand) -> Result<(PathBuf, bool)>;
+    async fn list(&self) -> Result<Vec<ManagedStorageMount>>;
+}
+
+pub struct UnixSocketStorageMountManager {
+    socket: PathBuf,
+}
+
+impl UnixSocketStorageMountManager {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    async fn request(&self, request: PrivilegedRequest) -> Result<PrivilegedResponse> {
+        let bytes = serde_json::to_vec(&request)?;
+        if bytes.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("storage mount request exceeds the helper limit")
+        }
+        tokio::time::timeout(HELPER_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .context("connect to privileged storage mount helper")?;
+            stream.write_all(&bytes).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                bail!("storage mount helper response exceeds its limit")
+            }
+            let response: PrivilegedResponse = serde_json::from_slice(&response)
+                .context("decode privileged storage mount response")?;
+            if let PrivilegedResponse::Rejected { message } = &response {
+                bail!("privileged storage mount request rejected: {message}")
+            }
+            Ok(response)
+        })
+        .await
+        .context("storage mount helper timed out")?
+    }
+}
+
+#[async_trait]
+impl StorageMountManager for UnixSocketStorageMountManager {
+    async fn mount(&self, command: StorageMountCommand) -> Result<PathBuf> {
+        match self
+            .request(PrivilegedRequest::MountStorage { command })
+            .await?
+        {
+            PrivilegedResponse::StorageMounted { mount_path, .. } => Ok(mount_path),
+            _ => bail!("privileged helper returned an unexpected mount response"),
+        }
+    }
+
+    async fn unmount(&self, command: StorageUnmountCommand) -> Result<bool> {
+        match self
+            .request(PrivilegedRequest::UnmountStorage { command })
+            .await?
+        {
+            PrivilegedResponse::StorageUnmounted {
+                already_unmounted, ..
+            } => Ok(already_unmounted),
+            _ => bail!("privileged helper returned an unexpected unmount response"),
+        }
+    }
+
+    async fn recover(&self, command: StorageMountRecoveryCommand) -> Result<(PathBuf, bool)> {
+        match self
+            .request(PrivilegedRequest::RecoverStorageMount { command })
+            .await?
+        {
+            PrivilegedResponse::StorageMountRecovered {
+                mount_path,
+                already_mounted,
+                ..
+            } => Ok((mount_path, already_mounted)),
+            _ => bail!("privileged helper returned an unexpected recovery response"),
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<ManagedStorageMount>> {
+        match self.request(PrivilegedRequest::ListStorageMounts).await? {
+            PrivilegedResponse::StorageMounts { mounts } => Ok(mounts),
+            _ => bail!("privileged helper returned an unexpected storage inventory response"),
+        }
+    }
+}
+
+pub struct StorageMountPlugin {
+    manager: Arc<dyn StorageMountManager>,
+}
+
+impl StorageMountPlugin {
+    pub fn new(manager: Arc<dyn StorageMountManager>) -> Self {
+        Self { manager }
+    }
+
+    fn mount_command(input: &serde_json::Value) -> Result<StorageMountCommand> {
+        if !input.is_object()
+            || input.as_object().is_some_and(|object| {
+                object.len() != 3
+                    || !object.contains_key("id")
+                    || !object.contains_key("filesystem_uuid")
+                    || !object.contains_key("filesystem")
+            })
+        {
+            bail!("mount requires only id, filesystem_uuid, and filesystem")
+        }
+        let command: StorageMountCommand = serde_json::from_value(input.clone())?;
+        command.validate()?;
+        Ok(command)
+    }
+
+    fn unmount_command(input: &serde_json::Value) -> Result<StorageUnmountCommand> {
+        if !input.is_object()
+            || input
+                .as_object()
+                .is_some_and(|object| object.len() != 1 || !object.contains_key("id"))
+        {
+            bail!("unmount requires only id")
+        }
+        let command: StorageUnmountCommand = serde_json::from_value(input.clone())?;
+        command.validate()?;
+        Ok(command)
+    }
+
+    fn recovery_command(input: &serde_json::Value) -> Result<StorageMountRecoveryCommand> {
+        if !input.is_object()
+            || input
+                .as_object()
+                .is_some_and(|object| object.len() != 1 || !object.contains_key("id"))
+        {
+            bail!("recover requires only id")
+        }
+        let command: StorageMountRecoveryCommand = serde_json::from_value(input.clone())?;
+        command.validate()?;
+        Ok(command)
+    }
+}
+
+#[async_trait]
+impl Plugin for StorageMountPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "storage.mount".into(),
+            name: "Storage mounts".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+            tier: PluginTier::CompileTime,
+            platforms: vec!["linux".into()],
+        }
+    }
+
+    fn ui(&self) -> Vec<UiContribution> {
+        vec![UiContribution::Page {
+            route: "/storage/mounts".into(),
+            title: "Storage volumes".into(),
+            icon: "drive".into(),
+        }]
+    }
+
+    fn operations(&self) -> Vec<PluginOperation> {
+        vec![
+            PluginOperation {
+                id: "list".into(),
+                title: "List managed storage volumes".into(),
+                description: "Show registered HomeKhelper mountpoints and their verified live state.".into(),
+                kind: OperationKind::Query,
+                capability: "storage.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "mount".into(),
+                title: "Mount storage volume".into(),
+                description: "Mount an existing Btrfs, ext4, or NTFS3 filesystem by its UUID under HomeKhelper's managed mount directory. Mount options are restricted by the server.".into(),
+                kind: OperationKind::Command,
+                capability: "storage.manage".into(),
+                input_example: serde_json::json!({
+                    "id":"media-disk",
+                    "filesystem_uuid":"12345678-abcd-90ef-1234-567890abcdef",
+                    "filesystem":"btrfs"
+                }),
+            },
+            PluginOperation {
+                id: "unmount".into(),
+                title: "Unmount HomeKhelper volume".into(),
+                description: "Unmount only a volume recorded as mounted by HomeKhelper. Active workload roots and non-empty volume usage are refused.".into(),
+                kind: OperationKind::Command,
+                capability: "storage.manage".into(),
+                input_example: serde_json::json!({"id":"media-disk"}),
+            },
+            PluginOperation {
+                id: "recover".into(),
+                title: "Restore registered storage volume".into(),
+                description: "Explicitly remount a previously registered volume after restart. HomeKhelper rechecks its UUID, device identity, filesystem, fixed target, systemd metadata, and safe mount options; occupied or changed targets are refused.".into(),
+                kind: OperationKind::Command,
+                capability: "storage.manage".into(),
+                input_example: serde_json::json!({"id":"media-disk"}),
+            },
+        ]
+    }
+
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        let id = match operation {
+            "list" => {
+                if !input.is_object() || input.as_object().is_some_and(|object| !object.is_empty())
+                {
+                    bail!("list requires an empty object")
+                }
+                return Ok("storage:mounts".into());
+            }
+            "mount" => Self::mount_command(input)?.id,
+            "unmount" => Self::unmount_command(input)?.id,
+            "recover" => Self::recovery_command(input)?.id,
+            _ => bail!("unknown storage mount operation"),
+        };
+        Ok(format!("storage:volume:{id}"))
+    }
+
+    async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        match operation {
+            "list" => {
+                if !input.is_object() || input.as_object().is_some_and(|object| !object.is_empty())
+                {
+                    bail!("list requires an empty object")
+                }
+                Ok(serde_json::to_value(self.manager.list().await?)?)
+            }
+            "mount" => {
+                let command = Self::mount_command(&input)?;
+                let id = command.id.clone();
+                let filesystem = command.filesystem.systemd_type();
+                let mount_path = self.manager.mount(command).await?;
+                Ok(serde_json::json!({
+                    "id": id,
+                    "filesystem": filesystem,
+                    "mount_path": mount_path,
+                    "mounted": true
+                }))
+            }
+            "unmount" => {
+                let command = Self::unmount_command(&input)?;
+                let id = command.id.clone();
+                let already_unmounted = self.manager.unmount(command).await?;
+                Ok(serde_json::json!({
+                    "id": id,
+                    "unmounted": true,
+                    "already_unmounted": already_unmounted
+                }))
+            }
+            "recover" => {
+                let command = Self::recovery_command(&input)?;
+                let id = command.id.clone();
+                let (mount_path, already_mounted) = self.manager.recover(command).await?;
+                Ok(serde_json::json!({
+                    "id": id,
+                    "mount_path": mount_path,
+                    "mounted": true,
+                    "already_mounted": already_mounted
+                }))
+            }
+            _ => bail!("unknown storage mount operation"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MockManager(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl StorageMountManager for MockManager {
+        async fn mount(&self, command: StorageMountCommand) -> Result<PathBuf> {
+            self.0.lock().unwrap().push(format!("mount:{}", command.id));
+            Ok(PathBuf::from(format!(
+                "/mnt/homekhelper/storage/{}",
+                command.id
+            )))
+        }
+
+        async fn unmount(&self, command: StorageUnmountCommand) -> Result<bool> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("unmount:{}", command.id));
+            Ok(false)
+        }
+
+        async fn recover(&self, command: StorageMountRecoveryCommand) -> Result<(PathBuf, bool)> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("recover:{}", command.id));
+            Ok((
+                PathBuf::from(format!("/mnt/homekhelper/storage/{}", command.id)),
+                false,
+            ))
+        }
+
+        async fn list(&self) -> Result<Vec<ManagedStorageMount>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_scopes_mount_unmount_and_recovery_to_the_selected_volume() {
+        let plugin = StorageMountPlugin::new(Arc::new(MockManager(Mutex::new(Vec::new()))));
+        let mount = serde_json::json!({
+            "id":"media-disk",
+            "filesystem_uuid":"12345678-abcd-90ef-1234-567890abcdef",
+            "filesystem":"btrfs"
+        });
+        assert_eq!(
+            plugin.operation_resource("mount", &mount).unwrap(),
+            "storage:volume:media-disk"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource("unmount", &serde_json::json!({"id":"media-disk"}))
+                .unwrap(),
+            "storage:volume:media-disk"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource("recover", &serde_json::json!({"id":"media-disk"}))
+                .unwrap(),
+            "storage:volume:media-disk"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource("list", &serde_json::json!({}))
+                .unwrap(),
+            "storage:mounts"
+        );
+        assert!(
+            plugin
+                .operation_resource(
+                    "mount",
+                    &serde_json::json!({
+                        "id":"../media",
+                        "filesystem_uuid":"12345678-abcd-90ef-1234-567890abcdef",
+                        "filesystem":"btrfs"
+                    })
+                )
+                .is_err()
+        );
+        assert!(
+            plugin
+                .operation_resource("list", &serde_json::json!({"path":"/"}))
+                .is_err()
+        );
+        assert!(
+            plugin
+                .operation_resource(
+                    "unmount",
+                    &serde_json::json!({"id":"media-disk","path":"/"})
+                )
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn mount_response_uses_only_the_helper_returned_managed_path() {
+        let manager = Arc::new(MockManager(Mutex::new(Vec::new())));
+        let plugin = StorageMountPlugin::new(manager.clone());
+        let result = plugin
+            .invoke(
+                "mount",
+                serde_json::json!({
+                    "id":"media-disk",
+                    "filesystem_uuid":"12345678-abcd-90ef-1234-567890abcdef",
+                    "filesystem":"ext4"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["mount_path"], "/mnt/homekhelper/storage/media-disk");
+        let calls = manager.0.lock().unwrap();
+        assert_eq!(calls.as_slice(), ["mount:media-disk"]);
+    }
+
+    #[tokio::test]
+    async fn list_operation_exposes_only_the_helper_mount_inventory() {
+        let plugin = StorageMountPlugin::new(Arc::new(MockManager(Mutex::new(Vec::new()))));
+        assert_eq!(
+            plugin.invoke("list", serde_json::json!({})).await.unwrap(),
+            serde_json::json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_recovery_only_selects_a_registered_opaque_id() {
+        let manager = Arc::new(MockManager(Mutex::new(Vec::new())));
+        let plugin = StorageMountPlugin::new(manager.clone());
+        let result = plugin
+            .invoke("recover", serde_json::json!({"id":"media-disk"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "id":"media-disk",
+                "mount_path":"/mnt/homekhelper/storage/media-disk",
+                "mounted":true,
+                "already_mounted":false
+            })
+        );
+        assert_eq!(manager.0.lock().unwrap().as_slice(), ["recover:media-disk"]);
+        assert!(
+            StorageMountPlugin::recovery_command(&serde_json::json!({
+                "id":"media-disk",
+                "mount_path":"/tmp"
+            }))
+            .is_err()
+        );
+    }
+}

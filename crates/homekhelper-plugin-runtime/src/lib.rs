@@ -312,82 +312,29 @@ mod tests {
         assert!(call_lifecycle_callback("start", None).is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn loads_a_digest_verified_c_abi_plugin_and_runs_its_lifecycle() {
+    fn loads_a_digest_verified_c_abi_example_and_runs_its_lifecycle() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let directory = std::env::temp_dir().join(format!("homekhelper-native-plugin-{nonce}"));
         fs::create_dir_all(&directory).unwrap();
-        let source = directory.join("plugin.c");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/native_echo.c");
+        #[cfg(target_os = "macos")]
+        let library = directory.join("plugin.dylib");
+        #[cfg(not(target_os = "macos"))]
         let library = directory.join("plugin.so");
-        fs::write(
-            &source,
-            r#"
-                #include <stddef.h>
-                #include <stdint.h>
-
-                typedef struct { const uint8_t *ptr; size_t len; } AbiString;
-                typedef struct { const uint8_t *ptr; size_t len; } AbiBytes;
-                typedef int32_t (*LifecycleFn)(void);
-                typedef struct { LifecycleFn init; LifecycleFn start; LifecycleFn stop; } Lifecycle;
-                typedef struct { uint32_t struct_size; AbiString operation; AbiBytes payload; } Request;
-                typedef struct { uint32_t struct_size; int32_t status; size_t payload_len; } Response;
-                typedef int32_t (*OperationFn)(const Request *, Response *, uint8_t *, size_t);
-                typedef struct { uint32_t abi_version; uint32_t struct_size; OperationFn invoke; } Operations;
-                typedef struct {
-                    uint32_t abi_version;
-                    uint32_t struct_size;
-                    AbiString id;
-                    AbiString name;
-                    AbiString version;
-                    Lifecycle lifecycle;
-                } Descriptor;
-
-                static int32_t init(void) { return 0; }
-                static int32_t start(void) { return 0; }
-                static int32_t stop(void) { return 0; }
-                static int32_t invoke(const Request *request, Response *response, uint8_t *output, size_t capacity) {
-                    static const uint8_t answer[] = "pong";
-                    if (request == NULL || response == NULL || output == NULL || capacity < sizeof(answer) - 1) return 9;
-                    if (request->operation.len != 4 || request->operation.ptr[0] != 'p') return 8;
-                    output[0] = answer[0]; output[1] = answer[1]; output[2] = answer[2]; output[3] = answer[3];
-                    response->struct_size = sizeof(Response);
-                    response->status = 42;
-                    response->payload_len = sizeof(answer) - 1;
-                    return 0;
-                }
-                static const uint8_t id[] = "integration.native";
-                static const uint8_t name[] = "Integration Native";
-                static const uint8_t version[] = "1.0.0";
-                static Descriptor descriptor = {
-                    1, sizeof(Descriptor),
-                    { id, sizeof(id) - 1 },
-                    { name, sizeof(name) - 1 },
-                    { version, sizeof(version) - 1 },
-                    { init, start, stop }
-                };
-                static Operations operations = { 1, sizeof(Operations), invoke };
-
-                __attribute__((visibility("default")))
-                const Descriptor *homekhelper_plugin_descriptor_v1(void) {
-                    return &descriptor;
-                }
-                __attribute__((visibility("default")))
-                const Operations *homekhelper_plugin_operations_v1(void) {
-                    return &operations;
-                }
-            "#,
-        )
-        .unwrap();
-        let output = Command::new("cc")
-            .args(["-shared", "-fPIC", "-o"])
-            .arg(&library)
-            .arg(&source)
-            .output()
-            .unwrap();
+        let include_directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../homekhelper-plugin-api/include");
+        let mut compiler = Command::new("cc");
+        compiler.arg("-I").arg(include_directory);
+        #[cfg(target_os = "macos")]
+        compiler.args(["-dynamiclib", "-o"]);
+        #[cfg(not(target_os = "macos"))]
+        compiler.args(["-shared", "-fPIC", "-o"]);
+        let output = compiler.arg(&library).arg(&source).output().unwrap();
         assert!(
             output.status.success(),
             "compile native plugin fixture: {}",
@@ -402,12 +349,14 @@ mod tests {
         );
         let plugin = NativePluginLoader::load(&library, &TrustedDigestVerifier::new(trusted))
             .expect("load a verified C ABI plugin");
-        assert_eq!(plugin.metadata().id, "integration.native");
+        assert_eq!(plugin.metadata().id, "example.native-echo");
         plugin.init().unwrap();
         plugin.start().unwrap();
         let mut output = [0_u8; 8];
-        let response = plugin.invoke_operation("ping", b"", &mut output).unwrap();
-        assert_eq!(response.status, 42);
+        let response = plugin
+            .invoke_operation("echo", b"pong", &mut output)
+            .unwrap();
+        assert_eq!(response.status, 0);
         assert_eq!(&output[..response.payload_len], b"pong");
         plugin.stop().unwrap();
         drop(plugin);

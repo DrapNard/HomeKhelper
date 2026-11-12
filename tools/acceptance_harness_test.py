@@ -1,14 +1,45 @@
 #!/usr/bin/env python3
 """Exercise release-runner failure reporting without a VM or network access."""
 
+import importlib.util
+import io
+import json
 from pathlib import Path
 import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
+
+browser_harness_spec = importlib.util.spec_from_file_location(
+    "homekhelper_ui_browser_harness", Path(__file__).parent / "ui_browser_vm_e2e.py"
+)
+browser_harness = importlib.util.module_from_spec(browser_harness_spec)
+browser_harness_spec.loader.exec_module(browser_harness)
+select_page_target = browser_harness.select_page_target
+select_any_page_target = browser_harness.select_any_page_target
+page_websocket_url = browser_harness.page_websocket_url
+browser_websocket_url = browser_harness.browser_websocket_url
+extract_browser_websocket_url = browser_harness.extract_browser_websocket_url
+chromium_failure_details = browser_harness.chromium_failure_details
 
 
 SOURCE = (Path(__file__).parent / "linux_v0_acceptance.sh").read_text()
+VERIFIED_INSTALL_VM = (Path(__file__).parent / "verified_install_vm_e2e.sh").read_text()
+CANDIDATE_GATE = (Path(__file__).parent / "verified_install_candidate_vm_e2e.sh").read_text()
+CONTAINER_UI_GATE = (Path(__file__).parent / "container_ui_vm_e2e.sh").read_text()
+CONTAINER_BROWSER_GATE = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_text()
+PROVISION_VM_GATE = (Path(__file__).parent / "provision_debian13_vm.sh").read_text()
+OPENVSCODE_FULL_GATE = (Path(__file__).parent / "openvscode_full_vm_e2e.sh").read_text()
+OPENVSCODE_VM_DRIVER = (Path(__file__).parent / "container_caddy_route_vm_e2e.sh").read_text()
+INSTALL_VM_GATE = (Path(__file__).parent / "install_vm_e2e.sh").read_text()
+PASSKEY_VM_GATE = (Path(__file__).parent / "passkey_vm_e2e.sh").read_text()
+PASSKEY_BROWSER_GATE = (Path(__file__).parent / "passkey_browser_vm_e2e.py").read_text()
+API_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-api/src/lib.rs").read_text()
+PRIVILEGED_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-privileged/src/main.rs").read_text()
+OPENVSCODE_DAEMON_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-daemon/src/openvscode.rs").read_text()
+KEYCLOAK_UI_GATE = (Path(__file__).parent / "oidc_keycloak_vm_e2e.py").read_text()
+KANIDM_UI_GATE = (Path(__file__).parent / "oidc_kanidm_vm_e2e.py").read_text()
 
 
 def shell_function(name: str, next_comment: str) -> str:
@@ -17,6 +48,356 @@ def shell_function(name: str, next_comment: str) -> str:
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def test_passkey_guest_requires_exact_unprivileged_service_identity(self) -> None:
+        self.assertIn(
+            "useradd --system --gid homekhelper --home-dir /nonexistent "
+            "--shell /usr/sbin/nologin homekhelper",
+            PASSKEY_VM_GATE,
+        )
+        self.assertIn("account_uid -ge 1 && $account_uid -le 999", PASSKEY_VM_GATE)
+        self.assertIn('account_gid == "$service_gid"', PASSKEY_VM_GATE)
+        self.assertIn(
+            "account_home == /nonexistent && $account_shell == /usr/sbin/nologin",
+            PASSKEY_VM_GATE,
+        )
+        self.assertIn("groupadd --system homekhelper", PASSKEY_VM_GATE)
+
+    def test_passkey_browser_elevation_uses_visible_settings_ui(self) -> None:
+        self.assertIn("document.querySelector('#login-form').requestSubmit()", PASSKEY_BROWSER_GATE)
+        self.assertIn("document.querySelector('[data-action=\"settings\"]').click()", PASSKEY_BROWSER_GATE)
+        self.assertIn("hostAccessForm.requestSubmit()", PASSKEY_BROWSER_GATE)
+        self.assertIn("hostAccessForm.elements.acknowledged.checked = true", PASSKEY_BROWSER_GATE)
+        self.assertIn("hostAccessForm.checkValidity()", PASSKEY_BROWSER_GATE)
+        self.assertIn("headers: {{'x-csrf-token': browserSessionCsrf}}", PASSKEY_BROWSER_GATE)
+        self.assertIn("hostAccessDialog.open", PASSKEY_BROWSER_GATE)
+        self.assertNotIn("renderHostFilesystemElevation(elevationRoot)", PASSKEY_BROWSER_GATE)
+
+    def test_failed_container_replacement_keeps_original_container(self) -> None:
+        self.assertIn(
+            "Boolean(restoredId && restoredId === beforeRollbackId)",
+            CONTAINER_BROWSER_GATE,
+        )
+
+    def test_provisioner_ssh_probes_do_not_consume_caller_stdin(self) -> None:
+        self.assertIn("root@127.0.0.1 true 2>/dev/null </dev/null; then", PROVISION_VM_GATE)
+        self.assertIn("root@127.0.0.1 'shutdown -h now' </dev/null || true", PROVISION_VM_GATE)
+
+    def test_openvscode_guest_dashboard_curl_uses_local_route_resolution(self) -> None:
+        self.assertEqual(
+            OPENVSCODE_FULL_GATE.count(
+                "--resolve dashboard.homekhelper.test:8443:127.0.0.1"
+            ),
+            3,
+        )
+
+    def test_openvscode_guest_uses_staged_browser_harness_basename(self) -> None:
+        self.assertIn(
+            "tools/openvscode_browser_vm_e2e.py tools/ui_browser_vm_e2e.py \\",
+            OPENVSCODE_VM_DRIVER,
+        )
+        self.assertIn(
+            "python3 /tmp/openvscode_browser_vm_e2e.py",
+            OPENVSCODE_FULL_GATE,
+        )
+        self.assertIn("test -s /tmp/openvscode_browser_vm_e2e.py", OPENVSCODE_FULL_GATE)
+        self.assertNotIn(
+            "python3 /tmp/homekhelper-openvscode-browser-vm-e2e.py",
+            OPENVSCODE_FULL_GATE,
+        )
+
+    def test_openvscode_guest_cleanup_builds_valid_privileged_remove_json(self) -> None:
+        self.assertIn(
+            'json.dumps({"open_vs_code":{"runtime":sys.argv[1],"command":{"action":"remove","id":sys.argv[2]}}}))',
+            OPENVSCODE_FULL_GATE,
+        )
+
+    def test_openvscode_failure_probes_runtime_with_bounded_redacted_diagnostics(self) -> None:
+        self.assertIn("readonly diagnostic_log='/var/log/homekhelper-openvscode-e2e.log'", OPENVSCODE_FULL_GATE)
+        self.assertIn('umask 077', OPENVSCODE_FULL_GATE)
+        self.assertIn('chmod 0600 "$diagnostic_log"', OPENVSCODE_FULL_GATE)
+        self.assertIn('exec > >(tee -a "$diagnostic_log") 2>&1', OPENVSCODE_FULL_GATE)
+        self.assertIn("docker.service --lines=80 --output=cat", OPENVSCODE_FULL_GATE)
+        self.assertIn("s/hk-openvscode-[A-Za-z0-9-]+/[CONTAINER]/g", OPENVSCODE_FULL_GATE)
+        self.assertIn("s/(token|password|secret)[^[:space:]]*/[REDACTED]/Ig", OPENVSCODE_FULL_GATE)
+        self.assertIn('timeout --signal=TERM --kill-after=1s 5s "$runtime" info', OPENVSCODE_FULL_GATE)
+        self.assertIn('timeout --signal=TERM --kill-after=1s 5s "$runtime" ps', OPENVSCODE_FULL_GATE)
+        self.assertIn('timeout --signal=TERM --kill-after=1s 5s "$runtime" inspect', OPENVSCODE_FULL_GATE)
+        self.assertIn('systemctl show --property=MainPID --value homekhelper-privileged.service', OPENVSCODE_FULL_GATE)
+        self.assertIn('re.fullmatch(r"hk-openvscode-([0-9a-fA-F-]{36})", name)', OPENVSCODE_FULL_GATE)
+        self.assertIn("OpenVSCode diagnostic docker_info outcome=%s elapsed_ms=%s", OPENVSCODE_FULL_GATE)
+        self.assertIn("OpenVSCode diagnostic docker_inspect outcome=%s elapsed_ms=%s", OPENVSCODE_FULL_GATE)
+        self.assertNotIn("docker inspect \"$diagnostic_name\"", OPENVSCODE_FULL_GATE)
+
+    def test_openvscode_provider_logs_helper_and_readiness_completion_without_endpoints(self) -> None:
+        provider = OPENVSCODE_DAEMON_SOURCE[
+            OPENVSCODE_DAEMON_SOURCE.index("impl OpenVsCodeContainerProvider for UnixSocketOpenVsCodeProvider") :
+            OPENVSCODE_DAEMON_SOURCE.index("#[async_trait]", OPENVSCODE_DAEMON_SOURCE.index(
+                "impl OpenVsCodeContainerProvider for UnixSocketOpenVsCodeProvider"
+            ))
+        ]
+        self.assertIn("OpenVSCode provider helper response finished", provider)
+        self.assertIn("OpenVSCode private upstream readiness finished", provider)
+        self.assertIn("elapsed_ms", provider)
+        log_positions = []
+        for marker in ("tracing::info!(", "tracing::warn!("):
+            offset = 0
+            while (index := provider.find(marker, offset)) >= 0:
+                log_positions.append(index)
+                offset = index + len(marker)
+        log_positions.sort()
+        log_calls = [provider[index : provider.index(");", index) + 2] for index in log_positions]
+        self.assertEqual(len(log_calls), 3)
+        for log_call in log_calls:
+            self.assertNotIn("endpoint.address", log_call)
+            self.assertNotIn("launch.workspace", log_call)
+
+    def test_installer_e2e_proves_daemon_source_artifact_and_running_hashes(self) -> None:
+        self.assertIn("daemon_source_sha256=$(sha256sum", INSTALL_VM_GATE)
+        self.assertIn("daemon_artifact_sha256=$(sha256sum", INSTALL_VM_GATE)
+        self.assertIn('sha256sum "/proc/$daemon_pid/exe"', INSTALL_VM_GATE)
+        self.assertIn("[[ $running_daemon_sha256 == \"$expected_daemon_sha256\" ]]", INSTALL_VM_GATE)
+        reuse_branch = INSTALL_VM_GATE[INSTALL_VM_GATE.index("if [[ $reuse_build_artifacts == 1 ]]; then") :]
+        self.assertIn("cargo build --workspace --locked --jobs 1", reuse_branch)
+
+    def test_openvscode_handler_logs_only_outcome_and_elapsed_time(self) -> None:
+        handler = API_SOURCE[
+            API_SOURCE.index("async fn start_openvscode(") : API_SOURCE.index(
+                "/// Report editor availability", API_SOURCE.index("async fn start_openvscode(")
+            )
+        ]
+        self.assertIn("OpenVSCode start handler entered", handler)
+        self.assertIn('outcome = "authorization_error"', handler)
+        self.assertIn('outcome = "authorized"', handler)
+        self.assertIn("OpenVSCode start controller call began", handler)
+        self.assertIn("elapsed_ms", handler)
+        self.assertIn('outcome = "success"', handler)
+        self.assertIn('outcome = "controller_error"', handler)
+        self.assertNotIn("selected_file =", handler)
+        self.assertNotIn("error = %error", handler)
+
+    def test_openvscode_helper_logs_only_static_stage_timing(self) -> None:
+        start = PRIVILEGED_SOURCE.index("fn run_openvscode_stage(")
+        end = PRIVILEGED_SOURCE.index("fn run_openvscode_output(", start)
+        stage_logger = PRIVILEGED_SOURCE[start:end]
+        self.assertIn("stage: &'static str", stage_logger)
+        self.assertIn("elapsed_ms={}", stage_logger)
+        self.assertIn('if result.is_ok() { "success" } else { "error" }', stage_logger)
+        self.assertNotIn("argv", stage_logger[stage_logger.index("eprintln!("):])
+        self.assertNotIn("binary", stage_logger[stage_logger.index("eprintln!("):])
+
+    def test_openvscode_privileged_socket_logs_and_closes_the_typed_response(self) -> None:
+        start = PRIVILEGED_SOURCE.index("fn serve_connection(")
+        end = PRIVILEGED_SOURCE.index("fn serve(", start)
+        connection = PRIVILEGED_SOURCE[start:end]
+        self.assertIn("OpenVSCode helper response prepared outcome={}", connection)
+        self.assertIn("OpenVSCode helper response write outcome={}", connection)
+        self.assertIn("OpenVSCode helper response EOF outcome={}", connection)
+        self.assertIn("stream.shutdown(std::net::Shutdown::Write)", connection)
+        self.assertNotIn("endpoint.address", connection)
+        self.assertNotIn("launch.workspace", connection)
+
+    def test_oidc_browser_fixtures_use_profile_scoped_devtools_startup(self) -> None:
+        for provider, source in (
+            ("Keycloak", KEYCLOAK_UI_GATE),
+            ("Kanidm", KANIDM_UI_GATE),
+        ):
+            with self.subTest(provider=provider):
+                self.assertIn("start_chromium(", source)
+                self.assertIn("connect_browser(", source)
+                self.assertIn("stderr_path,", source)
+                self.assertIn("environment={**os.environ, \"HOME\": str(profile)}", source)
+                self.assertNotIn("page_websocket_url(debug_port)", source)
+
+    def test_browser_target_selection_waits_for_expected_web_origin(self) -> None:
+        blank = {
+            "type": "page",
+            "url": "about:blank",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/blank",
+        }
+        browser_start = {
+            "type": "page",
+            "url": "chrome://newtab/",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/newtab",
+        }
+        other_origin = {
+            "type": "page",
+            "url": "http://127.0.0.1:9081/",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/other",
+        }
+        expected_page = {
+            "type": "page",
+            "url": "http://127.0.0.1:9080/dashboard/",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/homekhelper",
+        }
+        pages = [blank, browser_start, other_origin, expected_page]
+
+        self.assertIsNone(select_page_target(pages[:3], "http://127.0.0.1:9080/base/path"))
+        self.assertEqual(select_any_page_target(pages[:1]), blank)
+        self.assertEqual(
+            select_page_target(pages, "http://127.0.0.1:9080/base/path"),
+            expected_page,
+        )
+
+    def test_blank_page_target_is_reused_for_explicit_navigation(self) -> None:
+        blank = {
+            "type": "page",
+            "url": "about:blank",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/blank",
+        }
+        response = io.BytesIO(json.dumps([blank]).encode())
+        with patch.object(browser_harness.urllib.request, "urlopen", return_value=response):
+            websocket_url = page_websocket_url(
+                9222,
+                "http://127.0.0.1:9080/base/path",
+                timeout=0,
+            )
+
+        self.assertEqual(websocket_url, blank["webSocketDebuggerUrl"])
+
+    def test_empty_target_list_uses_browser_protocol_to_create_and_verify_page(self) -> None:
+        expected_page = {
+            "type": "page",
+            "id": "new-homekhelper-page",
+            "url": "http://127.0.0.1:9080/dashboard/",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/homekhelper",
+        }
+        responses = [
+            io.BytesIO(b"[]"),
+            io.BytesIO(json.dumps([expected_page]).encode()),
+        ]
+        calls = []
+
+        class BrowserDevToolsFixture:
+            def __init__(self, websocket_url: str, connect_timeout: float = 10) -> None:
+                self.websocket_url = websocket_url
+                self.connect_timeout = connect_timeout
+                self.socket = self.SocketFixture()
+
+            class SocketFixture:
+                def settimeout(self, timeout: float) -> None:
+                    self.timeout = timeout
+
+            def command(self, method: str, **params: object) -> dict:
+                calls.append((method, params))
+                return {"targetId": "new-homekhelper-page"}
+
+            def close(self) -> None:
+                return None
+
+        with (
+            patch.object(
+                browser_harness,
+                "browser_websocket_url",
+                return_value="ws://127.0.0.1:9222/devtools/browser/test",
+            ),
+            patch.object(browser_harness, "DevTools", BrowserDevToolsFixture),
+            patch.object(browser_harness.urllib.request, "urlopen", side_effect=responses),
+        ):
+            websocket_url = page_websocket_url(
+                9222,
+                "http://127.0.0.1:9080/base/path",
+                timeout=0,
+                stderr_path=Path("/tmp/chromium-stderr-fixture"),
+            )
+
+        self.assertEqual(websocket_url, expected_page["webSocketDebuggerUrl"])
+        self.assertEqual(
+            calls,
+            [("Target.createTarget", {"url": "http://127.0.0.1:9080/base/path"})],
+        )
+
+    def test_browser_websocket_parser_checks_loopback_port_and_complete_line(self) -> None:
+        expected = "ws://127.0.0.1:9222/devtools/browser/ABC123"
+        self.assertEqual(
+            extract_browser_websocket_url(f"DevTools listening on {expected}\n", 9222),
+            expected,
+        )
+        self.assertIsNone(
+            extract_browser_websocket_url("DevTools listening on ws://127.0.0.1:9222/devtools/browser/ABC123", 9222)
+        )
+        self.assertIsNone(
+            extract_browser_websocket_url(
+                "DevTools listening on ws://127.0.0.1:9223/devtools/browser/ABC123\n", 9222
+            )
+        )
+        self.assertIsNone(
+            extract_browser_websocket_url(
+                "DevTools listening on ws://0.0.0.0:9222/devtools/browser/ABC123\n", 9222
+            )
+        )
+
+    def test_browser_websocket_log_wait_ignores_incomplete_line_and_times_out(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            stderr_path = Path(temporary_directory) / "chromium-stderr.log"
+            stderr_path.write_text(
+                "DevTools listening on ws://127.0.0.1:9222/devtools/browser/partial",
+                encoding="utf-8",
+            )
+            with (
+                patch.object(browser_harness.time, "monotonic", side_effect=[0.0, 0.0, 1.0]),
+                patch.object(browser_harness.time, "sleep"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "complete DevTools WebSocket line"):
+                    browser_websocket_url(9222, stderr_path, timeout=0.5)
+
+    def test_chromium_failure_details_preserve_process_and_stderr(self) -> None:
+        class ProcessFixture:
+            pid = 42
+            args = ["chromium", "--remote-debugging-port=9222"]
+
+            @staticmethod
+            def poll() -> int:
+                return 17
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            stderr_path = Path(temporary_directory) / "chromium-stderr.log"
+            stderr_path.write_bytes(b"chromium fixture failure")
+            details = chromium_failure_details(ProcessFixture(), stderr_path)
+
+        self.assertIn("pid=42", details)
+        self.assertIn("exit_code=17", details)
+        self.assertIn("--remote-debugging-port=9222", details)
+        self.assertIn("chromium fixture failure", details)
+
+    def test_acceptance_temp_parent_is_configurable_for_short_owned_paths(self) -> None:
+        self.assertIn(
+            'HOMEKHELPER_ACCEPTANCE_TMPDIR_PARENT:-/tmp',
+            SOURCE,
+        )
+        self.assertIn('readonly temporary_directory="${temporary_parent%/}/hkacc-${UID}-$$"', SOURCE)
+        self.assertIn('temporary_directory == "$temporary_parent"/hkacc-', SOURCE)
+
+    def test_acceptance_can_reuse_a_preflighted_signed_candidate(self) -> None:
+        self.assertIn('HOMEKHELPER_SKIP_RELEASE_PREFLIGHT:-0', SOURCE)
+        self.assertIn('skipping the preflight requires an existing signed candidate directory', SOURCE)
+        self.assertIn('run tools/candidate_artifact.sh verify "$record_directory"', SOURCE)
+
+    def test_vm_ssh_port_uses_the_provisioner_default_when_not_explicit(self) -> None:
+        self.assertIn(
+            'readonly vm_ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"',
+            SOURCE,
+        )
+        self.assertIn('export HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port"', SOURCE)
+
+    def test_signed_candidate_is_the_release_installer_input(self) -> None:
+        self.assertIn(
+            'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$record_directory"',
+            SOURCE,
+        )
+        self.assertIn('"$candidate_packaging/install-debian.sh"', VERIFIED_INSTALL_VM)
+        self.assertIn('candidate="$artifact_directory/$binary"', VERIFIED_INSTALL_VM)
+        self.assertIn('"$release_attester" sign', VERIFIED_INSTALL_VM)
+        self.assertIn('diagnostics-pending.log', VERIFIED_INSTALL_VM)
+        self.assertIn('"$candidate_directory"', VERIFIED_INSTALL_VM)
+
+    def test_focused_installer_candidate_is_fresh_pinned_and_under_tmp(self) -> None:
+        self.assertIn('/tmp/homekhelper-verified-candidate.XXXXXXXX', CANDIDATE_GATE)
+        self.assertIn("CARGO_BUILD_JOBS=1", CANDIDATE_GATE)
+        self.assertIn("taskset -c 2", CANDIDATE_GATE)
+        self.assertIn('candidate_artifact.sh" create', CANDIDATE_GATE)
+        self.assertIn('verified_install_vm_e2e.sh"', CANDIDATE_GATE)
+        self.assertIn("command -v setfacl", CANDIDATE_GATE)
+
     def test_failed_step_preserves_output_and_stops_later_steps(self) -> None:
         runner = shell_function("run", "\n# The installer")
         for exit_code in (0, 7):
@@ -52,12 +433,31 @@ class AcceptanceHarnessTests(unittest.TestCase):
                     "set -euo pipefail\n"
                     "HOMEKHELPER_VM_ADMIN_PASSWORD=fixture\n"
                     "HOMEKHELPER_VM_ROOT=/unused\n"
+                    "vm_ssh_port=2222\n"
                     "ssh() { cat >/dev/null; printf %s "
                     f"{shlex.quote(response)}; }}\n"
                     f"{bootstrap}\nbootstrap_acceptance_administrator\n"
                 )
                 result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
                 self.assertEqual(result.returncode, exit_code, result.stderr)
+
+    def test_caddy_route_cookie_jar_lives_through_authenticated_cleanup(self) -> None:
+        first_apply = CONTAINER_UI_GATE.index(
+            "proxy_post 'vpn.reverse-proxy.caddy/operations/apply' '{}' >/dev/null"
+        )
+        browser_probe = CONTAINER_UI_GATE.index('python3 /tmp/homekhelper-ui-browser-e2e.py')
+        route_remove = CONTAINER_UI_GATE.index(
+            "proxy_post 'vpn.reverse-proxy/operations/remove'", browser_probe
+        )
+        final_apply = CONTAINER_UI_GATE.index(
+            "proxy_post 'vpn.reverse-proxy.caddy/operations/apply' '{}' >/dev/null",
+            route_remove,
+        )
+        cookie_removal = CONTAINER_UI_GATE.index('rm -f -- "$proxy_cookie_jar"', first_apply)
+        self.assertLess(first_apply, browser_probe)
+        self.assertLess(browser_probe, route_remove)
+        self.assertLess(route_remove, final_apply)
+        self.assertLess(final_apply, cookie_removal)
 
 
 if __name__ == "__main__":

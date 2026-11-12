@@ -222,6 +222,7 @@ pub enum PrivilegedContainerAccess {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SecretEnvironment {
     pub environment: String,
     /// An opaque SecretStore key, never a secret value.
@@ -251,6 +252,7 @@ pub struct ComposeService {
     pub networks: Vec<String>,
     pub ports: Vec<PublishedPort>,
     pub volumes: Vec<ManagedVolume>,
+    pub secret_environment: Vec<SecretEnvironment>,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +300,17 @@ struct ComposeServiceInput {
     ports: Vec<String>,
     #[serde(default)]
     volumes: Vec<String>,
+    #[serde(default, rename = "x-homekhelper")]
+    homekhelper: Option<ComposeServiceOptions>,
+}
+
+/// HomeKhelper-specific Compose fields contain references only. Secret bytes are created and
+/// managed independently by SecretStore and are never accepted in a Compose document.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComposeServiceOptions {
+    #[serde(default)]
+    secret_environment: BTreeMap<String, String>,
 }
 
 /// Parse services, numeric TCP ports, named networks, and declared managed volumes from a safe
@@ -329,6 +342,15 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
         return Err(anyhow!(
             "Compose document exceeds supported service or network limits"
         ));
+    }
+    if parsed
+        .networks
+        .values()
+        .any(|configuration| !compose_network_declaration_is_empty(configuration))
+    {
+        bail!(
+            "Compose network declarations must be empty; runtime-specific network options are unsupported"
+        );
     }
     let declared_networks: BTreeSet<_> = parsed.networks.keys().cloned().collect();
     if declared_networks
@@ -419,6 +441,24 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
         {
             return Err(anyhow!("Compose service managed volumes are invalid"));
         }
+        let secret_environment = service
+            .homekhelper
+            .map(|options| options.secret_environment)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(environment, secret_ref)| {
+                if !valid_environment_name(&environment) || !portable_identifier(&secret_ref) {
+                    bail!("Compose secret environment mapping is invalid")
+                }
+                Ok(SecretEnvironment {
+                    environment,
+                    secret_ref,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if secret_environment.len() > MAX_DEPLOYMENT_SECRETS {
+            bail!("Compose service has too many secret environment mappings")
+        }
         services.push(ComposeService {
             id,
             image: service.image,
@@ -426,12 +466,20 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             networks: service.networks,
             ports,
             volumes,
+            secret_environment,
         });
     }
     Ok(ComposeImport {
         services,
         networks: declared_networks.into_iter().collect(),
     })
+}
+
+fn compose_network_declaration_is_empty(configuration: &serde_json::Value) -> bool {
+    configuration.is_null()
+        || configuration
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
 }
 
 fn parse_compose_port(value: &str) -> Result<PublishedPort> {
@@ -550,7 +598,7 @@ fn compose_catalog_entries(
                                 exposure: NetworkExposure::Internal,
                             })
                             .collect(),
-                        secret_environment: Vec::new(),
+                        secret_environment: service.secret_environment,
                         requested_capabilities: Vec::new(),
                         privileged_access: Vec::new(),
                         launcher: None,
@@ -620,6 +668,50 @@ impl AppsPlugin {
         Ok(entries)
     }
 
+    /// Keep managed-volume declarations available for installed workloads. Runtime teardown and
+    /// explicit data purge use the catalog declaration to identify the owned subvolumes, so
+    /// dropping one through a direct catalog API call would orphan its data and make it
+    /// impossible to select safely later.
+    fn ensure_installed_volume_declarations_preserved(&self, next: &AppCatalogEntry) -> Result<()> {
+        let Some(previous) = self
+            .catalog()?
+            .into_iter()
+            .find(|entry| entry.id == next.id)
+        else {
+            return Ok(());
+        };
+        if !self.list()?.iter().any(|app| app.id == next.id) {
+            return Ok(());
+        }
+
+        let previous_volumes = previous
+            .package
+            .as_ref()
+            .and_then(|package| package.deployment.as_ref())
+            .map(|deployment| &deployment.volumes);
+        let next_volumes = next
+            .package
+            .as_ref()
+            .and_then(|package| package.deployment.as_ref())
+            .map(|deployment| &deployment.volumes);
+        if let Some(previous_volumes) = previous_volumes {
+            for previous_volume in previous_volumes {
+                if !next_volumes.is_some_and(|volumes| {
+                    volumes
+                        .iter()
+                        .any(|volume| volume.name == previous_volume.name)
+                }) {
+                    bail!(
+                        "managed volume {} is still declared by installed workload {}; remove the workload before removing its data declaration",
+                        previous_volume.name,
+                        next.id
+                    )
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Persist an imported Compose project as one all-or-nothing catalog transition.
     ///
     /// Compose import is deliberately an *import*, not a catalogue update mechanism. Refusing an
@@ -684,6 +776,69 @@ impl AppsPlugin {
             .collect::<Result<_>>()?;
         stacks.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
         Ok(stacks)
+    }
+
+    /// Atomically detach one already-stopped/removed runtime workload from every persisted stack
+    /// and remove its launcher record. Runtime and optional volume teardown are performed by the
+    /// selected provider before this metadata-only transaction.
+    fn retire_workload_metadata(&self, app_id: &str) -> Result<serde_json::Value> {
+        if !portable_identifier(app_id) {
+            bail!("application id is invalid")
+        }
+        self.store()?.transaction(|transaction| {
+            let app_exists: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM kv WHERE namespace=?1 AND key=?2",
+                (APPS_NAMESPACE, app_id),
+                |row| row.get(0),
+            )?;
+            let stack_rows = {
+                let mut statement = transaction
+                    .prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+                let rows = statement.query_map([STACKS_NAMESPACE], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut updated_stack_ids = Vec::new();
+            let mut removed_stack_ids = Vec::new();
+            for (stack_id, serialized) in stack_rows {
+                let mut stack: AppStack = serde_json::from_str(&serialized).map_err(|error| {
+                    anyhow!("stored application stack {stack_id} is invalid: {error}")
+                })?;
+                if !stack.app_ids.iter().any(|member| member == app_id) {
+                    continue;
+                }
+                stack.app_ids.retain(|member| member != app_id);
+                if stack.app_ids.is_empty() {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (STACKS_NAMESPACE, &stack_id),
+                    )?;
+                    removed_stack_ids.push(stack_id);
+                } else {
+                    transaction.execute(
+                        "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                        (STACKS_NAMESPACE, &stack_id, serde_json::to_string(&stack)?),
+                    )?;
+                    updated_stack_ids.push(stack_id);
+                }
+            }
+            if app_exists != 0 {
+                let deleted = transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (APPS_NAMESPACE, app_id),
+                )?;
+                if deleted != 1 {
+                    bail!("application metadata changed during workload retirement")
+                }
+            }
+            Ok(serde_json::json!({
+                "removed": app_id,
+                "already_removed": app_exists == 0,
+                "updated_stack_ids": updated_stack_ids,
+                "removed_stack_ids": removed_stack_ids
+            }))
+        })
     }
 
     /// Reject metadata removal that would leave a persisted stack pointing at a missing member.
@@ -1054,6 +1209,14 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "resolve_open".into(),
+                title: "Resolve an application launcher".into(),
+                description: "Return the configured URL for an app only after its app.open policy allows this user.".into(),
+                kind: OperationKind::Query,
+                capability: "app.open".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
+            PluginOperation {
                 id: "list_catalog".into(),
                 title: "List application catalog".into(),
                 description:
@@ -1099,6 +1262,14 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "preflight_stack".into(),
+                title: "Check stack reconciliation access".into(),
+                description: "Authorize a stack metadata update without changing its memberships.".into(),
+                kind: OperationKind::Query,
+                capability: "app.stack.manage".into(),
+                input_example: serde_json::json!({"id":"media"}),
+            },
+            PluginOperation {
                 id: "upsert_stack".into(),
                 title: "Add or update application stack".into(),
                 description: "Persist a runtime-neutral application stack definition.".into(),
@@ -1113,6 +1284,14 @@ impl Plugin for AppsPlugin {
                 kind: OperationKind::Command,
                 capability: "app.stack.manage".into(),
                 input_example: serde_json::json!({"id":"media"}),
+            },
+            PluginOperation {
+                id: "plan_compose".into(),
+                title: "Plan Compose workload reconciliation".into(),
+                description: "Parse a bounded Compose document into typed workload definitions without changing the catalog or runtime.".into(),
+                kind: OperationKind::Query,
+                capability: "app.compose.import".into(),
+                input_example: serde_json::json!({"runtime":"docker","prefix":"media","document":"services:\n  web:\n    image: registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
             },
             PluginOperation {
                 id: "validate_compose".into(),
@@ -1131,6 +1310,22 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({"runtime":"docker","prefix":"media","document":"services:\n  web:\n    image: registry.example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
             },
             PluginOperation {
+                id: "preflight_workload".into(),
+                title: "Check workload management access".into(),
+                description: "Authorize a workload lifecycle plan without changing runtime or app state.".into(),
+                kind: OperationKind::Query,
+                capability: "app.manage".into(),
+                input_example: serde_json::json!({"id":"media-web"}),
+            },
+            PluginOperation {
+                id: "preflight_catalog".into(),
+                title: "Check catalog management access".into(),
+                description: "Authorize a workload catalog update without changing catalog state.".into(),
+                kind: OperationKind::Query,
+                capability: "app.catalog.manage".into(),
+                input_example: serde_json::json!({"id":"media-web"}),
+            },
+            PluginOperation {
                 id: "upsert".into(),
                 title: "Add or update application".into(),
                 description: "Persist an application launcher entry.".into(),
@@ -1146,15 +1341,39 @@ impl Plugin for AppsPlugin {
                 capability: "app.manage".into(),
                 input_example: serde_json::json!({"id":"jellyfin"}),
             },
+            PluginOperation {
+                id: "retire_workload".into(),
+                title: "Remove workload from its stack".into(),
+                description: "After the runtime workload is removed and any optional managed-data purge completes, atomically remove its launcher and update every stack that references it. The operation is safe to retry after a lost response.".into(),
+                kind: OperationKind::Command,
+                capability: "app.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
         ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" | "list_catalog" | "list_stacks" => Ok("plugin:apps.core".into()),
-            "validate_compose" | "import_compose" => Ok("plugin:apps.core".into()),
+            "resolve_open" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("app id is required"))?;
+                Ok(format!("app:{id}"))
+            }
+            "validate_compose" | "plan_compose" | "import_compose" => Ok("plugin:apps.core".into()),
+            "preflight_workload" | "preflight_catalog" | "preflight_stack" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("app id is required"))?;
+                Ok(format!("app:{id}"))
+            }
             "import_catalog" => Ok("plugin:apps.core".into()),
-            "upsert" | "remove" | "upsert_catalog" | "remove_catalog" | "upsert_stack"
-            | "remove_stack" => {
+            "upsert" | "remove" | "retire_workload" | "upsert_catalog" | "remove_catalog"
+            | "upsert_stack" | "remove_stack" => {
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -1171,6 +1390,22 @@ impl Plugin for AppsPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        if operation == "resolve_open" {
+            let id = input
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| portable_identifier(id))
+                .ok_or_else(|| anyhow!("app id is required"))?;
+            let app = self
+                .list()?
+                .into_iter()
+                .find(|app| app.id == id && app.enabled)
+                .ok_or_else(|| anyhow!("application is unavailable"))?;
+            if !context.can(&format!("app:{}", app.id), "app.open").await? {
+                bail!("app.open denied for this application")
+            }
+            return Ok(serde_json::to_value(app)?);
+        }
         if operation != "list" {
             return self.invoke(operation, input).await;
         }
@@ -1187,6 +1422,17 @@ impl Plugin for AppsPlugin {
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
+            "preflight_workload" | "preflight_catalog" | "preflight_stack" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("app id is required"))?;
+                if input.as_object().is_some_and(|object| object.len() != 1) {
+                    bail!("app preflight accepts only an id")
+                }
+                Ok(serde_json::json!({"authorized":true,"id":id}))
+            }
             "list" => Ok(serde_json::to_value(self.list()?)?),
             "upsert" => {
                 let app: App = serde_json::from_value(input)?;
@@ -1204,10 +1450,19 @@ impl Plugin for AppsPlugin {
                 self.store()?.delete(APPS_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed":id}))
             }
+            "retire_workload" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("app id is required"))?;
+                self.retire_workload_metadata(id)
+            }
             "list_catalog" => Ok(serde_json::to_value(self.catalog()?)?),
             "upsert_catalog" => {
                 let entry: AppCatalogEntry = serde_json::from_value(input)?;
                 Self::validate_catalog(&entry)?;
+                self.ensure_installed_volume_declarations_preserved(&entry)?;
                 self.store()?.put(
                     CATALOG_NAMESPACE,
                     &entry.id,
@@ -1247,13 +1502,30 @@ impl Plugin for AppsPlugin {
                 self.store()?.delete(STACKS_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed":id}))
             }
-            "validate_compose" => {
+            "validate_compose" | "plan_compose" => {
                 let document = input
                     .get("document")
                     .and_then(serde_json::Value::as_str)
                     .filter(|document| !document.is_empty() && document.len() <= 256 * 1024)
                     .ok_or_else(|| anyhow!("Compose document must contain at most 256 KiB"))?;
-                Ok(serde_json::to_value(parse_compose_subset(document)?)?)
+                if operation == "validate_compose" {
+                    Ok(serde_json::to_value(parse_compose_subset(document)?)?)
+                } else {
+                    let runtime = input
+                        .get("runtime")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|runtime| matches!(*runtime, "docker" | "podman"))
+                        .ok_or_else(|| {
+                            anyhow!("Compose reconciliation requires docker or podman")
+                        })?;
+                    let prefix = input
+                        .get("prefix")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|prefix| portable_identifier(prefix))
+                        .ok_or_else(|| anyhow!("Compose import prefix is required"))?;
+                    let entries = compose_catalog_entries(runtime, prefix, document)?;
+                    Ok(serde_json::to_value(entries)?)
+                }
             }
             "import_compose" => {
                 let document = input
@@ -1287,6 +1559,16 @@ impl Plugin for AppsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut future = Box::pin(future);
+        let mut context = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("AppsPlugin test future unexpectedly yielded"),
+        }
+    }
 
     fn app(url: &str) -> App {
         App {
@@ -1469,6 +1751,75 @@ mod tests {
     }
 
     #[test]
+    fn installed_catalog_updates_cannot_drop_managed_volume_declarations() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let app = app("https://media.example");
+        store
+            .put(
+                APPS_NAMESPACE,
+                &app.id,
+                &serde_json::to_string(&app).unwrap(),
+            )
+            .unwrap();
+        let entry = |volumes| AppCatalogEntry {
+            manifest_version: APP_MANIFEST_VERSION,
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            runtime: "docker".into(),
+            description: "Media server".into(),
+            package: Some(AppPackage {
+                format_version: APP_PACKAGE_FORMAT_VERSION,
+                image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
+                deployment: Some(ContainerDeployment {
+                    ports: Vec::new(),
+                    volumes,
+                    networks: Vec::new(),
+                    secret_environment: Vec::new(),
+                    requested_capabilities: Vec::new(),
+                    privileged_access: Vec::new(),
+                    launcher: None,
+                }),
+            }),
+        };
+        let data_volume = ManagedVolume {
+            name: "config".into(),
+            mount_path: "/config".into(),
+            read_only: false,
+            storage_root: Some("archive-ssd".into()),
+            btrfs_compression: None,
+            apfs: None,
+        };
+        let original = entry(vec![data_volume.clone()]);
+        store
+            .put(
+                CATALOG_NAMESPACE,
+                &original.id,
+                &serde_json::to_string(&original).unwrap(),
+            )
+            .unwrap();
+
+        let removed = entry(Vec::new());
+        let error = plugin
+            .ensure_installed_volume_declarations_preserved(&removed)
+            .unwrap_err();
+        assert!(error.to_string().contains("config"));
+        assert_eq!(plugin.catalog().unwrap(), vec![original]);
+
+        let changed_mount = entry(vec![ManagedVolume {
+            mount_path: "/etc/jellyfin".into(),
+            ..data_volume
+        }]);
+        assert!(
+            plugin
+                .ensure_installed_volume_declarations_preserved(&changed_mount)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn installed_or_stacked_catalog_metadata_cannot_be_removed() {
         let store = StateStore::open(":memory:").unwrap();
         let plugin = AppsPlugin {
@@ -1543,6 +1894,179 @@ mod tests {
         let mut invalid_network = stack;
         invalid_network.network = "../host".into();
         assert!(AppsPlugin::validate_stack(&invalid_network).is_err());
+    }
+
+    #[test]
+    fn workload_retirement_atomically_updates_stacks_and_is_retry_safe() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let app = App {
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            url: "https://media.example".into(),
+            embed_url: None,
+            icon: None,
+            enabled: true,
+        };
+        store
+            .put(
+                APPS_NAMESPACE,
+                &app.id,
+                &serde_json::to_string(&app).unwrap(),
+            )
+            .unwrap();
+        let stack = |id: &str, app_ids: Vec<&str>| AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: id.into(),
+            name: id.into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: app_ids.into_iter().map(str::to_owned).collect(),
+            network: format!("{id}-private"),
+            enabled: true,
+        };
+        let shared = stack("media", vec!["jellyfin", "navidrome"]);
+        let single = stack("single", vec!["jellyfin"]);
+        for value in [&shared, &single] {
+            store
+                .put(
+                    STACKS_NAMESPACE,
+                    &value.id,
+                    &serde_json::to_string(value).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let result = plugin.retire_workload_metadata("jellyfin").unwrap();
+        assert_eq!(result["removed"], "jellyfin");
+        assert_eq!(result["already_removed"], false);
+        assert_eq!(result["updated_stack_ids"], serde_json::json!(["media"]));
+        assert_eq!(result["removed_stack_ids"], serde_json::json!(["single"]));
+        assert!(store.get(APPS_NAMESPACE, "jellyfin").unwrap().is_none());
+        let updated: AppStack =
+            serde_json::from_str(&store.get(STACKS_NAMESPACE, "media").unwrap().unwrap()).unwrap();
+        assert_eq!(updated.app_ids, ["navidrome"]);
+        assert!(store.get(STACKS_NAMESPACE, "single").unwrap().is_none());
+
+        let retry = plugin.retire_workload_metadata("jellyfin").unwrap();
+        assert_eq!(retry["already_removed"], true);
+        assert!(retry["updated_stack_ids"].as_array().unwrap().is_empty());
+        assert!(retry["removed_stack_ids"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn workload_retirement_repairs_a_missing_launcher_referenced_by_stacks() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let stack = AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: "media".into(),
+            name: "Media".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["orphan-app".into(), "jellyfin".into()],
+            network: "media-private".into(),
+            enabled: true,
+        };
+        store
+            .put(
+                STACKS_NAMESPACE,
+                &stack.id,
+                &serde_json::to_string(&stack).unwrap(),
+            )
+            .unwrap();
+
+        let result = plugin.retire_workload_metadata("orphan-app").unwrap();
+        assert_eq!(result["already_removed"], true);
+        assert_eq!(result["updated_stack_ids"], serde_json::json!(["media"]));
+        assert_eq!(result["removed_stack_ids"], serde_json::json!([]));
+        let remaining: AppStack =
+            serde_json::from_str(&store.get(STACKS_NAMESPACE, "media").unwrap().unwrap()).unwrap();
+        assert_eq!(remaining.app_ids, ["jellyfin"]);
+
+        let retry = plugin.retire_workload_metadata("orphan-app").unwrap();
+        assert!(retry["updated_stack_ids"].as_array().unwrap().is_empty());
+        assert_eq!(
+            serde_json::from_str::<AppStack>(
+                &store.get(STACKS_NAMESPACE, "media").unwrap().unwrap()
+            )
+            .unwrap(),
+            remaining,
+            "retrying stale membership cleanup does not mutate the repaired stack"
+        );
+    }
+
+    #[test]
+    fn workload_retirement_rolls_back_if_any_referenced_stack_is_corrupt() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let app = App {
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            url: "https://media.example".into(),
+            embed_url: None,
+            icon: None,
+            enabled: true,
+        };
+        store
+            .put(
+                APPS_NAMESPACE,
+                &app.id,
+                &serde_json::to_string(&app).unwrap(),
+            )
+            .unwrap();
+        let stack = AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: "a-media".into(),
+            name: "Media".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["jellyfin".into(), "navidrome".into()],
+            network: "media-private".into(),
+            enabled: true,
+        };
+        store
+            .put(
+                STACKS_NAMESPACE,
+                &stack.id,
+                &serde_json::to_string(&stack).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(STACKS_NAMESPACE, "z-corrupt", "not-json")
+            .unwrap();
+
+        assert!(plugin.retire_workload_metadata("jellyfin").is_err());
+        assert!(store.get(APPS_NAMESPACE, "jellyfin").unwrap().is_some());
+        let unchanged: AppStack =
+            serde_json::from_str(&store.get(STACKS_NAMESPACE, "a-media").unwrap().unwrap())
+                .unwrap();
+        assert_eq!(unchanged, stack);
+    }
+
+    #[test]
+    fn workload_retirement_uses_the_application_resource_and_manage_capability() {
+        let plugin = AppsPlugin::default();
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "retire_workload")
+            .expect("workload retirement operation");
+        assert_eq!(operation.capability, "app.manage");
+        assert_eq!(
+            plugin
+                .operation_resource("retire_workload", &serde_json::json!({"id":"jellyfin"}))
+                .unwrap(),
+            "app:jellyfin"
+        );
+        assert!(
+            plugin
+                .operation_resource("retire_workload", &serde_json::json!({"id":"../unsafe"}))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1673,7 +2197,43 @@ mod tests {
         let unsafe_document =
             format!("services:\n  web:\n    image: {image}\n    privileged: true\n");
         assert!(parse_compose_subset(&unsafe_document).is_err());
+        let external_network = valid.replace("private: {}", "private: { external: true }");
+        assert!(parse_compose_subset(&external_network).is_err());
+        let custom_driver = valid.replace("private: {}", "private: { driver: bridge }");
+        assert!(parse_compose_subset(&custom_driver).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_secret_environment_imports_only_secret_store_references() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let document = format!(
+            "services:\n  web:\n    image: {image}\n    x-homekhelper:\n      secret_environment:\n        DATABASE_PASSWORD: database-password\n"
+        );
+        let entries = compose_catalog_entries("docker", "private", &document).unwrap();
+        let deployment = entries[0]
+            .package
+            .as_ref()
+            .unwrap()
+            .deployment
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            deployment.secret_environment,
+            vec![SecretEnvironment {
+                environment: "DATABASE_PASSWORD".into(),
+                secret_ref: "database-password".into(),
+            }]
+        );
+
+        let plaintext = document.replace(
+            "    x-homekhelper:\n      secret_environment:\n        DATABASE_PASSWORD: database-password\n",
+            "    environment:\n      DATABASE_PASSWORD: plaintext-secret\n",
+        );
+        assert!(parse_compose_subset(&plaintext).is_err());
+
+        let unsafe_reference = document.replace("database-password", "../database-password");
+        assert!(parse_compose_subset(&unsafe_reference).is_err());
     }
 
     #[test]
@@ -1780,6 +2340,76 @@ mod tests {
             .find(|operation| operation.id == "validate_compose")
             .unwrap();
         assert_eq!(operation.capability, "app.compose.import");
+    }
+
+    #[test]
+    fn compose_plan_is_a_read_only_query_and_preflights_are_app_scoped() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "plan_compose")
+            .expect("Compose plan operation");
+        assert!(matches!(operation.kind, OperationKind::Query));
+        assert_eq!(operation.capability, "app.compose.import");
+        assert_eq!(
+            plugin
+                .operation_resource("plan_compose", &serde_json::json!({"runtime":"docker"}))
+                .unwrap(),
+            "plugin:apps.core"
+        );
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let planned = ready(plugin.invoke(
+            "plan_compose",
+            serde_json::json!({
+                "runtime":"docker",
+                "prefix":"demo",
+                "document":format!("services:\n  web:\n    image: {image}\n")
+            }),
+        ))
+        .unwrap();
+        assert_eq!(planned.as_array().unwrap().len(), 1);
+        assert!(store.list(CATALOG_NAMESPACE).unwrap().is_empty());
+
+        for operation in ["preflight_workload", "preflight_catalog", "preflight_stack"] {
+            assert_eq!(
+                plugin
+                    .operation_resource(operation, &serde_json::json!({"id":"demo-web"}))
+                    .unwrap(),
+                "app:demo-web"
+            );
+            assert!(
+                plugin
+                    .operation_resource(operation, &serde_json::json!({"id":"../outside"}))
+                    .is_err()
+            );
+        }
+        assert!(store.list(CATALOG_NAMESPACE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn opening_one_launcher_is_an_app_scoped_app_open_operation() {
+        let plugin = AppsPlugin::default();
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "resolve_open")
+            .unwrap();
+        assert_eq!(operation.capability, "app.open");
+        assert_eq!(
+            plugin
+                .operation_resource("resolve_open", &serde_json::json!({"id":"jellyfin"}))
+                .unwrap(),
+            "app:jellyfin"
+        );
+        assert!(
+            plugin
+                .operation_resource("resolve_open", &serde_json::json!({"id":"../outside"}))
+                .is_err()
+        );
     }
 
     #[test]

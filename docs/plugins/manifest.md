@@ -2,6 +2,9 @@
 
 Every plugin package contains a manifest.
 
+See [Signed plugin registry](registry.md) for the signed registry snapshot and the
+`corec registry-fetch` transport workflow.
+
 Illustrative format:
 
 ``` toml
@@ -64,11 +67,44 @@ an extension unless its manifest and payload appear in that signed payload map.
   "kind": "wasm",
   "payload": "example.wasm",
   "export": "run",
+  "invocation_abi_version": 2,
+  "input_schema": {
+    "title": "Notify request",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["message"],
+    "properties": {"message": {"type": "string"}}
+  },
   "capabilities": ["notifications"],
   "fuel": 1000000,
-  "max_memory_bytes": 16777216
+  "max_memory_bytes": 16777216,
+  "dependencies": {"storage.core": "^1.2"}
 }
 ```
+
+`dependencies` is optional and maps plugin ids to SemVer version requirements. Every declared
+dependency must be included in the same signed generation at a matching version. The generation
+builder rejects missing, incompatible, self-referential, or cyclic dependencies and writes plugin
+manifests in dependency-first order. The daemon repeats those checks before registration, loads
+dependencies before dependents, and refuses to enable a dependent while one of its dependencies
+is disabled. An enabled plugin also prevents disabling a dependency it currently needs. Older
+manifests without `dependencies` remain valid.
+
+`input_schema` is optional and applies to the WASM `run` JSON input. It requires
+`invocation_abi_version: 2`. The supported schema subset is a closed root object with primitive
+properties (`string`, `boolean`, `integer`, `number`) and arrays of primitive values. The
+generation builder checks the schema before signing it; the daemon rechecks it, then validates each
+request before resource resolution and guest execution. Unsupported JSON Schema features fail
+closed. Use `corec schema-rust --manifest plugin.json --output src/generated_input.rs` to generate
+matching serde types for the guest. Schema validation checks structure and primitive types only;
+plugins must still enforce semantic constraints and service authorization.
+
+For a loaded plugin, the authorized operations endpoint includes its validated `input_schema`
+alongside the operation metadata. The shell uses that same closed schema to generate typed input
+controls for strings, booleans, numbers and primitive arrays, honoring required/optional fields and
+field descriptions. It serializes controls to JSON values before invoking the operation. A schema
+is only a UI contract: the API revalidates every submitted value before resource resolution and
+plugin execution. Plugins without a schema keep the legacy `input_example` editor.
 
 `plugin_api_version` is the versioned generic plugin contract used for manifest validation,
 operation discovery, and lifecycle registration. It is intentionally separate from the package
@@ -81,14 +117,42 @@ The `/api/v1/plugins` response reports the same `plugin_api_version` for built-i
 trusted native plugins, and WASM plugins. This makes host compatibility explicit without
 conflating it with the plugin package's semantic `version`.
 
+Plugins may contribute `file_action` entries to the managed file explorer. Each contribution names
+its target surface, eligible extensions and/or directory scope, and a declared plugin operation.
+It may also name a result field containing a managed file path; the host then offers that result as
+a download but still checks the user's file-read ACL through the normal file provider.
+The host renders these as contextual actions; it does not grant access from visibility alone.
+Implementations must validate their managed paths and use `InvocationContext` to authorize every
+source and destination resource they touch. The built-in `archive.core` contributes ZIP creation
+and extraction actions with bounded sizes, traversal/link rejection, staging, and atomic
+no-replace publication. These operations run in a blocking worker rather than on the daemon's
+async reactor.
+
+Plugins may also contribute a `file_opener` for managed files. Its `access` is `read_only` by
+default, including when older serialized contributions omit the field. An editor that saves files
+must declare `read_write`; the API then requires both `file.read` and `file.write` for the exact
+selected `file:/...` resource before invoking the opener. This does not grant access to sibling
+files or authorize the plugin's other operations. Each operation must still validate its paths and
+use `InvocationContext` for any additional resources it accesses. An opener may return the same
+allowlisted `component_tree` used by plugin workspaces; the file surface renders it with the shared
+shell components and routes its actions through normal API authorization.
+
 Package `version` values must use SemVer (`MAJOR.MINOR.PATCH`, with optional prerelease or build
 identifiers). The core validates the package version before it calls any plugin lifecycle method.
 
-For `native`, `export`, `capabilities`, `fuel`, and `max_memory_bytes` are forbidden. Native
+For `native`, `export`, `invocation_abi_version`, `capabilities`, `fuel`, and
+`max_memory_bytes` are forbidden. Native
 payloads additionally require the stable HomeKhelper C ABI descriptor and must match the signed
-manifest's id, name, and version. For `wasm`, `export` is required; only the explicit
+manifest's id, name, and version. See the [native SDK guide](native-sdk.md) and checked-in C header
+for the exact v1 layout and callback ownership rules. For `wasm`, `export` is required; only the explicit
 `plugin.state` and `notifications` capability names are accepted. No WASI, raw filesystem,
 network, process, or secret capability is available.
+
+`invocation_abi_version` is optional and defaults to legacy ABI `1`, which calls a no-argument
+export and returns a generic completion status. Version `2` enables bounded JSON operation input
+and output through guest memory; it requires the `memory`, `alloc(i32) -> i32`, and selected
+`(i32, i32) -> i64` operation exports described in the [WASM SDK guide](wasm-sdk.md). Hosts reject
+unknown versions before registering the plugin. Keep the field omitted for existing v1 guests.
 
 An administrator can unload or reload an extension already present in the active signed generation:
 

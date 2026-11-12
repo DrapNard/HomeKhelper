@@ -30,8 +30,9 @@ A native plugin must use a deliberately stable, versioned plugin
 boundary. HomeKhelper must not assume that Rust's internal ABI is stable
 across compiler releases.
 
-The SDK may expose ergonomic Rust traits while translating them at the
-binary boundary to ABI-safe structures or IPC.
+The public C ABI v1 is defined in the
+[native SDK guide](native-sdk.md) and checked-in header. Rust wrappers may expose ergonomic APIs,
+but must translate at the binary boundary to the versioned ABI-safe structures.
 
 Native plugins are high-trust code. Installation must clearly
 communicate their privilege level.

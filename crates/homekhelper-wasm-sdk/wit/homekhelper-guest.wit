@@ -1,0 +1,41 @@
+package homekhelper:guest@1.0.0;
+
+/// Semantic contract for the HomeKhelper tier-2 guest API.
+///
+/// The production host currently consumes core WebAssembly modules, not component-model
+/// binaries. Its stable flattened import/export mapping is documented in
+/// `docs/plugins/wasm-sdk.md`.
+interface host {
+    /// Returns the host guest-API version. Current value: 1.
+    host-api-version: func() -> s32;
+
+    /// Returns 1 only when a known capability code is granted for this invocation.
+    capability-granted: func(capability: s32) -> s32;
+
+    /// Returns the JSON operation ABI version implemented by this host. Current value: 2.
+    invocation-abi-version: func() -> s32;
+}
+
+/// Typed semantic operation values carried by the versioned JSON byte ABI below.
+/// This source-level contract generates guest Rust types; it does not imply that the host
+/// executes a component-model binary or performs WIT canonical-ABI adaptation.
+interface plugin-operation {
+    record operation-input {
+        payload: string,
+    }
+
+    record operation-result {
+        json: string,
+    }
+}
+
+world plugin {
+    import host;
+    export plugin-operation;
+    /// Guest allocator for the bounded host-provided JSON input buffer.
+    export alloc: func(size: s32) -> s32;
+
+    /// Run one operation. The host writes UTF-8 JSON into guest memory at `input-pointer`.
+    /// Return `(result-length << 32) | result-pointer`; the result bytes must be UTF-8 JSON.
+    export run: func(input-pointer: s32, input-length: s32) -> u64;
+}

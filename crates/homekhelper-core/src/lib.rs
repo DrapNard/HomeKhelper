@@ -18,6 +18,8 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 const ACL_NAMESPACE: &str = "policy.acl";
+const ACL_REVISION_NAMESPACE: &str = "policy.metadata";
+const ACL_REVISION_KEY: &str = "revision";
 const AUDIT_NAMESPACE: &str = "audit.records";
 const AUDIT_RETENTION: usize = 10_000;
 const MAX_AUDIT_SUBJECT_CHARS: usize = 128;
@@ -368,24 +370,247 @@ pub struct PolicyEngine {
     // the idle footprint smaller than a concurrent map and no lock is held over await.
     providers: RwLock<HashMap<String, Arc<dyn PolicyProvider>>>,
     state: StateStore,
+    events: EventBus,
 }
 
 impl PolicyEngine {
     pub fn new(state: StateStore) -> Self {
+        Self::with_events(state, EventBus::default())
+    }
+
+    pub fn with_events(state: StateStore, events: EventBus) -> Self {
         Self {
             providers: RwLock::new(HashMap::new()),
             state,
+            events,
         }
     }
 
     pub fn upsert_rule(&self, rule: &AclRule) -> Result<()> {
         validate_acl_rule(rule)?;
-        self.state
-            .put(ACL_NAMESPACE, &rule.id, &serde_json::to_string(rule)?)
+        let serialized = serde_json::to_string(rule)?;
+        let revision = self.state.transaction(|transaction| {
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (ACL_NAMESPACE, &rule.id, serialized),
+            )?;
+            let previous = transaction
+                .query_row(
+                    "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                    (ACL_REVISION_NAMESPACE, ACL_REVISION_KEY),
+                    |row| row.get::<_, String>(0),
+                )?;
+            let revision = previous
+                .parse::<u64>()
+                .map_err(|_| anyhow!("stored ACL policy revision is invalid"))?
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("ACL policy revision is exhausted"))?;
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (ACL_REVISION_NAMESPACE, ACL_REVISION_KEY, revision.to_string()),
+            )?;
+            Ok(revision)
+        })?;
+        self.publish_policy_changed(revision);
+        Ok(())
     }
 
     pub fn remove_rule(&self, id: &str) -> Result<()> {
-        self.state.delete(ACL_NAMESPACE, id)
+        let revision = self.state.transaction(|transaction| {
+            let changed = transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (ACL_NAMESPACE, id),
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let previous = transaction
+                .query_row(
+                    "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                    (ACL_REVISION_NAMESPACE, ACL_REVISION_KEY),
+                    |row| row.get::<_, String>(0),
+                )?;
+            let revision = previous
+                .parse::<u64>()
+                .map_err(|_| anyhow!("stored ACL policy revision is invalid"))?
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("ACL policy revision is exhausted"))?;
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (ACL_REVISION_NAMESPACE, ACL_REVISION_KEY, revision.to_string()),
+            )?;
+            Ok(Some(revision))
+        })?;
+        if let Some(revision) = revision {
+            self.publish_policy_changed(revision);
+        }
+        Ok(())
+    }
+
+    fn publish_policy_changed(&self, revision: u64) {
+        self.events.publish(Event::new(
+            "policy.changed",
+            "homekhelper-core",
+            serde_json::json!({"revision": revision}),
+        ));
+    }
+
+    pub fn revision(&self) -> Result<u64> {
+        self.state
+            .get(ACL_REVISION_NAMESPACE, ACL_REVISION_KEY)?
+            .map_or(Ok(0), |revision| {
+                revision
+                    .parse::<u64>()
+                    .map_err(|_| anyhow!("stored ACL policy revision is invalid"))
+            })
+    }
+
+    /// Atomically replace a complete set of rules owned by one namespaced provider. Every
+    /// incoming rule is validated before the transaction starts; then old matching rules are
+    /// removed and the new set is written in one SQLite commit. This prevents a failed policy
+    /// synchronization from exposing a partially-applied ACL snapshot.
+    pub fn replace_rules_with_id_prefix(&self, prefix: &str, rules: &[AclRule]) -> Result<()> {
+        self.replace_rules_with_id_prefix_and_revision_inner(prefix, rules, None)
+    }
+
+    /// Atomically replace a provider-owned rule set and persist a monotonic source revision.
+    /// The revision check and ACL replacement share one transaction, preventing concurrent
+    /// snapshots from both passing a stale pre-check and then applying out of order.
+    pub fn replace_rules_with_id_prefix_at_revision(
+        &self,
+        prefix: &str,
+        rules: &[AclRule],
+        revision_namespace: &str,
+        revision_key: &str,
+        revision: u64,
+    ) -> Result<()> {
+        for (label, value) in [
+            ("revision namespace", revision_namespace),
+            ("revision key", revision_key),
+        ] {
+            if value.is_empty()
+                || value.len() > 128
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            {
+                return Err(anyhow!("{label} must be a portable identifier"));
+            }
+        }
+        self.replace_rules_with_id_prefix_and_revision_inner(
+            prefix,
+            rules,
+            Some((revision_namespace, revision_key, revision)),
+        )
+    }
+
+    fn replace_rules_with_id_prefix_and_revision_inner(
+        &self,
+        prefix: &str,
+        rules: &[AclRule],
+        revision_checkpoint: Option<(&str, &str, u64)>,
+    ) -> Result<()> {
+        if prefix.is_empty()
+            || prefix.len() > 128
+            || !prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(anyhow!("ACL rule prefix must be a portable identifier"));
+        }
+
+        let mut serialized_rules = Vec::with_capacity(rules.len());
+        let mut ids = std::collections::BTreeSet::new();
+        for rule in rules {
+            validate_acl_rule(rule)?;
+            if !rule.id.starts_with(prefix) {
+                return Err(anyhow!(
+                    "replacement ACL rule is outside the requested prefix"
+                ));
+            }
+            if !ids.insert(rule.id.as_str()) {
+                return Err(anyhow!("replacement ACL set contains duplicate rule ids"));
+            }
+            serialized_rules.push((rule.id.clone(), serde_json::to_string(rule)?));
+        }
+
+        let changed_revision = self.state.transaction(|transaction| {
+            if let Some((namespace, key, revision)) = revision_checkpoint {
+                let previous_revision = {
+                    let mut statement = transaction
+                        .prepare("SELECT value FROM kv WHERE namespace=?1 AND key=?2")?;
+                    let mut rows = statement.query((namespace, key))?;
+                    match rows.next()? {
+                        Some(row) => {
+                            let value: String = row.get(0)?;
+                            value
+                                .parse::<u64>()
+                                .map_err(|_| anyhow!("stored policy revision is invalid"))?
+                        }
+                        None => 0,
+                    }
+                };
+                if revision <= previous_revision {
+                    return Err(anyhow!(
+                        "policy snapshot revision is not newer than the applied revision"
+                    ));
+                }
+            }
+
+            let existing = {
+                let mut statement = transaction
+                    .prepare("SELECT key,value FROM kv WHERE namespace=?1 AND substr(key,1,?2)=?3 ORDER BY key")?;
+                let rows = statement
+                    .query_map((ACL_NAMESPACE, prefix.len() as i64, prefix), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let mut desired = serialized_rules.clone();
+            desired.sort_by(|left, right| left.0.cmp(&right.0));
+            let changed = existing != desired;
+            for (key, _) in existing {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (ACL_NAMESPACE, key),
+                )?;
+            }
+            for (id, value) in &serialized_rules {
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                    (ACL_NAMESPACE, id, value),
+                )?;
+            }
+            if let Some((namespace, key, revision)) = revision_checkpoint {
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (namespace, key, revision.to_string()),
+                )?;
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let previous = transaction
+                .query_row(
+                    "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                    (ACL_REVISION_NAMESPACE, ACL_REVISION_KEY),
+                    |row| row.get::<_, String>(0),
+                )?;
+            let revision = previous
+                .parse::<u64>()
+                .map_err(|_| anyhow!("stored ACL policy revision is invalid"))?
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("ACL policy revision is exhausted"))?;
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (ACL_REVISION_NAMESPACE, ACL_REVISION_KEY, revision.to_string()),
+            )?;
+            Ok(Some(revision))
+        })?;
+        if let Some(revision) = changed_revision {
+            self.publish_policy_changed(revision);
+        }
+        Ok(())
     }
 
     pub fn rules(&self) -> Result<Vec<AclRule>> {
@@ -803,15 +1028,58 @@ fn validate_ui_contributions(plugin: &dyn Plugin) -> Result<()> {
             }
             _ => {}
         }
-        let UiContribution::FileOpener {
+        let (
             id,
             targets,
             extensions,
+            directories,
             operation,
-            ..
-        } = contribution
-        else {
-            continue;
+            title,
+            description,
+            is_opener,
+            download_result_field,
+        ) = match &contribution {
+            UiContribution::FileOpener {
+                id,
+                targets,
+                extensions,
+                operation,
+                title,
+                description,
+                ..
+            } => (
+                id,
+                targets,
+                extensions,
+                false,
+                operation,
+                title,
+                description,
+                true,
+                &None,
+            ),
+            UiContribution::FileAction {
+                id,
+                targets,
+                extensions,
+                directories,
+                download_result_field,
+                operation,
+                title,
+                description,
+                ..
+            } => (
+                id,
+                targets,
+                extensions,
+                *directories,
+                operation,
+                title,
+                description,
+                false,
+                download_result_field,
+            ),
+            _ => continue,
         };
         if id.is_empty()
             || id.len() > 96
@@ -819,11 +1087,27 @@ fn validate_ui_contributions(plugin: &dyn Plugin) -> Result<()> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         {
-            return Err(anyhow!("file opener id is not portable"));
+            return Err(anyhow!("file contribution id is not portable"));
         }
-        if targets.is_empty() || extensions.is_empty() || extensions.len() > 64 {
+        if title.is_empty() || title.len() > 128 || description.len() > 512 {
+            return Err(anyhow!("file contribution title or description is invalid"));
+        }
+        if download_result_field.as_ref().is_some_and(|field| {
+            field.is_empty()
+                || field.len() > 64
+                || !field
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        }) {
+            return Err(anyhow!("file action download result field is invalid"));
+        }
+        if targets.is_empty()
+            || extensions.len() > 64
+            || (is_opener && extensions.is_empty())
+            || (!is_opener && !directories && extensions.is_empty())
+        {
             return Err(anyhow!(
-                "file opener must declare bounded targets and extensions"
+                "file contribution must declare bounded targets and scope"
             ));
         }
         if extensions.iter().any(|extension| {
@@ -835,8 +1119,11 @@ fn validate_ui_contributions(plugin: &dyn Plugin) -> Result<()> {
         }) {
             return Err(anyhow!("file opener extension is invalid"));
         }
-        if !operations.iter().any(|candidate| candidate.id == operation) {
-            return Err(anyhow!("file opener references an unknown operation"));
+        if !operations
+            .iter()
+            .any(|candidate| candidate.id == *operation)
+        {
+            return Err(anyhow!("file contribution references an unknown operation"));
         }
     }
     Ok(())
@@ -875,7 +1162,7 @@ impl Core {
                 state.clone(),
                 host_os,
             )),
-            policy: Arc::new(PolicyEngine::new(state.clone())),
+            policy: Arc::new(PolicyEngine::with_events(state.clone(), events.clone())),
             platform,
             scheduler: Arc::new(Scheduler::new(state.clone())),
             events,
@@ -902,6 +1189,41 @@ mod tests {
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
+
+    #[tokio::test]
+    async fn acl_mutations_advance_durable_revision_and_publish_after_commit() {
+        let state = StateStore::open(":memory:").unwrap();
+        let events = EventBus::default();
+        let mut receiver = events.subscribe();
+        let policy = PolicyEngine::with_events(state, events);
+
+        assert_eq!(policy.revision().unwrap(), 0);
+        let rule = AclRule {
+            id: "revision-test".into(),
+            priority: 10,
+            subject: AclSubject::Everyone,
+            resource: "app:media".into(),
+            action: "app.view".into(),
+            effect: AclEffect::Allow,
+        };
+        policy.upsert_rule(&rule).unwrap();
+        let first = receiver.recv().await.unwrap();
+        assert_eq!(first.topic, "policy.changed");
+        assert_eq!(first.payload["revision"], 1);
+        assert_eq!(policy.revision().unwrap(), 1);
+
+        policy.remove_rule("missing-rule").unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(policy.revision().unwrap(), 1);
+
+        policy.remove_rule("revision-test").unwrap();
+        let second = receiver.recv().await.unwrap();
+        assert_eq!(second.payload["revision"], 2);
+        assert_eq!(policy.revision().unwrap(), 2);
+    }
 
     struct TestPlugin {
         id: String,
@@ -955,6 +1277,7 @@ mod tests {
 
     struct FileOpenerPlugin {
         opener_operation: String,
+        download_result_field: String,
     }
 
     #[async_trait]
@@ -971,14 +1294,27 @@ mod tests {
         }
 
         fn ui(&self) -> Vec<UiContribution> {
-            vec![UiContribution::FileOpener {
-                id: "archive.open".into(),
-                title: "Archive viewer".into(),
-                description: "Open supported archives in a controlled workspace.".into(),
-                targets: vec![homekhelper_plugin_api::FileOpenTarget::Managed],
-                extensions: vec!["zip".into(), "tar.gz".into()],
-                operation: self.opener_operation.clone(),
-            }]
+            vec![
+                UiContribution::FileOpener {
+                    id: "archive.open".into(),
+                    title: "Archive viewer".into(),
+                    description: "Open supported archives in a controlled workspace.".into(),
+                    targets: vec![homekhelper_plugin_api::FileOpenTarget::Managed],
+                    access: homekhelper_plugin_api::FileOpenAccess::ReadOnly,
+                    extensions: vec!["zip".into(), "tar.gz".into()],
+                    operation: self.opener_operation.clone(),
+                },
+                UiContribution::FileAction {
+                    id: "archive.create".into(),
+                    title: "Create archive".into(),
+                    description: "Create a new archive from this folder.".into(),
+                    targets: vec![homekhelper_plugin_api::FileOpenTarget::Managed],
+                    extensions: vec![],
+                    directories: true,
+                    download_result_field: Some(self.download_result_field.clone()),
+                    operation: self.opener_operation.clone(),
+                },
+            ]
         }
 
         fn operations(&self) -> Vec<homekhelper_plugin_api::PluginOperation> {
@@ -1265,6 +1601,130 @@ mod tests {
         assert!(validate_acl_rule(&rule).is_err());
     }
 
+    #[test]
+    fn replacing_provider_acl_rules_is_atomic_and_preserves_local_rules() {
+        let state = StateStore::open(":memory:").unwrap();
+        let policy = PolicyEngine::new(state.clone());
+        let rule = |id: &str, resource: &str| AclRule {
+            id: id.into(),
+            priority: 10,
+            subject: AclSubject::Everyone,
+            resource: resource.into(),
+            action: "app.view".into(),
+            effect: AclEffect::Allow,
+        };
+
+        policy
+            .upsert_rule(&rule("local-family", "app:photos"))
+            .unwrap();
+        policy
+            .upsert_rule(&rule("node-policy.old", "app:old"))
+            .unwrap();
+        policy
+            .replace_rules_with_id_prefix("node-policy.", &[rule("node-policy.new", "app:new")])
+            .unwrap();
+        let active = policy.rules().unwrap();
+        assert!(active.iter().any(|entry| entry.id == "local-family"));
+        assert!(active.iter().any(|entry| entry.id == "node-policy.new"));
+        assert!(!active.iter().any(|entry| entry.id == "node-policy.old"));
+
+        // Invalid replacement input is rejected before the transaction, leaving the active
+        // provider rules intact rather than partially removing the old snapshot.
+        assert!(
+            policy
+                .replace_rules_with_id_prefix(
+                    "node-policy.",
+                    &[rule("unowned-rule", "app:invalid")],
+                )
+                .is_err()
+        );
+        let after_failure = policy.rules().unwrap();
+        assert!(
+            after_failure
+                .iter()
+                .any(|entry| entry.id == "node-policy.new")
+        );
+        assert!(after_failure.iter().any(|entry| entry.id == "local-family"));
+    }
+
+    #[test]
+    fn provider_acl_revision_and_replacement_commit_as_one_monotonic_transition() {
+        let state = StateStore::open(":memory:").unwrap();
+        let policy = PolicyEngine::new(state.clone());
+        let local = AclRule {
+            id: "local-break-glass".into(),
+            priority: 100,
+            subject: AclSubject::Role("administrator".into()),
+            resource: "*".into(),
+            action: "*".into(),
+            effect: AclEffect::Allow,
+        };
+        let imported = AclRule {
+            id: "node-policy.primary-rule".into(),
+            priority: 10,
+            subject: AclSubject::Everyone,
+            resource: "app:media".into(),
+            action: "app.view".into(),
+            effect: AclEffect::Allow,
+        };
+        policy.upsert_rule(&local).unwrap();
+        policy
+            .replace_rules_with_id_prefix_at_revision(
+                "node-policy.",
+                std::slice::from_ref(&imported),
+                "nodes.policy-sync",
+                "primary",
+                4,
+            )
+            .unwrap();
+
+        // A stale snapshot cannot clear rules or advance the stored checkpoint.
+        assert!(
+            policy
+                .replace_rules_with_id_prefix_at_revision(
+                    "node-policy.",
+                    &[],
+                    "nodes.policy-sync",
+                    "primary",
+                    4,
+                )
+                .is_err()
+        );
+        assert!(
+            policy
+                .rules()
+                .unwrap()
+                .iter()
+                .any(|rule| rule.id == imported.id)
+        );
+        assert_eq!(
+            state.get("nodes.policy-sync", "primary").unwrap(),
+            Some("4".into())
+        );
+
+        // A genuinely newer empty snapshot clears only the provider-owned ACL set.
+        policy
+            .replace_rules_with_id_prefix_at_revision(
+                "node-policy.",
+                &[],
+                "nodes.policy-sync",
+                "primary",
+                5,
+            )
+            .unwrap();
+        let rules = policy.rules().unwrap();
+        assert!(rules.iter().any(|rule| rule.id == local.id));
+        assert!(
+            rules
+                .iter()
+                .all(|rule| !rule.id.starts_with("node-policy."))
+        );
+        assert_eq!(
+            state.get("nodes.policy-sync", "primary").unwrap(),
+            Some("5".into())
+        );
+    }
+
     #[tokio::test]
     async fn network_and_context_subjects_require_matching_trusted_context() {
         let state = StateStore::open(":memory:").unwrap();
@@ -1541,15 +2001,22 @@ mod tests {
     }
 
     #[test]
-    fn file_opener_must_reference_a_real_plugin_operation() {
+    fn file_contributions_must_reference_a_real_plugin_operation() {
         let valid = Arc::new(FileOpenerPlugin {
             opener_operation: "open".into(),
+            download_result_field: "created".into(),
         });
         assert!(validate_ui_contributions(valid.as_ref()).is_ok());
         let invalid = Arc::new(FileOpenerPlugin {
             opener_operation: "not-registered".into(),
+            download_result_field: "created".into(),
         });
         assert!(validate_ui_contributions(invalid.as_ref()).is_err());
+        let invalid_download_field = Arc::new(FileOpenerPlugin {
+            opener_operation: "open".into(),
+            download_result_field: "../path".into(),
+        });
+        assert!(validate_ui_contributions(invalid_download_field.as_ref()).is_err());
     }
 
     #[test]

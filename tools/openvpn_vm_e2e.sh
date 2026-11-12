@@ -76,16 +76,52 @@ login=$(curl --fail --silent --show-error --cookie-jar "$jar" \
   http://127.0.0.1:9080/api/v1/auth/login)
 csrf=$(printf '%s' "$login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
 test -n "$csrf"
+elevation_challenge=$(curl --fail --silent --show-error --cookie "$jar" \
+  --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+  --data "$(python3 - "$HOMEKHELPER_VM_ADMIN_PASSWORD" <<'PY'
+import json
+import sys
+print(json.dumps({"password": sys.argv[1]}))
+PY
+)" http://127.0.0.1:9080/api/v1/auth/host-access-token/challenge)
+elevation_token=$(printf '%s' "$elevation_challenge" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token", ""))')
+[[ -n $elevation_token ]] || {
+  echo 'OpenVPN administrator step-up did not issue an elevation token' >&2
+  exit 1
+}
 post() {
   curl --fail --silent --show-error --cookie "$jar" --header "x-csrf-token: $csrf" \
     --header 'content-type: application/json' --data "$2" \
     "http://127.0.0.1:9080/api/v1/plugins/$1"
 }
+elevated_post() {
+  local operation=$1 body=$2 response http_status response_body endpoint
+  endpoint="/api/v1/plugins/$operation"
+  response=$(curl --config <(printf 'header = "x-homekhelper-host-access-token: %s\n' "$elevation_token") \
+    --silent --show-error --cookie "$jar" --header "x-csrf-token: $csrf" \
+    --header 'content-type: application/json' --data "$body" \
+    --write-out $'\n__HOMEKHELPER_HTTP_STATUS__%{http_code}' \
+    "http://127.0.0.1:9080/api/v1/plugins/$operation") || {
+      printf 'OpenVPN POST %s failed before an HTTP response\n' "$endpoint" >&2
+      return 1
+    }
+  http_status=${response##*$'\n__HOMEKHELPER_HTTP_STATUS__'}
+  response_body=${response%$'\n__HOMEKHELPER_HTTP_STATUS__'*}
+  if [[ ! $http_status =~ ^2[0-9][0-9]$ ]]; then
+    printf 'OpenVPN POST %s returned HTTP %s; response body (max 2048 bytes): ' \
+      "$endpoint" "$http_status" >&2
+    printf '%s' "$response_body" | head -c 2048 >&2
+    printf '\n' >&2
+    return 1
+  fi
+  printf '%s' "$response_body"
+}
 
 plugins=$(curl --fail --silent --show-error --cookie "$jar" http://127.0.0.1:9080/api/v1/plugins)
 printf '%s' "$plugins" | grep --quiet 'vpn.openvpn'
 post 'vpn.openvpn/operations/upsert_server_plan' "{\"id\":\"$id\",\"bind_address\":\"127.0.0.1\",\"port\":$port,\"network\":\"10.241.0.0/24\",\"ca_secret_key\":\"vpn.openvpn.${id}.ca\",\"certificate_secret_key\":\"vpn.openvpn.${id}.certificate\",\"private_key_secret_key\":\"vpn.openvpn.${id}.private-key\"}" >/dev/null
-post 'vpn.openvpn/operations/apply_server_plan' "{\"id\":\"$id\"}" | grep --quiet '"applied":true'
+elevated_post 'vpn.openvpn/operations/apply_server_plan' "{\"id\":\"$id\"}" | grep --quiet '"applied":true'
 systemctl is-active --quiet "homekhelper-openvpn@${id}.service"
 for attempt in 1 2 3 4 5; do
   ss --udp --numeric --listening | grep --quiet ":${port}" && break
@@ -102,19 +138,29 @@ test ! -e /etc/openvpn/${id}.conf
 cp -- "$runtime/server.key" "$test_root/active.key"
 printf '%s\n' 'not a PEM private key' > "$test_root/invalid.key"
 put_secret "vpn.openvpn.${id}.private-key" "$test_root/invalid.key"
-if post 'vpn.openvpn/operations/apply_server_plan' "{\"id\":\"$id\"}" >/dev/null 2>&1; then
+if elevated_post 'vpn.openvpn/operations/apply_server_plan' "{\"id\":\"$id\"}" >/dev/null 2>&1; then
   echo 'OpenVPN helper accepted invalid replacement credentials' >&2
   exit 1
 fi
 cmp -- "$test_root/active.key" "$runtime/server.key"
 systemctl is-active --quiet "homekhelper-openvpn@${id}.service"
 
-post 'vpn.openvpn/operations/stop_server' "{\"id\":\"$id\"}" | grep --quiet '"stopped":true'
+stop_started=$(date +%s)
+elevated_post 'vpn.openvpn/operations/stop_server' "{\"id\":\"$id\"}" | grep --quiet '"stopped":true'
+stop_elapsed=$(( $(date +%s) - stop_started ))
+test "$stop_elapsed" -lt 20 || {
+  echo "OpenVPN shutdown exceeded its bounded stop window (${stop_elapsed}s)" >&2
+  exit 1
+}
 if systemctl is-active --quiet "homekhelper-openvpn@${id}.service"; then
   echo 'OpenVPN service remained active after typed stop' >&2
   exit 1
 fi
 test ! -e "$runtime"
+if ip link show dev tun0 >/dev/null 2>&1; then
+  echo 'OpenVPN left its transient TUN device behind after stop' >&2
+  exit 1
+fi
 REMOTE
 
 printf '%s\n' 'OpenVPN VM integration test passed.'

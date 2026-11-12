@@ -22,6 +22,10 @@ pub struct Config {
     /// Optional restricted Unix socket served by `homekhelper-privileged` on Linux. Leaving it
     /// unset keeps share definitions configuration-only rather than pretending they are live.
     pub privileged_socket: Option<PathBuf>,
+    /// Enable `volumes/<root>/<app>/<volume>` backup sources backed by privileged Btrfs snapshot
+    /// leases. This is opt-in and requires the Linux privileged helper socket.
+    #[serde(default)]
+    pub backup_app_volume_snapshots: bool,
     pub docker_runtime: bool,
     /// Podman is optional and has no daemon cost unless explicitly enabled.
     pub podman_runtime: bool,
@@ -57,6 +61,7 @@ pub struct Config {
     /// Destructive disk formatting remains an explicit optional provider. It requires the same
     /// restricted helper socket as other system mutations and is disabled by default.
     pub storage_format_runtime: bool,
+    pub storage_luks_runtime: bool,
     /// Optional Caddy provider for validated reverse-proxy publications. It requires the narrow
     /// privileged helper socket and remains absent until explicitly enabled.
     pub caddy_runtime: bool,
@@ -68,9 +73,12 @@ pub struct Config {
     /// Optional Unbound provider. Its base resolver configuration and listener remain
     /// administrator-owned; HomeKhelper can only render an explicitly included fragment.
     pub unbound_runtime: bool,
-    /// Optional OpenVSCode sidecar. It remains absent until explicitly enabled and requires a
-    /// container runtime plus the restricted privileged-helper socket.
+    /// Enable the bounded Linux OpenVSCode runtime. It stays off by default and requires a
+    /// digest-pinned image, the privileged helper, and a separately routed HTTPS editor origin.
     pub openvscode_runtime: bool,
+    /// Isolated HTTPS origin settings. `wildcard_tls_route_ready` is an operator attestation;
+    /// HomeKhelper does not inspect the external Caddy route or certificate.
+    pub openvscode: Option<OpenVsCodeSettings>,
     /// The Tailnet policy bridge is optional. It remains completely absent from the runtime and
     /// web UI until a real identity source is configured by an administrator.
     pub tailnet_policy: bool,
@@ -87,6 +95,14 @@ pub struct Config {
     /// Optional WebAuthn relying-party configuration. Passkeys are unavailable unless all three
     /// values are configured, keeping the dependency and ceremony state dormant by default.
     pub webauthn: Option<WebauthnSettings>,
+    /// Optional HTTPS endpoint for an operator-managed plugin builder. Its response signing key
+    /// is pinned locally; browsers can submit only plugin identifiers and SemVer requirements.
+    pub plugin_builder_url: Option<String>,
+    pub plugin_builder_public_key: Option<PathBuf>,
+    /// Private bearer credential file required for all plugin builder requests.
+    pub plugin_builder_token_file: Option<PathBuf>,
+    /// Optional private CA used only to authenticate the configured plugin builder.
+    pub plugin_builder_ca_certificate: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,6 +130,18 @@ pub struct WebauthnSettings {
     pub rp_name: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenVsCodeSettings {
+    pub origin_suffix: String,
+    pub dashboard_origin: String,
+    pub image: String,
+    pub public_port: u16,
+    pub gateway_listen: SocketAddr,
+    /// Operator attestation that Caddy has the wildcard TLS certificate and host route installed.
+    /// This is not verified against Caddy's live configuration by HomeKhelper.
+    pub wildcard_tls_route_ready: bool,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -124,6 +152,7 @@ impl Default for Config {
             trusted_proxy_ips: Vec::new(),
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
+            backup_app_volume_snapshots: false,
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
@@ -140,16 +169,22 @@ impl Default for Config {
             host_files_runtime: false,
             power_runtime: false,
             storage_format_runtime: false,
+            storage_luks_runtime: false,
             caddy_runtime: false,
             traefik_runtime: false,
             dnsmasq_runtime: false,
             unbound_runtime: false,
             openvscode_runtime: false,
+            openvscode: None,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
             oidc_provider: None,
             webauthn: None,
+            plugin_builder_url: None,
+            plugin_builder_public_key: None,
+            plugin_builder_token_file: None,
+            plugin_builder_ca_certificate: None,
         }
     }
 }
@@ -189,6 +224,10 @@ impl Config {
                 bail!("HOMEKHELPER_PRIVILEGED_SOCKET cannot be empty")
             }
             config.privileged_socket = Some(PathBuf::from(path));
+        }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_BACKUP_APP_VOLUME_SNAPSHOTS") {
+            config.backup_app_volume_snapshots =
+                parse_bool("HOMEKHELPER_BACKUP_APP_VOLUME_SNAPSHOTS", &enabled)?;
         }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_DOCKER_RUNTIME") {
             config.docker_runtime = parse_bool("HOMEKHELPER_DOCKER_RUNTIME", &enabled)?;
@@ -245,6 +284,9 @@ impl Config {
             config.storage_format_runtime =
                 parse_bool("HOMEKHELPER_STORAGE_FORMAT_RUNTIME", &enabled)?;
         }
+        if let Ok(enabled) = std::env::var("HOMEKHELPER_STORAGE_LUKS_RUNTIME") {
+            config.storage_luks_runtime = parse_bool("HOMEKHELPER_STORAGE_LUKS_RUNTIME", &enabled)?;
+        }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_CADDY_RUNTIME") {
             config.caddy_runtime = parse_bool("HOMEKHELPER_CADDY_RUNTIME", &enabled)?;
         }
@@ -260,6 +302,36 @@ impl Config {
         if let Ok(enabled) = std::env::var("HOMEKHELPER_OPENVSCODE_RUNTIME") {
             config.openvscode_runtime = parse_bool("HOMEKHELPER_OPENVSCODE_RUNTIME", &enabled)?;
         }
+        if let Ok(suffix) = std::env::var("HOMEKHELPER_OPENVSCODE_ORIGIN_SUFFIX") {
+            let dashboard_origin = std::env::var("HOMEKHELPER_DASHBOARD_ORIGIN")
+                .context("HOMEKHELPER_DASHBOARD_ORIGIN is required with OpenVSCode")?;
+            let image = std::env::var("HOMEKHELPER_OPENVSCODE_IMAGE")
+                .context("HOMEKHELPER_OPENVSCODE_IMAGE is required with OpenVSCode")?;
+            let public_port = std::env::var("HOMEKHELPER_OPENVSCODE_PUBLIC_PORT")
+                .unwrap_or_else(|_| "443".to_owned())
+                .parse()
+                .context("HOMEKHELPER_OPENVSCODE_PUBLIC_PORT must be a valid port")?;
+            let gateway_listen = std::env::var("HOMEKHELPER_OPENVSCODE_GATEWAY_LISTEN")
+                .unwrap_or_else(|_| "127.0.0.1:39002".to_owned())
+                .parse()
+                .context("HOMEKHELPER_OPENVSCODE_GATEWAY_LISTEN must be an IP and port")?;
+            let wildcard_tls_route_ready =
+                match std::env::var("HOMEKHELPER_OPENVSCODE_WILDCARD_TLS_ROUTE_READY") {
+                    Ok(value) => {
+                        parse_bool("HOMEKHELPER_OPENVSCODE_WILDCARD_TLS_ROUTE_READY", &value)?
+                    }
+                    Err(std::env::VarError::NotPresent) => false,
+                    Err(error) => return Err(error.into()),
+                };
+            config.openvscode = Some(OpenVsCodeSettings {
+                origin_suffix: suffix,
+                dashboard_origin,
+                image,
+                public_port,
+                gateway_listen,
+                wildcard_tls_route_ready,
+            });
+        }
         if let Ok(enabled) = std::env::var("HOMEKHELPER_TAILNET_POLICY") {
             config.tailnet_policy = parse_bool("HOMEKHELPER_TAILNET_POLICY", &enabled)?;
         }
@@ -273,6 +345,22 @@ impl Config {
         config.oidc = oidc_from_environment()?;
         config.oidc_provider = oidc_provider_from_environment()?;
         config.webauthn = webauthn_from_environment()?;
+        config.plugin_builder_url = std::env::var("HOMEKHELPER_PLUGIN_BUILDER_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        config.plugin_builder_public_key = std::env::var("HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from);
+        config.plugin_builder_token_file = std::env::var("HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from);
+        config.plugin_builder_ca_certificate =
+            std::env::var("HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from);
         validate_security(&config)?;
         Ok(config)
     }
@@ -409,6 +497,49 @@ fn oidc_provider_from_environment() -> Result<Option<OidcProviderSettings>> {
 }
 
 fn validate_security(config: &Config) -> Result<()> {
+    match (
+        config.plugin_builder_url.as_deref(),
+        config.plugin_builder_public_key.as_ref(),
+        config.plugin_builder_token_file.as_ref(),
+    ) {
+        (Some(url), Some(public_key), Some(token_file)) => {
+            let url = url::Url::parse(url)
+                .context("HOMEKHELPER_PLUGIN_BUILDER_URL must be a valid HTTPS URL")?;
+            if url.scheme() != "https"
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                bail!(
+                    "HOMEKHELPER_PLUGIN_BUILDER_URL must be HTTPS without credentials, query, or fragment"
+                )
+            }
+            if !public_key.is_absolute() {
+                bail!("HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY must be an absolute path")
+            }
+            if !token_file.is_absolute() {
+                bail!("HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE must be an absolute path")
+            }
+        }
+        (None, None, None) => {
+            if config.plugin_builder_ca_certificate.is_some() {
+                bail!("HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE requires a configured builder")
+            }
+        }
+        _ => bail!(
+            "HOMEKHELPER_PLUGIN_BUILDER_URL, HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY, and HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE must be configured together"
+        ),
+    }
+    if config.plugin_builder_url.is_some() && config.privileged_socket.is_none() {
+        bail!("plugin builder installs require HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
+    if let Some(certificate) = &config.plugin_builder_ca_certificate
+        && !certificate.is_absolute()
+    {
+        bail!("HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE must be an absolute path")
+    }
     if config.dev_bootstrap_auth && !config.listen.ip().is_loopback() {
         bail!(
             "HOMEKHELPER_DEV_BOOTSTRAP_AUTH may only be enabled while listening on a loopback address"
@@ -430,6 +561,14 @@ fn validate_security(config: &Config) -> Result<()> {
     {
         bail!("HOMEKHELPER_PRIVILEGED_SOCKET must be an absolute Unix socket path")
     }
+    if config.backup_app_volume_snapshots {
+        if !cfg!(target_os = "linux") {
+            bail!("app-volume backup snapshots are available only on Linux")
+        }
+        if config.privileged_socket.is_none() {
+            bail!("HOMEKHELPER_BACKUP_APP_VOLUME_SNAPSHOTS requires HOMEKHELPER_PRIVILEGED_SOCKET")
+        }
+    }
     if config.docker_runtime && config.privileged_socket.is_none() {
         bail!("container runtimes require HOMEKHELPER_PRIVILEGED_SOCKET")
     }
@@ -444,6 +583,9 @@ fn validate_security(config: &Config) -> Result<()> {
     }
     if config.storage_format_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_STORAGE_FORMAT_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
+    }
+    if config.storage_luks_runtime && config.privileged_socket.is_none() {
+        bail!("HOMEKHELPER_STORAGE_LUKS_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
     if config.caddy_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_CADDY_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
@@ -460,12 +602,66 @@ fn validate_security(config: &Config) -> Result<()> {
     if config.wireguard_runtime && config.privileged_socket.is_none() {
         bail!("HOMEKHELPER_WIREGUARD_RUNTIME requires HOMEKHELPER_PRIVILEGED_SOCKET")
     }
-    if config.openvscode_runtime
-        && (!config.docker_runtime && !config.podman_runtime || config.privileged_socket.is_none())
-    {
-        bail!(
-            "HOMEKHELPER_OPENVSCODE_RUNTIME requires Docker or Podman and HOMEKHELPER_PRIVILEGED_SOCKET"
-        )
+    if config.openvscode_runtime {
+        let editor = config.openvscode.as_ref().context("OpenVSCode runtime requires HOMEKHELPER_OPENVSCODE_ORIGIN_SUFFIX, DASHBOARD_ORIGIN, and IMAGE")?;
+        if !cfg!(target_os = "linux")
+            || !config.external_tls
+            || !config.caddy_runtime
+            || !editor.wildcard_tls_route_ready
+        {
+            bail!(
+                "OpenVSCode requires Linux, TLS, the Caddy runtime, and an explicitly configured wildcard TLS route"
+            )
+        }
+        if config.privileged_socket.is_none() || !(config.docker_runtime || config.podman_runtime) {
+            bail!(
+                "OpenVSCode requires the privileged helper and a configured Docker or Podman runtime"
+            )
+        }
+        if !editor.gateway_listen.ip().is_loopback()
+            || editor.gateway_listen.port() == 0
+            || editor.public_port == 0
+        {
+            bail!("OpenVSCode gateway must use a nonzero loopback listener and public port")
+        }
+        if editor.origin_suffix.len() < 16
+            || editor.origin_suffix.contains('/')
+            || editor.origin_suffix.contains("..")
+            || editor.origin_suffix.ends_with("localhost")
+        {
+            bail!("OpenVSCode origin suffix is invalid")
+        }
+        let dashboard =
+            url::Url::parse(&editor.dashboard_origin).context("dashboard origin is invalid")?;
+        if dashboard.scheme() != "https"
+            || dashboard.host_str().is_none()
+            || dashboard.host_str().is_some_and(|host| {
+                host == editor.origin_suffix
+                    || host.ends_with(&format!(".{}", editor.origin_suffix))
+                    || editor.origin_suffix.ends_with(&format!(".{}", host))
+            })
+        {
+            bail!(
+                "OpenVSCode requires an HTTPS dashboard origin distinct from the editor hostname site"
+            )
+        }
+        if editor
+            .image
+            .split_once("@sha256:")
+            .is_none_or(|(_, digest)| {
+                digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        {
+            bail!("OpenVSCode image must be pinned by a SHA-256 digest")
+        }
+        let expected_state = PathBuf::from("/var/lib/homekhelper/homekhelper.db");
+        if config.state_path != expected_state {
+            bail!(
+                "OpenVSCode requires the privileged helper's fixed /var/lib/homekhelper files root"
+            )
+        }
+    } else if config.openvscode.is_some() {
+        // Settings alone never activate a listener or workload.
     }
     if config.apple_container_runtime && !cfg!(target_os = "macos") {
         bail!("HOMEKHELPER_APPLE_CONTAINER_RUNTIME is supported only on macOS")
@@ -530,6 +726,7 @@ fn linux_only_runtimes_requested(config: &Config) -> bool {
         || config.power_runtime
         || config.kvm_runtime
         || config.storage_format_runtime
+        || config.storage_luks_runtime
         || config.caddy_runtime
         || config.traefik_runtime
         || config.dnsmasq_runtime
@@ -574,6 +771,7 @@ mod tests {
             trusted_proxy_ips: Vec::new(),
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
+            backup_app_volume_snapshots: false,
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
@@ -590,16 +788,22 @@ mod tests {
             host_files_runtime: false,
             power_runtime: false,
             storage_format_runtime: false,
+            storage_luks_runtime: false,
             caddy_runtime: false,
             traefik_runtime: false,
             dnsmasq_runtime: false,
             unbound_runtime: false,
             openvscode_runtime: false,
+            openvscode: None,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
             oidc_provider: None,
             webauthn: None,
+            plugin_builder_url: None,
+            plugin_builder_public_key: None,
+            plugin_builder_token_file: None,
+            plugin_builder_ca_certificate: None,
         };
         assert!(validate_security(&exposed).is_err());
         let loopback = Config {
@@ -619,6 +823,7 @@ mod tests {
             trusted_proxy_ips: Vec::new(),
             managed_share_root: PathBuf::from("data/shares"),
             privileged_socket: None,
+            backup_app_volume_snapshots: false,
             docker_runtime: false,
             podman_runtime: false,
             zfs_runtime: false,
@@ -635,16 +840,22 @@ mod tests {
             host_files_runtime: false,
             power_runtime: false,
             storage_format_runtime: false,
+            storage_luks_runtime: false,
             caddy_runtime: false,
             traefik_runtime: false,
             dnsmasq_runtime: false,
             unbound_runtime: false,
             openvscode_runtime: false,
+            openvscode: None,
             tailnet_policy: false,
             tailnet_status_command: None,
             oidc: None,
             oidc_provider: None,
             webauthn: None,
+            plugin_builder_url: None,
+            plugin_builder_public_key: None,
+            plugin_builder_token_file: None,
+            plugin_builder_ca_certificate: None,
         };
         assert!(validate_security(&config).is_err());
         config.external_tls = true;
@@ -652,24 +863,24 @@ mod tests {
     }
 
     #[test]
-    fn openvscode_requires_an_explicit_container_runtime_and_helper() {
-        let mut config = Config {
+    fn openvscode_requires_a_fully_configured_separate_tls_origin() {
+        let config = Config {
             openvscode_runtime: true,
+            docker_runtime: true,
+            privileged_socket: Some(PathBuf::from("/run/homekhelper/privileged.sock")),
+            backup_app_volume_snapshots: false,
             ..Config::default()
         };
-        assert!(validate_security(&config).is_err());
-        config.docker_runtime = true;
-        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
-        assert_eq!(
-            validate_security(&config).is_ok(),
-            cfg!(target_os = "linux")
-        );
+        let error = validate_security(&config).unwrap_err().to_string();
+        assert!(error.contains("OpenVSCode runtime requires"));
+        assert!(!Config::default().openvscode_runtime);
     }
 
     #[test]
     fn privileged_socket_must_be_an_absolute_path() {
         let mut config = Config {
             privileged_socket: Some(PathBuf::from("run/helper.sock")),
+            backup_app_volume_snapshots: false,
             ..Config::default()
         };
         assert!(validate_security(&config).is_err());
@@ -740,6 +951,35 @@ mod tests {
     fn storage_format_runtime_requires_the_privileged_helper() {
         let mut config = Config {
             storage_format_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[test]
+    fn storage_luks_runtime_requires_the_privileged_helper() {
+        let mut config = Config {
+            storage_luks_runtime: true,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.privileged_socket = Some(PathBuf::from("/run/homekhelper/privileged.sock"));
+        assert_eq!(
+            validate_security(&config).is_ok(),
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[test]
+    fn app_volume_backup_snapshots_are_opt_in_and_require_the_linux_helper() {
+        assert!(!Config::default().backup_app_volume_snapshots);
+        let mut config = Config {
+            backup_app_volume_snapshots: true,
             ..Config::default()
         };
         assert!(validate_security(&config).is_err());
@@ -975,5 +1215,33 @@ mod tests {
         assert!(validate_security(&config).is_err());
         config.webauthn.as_mut().unwrap().origin = "https://home.example".into();
         assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn plugin_builder_requires_local_pinning_and_https() {
+        let mut config = Config {
+            plugin_builder_url: Some("https://builder.example/api/v1/plugins/build".into()),
+            plugin_builder_public_key: Some(PathBuf::from("/etc/homekhelper/builder.pub")),
+            plugin_builder_token_file: Some(PathBuf::from("/etc/homekhelper/builder.token")),
+            privileged_socket: Some(PathBuf::from("/run/homekhelper/privileged.sock")),
+            backup_app_volume_snapshots: false,
+            ..Config::default()
+        };
+        assert!(validate_security(&config).is_ok());
+
+        config.plugin_builder_token_file = None;
+        assert!(validate_security(&config).is_err());
+        config.plugin_builder_token_file = Some(PathBuf::from("relative.token"));
+        assert!(validate_security(&config).is_err());
+        config.plugin_builder_token_file = Some(PathBuf::from("/etc/homekhelper/builder.token"));
+
+        config.plugin_builder_url = Some("http://builder.example/api/v1/plugins/build".into());
+        assert!(validate_security(&config).is_err());
+        config.plugin_builder_url = Some("https://user:pass@builder.example/build".into());
+        assert!(validate_security(&config).is_err());
+        config.plugin_builder_url = Some("https://builder.example/build?token=secret".into());
+        assert!(validate_security(&config).is_err());
+        config.plugin_builder_url = None;
+        assert!(validate_security(&config).is_err());
     }
 }

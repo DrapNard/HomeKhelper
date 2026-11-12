@@ -9,15 +9,24 @@ rust-version.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 ed25519-dalek.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+semver.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 uuid.workspace = true
 homekhelper-api = { path = "../homekhelper-api" }
+homekhelper-auth = { path = "../homekhelper-auth" }
 homekhelper-config = { path = "../homekhelper-config" }
 homekhelper-core = { path = "../homekhelper-core" }
 homekhelper-oidc = { path = "../homekhelper-oidc" }
@@ -34,14 +43,19 @@ homekhelper-module-tailnet-policy = { path = "../../modules/tailnet-policy" }
 homekhelper-module-vpn-core = { path = "../../modules/vpn-core" }
 homekhelper-module-vpn-dns = { path = "../../modules/vpn-dns" }
 homekhelper-module-docker = { path = "../../modules/docker" }
+homekhelper-module-docker-hub = { path = "../../modules/docker-hub" }
 homekhelper-module-podman = { path = "../../modules/podman" }
 homekhelper-module-backup = { path = "../../modules/backup" }
 homekhelper-module-backup-sftp = { path = "../../modules/backup-sftp" }
+homekhelper-module-backup-s3 = { path = "../../modules/backup-s3" }
 homekhelper-module-backup-smb = { path = "../../modules/backup-smb" }
+homekhelper-module-backup-removable = { path = "../../modules/backup-removable" }
 homekhelper-module-sync = { path = "../../modules/sync" }
 homekhelper-module-storage = { path = "../../modules/storage" }
 homekhelper-module-storage-apfs = { path = "../../modules/storage-apfs" }
 homekhelper-module-storage-format = { path = "../../modules/storage-format" }
+homekhelper-module-storage-luks = { path = "../../modules/storage-luks" }
+homekhelper-module-storage-mount = { path = "../../modules/storage-mount" }
 homekhelper-module-smart = { path = "../../modules/smart" }
 homekhelper-module-monitoring = { path = "../../modules/monitoring" }
 homekhelper-module-network = { path = "../../modules/network" }
@@ -56,25 +70,33 @@ homekhelper-module-nodes-primary-secondary = { path = "../../modules/nodes-prima
 homekhelper-module-wireguard = { path = "../../modules/wireguard" }
 homekhelper-module-openvpn = { path = "../../modules/openvpn" }
 homekhelper-module-reverse-proxy = { path = "../../modules/reverse-proxy" }
+homekhelper-module-external-exposure = { path = "../../modules/external-exposure" }
+homekhelper-module-nat-pcp = { path = "../../modules/nat-pcp" }
 homekhelper-module-reverse-proxy-caddy = { path = "../../modules/reverse-proxy-caddy" }
 homekhelper-module-reverse-proxy-traefik = { path = "../../modules/reverse-proxy-traefik" }
 homekhelper-module-dns-core = { path = "../../modules/dns-core" }
 homekhelper-module-dns-filter = { path = "../../modules/dns-filter" }
 homekhelper-module-dns-dnsmasq = { path = "../../modules/dns-dnsmasq" }
 homekhelper-module-dns-unbound = { path = "../../modules/dns-unbound" }
+homekhelper-module-dns-cloudflare = { path = "../../modules/dns-cloudflare" }
 homekhelper-module-kvm = { path = "../../modules/kvm" }
 homekhelper-module-apple-container = { path = "../../modules/apple-container" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }
 homekhelper-privileged = { path = "../homekhelper-privileged" }
+homekhelper-backup-source = { path = "../homekhelper-backup-source" }
 homekhelper-wasm-runtime = { path = "../homekhelper-wasm-runtime" }
+libc.workspace = true
 
 homekhelper-module-files = { path = "../../modules/files" }
 homekhelper-module-files-host = { path = "../../modules/files-host" }
 homekhelper-module-archive = { path = "../../modules/archive" }
+homekhelper-module-office-preview = { path = "../../modules/office-preview" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 homekhelper-module-macos-virtualization = { path = "../../modules/macos-virtualization" }
 
 [dev-dependencies]
 wat.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true

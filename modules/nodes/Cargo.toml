@@ -16,10 +16,10 @@ homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
 homekhelper-core = { path = "../../crates/homekhelper-core" }
 homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
+homekhelper-auth = { path = "../../crates/homekhelper-auth" }
+homekhelper-events = { path = "../../crates/homekhelper-events" }
 getrandom.workspace = true
 sha2.workspace = true
 reqwest.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
-homekhelper-events = { path = "../../crates/homekhelper-events" }
+uuid.workspace = true

@@ -5,16 +5,22 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
+import sys
 import time
 import urllib.request
+from urllib.parse import urlsplit
+import zipfile
 
 
 BASE_URL = os.environ.get("HOMEKHELPER_UI_BASE_URL", "http://127.0.0.1:9080")
@@ -22,21 +28,39 @@ USERNAME = os.environ.get("HOMEKHELPER_UI_USERNAME", "integration-admin")
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
 DEBUG_PORT = int(os.environ.get("HOMEKHELPER_UI_DEBUG_PORT", "0"))
 CONTAINER_IMAGE = os.environ.get("HOMEKHELPER_UI_CONTAINER_IMAGE")
+CONTAINER_UPDATE_IMAGE = os.environ.get("HOMEKHELPER_UI_CONTAINER_UPDATE_IMAGE")
+CONTAINER_ROLLBACK_IMAGE = os.environ.get("HOMEKHELPER_UI_CONTAINER_ROLLBACK_IMAGE")
+CONTAINER_FAILURE_IMAGE = (
+    f"{CONTAINER_IMAGE.split('@sha256:')[0]}@sha256:{'0' * 64}" if CONTAINER_IMAGE else None
+)
 CONTAINER_RUNTIME = os.environ.get("HOMEKHELPER_UI_CONTAINER_RUNTIME", "docker")
 
 if CONTAINER_RUNTIME not in {"docker", "podman", "apple_container"}:
     raise RuntimeError("container UI test runtime must be docker, podman, or apple_container")
 
 
+def office_docx_fixture_base64() -> str:
+    document = (
+        b'<?xml version="1.0"?><w:document xmlns:w="urn:word"><w:body>'
+        b'<w:p><w:r><w:t>Hello from the Office preview fixture</w:t></w:r></w:p>'
+        b'</w:body></w:document>'
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", document)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
 class DevTools:
-    def __init__(self, websocket_url: str) -> None:
+    def __init__(self, websocket_url: str, connect_timeout: float = 10) -> None:
         _, _, authority_and_path = websocket_url.partition("ws://")
         authority, _, path = authority_and_path.partition("/")
         host, port = authority.rsplit(":", 1)
-        self.socket = socket.create_connection((host, int(port)), timeout=5)
-        # A typed runtime action may wait for a bounded privileged-helper call. Keep the initial
-        # connection quick, but allow the browser evaluation to observe that normal operation.
-        self.socket.settimeout(35)
+        self.socket = socket.create_connection((host, int(port)), timeout=connect_timeout)
+        # Container image replacement and recovery perform several real runtime calls. Let the
+        # browser evaluation observe the full sequence on a one-vCPU guest without mistaking slow
+        # cold-start I/O for a DevTools disconnect.
+        self.socket.settimeout(300)
         nonce = base64.b64encode(secrets.token_bytes(16)).decode()
         request = (
             f"GET /{path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\n"
@@ -90,18 +114,302 @@ class DevTools:
                 if "error" in response:
                     raise RuntimeError(f"DevTools {method} failed: {response['error']}")
                 return response["result"]
+            if response.get("method") == "Runtime.consoleAPICalled":
+                parameters = response.get("params", {})
+                values = [
+                    item.get("value")
+                    for item in parameters.get("args", [])
+                    if isinstance(item, dict)
+                ]
+                marker = next(
+                    (
+                        value
+                        for value in values
+                        if isinstance(value, str) and value.startswith("HK_UI_E2E:")
+                    ),
+                    None,
+                )
+                if marker:
+                    print(marker, file=sys.stderr, flush=True)
 
     def close(self) -> None:
         self.socket.close()
 
 
-def page_websocket_url(port: int) -> str:
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=1) as response:
-        pages = json.load(response)
+def browser_origin(url: str) -> tuple[str, str, int] | None:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return (scheme, parsed.hostname.casefold(), port or (443 if scheme == "https" else 80))
+
+
+def select_page_target(pages: list[dict], expected_url: str) -> dict | None:
+    """Select a DevTools page for the expected HTTP(S) origin."""
+    expected_origin = browser_origin(expected_url)
+    if expected_origin is None:
+        raise ValueError("expected browser URL must be an absolute HTTP(S) URL")
     for page in pages:
-        if page.get("type") == "page":
-            return page["webSocketDebuggerUrl"]
-    raise RuntimeError("Chromium did not expose a page target")
+        if (
+            page.get("type") == "page"
+            and browser_origin(str(page.get("url", ""))) == expected_origin
+            and isinstance(page.get("webSocketDebuggerUrl"), str)
+            and page["webSocketDebuggerUrl"].startswith("ws://")
+        ):
+            return page
+    return None
+
+
+def select_any_page_target(pages: list[dict]) -> dict | None:
+    """Select an existing page target so callers can navigate it before using the page."""
+    for page in pages:
+        if (
+            page.get("type") == "page"
+            and isinstance(page.get("webSocketDebuggerUrl"), str)
+            and page["webSocketDebuggerUrl"].startswith("ws://")
+        ):
+            return page
+    return None
+
+
+def extract_browser_websocket_url(stderr_text: str, expected_port: int) -> str | None:
+    """Extract only a complete loopback DevTools listening line for the expected port."""
+    pattern = re.compile(
+        r"DevTools listening on (ws://127\.0\.0\.1:(\d+)/devtools/browser/[A-Za-z0-9_-]+)\s*"
+    )
+    for line in stderr_text.splitlines(keepends=True):
+        if not line.endswith(("\n", "\r")):
+            continue
+        match = pattern.fullmatch(line.rstrip("\r\n"))
+        if match and int(match.group(2)) == expected_port:
+            return match.group(1)
+    return None
+
+
+def browser_websocket_url(port: int, stderr_path: Path, timeout: float = 10) -> str:
+    """Wait for Chromium's owned stderr log to publish its browser-level WebSocket."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+            websocket_url = extract_browser_websocket_url(stderr_text, port)
+            if websocket_url:
+                return websocket_url
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    raise RuntimeError(
+        f"Chromium did not write a complete DevTools WebSocket line for port {port} "
+        f"to {stderr_path} within {timeout:g}s"
+    )
+
+
+def create_page_target(
+    port: int, expected_url: str, stderr_path: Path, timeout: float = 20
+) -> dict:
+    """Create a target through the browser-level DevTools protocol and verify its page target."""
+    expected_origin = browser_origin(expected_url)
+    if expected_origin is None:
+        raise ValueError("expected browser URL must be an absolute HTTP(S) URL")
+    deadline = time.monotonic() + timeout
+    websocket_url = browser_websocket_url(port, stderr_path, timeout=min(10, timeout))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("Chromium target creation deadline expired before WebSocket connection")
+    browser = DevTools(websocket_url, connect_timeout=min(10, remaining))
+    browser.socket.settimeout(min(10, remaining))
+    try:
+        result = browser.command("Target.createTarget", url=expected_url)
+    finally:
+        browser.close()
+    target_id = result.get("targetId")
+    if not isinstance(target_id, str) or not target_id:
+        raise RuntimeError("Chromium Target.createTarget returned no target id")
+
+    observed_urls: list[str] = []
+    while time.monotonic() < deadline:
+        try:
+            request_timeout = min(3, max(0.1, deadline - time.monotonic()))
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/json", timeout=request_timeout
+            ) as response:
+                pages = json.load(response)
+            observed_urls = [
+                str(page.get("url", ""))
+                for page in pages
+                if page.get("type") == "page" and page.get("id") == target_id
+            ]
+            target = next(
+                (
+                    page
+                    for page in pages
+                    if page.get("type") == "page"
+                    and page.get("id") == target_id
+                    and browser_origin(str(page.get("url", ""))) == expected_origin
+                    and isinstance(page.get("webSocketDebuggerUrl"), str)
+                    and page["webSocketDebuggerUrl"].startswith("ws://")
+                ),
+                None,
+            )
+            if target is not None:
+                return target
+        except (OSError, urllib.error.URLError, json.JSONDecodeError):
+            pass
+        time.sleep(0.05)
+    raise RuntimeError(
+        f"Chromium target {target_id} did not reach origin {expected_origin}; "
+        f"observed target URLs: {observed_urls}"
+    )
+
+
+def page_websocket_url(
+    port: int,
+    expected_url: str | None = None,
+    timeout: float = 10,
+    stderr_path: Path | None = None,
+) -> str:
+    deadline = time.monotonic() + timeout
+    observed_urls: list[str] = []
+    while True:
+        try:
+            request_timeout = min(3, max(0.1, deadline - time.monotonic()))
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/json", timeout=request_timeout
+            ) as response:
+                pages = json.load(response)
+            observed_urls = [
+                str(page.get("url", "")) for page in pages if page.get("type") == "page"
+            ]
+            page = select_page_target(pages, expected_url) if expected_url else None
+            if page is None:
+                # The browser may expose about:blank before it commits the command-line URL.
+                # Reuse that single page; callers navigate it and verify the loaded origin.
+                page = select_any_page_target(pages)
+            if page is not None:
+                return page["webSocketDebuggerUrl"]
+        except (OSError, urllib.error.URLError, json.JSONDecodeError):
+            pass
+        if time.monotonic() >= deadline:
+            if expected_url is not None and not observed_urls:
+                # Chromium sometimes has a ready DevTools endpoint but no page target.
+                # Create one through the browser WebSocket, then validate it before use.
+                if stderr_path is None:
+                    raise RuntimeError("cannot create a Chromium target without its stderr log path")
+                return create_page_target(port, expected_url, stderr_path)["webSocketDebuggerUrl"]
+            raise RuntimeError(
+                f"Chromium did not expose a page target; observed URLs: {observed_urls}"
+            )
+        time.sleep(0.05)
+
+
+def wait_for_page_ready(devtools: DevTools, expected_url: str, timeout: float = 15) -> None:
+    """Wait until the selected DevTools page has committed and loaded the expected origin."""
+    expected_origin = browser_origin(expected_url)
+    if expected_origin is None:
+        raise ValueError("expected browser URL must be an absolute HTTP(S) URL")
+    deadline = time.monotonic() + timeout
+    last_state: dict[str, str] = {}
+    while time.monotonic() < deadline:
+        try:
+            last_state = json.loads(
+                evaluate(
+                    devtools,
+                    "JSON.stringify({url: location.href, readyState: document.readyState})",
+                )
+            )
+            if (
+                browser_origin(last_state.get("url", "")) == expected_origin
+                and last_state.get("readyState") == "complete"
+            ):
+                return
+        except (RuntimeError, json.JSONDecodeError):
+            # Navigation can destroy the old execution context between polling attempts.
+            pass
+        time.sleep(0.05)
+    raise RuntimeError(
+        f"Chromium page did not finish loading origin {expected_origin}; last state: {last_state}"
+    )
+
+
+def chromium_failure_details(process: subprocess.Popen, stderr_path: Path) -> str:
+    try:
+        stderr_tail = stderr_path.read_bytes()[-8192:].decode("utf-8", errors="replace")
+    except OSError as error:
+        stderr_tail = f"<could not read Chromium stderr: {error}>"
+    return (
+        f"Chromium pid={process.pid}, exit_code={process.poll()}, args={process.args!r}, "
+        f"stderr_tail={stderr_tail!r}"
+    )
+
+
+def start_chromium(
+    profile: Path,
+    debug_port: int,
+    url: str,
+    *,
+    chromium: str | None = None,
+    environment: dict[str, str] | None = None,
+) -> tuple[subprocess.Popen, Path]:
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    arguments = [
+        chromium or CHROMIUM,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        f"--user-data-dir={profile}",
+        "--remote-debugging-address=127.0.0.1",
+        f"--remote-debugging-port={debug_port}",
+        url,
+    ]
+    stderr_path = profile / "chromium-stderr.log"
+    with stderr_path.open("wb") as stderr_file:
+        process = subprocess.Popen(
+            arguments,
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+        )
+    return process, stderr_path
+
+
+def connect_browser(
+    process: subprocess.Popen,
+    debug_port: int,
+    expected_url: str,
+    stderr_path: Path,
+    label: str,
+) -> DevTools:
+    try:
+        websocket_url = page_websocket_url(
+            debug_port,
+            expected_url,
+            stderr_path=stderr_path,
+        )
+        return DevTools(websocket_url)
+    except Exception as error:
+        details = chromium_failure_details(process, stderr_path)
+        raise RuntimeError(f"{label}: {error}; {details}") from error
+
+
+def navigate_browser(
+    devtools: DevTools,
+    process: subprocess.Popen,
+    stderr_path: Path,
+    expected_url: str,
+) -> None:
+    try:
+        devtools.command("Page.navigate", url=expected_url)
+        wait_for_page_ready(devtools, expected_url)
+    except Exception as error:
+        details = chromium_failure_details(process, stderr_path)
+        raise RuntimeError(f"Chromium navigation failed: {error}; {details}") from error
 
 
 def evaluate(devtools: DevTools, expression: str) -> str:
@@ -117,6 +425,12 @@ def evaluate(devtools: DevTools, expression: str) -> str:
         if isinstance(exception, dict):
             description = exception.get("description") or exception.get("value")
             if isinstance(description, str) and description:
+                line = details.get("lineNumber")
+                column = details.get("columnNumber")
+                if isinstance(line, int) and 0 <= line < len(expression.splitlines()):
+                    source_line = expression.splitlines()[line].strip()
+                    location = f" at generated line {line + 1}, column {column + 1 if isinstance(column, int) else '?'}: {source_line}"
+                    raise RuntimeError(description + location)
                 raise RuntimeError(description)
         raise RuntimeError(details.get("text", "browser JavaScript failed"))
     detail = result["result"]
@@ -125,7 +439,54 @@ def evaluate(devtools: DevTools, expression: str) -> str:
     return detail.get("value", "")
 
 
-def verify_restricted_apps_workspace(password: str) -> None:
+def stage_local_backup_for_ui(destination: str, version: str) -> Path:
+    """Turn one just-created test version into a crash-orphan fixture inside the VM."""
+    if not destination.startswith("browser-ui-recovery-data-"):
+        raise RuntimeError("refusing to stage a backup outside the browser E2E fixture")
+    if len(version) != 20 or not version.isascii() or not version.isdigit():
+        raise RuntimeError("backup E2E returned an invalid version identifier")
+    backup_root = Path(
+        os.environ.get("HOMEKHELPER_UI_BACKUP_ROOT", "/var/lib/homekhelper/data/backups")
+    )
+    root = backup_root.resolve(strict=True)
+    destination_path = root / destination
+    destination_metadata = destination_path.lstat()
+    if destination_path.is_symlink() or not stat.S_ISDIR(destination_metadata.st_mode):
+        raise RuntimeError("browser E2E destination is not a real backup directory")
+    if destination_path.resolve(strict=True).parent != root:
+        raise RuntimeError("browser E2E destination escaped the managed backup root")
+    source = destination_path / version
+    staged = destination_path / f".{version}.staging"
+    source_metadata = source.lstat()
+    if source.is_symlink() or not stat.S_ISDIR(source_metadata.st_mode):
+        raise RuntimeError("completed browser E2E backup is not a real directory")
+    if staged.exists() or staged.is_symlink():
+        raise RuntimeError("browser E2E staging path already exists")
+    os.rename(source, staged)
+    return destination_path
+
+
+def remove_local_backup_e2e_destination(destination: str) -> None:
+    """Remove only the unique backup directory created by this browser scenario."""
+    if not destination.startswith("browser-ui-recovery-data-"):
+        raise RuntimeError("refusing to clean a backup outside the browser E2E fixture")
+    backup_root = Path(
+        os.environ.get("HOMEKHELPER_UI_BACKUP_ROOT", "/var/lib/homekhelper/data/backups")
+    )
+    if not backup_root.exists():
+        return
+    root = backup_root.resolve(strict=True)
+    destination_path = root / destination
+    if not destination_path.exists() and not destination_path.is_symlink():
+        return
+    if destination_path.is_symlink() or not destination_path.is_dir():
+        raise RuntimeError("refusing to remove a non-directory browser E2E destination")
+    if destination_path.resolve(strict=True).parent != root:
+        raise RuntimeError("browser E2E cleanup path escaped the managed backup root")
+    shutil.rmtree(destination_path)
+
+
+def verify_restricted_apps_workspace(password: str, expected_file_read: int = 200) -> None:
     """Open a second, clean browser profile as the account configured by the admin UI.
 
     This deliberately does not reuse the administrator's cookie.  It proves the UI quick-access
@@ -136,36 +497,20 @@ def verify_restricted_apps_workspace(password: str) -> None:
     reservation.bind(("127.0.0.1", DEBUG_PORT))
     debug_port = reservation.getsockname()[1]
     reservation.close()
-    process = subprocess.Popen(
-        [
-            CHROMIUM,
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            f"--user-data-dir={profile}",
-            "--remote-debugging-address=127.0.0.1",
-            f"--remote-debugging-port={debug_port}",
-            BASE_URL,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    process, browser_stderr = start_chromium(profile, debug_port, BASE_URL)
     devtools: DevTools | None = None
     try:
-        for _ in range(50):
-            try:
-                devtools = DevTools(page_websocket_url(debug_port))
-                break
-            except (OSError, urllib.error.URLError):
-                time.sleep(0.1)
-        if devtools is None:
-            raise RuntimeError("restricted-user Chromium DevTools endpoint did not start")
+        devtools = connect_browser(
+            process,
+            debug_port,
+            BASE_URL,
+            browser_stderr,
+            "restricted-user Chromium DevTools endpoint did not start",
+        )
         # Headless Chromium may initially expose chrome://newtab even when the URL was supplied
         # on its command line. Navigate explicitly before issuing relative API requests.
         devtools.command("Page.enable")
-        devtools.command("Page.navigate", url=BASE_URL)
-        time.sleep(0.5)
+        navigate_browser(devtools, process, browser_stderr, BASE_URL)
         login = json.loads(
             evaluate(
                 devtools,
@@ -181,8 +526,7 @@ def verify_restricted_apps_workspace(password: str) -> None:
         if login["status"] != 200 or not login["session"].get("csrf_token"):
             raise RuntimeError("restricted user could not establish a browser session")
         csrf_token = login["session"]["csrf_token"]
-        devtools.command("Page.navigate", url=BASE_URL)
-        time.sleep(0.8)
+        navigate_browser(devtools, process, browser_stderr, BASE_URL)
         evaluate(
             devtools,
             f"sessionStorage.setItem('__homekhelperTestCsrf', {json.dumps(csrf_token)})",
@@ -198,10 +542,26 @@ def verify_restricted_apps_workspace(password: str) -> None:
                       if (names.includes('Browser E2E Access')) break;
                       await delay(50);
                     }
+                    const csrf = sessionStorage.getItem('__homekhelperTestCsrf');
+                    const request = (operation, input) => fetch(`/api/v1/plugins/files.core/operations/${operation}`, {
+                      method: 'POST',
+                      headers: {'content-type': 'application/json', 'x-csrf-token': csrf},
+                      body: JSON.stringify(input)
+                    });
                     const listed = await fetch('/api/v1/plugins/apps.core/operations/list', {
-                      method: 'POST', headers: {'content-type': 'application/json', 'x-csrf-token': sessionStorage.getItem('__homekhelperTestCsrf')}, body: '{}'
+                      method: 'POST', headers: {'content-type': 'application/json', 'x-csrf-token': csrf}, body: '{}'
                     });
                     const apps = listed.ok ? await listed.json() : [];
+                    const fileRead = await request('read_text', {path: 'browser-e2e-acl-note.txt'});
+                    const fileReadBody = fileRead.ok ? await fileRead.json() : null;
+                    const privateRead = await request('read_text', {path: 'browser-e2e-private.txt'});
+                    const folderRead = await request('read_text', {
+                      path: 'browser-e2e-acl-folder/inherited-note.txt'
+                    });
+                    const folderReadBody = folderRead.ok ? await folderRead.json() : null;
+                    const fileWrite = await request('write_text', {
+                      path: 'browser-e2e-acl-note.txt', content: 'unauthorized overwrite'
+                    });
                     const users = await fetch('/api/v1/users');
                     const mutation = await fetch('/api/v1/plugins/apps.core/operations/upsert', {
                       method: 'POST', headers: {'content-type': 'application/json', 'x-csrf-token': sessionStorage.getItem('__homekhelperTestCsrf')},
@@ -213,6 +573,12 @@ def verify_restricted_apps_workspace(password: str) -> None:
                       listed: listed.status,
                       visible: apps.map(app => app.id),
                       cards: names,
+                      fileRead: fileRead.status,
+                      fileContent: fileReadBody?.content || null,
+                      privateRead: privateRead.status,
+                      folderRead: folderRead.status,
+                      folderContent: folderReadBody?.content || null,
+                      fileWrite: fileWrite.status,
                       users: users.status,
                       mutation: mutation.status,
                       addHidden: document.querySelector('[data-action="add-app"]').hidden
@@ -224,6 +590,12 @@ def verify_restricted_apps_workspace(password: str) -> None:
             "listed": 200,
             "visible": ["browser-e2e-access"],
             "cards": ["Browser E2E Access"],
+            "fileRead": expected_file_read,
+            "fileContent": "file ACL granted" if expected_file_read == 200 else None,
+            "privateRead": 403,
+            "folderRead": 200,
+            "folderContent": "inherited group ACL",
+            "fileWrite": 403,
             "users": 403,
             "mutation": 403,
             "addHidden": True,
@@ -245,37 +617,29 @@ def verify_restricted_apps_workspace(password: str) -> None:
 def main() -> None:
     password = os.environ["HOMEKHELPER_UI_PASSWORD"]
     profile = Path(f"/tmp/homekhelper-ui-browser-{secrets.token_hex(12)}")
+    archive_download_directory = Path(f"/tmp/homekhelper-ui-archive-{secrets.token_hex(12)}")
+    archive_download_directory.mkdir(mode=0o700)
     reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     reservation.bind(("127.0.0.1", DEBUG_PORT))
     debug_port = reservation.getsockname()[1]
     reservation.close()
-    process = subprocess.Popen(
-        [
-            CHROMIUM,
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            f"--user-data-dir={profile}",
-            "--remote-debugging-address=127.0.0.1",
-            f"--remote-debugging-port={debug_port}",
-            BASE_URL,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    process, browser_stderr = start_chromium(profile, debug_port, BASE_URL)
     devtools: DevTools | None = None
     try:
-        for _ in range(50):
-            try:
-                devtools = DevTools(page_websocket_url(debug_port))
-                break
-            except (OSError, urllib.error.URLError):
-                time.sleep(0.1)
-        if devtools is None:
-            raise RuntimeError("Chromium DevTools endpoint did not start")
+        devtools = connect_browser(
+            process,
+            debug_port,
+            BASE_URL,
+            browser_stderr,
+            "Chromium DevTools endpoint did not start",
+        )
         devtools.command("Page.enable")
-        time.sleep(0.5)
+        devtools.command(
+            "Page.setDownloadBehavior",
+            behavior="allow",
+            downloadPath=str(archive_download_directory),
+        )
+        navigate_browser(devtools, process, browser_stderr, BASE_URL)
         result = json.loads(
             evaluate(
                 devtools,
@@ -294,14 +658,51 @@ def main() -> None:
             )
         )
         if result["login"] != 200 or not result["csrf"]:
-            raise RuntimeError("browser login did not establish a CSRF-bound session")
+            raise RuntimeError(
+                "browser login did not establish a CSRF-bound session "
+                f"(HTTP {result['login']}, CSRF token: {result['csrf']})"
+            )
         failures = [item for item in result["statuses"] if item[1] != 200]
         if failures:
             raise RuntimeError(f"authenticated browser XHR failed: {failures}")
         if not result["body"].strip():
             raise RuntimeError("browser rendered an empty HomeKhelper page")
-        devtools.command("Page.navigate", url=BASE_URL)
-        time.sleep(1)
+        navigate_browser(devtools, process, browser_stderr, BASE_URL)
+        evaluate(
+            devtools,
+            """(async () => {
+                const csrf = sessionStorage.getItem('homekhelper.csrf');
+                if (!csrf) return;
+                const request = (url, options = {}) => fetch(url, {
+                  ...options, credentials: 'same-origin',
+                  headers: {'x-csrf-token': csrf, ...(options.headers || {})}
+                });
+                const rulesResponse = await request('/api/v1/policy/rules');
+                const rules = rulesResponse.ok ? await rulesResponse.json() : [];
+                await Promise.all(rules.filter(rule => rule.id.startsWith('browser-e2e-'))
+                  .map(rule => request(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, {method: 'DELETE'})));
+                for (const [url, body] of [
+                  ['/api/v1/plugins/apps.core/operations/remove', {id: 'browser-e2e-access'}],
+                  ['/api/v1/plugins/apps.core/operations/remove', {id: 'browser-e2e'}],
+                  ['/api/v1/plugins/apps.core/operations/remove_catalog', {id: 'browser-e2e-catalog'}],
+                  ['/api/v1/plugins/apps.core/operations/remove_catalog', {id: 'browser-e2e'}],
+                  ['/api/v1/plugins/apps.core/operations/remove_stack', {id: 'browser-e2e-stack'}],
+                  ['/api/v1/plugins/files.core/operations/remove', {path: 'browser-e2e-acl-folder/inherited-note.txt'}],
+                  ['/api/v1/plugins/files.core/operations/remove', {path: 'browser-e2e-acl-folder'}],
+                  ['/api/v1/plugins/files.core/operations/remove', {path: 'browser-e2e-archive-folder/archive-note.txt'}],
+                  ['/api/v1/plugins/files.core/operations/remove', {path: 'browser-e2e-archive-folder'}],
+                  ['/api/v1/plugins/files.core/operations/remove', {path: 'browser-e2e-archive-folder.zip'}],
+                  ['/api/v1/plugins/files.core/operations/remove', {path: 'browser-e2e-acl-note.txt'}],
+                  ['/api/v1/plugins/files.core/operations/remove', {path: 'browser-e2e-private.txt'}],
+                ]) {
+                  await request(url, {
+                    method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)
+                  });
+                }
+                await request('/api/v1/users/browser-e2e-user', {method: 'DELETE'});
+                await request('/api/v1/groups/browser-e2e-group', {method: 'DELETE'});
+            })()""",
+        )
         # Exercise the compact navigation rather than merely checking its CSS.  The mobile bar
         # intentionally omits global controls, so every omitted action must remain reachable
         # through More/command palette with a keyboard-operable customization tablist.
@@ -350,10 +751,50 @@ def main() -> None:
                       && document.activeElement === theme
                       && !document.querySelector('#customize-theme-panel').hidden;
                     document.querySelector('#customize-dialog').close();
+                    document.querySelector('[data-action="settings"]').click();
+                    await delay(350);
+                    document.querySelector('[data-settings-tab="users"]').click();
+                    const waitForUserActions = async (timeout = 5000) => {
+                      const deadline = Date.now() + timeout;
+                      while (Date.now() < deadline) {
+                        const row = document.querySelector('#server-users .setting-row');
+                        const actions = row?.querySelector('.setting-row-actions');
+                        const buttons = actions ? [...actions.querySelectorAll('button')] : [];
+                        if (row && actions && buttons.length >= 4) return {row, actions, buttons};
+                        await delay(50);
+                      }
+                      const row = document.querySelector('#server-users .setting-row');
+                      const actions = row?.querySelector('.setting-row-actions');
+                      return {
+                        row,
+                        actions,
+                        buttons: actions ? [...actions.querySelectorAll('button')] : [],
+                      };
+                    };
+                    const targets = await waitForUserActions();
+                    const {row: userRow, actions: userActions, buttons: userButtons} = targets;
+                    const actionHeights = userButtons.map(button => button.getBoundingClientRect().height);
+                    const mobileAdminOverflow = userActions
+                      ? userActions.scrollWidth > userActions.clientWidth + 1 : null;
+                    const mobileAdminTargets = Boolean(userRow && userActions && userButtons.length >= 4)
+                      && !mobileAdminOverflow
+                      && actionHeights.every(height => height >= 44);
+                    document.querySelector('#server-settings-dialog').close();
                     return JSON.stringify({
                       mobileBar,
                       paletteAccessible,
                       tabKeyboard,
+                      mobileAdminTargets,
+                      ...(!mobileAdminTargets ? {
+                        mobileAdminDiagnostic: {
+                          rowPresent: Boolean(userRow),
+                          actionsPresent: Boolean(userActions),
+                          buttonCount: userButtons.length,
+                          actionHeights,
+                          actionsWidth: userActions?.clientWidth ?? null,
+                          actionsScrollWidth: userActions?.scrollWidth ?? null,
+                        },
+                      } : {}),
                       skipTarget: skip?.getAttribute('href'),
                     });
                 })()""",
@@ -364,6 +805,7 @@ def main() -> None:
             "mobileBar": True,
             "paletteAccessible": True,
             "tabKeyboard": True,
+            "mobileAdminTargets": True,
             "skipTarget": "#main-content",
         }
         if mobile_accessibility != expected_mobile_accessibility:
@@ -395,6 +837,9 @@ def main() -> None:
                     files.dispatchEvent(new Event('change', {bubbles: true}));
                     await delay(350);
                     const preferences = await (await fetch('/api/v1/ui/preferences')).json();
+                    files.checked = true;
+                    files.dispatchEvent(new Event('change', {bubbles: true}));
+                    await delay(350);
                     customize.close();
                     document.querySelector('[data-action="settings"]').click();
                     await delay(350);
@@ -407,9 +852,13 @@ def main() -> None:
                     settingsTab('network').click();
                     const networkSettingsLoaded = !document.querySelector('#settings-network').hidden
                       && document.querySelector('#server-network').textContent.includes('Network and node providers');
-                    settingsTab('users').click();
                     const button = (root, text) => [...root.querySelectorAll('button')]
                       .find(candidate => candidate.textContent.trim() === text);
+                    settingsTab('groups').click();
+                    await waitFor(
+                      () => button(document.querySelector('#server-groups'), '+ Create group'),
+                      'Group management controls',
+                    );
                     button(document.querySelector('#server-groups'), '+ Create group').click();
                     const groupForm = document.querySelector('#create-group-form');
                     groupForm.elements.name.value = 'browser-e2e-group';
@@ -419,6 +868,11 @@ def main() -> None:
                       () => [...document.querySelectorAll('#server-groups .setting-row')]
                         .some(row => row.textContent.includes('browser-e2e-group')),
                       'Created group',
+                    );
+                    settingsTab('users').click();
+                    await waitFor(
+                      () => button(document.querySelector('#server-users'), '+ Create user'),
+                      'User management controls',
                     );
                     button(document.querySelector('#server-users'), '+ Create user').click();
                     const userForm = document.querySelector('#create-user-form');
@@ -474,10 +928,82 @@ def main() -> None:
                         url: 'https://access.example.invalid', embed_url: null, icon: null, enabled: true
                       })
                     });
+                    const officeBase64 = '__OFFICE_FIXTURE_BASE64__';
+                    let officeBase64RoundTrip = false;
+                    try { officeBase64RoundTrip = btoa(atob(officeBase64)) === officeBase64; } catch {}
+                    const fileFixtures = await Promise.all([
+                      request('/api/v1/plugins/files.core/operations/write_text', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-acl-note.txt', content: 'file ACL granted'})
+                      }),
+                      request('/api/v1/plugins/files.core/operations/write_text', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-private.txt', content: 'private fixture'})
+                      }),
+                      request('/api/v1/plugins/files.core/operations/write_text', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({
+                          path: 'browser-e2e-preview.pdf',
+                          content: '%PDF-1.4\\n1 0 obj\\n<< /Type /Catalog >>\\nendobj\\n%%EOF\\n'
+                        })
+                      }),
+                      request('/api/v1/plugins/files.core/operations/write_text', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({
+                          path: 'browser-e2e-report.csv',
+                          content: 'Name,Note\\nAda,accessible cell\\n'
+                        })
+                      }),
+                      request('/api/v1/plugins/files.core/operations/write_binary', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({
+                          path: 'browser-e2e-word.docx',
+                          base64: officeBase64
+                        })
+                      })
+                    ]);
+                    if (fileFixtures.some(response => response.status !== 200)) {
+                      const failures = await Promise.all(fileFixtures
+                        .filter(response => response.status !== 200)
+                        .map(async response => `${response.status}: ${(await response.clone().text()).slice(0, 512)}`));
+                      throw new Error(`Could not create managed-file ACL fixtures: ${failures.join('; ')} (office base64 length ${officeBase64.length}, browser round-trip ${officeBase64RoundTrip})`);
+                    }
+                    const aclFolder = await request('/api/v1/plugins/files.core/operations/mkdir', {
+                      method: 'POST', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({path: 'browser-e2e-acl-folder'})
+                    });
+                    const inheritedFile = aclFolder.status === 200
+                      ? await request('/api/v1/plugins/files.core/operations/write_text', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({
+                          path: 'browser-e2e-acl-folder/inherited-note.txt', content: 'inherited group ACL'
+                        })
+                      })
+                      : aclFolder;
+                    if (aclFolder.status !== 200 || inheritedFile.status !== 200) {
+                      throw new Error(`Could not create inherited ACL fixture: ${aclFolder.status}/${inheritedFile.status}`);
+                    }
+                    const archiveFolder = await request('/api/v1/plugins/files.core/operations/mkdir', {
+                      method: 'POST', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({path: 'browser-e2e-archive-folder'})
+                    });
+                    const archiveNote = archiveFolder.status === 200
+                      ? await request('/api/v1/plugins/files.core/operations/write_text', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({
+                          path: 'browser-e2e-archive-folder/archive-note.txt',
+                          content: 'archive browser e2e content'
+                        })
+                      })
+                      : archiveFolder;
+                    if (archiveFolder.status !== 200 || archiveNote.status !== 200) {
+                      throw new Error(`Could not create archive UI fixture: ${archiveFolder.status}/${archiveNote.status}`);
+                    }
                     // `app.js` is an ES module, so its internal refresh function is not a
                     // DevTools global. Exercise the visible control instead, exactly as an
                     // administrator would after adding a launcher.
                     document.querySelector('#refresh').click();
+                    await delay(350);
                     await delay(350);
                     // Server Settings snapshots its quick-access inventory when opened. Reopen
                     // it after creating the launcher so this is the same deliberate refresh an
@@ -549,9 +1075,13 @@ def main() -> None:
                     const embedded = embedDialog.open
                       && document.querySelector('#embed-app-frame').src === 'https://example.invalid/embed';
                     embedDialog.close();
-                    await delay(50);
                     const embeddedFrame = document.querySelector('#embed-app-frame');
-                    const embedCleared = embeddedFrame.getAttribute('src') === 'about:blank';
+                    let embedCleared = false;
+                    for (let attempt = 0; attempt < 40; attempt += 1) {
+                      embedCleared = embeddedFrame.getAttribute('src') === 'about:blank';
+                      if (embedCleared) break;
+                      await delay(50);
+                    }
                     const removed = await fetch('/api/v1/plugins/apps.core/operations/remove', {
                       method: 'POST', credentials: 'same-origin',
                       headers: {'content-type': 'application/json', 'x-csrf-token': csrf},
@@ -606,7 +1136,7 @@ def main() -> None:
                     await delay(100);
                     const stackManagementRendered = document.querySelector('#plugin-page').textContent.includes('Manage Browser E2E Stack')
                       && document.querySelector('#plugin-page').textContent.includes('Decommission stack')
-                      && document.querySelector('#plugin-page').textContent.includes('Managed volumes remain on disk');
+                      && document.querySelector('#plugin-page').textContent.includes('Managed data is retained unless you separately enable its permanent purge below.');
                     const stackRemoved = await request('/api/v1/plugins/apps.core/operations/remove_stack', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-stack'})
                     });
@@ -617,7 +1147,7 @@ def main() -> None:
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-catalog'})
                     });
                     return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackManagementRendered, stackRemoved: stackRemoved.status});
-                })()""",
+                })()""".replace("__OFFICE_FIXTURE_BASE64__", office_docx_fixture_base64()),
             )
         )
         expected = {
@@ -691,6 +1221,285 @@ def main() -> None:
         }
         if plugin_workspace != expected_plugin_workspace:
             raise RuntimeError(f"plugin workspace presentation failed: {plugin_workspace}")
+        external_exposure_ui = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    const waitFor = async (predicate, description, timeout = 5000) => {
+                      const deadline = Date.now() + timeout;
+                      while (Date.now() < deadline) {
+                        if (predicate()) return;
+                        await delay(50);
+                      }
+                      throw new Error(`${description} did not render in time`);
+                    };
+                    const contributions = await fetch('/api/v1/ui/contributions').then(response => response.json());
+                    const page = contributions.find(([plugin, item]) => plugin === 'network.external-exposure'
+                      && (item.type === 'page' || item.type === 'workspace_page'));
+                    if (!page) throw new Error('External exposure workspace contribution was missing');
+                    const tab = [...document.querySelectorAll('#plugin-tools .plugin-tool-tab')]
+                      .find(candidate => candidate.textContent.includes('Connectivity'));
+                    tab?.click();
+                    await waitFor(() => [...document.querySelectorAll('#plugin-tools .plugin-tool-card h3')]
+                      .some(candidate => candidate.textContent.trim() === page[1].title), 'external access plan card');
+                    const card = [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
+                      .find(candidate => candidate.querySelector('h3')?.textContent.trim() === page[1].title);
+                    [...card.querySelectorAll('button')].find(button => button.textContent.trim() === 'Open tool')?.click();
+                    try {
+                      await waitFor(() => document.querySelector('#plugin-page h2')?.textContent.trim() === 'External access plan'
+                        && document.querySelector('#plugin-page .ui-card')
+                        && [...document.querySelectorAll('#plugin-page [role="status"]')]
+                          .some(item => item.textContent.startsWith('Plan loaded · ')), 'external access plan UI');
+                    } catch (error) {
+                      const page = document.querySelector('#plugin-page');
+                      throw new Error(`${error.message}; visible page state ${JSON.stringify({
+                        headings: [...(page?.querySelectorAll('h1,h2,h3') || [])].map(item => item.textContent.trim()),
+                        text: page?.innerText.slice(0, 1400),
+                        toolTabs: [...document.querySelectorAll('#plugin-tools .plugin-tool-tab')].map(item => item.textContent.trim()),
+                        cards: [...document.querySelectorAll('#plugin-tools .plugin-tool-card h3')].map(item => item.textContent.trim()),
+                      })}`);
+                    }
+                    const root = document.querySelector('#plugin-page');
+                    const text = root.textContent;
+                    const buttons = [...root.querySelectorAll('button')];
+                    const apply = buttons.find(button => button.textContent.includes('Apply host firewall'));
+                    const rollback = buttons.find(button => button.textContent.includes('Remove managed firewall'));
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const request = (operation) => fetch(`/api/v1/plugins/network.external-exposure/operations/${operation}`, {
+                      method: 'POST', credentials: 'same-origin',
+                      headers: {'content-type': 'application/json', 'x-csrf-token': csrf}, body: '{}'
+                    });
+                    const planResponse = await request('plan');
+                    const plan = await planResponse.json();
+                    const applyResponse = await request('apply_firewall');
+                    const applyError = await applyResponse.json();
+                    // Capture the production plan state before the fixture plan enables the same
+                    // controls. The final assertion must describe the real unconfigured provider.
+                    const firewallDisabledBeforeFixture = plan.firewall_provider === 'firewall.unconfigured'
+                      && apply?.disabled === true && rollback?.disabled === true
+                      && [400, 403].includes(applyResponse.status)
+                      && typeof applyError.error === 'string' && applyError.error.length > 0;
+                    const firewallDenialBeforeFixture = {
+                      provider: plan.firewall_provider,
+                      applyDisabled: apply?.disabled,
+                      rollbackDisabled: rollback?.disabled,
+                      status: applyResponse.status,
+                      error: String(applyError.error || '').slice(0, 240),
+                    };
+                    const realFetch = window.fetch;
+                    const mockPlan = {
+                      nat_provider: 'router.unconfigured', firewall_provider: 'fixture.firewall',
+                      port_forwards: [{exposure_id: 'fixture', protocol: 'tcp', external_port: 443,
+                        internal_address: '192.168.1.20', internal_port: 443}],
+                      firewall_bindings: [{exposure_id: 'fixture', address: '192.168.1.20', port: 443}],
+                      dns_targets: [{hostname: 'fixture.example.test', record_type: 'A', value: '203.0.113.10'}],
+                      notes: []
+                    };
+                    const mockedActions = [];
+                    window.fetch = async (input, options) => {
+                      const url = String(input);
+                      if (url.endsWith('/network.external-exposure/operations/plan')) {
+                        return new Response(JSON.stringify(mockPlan), {status: 200, headers: {'content-type': 'application/json'}});
+                      }
+                      if (url.endsWith('/network.external-exposure/operations/apply_firewall')) {
+                        mockedActions.push('apply');
+                        return new Response(JSON.stringify({applied: true, provider: 'fixture.firewall'}), {status: 200, headers: {'content-type': 'application/json'}});
+                      }
+                      if (url.endsWith('/network.external-exposure/operations/rollback_firewall')) {
+                        mockedActions.push('rollback');
+                        return new Response(JSON.stringify({rolled_back: true, provider: 'fixture.firewall'}), {status: 200, headers: {'content-type': 'application/json'}});
+                      }
+                      return realFetch.call(window, input, options);
+                    };
+                    const confirmations = [];
+                    const realConfirm = window.confirm;
+                    window.confirm = message => { confirmations.push(String(message)); return true; };
+                    try {
+                      [...root.querySelectorAll('button')].find(button => button.textContent.includes('Refresh plan'))?.click();
+                      await waitFor(() => [...root.querySelectorAll('p')].some(node => node.textContent.includes('fixture.firewall')),
+                        'fixture firewall plan');
+                      const fixtureApply = [...root.querySelectorAll('button')].find(button => button.textContent.includes('Apply host firewall'));
+                      const fixtureRollback = [...root.querySelectorAll('button')].find(button => button.textContent.includes('Remove managed firewall'));
+                      if (fixtureApply.disabled || fixtureRollback.disabled) throw new Error('fixture firewall controls stayed disabled');
+                      fixtureApply.click();
+                      await waitFor(() => document.querySelector('#host-access-dialog')?.open, 'firewall administrator elevation prompt');
+                      const elevation = document.querySelector('#host-access-form');
+                      elevation.elements.password.value = __ADMIN_PASSWORD__;
+                      elevation.elements.acknowledged.checked = true;
+                      elevation.requestSubmit();
+                      await waitFor(() => !document.querySelector('#host-access-dialog')?.open
+                        && Boolean(sessionStorage.getItem('homekhelper.host-access-token')), 'firewall elevation token');
+                      await waitFor(() => root.textContent.includes('Firewall rules applied through fixture.firewall.'), 'confirmed firewall apply result');
+                      await waitFor(() => !fixtureRollback.disabled, 'firewall rollback control enabled after plan refresh');
+                      fixtureRollback.click();
+                      try {
+                        await waitFor(() => root.textContent.includes('Managed firewall rules removed through fixture.firewall.'), 'confirmed firewall rollback result');
+                      } catch (error) {
+                        throw new Error(`${error.message}; rollback diagnostics ${JSON.stringify({
+                          actions: mockedActions,
+                          status: [...root.querySelectorAll('[role="status"]')].map(item => item.textContent),
+                          dialogOpen: document.querySelector('#host-access-dialog')?.open,
+                          tokenPresent: Boolean(sessionStorage.getItem('homekhelper.host-access-token')),
+                          rollbackDisabled: fixtureRollback.disabled,
+                          confirmations,
+                        })}`);
+                      }
+                    } finally {
+                      window.fetch = realFetch;
+                      window.confirm = realConfirm;
+                    }
+                    return JSON.stringify({
+                      planOk: planResponse.status === 200 && Array.isArray(plan.port_forwards)
+                        && Array.isArray(plan.firewall_bindings) && Array.isArray(plan.dns_targets),
+                      firewallDisabled: firewallDisabledBeforeFixture,
+                      firewallDenial: firewallDenialBeforeFixture,
+                      manualNatDns: text.includes('Router port forwards · configure manually')
+                        && text.includes('router forwarding stays manual when PCP is not enabled'),
+                      noRawFirewallControls: !root.querySelector('textarea')
+                        && [...root.querySelectorAll('input[type="text"]')]
+                          .every(input => input.getAttribute('aria-label') === 'Public IPv4 address'),
+                      explicitConfirmation: confirmations.length === 2
+                        && confirmations[0].includes('private TCP 443')
+                        && confirmations[1].includes('only HomeKhelper-managed'),
+                      fixtureApplyAndRollback: mockedActions.join(',') === 'apply,rollback',
+                      operationResultsAnnounced: root.querySelectorAll('[aria-live="polite"]').length >= 2,
+                    });
+                })()""".replace("__ADMIN_PASSWORD__", json.dumps(password)),
+            )
+        )
+        expected_external_exposure_ui = {
+            "planOk": True,
+            "firewallDisabled": True,
+            "manualNatDns": True,
+            "noRawFirewallControls": True,
+            "explicitConfirmation": True,
+            "fixtureApplyAndRollback": True,
+            "operationResultsAnnounced": True,
+        }
+        if any(external_exposure_ui.get(key) is not expected for key, expected in expected_external_exposure_ui.items()):
+            raise RuntimeError(f"external exposure plan UI failed: {external_exposure_ui}")
+        luks_recovery_ui = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    const waitFor = async (predicate, description, timeout = 7000) => {
+                      const deadline = Date.now() + timeout;
+                      while (Date.now() < deadline) {
+                        if (predicate()) return;
+                        await delay(50);
+                      }
+                      throw new Error(`${description} did not render in time`);
+                    };
+                    const contributions = await fetch('/api/v1/ui/contributions').then(response => response.json());
+                    const page = contributions.find(([plugin, item]) => plugin === 'storage.luks'
+                      && (item.type === 'page' || item.type === 'workspace_page'));
+                    if (!page) return JSON.stringify({available: false});
+                    const home = [...document.querySelectorAll('#nav button')]
+                      .find(button => button.getAttribute('aria-label') === 'Home');
+                    home?.click();
+                    const storageTab = [...document.querySelectorAll('#plugin-tools .plugin-tool-tab')]
+                      .find(tab => tab.textContent.includes('Storage'));
+                    storageTab?.click();
+                    await waitFor(() => [...document.querySelectorAll('#plugin-tools .plugin-tool-card h3')]
+                      .some(heading => heading.textContent.trim() === page[1].title), 'encrypted-volume tool');
+                    const card = [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
+                      .find(candidate => candidate.querySelector('h3')?.textContent.trim() === page[1].title);
+                    [...card.querySelectorAll('button')].find(button => button.textContent.trim() === 'Open tool')?.click();
+                    await waitFor(() => document.querySelector('#plugin-page .luks-recovery-form'), 'recovery-key form');
+                    const form = document.querySelector('#plugin-page .luks-recovery-form');
+                    const device = form.elements.device;
+                    if (form.querySelector('input[type=password]')) {
+                      throw new Error('the recovery form must never collect raw key material');
+                    }
+                    if (!device.options.length || ![...device.options].some(option => option.value)) {
+                      return JSON.stringify({available: true, inventory: false});
+                    }
+                    device.value = [...device.options].find(option => option.value)?.value;
+                    device.dispatchEvent(new Event('change', {bubbles: true}));
+                    const expected = [...document.querySelectorAll('#plugin-page .luks-recovery-form code')]
+                      .find(code => code.textContent.startsWith('ENROLL LUKS RECOVERY KEY'))?.textContent;
+                    if (!expected) throw new Error('exact confirmation prompt was not displayed');
+                    const current = form.elements.current_secret_key;
+                    const recovery = form.elements.recovery_secret_key;
+                    current.value = 'invalid reference';
+                    recovery.value = 'recovery-key-reference';
+                    form.elements.confirmation.value = expected;
+                    if (form.checkValidity()) throw new Error('malformed SecretStore reference passed browser validation');
+                    current.value = 'current-key-reference';
+                    recovery.value = 'recovery-key-reference';
+                    form.elements.confirmation.value = 'wrong confirmation';
+                    form.requestSubmit();
+                    await delay(20);
+                    if (!document.querySelector('#plugin-page .luks-recovery-form [role=alert]')?.textContent
+                      .includes('confirmation text does not match')) {
+                      throw new Error('incorrect confirmation was not blocked with feedback');
+                    }
+                    const calls = [];
+                    const originalFetch = window.fetch;
+                    const originalConfirm = window.confirm;
+                    window.confirm = () => true;
+                    window.fetch = async (url, options = {}) => {
+                      if (String(url).includes('/api/v1/plugins/storage.luks/operations/enroll_recovery_key')) {
+                        const headers = new Headers(options.headers || {});
+                        calls.push({url: String(url), body: JSON.parse(options.body), elevation: headers.get('x-homekhelper-host-access-token')});
+                        return new Response(JSON.stringify({device: '/dev/test', recovery_key_enrolled: true}), {
+                          status: 200, headers: {'content-type': 'application/json'},
+                        });
+                      }
+                      return originalFetch(url, options);
+                    };
+                    try {
+                      form.elements.confirmation.value = expected;
+                      form.requestSubmit();
+                      await waitFor(() => document.querySelector('#host-access-dialog')?.open, 'administrator elevation prompt');
+                      const elevation = document.querySelector('#host-access-form');
+                      elevation.elements.password.value = __ADMIN_PASSWORD__;
+                      elevation.elements.acknowledged.checked = true;
+                      elevation.requestSubmit();
+                      await waitFor(() => calls.length === 1, 'typed recovery operation request');
+                      const call = calls[0];
+                      const body = call.body;
+                      if (body.device !== `/dev/${device.value}`
+                        || body.device_identity !== device.selectedOptions[0].dataset.identity
+                        || body.current_secret_key !== 'current-key-reference'
+                        || body.recovery_secret_key !== 'recovery-key-reference'
+                        || body.confirmation !== expected || !call.elevation
+                        || JSON.stringify(body).includes('raw-passphrase-fixture')) {
+                        throw new Error(`recovery operation request was not typed/elevated correctly: ${JSON.stringify(call)}`);
+                      }
+                      form.elements.flow.value = 'rotate_recovery_key';
+                      form.elements.flow.dispatchEvent(new Event('change', {bubbles: true}));
+                      const rotationFields = [...document.querySelectorAll('#plugin-page .luks-recovery-fields input')]
+                        .map(input => input.name);
+                      if (rotationFields.join(',') !== 'current_secret_key,old_recovery_secret_key,new_recovery_secret_key') {
+                        throw new Error('replacement SecretStore reference fields did not render');
+                      }
+                      return JSON.stringify({available: true, inventory: true, validation: true, confirmation: true,
+                        elevatedInvocation: true, rotationFields});
+                    } finally {
+                      window.fetch = originalFetch;
+                      window.confirm = originalConfirm;
+                    }
+                })()""".replace('__ADMIN_PASSWORD__', json.dumps(password)),
+            )
+        )
+        if luks_recovery_ui.get("available") and luks_recovery_ui.get("inventory"):
+            expected_luks_recovery_ui = {
+                "available": True,
+                "inventory": True,
+                "validation": True,
+                "confirmation": True,
+                "elevatedInvocation": True,
+                "rotationFields": ["current_secret_key", "old_recovery_secret_key", "new_recovery_secret_key"],
+            }
+            if luks_recovery_ui != expected_luks_recovery_ui:
+                raise RuntimeError(f"guided LUKS recovery UI failed: {luks_recovery_ui}")
+        elif luks_recovery_ui.get("available"):
+            print("LUKS recovery UI rendered; skipped mutation request because no live device was available")
+        else:
+            print("LUKS recovery UI browser checks skipped because storage.luks is not installed")
         management_workspaces = json.loads(
             evaluate(
                 devtools,
@@ -719,11 +1528,28 @@ def main() -> None:
                         .find(button => button.textContent.trim() === 'Open tool');
                       if (!open) throw new Error(`${plugin} is not available from the grouped tools`);
                       open.click();
-                      await waitFor(
-                        () => document.querySelector('#plugin-page .plugin-workspace h2')?.textContent.trim() === item.title,
-                        `${plugin} workspace`,
-                      );
-                      const workspace = document.querySelector('#plugin-page .plugin-workspace');
+                      const sftpManager = plugin === 'backup.sftp';
+                      const workspaceSelector = sftpManager ? '#plugin-page .apps-manager' : '#plugin-page .plugin-workspace';
+                      const workspaceTitle = sftpManager ? 'SFTP backup destinations' : item.title;
+                      try {
+                        await waitFor(
+                          () => document.querySelector(`${workspaceSelector} h2`)?.textContent.trim() === workspaceTitle,
+                          `${plugin} workspace`,
+                        );
+                      } catch (error) {
+                        const page = document.querySelector('#plugin-page');
+                        throw new Error(`${error.message}; workspace state ${JSON.stringify({
+                          plugin,
+                          contributionTitle: item.title,
+                          expectedTitle: workspaceTitle,
+                          expectedContainer: workspaceSelector,
+                          headings: [...(page?.querySelectorAll('h1,h2,h3') || [])].map(node => node.textContent.trim()),
+                          visibleText: page?.innerText.slice(0, 900),
+                          renderedContainers: ['.plugin-workspace', '.apps-manager', '.app-manager-editor', '.ui-card', '.ui-empty-state']
+                            .map(selector => [selector, page?.querySelectorAll(selector).length || 0]),
+                        })}`);
+                      }
+                      const workspace = document.querySelector(workspaceSelector);
                       const text = workspace.textContent;
                       if (text.includes('Advanced JSON') || text.includes('Run query')
                         || workspace.querySelector('pre, textarea')) {
@@ -782,9 +1608,649 @@ def main() -> None:
         )
         if managed_editors != {"checked": ["backup.core", "shares.core"]}:
             raise RuntimeError(f"guided workspace presentation failed: {managed_editors}")
+        s3_destination_editor = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    const waitFor = async (predicate, description, timeout = 5000) => {
+                      const deadline = Date.now() + timeout;
+                      while (Date.now() < deadline) {
+                        if (predicate()) return;
+                        await delay(50);
+                      }
+                      throw new Error(`${description} did not render in time`);
+                    };
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const request = (url, options = {}) => fetch(url, {
+                      ...options, credentials: 'same-origin',
+                      headers: {'x-csrf-token': csrf, ...(options.headers || {})}
+                    });
+                    const planId = 'browser-ui-s3-retention-e2e';
+                    const api = (operation, body) => request(
+                      `/api/v1/plugins/backup.s3/operations/${operation}`,
+                      {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)}
+                    );
+                    let created = false;
+                    const previousConfirm = window.confirm;
+                    const confirmations = [];
+                    window.confirm = message => { confirmations.push(String(message)); return true; };
+                    try {
+                      const contributions = await request('/api/v1/ui/contributions').then(response => response.json());
+                      const backupPage = contributions.find(([plugin, item]) => plugin === 'backup.core'
+                        && (item.type === 'page' || item.type === 'workspace_page'));
+                      if (!backupPage) throw new Error('Backups workspace contribution was missing');
+                      const card = [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
+                        .find(candidate => candidate.querySelector('h3')?.textContent.trim() === backupPage[1].title);
+                      const open = card && [...card.querySelectorAll('button')]
+                        .find(button => button.textContent.trim() === 'Open tool');
+                      if (!open) throw new Error('Backups workspace is not available from the grouped tools');
+                      open.click();
+                      await waitFor(() => document.querySelector('#plugin-page .backup-s3-section'), 'S3 backup controls');
+                      const add = [...document.querySelectorAll('#plugin-page .backup-s3-section button')]
+                        .find(button => button.textContent.includes('Destination'));
+                      if (!add) throw new Error('S3 destination creation action did not render');
+                      add.click();
+                      const form = document.querySelector('#plugin-page .manager-editor form');
+                      if (!form) throw new Error('Guided S3 destination editor did not render');
+                      const fields = form.elements;
+                      fields.id.value = planId;
+                      fields.name.value = 'Browser UI retention destination';
+                      fields.endpoint.value = 'https://s3.example.invalid';
+                      fields.region.value = 'us-east-1';
+                      fields.bucket.value = 'home-backups';
+                      fields.prefix.value = 'browser-e2e';
+                      fields.access_key_secret_key.value = 'browser-access-reference';
+                      fields.secret_key_secret_key.value = 'browser-secret-reference';
+                      fields.keep_versions.value = '2';
+                      form.requestSubmit();
+                      await waitFor(
+                        () => [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                          .some(candidate => candidate.textContent.includes('Browser UI retention destination')),
+                        'saved S3 destination card',
+                      );
+                      created = true;
+                      const destinationCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                        .find(candidate => candidate.textContent.includes('Browser UI retention destination'));
+                      const edit = [...destinationCard.querySelectorAll('button')]
+                        .find(button => button.textContent.trim() === 'Edit');
+                      if (!edit) throw new Error('S3 destination edit action did not render');
+                      edit.click();
+                      await waitFor(() => document.querySelector('#plugin-page .manager-editor form'), 'S3 editor reopening');
+                      const reopened = document.querySelector('#plugin-page .manager-editor form');
+                      const retention = reopened.elements.keep_versions.value;
+                      const accessReference = reopened.elements.access_key_secret_key.value;
+                      const secretReference = reopened.elements.secret_key_secret_key.value;
+                      const credentialInputs = [...reopened.querySelectorAll('input')]
+                        .filter(input => /secret|credential/i.test(input.name));
+                      const credentialsAreReferences = credentialInputs.every(input => input.type !== 'password')
+                        && accessReference === 'browser-access-reference'
+                        && secretReference === 'browser-secret-reference';
+                      const cancel = [...reopened.querySelectorAll('button')]
+                        .find(button => button.textContent.trim() === 'Cancel');
+                      cancel.click();
+                      await waitFor(() => [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                        .some(candidate => candidate.textContent.includes('Browser UI retention destination')),
+                      'S3 destination card after cancel');
+                      const savedCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                        .find(candidate => candidate.textContent.includes('Browser UI retention destination'));
+                      const remove = [...savedCard.querySelectorAll('button')]
+                        .find(button => button.textContent.trim() === 'Remove destination');
+                      if (!remove) throw new Error('S3 destination removal action did not render');
+                      remove.click();
+                      await waitFor(() => ![...document.querySelectorAll('#plugin-page .app-manager-card')]
+                        .some(candidate => candidate.textContent.includes('Browser UI retention destination')),
+                      'removed S3 destination');
+                      created = false;
+                      const warnedAboutRetention = confirmations.some(message => message.includes('Older remote backup data will be deleted'));
+                      const warnedRemoteDataIsKept = confirmations.some(message => message.includes('keeps every remote object'));
+                      return JSON.stringify({
+                        saved: true,
+                        retention: retention === '2',
+                        credentialsAreReferences,
+                        warnedAboutRetention,
+                        warnedRemoteDataIsKept,
+                        removed: true,
+                      });
+                    } finally {
+                      window.confirm = previousConfirm;
+                      if (created) await api('remove', {id: planId});
+                    }
+                })()""",
+            )
+        )
+        expected_s3_destination_editor = {
+            "saved": True,
+            "retention": True,
+            "credentialsAreReferences": True,
+            "warnedAboutRetention": True,
+            "warnedRemoteDataIsKept": True,
+            "removed": True,
+        }
+        if s3_destination_editor != expected_s3_destination_editor:
+            raise RuntimeError(f"S3 destination browser flow failed: {s3_destination_editor}")
+        backup_fixture = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const request = (url, options = {}) => fetch(url, {
+                      ...options, credentials: 'same-origin',
+                      headers: {'x-csrf-token': csrf, ...(options.headers || {})}
+                    });
+                    const operation = async (plugin, name, body) => {
+                      const response = await request(
+                        `/api/v1/plugins/${plugin}/operations/${name}`,
+                        {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)}
+                      );
+                      if (!response.ok) throw new Error(`${plugin}.${name} failed: ${response.status} ${await response.text()}`);
+                      return response.json();
+                    };
+                    const suffix = crypto.randomUUID().slice(0, 8);
+                    const jobId = `browser-ui-recovery-${suffix}`;
+                    const source = `browser-ui-recovery-source-${suffix}`;
+                    const destination = `browser-ui-recovery-data-${suffix}`;
+                    const name = `Browser recovery ${suffix}`;
+                    let jobSaved = false;
+                    try {
+                      await operation('files.core', 'mkdir', {path: source});
+                      await operation('files.core', 'write_text', {path: `${source}/recovery.txt`, content: 'browser verified backup'});
+                      await operation('backup.core', 'upsert', {
+                        id: jobId, name, source: `files/${source}`,
+                        destination, enabled: true, keep_versions: null,
+                      });
+                      jobSaved = true;
+                      const completed = await operation('backup.core', 'run', {id: jobId});
+                      return JSON.stringify({jobId, name, source, destination, version: completed.version});
+                    } catch (error) {
+                      if (jobSaved) await operation('backup.core', 'remove', {id: jobId});
+                      throw error;
+                    }
+                })()""",
+            )
+        )
+        backup_destination_id = backup_fixture["destination"]
+        try:
+            stage_local_backup_for_ui(backup_destination_id, backup_fixture["version"])
+            local_backup_recovery_ui = json.loads(
+                evaluate(
+                    devtools,
+                    f"""(async () => {{
+                        const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                        const waitFor = async (predicate, description, timeout = 5000) => {{
+                          const deadline = Date.now() + timeout;
+                          while (Date.now() < deadline) {{
+                            if (predicate()) return;
+                            await delay(50);
+                          }}
+                          throw new Error(`${{description}} did not render in time`);
+                        }};
+                        const csrf = sessionStorage.getItem('homekhelper.csrf');
+                        const request = (url, options = {{}}) => fetch(url, {{
+                          ...options, credentials: 'same-origin',
+                          headers: {{'x-csrf-token': csrf, ...(options.headers || {{}})}}
+                        }});
+                        const operation = async (plugin, name, body) => {{
+                          const response = await request(
+                            `/api/v1/plugins/${{plugin}}/operations/${{name}}`,
+                            {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify(body)}}
+                          );
+                          if (!response.ok) throw new Error(`${{plugin}}.${{name}} failed: ${{response.status}} ${{await response.text()}}`);
+                          return response.json();
+                        }};
+                        const jobId = {json.dumps(backup_fixture['jobId'])};
+                        const version = {json.dumps(backup_fixture['version'])};
+                        const previousConfirm = window.confirm;
+                        const confirmations = [];
+                        window.confirm = message => {{ confirmations.push(String(message)); return true; }};
+                        try {{
+                          const contributions = await request('/api/v1/ui/contributions').then(response => response.json());
+                          const backupPage = contributions.find(([plugin, item]) => plugin === 'backup.core'
+                            && (item.type === 'page' || item.type === 'workspace_page'));
+                          if (!backupPage) throw new Error('Backups workspace contribution was missing');
+                          const tool = [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
+                            .find(candidate => candidate.querySelector('h3')?.textContent.trim() === backupPage[1].title);
+                          const open = tool && [...tool.querySelectorAll('button')]
+                            .find(button => button.textContent.trim() === 'Open tool');
+                          if (!open) throw new Error('Backups workspace is not available from grouped tools');
+                          open.click();
+                          const jobName = {json.dumps(backup_fixture['name'])};
+                          await waitFor(() => [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .some(card => card.textContent.includes(jobName)), 'local backup job card');
+                          const card = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .find(candidate => candidate.textContent.includes(jobName));
+                          const versions = [...card.querySelectorAll('button')]
+                            .find(button => button.textContent.trim() === 'Versions');
+                          if (!versions) throw new Error('Local backup Versions action was missing');
+                          versions.click();
+                          await waitFor(() => [...document.querySelectorAll('#plugin-page .backup-staging-section .backup-version-card')]
+                            .some(candidate => candidate.textContent.includes(version)), 'verified interrupted backup');
+                          const stagedCard = [...document.querySelectorAll('#plugin-page .backup-staging-section .backup-version-card')]
+                            .find(candidate => candidate.textContent.includes(version));
+                          if (!stagedCard.textContent.includes('Complete · integrity verified')) {{
+                            throw new Error('The UI did not show the interrupted version as verified');
+                          }}
+                          const publish = [...stagedCard.querySelectorAll('button')]
+                            .find(button => button.textContent.trim() === 'Publish version');
+                          if (!publish) throw new Error('Verified version publish action was missing');
+                          publish.click();
+                          await waitFor(() => document.querySelector('#plugin-page .backup-staging-section .empty-app')
+                            ?.textContent.includes('No interrupted backup attempts'), 'cleared interrupted backup state');
+                          const finalVersions = await operation('backup.core', 'list_versions', {{id: jobId}});
+                          const stagedVersions = await operation('backup.core', 'list_staging', {{id: jobId}});
+                          const confirmWasShown = confirmations.some(message => message.includes(version)
+                            && message.includes('Existing versions will not be replaced'));
+                          if (!finalVersions.some(item => item.version === version) || stagedVersions.length !== 0) {{
+                            throw new Error('Publishing in the web UI did not preserve the version and clear staging');
+                          }}
+                          return JSON.stringify({{
+                            verifiedBeforePublish: true,
+                            publishConfirmed: confirmWasShown,
+                            finalVersionListed: true,
+                            stagingCleared: true,
+                          }});
+                        }} finally {{
+                          window.confirm = previousConfirm;
+                        }}
+                    }})()""",
+                )
+            )
+        finally:
+            try:
+                evaluate(
+                    devtools,
+                    f"""(async () => {{
+                        const csrf = sessionStorage.getItem('homekhelper.csrf');
+                        const request = (url, options = {{}}) => fetch(url, {{
+                          ...options, credentials: 'same-origin',
+                          headers: {{'x-csrf-token': csrf, ...(options.headers || {{}})}}
+                        }});
+                        const operation = async (plugin, name, body) => request(
+                          `/api/v1/plugins/${{plugin}}/operations/${{name}}`,
+                          {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify(body)}}
+                        );
+                        const source = {json.dumps(backup_fixture['source'])};
+                        const jobId = {json.dumps(backup_fixture['jobId'])};
+                        const entries = await operation('files.core', 'list', {{path: source}}).then(response => response.json());
+                        for (const entry of entries) await operation('files.core', 'remove', {{path: `${{source}}/${{entry.name}}`}});
+                        await operation('files.core', 'remove', {{path: source}});
+                        await operation('backup.core', 'remove', {{id: jobId}});
+                        return true;
+                    }})()""",
+                )
+            finally:
+                remove_local_backup_e2e_destination(backup_destination_id)
+        expected_local_backup_recovery_ui = {
+            "verifiedBeforePublish": True,
+            "publishConfirmed": True,
+            "finalVersionListed": True,
+            "stagingCleared": True,
+        }
+        if local_backup_recovery_ui != expected_local_backup_recovery_ui:
+            raise RuntimeError(f"Local backup recovery browser flow failed: {local_backup_recovery_ui}")
+        file_acl_ui = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                    const waitFor = async (predicate, description, timeout = 5000) => {
+                      const deadline = Date.now() + timeout;
+                      while (Date.now() < deadline) {
+                        if (predicate()) return;
+                        await delay(50);
+                      }
+                      throw new Error(`${description} did not render in time`);
+                    };
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const request = (url, options = {}) => fetch(url, {
+                      ...options, credentials: 'same-origin',
+                      headers: {'x-csrf-token': csrf, ...(options.headers || {})}
+                    });
+                    const archiveFolderVisible = () => [...document.querySelectorAll('#plugin-page .file-row')]
+                      .some(row => row.textContent.includes('browser-e2e-archive-folder')
+                        && row.querySelector('small')?.textContent === 'Folder');
+                    const files = [...document.querySelectorAll('#nav button')]
+                      .find(button => button.getAttribute('aria-label') === 'Files');
+                    if (!files) throw new Error('Files navigation did not return after the customization check');
+                    files.click();
+                    await waitFor(
+                      () => [...document.querySelectorAll('#plugin-page .file-row')]
+                        .some(row => row.textContent.includes('browser-e2e-archive-folder')),
+                      'Managed file fixture',
+                    );
+                    const pdfRow = [...document.querySelectorAll('#plugin-page .file-row')]
+                      .find(row => row.textContent.includes('browser-e2e-preview.pdf'));
+                    if (!pdfRow) throw new Error('PDF preview fixture did not appear in Files');
+                    pdfRow.click();
+                    const previewDialog = document.querySelector('#file-editor-dialog');
+                    await waitFor(
+                      () => previewDialog.open
+                        && previewDialog.querySelector('object.file-media-preview__content')?.data?.startsWith('blob:'),
+                      'ACL-checked PDF preview object',
+                    );
+                    const pdfObject = previewDialog.querySelector('object.file-media-preview__content');
+                    const pdfPreview = pdfObject.type === 'application/pdf'
+                      && pdfObject.querySelector('a[download="browser-e2e-preview.pdf"]') !== null
+                      && previewDialog.textContent.includes('Pdf preview');
+                    if (!pdfPreview) throw new Error('PDF preview was missing its MIME type, download fallback, or status');
+                    [...previewDialog.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Close preview')?.click();
+                    await waitFor(() => !previewDialog.open, 'PDF preview close');
+                    const csvRow = [...document.querySelectorAll('#plugin-page .file-row')]
+                      .find(row => row.textContent.includes('browser-e2e-report.csv'));
+                    if (!csvRow) throw new Error('CSV preview fixture did not appear in Files');
+                    csvRow.click();
+                    await waitFor(
+                      () => previewDialog.open && previewDialog.querySelector('.csv-preview-table'),
+                      'ACL-checked CSV table preview',
+                    );
+                    const csvTable = previewDialog.querySelector('.csv-preview-table');
+                    const csvPreview = csvTable.caption.textContent.includes('browser-e2e-report.csv')
+                      && csvTable.querySelector('th[scope="col"]')?.textContent === 'Name'
+                      && [...csvTable.querySelectorAll('tbody td')].some(cell => cell.textContent === 'accessible cell')
+                      && previewDialog.querySelector('[aria-live="polite"]')?.textContent.includes('read-only');
+                    if (!csvPreview) throw new Error('CSV preview was missing its accessible table or escaped cell text');
+                    [...previewDialog.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Close preview')?.click();
+                    await waitFor(() => !previewDialog.open, 'CSV preview close');
+                    const officeRow = [...document.querySelectorAll('#plugin-page .file-row')]
+                      .find(row => row.textContent.includes('browser-e2e-word.docx'));
+                    if (!officeRow) throw new Error('Office document fixture did not appear in Files');
+                    officeRow.click();
+                    try {
+                      await waitFor(() => previewDialog.open
+                        && previewDialog.textContent.includes('Hello from the Office preview fixture'),
+                        'ACL-checked Office document preview');
+                    } catch (error) {
+                      const response = await request('/api/v1/plugins/office.preview/operations/preview', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-word.docx'})
+                      });
+                      const contributions = await request('/api/v1/ui/contributions').then(value => value.json());
+                      throw new Error(`${error.message}; Office preview state ${JSON.stringify({
+                        dialogOpen: previewDialog.open,
+                        dialogText: previewDialog.innerText.slice(0, 800),
+                        officeOpeners: contributions
+                          .filter(([plugin, item]) => plugin === 'office.preview' && item.type === 'file_opener')
+                          .map(([, item]) => ({title: item.title, operation: item.operation, extensions: item.extensions})),
+                        directOperationStatus: response.status,
+                        directOperationBody: (await response.text()).slice(0, 800)
+                      })}`);
+                    }
+                    const officeDocumentPreview = previewDialog.textContent.includes('Document preview')
+                      && previewDialog.textContent.includes('Hello from the Office preview fixture');
+                    [...previewDialog.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Close preview')?.click();
+                    await waitFor(() => !previewDialog.open, 'Office document preview close');
+                    const archiveSourceRow = [...document.querySelectorAll('#plugin-page .file-row')]
+                      .find(candidate => candidate.textContent.includes('browser-e2e-archive-folder'));
+                    archiveSourceRow.dispatchEvent(new MouseEvent('contextmenu', {
+                      bubbles: true, cancelable: true, clientX: 20, clientY: 20
+                    }));
+                    const archiveMenu = document.querySelector('#file-context-menu');
+                    const createArchive = [...archiveMenu.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Create and download ZIP');
+                    if (!createArchive || archiveMenu.hidden) throw new Error('Folder ZIP action did not render');
+                    let archiveCreated = false;
+                    createArchive.click();
+                    await waitFor(
+                      () => [...document.querySelectorAll('#plugin-page .file-row')]
+                        .some(row => row.textContent.includes('browser-e2e-archive-folder.zip')),
+                      'Created ZIP file',
+                    );
+                    archiveCreated = true;
+                    const zipRow = [...document.querySelectorAll('#plugin-page .file-row')]
+                      .find(candidate => candidate.textContent.includes('browser-e2e-archive-folder.zip'));
+                    zipRow.dispatchEvent(new MouseEvent('contextmenu', {
+                      bubbles: true, cancelable: true, clientX: 20, clientY: 20
+                    }));
+                    const zipMenu = document.querySelector('#file-context-menu');
+                    const inspectArchive = [...zipMenu.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Open with Archive inspector');
+                    if (!inspectArchive) throw new Error('ZIP archive inspector action did not render');
+                    inspectArchive.click();
+                    const editor = document.querySelector('#plugin-page #file-editor');
+                    if (!editor) throw new Error('Archive inspector did not open in the managed files workspace');
+                    await waitFor(
+                      () => editor.textContent.includes('archive-note.txt'),
+                      'Archive inspector result',
+                    );
+                    const archiveInspected = editor.textContent.includes('archive-note.txt');
+                    [...editor.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Close')?.click();
+                    const removedArchiveFile = await request('/api/v1/plugins/files.core/operations/remove', {
+                      method: 'POST', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({path: 'browser-e2e-archive-folder/archive-note.txt'})
+                    });
+                    const removedArchiveFolder = removedArchiveFile.status === 200
+                      ? await request('/api/v1/plugins/files.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-archive-folder'})
+                      })
+                      : removedArchiveFile;
+                    if (removedArchiveFile.status !== 200 || removedArchiveFolder.status !== 200) {
+                      throw new Error(`Could not prepare archive extraction destination: ${removedArchiveFile.status}/${removedArchiveFolder.status}`);
+                    }
+                    const filesNavigation = [...document.querySelectorAll('#nav button')]
+                      .find(button => button.getAttribute('aria-label') === 'Files');
+                    if (!filesNavigation) throw new Error('Files navigation was unavailable after archive source removal');
+                    filesNavigation.click();
+                    await waitFor(
+                      () => !archiveFolderVisible(),
+                      'Archive extraction destination removal',
+                    );
+                    await waitFor(
+                      () => [...document.querySelectorAll('#plugin-page .file-row')]
+                        .some(row => row.textContent.includes('browser-e2e-archive-folder.zip')),
+                      'Created ZIP after refreshing the file list',
+                    );
+                    const extractRow = [...document.querySelectorAll('#plugin-page .file-row')]
+                      .find(candidate => candidate.textContent.includes('browser-e2e-archive-folder.zip'));
+                    extractRow.dispatchEvent(new MouseEvent('contextmenu', {
+                      bubbles: true, cancelable: true, clientX: 20, clientY: 20
+                    }));
+                    const extractMenu = document.querySelector('#file-context-menu');
+                    const extractArchive = [...extractMenu.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Extract archive');
+                    if (!extractArchive) throw new Error('ZIP extraction action did not render');
+                    extractArchive.click();
+                    await waitFor(
+                      () => archiveFolderVisible(),
+                      'Extracted folder',
+                    );
+                    const extracted = await request('/api/v1/plugins/files.core/operations/read_text', {
+                      method: 'POST', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({path: 'browser-e2e-archive-folder/archive-note.txt'})
+                    });
+                    const extractedContent = extracted.ok ? await extracted.json() : null;
+                    if (extracted.status !== 200 || extractedContent?.content !== 'archive browser e2e content') {
+                      throw new Error(`Archive extraction did not restore the expected file: ${extracted.status}`);
+                    }
+                    const row = [...document.querySelectorAll('#plugin-page .file-row')]
+                      .find(candidate => candidate.textContent.includes('browser-e2e-acl-note.txt'));
+                    row.dispatchEvent(new MouseEvent('contextmenu', {
+                      bubbles: true, cancelable: true, clientX: 20, clientY: 20
+                    }));
+                    const menu = document.querySelector('#file-context-menu');
+                    const properties = [...menu.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Properties & permissions');
+                    if (!properties || menu.hidden) throw new Error('File context permissions action did not render');
+                    properties.click();
+                    const dialog = document.querySelector('#file-properties-dialog');
+                    await waitFor(() => dialog.open, 'File properties dialog');
+                    await waitFor(
+                      () => [...document.querySelectorAll('#file-properties-rules button')]
+                        .some(button => button.textContent.trim() === 'Add permission rule'),
+                      'File permission editor',
+                    );
+                    const add = [...document.querySelectorAll('#file-properties-rules button')]
+                      .find(button => button.textContent.trim() === 'Add permission rule');
+                    if (!add) throw new Error('File properties did not offer permission management');
+                    add.click();
+                    const form = document.querySelector('#create-acl-rule-form');
+                    form.elements.id.value = 'browser-e2e-file-read-allow';
+                    form.elements.priority.value = '100';
+                    form.elements.subject_kind.value = 'user';
+                    form.elements.subject_value.value = 'browser-e2e-user';
+                    form.elements.resource.value = 'file:/browser-e2e-acl-note.txt';
+                    form.elements.action.value = 'files.read';
+                    form.elements.effect.value = 'allow';
+                    form.requestSubmit();
+                    let saved = false;
+                    for (let attempt = 0; attempt < 40; attempt += 1) {
+                      const rules = await request('/api/v1/policy/rules').then(response => response.json());
+                      saved = rules.some(rule => rule.id === 'browser-e2e-file-read-allow'
+                        && rule.resource === 'file:/browser-e2e-acl-note.txt'
+                        && rule.action === 'files.read' && rule.effect === 'allow'
+                        && rule.subject?.user === 'browser-e2e-user');
+                      if (saved) break;
+                      await delay(50);
+                    }
+                    const folderRow = [...document.querySelectorAll('#plugin-page .file-row')]
+                      .find(candidate => candidate.textContent.includes('browser-e2e-acl-folder'));
+                    folderRow?.dispatchEvent(new MouseEvent('contextmenu', {
+                      bubbles: true, cancelable: true, clientX: 20, clientY: 20
+                    }));
+                    const folderMenu = document.querySelector('#file-context-menu');
+                    const folderProperties = [...folderMenu.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Properties & permissions');
+                    if (!folderRow || !folderProperties) throw new Error('Folder permission action did not render');
+                    folderProperties.click();
+                    await waitFor(() => dialog.open, 'Folder properties dialog');
+                    await waitFor(
+                      () => [...document.querySelectorAll('#file-properties-rules button')]
+                        .some(button => button.textContent.trim() === 'Add permission rule'),
+                      'Folder permission editor',
+                    );
+                    [...document.querySelectorAll('#file-properties-rules button')]
+                      .find(button => button.textContent.trim() === 'Add permission rule').click();
+                    form.elements.id.value = 'browser-e2e-folder-group-read';
+                    form.elements.priority.value = '100';
+                    form.elements.subject_kind.value = 'group';
+                    form.elements.subject_value.value = 'browser-e2e-group';
+                    form.elements.resource.value = 'file:/browser-e2e-acl-folder/*';
+                    form.elements.action.value = 'files.read';
+                    form.elements.effect.value = 'allow';
+                    form.requestSubmit();
+                    let groupRuleSaved = false;
+                    for (let attempt = 0; attempt < 40; attempt += 1) {
+                      const rules = await request('/api/v1/policy/rules').then(response => response.json());
+                      groupRuleSaved = rules.some(rule => rule.id === 'browser-e2e-folder-group-read'
+                        && rule.resource === 'file:/browser-e2e-acl-folder/*'
+                        && rule.action === 'files.read' && rule.effect === 'allow'
+                        && rule.subject?.group === 'browser-e2e-group');
+                      if (groupRuleSaved) break;
+                      await delay(50);
+                    }
+                    const pluginView = await request('/api/v1/policy/rules', {
+                      method: 'POST', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({
+                        id: 'browser-e2e-files-plugin-view', priority: 100,
+                        subject: {user: 'browser-e2e-user'}, resource: 'plugin:files.core',
+                        action: 'plugin.view', effect: 'allow'
+                      })
+                    });
+                    const rootList = await request('/api/v1/policy/rules', {
+                      method: 'POST', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({
+                        id: 'browser-e2e-files-root-list', priority: 100,
+                        subject: {user: 'browser-e2e-user'}, resource: 'file:/',
+                        action: 'files.read', effect: 'allow'
+                      })
+                    });
+                    const settingsDialog = document.querySelector('#server-settings-dialog');
+                    document.querySelector('[data-action="settings"]').click();
+                    await waitFor(() => settingsDialog.open, 'Admin settings for ACL deny rule');
+                    document.querySelector('[data-settings-tab="access"]').click();
+                    await waitFor(
+                      () => [...document.querySelectorAll('#server-acl button')]
+                        .some(button => button.textContent.trim() === '+ Create rule'),
+                      'ACL rule management controls',
+                    );
+                    const createRule = [...document.querySelectorAll('#server-acl button')]
+                      .find(button => button.textContent.trim() === '+ Create rule');
+                    if (!createRule) throw new Error('ACL rule creation action did not render');
+                    createRule.click();
+                    const denyForm = document.querySelector('#create-acl-rule-form');
+                    denyForm.elements.id.value = 'browser-e2e-file-read-deny';
+                    denyForm.elements.priority.value = '100';
+                    denyForm.elements.subject_kind.value = 'user';
+                    denyForm.elements.subject_value.value = 'browser-e2e-user';
+                    denyForm.elements.resource.value = 'file:/browser-e2e-acl-note.txt';
+                    denyForm.elements.action.value = 'files.read';
+                    denyForm.elements.effect.value = 'deny';
+                    denyForm.requestSubmit();
+                    let equalPriorityDeny = false;
+                    for (let attempt = 0; attempt < 40; attempt += 1) {
+                      const rules = await request('/api/v1/policy/rules').then(response => response.json());
+                      equalPriorityDeny = rules.some(rule => rule.id === 'browser-e2e-file-read-deny'
+                        && rule.priority === 100 && rule.resource === 'file:/browser-e2e-acl-note.txt'
+                        && rule.action === 'files.read' && rule.effect === 'deny'
+                        && rule.subject?.user === 'browser-e2e-user');
+                      if (equalPriorityDeny) break;
+                      await delay(50);
+                    }
+                    settingsDialog.close();
+                    return JSON.stringify({
+                      pdfPreview,
+                      csvPreview,
+                      officeDocumentPreview,
+                      archiveCreated,
+                      archiveInspected,
+                      archiveExtracted: extractedContent?.content === 'archive browser e2e content',
+                      propertiesOpened: dialog.open === false,
+                      allowRuleSaved: saved,
+                      inheritedGroupRuleSaved: groupRuleSaved,
+                      filesPluginView: pluginView.status,
+                      rootList: rootList.status,
+                      equalPriorityDeny
+                    });
+                })()""",
+            )
+        )
+        if file_acl_ui != {
+            "pdfPreview": True,
+            "csvPreview": True,
+            "officeDocumentPreview": True,
+            "archiveCreated": True,
+            "archiveInspected": True,
+            "archiveExtracted": True,
+            "propertiesOpened": True,
+            "allowRuleSaved": True,
+            "inheritedGroupRuleSaved": True,
+            "filesPluginView": 200,
+            "rootList": 200,
+            "equalPriorityDeny": True,
+        }:
+            raise RuntimeError(f"managed-file ACL UI flow failed: {file_acl_ui}")
+        downloaded_archive = archive_download_directory / "browser-e2e-archive-folder.zip"
+        for _ in range(100):
+            if downloaded_archive.is_file():
+                break
+            time.sleep(0.1)
+        if not downloaded_archive.is_file():
+            raise RuntimeError("ZIP file action did not produce a browser download")
+        with zipfile.ZipFile(downloaded_archive) as archive:
+            if archive.testzip() is not None or archive.read("archive-note.txt") != b"archive browser e2e content":
+                raise RuntimeError("downloaded ZIP did not contain the expected managed file")
         # Use a distinct Chromium profile so this is a real ordinary-user browser session, not an
         # administrator API assertion wearing the same cookie.
-        verify_restricted_apps_workspace("browser e2e reset password")
+        verify_restricted_apps_workspace("browser e2e reset password", expected_file_read=403)
+        file_deny_cleanup = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const response = await fetch('/api/v1/policy/rules/browser-e2e-file-read-deny', {
+                      method: 'DELETE', credentials: 'same-origin', headers: {'x-csrf-token': csrf}
+                    });
+                    return JSON.stringify(response.status);
+                })()""",
+            )
+        )
+        if file_deny_cleanup not in {200, 204}:
+            raise RuntimeError(f"Could not remove equal-priority file deny fixture: {file_deny_cleanup}")
+        verify_restricted_apps_workspace("browser e2e reset password", expected_file_read=200)
         visibility_cleanup = json.loads(
             evaluate(
                 devtools,
@@ -796,14 +2262,57 @@ def main() -> None:
                     });
                     const rules = await request('/api/v1/policy/rules').then(response => response.json());
                     const removable = rules.filter(rule => rule.subject?.user === 'browser-e2e-user'
-                      && (rule.resource === 'app:browser-e2e-access' || rule.resource === 'plugin:apps.core'));
+                      && (rule.resource === 'app:browser-e2e-access' || rule.resource === 'plugin:apps.core'
+                        || rule.resource === 'plugin:files.core' || rule.resource === 'file:/'
+                        || rule.resource === 'file:/browser-e2e-acl-note.txt'))
+                      .concat(rules.filter(rule => rule.id === 'browser-e2e-folder-group-read'));
                     const responses = await Promise.all([
                       request('/api/v1/plugins/apps.core/operations/remove', {
                         method: 'POST', headers: {'content-type': 'application/json'},
                         body: JSON.stringify({id: 'browser-e2e-access'})
                       }),
+                      request('/api/v1/plugins/files.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-acl-note.txt'})
+                      }),
+                      request('/api/v1/plugins/files.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-private.txt'})
+                      }),
+                      request('/api/v1/plugins/files.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-preview.pdf'})
+                      }),
+                      request('/api/v1/plugins/files.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-report.csv'})
+                      }),
+                      request('/api/v1/plugins/files.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-word.docx'})
+                      }),
+                      request('/api/v1/plugins/files.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-acl-folder/inherited-note.txt'})
+                      }),
+                      request('/api/v1/plugins/files.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-archive-folder/archive-note.txt'})
+                      }),
+                      request('/api/v1/plugins/files.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({path: 'browser-e2e-archive-folder.zip'})
+                      }),
                       ...removable.map(rule => request(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, {method: 'DELETE'})),
                     ]);
+                    responses.push(await request('/api/v1/plugins/files.core/operations/remove', {
+                      method: 'POST', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({path: 'browser-e2e-archive-folder'})
+                    }));
+                    responses.push(await request('/api/v1/plugins/files.core/operations/remove', {
+                      method: 'POST', headers: {'content-type': 'application/json'},
+                      body: JSON.stringify({path: 'browser-e2e-acl-folder'})
+                    }));
                     responses.push(await request('/api/v1/users/browser-e2e-user', {method: 'DELETE'}));
                     responses.push(await request('/api/v1/groups/browser-e2e-group', {method: 'DELETE'}));
                     return JSON.stringify(responses.map(response => response.status));
@@ -813,6 +2322,7 @@ def main() -> None:
         if any(status not in {200, 204} for status in visibility_cleanup):
             raise RuntimeError(f"restricted Apps workspace fixture cleanup failed: {visibility_cleanup}")
         if CONTAINER_IMAGE:
+            devtools.command("Runtime.enable")
             container_flow = json.loads(
                 evaluate(
                     devtools,
@@ -825,33 +2335,79 @@ def main() -> None:
                         }});
                         const appId = 'browser-ui-container-e2e';
                         const network = 'browser-ui-container-network-e2e';
+                        const editedNetwork = `${{network}}-edited`;
+                        const initialPublishedPort = 28480;
+                        const failedDeploymentPort = 28481;
+                        const revisedPublishedPort = 28482;
                         const runtime = {json.dumps(CONTAINER_RUNTIME)};
                         const runtimePlugin = runtime === 'apple_container' ? 'containers.apple' : `containers.${{runtime}}`;
+                        const previousConfirm = window.confirm;
+                        const confirmations = [];
+                        window.confirm = message => {{ confirmations.push(String(message)); return true; }};
+                        console.log('HK_UI_E2E: container flow started', runtime);
+                        // Clean fixtures left by an interrupted prior browser run before creating
+                        // them again. These are unique test IDs inside the disposable guest.
+                        await request('/api/v1/plugins/apps.core/operations/remove_stack', {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: 'browser-ui-container-stack-e2e'}})
+                        }});
+                        await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove`, {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})
+                        }});
+                        if (runtime !== 'apple_container') {{
+                          await request(`/api/v1/plugins/${{runtimePlugin}}/operations/purge_managed_volumes`, {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}},
+                            body: JSON.stringify({{id: appId, confirmation: `PURGE MANAGED VOLUMES ${{appId}}`}})
+                          }});
+                        }}
+                        await request('/api/v1/plugins/apps.core/operations/remove', {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})
+                        }});
+                        await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})
+                        }});
+                        await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove_network`, {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: network}})
+                        }});
+                        await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove_network`, {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: editedNetwork}})
+                        }});
+                        console.log('HK_UI_E2E: stale runtime fixtures removed');
                         const catalog = {{
                           manifest_version: 1, id: appId, name: 'Browser UI container E2E', runtime,
                           description: 'Disposable Docker UI test workload',
                           package: {{
                             format_version: 1, image: {json.dumps(CONTAINER_IMAGE)},
-                            deployment: {{ports: [], volumes: [], networks: runtime === 'apple_container' ? [{{name: network, exposure: 'internal'}}] : [], secret_environment: [], requested_capabilities: [], privileged_access: [], launcher: null}}
+                            deployment: {{ports: runtime === 'apple_container' ? [] : [{{host_port: initialPublishedPort, container_port: 80, protocol: 'tcp'}}], volumes: [], networks: runtime === 'apple_container' ? [{{name: network, exposure: 'internal'}}] : [], secret_environment: [], requested_capabilities: [], privileged_access: [], launcher: null}}
                           }}
                         }};
                         const saved = await request('/api/v1/plugins/apps.core/operations/upsert_catalog', {{
                           method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify(catalog)
                         }});
                         if (saved.status !== 200) throw new Error('Could not save Docker UI catalog fixture');
+                        console.log('HK_UI_E2E: catalog fixture saved');
                         const appsNavigation = [...document.querySelectorAll('#nav button')]
                           .find(button => button.getAttribute('aria-label') === 'Apps');
                         appsNavigation.click();
                         await delay(350);
                         const deploy = [...document.querySelectorAll('#plugin-page .app-manager-card')]
-                          .find(card => card.textContent.includes('Browser UI container E2E'))
-                          ?.querySelector('button');
+                          .filter(card => card.textContent.includes('Browser UI container E2E'))
+                          .flatMap(card => [...card.querySelectorAll('button')])
+                          .find(button => button.textContent.trim() === 'Deploy');
                         if (!deploy || deploy.textContent.trim() !== 'Deploy') throw new Error('Docker catalog deployment action did not render');
                         deploy.click();
                         await delay(100);
                         const deployForm = document.querySelector('#plugin-page form.manager-form');
                         deployForm.elements.url.value = 'https://container.example.test/';
                         deployForm.requestSubmit();
+                        console.log('HK_UI_E2E: first deployment submitted');
+                        let deploymentConfirmationShown = false;
+                        for (let attempt = 0; attempt < 300; attempt += 1) {{
+                          deploymentConfirmationShown = confirmations.some(message =>
+                            message.includes('Deploy Browser UI container E2E from'));
+                          if (deploymentConfirmationShown) break;
+                          await delay(50);
+                        }}
+                        if (!deploymentConfirmationShown) throw new Error('Deployment did not show its confirmation prompt');
                         let deployed = false;
                         for (let attempt = 0; attempt < 20; attempt += 1) {{
                           await delay(250);
@@ -865,7 +2421,324 @@ def main() -> None:
                           const feedback = document.querySelector('#plugin-page .login-error:not([hidden])');
                           throw new Error(`Deployment did not return to the Apps manager: ${{feedback?.textContent || 'no UI error'}}`);
                         }}
-                        createStack.click();
+                        console.log('HK_UI_E2E: first deployment visible');
+                        let imageUpdated = false;
+                        let deploymentEditApplied = false;
+                        let revisedVolume = null;
+                        let rejectedBeforeMutation = false;
+                        let rollbackVerified = false;
+                        const nextImage = {json.dumps(CONTAINER_UPDATE_IMAGE)};
+                        const rollbackImage = {json.dumps(CONTAINER_ROLLBACK_IMAGE)};
+                        if (nextImage) {{
+                          const appCards = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .filter(card => card.textContent.includes('Browser UI container E2E'));
+                          const inventoryBeforeUpdate = await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                          }});
+                          if (!inventoryBeforeUpdate.ok) throw new Error('Could not inspect the deployed workload before image update');
+                          const beforeOutput = String((await inventoryBeforeUpdate.json()).output || '');
+                          const beforeRows = beforeOutput.split('\\n').filter(Boolean).map(line => {{
+                            try {{ return JSON.parse(line); }} catch {{ return null; }}
+                          }}).filter(Boolean);
+                          const beforeWorkload = beforeRows.find(record =>
+                            String(record.Names || record.names || record.Name || record.name || '').includes(appId));
+                          if (!beforeWorkload) throw new Error('Deployed workload was not present before image update');
+                          const originalRuntimeImage = String(beforeWorkload.Image || beforeWorkload.image || '');
+                          const originalWorkloadId = String(beforeWorkload.ID || beforeWorkload.Id || beforeWorkload.id || '');
+                          const wasRunning = /^(?:up(?:\\s|$)|running(?:\\s|$))/i
+                            .test(String(beforeWorkload.State || beforeWorkload.state || '').trim());
+                          const updateButton = appCards.flatMap(card => [...card.querySelectorAll('button')])
+                            .find(button => button.textContent.trim() === 'Update image');
+                          if (!updateButton || updateButton.disabled) throw new Error(`Image update action did not render: ${{updateButton?.title || appCards.map(card => card.textContent).join(' | ') || 'catalog card missing'}}`);
+                          window.confirm = () => true;
+                          updateButton.click();
+                          await delay(100);
+                          const updateForm = document.querySelector('#plugin-page form.manager-form');
+                          if (!updateForm?.elements.image) throw new Error('Image update form did not render');
+                          const rejectedImage = {json.dumps(CONTAINER_FAILURE_IMAGE)};
+                          updateForm.elements.image.value = rejectedImage;
+                          updateForm.requestSubmit();
+                        console.log('HK_UI_E2E: rejected image update submitted');
+                          for (let attempt = 0; attempt < 40; attempt += 1) {{
+                            await delay(250);
+                            const feedback = document.querySelector('#plugin-page form.manager-form .ui-alert--danger:not([hidden])');
+                            if (!feedback) continue;
+                            const [catalogState, runtimeState] = await Promise.all([
+                              request('/api/v1/plugins/apps.core/operations/list_catalog', {{
+                                method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                              }}),
+                              request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                                method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                              }}),
+                            ]);
+                            const entries = catalogState.ok ? await catalogState.json() : [];
+                            const output = runtimeState.ok ? String((await runtimeState.json()).output || '') : '';
+                            const rows = output.split('\\n').filter(Boolean).map(line => {{
+                              try {{ return JSON.parse(line); }} catch {{ return null; }}
+                            }}).filter(Boolean);
+                            const unchanged = rows.find(record =>
+                              String(record.Names || record.names || record.Name || record.name || '').includes(appId));
+                            const unchangedImage = String(unchanged?.Image || unchanged?.image || '');
+                            const unchangedRunning = /^(?:up(?:\\s|$)|running(?:\\s|$))/i
+                              .test(String(unchanged?.State || unchanged?.state || '').trim());
+                            rejectedBeforeMutation = entries.find(entry => entry.id === appId)?.package?.image
+                              === {json.dumps(CONTAINER_IMAGE)}
+                              && unchangedImage === originalRuntimeImage
+                              && unchangedRunning === wasRunning;
+                            if (rejectedBeforeMutation) break;
+                          }}
+                          if (!rejectedBeforeMutation) throw new Error('Invalid image update changed catalog or workload state');
+                          updateForm.elements.image.value = nextImage;
+                          updateForm.requestSubmit();
+                          console.log('HK_UI_E2E: valid image update submitted');
+                          let imageUpdateObservation = null;
+                          for (let attempt = 0; attempt < 100; attempt += 1) {{
+                            await delay(250);
+                            const updateError = document.querySelector('#plugin-page form.manager-form .ui-alert--danger:not([hidden])');
+                            if (updateError) throw new Error(`Image update reported failure: ${{updateError.textContent}}`);
+                            const catalogState = await request('/api/v1/plugins/apps.core/operations/list_catalog', {{
+                              method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                            }});
+                            const entries = catalogState.ok ? await catalogState.json() : [];
+                            const updated = entries.find(entry => entry.id === appId)?.package?.image === nextImage;
+                            if (!updated) continue;
+                            const inventory = await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                              method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                            }});
+                            const output = inventory.ok ? String((await inventory.json()).output || '') : '';
+                            const rows = output.split('\\n').filter(Boolean).map(line => {{
+                              try {{ return JSON.parse(line); }} catch {{ return null; }}
+                            }}).filter(Boolean);
+                            const workload = rows.find(record =>
+                              String(record.Names || record.names || record.Name || record.name || '').includes(appId));
+                            const currentImage = String(workload?.Image || workload?.image || '');
+                            const currentWorkloadId = String(workload?.ID || workload?.Id || workload?.id || '');
+                            const stillRunning = /^(?:up(?:\\s|$)|running(?:\\s|$))/i
+                              .test(String(workload?.State || workload?.state || '').trim());
+                            const sameRunningState = workload && stillRunning === wasRunning;
+                            const replacedContainer = Boolean(currentWorkloadId && originalWorkloadId
+                              && currentWorkloadId !== originalWorkloadId);
+                            imageUpdateObservation = {{currentImage, runtimeState: workload?.State || workload?.state, currentWorkloadId, originalWorkloadId, replacedContainer, stillRunning, sameRunningState}};
+                            imageUpdated = Boolean(workload && replacedContainer && sameRunningState);
+                            if (imageUpdated) break;
+                          }}
+                          window.confirm = () => false;
+                          if (!imageUpdated) throw new Error(`The new image or prior lifecycle state was not observed: ${{JSON.stringify({{nextImage, wasRunning, imageUpdateObservation}})}}`);
+                          console.log('HK_UI_E2E: image replacement observed');
+
+                          let editDefinition = null;
+                          for (let attempt = 0; attempt < 40; attempt += 1) {{
+                            const appCards = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                              .filter(card => card.textContent.includes('Browser UI container E2E'));
+                            editDefinition = appCards.flatMap(card => [...card.querySelectorAll('button')])
+                              .find(button => button.textContent.trim() === 'Edit definition');
+                            if (editDefinition && !editDefinition.disabled) break;
+                            await delay(250);
+                          }}
+                          if (!editDefinition || editDefinition.disabled) throw new Error('Catalog definition editor did not render');
+                          const beforeDefinitionEditResponse = await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                          }});
+                          const beforeDefinitionEditOutput = beforeDefinitionEditResponse.ok
+                            ? String((await beforeDefinitionEditResponse.json()).output || '') : '';
+                          const beforeDefinitionEditRows = beforeDefinitionEditOutput.split('\\n').filter(Boolean).map(line => {{
+                            try {{ return JSON.parse(line); }} catch {{ return null; }}
+                          }}).filter(Boolean);
+                          const beforeDefinitionEditWorkload = beforeDefinitionEditRows.find(record =>
+                            String(record.Names || record.names || record.Name || record.name || '').includes(appId));
+                          const beforeDefinitionEditId = String(beforeDefinitionEditWorkload?.ID || beforeDefinitionEditWorkload?.Id || beforeDefinitionEditWorkload?.id || '');
+                          window.confirm = () => true;
+                          editDefinition.click();
+                          await delay(100);
+                          const definitionForm = document.querySelector('#plugin-page form.manager-form');
+                          if (!definitionForm?.elements.deployment || !definitionForm.elements.image) {{
+                            throw new Error('Catalog deployment editor fields did not render');
+                          }}
+                          const portRow = definitionForm.querySelector('[data-deployment-list="ports"] .deployment-row');
+                          const hostPortField = portRow?.querySelector('[data-deployment-field="host_port"]');
+                          const deploymentEditorReady = Boolean(portRow && hostPortField
+                            && definitionForm.querySelector('[data-deployment-list="volumes"]')
+                            && definitionForm.querySelector('[data-deployment-list="networks"]')
+                            && definitionForm.querySelector('.deployment-advanced'));
+                          if (!deploymentEditorReady) throw new Error('Guided deployment fields did not render');
+                          hostPortField.value = String(revisedPublishedPort);
+                          hostPortField.dispatchEvent(new Event('input', {{bubbles: true}}));
+                          const networkList = definitionForm.querySelector('[data-deployment-list="networks"]');
+                          networkList.parentElement.querySelector('.deployment-add').click();
+                          const networkRow = networkList.querySelector('.deployment-row');
+                          const networkNameField = networkRow?.querySelector('[data-deployment-field="name"]');
+                          if (!networkNameField) throw new Error('Guided network controls did not render');
+                          networkNameField.value = editedNetwork;
+                          networkNameField.dispatchEvent(new Event('input', {{bubbles: true}}));
+                          if (runtime !== 'apple_container') {{
+                            const volumeList = definitionForm.querySelector('[data-deployment-list="volumes"]');
+                            volumeList.parentElement.querySelector('.deployment-add').click();
+                            const volumeRow = volumeList.querySelector('.deployment-row');
+                            const volumeNameField = volumeRow?.querySelector('[data-deployment-field="name"]');
+                            const volumePathField = volumeRow?.querySelector('[data-deployment-field="mount_path"]');
+                            if (!volumeNameField || !volumePathField) throw new Error('Guided managed-volume controls did not render');
+                            volumeNameField.value = 'browser-ui-data-e2e';
+                            volumeNameField.dispatchEvent(new Event('input', {{bubbles: true}}));
+                            volumePathField.value = '/e2e';
+                            volumePathField.dispatchEvent(new Event('input', {{bubbles: true}}));
+                            revisedVolume = {{name: 'browser-ui-data-e2e', mount_path: '/e2e', read_only: false}};
+                          }}
+                          const revisedDeployment = JSON.parse(definitionForm.elements.deployment.value);
+                          if (revisedDeployment.ports[0].host_port !== revisedPublishedPort
+                            || revisedDeployment.networks[0]?.name !== editedNetwork
+                            || (revisedVolume && JSON.stringify(revisedDeployment.volumes[0]) !== JSON.stringify(revisedVolume))) {{
+                            throw new Error('Guided deployment controls did not update the deployment definition');
+                          }}
+                          definitionForm.requestSubmit();
+                          console.log('HK_UI_E2E: guided definition update submitted');
+                          let definitionEditObservation = null;
+                          for (let attempt = 0; attempt < 100; attempt += 1) {{
+                            await delay(250);
+                            const failure = document.querySelector('#plugin-page form.manager-form .ui-alert--danger:not([hidden])');
+                            if (failure) throw new Error(`Deployment definition update failed: ${{failure.textContent}}`);
+                            const [catalogState, runtimeState] = await Promise.all([
+                              request('/api/v1/plugins/apps.core/operations/list_catalog', {{
+                                method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                              }}),
+                              request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                                method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                              }}),
+                            ]);
+                            const entries = catalogState.ok ? await catalogState.json() : [];
+                            const output = runtimeState.ok ? String((await runtimeState.json()).output || '') : '';
+                            const rows = output.split('\\n').filter(Boolean).map(line => {{
+                              try {{ return JSON.parse(line); }} catch {{ return null; }}
+                            }}).filter(Boolean);
+                            const workload = rows.find(record =>
+                              String(record.Names || record.names || record.Name || record.name || '').includes(appId));
+                            const entry = entries.find(candidate => candidate.id === appId);
+                            const workloadId = String(workload?.ID || workload?.Id || workload?.id || '');
+                            const runtimePorts = JSON.stringify(workload?.Ports ?? workload?.ports ?? '');
+                            const runtimeNetworks = JSON.stringify(workload?.Networks ?? workload?.networks ?? '');
+                            const runtimeMounts = JSON.stringify(workload?.Mounts ?? workload?.mounts ?? '');
+                            const running = /^(?:up(?:\\s|$)|running(?:\\s|$))/i
+                              .test(String(workload?.State || workload?.state || '').trim());
+                            definitionEditObservation = {{
+                              catalogPort: entry?.package?.deployment?.ports?.[0]?.host_port,
+                              catalogNetwork: entry?.package?.deployment?.networks?.[0]?.name,
+                              runtimePorts,
+                              runtimeNetworks,
+                              runtimeMounts,
+                              beforeDefinitionEditId,
+                              workloadId,
+                              running,
+                            }};
+                            deploymentEditApplied = entry?.package?.deployment?.ports?.[0]?.host_port === revisedPublishedPort
+                              && entry?.package?.deployment?.networks?.[0]?.name === editedNetwork
+                              && (!revisedVolume || (entry?.package?.deployment?.volumes?.[0]?.name === revisedVolume.name
+                                && entry?.package?.deployment?.volumes?.[0]?.mount_path === revisedVolume.mount_path
+                                && runtimeMounts.length > 2))
+                              && runtimePorts.includes(String(revisedPublishedPort))
+                              && runtimeNetworks.includes(editedNetwork)
+                              && Boolean(workloadId && workloadId !== beforeDefinitionEditId)
+                              && running;
+                            if (deploymentEditApplied) break;
+                          }}
+                          window.confirm = () => false;
+                          if (!deploymentEditApplied) {{
+                            throw new Error(`Deployment edit was not materialized by the runtime: ${{JSON.stringify(definitionEditObservation)}}`);
+                          }}
+                          console.log('HK_UI_E2E: guided definition update observed');
+                        }}
+                        if (nextImage && rollbackImage) {{
+                          const beforeRollbackResponse = await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                          }});
+                          const beforeRollbackOutput = beforeRollbackResponse.ok
+                            ? String((await beforeRollbackResponse.json()).output || '') : '';
+                          const beforeRollbackRows = beforeRollbackOutput.split('\\n').filter(Boolean).map(line => {{
+                            try {{ return JSON.parse(line); }} catch {{ return null; }}
+                          }}).filter(Boolean);
+                          const beforeRollbackWorkload = beforeRollbackRows.find(record =>
+                            String(record.Names || record.names || record.Name || record.name || '').includes(appId));
+                          const beforeRollbackId = String(beforeRollbackWorkload?.ID || beforeRollbackWorkload?.Id || beforeRollbackWorkload?.id || '');
+                          const beforeRollbackRunning = /^(?:up(?:\\s|$)|running(?:\\s|$))/i
+                            .test(String(beforeRollbackWorkload?.State || beforeRollbackWorkload?.state || '').trim());
+                          const rollbackButton = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .filter(card => card.textContent.includes('Browser UI container E2E'))
+                            .flatMap(card => [...card.querySelectorAll('button')])
+                            .find(button => button.textContent.trim() === 'Update image');
+                          if (!beforeRollbackId || !rollbackButton || rollbackButton.disabled) {{
+                            throw new Error('Could not prepare the live replacement-failure rollback scenario');
+                          }}
+                          window.confirm = () => true;
+                          rollbackButton.click();
+                          await delay(100);
+                          const rollbackForm = document.querySelector('#plugin-page form.manager-form');
+                          if (!rollbackForm?.elements.image) throw new Error('Rollback image update form did not render');
+                          rollbackForm.elements.image.value = rollbackImage;
+                          rollbackForm.requestSubmit();
+                          let rollbackObservation = null;
+                          for (let attempt = 0; attempt < 100; attempt += 1) {{
+                            await delay(250);
+                            const failure = document.querySelector('#plugin-page form.manager-form .ui-alert--danger:not([hidden])');
+                            if (!failure) continue;
+                            const [catalogState, runtimeState] = await Promise.all([
+                              request('/api/v1/plugins/apps.core/operations/list_catalog', {{
+                                method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                              }}),
+                              request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                                method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                              }}),
+                            ]);
+                            const entries = catalogState.ok ? await catalogState.json() : [];
+                            const output = runtimeState.ok ? String((await runtimeState.json()).output || '') : '';
+                            const rows = output.split('\\n').filter(Boolean).map(line => {{
+                              try {{ return JSON.parse(line); }} catch {{ return null; }}
+                            }}).filter(Boolean);
+                            const restored = rows.find(record =>
+                              String(record.Names || record.names || record.Name || record.name || '').includes(appId));
+                            const restoredId = String(restored?.ID || restored?.Id || restored?.id || '');
+                            const restoredPorts = JSON.stringify(restored?.Ports ?? restored?.ports ?? '');
+                            const restoredNetworks = JSON.stringify(restored?.Networks ?? restored?.networks ?? '');
+                            const restoredMounts = JSON.stringify(restored?.Mounts ?? restored?.mounts ?? '');
+                            const restoredDeployment = entries.find(entry => entry.id === appId)?.package?.deployment;
+                            const restoredRunning = /^(?:up(?:\\s|$)|running(?:\\s|$))/i
+                              .test(String(restored?.State || restored?.state || '').trim());
+                            rollbackObservation = {{
+                              catalogImage: entries.find(entry => entry.id === appId)?.package?.image,
+                              catalogPort: entries.find(entry => entry.id === appId)?.package?.deployment?.ports?.[0]?.host_port,
+                              catalogVolume: restoredDeployment?.volumes?.[0],
+                              runtimeMounts: restoredMounts,
+                              catalogNetwork: entries.find(entry => entry.id === appId)?.package?.deployment?.networks?.[0]?.name,
+                              runtimePorts: restoredPorts,
+                              runtimeNetworks: restoredNetworks,
+                              expectedCatalogImage: nextImage,
+                              beforeRollbackId,
+                              restoredId,
+                              beforeRollbackRunning,
+                              restoredState: restored?.State || restored?.state,
+                              restoredRunning,
+                              failure: failure.textContent,
+                            }};
+                            rollbackVerified = entries.find(entry => entry.id === appId)?.package?.image === nextImage
+                              && entries.find(entry => entry.id === appId)?.package?.deployment?.ports?.[0]?.host_port === revisedPublishedPort
+                              && entries.find(entry => entry.id === appId)?.package?.deployment?.networks?.[0]?.name === editedNetwork
+                              && (!revisedVolume || (restoredDeployment?.volumes?.[0]?.name === revisedVolume.name
+                                && restoredDeployment?.volumes?.[0]?.mount_path === revisedVolume.mount_path
+                                && restoredMounts.length > 2))
+                              && restoredPorts.includes(String(revisedPublishedPort))
+                              && restoredNetworks.includes(editedNetwork)
+                              && Boolean(restoredId && restoredId === beforeRollbackId)
+                              && restoredRunning === beforeRollbackRunning;
+                            if (rollbackVerified) break;
+                          }}
+                          window.confirm = () => false;
+                          if (!rollbackVerified) throw new Error(`Failed live image replacement did not restore the prior workload and catalog: ${{JSON.stringify(rollbackObservation)}}`);
+                          const returnToApps = [...document.querySelectorAll('#plugin-page form.manager-form button')]
+                            .find(button => button.textContent.trim() === 'Cancel');
+                          returnToApps?.click();
+                          await delay(250);
+                        }}
+                        const createStackAfterUpdate = [...document.querySelectorAll('#plugin-page button')]
+                          .find(button => button.textContent.trim() === '+ Create stack');
+                        if (!createStackAfterUpdate) throw new Error('Create stack action did not return after image update');
+                        createStackAfterUpdate.click();
                         await delay(100);
                         const stackForm = document.querySelector('#plugin-page form.manager-form');
                         stackForm.elements.id.value = 'browser-ui-container-stack-e2e';
@@ -881,18 +2754,51 @@ def main() -> None:
                             .some(card => card.textContent.includes('Browser UI container stack'));
                           if (stackCreated) break;
                         }}
+                        const createdStackCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                          .find(card => card.textContent.includes('Browser UI container stack'));
+                        const editStack = [...(createdStackCard?.querySelectorAll('button') || [])]
+                          .find(button => button.textContent.trim() === 'Edit stack');
+                        if (!editStack || editStack.disabled) throw new Error('Stack edit action did not render');
+                        editStack.click();
+                        await delay(100);
+                        const editStackForm = document.querySelector('#plugin-page form.manager-form');
+                        if (!editStackForm || editStackForm.elements.id.readOnly !== true
+                          || editStackForm.elements.id.value !== 'browser-ui-container-stack-e2e'
+                          || ![...editStackForm.elements.app_ids.options]
+                            .some(option => option.value === appId && option.selected)) {{
+                          throw new Error('Stack editor did not preserve immutable identity and membership');
+                        }}
+                        editStackForm.elements.name.value = 'Browser UI edited stack';
+                        editStackForm.elements.network.value = editedNetwork;
+                        editStackForm.elements.network.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        editStackForm.requestSubmit();
+                        let stackEdited = false;
+                        for (let attempt = 0; attempt < 20; attempt += 1) {{
+                          await delay(250);
+                          stackEdited = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .some(card => card.textContent.includes('Browser UI edited stack'));
+                          if (stackEdited) break;
+                        }}
+                        const editedStackState = await request('/api/v1/plugins/apps.core/operations/list_stacks', {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                        }});
+                        const editedStackRecord = editedStackState.ok
+                          ? (await editedStackState.json()).find(stack => stack.id === 'browser-ui-container-stack-e2e')
+                          : null;
+                        stackEdited = stackEdited && editedStackRecord?.network === editedNetwork
+                          && editedStackRecord.app_ids.includes(appId);
                         // Exercise the graphical lifecycle controls, rather than only creating a
                         // stack through the API.  The state check is performed through the same
                         // capability-gated runtime query a normal administrator would use.
                         const stackCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
-                          .find(card => card.textContent.includes('Browser UI container stack'));
+                          .find(card => card.textContent.includes('Browser UI edited stack'));
                         const runtimeState = async () => {{
                           const listed = await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
                             method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
                           }});
                           if (!listed.ok) return null;
                           const output = String((await listed.json()).output || '');
-                          return output.split('\n').filter(Boolean).some(line => {{
+                          return output.split('\\n').filter(Boolean).some(line => {{
                             try {{
                               const record = JSON.parse(line);
                               const names = String(record.Names || record.names || '');
@@ -915,15 +2821,77 @@ def main() -> None:
                           }}
                           return false;
                         }};
-                        const stoppedViaUi = stackCreated && await runStackControl('Stop', false);
+                        const stoppedViaUi = stackCreated && stackEdited && await runStackControl('Stop', false);
                         const startedViaUi = stoppedViaUi && await runStackControl('Start', true);
                         const restartedViaUi = startedViaUi && await runStackControl('Restart', true);
+                        const manageWorkloads = stackCard && [...stackCard.querySelectorAll('button')]
+                          .find(button => button.textContent.trim() === 'Manage workloads');
+                        if (!manageWorkloads) throw new Error('Stack workload management action did not render');
+                        manageWorkloads.click();
+                        await delay(100);
+                        const decommission = document.querySelector('#plugin-page details.manager-danger-zone');
+                        decommission?.querySelector('summary')?.click();
+                        const acknowledgeRemoval = decommission?.querySelector('input[name="acknowledge"]');
+                        const removeConfirmation = decommission?.querySelector('input[name="confirmation"]');
+                        const purgeManagedData = decommission?.querySelector('input[name="purge-managed-data"]');
+                        const purgePromptAvailable = Boolean(purgeManagedData && !purgeManagedData.disabled);
+                        if (!acknowledgeRemoval || !removeConfirmation || !purgePromptAvailable) {{
+                          throw new Error('Explicit managed-volume purge workflow did not render for the declared test volume');
+                        }}
+                        acknowledgeRemoval.checked = true;
+                        acknowledgeRemoval.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        removeConfirmation.value = 'REMOVE STACK browser-ui-container-stack-e2e';
+                        removeConfirmation.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        purgeManagedData.checked = true;
+                        purgeManagedData.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        const purgeConfirmation = decommission.querySelector('input[name="purge-confirmation"]');
+                        const purgeConfirmationRequired = Boolean(purgeConfirmation && !purgeConfirmation.hidden && purgeConfirmation.required);
+                        if (!purgeConfirmationRequired) throw new Error('Data purge did not request its separate typed confirmation');
+                        purgeConfirmation.value = 'PURGE STACK DATA browser-ui-container-stack-e2e';
+                        purgeConfirmation.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        const removeWorkloads = [...decommission.querySelectorAll('button')]
+                          .find(button => button.textContent.trim() === 'Remove workloads and stack');
+                        if (!removeWorkloads) throw new Error('Stack decommission action did not render');
+                        removeWorkloads.click();
+                        let decommissionedViaUi = false;
+                        let stackStateAfterDecommission = null;
+                        let workloadStateAfterDecommission = null;
+                        for (let attempt = 0; attempt < 60; attempt += 1) {{
+                          [stackStateAfterDecommission, workloadStateAfterDecommission] = await Promise.all([
+                            request('/api/v1/plugins/apps.core/operations/list_stacks', {{
+                              method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                            }}),
+                            request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                              method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                            }})
+                          ]);
+                          const stacks = stackStateAfterDecommission.ok ? await stackStateAfterDecommission.json() : [];
+                          const workloadOutput = workloadStateAfterDecommission.ok
+                            ? String((await workloadStateAfterDecommission.json()).output || '') : '';
+                          const workloadRemains = workloadOutput.split('\\n').filter(Boolean).some(line => {{
+                            try {{
+                              const record = JSON.parse(line);
+                              return String(record.Names || record.names || record.Name || record.name || '').includes(appId);
+                            }} catch {{ return false; }}
+                          }});
+                          decommissionedViaUi = purgePromptAvailable && purgeConfirmationRequired
+                            && stackStateAfterDecommission.ok && workloadStateAfterDecommission.ok
+                            && !stacks.some(stack => stack.id === 'browser-ui-container-stack-e2e')
+                            && !workloadRemains;
+                          if (decommissionedViaUi) break;
+                          await delay(250);
+                        }}
                         const cleanup = [];
-                        cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove_stack', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: 'browser-ui-container-stack-e2e'}})}})).status);
-                        cleanup.push((await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove`, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
-                        cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
                         cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
-                        cleanup.push((await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove_network`, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: network}})}})).status);
+                        const networksAfterDecommission = await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list_networks`, {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                        }});
+                        const networkOutputAfterDecommission = networksAfterDecommission.ok
+                          ? String((await networksAfterDecommission.json()).output || '') : '';
+                        const decommissionNetworkRemoved = networksAfterDecommission.ok
+                          && !networkOutputAfterDecommission.split('\\n').filter(Boolean).some(line => {{
+                            try {{ return JSON.parse(line).Name === editedNetwork; }} catch {{ return false; }}
+                          }});
                         const exposureId = 'browser-ui-container-exposure-e2e';
                         const exposureCatalog = {{
                           manifest_version: 1, id: exposureId, name: 'Browser UI external exposure', runtime,
@@ -955,17 +2923,28 @@ def main() -> None:
                         const exposureRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{
                           method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: exposureId}})
                         }});
-                        return JSON.stringify({{deployed, stackCreated, stoppedViaUi, startedViaUi, restartedViaUi, cleanup, exposureBlocked, exposureRemoved: exposureRemoved.status}});
+                        window.confirm = previousConfirm;
+                        return JSON.stringify({{deployed, deploymentConfirmationShown, rejectedBeforeMutation: Boolean(nextImage) ? rejectedBeforeMutation : false, imageUpdated, deploymentEditApplied, rollbackVerified, stackCreated, stackEdited, stoppedViaUi, startedViaUi, restartedViaUi, purgePromptAvailable, purgeConfirmationRequired, decommissionedViaUi, decommissionNetworkRemoved, cleanup, exposureBlocked, exposureRemoved: exposureRemoved.status}});
                     }})()""",
                 )
             )
             expected_container_flow = {
                 "deployed": True,
+                "deploymentConfirmationShown": True,
+                "rejectedBeforeMutation": bool(CONTAINER_UPDATE_IMAGE),
+                "imageUpdated": bool(CONTAINER_UPDATE_IMAGE),
+                "deploymentEditApplied": bool(CONTAINER_UPDATE_IMAGE),
+                "rollbackVerified": bool(CONTAINER_UPDATE_IMAGE and CONTAINER_ROLLBACK_IMAGE),
                 "stackCreated": True,
+                "stackEdited": True,
                 "stoppedViaUi": True,
                 "startedViaUi": True,
                 "restartedViaUi": True,
-                "cleanup": [200, 200, 200, 200, 200],
+                "purgePromptAvailable": CONTAINER_RUNTIME != "apple_container",
+                "purgeConfirmationRequired": CONTAINER_RUNTIME != "apple_container",
+                "decommissionedViaUi": CONTAINER_RUNTIME != "apple_container",
+                "decommissionNetworkRemoved": CONTAINER_RUNTIME != "apple_container",
+                "cleanup": [200],
                 "exposureBlocked": True,
                 "exposureRemoved": 200,
             }
@@ -982,6 +2961,7 @@ def main() -> None:
             process.kill()
             process.wait()
         shutil.rmtree(profile, ignore_errors=True)
+        shutil.rmtree(archive_download_directory, ignore_errors=True)
 
 
 if __name__ == "__main__":

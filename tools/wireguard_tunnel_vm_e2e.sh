@@ -21,6 +21,7 @@ readonly vm_a_port="${HOMEKHELPER_WIREGUARD_TUNNEL_VM_A_SSH_PORT:-2231}"
 readonly vm_b_port="${HOMEKHELPER_WIREGUARD_TUNNEL_VM_B_SSH_PORT:-2232}"
 readonly lan_port="${HOMEKHELPER_WIREGUARD_TUNNEL_LAN_PORT:-25250}"
 readonly administrator_password=$(openssl rand -base64 24 | tr -d '\n')
+readonly diagnostics_directory="${HOMEKHELPER_WIREGUARD_TUNNEL_DIAGNOSTICS:-}"
 
 cleanup_vm() {
   local vm_root=$1 ssh_port=$2
@@ -41,7 +42,25 @@ cleanup() {
   cleanup_vm "$vm_b_root" "$vm_b_port"
   cleanup_vm "$vm_a_root" "$vm_a_port"
 }
-trap cleanup EXIT
+finish() {
+  local status=$?
+  if (( status != 0 )) && [[ -n $diagnostics_directory ]]; then
+    install --directory --mode 0700 "$diagnostics_directory"
+    for spec in "a:$vm_a_root:$vm_a_port" "b:$vm_b_root:$vm_b_port"; do
+      IFS=: read -r label root port <<< "$spec"
+      if [[ -f $root/known_hosts && -f $root/id_ed25519 ]]; then
+        ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=yes \
+          -o UserKnownHostsFile="$root/known_hosts" -i "$root/id_ed25519" -p "$port" \
+          root@127.0.0.1 \
+          'journalctl --no-pager -u homekhelperd.service -n 80; systemctl --no-pager --full status homekhelperd.service | tail -n 30' \
+          > "$diagnostics_directory/node-$label.log" 2>&1 || true
+      fi
+    done
+  fi
+  cleanup
+  exit "$status"
+}
+trap finish EXIT
 
 [[ ! -e $vm_a_root && ! -e $vm_b_root ]] || {
   printf '%s\n' 'refusing to reuse a tunnel test VM root; choose new roots or remove the old disposable VMs' >&2
@@ -79,6 +98,7 @@ install_vm() {
 bootstrap_and_enable() {
   local vm_root=$1 ssh_port=$2
   local payload
+  printf 'Bootstrapping WireGuard tunnel guest on SSH port %s...\n' "$ssh_port"
   payload=$(python3 - "$administrator_password" <<'PY'
 import json
 import sys
@@ -86,7 +106,8 @@ print(json.dumps({"username": "tunnel-admin", "display_name": "Tunnel Administra
 PY
 )
   ssh_vm "$vm_root" "$ssh_port" "PAYLOAD=$(printf '%q' "$payload") bash -s" <<'REMOTE'
-set -euo pipefail
+set -Eeuo pipefail
+trap 'status=$?; printf "WireGuard guest bootstrap failed at line %s (status %s)\\n" "$LINENO" "$status" >&2; journalctl --no-pager -u homekhelperd.service -n 80 >&2 || true; exit "$status"' ERR
 install --directory --mode 0755 /etc/systemd/system/homekhelperd.service.d
 printf '[Service]\nEnvironment=HOMEKHELPER_WIREGUARD_RUNTIME=true\n' \
   > /etc/systemd/system/homekhelperd.service.d/wireguard-tunnel-e2e.conf
@@ -146,9 +167,41 @@ print(json.dumps({"username": "tunnel-admin", "password": sys.argv[1]}))
 PY
 )" http://127.0.0.1:9080/api/v1/auth/login)
 csrf=$(printf '%s' "$login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
+elevation_challenge=$(curl --fail --silent --show-error --cookie "$jar" \
+  --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+  --data "$(python3 - "$PASSWORD" <<'PY'
+import json
+import sys
+print(json.dumps({"password": sys.argv[1]}))
+PY
+)" http://127.0.0.1:9080/api/v1/auth/host-access-token/challenge)
+elevation_token=$(printf '%s' "$elevation_challenge" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token", ""))')
+[[ -n $elevation_token ]] || {
+  printf '%s\n' 'WireGuard administrator step-up did not issue an elevation token' >&2
+  exit 1
+}
 post() {
-  curl --fail --silent --show-error --cookie "$jar" --header "x-csrf-token: $csrf" \
-    --header 'content-type: application/json' --data "$2" "http://127.0.0.1:9080/api/v1/plugins/$1"
+  local operation=$1 body=$2 response status endpoint
+  endpoint="/api/v1/plugins/$operation"
+  response=$(curl --config <(printf 'header = "x-homekhelper-host-access-token: %s"\n' "$elevation_token") \
+    --silent --show-error --cookie "$jar" --header "x-csrf-token: $csrf" \
+    --header 'content-type: application/json' --data "$body" \
+    --write-out $'\n__HOMEKHELPER_HTTP_STATUS__%{http_code}' \
+    "http://127.0.0.1:9080/api/v1/plugins/$operation") || {
+      printf 'WireGuard POST %s failed before an HTTP response\n' "$endpoint" >&2
+      return 1
+    }
+  status=${response##*$'\n__HOMEKHELPER_HTTP_STATUS__'}
+  body=${response%$'\n__HOMEKHELPER_HTTP_STATUS__'*}
+  if [[ ! $status =~ ^2[0-9][0-9]$ ]]; then
+    printf 'WireGuard POST %s returned HTTP %s; response body (max 2048 bytes): ' \
+      "$endpoint" "$status" >&2
+    printf '%s' "$body" | head -c 2048 >&2
+    printf '\n' >&2
+    return 1
+  fi
+  printf '%s' "$body"
 }
 post 'vpn.wireguard/operations/upsert_plan' "$PLAN" >/dev/null
 post 'vpn.wireguard/operations/apply_plan' '{"name":"wg-tunnel"}' | grep --quiet '"applied":"wg-tunnel"'

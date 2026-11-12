@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Exercise the Docker plugin through the real restricted helper in the disposable VM only.
-# It neither formats nor mounts a filesystem and never reaches a host Docker daemon.
+# Exercise Docker and managed-root operations in the disposable VM only. The Btrfs fixture is a
+# loop image on the guest; this script never formats a host or VM block device or reaches a host
+# Docker daemon.
 set -euo pipefail
 
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
@@ -36,14 +37,66 @@ readonly cli_container_name='homekhelper-cli-deploy-e2e'
 readonly cli_network_name='homekhelper-cli-stack-network-e2e'
 readonly cli_stack_id='homekhelper-cli-stack-e2e'
 readonly cli_failed_deploy_id='homekhelper-cli-failed-deploy-e2e'
-readonly managed_volume_root='/var/lib/homekhelper/privileged-containers'
+readonly workload_storage_root_id='docker-e2e-storage-root'
+readonly workload_storage_root_mount='/mnt/homekhelper-storage-root-e2e'
+readonly workload_storage_root_directory="$workload_storage_root_mount/.homekhelper/containers"
+readonly workload_storage_marker="$workload_storage_root_directory/storage-root-e2e-marker"
+readonly workload_storage_root_image='/var/lib/homekhelper/docker-e2e-workload-root.img'
+readonly managed_volume_root='/var/lib/homekhelper-privileged/containers'
 readonly btrfs_image='/var/lib/homekhelper/docker-e2e-btrfs.img'
 readonly image='docker.io/library/busybox:1.36.1'
 readonly cookie_jar=$(mktemp)
 csrf=''
 api_token=''
+workload_storage_root_registered=false
+workload_storage_root_register_attempted=false
+workload_storage_root_state_verified=false
+workload_storage_mount_owned=false
+managed_volume_mount_owned=false
 
 cleanup() {
+  if [ "$workload_storage_root_register_attempted" = true ]; then
+    local roots
+    if roots=$(curl --silent --show-error --fail-with-body --cookie "$cookie_jar" \
+      --header "x-csrf-token: $csrf" --header 'content-type: application/json' --data '{}' \
+      "http://127.0.0.1:9080/api/v1/plugins/storage.core/operations/list_workload_roots" \
+      2>/dev/null); then
+      workload_storage_root_state_verified=true
+      if printf '%s' "$roots" | python3 -c \
+        'import json,sys; sys.exit(0 if any(item.get("id") == sys.argv[1] for item in json.load(sys.stdin)) else 1)' \
+        "$workload_storage_root_id" 2>/dev/null; then
+        workload_storage_root_registered=true
+      else
+        workload_storage_root_state_verified=false
+      fi
+    fi
+  fi
+  if [ "$workload_storage_root_registered" = true ]; then
+    if [ -f "$workload_storage_marker" ] && [ ! -L "$workload_storage_marker" ]; then
+      rm -f -- "$workload_storage_marker"
+    fi
+    if curl --silent --show-error --fail-with-body --output /dev/null --cookie "$cookie_jar" \
+      --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+      --data "{\"id\":\"$workload_storage_root_id\"}" \
+      "http://127.0.0.1:9080/api/v1/plugins/storage.core/operations/unregister_workload_root" \
+      2>/dev/null; then
+      workload_storage_root_registered=false
+      rmdir "$workload_storage_root_directory" 2>/dev/null || true
+      rmdir "$(dirname "$workload_storage_root_directory")" 2>/dev/null || true
+    fi
+  fi
+  if [ "$workload_storage_mount_owned" = true ] \
+      && [ "$workload_storage_root_registered" = false ] \
+      && { [ "$workload_storage_root_register_attempted" = false ] \
+        || [ "$workload_storage_root_state_verified" = true ]; }; then
+    if findmnt --mountpoint "$workload_storage_root_mount" >/dev/null 2>&1; then
+      umount "$workload_storage_root_mount" || true
+    fi
+    if ! findmnt --mountpoint "$workload_storage_root_mount" >/dev/null 2>&1; then
+      rm -f -- "$workload_storage_root_image"
+      rmdir "$workload_storage_root_mount" 2>/dev/null || true
+    fi
+  fi
   docker rm --force "$container_name" >/dev/null 2>&1 || true
   docker rm --force "$port_container_name" >/dev/null 2>&1 || true
   docker rm --force "$volume_container_name" >/dev/null 2>&1 || true
@@ -62,10 +115,13 @@ cleanup() {
       http://127.0.0.1:9080/api/v1/auth/tokens/current || true
   fi
   rm -f -- "$override_file" "$cookie_jar"
-  if findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
+  if [ "$managed_volume_mount_owned" = true ] \
+      && findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
     umount "$managed_volume_root" || true
   fi
-  rm -f -- "$btrfs_image"
+  if [ "$managed_volume_mount_owned" = true ]; then
+    rm -f -- "$btrfs_image"
+  fi
   rmdir "$override_directory" 2>/dev/null || true
   systemctl daemon-reload
   systemctl restart homekhelperd.service || true
@@ -78,18 +134,40 @@ apt-get install --yes --quiet docker.io btrfs-progs
 systemctl enable --now docker.service
 docker info >/dev/null
 
-# The system root in this VM is ext4.  The compression path must instead use a disposable
-# loop-backed Btrfs filesystem at the helper's managed-volume root, never a caller disk.
+# Use the already-mounted, explicitly provisioned QCOW2 Btrfs scratch disk when the parent
+# container Btrfs gate is running. Standalone runs create a guest-local loop image instead.
 install --directory --mode 0700 "$managed_volume_root"
-truncate --size=768M "$btrfs_image"
-mkfs.btrfs --force "$btrfs_image" >/dev/null
-mount -o loop "$btrfs_image" "$managed_volume_root"
+if findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
+  test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
+else
+  test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
+  managed_volume_mount_owned=true
+  truncate --size=768M "$btrfs_image"
+  mkfs.btrfs --force "$btrfs_image" >/dev/null
+  mount -o loop "$btrfs_image" "$managed_volume_root"
+fi
 chown root:root "$managed_volume_root"
 chmod 0700 "$managed_volume_root"
 
 # This image and container live only in the disposable test VM. Network access is disabled for
 # the workload itself; Docker pulls the explicitly versioned test image before it is created.
 docker image inspect "$image" >/dev/null 2>&1 || docker pull --quiet "$image"
+
+# The standalone Docker gate owns its own disposable mount fixture. When invoked from the
+# container-Btrfs gate, reuse that gate's already-mounted fixture and leave its cleanup to the
+# caller. The standalone path formats only this guest-local image file, never a block device.
+if findmnt --mountpoint "$workload_storage_root_mount" --noheadings >/dev/null 2>&1; then
+  test "$(findmnt --mountpoint "$workload_storage_root_mount" --noheadings --output FSTYPE)" = btrfs
+else
+  test ! -e "$workload_storage_root_mount" && test ! -L "$workload_storage_root_mount"
+  test ! -e "$workload_storage_root_image" && test ! -L "$workload_storage_root_image"
+  workload_storage_mount_owned=true
+  install --directory --owner root --group root --mode 0755 "$workload_storage_root_mount"
+  truncate --size=256M "$workload_storage_root_image"
+  mkfs.btrfs --force --quiet "$workload_storage_root_image"
+  mount -t btrfs -o loop,nosuid,nodev "$workload_storage_root_image" \
+    "$workload_storage_root_mount"
+fi
 docker rm --force "$container_name" >/dev/null 2>&1 || true
 docker rm --force "$port_container_name" >/dev/null 2>&1 || true
 docker rm --force "$volume_container_name" >/dev/null 2>&1 || true
@@ -158,10 +236,55 @@ invoke_apps() {
   printf '%s' "$response"
 }
 
+invoke_storage() {
+  local response
+  if ! response=$(curl --fail-with-body --silent --show-error --cookie "$cookie_jar" \
+    --header "x-csrf-token: $csrf" --header 'content-type: application/json' --data "$2" \
+    "http://127.0.0.1:9080/api/v1/plugins/storage.core/operations/$1"); then
+    printf 'Storage operation failed: %s: %s\n' "$1" "$response" >&2
+    return 1
+  fi
+  printf '%s' "$response"
+}
+
+# The storage provider exposes mount-root management only when the restricted helper is present.
+# This fixture is a separate Btrfs subvolume mounted inside the disposable VM, never a host disk.
+storage_roots=$(invoke_storage list_workload_roots '{}')
+! printf '%s' "$storage_roots" | grep --fixed-strings --quiet "$workload_storage_root_id"
+workload_storage_root_register_attempted=true
+registered_root=$(invoke_storage register_workload_root \
+  "{\"id\":\"$workload_storage_root_id\",\"mount_path\":\"$workload_storage_root_mount\"}")
+workload_storage_root_registered=true
+registered_directory=$(printf '%s' "$registered_root" | python3 -c \
+  'import json,sys; print(json.load(sys.stdin)["directory"])')
+test "$registered_directory" = "$workload_storage_root_directory"
+test -d "$registered_directory"
+test "$(stat -c '%U:%a' "$registered_directory")" = 'root:700'
+printf '%s\n' 'preserve this file until explicit deletion' > "$workload_storage_marker"
+unregister_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+  --header 'content-type: application/json' --data "{\"id\":\"$workload_storage_root_id\"}" \
+  http://127.0.0.1:9080/api/v1/plugins/storage.core/operations/unregister_workload_root)
+test "$unregister_status" -ge 400
+test -f "$workload_storage_marker"
+rm -f -- "$workload_storage_marker"
+invoke_storage unregister_workload_root "{\"id\":\"$workload_storage_root_id\"}" >/dev/null
+workload_storage_root_registered=false
+workload_storage_root_register_attempted=false
+workload_storage_root_state_verified=true
+test ! -e "$workload_storage_root_directory"
+rmdir "$(dirname "$workload_storage_root_directory")"
+
 list_output=$(invoke list '{}')
 printf '%s' "$list_output" | grep --fixed-strings --quiet "$container_name"
 image_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
 test -n "$image_digest"
+# A crafted volume name must be rejected before it can escape the managed Btrfs root.
+if invoke create "{\"id\":\"$rollback_volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"../../homekhelper-confinement-escape\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null 2>&1; then
+  printf '%s\n' 'Docker accepted a managed volume path traversal' >&2
+  exit 1
+fi
+test ! -e /var/lib/homekhelper-privileged/homekhelper-confinement-escape
 # Image acquisition is a dedicated typed operation; `create` itself remains `--pull never`.
 invoke pull_image "{\"image\":\"$image_digest\"}" >/dev/null
 
@@ -291,10 +414,17 @@ api_token=''
 # The helper derives the source itself below a root-only directory. On the Btrfs-backed test VM,
 # the data path is a real subvolume and its requested per-volume compression is visible.
 invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null
-volume_path="/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data"
+volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/app-data"
 btrfs subvolume show "$volume_path" >/dev/null
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=zstd'
 docker inspect --format '{{json .Mounts}}' "$volume_container_name" | grep --fixed-strings --quiet "$volume_path"
+dd if=/dev/zero of="$volume_path/recompress-fixture" bs=1M count=2 status=none
+fixture_sha256=$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')
+# Even a stopped-but-existing container must be removed before its volume can be recompressed.
+if invoke recompress_managed_volume "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}],\"confirmation\":\"RECOMPRESS MANAGED VOLUME $volume_container_name/app-data zstd\"}" >/dev/null 2>&1; then
+  printf '%s\n' 'Docker managed-volume recompression unexpectedly succeeded while the container existed' >&2
+  exit 1
+fi
 
 # Runtime removal deliberately keeps data. The distinct purge operation needs the repeated
 # identifier-bound phrase and refuses to operate until the runtime no longer owns the workload.
@@ -305,8 +435,11 @@ test -d "$volume_path"
 # that existing subvolume without creating another path.
 invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"SET MANAGED VOLUME COMPRESSION $volume_container_name/app-data lzo\"}" >/dev/null
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=lzo'
-invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
-! test -e "/var/lib/homekhelper/privileged-containers/$volume_container_name"
+invoke recompress_managed_volume "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"RECOMPRESS MANAGED VOLUME $volume_container_name/app-data lzo\"}" >/dev/null
+btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=lzo'
+test "$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')" = "$fixture_sha256"
+invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
+! test -e "/var/lib/homekhelper-privileged/containers/$volume_container_name"
 
 # The runtime create itself can still fail after the helper has created a bind-mount source.
 # That source is a transaction participant: a failed request must remove only the newly-created
@@ -316,7 +449,7 @@ if invoke create "{\"id\":\"$rollback_volume_container_name\",\"image\":\"$image
   printf '%s\n' 'duplicate Docker create unexpectedly succeeded' >&2
   exit 1
 fi
-! test -e "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name/app-data"
+! test -e "/var/lib/homekhelper-privileged/containers/$rollback_volume_container_name/app-data"
 
 # The plugin rejects argument-shaped input before it crosses the privileged Unix socket.
 unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \

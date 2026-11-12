@@ -2,14 +2,17 @@
 Description=HomeKhelper home-server daemon
 Documentation=https://github.com/HomeKhelper/HomeKhelper
 Wants=network-online.target homekhelper-privileged.service
-After=network-online.target homekhelper-privileged.service
+Requires=mnt-homekhelper-storage.mount
+After=network-online.target homekhelper-privileged.service mnt-homekhelper-storage.mount
 
 [Service]
 Type=simple
 User=homekhelper
 Group=homekhelper
 UMask=0077
-Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db HOMEKHELPER_MANAGED_SHARE_ROOT=/srv/homekhelper/shares HOMEKHELPER_PRIVILEGED_SOCKET=/run/homekhelper/privileged.sock
+Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db HOMEKHELPER_MANAGED_SHARE_ROOT=/srv/homekhelper/shares HOMEKHELPER_PRIVILEGED_SOCKET=/run/homekhelper/privileged.sock HOMEKHELPER_WASM_COMPONENT_SOCKET=/run/homekhelper/wasm-component.sock
+# Optional signed remote-builder client configuration. The file is absent on default installs.
+EnvironmentFile=-/etc/homekhelper/builder-client.env
 # The resolver runs with systemd's full service-manager privileges before the daemon is dropped
 # to `homekhelper`. It atomically points this runtime path at the signed current generation.
 # Before the first signed update, it selects the package-provided daemon as a bootstrap fallback.
@@ -21,6 +24,12 @@ RestartSec=2s
 # homekhelperd is deliberately not a privileged daemon. Its state directory is the only
 # writable path granted by this unit; privileged host changes use homekhelper-privileged.
 StateDirectory=homekhelper
+# The installer creates this root-controlled mountpoint before systemd starts the daemon. Removable
+# media is mounted here by the privileged storage provider; the installer never changes a live
+# mount's ownership or mode.
+ReadWritePaths=/mnt/homekhelper/storage
+# Receive storage-provider mount changes from the host without propagating daemon mounts back.
+MountFlags=slave
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 RemoveIPC=yes

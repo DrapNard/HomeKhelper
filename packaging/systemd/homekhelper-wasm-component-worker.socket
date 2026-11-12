@@ -1,0 +1,16 @@
+[Unit]
+Description=HomeKhelper WebAssembly component worker socket
+Requires=homekhelper-privileged.service
+After=homekhelper-privileged.service
+
+[Socket]
+ListenStream=/run/homekhelper/wasm-component.sock
+Backlog=16
+SocketUser=homekhelper-wasm
+SocketGroup=homekhelper
+SocketMode=0660
+Service=homekhelper-wasm-component-worker.service
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

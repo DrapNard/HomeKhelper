@@ -26,6 +26,10 @@ pub enum ExposureMode {
 pub struct Publication {
     pub id: String,
     pub app_id: String,
+    /// Optional for compatibility with publications written before provider ownership was
+    /// recorded. New UI-created publications always identify the adapter that applies them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     pub hostname: String,
     pub bind_address: String,
     pub upstream_port: u16,
@@ -60,6 +64,13 @@ fn valid_hostname(value: &str) -> bool {
 pub fn validate(publication: &Publication) -> Result<()> {
     if !portable_id(&publication.id) || !portable_id(&publication.app_id) {
         bail!("proxy publication identifier is invalid")
+    }
+    if publication
+        .provider_id
+        .as_deref()
+        .is_some_and(|provider| !portable_id(provider))
+    {
+        bail!("proxy provider identifier is invalid")
     }
     if !valid_hostname(&publication.hostname) {
         bail!("proxy publication hostname is invalid")
@@ -152,6 +163,7 @@ impl Plugin for ReverseProxyPlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         vec![
         PluginOperation { id:"list".into(), title:"List publications".into(), description:"List separately authorized VPN and external TLS publications.".into(), kind:OperationKind::Query, capability:"proxy.view".into(), input_example:serde_json::json!({}) },
+        PluginOperation { id:"preflight_upsert".into(), title:"Check publication update access".into(), description:"Authorize a typed route update without changing the publication.".into(), kind:OperationKind::Query, capability:"proxy.manage".into(), input_example:serde_json::json!({"id":"jellyfin-external","app_id":"jellyfin","hostname":"jellyfin.example.test","bind_address":"0.0.0.0","upstream_port":8096,"mode":"external_tls"}) },
         PluginOperation { id:"upsert".into(), title:"Create or update publication".into(), description:"Persist one validated declarative proxy route; provider application remains separately privileged.".into(), kind:OperationKind::Command, capability:"proxy.manage".into(), input_example:serde_json::json!({"id":"jellyfin-vpn","app_id":"jellyfin","hostname":"jellyfin.tailnet.example","bind_address":"100.64.0.2","upstream_port":8096,"mode":"vpn_only"}) },
         PluginOperation { id:"remove".into(), title:"Remove publication".into(), description:"Remove one declarative publication.".into(), kind:OperationKind::Command, capability:"proxy.manage".into(), input_example:serde_json::json!({"id":"jellyfin-vpn"}) },
     ]
@@ -159,7 +171,7 @@ impl Plugin for ReverseProxyPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" if input == &serde_json::json!({}) => Ok("plugin:vpn.reverse-proxy".into()),
-            "upsert" => {
+            "upsert" | "preflight_upsert" => {
                 let p: Publication = serde_json::from_value(input.clone())?;
                 validate(&p)?;
                 Ok(format!("proxy:{}", p.id))
@@ -179,6 +191,11 @@ impl Plugin for ReverseProxyPlugin {
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
+            "preflight_upsert" => {
+                let p: Publication = serde_json::from_value(input.clone())?;
+                validate(&p)?;
+                Ok(serde_json::json!({"authorized":true,"id":p.id}))
+            }
             "list" => Ok(serde_json::to_value(self.list()?)?),
             "upsert" => {
                 let p: Publication = serde_json::from_value(input)?;
@@ -212,6 +229,7 @@ mod tests {
         let mut p = Publication {
             id: "a".into(),
             app_id: "app".into(),
+            provider_id: Some("vpn.reverse-proxy.caddy".into()),
             hostname: "safe.example".into(),
             bind_address: "100.64.0.2".into(),
             upstream_port: 8080,
@@ -227,6 +245,39 @@ mod tests {
         p.hostname = "127.0.0.1".into();
         assert!(validate(&p).is_err());
     }
+
+    #[test]
+    fn legacy_publications_without_provider_remain_readable() {
+        let publication: Publication = serde_json::from_value(serde_json::json!({
+            "id": "legacy-vpn",
+            "app_id": "media",
+            "hostname": "media.tailnet.example",
+            "bind_address": "100.64.0.2",
+            "upstream_port": 8096,
+            "mode": "vpn_only"
+        }))
+        .unwrap();
+        assert_eq!(publication.provider_id, None);
+        assert!(validate(&publication).is_ok());
+    }
+
+    #[test]
+    fn provider_identifier_is_validated_as_a_plugin_identifier() {
+        let mut publication: Publication = serde_json::from_value(serde_json::json!({
+            "id": "vpn",
+            "app_id": "media",
+            "provider_id": "vpn.reverse-proxy.caddy",
+            "hostname": "media.tailnet.example",
+            "bind_address": "100.64.0.2",
+            "upstream_port": 8096,
+            "mode": "vpn_only"
+        }))
+        .unwrap();
+        assert!(validate(&publication).is_ok());
+        publication.provider_id = Some("../unsafe".into());
+        assert!(validate(&publication).is_err());
+    }
+
     #[tokio::test]
     async fn publication_is_persisted() {
         let plugin = ReverseProxyPlugin::default();

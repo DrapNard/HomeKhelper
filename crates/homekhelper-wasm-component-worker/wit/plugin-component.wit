@@ -1,0 +1,15 @@
+package homekhelper:guest@1.0.0;
+
+/// The only host interface available to a component plugin. These functions expose version and
+/// explicit grant discovery only; they do not perform filesystem, network, process, or secret IO.
+interface host {
+    host-api-version: func() -> s32;
+    capability-granted: func(capability: s32) -> s32;
+}
+
+world plugin {
+    import host;
+    /// Components exchange bounded JSON strings so schema validation stays shared with the
+    /// versioned plugin operation API. The canonical ABI owns all memory adaptation.
+    export run: func(input: string) -> string;
+}

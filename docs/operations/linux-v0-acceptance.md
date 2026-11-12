@@ -20,17 +20,28 @@ block devices, mounts, or public listeners.  Tests which format Btrfs require
 an explicitly supplied unmounted guest device (`/dev/vdb`); no command infers
 a disk from the host.
 
+The Debian provisioner starts each QEMU process with a zero `RLIMIT_MEMLOCK`.
+This is scoped to QEMU, not the host: on current QEMU builds it prevents optional
+`io_uring` event-loop ring setup and selects the supported epoll fallback, avoiding
+per-user locked-memory exhaustion when the acceptance topology runs multiple guests.
+Block I/O still uses QEMU's normal thread backend.
+
 Run the orchestrator only with a freshly provisioned disposable guest and an
 administrator password created for that guest:
 
 ```bash
 HOMEKHELPER_RUN_LINUX_V0_ACCEPTANCE=1 \
-HOMEKHELPER_VM_ROOT=/tmp/homekhelper-v0-candidate \
+HOMEKHELPER_VM_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/homekhelper/vm-tests/linux-v0-candidate" \
 HOMEKHELPER_VM_SSH_PORT=2260 \
 HOMEKHELPER_VM_ADMIN_PASSWORD='a dedicated test password' \
 HOMEKHELPER_BTRFS_VM_DEVICE=/dev/vdb \
 tools/linux_v0_acceptance.sh
 ```
+
+The orchestrator keeps its numbered evidence, scratch files and temporary WireGuard guests under
+the persistent user cache by default. This avoids per-user `/tmp` tmpfs quotas interrupting a run
+that provisions multiple disposable VMs. Set `HOMEKHELPER_ACCEPTANCE_RECORD_ROOT` to choose a
+different persistent location for those run records and test scratch files.
 
 The command refuses to run without the explicit opt-in. It provisions no VM and
 selects no disk for the caller. After installation it creates the dedicated
@@ -44,14 +55,16 @@ temporary state database and restores the normal daemon configuration afterwards
 | --- | --- | --- |
 | Build, lint, dependency audit, docs, package inspection and idle budget | Candidate source passes strict preflight without optional services | `make release-preflight` |
 | Unprivileged daemon and typed privileged helper | Debian install rejects ext4 by default; units, socket ownership, peer check and health are verified | `make install-vm-e2e` |
+| Signed production installer | Fresh worktree candidate under `/tmp`; ephemeral acceptance signer; signed install health, tamper rejection, failed-upgrade rollback and interrupted-update recovery/diagnostics in a disposable Debian guest | `HOMEKHELPER_RUN_VERIFIED_INSTALL_CANDIDATE_VM_E2E=1 HOMEKHELPER_VM_ROOT=/path/to/disposable-vm make verified-install-candidate-vm-e2e` |
 | Local accounts, sessions, CSRF, ACL deny precedence and trusted request context | Browser/API policy test uses real cookies and proves spoofed source headers cannot grant access | `make policy-vm-e2e` and `make api-e2e` |
 | OIDC baseline | Pinned Keycloak and Kanidm containers exercise HTTPS authorization-code + PKCE browser flows, group mapping and no external-admin elevation | `HOMEKHELPER_RUN_KEYCLOAK_VM_E2E=1 make keycloak-oidc-vm-e2e` and `HOMEKHELPER_RUN_KANIDM_VM_E2E=1 make kanidm-oidc-vm-e2e` |
 | Users, groups, UI customization and mobile/keyboard behavior | Chromium on the disposable Debian guest | `make ui-vm-e2e` |
 | Passkeys | HTTPS WebAuthn registration and authentication through Chromium's virtual authenticator | `HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e` |
-| Local account recovery | Root-only `homectl recovery` reset revokes sessions, rejects the old password and accepts the replacement | `HOMEKHELPER_RUN_RECOVERY_VM_E2E=1 HOMEKHELPER_VM_ADMIN_PASSWORD='...' make recovery-vm-e2e` |
+| Local account recovery | Root-only CLI reset and HTTPS browser reset using a short-lived, one-time root-issued code revoke sessions; browser E2E verifies sign-in with the replacement password | `HOMEKHELPER_RUN_RECOVERY_VM_E2E=1 HOMEKHELPER_VM_ADMIN_PASSWORD='...' make recovery-vm-e2e` and `HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e` |
 | SecretStore fallback, permissions and rotation | Installed daemon account writes and rotates opaque secrets | `make secrets-vm-e2e` |
 | Managed files and SnapshotFS | Real Btrfs snapshot lifecycle on the explicitly named guest disk | `HOMEKHELPER_RUN_BTRFS_VM_E2E=1 make btrfs-vm-e2e` |
 | Destructive storage boundary | Exact erase confirmation and typed Btrfs formatting of a temporary guest loop device; a mismatched confirmation is refused before `mkfs` | `HOMEKHELPER_RUN_STORAGE_FORMAT_VM_E2E=1 tools/storage_format_vm_e2e.sh` |
+| LUKS encryption and recovery | Format a new guest loop image, reject mismatched confirmations, enroll and retry a recovery key, prove recovery unlock before/after primary-key rotation, and clean up the guest mapper/image. The helper binary is taken from the signed candidate archive. | `HOMEKHELPER_RUN_LUKS_VM_E2E=1 make luks-vm-e2e` |
 | Generation trust and recovery | Signed source-free archive, tamper rejection, migration, health failure and Btrfs rollback | `HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e` |
 | Generation deployment intake | Authenticated cookie/CSRF import of a signed release artifact, root-worker verification/install and durable completed status; the test never activates the candidate | `HOMEKHELPER_RUN_BUILDD_VM_E2E=1 make buildd-vm-e2e` |
 | SMB / NFS / WebDAV | Real guest services, helper render/validate/reload/rollback paths and unsafe input rejection | `make shares-vm-e2e` and `make webdav-vm-e2e` |
@@ -74,7 +87,7 @@ the run's newly created guest directories are removed during cleanup.
 
 | Requirement | Assertion in the topology gate |
 | --- | --- |
-| Independent mesh | All pairwise enrollments and pinned HTTPS transports are created; endpoint advertisements are signed and delivered over the private links. |
+| Independent mesh | All pairwise enrollments and pinned HTTPS transports are created. C advertises only to A; B discovers C's signed endpoint transitively from A, validates it, and lists it beside A's direct advertisement. |
 | Nearest authorized endpoint / load distribution | Two authorized providers of the same app are advertised with different latency. The client node chooses the low-latency endpoint, withdraws it after a reported failure, then chooses the remaining authorized endpoint. This is deterministic latency-aware selection, not a claim of packet-level round-robin. |
 | Primary-secondary | Only node A can publish an authoritative policy snapshot; both secondaries receive it and a secondary-to-secondary authoritative sync is rejected. |
 | Node-local users and applications | Node A creates a non-admin user, local launchers/files and allow rules. The same local identity on B and C has no matching policy and is denied, proving independent mesh membership does not copy ordinary ACLs. Node B additionally creates its own local identity/data before receiving primary policy. Explicit deny rules win over allows both locally and after primary-secondary replication. |
@@ -82,15 +95,76 @@ the run's newly created guest directories are removed during cleanup.
 | Private DNS / proxy publication | DNS desired state is persisted, dnsmasq resolves the private name, and separate `vpn_only` and `external_tls` publication intents are persisted. Both TLS reachability checks stay on the private guest LAN. |
 | Failure / isolation | Endpoint withdrawal triggers re-selection; isolated Btrfs markers prove no cross-node data access. The cleanup deletes only test VM roots and generated test certificates. |
 
+The standalone topology gate was rerun after adding authenticated on-demand RTT probes. On
+2026-10-31, node B contacted both advertised peers over their configured HTTPS transports, verified
+both probes as reachable, selected an endpoint marked `latency_source: measured`, then withdrew
+that endpoint and selected the other. The run used three fresh disposable Debian guests, a private
+QEMU network and guest-only QCOW2 disks. This follow-up validates the newer source and is separate
+from the recorded 33-step signed-candidate acceptance run.
+
+On 2026-11-02, the three-VM gate passed transitive endpoint discovery: C sent its signed
+`app:shared` advertisement only to A, then B queried both configured peers and learned C's
+advertisement through A. The API counts newly imported rows, so the test checks one new import and
+then verifies both final routes independently before measuring both endpoints and exercising
+failover. The same gate passed mesh policy isolation, primary-secondary ACL replication, private
+DNS/proxy checks and Btrfs isolation. It is included as step 33 in the latest full signed-candidate
+record below. The run used one host CPU core, three disposable guests and their QCOW2 data devices;
+all guest roots were removed by test cleanup. No host physical disk or host network configuration
+was touched.
+
+## Candidate artifact consistency
+
+After release preflight, the orchestrator performs one locked workspace build,
+stages the runtime executables and packaging files into a deterministic,
+source-free `candidate-artifact.tar`, and signs a manifest containing the
+archive digest, source commit, dirty-tree inventory digest, and runtime binary
+digests with Ed25519. It verifies the signature before installing that archive
+in the disposable VM and exports its record directory so every subsequent
+installer (including the multi-VM WireGuard and three-node gates) consumes the
+same archive instead of rebuilding from the worktree. Every later gate verifies
+the manifest signature, archive
+digest, and runtime binary digests; a mismatch fails the matrix. `corec` is
+included in the signed installer archive, while later generation gates may
+rebuild the build-time utility to create signed fixtures, so its mutable build
+output is not compared with the installed runtime binary inventory. The
+generation-upgrade gate separately exercises signed generation health-check
+rollback. The matrix's ephemeral acceptance key proves artifact continuity for
+that run; it is not a production trust root or a clean release-signing ceremony.
+The full 33-step matrix passed with this signed-artifact path on 2026-10-30; see
+the recorded release evidence below.
+
 Run it explicitly:
 
 ```bash
 HOMEKHELPER_RUN_NODES_THREE_VM_E2E=1 tools/nodes_three_vm_e2e.sh
 ```
 
-Development evidence: this gate passed on 2026-10-07 against the current
-pre-release tree. It is not a release sign-off for another artifact: a release
-candidate must rerun the command and attach its own digest and complete log.
+For a network-isolated run, supply a pre-provisioned Debian 13 QCOW2 image and its exact
+SHA-256 digest. The offline mode verifies the external base image and uses it directly as a
+read-only QCOW2 backing file; it does not copy the base into guest roots. It boots one temporary
+compatibility guest first and refuses to continue unless the packages and tools required by the
+topology are already installed. It does not download an image or run `apt-get`; each guest's
+user-mode NIC is restricted to loopback SSH forwarding, while the six peer links remain QEMU
+socket NICs bound to `127.0.0.1`.
+
+```bash
+HOMEKHELPER_RUN_NODES_THREE_VM_E2E=1 \
+HOMEKHELPER_NODES_THREE_VM_MODE=offline \
+HOMEKHELPER_NODES_THREE_VM_BASE_IMAGE=/path/to/debian-13.qcow2 \
+HOMEKHELPER_NODES_THREE_VM_BASE_IMAGE_SHA256="$DIGEST" \
+tools/nodes_three_vm_e2e.sh
+```
+
+Set `DIGEST` to the image's 64-character SHA-256 value before running the command.
+
+Online mode remains the default and retains its Debian image download and package preparation.
+Offline builds also set Cargo's network mode to offline, so missing host-side crate cache entries
+fail locally instead of triggering a fetch.
+
+Historical 2026-10-31 evidence for this gate is retained in
+`/home/DrapNard/.cache/homekhelper/acceptance/homekhelper-acceptance-record.m9AX9Kxt/33.log`.
+The latest complete matrix is the 2026-11-02 34-step run described in the
+release record below.
 
 The complete development matrix was also rerun on 2026-10-08 after the
 generation-recovery correction: the initial matrix completed through the
@@ -109,9 +183,9 @@ cannot be advertised as V0-complete until their own real gates pass:
 | Authentik | Optional compatibility integration. Its browser runner must pass against a recorded, digest-pinned release before claiming Authentik compatibility, but it does not block a Linux V0 that does not enable it. Keycloak and Kanidm have separate real browser gates. |
 | HomeKhelper OIDC provider | Dedicated daemon process covers discovery/JWKS, registered client, browser-session CSRF, explicit consent, PKCE S256, signed claims and rejected code replay. | `HOMEKHELPER_RUN_OIDC_PROVIDER_VM_E2E=1 make oidc-provider-vm-e2e` |
 | TPM2 | VM evidence and a physical TPM2 `systemd-creds --with-key=tpm2` in-memory round trip have passed. The host check never clears or takes TPM ownership. Recovery/export policy still requires its dedicated review. |
-| Cloud backup, S3 and removable media | They require provider-specific isolated server/media tests. `backup.smb` has a separate disposable Debian Samba/CIFS gate and is not a credential-mounting provider. |
+| Cloud backup and removable media | S3-compatible backup passed against a disposable Garage server over private-CA TLS; the removable-media provider has a separate disposable-guest lifecycle test. `backup.smb` has a separate Debian Samba/CIFS gate and is not a credential-mounting provider. Its SHA-256 manifest, verification, managed-Files restore, no-overwrite behavior, tamper rejection and retention passed against the isolated CIFS share. Other cloud providers remain untested. Old SMB backup versions without a manifest remain unverifiable and unrestorable through these operations. |
 | External public ingress | The lab tests an externally-labelled reverse-proxy intent only on private QEMU links. Firewall, NAT, public DNS and Internet exposure are intentionally out of scope. |
-| Package registry / remote builders / custom WASM UI | Not a V0 completed vertical path; no acceptance row may be used to imply it is. |
+| Package registry / remote builders / custom WASM UI | Signed registry fetch/publish and the safe component-tree renderer have host tests; the systemd socket-activated WIT worker passed a daemon/API guest E2E. Linux now ships an explicitly enabled remote-builder setup flow, hardened loopback service, TLS reverse-proxy example, Ed25519 response-key setup, and opt-in daemon client diagnostics. No external HTTPS deployment or remote builder E2E is claimed; custom UI remains a controlled component tree rather than arbitrary browser code. |
 | macOS | Extra platform work with its own APFS/Keychain/Apple Container evidence. It is not part of Linux V0 acceptance. |
 
 ## Release record
@@ -121,10 +195,28 @@ Debian image identity, each command's output, elapsed time, and explicit list
 of enabled providers.  Any command failure, timeout or skipped mandatory row
 blocks V0 sign-off.  Do not substitute a previous run from another commit.
 
+Latest successful development record (2026-11-11):
+`/home/DrapNard/.cache/homekhelper/acceptance/homekhelper-acceptance-record-linux-current-source-20261111`.
+All 34 gates passed across the initial and resumed result tables on signed candidate
+`f59bdc6327d37666f9ace7a65ee514769130eeecd112f333a57f2e74cff2f783`, including release
+preflight, installer/recovery/buildd, browser/API/security, Samba/NFS/WebDAV,
+Btrfs/formatting/LUKS, Docker/Podman, local/SFTP/SMB/S3 backups, two-VM WireGuard, OpenVPN,
+Headscale/Tailscale, dnsmasq, Unbound, Caddy and the three-node topology. Its archive SHA-256 is
+`f59bdc6327d37666f9ace7a65ee514769130eeecd112f333a57f2e74cff2f783`; the record contains the
+signed manifest, artifact digest and gate logs. The starting commit was
+`88bc88a28d62987d331cce5f8fc36f4ebd482925` and the worktree was dirty. Browser-target and
+guest-device fixture issues were corrected by retrying those gates; successful rows use the
+same verified candidate. Host CPU work was pinned to logical CPU 2 at `nice -n 19`, Cargo used
+one job, each guest used one vCPU, and storage formatting targeted only disposable guest
+QCOW2/loop devices. No physical host disk, host route, host firewall or public listener was
+changed. This is development acceptance for that candidate, not production release signing or
+validation of features outside this matrix. Later source changes have separate focused evidence
+in `IMPLEMENTATION_STATUS.md` and are not covered by this matrix until rerun on a new candidate.
+
 The orchestrator prints a temporary record directory at startup. It preserves
 the source commit, working-tree status, numbered command logs and a `results.tsv`
 table containing each completed step's status, exit code and elapsed seconds.
 These records survive failures. After installation it also writes `artifacts.sha256`
-for the installed debug binaries and release daemon, and `debian-image.sha512`
+for the installed runtime binaries and release daemon, and `debian-image.sha512`
 when the provisioner's base image is available. Enabled providers and the digest
 of the final distributed release archive must still be attached before sign-off.

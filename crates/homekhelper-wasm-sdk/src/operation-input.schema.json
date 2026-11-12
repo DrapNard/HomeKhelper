@@ -1,0 +1,13 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "payload": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "payload"
+  ],
+  "title": "operation-input",
+  "type": "object"
+}

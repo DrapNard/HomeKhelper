@@ -11,12 +11,16 @@ set -euo pipefail
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
 readonly vm_name="${HOMEKHELPER_VM_NAME:-homekhelper-debian13}"
 readonly vm_hostname="${HOMEKHELPER_VM_HOSTNAME:-$vm_name}"
+readonly image_mode="${HOMEKHELPER_VM_IMAGE_MODE:-online}"
+readonly provided_base_image="${HOMEKHELPER_VM_BASE_IMAGE:-}"
+readonly provided_base_image_sha256="${HOMEKHELPER_VM_BASE_IMAGE_SHA256:-}"
 readonly image_name='debian-13-genericcloud-amd64.qcow2'
 readonly image_url="https://cloud.debian.org/images/cloud/trixie/latest/${image_name}"
 readonly checksums_url='https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS'
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly disk_size="${HOMEKHELPER_VM_DISK_SIZE:-12G}"
 readonly btrfs_disk_size="${HOMEKHELPER_VM_BTRFS_DISK_SIZE:-}"
+readonly removable_disk_size="${HOMEKHELPER_VM_REMOVABLE_DISK_SIZE:-}"
 readonly enable_tpm2="${HOMEKHELPER_VM_ENABLE_TPM2:-0}"
 readonly lan_mode="${HOMEKHELPER_VM_LAN_MODE:-}"
 readonly lan_port="${HOMEKHELPER_VM_LAN_PORT:-}"
@@ -30,27 +34,87 @@ readonly lan_mac="${HOMEKHELPER_VM_LAN_MAC:-}"
 readonly lan_links="${HOMEKHELPER_VM_LAN_LINKS:-}"
 readonly ssh_key="$vm_root/id_ed25519"
 readonly known_hosts="$vm_root/known_hosts"
-readonly base_image="$vm_root/$image_name"
+base_image="$vm_root/$image_name"
 readonly overlay_image="$vm_root/homekhelper-debian13.qcow2"
 readonly btrfs_image="$vm_root/btrfs-test.qcow2"
+readonly removable_image="$vm_root/removable-test.qcow2"
 readonly seed_image="$vm_root/seed.iso"
+readonly serial_console_log="$vm_root/serial-console.log"
+readonly qemu_trace_log="$vm_root/qemu-block-trace.log"
+readonly qemu_trace_events_file="$vm_root/qemu-block-trace-events"
+readonly qemu_stderr_log="$vm_root/qemu-stderr.log"
 readonly pid_file="$vm_root/qemu.pid"
 readonly tpm_state="$vm_root/swtpm-state"
 readonly tpm_socket="$vm_root/swtpm.sock"
 readonly tpm_pid_file="$vm_root/swtpm.pid"
 
-for command in curl qemu-img qemu-system-x86_64 ssh ssh-keygen ssh-keyscan xorriso; do
+required_commands=(prlimit qemu-img qemu-system-x86_64 ssh ssh-keygen ssh-keyscan xorriso sha256sum python3 cp cut realpath)
+if [[ $image_mode == online && -z $provided_base_image ]]; then required_commands+=(curl); fi
+for command in "${required_commands[@]}"; do
     command -v "$command" >/dev/null || {
         printf 'missing required command: %s\n' "$command" >&2
         exit 1
     }
 done
+case "$image_mode" in
+    online)
+        if [[ -n $provided_base_image || -n $provided_base_image_sha256 ]]; then
+            [[ -n $provided_base_image && -n $provided_base_image_sha256 ]] || {
+                printf '%s\n' 'a supplied Debian base image requires its SHA-256 digest' >&2
+                exit 2
+            }
+            [[ $provided_base_image_sha256 =~ ^[[:xdigit:]]{64}$ ]] || {
+                printf '%s\n' 'HOMEKHELPER_VM_BASE_IMAGE_SHA256 must be 64 hexadecimal characters' >&2
+                exit 2
+            }
+            [[ -f $provided_base_image && ! -L $provided_base_image ]] || {
+                printf '%s\n' 'supplied Debian base image must be a regular, non-symlink file' >&2
+                exit 2
+            }
+        fi
+        ;;
+    offline)
+        [[ -n $provided_base_image && -n $provided_base_image_sha256 ]] || {
+            printf '%s\n' 'offline image mode requires HOMEKHELPER_VM_BASE_IMAGE and HOMEKHELPER_VM_BASE_IMAGE_SHA256' >&2
+            exit 2
+        }
+        [[ $provided_base_image_sha256 =~ ^[[:xdigit:]]{64}$ ]] || {
+            printf '%s\n' 'HOMEKHELPER_VM_BASE_IMAGE_SHA256 must be 64 hexadecimal characters' >&2
+            exit 2
+        }
+        [[ -f $provided_base_image && ! -L $provided_base_image ]] || {
+            printf '%s\n' 'offline Debian base image must be a regular, non-symlink file' >&2
+            exit 2
+        }
+        ;;
+    *)
+        printf '%s\n' 'HOMEKHELPER_VM_IMAGE_MODE must be online or offline' >&2
+        exit 2
+        ;;
+esac
+if [[ $image_mode == offline || -n $provided_base_image ]]; then
+    base_image=$(realpath --canonicalize-existing -- "$provided_base_image")
+    vm_root_absolute=$(realpath --canonicalize-missing -- "$vm_root")
+    [[ $base_image != "$vm_root_absolute" && $base_image != "$vm_root_absolute/"* ]] || {
+        printf '%s\n' 'offline base image must remain outside the disposable VM root' >&2
+        exit 2
+    }
+else
+    base_image="$vm_root/$image_name"
+fi
+readonly base_image
+user_network_restriction=''
+if [[ $image_mode == offline ]]; then user_network_restriction=',restrict=on'; fi
 [[ $disk_size =~ ^[1-9][0-9]*G$ ]] || {
     printf '%s\n' 'HOMEKHELPER_VM_DISK_SIZE must be a whole number of GiB (for example 12G)' >&2
     exit 2
 }
 if [[ -n $btrfs_disk_size && ! $btrfs_disk_size =~ ^[1-9][0-9]*G$ ]]; then
     printf '%s\n' 'HOMEKHELPER_VM_BTRFS_DISK_SIZE must be a whole number of GiB (for example 4G)' >&2
+    exit 2
+fi
+if [[ -n $removable_disk_size && ! $removable_disk_size =~ ^[1-9][0-9]*G$ ]]; then
+    printf '%s\n' 'HOMEKHELPER_VM_REMOVABLE_DISK_SIZE must be a whole number of GiB (for example 1G)' >&2
     exit 2
 fi
 [[ $enable_tpm2 == 0 || $enable_tpm2 == 1 ]] || {
@@ -147,20 +211,30 @@ cleanup() {
 }
 trap cleanup EXIT
 
-curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-    --output "$base_image" "$image_url"
-curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-    --output "$vm_root/SHA512SUMS" "$checksums_url"
-grep --fixed-strings -- " ${image_name}" "$vm_root/SHA512SUMS" > "$vm_root/image.sha512"
-[[ $(wc -l < "$vm_root/image.sha512") == 1 ]] || {
-    printf '%s\n' 'Debian checksum manifest did not contain exactly one image entry' >&2
-    exit 1
-}
-(
-    cd "$vm_root"
-    sha512sum --check image.sha512
-)
-rm -- "$vm_root/SHA512SUMS" "$vm_root/image.sha512"
+if [[ $image_mode == online && -z $provided_base_image ]]; then
+    curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+        --output "$base_image" "$image_url"
+    curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+        --output "$vm_root/SHA512SUMS" "$checksums_url"
+    grep --fixed-strings -- " ${image_name}" "$vm_root/SHA512SUMS" > "$vm_root/image.sha512"
+    [[ $(wc -l < "$vm_root/image.sha512") == 1 ]] || {
+        printf '%s\n' 'Debian checksum manifest did not contain exactly one image entry' >&2
+        exit 1
+    }
+    (
+        cd "$vm_root"
+        sha512sum --check image.sha512
+    )
+    rm -- "$vm_root/SHA512SUMS" "$vm_root/image.sha512"
+else
+    actual_sha256=$(sha256sum -- "$base_image" | cut -d ' ' -f 1)
+    [[ ${actual_sha256,,} == ${provided_base_image_sha256,,} ]] || {
+        printf '%s\n' 'offline Debian base image SHA-256 does not match the required digest' >&2
+        exit 1
+    }
+    qemu-img info --output=json "$base_image" | python3 -c \
+        'import json,sys; image=json.load(sys.stdin); sys.exit(0 if image.get("format")=="qcow2" and not image.get("backing-filename") else "offline base image must be a self-contained QCOW2")'
+fi
 
 qemu-img create -f qcow2 -F qcow2 -b "$base_image" "$overlay_image" >/dev/null
 # The generic Debian image is roughly 3 GiB. Browser, Samba/NFS and OIDC provider tests need
@@ -171,6 +245,11 @@ if [[ -n $btrfs_disk_size ]]; then
     # This is an independent empty QCOW2 image, never a host block device. The Btrfs integration
     # test may format it only after an explicit VM-device selection.
     qemu-img create -f qcow2 "$btrfs_image" "$btrfs_disk_size" >/dev/null
+fi
+if [[ -n $removable_disk_size ]]; then
+    # This separate sparse QCOW2 is attached as USB mass storage so Linux exposes it as removable.
+    # Destructive filesystem tests may target only this explicitly attached guest device.
+    qemu-img create -f qcow2 "$removable_image" "$removable_disk_size" >/dev/null
 fi
 ssh-keygen -q -t ed25519 -N '' -f "$ssh_key"
 chmod 0600 "$ssh_key"
@@ -209,16 +288,24 @@ xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed_image" "${
 rm -rf -- "$vm_root/seed"
 
 start_vm() {
+    # Keep guest-side CPU use within the one-core acceptance budget.
     local -a qemu_args=(
         -name "$vm_name" \
         -machine accel=kvm:tcg \
         -cpu host \
         -m 4096 \
-        -smp 2 \
+        -smp 1 \
         -drive "file=$overlay_image,format=qcow2,if=virtio" \
     )
     if [[ -n $btrfs_disk_size ]]; then
         qemu_args+=(-drive "file=$btrfs_image,format=qcow2,if=virtio")
+    fi
+    if [[ -n $removable_disk_size ]]; then
+        qemu_args+=(
+            -drive "file=$removable_image,format=qcow2,if=none,id=homekhelper-removable-test"
+            -device qemu-xhci,id=homekhelper-removable-usb
+            -device usb-storage,drive=homekhelper-removable-test,bus=homekhelper-removable-usb.0,removable=on
+        )
     fi
     if [[ $enable_tpm2 == 1 ]]; then
         if [[ ! -s $tpm_pid_file ]] || ! kill -0 "$(<"$tpm_pid_file")" 2>/dev/null; then
@@ -262,13 +349,33 @@ start_vm() {
         done
     fi
     qemu_args+=(
+        -trace "events=$qemu_trace_events_file,file=$qemu_trace_log"
+        -msg timestamp=on
+        -chardev "file,id=serial0,path=$serial_console_log,append=on"
+        -serial chardev:serial0
         -drive "file=$seed_image,media=cdrom,readonly=on"
-        -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:${ssh_port}-:22" \
+        -nic "user${user_network_restriction},model=virtio-net-pci,hostfwd=tcp:127.0.0.1:${ssh_port}-:22" \
         -display none \
-        -daemonize \
         -pidfile "$pid_file"
     )
-    qemu-system-x86_64 "${qemu_args[@]}"
+    # QEMU 11 may select io_uring for its event-loop fd monitor even when every block
+    # backend uses aio=threads. Each QEMU process creates multiple rings; under a small
+    # host RLIMIT_MEMLOCK a later AioContext can fail after an earlier ring succeeds.
+    # A zero per-process limit makes QEMU fall back to epoll without changing a host sysctl.
+    umask 077
+    cat > "$qemu_trace_events_file" <<'TRACE_EVENTS'
+bdrv_co_pwritev_part
+qcow2_writev_start_req
+qcow2_writev_done_req
+qcow2_writev_start_part
+qcow2_writev_done_part
+qcow2_alloc_clusters_offset
+qcow2_cluster_alloc_phys
+qcow2_cluster_link_l2
+file_flush_fdatasync_failed
+TRACE_EVENTS
+    prlimit --memlock=0:0 -- qemu-system-x86_64 "${qemu_args[@]}" \
+        </dev/null >>"$qemu_stderr_log" 2>&1 &
 }
 
 wait_for_ssh() {
@@ -276,7 +383,7 @@ wait_for_ssh() {
         ssh-keyscan -T 1 -p "$ssh_port" 127.0.0.1 > "$known_hosts" 2>/dev/null || true
         if ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -p "$ssh_port" \
-            root@127.0.0.1 true 2>/dev/null; then
+            root@127.0.0.1 true 2>/dev/null </dev/null; then
             return 0
         fi
         sleep 1
@@ -294,7 +401,7 @@ wait_for_ssh || {
 # freshly booted guest cleanly, snapshot its cloud-init-complete state, then boot it again.
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -p "$ssh_port" \
-    root@127.0.0.1 'shutdown -h now' || true
+    root@127.0.0.1 'shutdown -h now' </dev/null || true
 for _ in $(seq 1 60); do
     [[ ! -s $pid_file ]] || ! kill -0 "$(<"$pid_file")" 2>/dev/null && break
     sleep 1

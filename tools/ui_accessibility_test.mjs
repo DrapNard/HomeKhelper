@@ -1,0 +1,284 @@
+#!/usr/bin/env node
+// Focused UI semantics and keyboard behavior checks; no server or browser runtime is required.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../web/style.css', import.meta.url), 'utf8');
+
+const attributes = (element) =>
+  Object.fromEntries(
+    [...element.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, name, value]) => [name, value]),
+  );
+
+const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => id));
+const staticTabs = [...html.matchAll(/<button\b(?=[^>]*\brole="tab")[^>]*>/gs)].map(([tag]) =>
+  attributes(tag),
+);
+assert.ok(staticTabs.length >= 13, 'customize and server settings tabs are present');
+for (const tab of staticTabs) {
+  assert.ok(tab.id && ids.has(tab.id), 'each static tab has a document-unique ID');
+  assert.ok(tab['aria-controls'] && ids.has(tab['aria-controls']), 'each tab names its panel');
+  assert.ok(['true', 'false'].includes(tab['aria-selected']), 'each tab exposes selection');
+  assert.ok(tab.tabindex === '0' || tab.tabindex === '-1', 'tabs use roving keyboard focus');
+}
+const staticPanels = [...html.matchAll(/<section\b(?=[^>]*\brole="tabpanel")[^>]*>/gs)].map(
+  ([tag]) => attributes(tag),
+);
+for (const panel of staticPanels) {
+  assert.ok(
+    panel['aria-labelledby'] && ids.has(panel['aria-labelledby']),
+    'each panel is labelled by its tab',
+  );
+  assert.equal(panel.tabindex, '0', 'tab panels can receive focus when entered');
+}
+for (const [tag] of html.matchAll(/<button\b(?=[^>]*\bclass="[^"]*icon-button)[^>]*>/gs)) {
+  const button = attributes(tag);
+  assert.ok(button['aria-label'], 'icon-only dialog buttons have an accessible name');
+}
+
+assert.ok(app.includes("close.setAttribute('aria-label', `Close ${tab.label} tab`);"));
+assert.ok(app.includes("button.setAttribute('aria-current', 'page');"));
+assert.ok(
+  app.includes(
+    "document.querySelectorAll('.login-error').forEach((node) => node.setAttribute('role', 'alert'))",
+  ),
+  'static user, group, ACL, app, and file form errors are announced to assistive technology',
+);
+assert.ok(app.includes("message.setAttribute('role', 'alert');"));
+assert.ok(app.includes("tabButtons.setAttribute('aria-label', 'Plugin sections');"));
+assert.ok(app.includes("button.setAttribute('aria-controls', panel.id);"));
+assert.ok(app.includes("panel.setAttribute('aria-labelledby', `plugin-tab-${groupId}-${index}`);"));
+assert.ok(app.includes("tabs.setAttribute('role', 'tablist');"));
+assert.ok(app.includes("tabs.setAttribute('aria-label', 'Application categories');"));
+assert.ok(app.includes("tab.setAttribute('role', 'tab');"));
+assert.ok(app.includes("pane.setAttribute('role', 'tabpanel');"));
+assert.ok(app.includes('nextTab.focus();') && app.includes('nextTab.click();'));
+assert.ok(app.includes("editor.setAttribute('aria-labelledby', title.id);"));
+assert.ok(app.includes("status.setAttribute('aria-live', 'polite');"));
+assert.ok(app.includes("row.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');"));
+assert.ok(app.includes('if (invokerToRestore?.isConnected) invokerToRestore.focus();'));
+assert.ok(app.includes("menu.setAttribute('aria-label', `Actions for ${entry.name}`);"));
+assert.ok(app.includes('nameLabel.append(name);') && app.includes('contentLabel.append(content);'));
+assert.match(
+  css,
+  /\.file-context-menu button:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus-ring\)/s,
+);
+assert.match(
+  css,
+  /\.workspace-tab-close:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--focus-ring\)/s,
+);
+
+const functionSource = (signature, nextSignature) => {
+  const start = app.indexOf(signature);
+  const end = app.indexOf(nextSignature, start);
+  assert.ok(start >= 0 && end > start, `source includes ${signature}`);
+  return app.slice(start, end);
+};
+
+const namedFunctionSource = (name) => {
+  const signature = `function ${name}(`;
+  const start = app.indexOf(signature);
+  assert.ok(start >= 0, `source includes ${signature}`);
+  const bodyStart = app.indexOf('{', start + signature.length);
+  let depth = 0;
+  for (let index = bodyStart; index < app.length; index += 1) {
+    if (app[index] === '{') depth += 1;
+    if (app[index] === '}') depth -= 1;
+    if (depth === 0) return app.slice(start, index + 1);
+  }
+  assert.fail(`${name} has a complete function body`);
+};
+
+const sftpRestoreContext = vm.createContext({});
+const usersUi = namedFunctionSource('renderServerUsers');
+const groupsUi = namedFunctionSource('renderServerGroups');
+const aclUi = namedFunctionSource('renderAclRules');
+assert.ok(
+  usersUi.includes("membership.setAttribute('aria-label', `Manage groups for ${user.username}`);"),
+);
+assert.ok(
+  usersUi.includes("password.setAttribute('aria-label', `Reset password for ${user.username}`);"),
+);
+assert.ok(usersUi.includes("remove.setAttribute('aria-label', `Delete user ${user.username}`);"));
+assert.ok(
+  groupsUi.includes(
+    "manageMembers.setAttribute('aria-label', `Manage members of ${group.display_name}`);",
+  ),
+);
+assert.ok(
+  groupsUi.includes("remove.setAttribute('aria-label', `Delete group ${group.display_name}`);"),
+);
+assert.ok(aclUi.includes("remove.setAttribute('aria-label', `Remove access rule ${rule.id}`);"));
+vm.runInContext(
+  `${namedFunctionSource('validSftpRestoreDestination')}\nthis.validate = validSftpRestoreDestination`,
+  sftpRestoreContext,
+);
+for (const valid of ['restored', 'files/restored', 'files/2026-11/documents']) {
+  assert.equal(sftpRestoreContext.validate(valid), true, `${valid} is a valid restore path`);
+}
+for (const invalid of [
+  '',
+  'files/',
+  '../escape',
+  'files/../escape',
+  'files//empty',
+  'files\\escape',
+]) {
+  assert.equal(
+    sftpRestoreContext.validate(invalid),
+    false,
+    `${invalid} is rejected as a restore path`,
+  );
+}
+const sftpRestoreUi = namedFunctionSource('renderSftpBackupsManager');
+assert.ok(sftpRestoreUi.includes("pluginOperation('backup.sftp', 'versions'"));
+assert.ok(sftpRestoreUi.includes("pluginOperation('backup.sftp', 'verify_manifest'"));
+assert.ok(sftpRestoreUi.includes("pluginOperation('backup.sftp', 'restore'"));
+assert.ok(sftpRestoreUi.includes("restoreFeedback.setAttribute('aria-live', 'polite');"));
+assert.ok(
+  sftpRestoreUi.includes("destinationLabel.append(document.createTextNode('New restore folder'));"),
+);
+assert.ok(sftpRestoreUi.includes('The parent folder must already exist.'));
+assert.ok(app.includes("['csv', 'tsv'].includes(extension)"));
+assert.ok(
+  app.includes("renderManagedCsvPreview(editor, path, name, extension === 'tsv' ? '\\t' : ',')"),
+);
+assert.ok(app.includes("pluginId === 'office.preview'"));
+assert.ok(
+  app.includes('function renderManagedOfficePreview(editor, path, name, openerPlugin, opener)'),
+);
+assert.ok(app.includes('appendOperationResult(output, result, openerPlugin);'));
+assert.ok(app.includes('function renderOfficeDocumentDownload(editor, path, name)'));
+assert.ok(app.includes("fileOperation('read_chunk', { path, offset, limit: chunkBytes })"));
+assert.ok(app.includes("cell.scope = 'col';"));
+assert.ok(app.includes('cell.textContent = value;'));
+assert.ok(app.includes('This view is read-only.'));
+const externalExposureUi = namedFunctionSource('renderExternalExposureWorkspace');
+for (const operation of [
+  'list',
+  'upsert',
+  'remove',
+  'plan',
+  'apply_firewall',
+  'rollback_firewall',
+  'apply',
+  'disable',
+]) {
+  assert.ok(
+    externalExposureUi.includes(`pluginOperation('network.external-exposure', '${operation}'`),
+    `external exposure UI uses the ${operation} operation`,
+  );
+}
+assert.ok(externalExposureUi.includes('Exposure intents'));
+assert.ok(
+  externalExposureUi.includes('plan.public_dns_provider'),
+  'external exposure UI displays the selected provider-neutral public DNS adapter',
+);
+assert.ok(externalExposureUi.includes("'vpn.reverse-proxy'"));
+assert.ok(externalExposureUi.includes("'network.external-exposure', 'upsert'"));
+assert.ok(externalExposureUi.includes("'network.external-exposure', 'remove'"));
+assert.ok(externalExposureUi.includes('manual forwarding'));
+assert.ok(externalExposureUi.includes('window.confirm('));
+assert.ok(externalExposureUi.includes("firewallStatus.setAttribute('aria-live', 'polite');"));
+assert.ok(!externalExposureUi.includes('textarea'));
+
+const tabsContext = vm.createContext({});
+vm.runInContext(
+  `${functionSource('function tabDestination(', 'function menuFocusDestination(')}\n${functionSource('function menuFocusDestination(', 'function openWorkspaceTab(')}`,
+  tabsContext,
+);
+assert.equal(tabsContext.tabDestination(0, 3, 'ArrowLeft'), 2);
+assert.equal(tabsContext.tabDestination(2, 3, 'ArrowRight'), 0);
+assert.equal(tabsContext.tabDestination(1, 3, 'Home'), 0);
+assert.equal(tabsContext.tabDestination(1, 3, 'End'), 2);
+assert.equal(tabsContext.menuFocusDestination(0, 4, 'ArrowUp'), 3);
+assert.equal(tabsContext.menuFocusDestination(3, 4, 'ArrowDown'), 0);
+assert.equal(tabsContext.menuFocusDestination(1, 4, 'Home'), 0);
+assert.equal(tabsContext.menuFocusDestination(1, 4, 'End'), 3);
+
+class TabStub {
+  constructor(dataKey, value) {
+    this.dataset = { [dataKey]: value };
+    this.attributes = {};
+    this.hidden = false;
+    this.tabIndex = 0;
+    this.classes = new Set();
+    this.classList = {
+      toggle: (name, selected) => {
+        if (selected) this.classes.add(name);
+        else this.classes.delete(name);
+      },
+    };
+  }
+
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+}
+
+const runTabSelection = (kind, values, panelValues, name) => {
+  const dataKey = kind === 'customize' ? 'customizeTab' : 'settingsTab';
+  const sectionKey = kind === 'customize' ? 'customizeSection' : 'settingsSection';
+  const tabs = values.map((value) => new TabStub(dataKey, value));
+  const panels = panelValues.map((value) => new TabStub(sectionKey, value));
+  const context = vm.createContext({
+    document: {
+      querySelectorAll(selector) {
+        if (selector === `[data-${kind}-tab]`) return tabs;
+        if (selector === `[data-${kind}-section]`) return panels;
+        throw new Error(`unexpected selector: ${selector}`);
+      },
+    },
+  });
+  const functionName = kind === 'customize' ? 'selectCustomizeTab' : 'selectSettingsTab';
+  vm.runInContext(
+    `${namedFunctionSource(functionName)}\nthis.selectTab = ${functionName}`,
+    context,
+  );
+  context.selectTab(name);
+  assert.deepEqual(
+    tabs.map((tab) => tab.tabIndex),
+    values.map((value) => (value === name ? 0 : -1)),
+  );
+  assert.deepEqual(
+    tabs.map((tab) => tab.attributes['aria-selected']),
+    values.map((value) => String(value === name)),
+  );
+  assert.deepEqual(
+    panels.map((panel) => panel.hidden),
+    panelValues.map((value) => value !== name),
+  );
+};
+
+runTabSelection('customize', ['layout', 'theme'], ['layout', 'theme'], 'theme');
+runTabSelection(
+  'settings',
+  ['overview', 'users', 'audit'],
+  ['overview', 'users', 'audit'],
+  'users',
+);
+
+const luksEditor = namedFunctionSource('renderLuksRecoveryManager');
+assert.ok(luksEditor.includes("pluginOperation('storage.core', 'list', {})"));
+assert.ok(luksEditor.includes("pluginOperation('storage.luks', flow.id"));
+assert.ok(luksEditor.includes('flow.confirmation(selected.value)'));
+assert.ok(luksEditor.includes('confirmationInput.value !== confirmation'));
+assert.ok(luksEditor.includes('new Set(Object.values(references)).size'));
+assert.ok(luksEditor.includes("pattern = '[A-Za-z0-9._-]{1,128}'"));
+assert.ok(luksEditor.includes("input.autocomplete = 'off'"));
+assert.ok(luksEditor.includes('raw key material is never requested'));
+assert.ok(!luksEditor.includes("type: 'password'"));
+assert.ok(
+  namedFunctionSource('pluginOperation').includes(
+    "pluginId === 'storage.luks' && operation !== 'status'",
+  ),
+  'all LUKS mutations use the existing administrator-elevation path',
+);
+for (const operation of ['enroll_recovery_key', 'rotate_recovery_key', 'remove_recovery_key']) {
+  assert.ok(app.includes(`id: '${operation}'`), `${operation} has a guided form`);
+}
+
+console.log('UI accessibility semantics and keyboard checks passed');

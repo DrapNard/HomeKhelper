@@ -14,6 +14,9 @@ tokio.workspace = true
 uuid.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
+homekhelper-backup-source = { path = "../../crates/homekhelper-backup-source" }
+libc.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 homekhelper-events = { path = "../../crates/homekhelper-events" }

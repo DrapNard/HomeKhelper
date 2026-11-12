@@ -14,6 +14,8 @@ set -euo pipefail
 : "${HOMEKHELPER_BTRFS_VM_DEVICE:?set the explicitly attached guest-only Btrfs disk, for example /dev/vdb}"
 
 readonly root_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+readonly vm_ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+export HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port"
 readonly requested_device=$HOMEKHELPER_BTRFS_VM_DEVICE
 [[ $requested_device =~ ^/dev/[A-Za-z0-9._-]+$ ]] || {
     printf '%s\n' 'HOMEKHELPER_BTRFS_VM_DEVICE must be a direct /dev path' >&2
@@ -25,10 +27,53 @@ readonly requested_device=$HOMEKHELPER_BTRFS_VM_DEVICE
 }
 
 cd "$root_directory"
-readonly record_directory=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-acceptance-record.XXXXXXXX")
+readonly supplied_candidate_directory="${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-}"
+readonly skip_release_preflight="${HOMEKHELPER_SKIP_RELEASE_PREFLIGHT:-0}"
+[[ $skip_release_preflight == 0 || $skip_release_preflight == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_SKIP_RELEASE_PREFLIGHT must be 0 or 1' >&2
+    exit 2
+}
+[[ $skip_release_preflight == 0 || -n $supplied_candidate_directory ]] || {
+    printf '%s\n' 'skipping the preflight requires an existing signed candidate directory' >&2
+    exit 2
+}
+readonly record_root_directory="${HOMEKHELPER_ACCEPTANCE_RECORD_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/homekhelper/acceptance}"
+mkdir -p -- "$record_root_directory"
+if [[ -n $supplied_candidate_directory ]]; then
+    [[ -d $supplied_candidate_directory && ! -L $supplied_candidate_directory ]] || {
+        printf '%s\n' 'supplied signed candidate directory must be a real directory' >&2
+        exit 2
+    }
+    readonly record_directory=$(cd -- "$supplied_candidate_directory" && pwd -P)
+else
+    readonly record_directory=$(mktemp -d "$record_root_directory/homekhelper-acceptance-record.XXXXXXXX")
+fi
+readonly requested_temporary_parent="${HOMEKHELPER_ACCEPTANCE_TMPDIR_PARENT:-/tmp}"
+[[ -d $requested_temporary_parent && ! -L $requested_temporary_parent ]] || {
+    printf 'acceptance temporary parent must be an existing real directory: %s\n' \
+        "$requested_temporary_parent" >&2
+    exit 2
+}
+readonly temporary_parent=$(realpath --canonicalize-existing -- "$requested_temporary_parent")
+readonly temporary_directory="${temporary_parent%/}/hkacc-${UID}-$$"
+[[ ! -e $temporary_directory && ! -L $temporary_directory ]] || {
+    printf 'acceptance temporary path already exists: %s\n' "$temporary_directory" >&2
+    exit 1
+}
+mkdir -m 0700 -- "$temporary_directory"
+export TMPDIR="$temporary_directory"
+cleanup_temporary_directory() {
+    [[ $temporary_directory == "$temporary_parent"/hkacc-"$UID"-* \
+        && -d $temporary_directory && ! -L $temporary_directory ]] \
+        || return 0
+    rm -rf -- "$temporary_directory"
+}
+trap cleanup_temporary_directory EXIT
 readonly results_file="$record_directory/results.tsv"
-git rev-parse HEAD > "$record_directory/commit.txt"
-git status --porcelain > "$record_directory/worktree.txt"
+if [[ -z $supplied_candidate_directory ]]; then
+    git rev-parse HEAD > "$record_directory/commit.txt"
+    git status --porcelain > "$record_directory/worktree.txt"
+fi
 printf 'step\tstatus\texit_code\telapsed_seconds\tcommand\n' > "$results_file"
 printf 'Acceptance records: %s\n' "$record_directory"
 step_number=0
@@ -40,8 +85,18 @@ run() {
     printf -v command_label '%q ' "$@"
     printf '\n==> %s\n' "$*"
     if "$@" 2>&1 | tee "$log_file"; then
-        exit_code=0
-        status=passed
+        # Every integration gate verifies the signed candidate manifest and archive digest,
+        # then rechecks every runtime binary against that signed inventory. This catches both
+        # tampering and any later Cargo invocation that silently replaces the tested candidate.
+        if [[ -f $record_directory/candidate-artifact.manifest ]] && \
+            ! tools/candidate_artifact.sh verify "$record_directory" \
+                >>"$log_file" 2>&1; then
+            exit_code=1
+            status=failed
+        else
+            exit_code=0
+            status=passed
+        fi
     else
         exit_code=$?
         status=failed
@@ -49,7 +104,8 @@ run() {
     printf '%s\t%s\t%s\t%s\t%s\n' "$step_number" "$status" "$exit_code" \
         "$((SECONDS - started))" "$command_label" >> "$results_file"
     if (( exit_code != 0 )); then
-        printf 'Acceptance stopped at step %s; records retained in %s\n' "$step_number" "$record_directory" >&2
+        printf 'Acceptance stopped at step %s; command failure or candidate artifact drift. Records retained in %s\n' \
+            "$step_number" "$record_directory" >&2
         exit "$exit_code"
     fi
 }
@@ -59,14 +115,11 @@ run() {
 # Keep the password out of the remote command arguments; this VM is disposable but the same
 # rule makes the acceptance harness representative of the production bootstrap flow.
 bootstrap_acceptance_administrator() {
-    local password_base64 result
+    local password_base64 remote_script result
     password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')
-    result=$(ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
-        -o UserKnownHostsFile="$HOMEKHELPER_VM_ROOT/known_hosts" \
-        -i "$HOMEKHELPER_VM_ROOT/id_ed25519" -p "${HOMEKHELPER_VM_SSH_PORT:-2222}" \
-        root@127.0.0.1 "bash -s -- '$password_base64'" <<'REMOTE'
+    remote_script=$(cat <<'REMOTE'
 set -euo pipefail
-password=$(printf '%s' "$1" | base64 --decode)
+password=$(printf '%s' '__ACCEPTANCE_PASSWORD_BASE64__' | base64 --decode)
 payload=$(printf '%s' "$password" | python3 -c '
 import json
 import sys
@@ -86,25 +139,56 @@ fi
 bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
     --header 'content-type: application/json' --data "$payload" \
     http://127.0.0.1:9080/api/v1/auth/bootstrap)
-printf 'bootstrap:%s' "$bootstrap_status"
+if [ "$bootstrap_status" = 201 ]; then
+    printf 'bootstrap:201'
+    exit 0
+fi
+
+# A reused disposable VM may already contain the integration account from an earlier acceptance
+# run. Reset only that dedicated local account through homectl's physical-recovery path; never
+# clear the state database or weaken the bootstrap/authentication behavior.
+printf '%s' "$password" | homectl recovery reset-password \
+    --i-understand-this-resets-local-access integration-admin >/dev/null
+login_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+    --header 'content-type: application/json' --data "$payload" \
+    http://127.0.0.1:9080/api/v1/auth/login)
+printf 'recovery-login:%s' "$login_status"
 REMOTE
 )
-    [[ $result == login:200 || $result == bootstrap:201 ]] || {
+    remote_script=${remote_script//__ACCEPTANCE_PASSWORD_BASE64__/$password_base64}
+    result=$(printf '%s\n' "$remote_script" | ssh -F /dev/null -o BatchMode=yes \
+        -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$HOMEKHELPER_VM_ROOT/known_hosts" \
+        -i "$HOMEKHELPER_VM_ROOT/id_ed25519" -p "$vm_ssh_port" \
+        root@127.0.0.1 'bash -s')
+    [[ $result == login:200 || $result == bootstrap:201 || $result == recovery-login:200 ]] || {
         printf 'could not bootstrap disposable VM administrator (%s)\n' "$result" >&2
         return 1
     }
 }
 
 # The non-mutating candidate checks are part of the record, not merely developer convenience.
-run make release-preflight
+if [[ $skip_release_preflight == 0 ]]; then
+    run make release-preflight
+fi
 
-# These operate only inside the explicitly supplied guest. `install` is repeated first so every
-# later assertion covers the binaries built from this candidate checkout.
+# Build one source-free candidate archive, sign its package and binary inventory, then install
+# those exact bytes in the disposable guest. Focused gates may rebuild `corec` to create signed
+# test fixtures, but every executable and packaging input in the installed candidate is frozen.
+if [[ -n $supplied_candidate_directory ]]; then
+    run tools/candidate_artifact.sh verify "$record_directory"
+else
+    run tools/candidate_artifact.sh create "$record_directory"
+fi
+export HOMEKHELPER_SIGNED_CANDIDATE_DIR="$record_directory"
 run make install-vm-e2e
-# Preserve the identities of the exact binaries copied by the installer, plus the release
-# daemon used by the generation gate. This records built artifacts without copying credentials.
-sha256sum target/debug/{homekhelperd,homekhelper-privileged,homekhelper-webdav,homekhelper-generation-resolver,homekhelper-buildd,homectl,corec} \
-    target/release/homekhelperd > "$record_directory/artifacts.sha256"
+run env HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E=1 \
+    HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT" \
+    HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
+    HOMEKHELPER_SIGNED_CANDIDATE_DIR="$record_directory" \
+    make verified-install-vm-e2e
+printf '%s\n' 'Verified signed candidate artifact and runtime binary digests:'
+cat "$record_directory/artifacts.sha256"
 if [[ -f "$HOMEKHELPER_VM_ROOT/debian-13-genericcloud-amd64.qcow2" ]]; then
     sha512sum "$HOMEKHELPER_VM_ROOT/debian-13-genericcloud-amd64.qcow2" > "$record_directory/debian-image.sha512"
 fi
@@ -128,6 +212,7 @@ run env HOMEKHELPER_RUN_OIDC_PROVIDER_VM_E2E=1 make oidc-provider-vm-e2e
 # formatting. They run serially because a test is allowed to reformat this disposable disk.
 run env HOMEKHELPER_RUN_BTRFS_VM_E2E=1 make btrfs-vm-e2e
 run env HOMEKHELPER_RUN_STORAGE_FORMAT_VM_E2E=1 tools/storage_format_vm_e2e.sh
+run env HOMEKHELPER_RUN_LUKS_VM_E2E=1 make luks-vm-e2e
 run env HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E=1 tools/container_btrfs_vm_e2e.sh
 run env HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e
 
@@ -136,7 +221,12 @@ run tools/podman_vm_e2e.sh
 run env HOMEKHELPER_BACKUP_VM_E2E=1 tools/backup_vm_e2e.sh
 run env HOMEKHELPER_SFTP_VM_E2E=1 make sftp-vm-e2e
 run env HOMEKHELPER_BACKUP_SMB_VM_E2E=1 make backup-smb-vm-e2e
-run env HOMEKHELPER_WIREGUARD_TUNNEL_PROVISION=1 tools/wireguard_tunnel_vm_e2e.sh
+run env HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT" HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
+    make backup-s3-garage-vm-e2e
+run env HOMEKHELPER_WIREGUARD_TUNNEL_PROVISION=1 \
+    HOMEKHELPER_WIREGUARD_TUNNEL_VM_A_ROOT="$record_directory/wireguard-a" \
+    HOMEKHELPER_WIREGUARD_TUNNEL_VM_B_ROOT="$record_directory/wireguard-b" \
+    tools/wireguard_tunnel_vm_e2e.sh
 run tools/openvpn_vm_e2e.sh
 run make tailnet-vm-e2e
 run tools/dnsmasq_vm_e2e.sh

@@ -1,0 +1,30 @@
+[package]
+name = "homekhelper-module-backup-s3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+hex.workspace = true
+hmac.workspace = true
+libc.workspace = true
+homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
+homekhelper-events = { path = "../../crates/homekhelper-events" }
+homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
+homekhelper-state = { path = "../../crates/homekhelper-state" }
+homekhelper-backup-source = { path = "../../crates/homekhelper-backup-source" }
+quick-xml.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time = { version = "0.3", default-features = false, features = ["formatting", "parsing"] }
+tokio = { workspace = true, features = ["fs"] }
+url.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true

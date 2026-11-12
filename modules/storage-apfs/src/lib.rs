@@ -165,7 +165,7 @@ impl Plugin for ApfsPlugin {
         }]
     }
     fn status(&self) -> serde_json::Value {
-        serde_json::json!({"state":"available","capabilities":{"managed_volumes":self.socket.is_some(),"quota":true,"reservation":true,"subvolumes":false,"snapshot_mutations":false}})
+        serde_json::json!({"state":"available","capabilities":{"managed_volumes":self.socket.is_some(),"quota":true,"reservation":true,"subvolumes":false,"snapshot_mutations":false,"workload_data_migration":false}})
     }
     fn operations(&self) -> Vec<PluginOperation> {
         let mut operations = vec![PluginOperation {
@@ -256,5 +256,25 @@ mod tests {
         assert!(parse_command("mount", &json!({"id":Uuid::nil()})).is_err());
         assert!(parse_command("mount", &json!({"id":id,"path":"/"})).is_err());
         assert!(parse_command("mount", &json!({"id":id,"action":"delete"})).is_err());
+    }
+
+    #[test]
+    fn apfs_reports_workload_migration_unsupported_and_does_not_expose_copy_operations() {
+        use homekhelper_plugin_api::Plugin;
+
+        let plugin = ApfsPlugin::new(None);
+        assert_eq!(
+            plugin.status()["capabilities"]["workload_data_migration"],
+            false
+        );
+        assert!(plugin
+            .operations()
+            .iter()
+            .all(|operation| !operation.id.contains("migrat") && !operation.id.contains("copy")));
+        assert!(
+            plugin
+                .operation_resource("copy_managed_volume", &json!({"source":"a","target":"b"}))
+                .is_err()
+        );
     }
 }

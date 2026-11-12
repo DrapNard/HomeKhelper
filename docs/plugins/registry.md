@@ -1,0 +1,265 @@
+# Signed plugin registry
+
+`corec registry-fetch` downloads one plugin package from a signed registry snapshot. It is a
+transport and integrity-verification step; the package still enters HomeKhelper only through the
+existing signed-generation build and activation pipeline.
+
+## Registry snapshot
+
+The registry serves a JSON object containing `format_version`, `generated_at_unix`,
+`expires_at_unix`, `packages`, and a lowercase-hex Ed25519 `signature`. The signature covers the
+UTF-8 bytes produced by compact `serde_json` serialization of the unsigned struct, in this field
+order:
+
+```json
+{
+  "format_version": 1,
+  "generated_at_unix": 1793110000,
+  "expires_at_unix": 1793196400,
+  "packages": [
+    {
+      "id": "example.notify",
+      "version": "1.2.3",
+      "manifest_path": "packages/example.notify/1.2.3/plugin.json",
+      "manifest_sha256": "<64 lowercase hex characters>",
+      "payload_path": "packages/example.notify/1.2.3/plugin.wasm",
+      "payload_sha256": "<64 lowercase hex characters>",
+      "payload_size_bytes": 12345
+    }
+  ]
+}
+```
+
+The signature is not included in those signed bytes. Package `(id, version)` pairs must be unique,
+versions must be valid SemVer, and the manifest and payload digests bind the downloaded bytes to
+the signed snapshot. The index must be current, cannot claim a generation time more than five
+minutes in the future, and cannot be valid for more than 90 days. Registry and manifest responses
+are bounded to 4 MiB and 1 MiB; payloads are bounded to 512 MiB.
+
+Package paths are portable relative paths resolved beside the index URL. Requests must remain on
+the index origin. HTTPS is required, redirects are refused, and HTTP is allowed only for loopback
+tests with the explicit `--allow-insecure-loopback` switch. Registry signing keys are pinned by the
+operator and are not learned from the registry itself. `corec registry-fetch` accepts multiple
+`--trusted-public-key` arguments. During an operator-managed rotation, provide the old and new key
+together, publish a snapshot signed by the new key, then remove the old key from the local trust
+arguments. Removing a compromised key revokes it for subsequent fetches. Deliver new trust
+material through a separate authenticated administrative channel; the registry cannot rotate its
+own trust anchor.
+
+## Publish, fetch and build
+
+The local publisher validates plugin manifests and regular payload files, rewrites each manifest to
+the portable registry package path, computes the SHA-256 digests, and writes a signed snapshot into
+a new directory. Publication is atomic and refuses to replace an existing directory. The output
+contains public artifacts only; the private signing key stays at its input path.
+
+```sh
+corec registry-publish \
+  --plugin ./plugins/example.notify/plugin.json \
+  --signing-key ./registry-ed25519.key \
+  --expires-in-secs 86400 \
+  --output ./dist/plugin-registry
+```
+
+The generated `index.json` and `packages/` tree can be copied to a static HTTPS origin by a separate
+deployment process. This command does not upload anything or manage a hosting service.
+
+## Fetch and build
+
+```sh
+corec registry-fetch \
+  --index-url https://plugins.example.net/stable/index.json \
+  --trusted-public-key /etc/homekhelper/trust/registry-old.pub \
+  --trusted-public-key /etc/homekhelper/trust/registry-new.pub \
+  --plugin example.notify \
+  --version '^1.2.0' \
+  --output /var/cache/homekhelper/packages/example.notify-1.2
+
+corec build \
+  --plugin /var/cache/homekhelper/packages/example.notify-1.2/plugin.json \
+  --signing-key /etc/homekhelper/generation-ed25519.key \
+  --reproducible
+```
+
+`registry-fetch` selects the highest stable SemVer matching the requested range, verifies the
+registry signature, manifest digest, manifest identity, payload size and payload digest, then
+publishes the package directory with an atomic no-replace rename. It refuses to overwrite an
+existing output directory. The fetched manifest can then be given to the existing generation
+builder, which revalidates its package metadata and dependency graph. `--reproducible` makes the
+generation ID and signed manifest deterministic for identical inputs. It does not attest that the
+plugin payload or compiler output was independently reproduced.
+
+For a plugin with dependencies, use `registry-fetch-closure` to resolve and stage the full package
+closure from one signed index snapshot:
+
+```sh
+corec registry-fetch-closure \
+  --index-url https://plugins.example.net/stable/index.json \
+  --trusted-public-key /etc/homekhelper/trust/registry-new.pub \
+  --plugin example.app \
+  --version '^2.0.0' \
+  --output ./dist/example-app-closure
+
+corec build \
+  --plugin ./dist/example-app-closure/example.app/2.1.0/plugin.json \
+  --plugin ./dist/example-app-closure/example.lib/1.4.2/plugin.json \
+  --signing-key /etc/homekhelper/generation-ed25519.key
+```
+
+The closure command chooses the highest compatible stable version for each dependency, verifies
+every manifest and payload against the same signed snapshot, and rejects missing packages, version
+conflicts, dependency cycles, equal-precedence ambiguous versions, closures over 256 packages, and
+aggregate payloads over 512 MiB. It stages a complete package tree and atomically publishes it
+without replacing an existing output path. The generated package manifests use relative payload
+paths so they can be passed directly to `corec build`; the command prints each resolved manifest
+path so the exact dependency versions can be supplied to the builder.
+
+## Generation source identity
+
+`corec` embeds a source-tree SHA-256 into each signed generation when the builder itself is built.
+The digest covers sorted relative paths and file bytes under the Cargo workspace, plugin/module
+sources, packaging inputs, and web assets. It excludes generated output, VCS metadata, local
+frontend dependency trees, and unlisted root-level user files. Symlinks, special files, non-UTF-8
+source paths, and individual files over 64 MiB are rejected. `corec` watches the source files and
+directories at build time so Cargo rebuilds the tool when the recorded input snapshot changes.
+
+This value identifies the builder's source snapshot; it does not prove that a remote build was
+reproducible or independently reproduced. Toolchain identity, hermetic dependency fetching,
+independent build comparison, and signed builder attestations remain separate work.
+
+Trust-key rotation and revocation are supported by explicitly overlapping or removing local CLI
+trust arguments. Do not treat a valid registry signature as proof that plugin code is benign:
+native plugins remain trusted privileged code, and WASM capabilities still need to be reviewed.
+
+## Trusted builder install API
+
+An operator configures a fixed HTTPS builder endpoint and its initial Ed25519 response key locally:
+
+```text
+HOMEKHELPER_PLUGIN_BUILDER_URL=https://builder.example.net/api/v1/plugins/build
+HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY=/etc/homekhelper/trust/plugin-builder.pub
+HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE=/etc/homekhelper/trust/builder-ca.pem  # optional
+```
+
+The URL and public-key path must be configured together. The URL must use HTTPS and cannot contain
+credentials, a query or a fragment. The pinned key must be an absolute path to a root-owned regular
+file, not writable by group or other users. The optional CA only adds a trust anchor; ordinary TLS
+hostname and certificate validation remain enabled. The first start seeds an owner-only public-key
+ring beside the daemon state database from this configured key. Once seeded, that persisted ring is
+the response-verification authority; changing the bootstrap file does not silently replace keys.
+Registry signing keys are independently pinned by the trusted builder.
+
+Administrators with `generation.manage` can view the active and revoked key labels and SHA-256
+fingerprints in Server Settings. The browser can add public Ed25519 keys only. Adding a key requires
+entering its SHA-256 fingerprint again as an explicit confirmation; the API recomputes and checks
+that fingerprint. Rotation is an overlap: add the new key, publish/verify builder responses using
+it, then revoke the old key. The last active key cannot be revoked. Every change is audited, and
+the API returns no key bytes. Private keys are never imported or shown by this interface. All
+plugin install and removal response signatures are checked against the currently active keys, so
+revocation takes effect immediately for new requests.
+
+After central authorization and CSRF validation, the UI creates a UUID for the install job and
+sends that ID with only a plugin ID and SemVer requirement to
+`POST /api/v1/generations/plugins/install`. The daemon durably records the ID and selector before
+requesting a build. The same durable job UUID is sent to the builder as `request_id`; the daemon
+also persists the exact base-generation ID used by the request. Retrying a job therefore replays
+the same signed request envelope, including its request ID and base, instead of starting a second
+build. Builders must treat `(operation, request_id)` as an idempotency key and return the same
+signed result for an identical replay. Reusing a request ID with different request fields must be
+rejected. The UI keeps the ID and selector in tab session storage (never credentials) so it can recover job status
+through `GET /api/v1/generations/jobs` after activation restarts the daemon. The API sends the
+configured builder a separate typed request:
+
+```json
+{
+  "format_version": 1,
+  "request_id": "<uuid>",
+  "plugin_id": "example.notify",
+  "version_requirement": "^1.2.0",
+  "base_generation_id": "<active-generation-uuid-or-null>",
+  "target_os": "linux",
+  "target_arch": "x86_64"
+}
+```
+
+The same flow updates an installed plugin: the server-settings UI can select an installed plugin
+and submit a new SemVer requirement (default `*`, resolved by the trusted builder). The builder
+preserves the other desired plugins from the base generation while replacing the selected plugin
+with the matching signed package. This install/update request remains protocol version 1. Plugin
+removal uses the separately versioned protocol described below; a v1 builder cannot service it.
+
+The builder resolves the signed registry, preserves the base generation's desired plugins,
+assembles a target-compatible generation, signs it with the generation key already trusted by the
+server, and returns that generation as bounded base64-encoded regular files. Its response also
+contains the request selector and ID, generation ID, a SHA-256 digest over the sorted decoded
+file set, and an Ed25519 signature over the compact JSON serialization of those response fields
+(format version, request ID, plugin ID, version requirement, base generation ID, target OS, target
+architecture, generation ID and artifact digest, in that order). The locally pinned builder key
+must authenticate this envelope, and its request ID, selector, target and base generation must
+match. The API checks safe relative paths, duplicate names, the generation ID and artifact digest,
+and bounds the response to 4096 files, 64 MiB decoded, and 90 MiB encoded.
+
+The signed bundle then enters the same daemon-owned staging and fixed privileged deployment path
+as a manually imported generation. `homekhelper-buildd` verifies the generation signer and every
+payload digest before installation or activation; activation retains its existing health gate and
+rollback. A bad builder signature, tampered response, wrong base generation, unsafe path or
+invalid generation is rejected before it can become active. The worker publishes its final result
+as a UUID-scoped receipt in a pre-created root-owned directory outside daemon-writable state and
+generation payloads. It uses a create-new temporary file, file and directory sync, and atomic
+rename; the daemon has read-only access and validates ownership, file type and job ID before using
+the receipt. The endpoint responds once the fixed worker has accepted the job; the browser polls
+the persisted job ID to observe the final health-gated result. The protocol does not accept
+arbitrary commands, registry URLs, trust keys, signing material, or unsigned bundles from the
+browser.
+
+## Trusted builder plugin-removal protocol v2
+
+The builder client has a distinct removal operation. It does not encode removal as an empty or
+special SemVer request, and it never retries the request as install/update protocol v1. A builder
+that does not implement protocol v2 must reject the request or return an incompatible response;
+the client fails closed.
+
+Removal requires the exact, non-nil base generation ID. The request body is:
+
+```json
+{
+  "format_version": 2,
+  "operation": "remove_plugin",
+  "request_id": "<uuid>",
+  "plugin_id": "example.notify",
+  "base_generation_id": "<exact-base-generation-uuid>",
+  "target_os": "linux",
+  "target_arch": "x86_64"
+}
+```
+
+The `request_id` is the durable generation-job UUID and is reused if the daemon retries after a
+restart or a lost HTTPS response. The builder must deduplicate an identical v2 removal request and
+return its original signed response; it must reject the same ID with a different operation, plugin,
+base generation, or target.
+
+The response uses the same bounded base64 file bundle as v1 and adds the following signed
+operation fields: `format_version` (2), `operation` (`remove_plugin`), `request_id`, `plugin_id`,
+`base_generation_id`, `target_os`, `target_arch`, `generation_id`, and `artifact_sha256`. The
+Ed25519 signature is over the compact JSON serialization of those fields in exactly that order;
+`files` and `signature` are excluded from the signed envelope, while `artifact_sha256` covers the
+sorted decoded file bundle. The client verifies the version, operation, request ID, target plugin,
+exact base ID, target OS/architecture, generated manifest ID, file paths, file count and sizes,
+bundle digest, and pinned builder signature. The result must have a different, non-nil generation
+ID from its base.
+
+The builder contract requires the returned generation to omit the requested plugin while retaining
+all other payloads exactly as recorded by the active generation. HomeKhelper rejects removal while
+any installed plugin depends on the target. Before staging, the daemon checks the candidate's
+generation signature, exact base payload inventory minus the requested plugin manifest and payload,
+and the content hash of every retained payload. Only the newly signed generation is installed; the
+base and previous generations remain immutable for rollback. The fixed privileged worker still
+verifies the generation signing key and all payload hashes and uses the normal health-gated
+activation path.
+
+The API exposes removal only to a CSRF-protected administrator with generation-management access,
+requires the explicit `REMOVE PLUGIN <plugin-id>` confirmation, and creates a normal recoverable
+generation job. The settings UI disables removal while another installed plugin depends on the
+target and shows a rollback warning. An older builder that lacks protocol v2 fails closed; it is
+never retried as install/update. The builder service must implement this v2 request before removal
+can succeed on that installation. No generation directory is edited or deleted in place.

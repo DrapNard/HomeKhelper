@@ -85,6 +85,16 @@ managed volumes are intentionally per workload so they can be isolated and backe
 subvolumes; a Compose named volume shared across services is therefore refused rather than being
 silently split into unrelated directories.
 
+Compose may declare `x-homekhelper.secret_environment` on a service as a mapping from environment
+variable names to opaque SecretStore references. The references are carried into the typed app
+package and resolved at deployment by Docker and Podman providers. Before each lookup, the provider
+asks central policy for `secret.use` on `secret:apps/<reference>`. On Linux the resolved value is
+sent only in the typed privileged-helper request and child process environment; on macOS Podman and
+Apple Container it is passed only through the short-lived runtime client's process environment,
+while the command line contains only the variable name. Values are redacted from Debug output and
+never accepted in Compose input or written to the catalog. Ordinary Compose `environment` values
+remain unsupported so importing a document cannot persist plaintext credentials.
+
 ## App store
 
 An application catalog should be metadata-driven and support multiple

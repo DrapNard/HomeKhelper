@@ -1,0 +1,16 @@
+[package]
+name = "homekhelper-backup-source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+homekhelper-privileged = { path = "../homekhelper-privileged" }
+serde_json.workspace = true
+
+[dev-dependencies]

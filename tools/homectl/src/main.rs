@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use homekhelper_auth::{AuthService, UserUpdate};
-use homekhelper_secrets::platform_default;
+use homekhelper_secrets::{
+    EncryptedVaultStore, RecoverableTpmVaultStore, SystemdCredentialsStore, platform_default,
+};
 use homekhelper_state::StateStore;
+use homekhelper_webauthn::PasskeyService;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -73,6 +76,50 @@ enum SecretCommand {
         #[arg(long, default_value = "./homekhelper.db")]
         state_path: PathBuf,
     },
+    /// Delete one secret from the local SecretStore.
+    Delete {
+        namespace: String,
+        key: String,
+        /// Database path used by the daemon; its parent contains the SecretStore directory.
+        #[arg(long, default_value = "./homekhelper.db")]
+        state_path: PathBuf,
+        /// Required acknowledgement because deletion may disconnect integrations using this key.
+        #[arg(long)]
+        i_understand_this_deletes_the_secret: bool,
+    },
+    /// Export encrypted-vault records into a recovery package authenticated by a 32-byte key on stdin.
+    RecoveryExport {
+        package: PathBuf,
+        /// Database path used by the daemon; its parent contains the SecretStore directory.
+        #[arg(long, default_value = "./homekhelper.db")]
+        state_path: PathBuf,
+        /// Required acknowledgement because the package contains every decryptable SecretStore value.
+        #[arg(long)]
+        i_understand_this_exports_all_secrets: bool,
+    },
+    /// Restore an encrypted-vault recovery package into a missing SecretStore directory.
+    RecoveryImport {
+        package: PathBuf,
+        /// Database path used by the daemon; its parent contains the SecretStore directory.
+        #[arg(long, default_value = "./homekhelper.db")]
+        state_path: PathBuf,
+        /// Import as a versioned vault with TPM and recovery-key wrappers instead of the legacy local-key vault.
+        #[arg(long)]
+        tpm_wrapped: bool,
+    },
+    /// Verify the package envelope, manifest, and every encrypted record without importing it.
+    RecoveryVerify { package: PathBuf },
+    /// Rotate an export package key. Standard input contains old then new 32-byte keys.
+    RecoveryRotate {
+        package: PathBuf,
+        replacement_package: PathBuf,
+    },
+    /// Rotate the recovery wrapper for a TPM-backed live vault; stdin contains old then new 32-byte keys.
+    RecoveryKeyRotate {
+        /// Database path used by the daemon; its parent contains the SecretStore directory.
+        #[arg(long, default_value = "./homekhelper.db")]
+        state_path: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -86,6 +133,27 @@ enum RecoveryCommand {
         /// Required acknowledgement because this invalidates every existing session for the user.
         #[arg(long)]
         i_understand_this_resets_local_access: bool,
+    },
+    /// Issue a ten-minute, single-use code which allows password recovery in the browser. The
+    /// code is printed once; share it only with the person performing the recovery.
+    IssueBrowserCode {
+        username: String,
+        /// Database path used by the daemon.
+        #[arg(long, default_value = "/var/lib/homekhelper/homekhelper.db")]
+        state_path: PathBuf,
+        /// Required acknowledgement because the code authorizes a password reset.
+        #[arg(long)]
+        i_understand_this_issues_a_password_reset_code: bool,
+    },
+    /// Remove enrolled passkeys after a local administrator verifies the account holder out of band.
+    ResetPasskeys {
+        username: String,
+        /// Database path used by the daemon.
+        #[arg(long, default_value = "/var/lib/homekhelper/homekhelper.db")]
+        state_path: PathBuf,
+        /// Required acknowledgement because passkey protected elevation stays unavailable until re-enrollment.
+        #[arg(long)]
+        i_understand_this_removes_all_passkeys: bool,
     },
 }
 
@@ -380,6 +448,77 @@ fn read_secret_stdin() -> Result<Vec<u8>> {
     Ok(value)
 }
 
+fn read_recovery_key_stdin() -> Result<[u8; 32]> {
+    let mut bytes = Vec::with_capacity(33);
+    std::io::stdin().take(33).read_to_end(&mut bytes)?;
+    recovery_key_from_bytes(bytes)
+}
+
+fn read_recovery_key_pair_stdin() -> Result<([u8; 32], [u8; 32])> {
+    let mut bytes = Vec::with_capacity(65);
+    std::io::stdin().take(65).read_to_end(&mut bytes)?;
+    recovery_key_pair_from_bytes(bytes)
+}
+
+fn recovery_key_from_bytes(mut bytes: Vec<u8>) -> Result<[u8; 32]> {
+    if bytes.len() != 32 {
+        bytes.fill(0);
+        anyhow::bail!("recovery key standard input must contain exactly 32 bytes")
+    }
+    let mut key = [0; 32];
+    key.copy_from_slice(&bytes);
+    bytes.fill(0);
+    Ok(key)
+}
+
+fn recovery_key_pair_from_bytes(mut bytes: Vec<u8>) -> Result<([u8; 32], [u8; 32])> {
+    if bytes.len() != 64 {
+        bytes.fill(0);
+        anyhow::bail!("recovery key rotation standard input must contain exactly 64 bytes")
+    }
+    let mut old = [0; 32];
+    let mut new = [0; 32];
+    old.copy_from_slice(&bytes[..32]);
+    new.copy_from_slice(&bytes[32..]);
+    bytes.fill(0);
+    Ok((old, new))
+}
+
+fn require_secret_delete_ack(acknowledged: bool) -> Result<()> {
+    if !acknowledged {
+        anyhow::bail!("pass --i-understand-this-deletes-the-secret to delete a SecretStore value")
+    }
+    Ok(())
+}
+
+fn require_secret_export_ack(acknowledged: bool) -> Result<()> {
+    if !acknowledged {
+        anyhow::bail!(
+            "pass --i-understand-this-exports-all-secrets before exporting the complete SecretStore"
+        )
+    }
+    Ok(())
+}
+
+fn require_passkey_recovery_ack(acknowledged: bool) -> Result<()> {
+    if !acknowledged {
+        anyhow::bail!("pass --i-understand-this-removes-all-passkeys to reset local passkeys")
+    }
+    Ok(())
+}
+
+/// Clear the account's WebAuthn state after first revoking all account credentials. If clearing
+/// passkeys fails, the earlier revocation still leaves existing browser/API access invalidated.
+fn reset_passkeys_for_recovery(
+    auth: &AuthService,
+    state: &StateStore,
+    username: &str,
+) -> Result<usize> {
+    let user = auth.user_by_username(username)?;
+    auth.revoke_sessions_for_user(user.id)?;
+    PasskeyService::clear_passkeys_for_recovery(state, user.id)
+}
+
 fn secret_store_root(state_path: &Path) -> PathBuf {
     state_path
         .parent()
@@ -565,6 +704,122 @@ async fn main() -> Result<()> {
             let store = platform_default(secret_store_root(&state_path));
             store.rotate(&namespace, &key, &value).await?;
             eprintln!("rotated secret {namespace}/{key}");
+        }
+        Command::Secret {
+            command:
+                SecretCommand::Delete {
+                    namespace,
+                    key,
+                    state_path,
+                    i_understand_this_deletes_the_secret,
+                },
+        } => {
+            require_secret_delete_ack(i_understand_this_deletes_the_secret)?;
+            require_secret_store_owner(&state_path)?;
+            let store = platform_default(secret_store_root(&state_path));
+            store.delete(&namespace, &key).await?;
+            eprintln!("deleted secret {namespace}/{key}");
+        }
+        Command::Secret {
+            command:
+                SecretCommand::RecoveryExport {
+                    package,
+                    state_path,
+                    i_understand_this_exports_all_secrets,
+                },
+        } => {
+            require_secret_export_ack(i_understand_this_exports_all_secrets)?;
+            require_secret_store_owner(&state_path)?;
+            let mut recovery_key = read_recovery_key_stdin()?;
+            let root = secret_store_root(&state_path);
+            let result = if RecoverableTpmVaultStore::is_recoverable_root(&root) {
+                RecoverableTpmVaultStore::open_with_recovery_key(root, &recovery_key)
+                    .and_then(|store| store.export_recovery_package(&package, &recovery_key))
+            } else {
+                SystemdCredentialsStore::tpm2(root).export_recovery_package(&package, &recovery_key)
+            };
+            recovery_key.fill(0);
+            let count = result?;
+            eprintln!(
+                "exported {count} encrypted SecretStore record(s) to {}",
+                package.display()
+            );
+        }
+        Command::Secret {
+            command:
+                SecretCommand::RecoveryImport {
+                    package,
+                    state_path,
+                    tpm_wrapped,
+                },
+        } => {
+            require_secret_store_owner(&state_path)?;
+            let mut recovery_key = read_recovery_key_stdin()?;
+            let root = secret_store_root(&state_path);
+            let result = if tpm_wrapped {
+                RecoverableTpmVaultStore::restore_from_package(&package, &root, &recovery_key)
+            } else {
+                EncryptedVaultStore::recover_from_package(&package, &root, &recovery_key)
+            };
+            recovery_key.fill(0);
+            let count = result?;
+            eprintln!(
+                "restored {count} encrypted secret record(s) into {}",
+                root.display()
+            );
+        }
+        Command::Secret {
+            command: SecretCommand::RecoveryVerify { package },
+        } => {
+            let mut recovery_key = read_recovery_key_stdin()?;
+            let result =
+                EncryptedVaultStore::verify_recovery_package_integrity(&package, &recovery_key);
+            recovery_key.fill(0);
+            let count = result?;
+            eprintln!(
+                "verified {count} encrypted recovery record(s) in {}",
+                package.display()
+            );
+        }
+        Command::Secret {
+            command:
+                SecretCommand::RecoveryRotate {
+                    package,
+                    replacement_package,
+                },
+        } => {
+            let (mut old_recovery_key, mut new_recovery_key) = read_recovery_key_pair_stdin()?;
+            let result = EncryptedVaultStore::rotate_recovery_package(
+                &package,
+                &replacement_package,
+                &old_recovery_key,
+                &new_recovery_key,
+            );
+            old_recovery_key.fill(0);
+            new_recovery_key.fill(0);
+            let count = result?;
+            eprintln!(
+                "rotated the recovery key for {count} encrypted record(s); original package remains unchanged"
+            );
+        }
+        Command::Secret {
+            command: SecretCommand::RecoveryKeyRotate { state_path },
+        } => {
+            require_secret_store_owner(&state_path)?;
+            let (mut old_recovery_key, mut new_recovery_key) = read_recovery_key_pair_stdin()?;
+            let root = secret_store_root(&state_path);
+            let result = RecoverableTpmVaultStore::rotate_recovery_key(
+                &root,
+                &old_recovery_key,
+                &new_recovery_key,
+            );
+            old_recovery_key.fill(0);
+            new_recovery_key.fill(0);
+            result?;
+            eprintln!(
+                "rotated live TPM vault recovery wrapper in {}",
+                root.display()
+            );
         }
         Command::App {
             command:
@@ -969,6 +1224,7 @@ async fn main() -> Result<()> {
                         "container_name": service.container_name,
                         "networks": service.networks,
                         "ports": service.ports,
+                        "secret_environment": service.secret_environment,
                     })).collect::<Vec<_>>(),
                     "networks": import.networks,
                 }))?
@@ -1063,6 +1319,47 @@ async fn main() -> Result<()> {
                 "reset password for local account {username}; existing sessions were revoked"
             );
         }
+        Command::Recovery {
+            command:
+                RecoveryCommand::IssueBrowserCode {
+                    username,
+                    state_path,
+                    i_understand_this_issues_a_password_reset_code,
+                },
+        } => {
+            require_root_recovery()?;
+            if !i_understand_this_issues_a_password_reset_code {
+                anyhow::bail!(
+                    "pass --i-understand-this-issues-a-password-reset-code to issue a browser recovery code"
+                )
+            }
+            let auth = AuthService::new(StateStore::open(state_path)?);
+            let (code, expires_at_unix) = auth.issue_browser_recovery_code(&username)?;
+            println!("{code}");
+            eprintln!(
+                "one-time browser recovery code issued for {}; expires at Unix time {expires_at_unix}",
+                username.trim().to_ascii_lowercase()
+            );
+        }
+        Command::Recovery {
+            command:
+                RecoveryCommand::ResetPasskeys {
+                    username,
+                    state_path,
+                    i_understand_this_removes_all_passkeys,
+                },
+        } => {
+            require_root_recovery()?;
+            require_passkey_recovery_ack(i_understand_this_removes_all_passkeys)?;
+            let state = StateStore::open(state_path)?;
+            let auth = AuthService::new(state.clone());
+            let user = auth.user_by_username(&username)?;
+            let removed = reset_passkeys_for_recovery(&auth, &state, &user.username)?;
+            eprintln!(
+                "removed {removed} passkey(s) for {}; active sessions, API tokens, and elevation tokens were revoked; sign in again and enroll a replacement passkey",
+                user.username
+            );
+        }
     }
     Ok(())
 }
@@ -1097,7 +1394,335 @@ mod tests {
             state_path,
             PathBuf::from("/var/lib/homekhelper/homekhelper.db")
         );
+
         assert!(i_understand_this_resets_local_access);
+    }
+
+    #[test]
+    fn passkey_recovery_requires_an_explicit_acknowledgement_flag() {
+        let parsed = Cli::try_parse_from([
+            "homectl",
+            "recovery",
+            "reset-passkeys",
+            "administrator",
+            "--i-understand-this-removes-all-passkeys",
+        ])
+        .unwrap();
+        let Command::Recovery {
+            command:
+                RecoveryCommand::ResetPasskeys {
+                    username,
+                    i_understand_this_removes_all_passkeys,
+                    ..
+                },
+        } = parsed.command
+        else {
+            panic!("expected recovery reset-passkeys command")
+        };
+        assert_eq!(username, "administrator");
+        assert!(i_understand_this_removes_all_passkeys);
+        assert!(require_passkey_recovery_ack(i_understand_this_removes_all_passkeys).is_ok());
+        let parsed =
+            Cli::try_parse_from(["homectl", "recovery", "reset-passkeys", "administrator"])
+                .unwrap();
+        let Command::Recovery {
+            command:
+                RecoveryCommand::ResetPasskeys {
+                    i_understand_this_removes_all_passkeys,
+                    ..
+                },
+        } = parsed.command
+        else {
+            panic!("expected recovery reset-passkeys command")
+        };
+        assert!(!i_understand_this_removes_all_passkeys);
+        assert!(require_passkey_recovery_ack(i_understand_this_removes_all_passkeys).is_err());
+    }
+
+    #[test]
+    fn passkey_recovery_revokes_sessions_api_tokens_and_elevation_before_clearing_keys() {
+        let state = StateStore::open(":memory:").unwrap();
+        let auth = AuthService::new(state.clone());
+        let user = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let api_token = auth.issue_api_token(user.id).unwrap();
+        let elevation = auth
+            .issue_host_access_token(user.id, &session.token)
+            .unwrap();
+        let other = auth
+            .create_user("another", "Another", "another password long enough", false)
+            .unwrap();
+        let passkeys = PasskeyService::new(
+            state.clone(),
+            "home.example",
+            "https://home.example",
+            "HomeKhelper",
+        )
+        .unwrap();
+        passkeys
+            .begin_registration(user.id, "admin", "Administrator")
+            .unwrap();
+        passkeys
+            .begin_registration(other.id, "another", "Another")
+            .unwrap();
+
+        assert_eq!(
+            reset_passkeys_for_recovery(&auth, &state, "ADMIN").unwrap(),
+            0
+        );
+        assert!(auth.authenticate_session(&session.token).is_err());
+        assert!(auth.authenticate_api_token(&api_token.token).is_err());
+        assert!(
+            auth.authenticate_host_access_token(&session.token, &elevation.token)
+                .is_err()
+        );
+        assert_eq!(state.list("webauthn.registration").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn encrypted_vault_recovery_commands_require_explicit_package_paths() {
+        let export = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "recovery-export",
+            "/backup/hk-recovery",
+            "--state-path",
+            "/var/lib/homekhelper/homekhelper.db",
+        ])
+        .unwrap();
+        let Command::Secret {
+            command:
+                SecretCommand::RecoveryExport {
+                    package,
+                    state_path,
+                    i_understand_this_exports_all_secrets,
+                },
+        } = export.command
+        else {
+            panic!("expected secret recovery-export command")
+        };
+        assert_eq!(package, PathBuf::from("/backup/hk-recovery"));
+        assert_eq!(
+            state_path,
+            PathBuf::from("/var/lib/homekhelper/homekhelper.db")
+        );
+        assert!(!i_understand_this_exports_all_secrets);
+        assert!(require_secret_export_ack(i_understand_this_exports_all_secrets).is_err());
+
+        let acknowledged_export = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "recovery-export",
+            "/backup/hk-recovery",
+            "--i-understand-this-exports-all-secrets",
+        ])
+        .unwrap();
+        let Command::Secret {
+            command:
+                SecretCommand::RecoveryExport {
+                    i_understand_this_exports_all_secrets,
+                    ..
+                },
+        } = acknowledged_export.command
+        else {
+            panic!("expected acknowledged secret recovery export")
+        };
+        assert!(i_understand_this_exports_all_secrets);
+        assert!(require_secret_export_ack(i_understand_this_exports_all_secrets).is_ok());
+
+        let verify = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "recovery-verify",
+            "/backup/hk-recovery",
+        ])
+        .unwrap();
+        let Command::Secret {
+            command: SecretCommand::RecoveryVerify { package },
+        } = verify.command
+        else {
+            panic!("expected secret recovery-verify command")
+        };
+        assert_eq!(package, PathBuf::from("/backup/hk-recovery"));
+
+        let rotation = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "recovery-rotate",
+            "/backup/old-package",
+            "/backup/new-package",
+        ])
+        .unwrap();
+        let Command::Secret {
+            command:
+                SecretCommand::RecoveryRotate {
+                    package,
+                    replacement_package,
+                },
+        } = rotation.command
+        else {
+            panic!("expected secret recovery-rotate command")
+        };
+        assert_eq!(package, PathBuf::from("/backup/old-package"));
+        assert_eq!(replacement_package, PathBuf::from("/backup/new-package"));
+
+        let import = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "recovery-import",
+            "/backup/hk-recovery",
+            "--state-path",
+            "/var/lib/homekhelper/homekhelper.db",
+        ])
+        .unwrap();
+        let Command::Secret {
+            command:
+                SecretCommand::RecoveryImport {
+                    package,
+                    state_path,
+                    tpm_wrapped,
+                },
+        } = import.command
+        else {
+            panic!("expected secret recovery-import command")
+        };
+        assert_eq!(package, PathBuf::from("/backup/hk-recovery"));
+        assert_eq!(
+            state_path,
+            PathBuf::from("/var/lib/homekhelper/homekhelper.db")
+        );
+        assert!(!tpm_wrapped);
+
+        let tpm_import = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "recovery-import",
+            "/backup/hk-recovery",
+            "--state-path",
+            "/var/lib/homekhelper/homekhelper.db",
+            "--tpm-wrapped",
+        ])
+        .unwrap();
+        assert!(matches!(
+            tpm_import.command,
+            Command::Secret {
+                command: SecretCommand::RecoveryImport {
+                    tpm_wrapped: true,
+                    ..
+                }
+            }
+        ));
+
+        let live_rotation = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "recovery-key-rotate",
+            "--state-path",
+            "/var/lib/homekhelper/homekhelper.db",
+        ])
+        .unwrap();
+        assert!(matches!(
+            live_rotation.command,
+            Command::Secret {
+                command: SecretCommand::RecoveryKeyRotate { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn recovery_keys_are_exactly_32_stdin_bytes() {
+        assert_eq!(recovery_key_from_bytes(vec![0x42; 32]).unwrap(), [0x42; 32]);
+        assert!(recovery_key_from_bytes(vec![0x42; 31]).is_err());
+        assert!(recovery_key_from_bytes(vec![0x42; 33]).is_err());
+        assert_eq!(
+            recovery_key_pair_from_bytes([vec![0x11; 32], vec![0x22; 32]].concat()).unwrap(),
+            ([0x11; 32], [0x22; 32])
+        );
+        assert!(recovery_key_pair_from_bytes(vec![0; 63]).is_err());
+        assert!(recovery_key_pair_from_bytes(vec![0; 65]).is_err());
+    }
+
+    #[test]
+    fn secret_delete_requires_an_explicit_acknowledgement_flag() {
+        let missing_ack =
+            Cli::try_parse_from(["homectl", "secret", "delete", "backup.sftp", "test-key"])
+                .unwrap();
+        let Command::Secret {
+            command:
+                SecretCommand::Delete {
+                    i_understand_this_deletes_the_secret: false,
+                    ..
+                },
+        } = missing_ack.command
+        else {
+            panic!("expected secret delete without acknowledgement")
+        };
+        assert!(require_secret_delete_ack(false).is_err());
+
+        let parsed = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "delete",
+            "backup.sftp",
+            "test-key",
+            "--state-path",
+            "/var/lib/homekhelper/homekhelper.db",
+            "--i-understand-this-deletes-the-secret",
+        ])
+        .unwrap();
+        let Command::Secret {
+            command:
+                SecretCommand::Delete {
+                    namespace,
+                    key,
+                    state_path,
+                    i_understand_this_deletes_the_secret,
+                },
+        } = parsed.command
+        else {
+            panic!("expected secret delete command")
+        };
+        assert_eq!(namespace, "backup.sftp");
+        assert_eq!(key, "test-key");
+        assert_eq!(
+            state_path,
+            PathBuf::from("/var/lib/homekhelper/homekhelper.db")
+        );
+        assert!(i_understand_this_deletes_the_secret);
+        assert!(require_secret_delete_ack(i_understand_this_deletes_the_secret).is_ok());
+    }
+
+    #[test]
+    fn browser_recovery_code_requires_an_explicit_acknowledgement_flag() {
+        let parsed = Cli::try_parse_from([
+            "homectl",
+            "recovery",
+            "issue-browser-code",
+            "administrator",
+            "--i-understand-this-issues-a-password-reset-code",
+        ])
+        .unwrap();
+        let Command::Recovery {
+            command:
+                RecoveryCommand::IssueBrowserCode {
+                    username,
+                    state_path,
+                    i_understand_this_issues_a_password_reset_code,
+                },
+        } = parsed.command
+        else {
+            panic!("expected recovery issue-browser-code command")
+        };
+        assert_eq!(username, "administrator");
+        assert_eq!(
+            state_path,
+            PathBuf::from("/var/lib/homekhelper/homekhelper.db")
+        );
+        assert!(i_understand_this_issues_a_password_reset_code);
     }
 
     #[test]

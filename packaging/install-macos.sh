@@ -60,7 +60,7 @@ for label in org.homekhelper.daemon org.homekhelper.privileged org.homekhelper.g
     [[ ! -L "$plist_directory/$label.plist" ]] || fail "installed plist must not be a symbolic link: $label"
 done
 [[ ! -e "$managed_directory/homekhelper.db" ]] || fail 'legacy state detected: stop the services and migrate daemon data to HomeKhelper/state before installation; never recursively chown generations'
-[[ ! -L $state_directory && ! -L "$state_directory/files" && ! -L "$state_directory/build-inbox" ]] || fail 'state directories must not be symbolic links'
+[[ ! -L $state_directory && ! -L "$state_directory/files" && ! -L "$state_directory/build-inbox" && ! -L "$managed_directory/build-results" ]] || fail 'state and generation result directories must not be symbolic links'
 
 # Never overwrite a user's UID or GID. Existing account records must already be a
 # dedicated non-root service identity. Fresh identities receive unused IDs only.
@@ -108,6 +108,7 @@ for label in org.homekhelper.daemon org.homekhelper.privileged org.homekhelper.g
     fi
 done
 install -d -o root -g wheel -m 0755 "$binary_directory" "$managed_directory" "$generation_directory"
+install -d -o root -g wheel -m 0755 "$managed_directory/build-results"
 install -d -o "$service_user" -g "$service_group" -m 0700 "$state_directory" "$state_directory/files" "$state_directory/build-inbox"
 for binary in homekhelperd homekhelper-privileged homekhelper-generation-resolver homekhelper-buildd homectl corec; do
     install -o root -g wheel -m 0755 "$artifacts/$binary" "$binary_directory/$binary"

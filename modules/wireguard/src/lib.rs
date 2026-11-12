@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
+use homekhelper_module_vpn_dns::{VpnDnsTransport, load_assignments};
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
@@ -227,6 +228,26 @@ impl WireGuardPlugin {
             .ok_or_else(|| anyhow!("WireGuard private key is not present in SecretStore"))?;
         let private_key = String::from_utf8(private_key)
             .map_err(|_| anyhow!("WireGuard private key is not valid UTF-8"))?;
+        let assignments = load_assignments(&self.store()?)?;
+        let dns_assignments = assignments
+            .into_iter()
+            .filter(|assignment| {
+                assignment.transport == VpnDnsTransport::Wireguard
+                    && assignment.interface_id.as_deref() == Some(plan.name.as_str())
+            })
+            .collect::<Vec<_>>();
+        let dns_resolvers = dns_assignments
+            .iter()
+            .flat_map(|assignment| assignment.resolvers.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let dns_domains = dns_assignments
+            .iter()
+            .map(|assignment| assignment.domain.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let applier = self
             .applier
             .as_ref()
@@ -246,6 +267,8 @@ impl WireGuardPlugin {
                         endpoint: peer.endpoint,
                     })
                     .collect(),
+                dns_resolvers,
+                dns_domains,
             })
             .await
     }
@@ -588,7 +611,7 @@ mod tests {
     use async_trait::async_trait;
     use homekhelper_events::EventBus;
     use homekhelper_secrets::SecretBackendKind;
-    use std::{collections::BTreeMap, sync::Mutex};
+    use std::{collections::BTreeMap, net::IpAddr, sync::Mutex};
 
     #[derive(Default)]
     struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>);
@@ -625,20 +648,27 @@ mod tests {
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
     #[derive(Default)]
-    struct TestApplier(Mutex<Vec<String>>);
+    struct TestApplier {
+        calls: Mutex<Vec<String>>,
+        dns: Mutex<Vec<(Vec<IpAddr>, Vec<String>)>>,
+    }
 
     #[async_trait]
     impl WireGuardApplier for TestApplier {
         async fn apply(&self, interface: WireGuardInterfaceApply) -> Result<()> {
-            self.0
+            self.calls
                 .lock()
                 .unwrap()
                 .push(format!("apply:{}", interface.name));
+            self.dns
+                .lock()
+                .unwrap()
+                .push((interface.dns_resolvers, interface.dns_domains));
             Ok(())
         }
 
         async fn remove(&self, name: String) -> Result<()> {
-            self.0.lock().unwrap().push(format!("remove:{name}"));
+            self.calls.lock().unwrap().push(format!("remove:{name}"));
             Ok(())
         }
     }
@@ -774,7 +804,112 @@ mod tests {
             .invoke("stop_interface", serde_json::json!({"name":"wg-home"}))
             .await
             .unwrap();
-        assert_eq!(applier.0.lock().unwrap().as_slice(), ["remove:wg-home"]);
+        assert_eq!(applier.calls.lock().unwrap().as_slice(), ["remove:wg-home"]);
         assert_eq!(plugin.list_plans().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn applying_a_wireguard_plan_consumes_only_dns_bound_to_that_interface() {
+        let secrets = Arc::new(TestSecrets::default());
+        let applier = Arc::new(TestApplier::default());
+        let plugin =
+            WireGuardPlugin::with_secret_store_and_applier(secrets.clone(), applier.clone());
+        let state = StateStore::open(":memory:").unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert_plan", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+        secrets
+            .put(
+                "vpn.wireguard",
+                "vpn.wireguard.wg-home.private-key",
+                KEY.as_bytes(),
+            )
+            .await
+            .unwrap();
+        secrets
+            .put(
+                "vpn.wireguard",
+                "vpn.wireguard.wg-other.private-key",
+                KEY.as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        for (id, interface_id, transport, resolver, domain) in [
+            (
+                "home",
+                Some("wg-home"),
+                VpnDnsTransport::Wireguard,
+                "100.64.0.53",
+                "home.example.test",
+            ),
+            (
+                "other",
+                Some("wg-other"),
+                VpnDnsTransport::Wireguard,
+                "100.64.0.54",
+                "other.example.test",
+            ),
+            (
+                "pending-openvpn",
+                None,
+                VpnDnsTransport::Openvpn,
+                "100.64.0.55",
+                "pending.example.test",
+            ),
+        ] {
+            state
+                .put(
+                    "vpn.dns.assignments",
+                    id,
+                    &serde_json::to_string(&homekhelper_module_vpn_dns::VpnDnsAssignment {
+                        id: id.into(),
+                        domain: domain.into(),
+                        resolvers: vec![resolver.parse().unwrap()],
+                        transport,
+                        interface_id: interface_id.map(str::to_owned),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+
+        plugin
+            .invoke("apply_plan", serde_json::json!({"name":"wg-home"}))
+            .await
+            .unwrap();
+        let mut other_plan = plan();
+        other_plan.name = "wg-other".into();
+        other_plan.private_key_secret_key = "vpn.wireguard.wg-other.private-key".into();
+        plugin
+            .invoke("upsert_plan", serde_json::to_value(other_plan).unwrap())
+            .await
+            .unwrap();
+        plugin
+            .invoke("apply_plan", serde_json::json!({"name":"wg-other"}))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            applier.dns.lock().unwrap().as_slice(),
+            &[
+                (
+                    vec!["100.64.0.53".parse::<IpAddr>().unwrap()],
+                    vec!["home.example.test".to_owned()],
+                ),
+                (
+                    vec!["100.64.0.54".parse::<IpAddr>().unwrap()],
+                    vec!["other.example.test".to_owned()],
+                ),
+            ]
+        );
     }
 }

@@ -1,0 +1,172 @@
+# WASM guest SDK
+
+`homekhelper-wasm-sdk` is a small `no_std`, allocation-free Rust crate for tier-2 plugin guests.
+The host contract has two parts: stable capability/version discovery imports and the bounded JSON
+operation export ABI.
+
+| Core-WASM import | Signature | Meaning |
+| --- | --- | --- |
+| `homekhelper.host_api_version` | `() -> i32` | Returns guest contract version `1`. |
+| `homekhelper.capability_granted` | `(i32) -> i32` | Returns `1` only for a recognized capability granted to this invocation. |
+| `homekhelper.invocation_abi_version` | `() -> i32` | Returns the bounded JSON operation ABI version `2`. |
+
+Each operation module exports its linear memory as `memory`, an allocator `alloc(i32) -> i32`,
+and the manifest-selected operation `(i32, i32) -> i64`. The host serializes the operation input
+as UTF-8 JSON, bounds it to 64 KiB, allocates guest memory, and copies the request there. The
+operation returns `(result_length << 32) | result_pointer`; the host checks the range against
+guest memory and the same 64 KiB limit, then requires the output to be valid UTF-8 JSON. The SDK's
+`pack_result` and `unpack_result` helpers implement this representation. Guest code remains under
+fuel, memory, table and instance limits, and no additional host services are exposed by the data
+channel.
+
+The no-std SDK also provides `decode_json` and `encode_json` for serde-compatible guest types.
+Both enforce the 64 KiB operation limit and return a small `JsonPayloadError`; encoding uses the
+guest allocator and checks the serialized size before the caller copies the bytes into guest
+memory. These helpers make the ABI boundary easier to implement, but do not replace the runtime's
+independent memory, fuel, or JSON validation.
+`is_invocation_abi_compatible` checks the JSON operation ABI separately from the guest API version;
+component-model plugins negotiate their own WIT call boundary instead.
+
+The generic plugin page exposes a bounded text `payload` field for this adapter. Its request is
+still a JSON object (`{"payload":"..."}`), and the plugin may return any JSON value. Plugins that
+need structured forms should declare operation schemas through the plugin API rather than rely on
+this generic adapter. Set `invocation_abi_version` to `2` in the signed plugin manifest to opt in.
+Omitting it preserves the legacy no-input ABI, so existing v1 guests keep their previous behavior.
+
+Capability IDs are stable within guest API v1: `1` is `PluginState`, and `2` is `Notifications`.
+They are discovery hints only. The host exposes no filesystem, network, subprocess, clock,
+randomness, or secret imports, and a capability check does not authorize an operation at a later
+service boundary.
+
+The source-level WIT contract is in
+[`crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit`](../../crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit).
+The Wasmi adapter accepts **core WebAssembly modules** using the flattened import mapping above.
+Component-model binaries use the separate `homekhelper-wasm-component-worker` executable and the
+fixed WIT world in
+[`crates/homekhelper-wasm-component-worker/wit/plugin-component.wit`](../../crates/homekhelper-wasm-component-worker/wit/plugin-component.wit).
+The worker accepts only `run(string) -> string` and the `host-api-version` and
+`capability-granted` imports generated from that WIT. WASI and every other import are rejected.
+The worker validates JSON input and output; component-tree results continue through the existing
+shell-owned renderer.
+
+The daemon does not link Wasmtime or spawn the JIT worker under its own systemd restrictions. A
+single systemd socket-activated worker starts on the first component invocation and exits after 60
+seconds idle. Its dedicated unprivileged account has no network address families, no capabilities,
+and access only to the fixed WIT host calls. Only this worker service permits JIT executable
+mappings; `homekhelperd` retains `MemoryDenyWriteExecute=yes`. The default V1 runtime and Linux
+package use core-WASM/Wasmi and do not build or include Wasmtime. Component execution is an explicit
+optional Linux feature. Build its worker separately:
+
+```sh
+cargo build -p homekhelper-wasm-component-worker --features worker \
+  --bin homekhelper-wasm-component-worker
+```
+
+Include that executable with its matching service and socket units in the release artifact set.
+`tools/release_package.sh` packages the complete worker set only when the executable is supplied;
+the installer refuses an incomplete set. `HOMEKHELPER_BUILD_WASM_COMPONENT_WORKER=1` opts the
+candidate-artifact and install-VM build scripts into compiling it. Without a worker socket, a
+component invocation fails with an explicit optional-worker error; flat core-WASM plugins keep
+working.
+
+The worker code applies per-invocation fuel, memory, table, instance, component-handle, host-call
+fuel, input, output, and frame limits. Component bytes remain covered by the signed generation
+manifest before they are passed over the private Unix socket. The focused feature-gated unit suite
+is not runnable from this host's current offline dependency cache because `addr2line 0.26.1` is
+absent. The separate Debian 13 systemd VM E2E has passed daemon-to-worker API calls, rejection of
+oversized input, unknown capability and excessive memory, followed by a successful invocation.
+The VM E2E builds its worker from cached dependencies and does not download dependencies.
+
+Rust core-Wasm plugins can use the capability bindings directly. `minimal_guest.rs` and
+`minimal_guest.wat` show the capability-query contract; `json_echo_guest.wat` demonstrates the
+flat operation ABI and is executed by the Wasmi runtime tests.
+
+Guests should export the function named by the plugin manifest (the current adapter uses `run`),
+avoid importing WASI, and keep all external effects behind HomeKhelper host services. WASI and any
+undeclared import are rejected. The runtime compiles lazily on invocation and enforces module,
+memory, table, instance, and fuel limits.
+
+The JSON ABI transports typed operation payloads/results as JSON bytes. `corec wit-rust` reads a
+record from the guest WIT source and generates both a `no_std` Rust type and the matching closed
+JSON input schema for plugin authors:
+
+```sh
+corec wit-rust \
+  --wit crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit \
+  --record operation-input \
+  --rust-output src/generated_input.rs \
+  --schema-output input-schema.json
+```
+
+Put the generated schema in the plugin manifest's `input_schema` field. It is allowed only with
+invocation ABI v2. The schema is signed with the generation, checked during generation assembly,
+loaded by the daemon from that signed manifest, and enforced before API resource resolution or guest
+invocation. Calls made directly through the WASM adapter receive the same validation. The existing
+`corec schema-rust` command remains available when a plugin already has a JSON Schema document.
+The checked-in [generated input fixture](../../crates/homekhelper-wasm-sdk/src/generated_operation_input.rs)
+and [generated result fixture](../../crates/homekhelper-wasm-sdk/src/generated_operation_result.rs)
+come from the SDK WIT. SDK tests compile both serde types and round-trip them through JSON;
+`corec` tests compare each generated Rust file and schema byte-for-byte with its fixture to catch
+drift. The result record wraps the operation's JSON text; the host still applies its bounded JSON
+parsing and UI component-tree validation to the decoded operation result.
+
+The generator accepts a deliberately small JSON Schema subset: a closed root object with
+`additionalProperties: false`, primitive string/boolean/integer/number properties, and arrays of
+those types. Required properties become required Rust fields; other properties become `Option<T>`.
+It emits types deriving serde through the SDK's no-std serde re-export and uses `alloc::String` and
+`alloc::Vec`. Guest crates can depend on `homekhelper-wasm-sdk` and include the generated module
+without separately configuring serde. Unsupported schema keywords, open
+objects, and normalized field-name collisions are errors rather than silently weakened types.
+Input schemas validate structure and primitive types; they do not replace plugin-specific semantic
+validation, capability checks, or authorization.
+
+The WIT generator accepts record fields composed of `string`, `bool`, `s64`, `f64`, and lists of
+those primitives. `option<T>` fields become optional Rust `Option<T>` fields and are omitted from
+the JSON Schema `required` list; an absent field is accepted, while a JSON `null` is still rejected
+by the host schema validator. Nested options, nested lists, narrower integer, named, or otherwise
+unsupported types are rejected instead of guessing at JSON range semantics. This generator is for
+the bounded core-Wasm byte ABI. Component plugins use the separate fixed WIT world above; arbitrary
+WIT worlds, WASI, and plugin-specific host interfaces are unsupported. Capability checks are
+discovery hints only. The component host provides no plugin-state storage, notifications, or other
+service calls.
+
+## Declarative plugin UI results
+
+An operation may return a controlled component tree for the shell to render:
+
+```json
+{
+  "component_tree": {
+    "type": "card",
+    "title": "Storage",
+    "children": [
+      { "type": "badge", "text": "Healthy", "tone": "success" },
+      {
+        "type": "form",
+        "operation": "set_policy",
+        "submit_label": "Apply",
+        "fields": [
+          { "name": "mode", "type": "select", "value": "balanced",
+            "options": [{ "label": "Balanced", "value": "balanced" }] }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The shell supports text, badges, cards, stacks, progress, tables, buttons, forms, and tabs. It
+constructs DOM elements from a fixed allowlist, assigns plugin text through `textContent`, and
+does not interpret HTML, URLs, CSS, script, or arbitrary DOM attributes. Trees are limited to 256
+nodes, ten nested levels, bounded text/cell lengths, and bounded table/form/tab sizes. Buttons and
+forms call the normal plugin operation API, so server-side capability and resource authorization
+still runs for every action. This is a JSON component-tree contract, not component-model WIT or a
+plugin-supplied browser runtime.
+
+`npm run check` exercises the renderer with a DOM interaction fixture and, when Chromium is
+installed, with Chromium's real DOM. The browser check sends a result through
+`appendOperationResult`, verifies card/table/badge nodes, confirms HTML-shaped text stays text, and
+invokes a button through the normal plugin operation callback. Set `HOMEKHELPER_CHROMIUM` to use a
+different Chromium binary. The standalone Debian worker E2E is
+`tools/wasm_component_systemd_vm_e2e.sh`; it exercises socket activation and daemon-to-worker API
+calls, including rejected inputs followed by a successful call.

@@ -4,6 +4,15 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use serde::Serialize;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+
+#[cfg(any(target_os = "macos", test))]
+const MAX_SYSTEM_PROFILER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(target_os = "macos", test))]
+const MAX_SYSTEM_PROFILER_DEVICES: usize = 4096;
+#[cfg(any(target_os = "macos", test))]
+const MAX_SYSTEM_PROFILER_DEPTH: usize = 32;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct UsbDevice {
@@ -152,6 +161,155 @@ fn pci_inventory() -> Result<Vec<PciDevice>> {
     pci_inventory_at(std::path::Path::new("/sys/bus/pci/devices"))
 }
 
+/// Parse the stable keys emitted by `system_profiler -json SPUSBDataType`. Serial numbers are
+/// deliberately ignored: the inventory needs a per-boot location identifier, not a persistent
+/// device tracking identifier.
+#[cfg(any(target_os = "macos", test))]
+fn macos_usb_inventory_from_json(bytes: &[u8]) -> Result<Vec<UsbDevice>> {
+    if bytes.len() > MAX_SYSTEM_PROFILER_OUTPUT_BYTES {
+        bail!("macOS USB inventory exceeds its output limit")
+    }
+    let document: serde_json::Value = serde_json::from_slice(bytes)?;
+    let root = document
+        .get("SPUSBDataType")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("macOS USB inventory has no SPUSBDataType array"))?;
+    let mut devices = Vec::new();
+    for (index, item) in root.iter().enumerate() {
+        collect_macos_usb_items(item, &format!("usb-{index}"), 0, &mut devices)?;
+    }
+    devices.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(devices)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn collect_macos_usb_items(
+    item: &serde_json::Value,
+    path: &str,
+    depth: usize,
+    devices: &mut Vec<UsbDevice>,
+) -> Result<()> {
+    if depth > MAX_SYSTEM_PROFILER_DEPTH {
+        bail!("macOS USB inventory nesting exceeds its limit")
+    }
+    let object = item
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("macOS USB inventory entry is not an object"))?;
+    let field = |name: &str| {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+    };
+    let vendor = field("vendor_id");
+    let product_id = field("product_id");
+    match (vendor, product_id) {
+        (Some(vendor), Some(product_id)) => {
+            if devices.len() >= MAX_SYSTEM_PROFILER_DEVICES {
+                bail!("macOS USB inventory contains too many devices")
+            }
+            let location = field("location_id")
+                .map(parse_macos_usb_location)
+                .transpose()?;
+            let id = location.unwrap_or_else(|| path.to_owned());
+            if devices.iter().any(|device| device.id == id) {
+                bail!("macOS USB inventory contains duplicate device locations")
+            }
+            devices.push(UsbDevice {
+                id,
+                vendor_id: parse_macos_usb_identifier(vendor, "vendor")?,
+                product_id: parse_macos_usb_identifier(product_id, "product")?,
+                manufacturer: field("manufacturer").and_then(clean_macos_display_value),
+                product: field("_name").and_then(clean_macos_display_value),
+            });
+        }
+        (None, None) => {}
+        _ => bail!("macOS USB inventory entry has an incomplete vendor/product identity"),
+    }
+
+    if let Some(children) = object.get("_items") {
+        let children = children
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("macOS USB inventory _items field is not an array"))?;
+        for (index, child) in children.iter().enumerate() {
+            collect_macos_usb_items(child, &format!("{path}-{index}"), depth + 1, devices)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_usb_identifier(value: &str, label: &str) -> Result<String> {
+    let value = value
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or_default()
+        .strip_prefix("0x")
+        .ok_or_else(|| anyhow::anyhow!("macOS USB {label} identifier is not hexadecimal"))?;
+    if value.len() != 4 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("macOS USB {label} identifier is not four hexadecimal digits")
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_usb_location(value: &str) -> Result<String> {
+    let value = value
+        .strip_prefix("0x")
+        .ok_or_else(|| anyhow::anyhow!("macOS USB location is not hexadecimal"))?;
+    if value.is_empty() || value.len() > 8 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("macOS USB location is invalid")
+    }
+    Ok(format!("usb@{}", value.to_ascii_lowercase()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn clean_macos_display_value(value: &str) -> Option<String> {
+    (!value.is_empty()
+        && value.len() <= 256
+        && value.chars().all(|character| !character.is_control()))
+    .then(|| value.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+async fn macos_usb_inventory() -> Result<Vec<UsbDevice>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut child = tokio::process::Command::new("/usr/sbin/system_profiler")
+        .args(["-json", "SPUSBDataType"])
+        .env_clear()
+        .env("LANG", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("system_profiler stdout was not captured"))?;
+    let output = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut bytes = Vec::new();
+        stdout
+            .take(MAX_SYSTEM_PROFILER_OUTPUT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > MAX_SYSTEM_PROFILER_OUTPUT_BYTES {
+            let _ = child.kill().await;
+            bail!("macOS USB inventory exceeds its output limit")
+        }
+        let status = child.wait().await?;
+        if !status.success() {
+            bail!("system_profiler failed with status {status}")
+        }
+        macos_usb_inventory_from_json(&bytes)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("macOS USB inventory timed out"))??;
+    Ok(output)
+}
+
 #[async_trait]
 impl Plugin for DevicesPlugin {
     fn metadata(&self) -> PluginMetadata {
@@ -161,7 +319,7 @@ impl Plugin for DevicesPlugin {
             version: env!("CARGO_PKG_VERSION").into(),
             plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
             tier: PluginTier::CompileTime,
-            platforms: vec!["linux".into()],
+            platforms: vec!["linux".into(), "macos".into()],
         }
     }
 
@@ -174,28 +332,29 @@ impl Plugin for DevicesPlugin {
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![
-            PluginOperation {
-                id: "list_usb".into(),
-                title: "List USB devices".into(),
-                description: "Read the live Linux USB inventory on demand without changing device state.".into(),
-                kind: OperationKind::Query,
-                capability: "devices.view".into(),
-                input_example: serde_json::json!({}),
-            },
-            PluginOperation {
+        let mut operations = vec![PluginOperation {
+            id: "list_usb".into(),
+            title: "List USB devices".into(),
+            description: "Read the live USB inventory on demand without changing device state."
+                .into(),
+            kind: OperationKind::Query,
+            capability: "devices.view".into(),
+            input_example: serde_json::json!({}),
+        }];
+        #[cfg(target_os = "linux")]
+        operations.push(PluginOperation {
                 id: "list_pci".into(),
                 title: "List PCI devices".into(),
                 description: "Read the live Linux PCI/PCIe inventory on demand without binding drivers or changing device state.".into(),
                 kind: OperationKind::Query,
                 capability: "devices.view".into(),
                 input_example: serde_json::json!({}),
-            },
-        ]
+            });
+        operations
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
-        if matches!(operation, "list_usb" | "list_pci")
+        if (operation == "list_usb" || (cfg!(target_os = "linux") && operation == "list_pci"))
             && (input.is_null() || input == &serde_json::json!({}))
         {
             Ok("plugin:devices.core".into())
@@ -214,15 +373,111 @@ impl Plugin for DevicesPlugin {
                 _ => unreachable!("operation resource validation accepts only known operations"),
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if operation == "list_usb" {
+                return serde_json::to_value(macos_usb_inventory().await?);
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         {
-            bail!("device inventory is not implemented on this platform")
+            bail!("device inventory operation is not implemented on this platform")
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn macos_usb_inventory_parses_nested_devices_without_serial_numbers() {
+        let fixture = json!({
+            "SPUSBDataType": [{
+                "_name": "USB Bus",
+                "_items": [
+                    {
+                        "_name": "Storage Device",
+                        "vendor_id": "0x05AC (Apple Inc.)",
+                        "product_id": "0x1234 (Storage Device)",
+                        "location_id": "0x00100000",
+                        "manufacturer": "Apple Inc.",
+                        "serial_num": "must-not-be-exposed"
+                    },
+                    {
+                        "_name": "Nested Hub",
+                        "_items": [{
+                            "_name": "Camera",
+                            "vendor_id": "0x046D (Logitech Inc.)",
+                            "product_id": "0x0825 (Webcam)",
+                            "location_id": "0x00200000"
+                        }]
+                    }
+                ]
+            }]
+        })
+        .to_string();
+
+        let devices = super::macos_usb_inventory_from_json(fixture.as_bytes()).unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].id, "usb@00100000");
+        assert_eq!(devices[0].vendor_id, "05ac");
+        assert_eq!(devices[0].product_id, "1234");
+        assert_eq!(devices[0].product.as_deref(), Some("Storage Device"));
+        assert!(devices[0].id != "must-not-be-exposed");
+        assert_eq!(devices[1].id, "usb@00200000");
+        assert_eq!(devices[1].manufacturer, None);
+    }
+
+    #[test]
+    fn macos_usb_inventory_rejects_malformed_or_ambiguous_entries() {
+        assert!(super::macos_usb_inventory_from_json(br#"{"Other":[]}"#).is_err());
+        assert!(
+            super::macos_usb_inventory_from_json(br#"{"SPUSBDataType":[{"vendor_id":"0x1234"}]}"#)
+                .is_err()
+        );
+        assert!(
+            super::macos_usb_inventory_from_json(
+                br#"{"SPUSBDataType":[{"vendor_id":"oops","product_id":"0x1234"}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            super::macos_usb_inventory_from_json(br#"{"SPUSBDataType":[{"_items":{}}]}"#).is_err()
+        );
+        let duplicate = br#"{"SPUSBDataType":[{"vendor_id":"0x1234","product_id":"0x5678","location_id":"0x1"},{"vendor_id":"0x1234","product_id":"0x5678","location_id":"0x1"}]}"#;
+        assert!(super::macos_usb_inventory_from_json(duplicate).is_err());
+        assert!(super::parse_macos_usb_location("0x0123456789").is_err());
+    }
+
+    #[test]
+    fn macos_usb_inventory_enforces_the_output_limit() {
+        let oversized = vec![b' '; super::MAX_SYSTEM_PROFILER_OUTPUT_BYTES + 1];
+        assert!(super::macos_usb_inventory_from_json(&oversized).is_err());
+    }
+
+    #[test]
+    fn macos_usb_inventory_enforces_nesting_and_device_count_limits() {
+        let mut nested = json!({});
+        for _ in 0..=super::MAX_SYSTEM_PROFILER_DEPTH {
+            nested = json!({"_items": [nested]});
+        }
+        let nested_fixture = json!({"SPUSBDataType": [nested]}).to_string();
+        assert!(super::macos_usb_inventory_from_json(nested_fixture.as_bytes()).is_err());
+
+        let too_many_devices: Vec<_> = (0..=super::MAX_SYSTEM_PROFILER_DEVICES)
+            .map(|index| {
+                json!({
+                    "vendor_id": "0x1234 (Vendor)",
+                    "product_id": "0x5678 (Product)",
+                    "location_id": format!("0x{index:08x}")
+                })
+            })
+            .collect();
+        let count_fixture = json!({"SPUSBDataType": too_many_devices}).to_string();
+        assert!(super::macos_usb_inventory_from_json(count_fixture.as_bytes()).is_err());
+    }
+
     #[test]
     fn usb_identifiers_and_display_strings_are_bounded() {
         assert!(super::portable_identifier("usb-1_2.3"));

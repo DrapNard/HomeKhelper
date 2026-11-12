@@ -4,6 +4,10 @@
 /web/dist/
 .env
 *.log
+*.py[cod]
+__pycache__/
+/homekhelper.db*
+/secrets/
 .DS_Store
 .idea/
 .vscode/

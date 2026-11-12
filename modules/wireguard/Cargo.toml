@@ -15,6 +15,7 @@ homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
 homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
 homekhelper-privileged = { path = "../../crates/homekhelper-privileged" }
+homekhelper-module-vpn-dns = { path = "../vpn-dns" }
 
 [dev-dependencies]
 homekhelper-events = { path = "../../crates/homekhelper-events" }

@@ -16,7 +16,8 @@ readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 
-cargo build -p homekhelper-privileged
+# The acceptance orchestrator has already built and hashed this exact candidate during the
+# installer gate. Do not rebuild it here: later gates must exercise byte-identical runtime tools.
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
     target/debug/homekhelper-privileged "$ssh_target:/tmp/homekhelper-privileged-format-e2e"

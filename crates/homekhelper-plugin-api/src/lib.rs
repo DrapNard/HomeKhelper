@@ -4,10 +4,18 @@ use homekhelper_auth::Subject;
 use homekhelper_events::EventBus;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The version of the stable C ABI used by trusted native plugins.
 pub const NATIVE_PLUGIN_ABI_V1: u32 = 1;
+/// Callback success. `response.status` is separate and carries the operation's plugin-defined
+/// result code when this callback status is zero.
+pub const NATIVE_PLUGIN_CALLBACK_OK_V1: i32 = 0;
+/// Callback failure: the host must discard the response payload and report the invocation failed.
+pub const NATIVE_PLUGIN_CALLBACK_ERROR_V1: i32 = -1;
+/// Error returned by the Rust ABI adapter when a callback panics with unwinding enabled.
+pub const NATIVE_PLUGIN_CALLBACK_PANIC_V1: i32 = -127;
 /// Stable generic plugin host-operation API. This is deliberately distinct from package releases,
 /// generation format, and the native C ABI: clients can identify host compatibility without
 /// guessing from a plugin's semantic package version.
@@ -40,6 +48,17 @@ impl NativeAbiString {
             len: value.len(),
         }
     }
+
+    /// Borrow UTF-8 text for one ABI call.
+    ///
+    /// Keep `value` alive and unchanged until the native callback returns. The ABI struct stores
+    /// only a pointer and length; it does not extend the borrow or transfer ownership.
+    pub fn from_str(value: &str) -> Self {
+        Self {
+            ptr: value.as_ptr(),
+            len: value.len(),
+        }
+    }
 }
 
 /// An arbitrary byte slice that may cross the native plugin boundary. Unlike
@@ -56,6 +75,17 @@ impl NativeAbiBytes {
         Self {
             ptr: std::ptr::null(),
             len: 0,
+        }
+    }
+
+    /// Borrow arbitrary bytes for one ABI call.
+    ///
+    /// Keep `value` alive and unchanged until the native callback returns. The ABI struct stores
+    /// only a pointer and length; it does not extend the borrow or transfer ownership.
+    pub fn from_slice(value: &[u8]) -> Self {
+        Self {
+            ptr: value.as_ptr(),
+            len: value.len(),
         }
     }
 }
@@ -99,6 +129,20 @@ pub struct NativePluginRequestV1 {
     pub payload: NativeAbiBytes,
 }
 
+impl NativePluginRequestV1 {
+    /// Construct a request borrowing one operation name and payload.
+    ///
+    /// The referenced text and bytes must stay alive and unchanged until the native callback
+    /// returns. This helper does not transfer ownership across the C ABI.
+    pub fn new(operation: &str, payload: &[u8]) -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            operation: NativeAbiString::from_str(operation),
+            payload: NativeAbiBytes::from_slice(payload),
+        }
+    }
+}
+
 /// Response metadata written by the plugin. Response bytes themselves are written into the
 /// caller-provided output buffer passed to [`NativePluginOperationV1Fn`]. This means neither side
 /// transfers allocation ownership or crosses a Rust allocator boundary.
@@ -108,6 +152,23 @@ pub struct NativePluginResponseV1 {
     pub struct_size: u32,
     pub status: i32,
     pub payload_len: usize,
+}
+
+impl NativePluginResponseV1 {
+    /// Initialize an empty host response for a native callback to fill.
+    pub const fn new() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            status: 0,
+            payload_len: 0,
+        }
+    }
+}
+
+impl Default for NativePluginResponseV1 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Invoke one operation. Return zero for a valid response; use `response.status` for a
@@ -130,6 +191,183 @@ pub struct NativePluginOperationsV1 {
 }
 
 pub type NativePluginOperationsV1Fn = unsafe extern "C" fn() -> *const NativePluginOperationsV1;
+
+/// Safe Rust implementation surface for a native ABI v1 plugin.
+///
+/// This trait is intended for plugin libraries that export the stable C ABI with
+/// [`export_native_plugin_v1!`]. The exported callbacks borrow host buffers for the duration of
+/// one call and never transfer Rust allocations across the ABI. Native plugins remain trusted
+/// in-process code; this wrapper improves ABI correctness but does not sandbox them.
+pub trait RustNativePluginV1: 'static {
+    const ID: &'static str;
+    const NAME: &'static str;
+    const VERSION: &'static str;
+
+    fn init() -> i32 {
+        0
+    }
+
+    fn start() -> i32 {
+        0
+    }
+
+    fn stop() -> i32 {
+        0
+    }
+
+    /// Handle one request using host-owned buffers. Return a payload length no greater than
+    /// `output.len()`; return a nonzero status from the ABI callback to reject the response.
+    fn invoke(operation: &str, payload: &[u8], output: &mut [u8]) -> NativePluginOutputV1;
+}
+
+/// Result metadata returned from a safe [`RustNativePluginV1::invoke`] implementation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativePluginOutputV1 {
+    pub status: i32,
+    pub payload_len: usize,
+}
+
+/// Define the two stable ABI exports for one Rust native plugin library.
+///
+/// Invoke this macro once at the library root. The type must implement [`RustNativePluginV1`].
+/// Malformed pointer/length pairs and unwinding panics are converted to nonzero ABI errors.
+/// Pointer validity itself remains the host's responsibility, as with every C ABI; native plugins
+/// are trusted and are not a sandbox boundary. Builds configured with `panic=abort` still abort
+/// the process on a panic.
+#[macro_export]
+macro_rules! export_native_plugin_v1 {
+    ($plugin:ty) => {
+        struct __HomekhelperNativeDescriptorSync($crate::NativePluginDescriptorV1);
+
+        // SAFETY: the wrapper contains only the immutable descriptor initialized below. Its
+        // string pointers refer to `'static` associated constants, and its other fields are
+        // integers or function pointers. The export never provides mutable access.
+        unsafe impl ::std::marker::Sync for __HomekhelperNativeDescriptorSync {}
+
+        static HOMEKHELPER_NATIVE_DESCRIPTOR_V1: __HomekhelperNativeDescriptorSync =
+            __HomekhelperNativeDescriptorSync($crate::NativePluginDescriptorV1 {
+                abi_version: $crate::NATIVE_PLUGIN_ABI_V1,
+                struct_size: ::std::mem::size_of::<$crate::NativePluginDescriptorV1>() as u32,
+                id: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV1>::ID,
+                ),
+                name: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV1>::NAME,
+                ),
+                version: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV1>::VERSION,
+                ),
+                lifecycle: $crate::NativePluginLifecycleV1 {
+                    init: Some(__homekhelper_native_init_v1),
+                    start: Some(__homekhelper_native_start_v1),
+                    stop: Some(__homekhelper_native_stop_v1),
+                },
+            });
+
+        static HOMEKHELPER_NATIVE_OPERATIONS_V1: $crate::NativePluginOperationsV1 =
+            $crate::NativePluginOperationsV1 {
+                abi_version: $crate::NATIVE_PLUGIN_ABI_V1,
+                struct_size: ::std::mem::size_of::<$crate::NativePluginOperationsV1>() as u32,
+                invoke: Some(__homekhelper_native_invoke_v1),
+            };
+
+        unsafe extern "C" fn __homekhelper_native_init_v1() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV1>::init())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+
+        unsafe extern "C" fn __homekhelper_native_start_v1() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV1>::start())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+
+        unsafe extern "C" fn __homekhelper_native_stop_v1() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV1>::stop())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+
+        unsafe extern "C" fn __homekhelper_native_invoke_v1(
+            request: *const $crate::NativePluginRequestV1,
+            response: *mut $crate::NativePluginResponseV1,
+            output: *mut u8,
+            output_capacity: usize,
+        ) -> i32 {
+            if request.is_null()
+                || response.is_null()
+                || output_capacity > $crate::MAX_NATIVE_PLUGIN_OPERATION_BYTES
+            {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+
+            // SAFETY: non-null pointers are required by the v1 host contract and their backing
+            // buffers remain valid for this callback. Native plugins are trusted code.
+            let request = unsafe { &*request };
+            // SAFETY: the response is independently checked for null above; the host owns a
+            // writable response object for the full duration of the ABI call.
+            let response = unsafe { &mut *response };
+            if request.struct_size != ::std::mem::size_of::<$crate::NativePluginRequestV1>() as u32
+                || response.struct_size
+                    != ::std::mem::size_of::<$crate::NativePluginResponseV1>() as u32
+                || request.operation.ptr.is_null()
+                || request.operation.len == 0
+                || request.operation.len > 1024
+                || request.payload.len > $crate::MAX_NATIVE_PLUGIN_OPERATION_BYTES
+                || (request.payload.len != 0 && request.payload.ptr.is_null())
+                || (output_capacity != 0 && output.is_null())
+            {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+
+            // SAFETY: pointer/length pairs are supplied by the trusted host for this callback;
+            // zero-length payloads use an empty slice without dereferencing a null pointer.
+            let operation_bytes = unsafe {
+                ::std::slice::from_raw_parts(request.operation.ptr, request.operation.len)
+            };
+            let Ok(operation) = ::std::str::from_utf8(operation_bytes) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            };
+            if !operation.is_ascii() {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            let payload: &[u8] = if request.payload.len == 0 {
+                &[]
+            } else {
+                // SAFETY: non-empty payload pointer was checked above and is host-owned.
+                unsafe { ::std::slice::from_raw_parts(request.payload.ptr, request.payload.len) }
+            };
+            let output: &mut [u8] = if output_capacity == 0 {
+                &mut []
+            } else {
+                // SAFETY: non-empty output pointer was checked above and is host-owned.
+                unsafe { ::std::slice::from_raw_parts_mut(output, output_capacity) }
+            };
+
+            let Ok(result) = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                <$plugin as $crate::RustNativePluginV1>::invoke(operation, payload, output)
+            })) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1;
+            };
+            if result.payload_len > output_capacity {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            response.status = result.status;
+            response.payload_len = result.payload_len;
+            0
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn homekhelper_plugin_descriptor_v1()
+        -> *const $crate::NativePluginDescriptorV1 {
+            &HOMEKHELPER_NATIVE_DESCRIPTOR_V1.0
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn homekhelper_plugin_operations_v1()
+        -> *const $crate::NativePluginOperationsV1 {
+            &HOMEKHELPER_NATIVE_OPERATIONS_V1
+        }
+    };
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ValidatedNativePluginOperationsV1 {
@@ -183,6 +421,66 @@ pub fn validate_native_plugin_response_v1(
         ));
     }
     Ok(response.payload_len)
+}
+
+/// Decode a bounded JSON payload into a plugin-owned request type.
+///
+/// This helper is intended for implementations of [`RustNativePluginV1`]. It keeps JSON parsing
+/// inside the trusted plugin while ensuring a payload cannot exceed the native ABI's 1 MiB
+/// operation limit before parsing begins.
+pub fn decode_native_json_input<T>(payload: &[u8]) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    if payload.len() > MAX_NATIVE_PLUGIN_OPERATION_BYTES {
+        return Err(anyhow!(
+            "native plugin JSON input exceeds the ABI size limit"
+        ));
+    }
+    serde_json::from_slice(payload).context("decode native plugin JSON input")
+}
+
+/// Serialize a plugin-owned response into a caller-provided ABI buffer.
+///
+/// Serialization is streamed directly into the bounded output slice, so the response never
+/// allocates an unbounded intermediate `Vec`. On insufficient capacity the function returns an
+/// error; callers must report a nonzero ABI callback status and the host will discard the buffer.
+pub fn encode_native_json_output<T>(value: &T, output: &mut [u8]) -> Result<usize>
+where
+    T: Serialize + ?Sized,
+{
+    let capacity = output.len().min(MAX_NATIVE_PLUGIN_OPERATION_BYTES);
+    let mut writer = BoundedNativeJsonWriter {
+        output: &mut output[..capacity],
+        written: 0,
+    };
+    serde_json::to_writer(&mut writer, value).context("encode native plugin JSON output")?;
+    Ok(writer.written)
+}
+
+struct BoundedNativeJsonWriter<'a> {
+    output: &'a mut [u8],
+    written: usize,
+}
+
+impl std::io::Write for BoundedNativeJsonWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.output.len().saturating_sub(self.written);
+        if bytes.len() > remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "native plugin JSON output exceeds the ABI buffer",
+            ));
+        }
+        let end = self.written + bytes.len();
+        self.output[self.written..end].copy_from_slice(bytes);
+        self.written = end;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -247,9 +545,13 @@ pub unsafe fn validate_native_plugin_descriptor_v1(
 
 /// # Safety
 ///
-/// `value.ptr` must be readable for `value.len` bytes and remain valid throughout this call.
+/// `value.ptr` must be non-null, readable for `value.len` bytes, and remain valid throughout
+/// this call. A non-null pointer is required even when `value.len` is zero.
 unsafe fn decode_native_abi_string(value: NativeAbiString) -> Result<String> {
-    if value.len > MAX_NATIVE_ABI_STRING_BYTES || (value.ptr.is_null() && value.len != 0) {
+    // `slice::from_raw_parts` requires a non-null, properly aligned pointer even when
+    // `len == 0`. Reject null unconditionally before constructing the slice; accepting
+    // `{ ptr: null, len: 0 }` here would turn malformed plugin metadata into UB.
+    if value.len > MAX_NATIVE_ABI_STRING_BYTES || value.ptr.is_null() {
         return Err(anyhow!("native plugin returned an invalid ABI string"));
     }
     // Safety: upheld by this function's caller contract, after enforcing the allocation bound.
@@ -345,6 +647,200 @@ pub struct PluginOperation {
     pub input_example: serde_json::Value,
 }
 
+/// Validate a JSON value against the bounded plugin operation schema subset used by guest
+/// bindings. Schemas must be closed objects containing only primitive fields and arrays of
+/// primitives. This is deliberately narrower than general JSON Schema.
+pub fn validate_operation_input_schema(schema: &serde_json::Value) -> Result<()> {
+    if serde_json::to_vec(schema)?.len() > 64 * 1024 {
+        return Err(anyhow!("plugin input schema exceeds 64 KiB"));
+    }
+    let root = schema
+        .as_object()
+        .context("plugin input schema must be an object")?;
+    ensure_schema_keys(
+        root,
+        &[
+            "$id",
+            "$schema",
+            "additionalProperties",
+            "description",
+            "properties",
+            "required",
+            "title",
+            "type",
+        ],
+    )?;
+    if root.get("type").and_then(serde_json::Value::as_str) != Some("object")
+        || root
+            .get("additionalProperties")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    {
+        return Err(anyhow!("plugin input schema must be a closed object"));
+    }
+    let properties = root
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .context("plugin input schema must declare properties")?;
+    if properties.len() > 256 {
+        return Err(anyhow!("plugin input schema has too many properties"));
+    }
+    if properties
+        .keys()
+        .any(|name| name.is_empty() || name.len() > 128)
+    {
+        return Err(anyhow!("plugin input schema property name is invalid"));
+    }
+    let required = match root.get("required") {
+        None => Vec::new(),
+        Some(serde_json::Value::Array(names)) => names
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .context("plugin input schema required entries must be strings")
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => return Err(anyhow!("plugin input schema required must be an array")),
+    };
+    for name in required {
+        if !properties.contains_key(name) {
+            return Err(anyhow!(
+                "plugin input schema requires an undeclared property"
+            ));
+        }
+    }
+    for property in properties.values() {
+        validate_input_property_schema(property, 0)?;
+    }
+    Ok(())
+}
+
+/// Validate untrusted operation JSON against a previously validated schema. Bounds cap work and
+/// prevent deeply nested or oversized requests from turning validation into an unbounded walk.
+pub fn validate_operation_input(
+    schema: &serde_json::Value,
+    input: &serde_json::Value,
+) -> Result<()> {
+    validate_operation_input_schema(schema)?;
+    let mut budget = 4096usize;
+    validate_input_value(schema, input, 0, &mut budget)
+}
+
+fn ensure_schema_keys(
+    object: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+) -> Result<()> {
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(anyhow!("plugin input schema uses an unsupported keyword"));
+    }
+    Ok(())
+}
+
+fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> Result<()> {
+    if depth > 8 {
+        return Err(anyhow!("plugin input schema exceeds the nesting limit"));
+    }
+    let object = schema
+        .as_object()
+        .context("plugin input property schema must be an object")?;
+    ensure_schema_keys(object, &["description", "items", "type"])?;
+    match object.get("type").and_then(serde_json::Value::as_str) {
+        Some("string" | "boolean" | "integer" | "number") => {
+            if object.contains_key("items") {
+                return Err(anyhow!("scalar plugin input schema cannot declare items"));
+            }
+        }
+        Some("array") => {
+            let item = object
+                .get("items")
+                .context("plugin input array schema must declare items")?;
+            let item_type = item
+                .as_object()
+                .and_then(|value| value.get("type"))
+                .and_then(serde_json::Value::as_str);
+            if !matches!(item_type, Some("string" | "boolean" | "integer" | "number")) {
+                return Err(anyhow!("plugin input arrays must contain primitive values"));
+            }
+            validate_input_property_schema(item, depth + 1)?;
+        }
+        _ => return Err(anyhow!("plugin input schema declares an unsupported type")),
+    }
+    Ok(())
+}
+
+fn validate_input_value(
+    schema: &serde_json::Value,
+    input: &serde_json::Value,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<()> {
+    if depth > 16 || *budget == 0 {
+        return Err(anyhow!("plugin operation input exceeds validation limits"));
+    }
+    *budget -= 1;
+    let object = schema.as_object().context("invalid validated schema")?;
+    if object.get("type").and_then(serde_json::Value::as_str) == Some("object") {
+        let input_object = input
+            .as_object()
+            .context("plugin operation input must be an object")?;
+        let properties = object
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .context("invalid validated properties")?;
+        let required = object
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for name in required.iter().filter_map(serde_json::Value::as_str) {
+            if !input_object.contains_key(name) {
+                return Err(anyhow!(
+                    "plugin operation input is missing a required property"
+                ));
+            }
+        }
+        if input_object
+            .keys()
+            .any(|name| !properties.contains_key(name))
+        {
+            return Err(anyhow!(
+                "plugin operation input contains an unknown property"
+            ));
+        }
+        for (name, value) in input_object {
+            let property_schema = properties.get(name).context("invalid validated property")?;
+            validate_input_value(property_schema, value, depth + 1, budget)?;
+        }
+        return Ok(());
+    }
+    match object.get("type").and_then(serde_json::Value::as_str) {
+        Some("string") if input.as_str().is_some_and(|value| value.len() <= 65_536) => Ok(()),
+        Some("boolean") if input.is_boolean() => Ok(()),
+        Some("integer") if input.as_i64().is_some() || input.as_u64().is_some() => Ok(()),
+        Some("number") if input.as_f64().is_some() => Ok(()),
+        Some("array") => {
+            let values = input
+                .as_array()
+                .context("plugin operation input field must be an array")?;
+            if values.len() > 4096 {
+                return Err(anyhow!(
+                    "plugin operation input array exceeds the item limit"
+                ));
+            }
+            let item_schema = object
+                .get("items")
+                .context("invalid validated array schema")?;
+            for value in values {
+                validate_input_value(item_schema, value, depth + 1, budget)?;
+            }
+            Ok(())
+        }
+        _ => Err(anyhow!(
+            "plugin operation input field has the wrong type or exceeds limits"
+        )),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiContribution {
@@ -371,15 +867,38 @@ pub enum UiContribution {
         title: String,
         kind: String,
     },
-    /// Declares a file-opening action for the controlled HomeKhelper file surface. The operation
-    /// is invoked only after the host has issued an opaque, short-lived document handle; plugins
-    /// must never expect a raw host path from the browser.
+    /// Declares a file-opening action for the controlled HomeKhelper file surface. The host sends
+    /// a managed-root-relative path to the operation. The API checks the declared access against
+    /// the exact selected file before invocation. Plugins must still validate path confinement and
+    /// check permissions for any additional resources through `InvocationContext`; this does not
+    /// authorize sibling files or grant wider directory access.
     FileOpener {
         id: String,
         title: String,
         description: String,
         targets: Vec<FileOpenTarget>,
+        /// Defaults to read-only when loading contributions written before this field existed.
+        #[serde(default)]
+        access: FileOpenAccess,
         extensions: Vec<String>,
+        operation: String,
+    },
+    /// Declares a controlled action in the file explorer's context menu. The host supplies only
+    /// the selected managed path; the plugin remains responsible for deriving and validating any
+    /// destination path and for checking additional resource ACLs through `InvocationContext`.
+    FileAction {
+        id: String,
+        title: String,
+        description: String,
+        targets: Vec<FileOpenTarget>,
+        #[serde(default)]
+        extensions: Vec<String>,
+        #[serde(default)]
+        directories: bool,
+        /// Optional result field containing a managed file path the host should offer for
+        /// download after the operation succeeds. The host still enforces file-read ACLs.
+        #[serde(default)]
+        download_result_field: Option<String>,
         operation: String,
     },
 }
@@ -393,6 +912,17 @@ pub enum FileOpenTarget {
     Host,
 }
 
+/// Access that a file opener needs to the selected file. The API enforces these ACL actions
+/// against the selected managed file before invoking the plugin; it does not grant access to
+/// siblings or to the containing directory.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOpenAccess {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
 #[derive(Clone)]
 pub struct PluginContext {
     pub events: EventBus,
@@ -404,12 +934,52 @@ pub struct PluginContext {
 #[async_trait]
 pub trait InvocationAuthorizer: Send + Sync {
     async fn can(&self, resource: &str, action: &str) -> Result<bool>;
+
+    /// Evaluate a nested authorization check with the same immutable, server-verified request
+    /// context that was used at the API boundary. Implementations may ignore it only when their
+    /// policy backend has no contextual rules. The context is never deserialized from plugin
+    /// input or caller JSON.
+    async fn can_with_context(
+        &self,
+        resource: &str,
+        action: &str,
+        _context: &TrustedPolicyContext,
+    ) -> Result<bool> {
+        self.can(resource, action).await
+    }
+}
+
+/// Immutable attributes independently verified by the server for the current request, such as
+/// the socket peer address or an address accepted from an explicitly trusted TLS proxy.
+///
+/// This value is created by trusted API/server code and passed by reference to nested policy
+/// checks. It is intentionally not `Deserialize` and exposes no mutable map access.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustedPolicyContext {
+    values: BTreeMap<String, String>,
+}
+
+impl TrustedPolicyContext {
+    /// Build a context after the server has independently verified every attribute. Never call
+    /// this with a map decoded from request bodies, query parameters, or untrusted headers.
+    pub fn from_verified(values: BTreeMap<String, String>) -> Self {
+        Self { values }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
+
+    pub fn as_map(&self) -> &BTreeMap<String, String> {
+        &self.values
+    }
 }
 
 #[derive(Clone)]
 pub struct InvocationContext {
     pub subject: Subject,
     authorizer: Arc<dyn InvocationAuthorizer>,
+    trusted_policy_context: TrustedPolicyContext,
 }
 
 impl InvocationContext {
@@ -417,11 +987,28 @@ impl InvocationContext {
         Self {
             subject,
             authorizer,
+            trusted_policy_context: TrustedPolicyContext::default(),
+        }
+    }
+
+    /// Construct an invocation policy view with server-verified request context. Plugins can
+    /// inspect the context but cannot mutate it or provide context for another request.
+    pub fn with_trusted_context(
+        subject: Subject,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+        trusted_policy_context: TrustedPolicyContext,
+    ) -> Self {
+        Self {
+            subject,
+            authorizer,
+            trusted_policy_context,
         }
     }
 
     pub async fn can(&self, resource: &str, action: &str) -> Result<bool> {
-        self.authorizer.can(resource, action).await
+        self.authorizer
+            .can_with_context(resource, action, &self.trusted_policy_context)
+            .await
     }
 }
 
@@ -445,6 +1032,11 @@ pub trait Plugin: Send + Sync {
     }
     fn operations(&self) -> Vec<PluginOperation> {
         Vec::new()
+    }
+    /// Optional schema for an operation's untrusted JSON input. The host validates declared
+    /// schemas before resource resolution or invocation. `None` preserves the legacy contract.
+    fn operation_input_schema(&self, _operation: &str) -> Option<serde_json::Value> {
+        None
     }
     /// Resolve the concrete resource an operation is about to access. The API uses this before
     /// invocation so policy is evaluated against an app, share, or managed file rather than only
@@ -482,6 +1074,30 @@ pub trait Plugin: Send + Sync {
 mod tests {
     use super::*;
 
+    struct RustSdkEcho;
+
+    impl RustNativePluginV1 for RustSdkEcho {
+        const ID: &'static str = "example.rust-echo";
+        const NAME: &'static str = "Rust SDK Echo";
+        const VERSION: &'static str = "1.0.0";
+
+        fn invoke(operation: &str, payload: &[u8], output: &mut [u8]) -> NativePluginOutputV1 {
+            if operation != "echo" || payload.len() > output.len() {
+                return NativePluginOutputV1 {
+                    status: 1,
+                    payload_len: 0,
+                };
+            }
+            output[..payload.len()].copy_from_slice(payload);
+            NativePluginOutputV1 {
+                status: 0,
+                payload_len: payload.len(),
+            }
+        }
+    }
+
+    crate::export_native_plugin_v1!(RustSdkEcho);
+
     unsafe extern "C" fn lifecycle_success() -> i32 {
         0
     }
@@ -517,12 +1133,152 @@ mod tests {
     }
 
     #[test]
+    fn native_abi_helpers_keep_borrowed_views_and_initialize_exact_sizes() {
+        assert_eq!(NATIVE_PLUGIN_CALLBACK_OK_V1, 0);
+        assert_ne!(
+            NATIVE_PLUGIN_CALLBACK_ERROR_V1,
+            NATIVE_PLUGIN_CALLBACK_OK_V1
+        );
+        assert_ne!(
+            NATIVE_PLUGIN_CALLBACK_PANIC_V1,
+            NATIVE_PLUGIN_CALLBACK_OK_V1
+        );
+
+        let operation = String::from("status");
+        let payload = [1_u8, 2, 3];
+        let request = NativePluginRequestV1::new(&operation, &payload);
+        assert_eq!(
+            request.struct_size as usize,
+            std::mem::size_of_val(&request)
+        );
+        assert_eq!(request.operation.ptr, operation.as_ptr());
+        assert_eq!(request.operation.len, operation.len());
+        assert_eq!(request.payload.ptr, payload.as_ptr());
+        assert_eq!(request.payload.len, payload.len());
+
+        let response = NativePluginResponseV1::new();
+        assert_eq!(
+            response.struct_size as usize,
+            std::mem::size_of_val(&response)
+        );
+        assert_eq!(response.status, 0);
+        assert_eq!(response.payload_len, 0);
+        assert_eq!(
+            NativePluginResponseV1::default().struct_size,
+            response.struct_size
+        );
+    }
+
+    #[test]
     fn native_descriptor_uses_a_validated_c_abi() {
         let descriptor = descriptor();
         // SAFETY: the descriptor and its static strings remain valid for this call.
         let parsed = unsafe { validate_native_plugin_descriptor_v1(&descriptor) }.unwrap();
         assert_eq!(parsed.id, "storage.zfs");
         assert_eq!(parsed.version, "1.0.0");
+    }
+
+    #[test]
+    fn rust_sdk_macro_exports_v1_descriptor_and_bounded_operation_wrapper() {
+        // SAFETY: the SDK macro returns static descriptors owned by this test library.
+        let descriptor =
+            unsafe { validate_native_plugin_descriptor_v1(homekhelper_plugin_descriptor_v1()) }
+                .unwrap();
+        assert_eq!(descriptor.id, "example.rust-echo");
+        assert_eq!(descriptor.name, "Rust SDK Echo");
+        assert_eq!(descriptor.version, "1.0.0");
+        // SAFETY: the descriptor's lifecycle callbacks point into the loaded test library and
+        // have the exact no-argument v1 ABI validated above.
+        assert_eq!(unsafe { descriptor.lifecycle.init.unwrap()() }, 0);
+        // SAFETY: same validated callback table and lifetime as the init callback above.
+        assert_eq!(unsafe { descriptor.lifecycle.start.unwrap()() }, 0);
+        // SAFETY: same validated callback table and lifetime as the init callback above.
+        assert_eq!(unsafe { descriptor.lifecycle.stop.unwrap()() }, 0);
+
+        // SAFETY: the operations table is static and exported by the SDK macro.
+        let operations =
+            unsafe { validate_native_plugin_operations_v1(homekhelper_plugin_operations_v1()) }
+                .unwrap();
+        let operation = b"echo";
+        let payload = b"safe-rust-wrapper";
+        let request = NativePluginRequestV1 {
+            struct_size: std::mem::size_of::<NativePluginRequestV1>() as u32,
+            operation: NativeAbiString {
+                ptr: operation.as_ptr(),
+                len: operation.len(),
+            },
+            payload: NativeAbiBytes {
+                ptr: payload.as_ptr(),
+                len: payload.len(),
+            },
+        };
+        let mut response = NativePluginResponseV1 {
+            struct_size: std::mem::size_of::<NativePluginResponseV1>() as u32,
+            status: -1,
+            payload_len: 0,
+        };
+        let mut output = [0; 32];
+        // SAFETY: all pointers reference correctly sized, live buffers for this call.
+        let status = unsafe {
+            (operations.invoke)(&request, &mut response, output.as_mut_ptr(), output.len())
+        };
+        assert_eq!(status, 0);
+        assert_eq!(response.status, 0);
+        assert_eq!(&output[..response.payload_len], payload);
+
+        let mut invalid_request = request;
+        invalid_request.operation = NativeAbiString {
+            ptr: std::ptr::null(),
+            len: operation.len(),
+        };
+        // SAFETY: the request/response objects are valid; the null text is intentionally invalid.
+        let status = unsafe {
+            (operations.invoke)(
+                &invalid_request,
+                &mut response,
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        assert_ne!(status, 0);
+
+        let mut invalid_request = request;
+        invalid_request.struct_size -= 1;
+        // SAFETY: request/response objects remain valid; only the declared ABI size is invalid.
+        let status = unsafe {
+            (operations.invoke)(
+                &invalid_request,
+                &mut response,
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        assert_ne!(status, 0);
+
+        let mut invalid_request = request;
+        invalid_request.payload.len = MAX_NATIVE_PLUGIN_OPERATION_BYTES + 1;
+        // SAFETY: the wrapper rejects the excessive length before dereferencing the payload.
+        let status = unsafe {
+            (operations.invoke)(
+                &invalid_request,
+                &mut response,
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        assert_ne!(status, 0);
+
+        // SAFETY: all call pointers are live; the output capacity exceeds the ABI cap and is
+        // rejected before the output pointer is dereferenced.
+        let status = unsafe {
+            (operations.invoke)(
+                &request,
+                &mut response,
+                output.as_mut_ptr(),
+                MAX_NATIVE_PLUGIN_OPERATION_BYTES + 1,
+            )
+        };
+        assert_ne!(status, 0);
     }
 
     #[test]
@@ -542,6 +1298,16 @@ mod tests {
     fn native_descriptor_rejects_null_and_oversized_strings() {
         // SAFETY: the function explicitly supports a null pointer to test rejection.
         assert!(unsafe { validate_native_plugin_descriptor_v1(std::ptr::null()) }.is_err());
+
+        let mut null_empty = descriptor();
+        null_empty.name = NativeAbiString {
+            ptr: std::ptr::null(),
+            len: 0,
+        };
+        // SAFETY: all non-null fields point to valid static/local memory; the malformed
+        // null/empty ABI string must be rejected before constructing a Rust slice.
+        assert!(unsafe { validate_native_plugin_descriptor_v1(&null_empty) }.is_err());
+
         let mut oversized = descriptor();
         oversized.name = NativeAbiString {
             ptr: b"x".as_ptr(),
@@ -606,6 +1372,48 @@ mod tests {
     }
 
     #[test]
+    fn native_json_helpers_round_trip_typed_payloads_within_abi_bounds() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Request {
+            enabled: bool,
+            retries: u32,
+        }
+
+        let request: Request = decode_native_json_input(br#"{"enabled":true,"retries":3}"#)
+            .expect("decode bounded typed request");
+        assert_eq!(
+            request,
+            Request {
+                enabled: true,
+                retries: 3,
+            }
+        );
+
+        let mut output = [0_u8; 64];
+        let length = encode_native_json_output(&request, &mut output).unwrap();
+        assert_eq!(&output[..length], br#"{"enabled":true,"retries":3}"#);
+    }
+
+    #[test]
+    fn native_json_helpers_reject_invalid_or_oversized_input_and_output() {
+        #[derive(Deserialize)]
+        struct Request {
+            _value: String,
+        }
+
+        assert!(decode_native_json_input::<Request>(b"not json").is_err());
+        let oversized_input = vec![b' '; MAX_NATIVE_PLUGIN_OPERATION_BYTES + 1];
+        assert!(decode_native_json_input::<serde_json::Value>(&oversized_input).is_err());
+
+        let mut too_small = [0_u8; 4];
+        assert!(encode_native_json_output(&"response", &mut too_small).is_err());
+
+        let large_response = "x".repeat(MAX_NATIVE_PLUGIN_OPERATION_BYTES);
+        let mut maximum_output = vec![0_u8; MAX_NATIVE_PLUGIN_OPERATION_BYTES + 1];
+        assert!(encode_native_json_output(&large_response, &mut maximum_output).is_err());
+    }
+
+    #[test]
     fn metadata_exposes_package_and_host_api_versions_separately() {
         let metadata = PluginMetadata {
             id: "example.plugin".into(),
@@ -634,5 +1442,78 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    #[test]
+    fn declared_operation_schema_accepts_valid_json_and_rejects_adversarial_inputs() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "enabled"],
+            "properties": {
+                "name": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "attempts": {"type": "integer"},
+                "labels": {"type": "array", "items": {"type": "string"}}
+            }
+        });
+        validate_operation_input_schema(&schema).unwrap();
+        validate_operation_input(
+            &schema,
+            &serde_json::json!({"name":"guest","enabled":true,"attempts":3,"labels":["one"]}),
+        )
+        .unwrap();
+        for input in [
+            serde_json::json!({"name":"guest"}),
+            serde_json::json!({"name":"guest","enabled":"true"}),
+            serde_json::json!({"name":"guest","enabled":true,"extra":1}),
+            serde_json::json!({"name":"guest","enabled":true,"labels":"not-an-array"}),
+        ] {
+            assert!(
+                validate_operation_input(&schema, &input).is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_operation_schema_rejects_open_or_unbounded_schema_constructs() {
+        for schema in [
+            serde_json::json!({"type":"object","properties":{},"additionalProperties":true}),
+            serde_json::json!({"type":"object","properties":{"nested":{"type":"object"}},"additionalProperties":false}),
+            serde_json::json!({"type":"object","properties":{"text":{"type":"string","pattern":".*"}},"additionalProperties":false}),
+            serde_json::json!({"type":"object","properties":{},"additionalProperties":false,"$ref":"#/definitions/anything"}),
+        ] {
+            assert!(
+                validate_operation_input_schema(&schema).is_err(),
+                "{schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_operation_schema_bounds_strings_arrays_and_schema_size() {
+        let schema = serde_json::json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{
+                "text":{"type":"string"},
+                "items":{"type":"array","items":{"type":"integer"}}
+            }
+        });
+        assert!(
+            validate_operation_input(&schema, &serde_json::json!({"text":"x".repeat(65_537)}))
+                .is_err()
+        );
+        assert!(
+            validate_operation_input(&schema, &serde_json::json!({"items":vec![1; 4097]})).is_err()
+        );
+
+        let oversized_schema = serde_json::json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{"x":{"type":"string","description":"x".repeat(65_537)}}
+        });
+        assert!(validate_operation_input_schema(&oversized_schema).is_err());
     }
 }

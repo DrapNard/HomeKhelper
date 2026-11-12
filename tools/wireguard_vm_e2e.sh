@@ -19,7 +19,7 @@ readonly override_file="$override_directory/wireguard-e2e.conf"
 jar=''
 cleanup() {
   /usr/sbin/ip link delete dev wg-e2e 2>/dev/null || true
-  sed -i '/^wg-e2e$/d' /var/lib/homekhelper/privileged-wireguard-interfaces 2>/dev/null || true
+  sed -i '/^wg-e2e$/d' /var/lib/homekhelper-privileged/wireguard-interfaces 2>/dev/null || true
   rm -f -- /var/lib/homekhelper/secrets/vpn.wireguard/vpn.wireguard.wg-e2e.private-key.secret
   rmdir /var/lib/homekhelper/secrets/vpn.wireguard 2>/dev/null || true
   if [ -n "$jar" ]; then

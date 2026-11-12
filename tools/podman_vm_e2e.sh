@@ -29,8 +29,9 @@ readonly secondary_network_name='homekhelper-podman-network-e2e-secondary'
 readonly removable_network_name='homekhelper-podman-network-e2e-removable'
 readonly stack_network_name='homekhelper-podman-stack-network-e2e'
 readonly image='docker.io/library/busybox:1.36.1'
-readonly managed_volume_root='/var/lib/homekhelper/privileged-containers'
+readonly managed_volume_root='/var/lib/homekhelper-privileged/containers'
 readonly btrfs_image='/var/lib/homekhelper/podman-e2e-btrfs.img'
+managed_volume_mount_owned=false
 readonly cookie_jar=$(mktemp)
 readonly password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
 
@@ -48,10 +49,13 @@ cleanup() {
   btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
   btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || true
   rm -f -- "$override_file" "$cookie_jar"
-  if findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
+  if [ "$managed_volume_mount_owned" = true ] \
+      && findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
     umount "$managed_volume_root" || true
   fi
-  rm -f -- "$btrfs_image"
+  if [ "$managed_volume_mount_owned" = true ]; then
+    rm -f -- "$btrfs_image"
+  fi
   rmdir "$override_directory" 2>/dev/null || true
   systemctl daemon-reload
   systemctl restart homekhelperd.service || true
@@ -63,12 +67,19 @@ apt-get update --quiet
 apt-get install --yes --quiet podman btrfs-progs
 podman info >/dev/null
 install --directory --mode 0700 "$managed_volume_root"
-truncate --size=768M "$btrfs_image"
-mkfs.btrfs --force "$btrfs_image" >/dev/null
-mount -o loop "$btrfs_image" "$managed_volume_root"
+if findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
+  test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
+else
+  test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
+  managed_volume_mount_owned=true
+  truncate --size=768M "$btrfs_image"
+  mkfs.btrfs --force "$btrfs_image" >/dev/null
+  mount -o loop "$btrfs_image" "$managed_volume_root"
+fi
 chown root:root "$managed_volume_root"
 chmod 0700 "$managed_volume_root"
 podman image inspect "$image" >/dev/null 2>&1 || podman pull --quiet "$image"
+
 image_digest=$(podman image inspect --format '{{index .RepoDigests 0}}' "$image")
 test -n "$image_digest"
 podman rm --force "$container_name" >/dev/null 2>&1 || true
@@ -111,6 +122,12 @@ invoke() {
     --header 'content-type: application/json' --data "$2" \
     "http://127.0.0.1:9080/api/v1/plugins/containers.podman/operations/$1"
 }
+# A crafted volume name must be rejected before it can escape the managed Btrfs root.
+if invoke create "{\"id\":\"$rollback_volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"../../homekhelper-confinement-escape\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null 2>&1; then
+  printf '%s\n' 'Podman accepted a managed volume path traversal' >&2
+  exit 1
+fi
+test ! -e /var/lib/homekhelper-privileged/homekhelper-confinement-escape
 
 plugins=$(curl --fail --silent --cookie "$cookie_jar" http://127.0.0.1:9080/api/v1/plugins)
 printf '%s' "$plugins" | grep --fixed-strings --quiet 'containers.podman'
@@ -191,17 +208,29 @@ invoke_apps remove '{"id":"homekhelper-podman-port-e2e"}' >/dev/null
 invoke_apps remove_catalog '{"id":"homekhelper-podman-port-e2e"}' >/dev/null
 
 invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null
-volume_path="/var/lib/homekhelper/privileged-containers/$volume_container_name/app-data"
+volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/app-data"
 btrfs subvolume show "$volume_path" >/dev/null
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=zstd'
 podman inspect "$volume_container_name" | grep --fixed-strings --quiet "$volume_path"
+dd if=/dev/zero of="$volume_path/recompress-fixture" bs=1M count=2 status=none
+fixture_sha256=$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')
+# Even a stopped-but-existing container must be removed before its volume can be recompressed.
+if invoke recompress_managed_volume "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}],\"confirmation\":\"RECOMPRESS MANAGED VOLUME $volume_container_name/app-data zstd\"}" >/dev/null 2>&1; then
+  printf '%s\n' 'Podman managed-volume recompression unexpectedly succeeded while the container existed' >&2
+  exit 1
+fi
 
 # Runtime removal deliberately keeps data. The distinct purge operation needs the repeated
 # identifier-bound phrase and refuses to operate until the runtime no longer owns the workload.
 invoke remove "{\"id\":\"$volume_container_name\"}" >/dev/null
 test -d "$volume_path"
+invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"SET MANAGED VOLUME COMPRESSION $volume_container_name/app-data lzo\"}" >/dev/null
+btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=lzo'
+invoke recompress_managed_volume "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"RECOMPRESS MANAGED VOLUME $volume_container_name/app-data lzo\"}" >/dev/null
+btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=lzo'
+test "$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')" = "$fixture_sha256"
 invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
-! test -e "/var/lib/homekhelper/privileged-containers/$volume_container_name"
+! test -e "/var/lib/homekhelper-privileged/containers/$volume_container_name"
 
 # A runtime-side name collision occurs after the helper has provisioned the bind source.  Verify
 # the request is compensated without removing any existing managed volume.
@@ -210,7 +239,7 @@ if invoke create "{\"id\":\"$rollback_volume_container_name\",\"image\":\"$image
   printf '%s\n' 'duplicate Podman create unexpectedly succeeded' >&2
   exit 1
 fi
-! test -e "/var/lib/homekhelper/privileged-containers/$rollback_volume_container_name/app-data"
+! test -e "/var/lib/homekhelper-privileged/containers/$rollback_volume_container_name/app-data"
 
 unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
   --header "x-csrf-token: $csrf" --header 'content-type: application/json' \

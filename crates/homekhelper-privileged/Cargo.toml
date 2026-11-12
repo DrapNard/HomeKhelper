@@ -12,4 +12,5 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 ipnet = "2"

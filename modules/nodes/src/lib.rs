@@ -2,36 +2,71 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use homekhelper_core::{AclRule, PolicyEngine};
+use homekhelper_events::{Event, EventBus};
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
-    UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
 };
 use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     path::Path,
-    sync::{Arc, RwLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const CONFIG_NAMESPACE: &str = "nodes.config";
 const PEERS_NAMESPACE: &str = "nodes.peers";
 const ENDPOINTS_NAMESPACE: &str = "nodes.endpoints";
+const ENDPOINT_SEQUENCE_NAMESPACE: &str = "nodes.endpoint-sequences";
+const ENDPOINT_OBSERVATIONS_NAMESPACE: &str = "nodes.endpoint-observations";
+const ENDPOINT_AFFINITY_NAMESPACE: &str = "nodes.endpoint-affinity";
+const ENDPOINT_CONFLICTS_NAMESPACE: &str = "nodes.endpoint-conflicts";
 const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
-const POLICY_SYNC_RULES_NAMESPACE: &str = "nodes.policy-sync.rules";
+const POLICY_EXPORT_SEQUENCE_NAMESPACE: &str = "nodes.policy-export-sequences";
+const POLICY_REPLICATION_ACK_NAMESPACE: &str = "nodes.policy-replication-ack";
+const POLICY_REPLICATION_ACK_KEY: &str = "last-acked-revision";
+const POLICY_CHANGED_TOPIC: &str = "policy.changed";
+const NODES_CHANGED_TOPIC: &str = "nodes.changed";
+const APP_OPEN_HANDOFF_NONCES_NAMESPACE: &str = "nodes.app-open-handoff-nonces";
+const APP_PROXY_TICKET_NONCES_NAMESPACE: &str = "nodes.app-proxy-ticket-nonces";
 const IDENTITY_SECRET_NAMESPACE: &str = "nodes.core";
 const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
 const TRANSPORT_SECRET_NAMESPACE: &str = "nodes.transport";
 const TRANSPORT_CONFIG_NAMESPACE: &str = "nodes.transport.config";
 pub const CONFIG_KEY: &str = "current";
-pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 1;
+pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 3;
 pub const ENROLLMENT_REQUEST_VERSION: u32 = 1;
 pub const POLICY_SNAPSHOT_VERSION: u32 = 1;
+pub const APP_OPEN_HANDOFF_VERSION: u32 = 1;
+pub const APP_PROXY_TICKET_VERSION: u32 = 1;
 const MAX_ENDPOINT_LIFETIME_SECONDS: u64 = 300;
+const MAX_ENDPOINT_OBSERVATION_AGE_SECONDS: u64 = 30;
+const MAX_FAILED_ENDPOINT_RETRY_SECONDS: u64 = 10;
+const MAX_ENDPOINT_OBSERVATIONS: usize = 4_096;
+const MAX_ENDPOINT_AFFINITIES: i64 = 4_096;
+const MAX_ENDPOINT_CONFLICTS: i64 = 4_096;
+const ENDPOINT_AFFINITY_LIFETIME_SECONDS: u64 = 900;
+const DEFAULT_ENDPOINT_CAPACITY_WEIGHT: u16 = 1;
+const MAX_ENDPOINT_CAPACITY_WEIGHT: u16 = 100;
+const MAX_ENDPOINT_LATENCY_RATIO: u32 = 2;
+const MAX_ENDPOINT_LATENCY_SKEW_MILLIS: u32 = 25;
+const MAX_ENDPOINT_PROBES: usize = 64;
+const MAX_CONCURRENT_ENDPOINT_PROBES: usize = 8;
+const MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE: usize = 256;
+const MAX_ENDPOINT_ADVERTISEMENTS_PER_DISCOVERY: usize = 4_096;
+const ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ENROLLMENT_LIFETIME_SECONDS: u64 = 600;
 const MAX_POLICY_SNAPSHOT_LIFETIME_SECONDS: u64 = 300;
+const MAX_APP_OPEN_HANDOFF_LIFETIME_SECONDS: u64 = 30;
+const MAX_ACTIVE_APP_OPEN_HANDOFFS: i64 = 4_096;
+const MAX_APP_PROXY_TICKET_LIFETIME_SECONDS: u64 = 30;
+const MAX_ACTIVE_APP_PROXY_TICKETS: i64 = 4_096;
+const MAX_APP_PROXY_TARGET_BYTES: usize = 4_096;
 const MAX_POLICY_SNAPSHOT_RULES: usize = 4_096;
 /// A node message is a short signed control-plane document, never a bulk-transfer channel.
 /// Bound replies even when a peer sends a chunked response without a Content-Length header.
@@ -221,16 +256,154 @@ pub struct NodeEndpointAdvertisement {
     pub resource: String,
     pub endpoint: String,
     pub latency_millis: u32,
+    /// Operator-configured relative placement capacity. The value is signed with the route and
+    /// affects only new-session placement; it is not live utilization telemetry or an ACL grant.
+    #[serde(default = "default_endpoint_capacity_weight")]
+    pub capacity_weight: u16,
+    /// Monotonically increasing per node and resource. It prevents a delayed but otherwise
+    /// valid signed message from rolling the route back to an older endpoint.
+    #[serde(default)]
+    pub sequence: u64,
+    /// Source timestamp covered by the signature. Version 1 advertisements omit both fields.
+    #[serde(default)]
+    pub issued_at_unix_seconds: u64,
     pub expires_at_unix_seconds: u64,
     /// Hex-encoded Ed25519 signature over the canonical wire fields below.
     pub signature: String,
 }
 
-#[derive(Default)]
+fn default_endpoint_capacity_weight() -> u16 {
+    DEFAULT_ENDPOINT_CAPACITY_WEIGHT
+}
+
+/// A one-use authorization handoff for routing one authenticated user's `app.open` request to
+/// one enrolled destination. It is signed by the source node identity and is not a reusable login
+/// credential: the destination must match the authenticated local username and make its own ACL
+/// decision before consuming the nonce.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppOpenAuthorizationHandoff {
+    pub version: u32,
+    pub issuer_node_id: String,
+    pub audience_node_id: String,
+    /// Source-local account UUID, retained for audit correlation only. Destination ACLs use its
+    /// own authenticated subject and never trust roles, groups, or capabilities from this token.
+    pub subject_id: String,
+    pub subject_username: String,
+    pub resource: String,
+    /// The selected destination's app endpoint. The destination checks this against its own
+    /// current signed advertisement before returning it to the browser.
+    pub endpoint: String,
+    pub action: String,
+    pub issued_at_unix_seconds: u64,
+    pub expires_at_unix_seconds: u64,
+    /// Random 32-byte, single-use nonce encoded as lowercase hexadecimal.
+    pub nonce: String,
+    pub signature: String,
+}
+
+/// A short-lived per-request authorization ticket for the node application data plane. This is
+/// separate from the browser handoff: it binds the exact method and origin-form request target
+/// and is consumed once by the destination node.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppProxyAuthorizationTicket {
+    pub version: u32,
+    pub issuer_node_id: String,
+    pub audience_node_id: String,
+    pub subject_id: String,
+    pub subject_username: String,
+    pub resource: String,
+    pub action: String,
+    pub method: String,
+    pub path_and_query: String,
+    pub issued_at_unix_seconds: u64,
+    pub expires_at_unix_seconds: u64,
+    pub nonce: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateAppOpenHandoffRequest {
+    audience_node_id: String,
+    resource: String,
+    endpoint: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValidateAppOpenHandoffRequest {
+    handoff: AppOpenAuthorizationHandoff,
+    resource: String,
+    action: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateAppProxyTicketRequest {
+    audience_node_id: String,
+    resource: String,
+    method: String,
+    path_and_query: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValidateAppProxyTicketRequest {
+    ticket: AppProxyAuthorizationTicket,
+    resource: String,
+    method: String,
+    path_and_query: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectAuthorizedAppEndpointRequest {
+    resource: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct EndpointLatencyObservation {
+    measured_at_unix_seconds: u64,
+    latency_millis: u32,
+    reachable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct EndpointAffinity {
+    resource: String,
+    node_id: String,
+    expires_at_unix_seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct EndpointConflict {
+    resource: String,
+    sequence: u64,
+    expires_at_unix_seconds: u64,
+}
+
 pub struct NodesPlugin {
     state: RwLock<Option<StateStore>>,
+    events: RwLock<Option<EventBus>>,
     secrets: Option<Arc<dyn SecretStore>>,
     transport: Option<Arc<dyn NodeTransport>>,
+    probe_semaphore: Arc<tokio::sync::Semaphore>,
+    sync_worker_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl Default for NodesPlugin {
+    fn default() -> Self {
+        Self {
+            state: RwLock::new(None),
+            events: RwLock::new(None),
+            secrets: None,
+            transport: None,
+            probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
+            sync_worker_shutdown: Mutex::new(None),
+        }
+    }
 }
 
 impl NodesPlugin {
@@ -239,9 +412,8 @@ impl NodesPlugin {
     /// identity-bound enrollment requests or primary policy snapshots themselves.
     pub fn with_secret_store(secrets: Arc<dyn SecretStore>) -> Self {
         Self {
-            state: RwLock::new(None),
             secrets: Some(secrets),
-            transport: None,
+            ..Self::default()
         }
     }
 
@@ -252,9 +424,9 @@ impl NodesPlugin {
         transport: Arc<dyn NodeTransport>,
     ) -> Self {
         Self {
-            state: RwLock::new(None),
             secrets: Some(secrets),
             transport: Some(transport),
+            ..Self::default()
         }
     }
 
@@ -303,19 +475,27 @@ impl NodesPlugin {
         Ok(())
     }
 
+    /// A node ID is a stable identity handle, not an alias that can silently be rebound to a
+    /// different signing key. Require an explicit remove + fresh enrollment for key rotation so
+    /// delayed discovery messages from the old identity cannot be mistaken for the new peer.
+    fn ensure_peer_identity_matches(&self, node_id: &str, identity_public_key: &str) -> Result<()> {
+        if let Some(existing) = self.store()?.get(PEERS_NAMESPACE, node_id)? {
+            let existing: NodePeer = serde_json::from_str(&existing)?;
+            if !existing
+                .identity_public_key
+                .eq_ignore_ascii_case(identity_public_key)
+            {
+                bail!("node identity key conflict; remove the existing peer before re-enrollment")
+            }
+        }
+        Ok(())
+    }
+
     fn peer(&self, node_id: &str) -> Result<NodePeer> {
         validate_node_id(node_id)?;
         self.store()?
             .get(PEERS_NAMESPACE, node_id)?
             .context("node peer does not exist")
-            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))
-    }
-
-    fn transport_configuration(&self, node_id: &str) -> Result<NodeTransportConfiguration> {
-        validate_node_id(node_id)?;
-        self.store()?
-            .get(TRANSPORT_CONFIG_NAMESPACE, node_id)?
-            .context("node transport is not configured")
             .and_then(|value| serde_json::from_str(&value).map_err(Into::into))
     }
 
@@ -361,41 +541,31 @@ impl NodesPlugin {
         Ok(())
     }
 
+    fn transport_endpoint(&self, node_id: &str) -> Result<String> {
+        let configuration: NodeTransportConfiguration = self
+            .store()?
+            .get(TRANSPORT_CONFIG_NAMESPACE, node_id)?
+            .context("selected node has no configured HTTPS API endpoint")
+            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
+        self.validate_transport_configuration(&configuration)?;
+        Ok(configuration.endpoint)
+    }
+
     async fn send_to_peer(
         &self,
         node_id: &str,
         operation: &str,
         input: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        validate_transport_operation(operation)?;
-        let peer = self.peer(node_id)?;
-        if peer.revoked {
-            bail!("refusing to contact a revoked node")
-        }
-        let configuration = self.transport_configuration(node_id)?;
-        self.validate_transport_configuration(&configuration)?;
-        let endpoint = url::Url::parse(&configuration.endpoint)?;
-        let secrets = self
-            .secrets
-            .as_ref()
-            .context("nodes transport requires a configured SecretStore")?;
-        let token = secrets
-            .get(
-                TRANSPORT_SECRET_NAMESPACE,
-                &configuration.credential_secret_key,
-            )
-            .await?
-            .context("node transport credential does not exist")?;
-        let token =
-            std::str::from_utf8(&token).context("node transport credential is not UTF-8")?;
-        if token.is_empty() {
-            bail!("node transport credential is empty")
-        }
-        let transport = self
-            .transport
-            .as_ref()
-            .context("no nodes transport provider is deployed")?;
-        transport.invoke(&endpoint, token, operation, input).await
+        send_node_message(
+            self.store()?,
+            self.secrets.clone(),
+            self.transport.clone(),
+            node_id.to_owned(),
+            operation.to_owned(),
+            input,
+        )
+        .await
     }
 
     fn endpoint_advertisements(&self, node_id: &str) -> Result<Vec<NodeEndpointAdvertisement>> {
@@ -406,47 +576,725 @@ impl NodesPlugin {
             .map(|entries| entries.unwrap_or_default())
     }
 
+    fn endpoint_revision_is_quarantined(
+        &self,
+        node_id: &str,
+        resource: &str,
+        sequence: u64,
+        now: u64,
+    ) -> Result<bool> {
+        let key = endpoint_conflict_key(node_id, resource);
+        let store = self.store()?;
+        let Some(value) = store.get(ENDPOINT_CONFLICTS_NAMESPACE, &key)? else {
+            return Ok(false);
+        };
+        let marker = serde_json::from_str::<EndpointConflict>(&value);
+        let Ok(marker) = marker else {
+            store.delete(ENDPOINT_CONFLICTS_NAMESPACE, &key)?;
+            return Ok(false);
+        };
+        if marker.expires_at_unix_seconds <= now {
+            store.delete(ENDPOINT_CONFLICTS_NAMESPACE, &key)?;
+            return Ok(false);
+        }
+        Ok(marker.resource == resource && sequence <= marker.sequence)
+    }
+
+    fn valid_endpoint_advertisements(
+        &self,
+        resource: &str,
+        now: u64,
+    ) -> Result<Vec<NodeEndpointAdvertisement>> {
+        validate_resource(resource)?;
+        let mut advertisements = Vec::new();
+        for peer in self.peers()? {
+            if peer.revoked {
+                continue;
+            }
+            for advertisement in self.endpoint_advertisements(&peer.node_id)? {
+                if advertisement.resource != resource
+                    || validate_advertisement(&advertisement, &peer, now).is_err()
+                {
+                    continue;
+                }
+                advertisements.push(advertisement);
+                if advertisements.len() > MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE {
+                    bail!("node endpoint response exceeds its advertisement limit")
+                }
+            }
+        }
+        advertisements.sort_by(|left, right| {
+            left.node_id
+                .cmp(&right.node_id)
+                .then(left.endpoint.cmp(&right.endpoint))
+        });
+        Ok(advertisements)
+    }
+
+    fn endpoint_observation(
+        &self,
+        peer: &NodePeer,
+        resource: &str,
+        now: u64,
+    ) -> Result<Option<EndpointLatencyObservation>> {
+        let key = endpoint_observation_key(&peer.node_id, &peer.identity_public_key, resource);
+        let Some(value) = self.store()?.get(ENDPOINT_OBSERVATIONS_NAMESPACE, &key)? else {
+            return Ok(None);
+        };
+        let observation: EndpointLatencyObservation = serde_json::from_str(&value)?;
+        if observation.measured_at_unix_seconds > now
+            || now.saturating_sub(observation.measured_at_unix_seconds)
+                > MAX_ENDPOINT_OBSERVATION_AGE_SECONDS
+        {
+            return Ok(None);
+        }
+        Ok(Some(observation))
+    }
+
     fn upsert_endpoint_advertisement(
         &self,
         advertisement: NodeEndpointAdvertisement,
     ) -> Result<()> {
-        let mut entries = self.endpoint_advertisements(&advertisement.node_id)?;
-        entries.retain(|entry| entry.resource != advertisement.resource);
-        entries.push(advertisement.clone());
-        entries.sort_by(|left, right| left.resource.cmp(&right.resource));
-        self.store()?.put(
-            ENDPOINTS_NAMESPACE,
-            &advertisement.node_id,
-            &serde_json::to_string(&entries)?,
-        )
+        self.upsert_endpoint_advertisements(vec![advertisement])?;
+        Ok(())
     }
 
-    fn select_endpoint(
+    /// Atomically validate and persist a peer's complete discovery reply. A conflicting revision
+    /// late in the batch must not leave earlier resources imported from the same response.
+    fn upsert_endpoint_advertisements(
         &self,
-        resource: &str,
+        advertisements: Vec<NodeEndpointAdvertisement>,
+    ) -> Result<usize> {
+        if advertisements.is_empty() {
+            return Ok(0);
+        }
+
+        let mut updates = BTreeMap::<String, Vec<NodeEndpointAdvertisement>>::new();
+        let mut identities = BTreeSet::new();
+        for advertisement in advertisements {
+            validate_node_id(&advertisement.node_id)?;
+            validate_resource(&advertisement.resource)?;
+            if !identities.insert((
+                advertisement.node_id.clone(),
+                advertisement.resource.clone(),
+            )) {
+                bail!("peer returned duplicate node endpoint advertisements")
+            }
+            updates
+                .entry(advertisement.node_id.clone())
+                .or_default()
+                .push(advertisement);
+        }
+
+        let store = self.store()?;
+        let now = now_unix_seconds()?;
+        let (imported, quarantined) = store.transaction(|transaction| {
+            let mut conflicts = BTreeMap::<(String, String), EndpointConflict>::new();
+            for (node_id, incoming) in &updates {
+                let value = transaction.query_row(
+                    "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '[]')",
+                    (ENDPOINTS_NAMESPACE, node_id),
+                    |row| row.get::<_, String>(0),
+                )?;
+                let entries: Vec<NodeEndpointAdvertisement> =
+                    serde_json::from_str(&value).context("stored endpoint inventory is invalid")?;
+                for advertisement in incoming {
+                    if advertisement.version < 2 {
+                        continue;
+                    }
+                    let marker_key = endpoint_conflict_key(node_id, &advertisement.resource);
+                    let marker_exists = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+                        (ENDPOINT_CONFLICTS_NAMESPACE, &marker_key),
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if marker_exists {
+                        let marker_value = transaction.query_row(
+                            "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                            (ENDPOINT_CONFLICTS_NAMESPACE, &marker_key),
+                            |row| row.get::<_, String>(0),
+                        )?;
+                        let marker = serde_json::from_str::<EndpointConflict>(&marker_value)
+                            .context("stored endpoint conflict marker is invalid")?;
+                        if marker.expires_at_unix_seconds > now
+                            && advertisement.sequence <= marker.sequence
+                        {
+                            conflicts.insert((node_id.clone(), advertisement.resource.clone()), marker);
+                            continue;
+                        }
+                    }
+                    if let Some(existing) = entries.iter().find(|entry| {
+                        entry.resource == advertisement.resource
+                            && entry.version >= 2
+                            && entry.sequence == advertisement.sequence
+                            && *entry != advertisement
+                    }) {
+                        conflicts.insert(
+                            (node_id.clone(), advertisement.resource.clone()),
+                            EndpointConflict {
+                                resource: advertisement.resource.clone(),
+                                sequence: advertisement.sequence,
+                                expires_at_unix_seconds: existing
+                                    .expires_at_unix_seconds
+                                    .max(advertisement.expires_at_unix_seconds),
+                            },
+                        );
+                    }
+                }
+            }
+
+            if !conflicts.is_empty() {
+                let mut markers = transaction
+                    .prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+                let current = markers
+                    .query_map([ENDPOINT_CONFLICTS_NAMESPACE], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(markers);
+                for (key, value) in current {
+                    if serde_json::from_str::<EndpointConflict>(&value)
+                        .is_ok_and(|marker| marker.expires_at_unix_seconds <= now)
+                    {
+                        transaction.execute(
+                            "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                            (ENDPOINT_CONFLICTS_NAMESPACE, key),
+                        )?;
+                    }
+                }
+                let mut inventories = BTreeMap::<String, Vec<NodeEndpointAdvertisement>>::new();
+                for ((node_id, resource), marker) in &conflicts {
+                    if !inventories.contains_key(node_id) {
+                        let value = transaction.query_row(
+                            "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '[]')",
+                            (ENDPOINTS_NAMESPACE, node_id),
+                            |row| row.get::<_, String>(0),
+                        )?;
+                        inventories.insert(
+                            node_id.clone(),
+                            serde_json::from_str(&value)
+                                .context("stored endpoint inventory is invalid")?,
+                        );
+                    }
+                    let inventory = inventories.get_mut(node_id).expect("inventory inserted");
+                    inventory.retain(|entry| &entry.resource != resource);
+                    let key = endpoint_conflict_key(node_id, resource);
+                    let exists = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+                        (ENDPOINT_CONFLICTS_NAMESPACE, &key),
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    let count = transaction.query_row(
+                        "SELECT COUNT(*) FROM kv WHERE namespace=?1",
+                        [ENDPOINT_CONFLICTS_NAMESPACE],
+                        |row| row.get::<_, i64>(0),
+                    )?;
+                    if !exists && count >= MAX_ENDPOINT_CONFLICTS {
+                        bail!("endpoint conflict quarantine is at capacity")
+                    }
+                    transaction.execute(
+                        "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                        (ENDPOINT_CONFLICTS_NAMESPACE, key, serde_json::to_string(marker)?),
+                    )?;
+                }
+                for (node_id, inventory) in inventories {
+                    transaction.execute(
+                        "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                        (ENDPOINTS_NAMESPACE, node_id, serde_json::to_string(&inventory)?),
+                    )?;
+                }
+                return Ok((0, conflicts.len()));
+            }
+
+            let mut imported = 0usize;
+            for (node_id, advertisements) in &updates {
+                let value = transaction.query_row(
+                    "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '[]')",
+                    (ENDPOINTS_NAMESPACE, node_id),
+                    |row| row.get::<_, String>(0),
+                )?;
+                let mut entries: Vec<NodeEndpointAdvertisement> =
+                    serde_json::from_str(&value).context("stored endpoint inventory is invalid")?;
+
+                for advertisement in advertisements {
+                    if advertisement.version >= 2 {
+                        transaction.execute(
+                            "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                            (
+                                ENDPOINT_CONFLICTS_NAMESPACE,
+                                endpoint_conflict_key(node_id, &advertisement.resource),
+                            ),
+                        )?;
+                    }
+                    if merge_endpoint_advertisement(&mut entries, advertisement.clone())? {
+                        imported += 1;
+                    }
+                }
+
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (
+                        ENDPOINTS_NAMESPACE,
+                        node_id,
+                        serde_json::to_string(&entries)?,
+                    ),
+                )?;
+            }
+            Ok((imported, 0))
+        })?;
+        if quarantined > 0 {
+            bail!("{quarantined} endpoint revision conflict(s) quarantined")
+        }
+        Ok(imported)
+    }
+
+    fn persist_local_endpoint_advertisement(
+        &self,
+        advertisement: NodeEndpointAdvertisement,
+        identity_key: &VerifyingKey,
         now: u64,
-    ) -> Result<Option<NodeEndpointAdvertisement>> {
+    ) -> Result<()> {
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before publishing an endpoint")?;
+        if advertisement.node_id != configuration.local_node_id {
+            bail!("local endpoint advertisement has a different node identity")
+        }
+        let local_peer = NodePeer {
+            node_id: configuration.local_node_id,
+            identity_public_key: hex_encode(&identity_key.to_bytes()),
+            revoked: false,
+        };
+        validate_advertisement(&advertisement, &local_peer, now)?;
+        self.upsert_endpoint_advertisements(vec![advertisement])?;
+        Ok(())
+    }
+
+    fn endpoint_candidates(&self, resource: &str, now: u64) -> Result<Vec<serde_json::Value>> {
         validate_resource(resource)?;
         let mut candidates = Vec::new();
         for peer in self.peers()? {
             if peer.revoked {
                 continue;
             }
-            candidates.extend(
-                self.endpoint_advertisements(&peer.node_id)?
-                    .into_iter()
-                    .filter(|advertisement| {
-                        advertisement.resource == resource
-                            && advertisement.expires_at_unix_seconds > now
-                    }),
-            );
+            // Re-verify the persisted hint at selection time. In particular, a peer that was
+            // removed and re-enrolled under a new identity must not inherit cached routes signed
+            // by its previous key.
+            for advertisement in self.endpoint_advertisements(&peer.node_id)? {
+                if advertisement.resource == resource
+                    && validate_advertisement(&advertisement, &peer, now).is_ok()
+                {
+                    if self.endpoint_revision_is_quarantined(
+                        &peer.node_id,
+                        &advertisement.resource,
+                        advertisement.sequence,
+                        now,
+                    )? {
+                        continue;
+                    }
+                    let observation =
+                        self.endpoint_observation(&peer, resource, now)?
+                            .filter(|observation| {
+                                observation.reachable
+                                    || now.saturating_sub(observation.measured_at_unix_seconds)
+                                        <= MAX_FAILED_ENDPOINT_RETRY_SECONDS
+                            });
+                    if observation
+                        .as_ref()
+                        .is_some_and(|observation| !observation.reachable)
+                    {
+                        continue;
+                    }
+                    let (measured, latency_millis, latency_source) = observation.map_or_else(
+                        || (false, advertisement.latency_millis, "advertised"),
+                        |observation| (true, observation.latency_millis, "measured"),
+                    );
+                    let mut value = serde_json::to_value(advertisement)?;
+                    value["selection_latency_millis"] = serde_json::json!(latency_millis);
+                    value["latency_source"] = serde_json::json!(latency_source);
+                    candidates.push((measured, latency_millis, value));
+                }
+            }
         }
         candidates.sort_by(|left, right| {
-            left.latency_millis
-                .cmp(&right.latency_millis)
-                .then(left.node_id.cmp(&right.node_id))
+            right
+                .0
+                .cmp(&left.0)
+                .then(left.1.cmp(&right.1))
+                .then(left.2["node_id"].as_str().cmp(&right.2["node_id"].as_str()))
         });
-        Ok(candidates.into_iter().next())
+        Ok(candidates.into_iter().map(|(_, _, value)| value).collect())
+    }
+
+    fn select_endpoint(&self, resource: &str, now: u64) -> Result<Option<serde_json::Value>> {
+        Ok(self.endpoint_candidates(resource, now)?.into_iter().next())
+    }
+
+    async fn refresh_endpoint_routes_if_needed(&self, resource: &str) -> Result<()> {
+        validate_resource(resource)?;
+        if self.transport.is_none() {
+            return Ok(());
+        }
+        let candidates = self.endpoint_candidates(resource, now_unix_seconds()?)?;
+        let needs_refresh = candidates.is_empty()
+            || candidates
+                .iter()
+                .any(|candidate| candidate["latency_source"] != "measured");
+        if needs_refresh {
+            self.discover_endpoint_advertisements(resource).await?;
+            self.measure_endpoint_latencies(resource).await?;
+        }
+        Ok(())
+    }
+
+    /// Preserve one app route per authenticated subject and resource for fifteen minutes. The
+    /// route remains sticky while its signed advertisement and reachability observation remain
+    /// valid. Expiry, withdrawal, revocation, identity conflict or a failed probe causes immediate
+    /// reselection from the current eligible endpoints.
+    fn select_sticky_endpoint(
+        &self,
+        resource: &str,
+        subject_id: uuid::Uuid,
+        now: u64,
+    ) -> Result<Option<serde_json::Value>> {
+        validate_app_resource(resource)?;
+        let valid_candidates = self.endpoint_candidates(resource, now)?;
+        let candidates = latency_eligible_endpoint_candidates(valid_candidates.clone());
+        let Some(fallback) = candidates.first().cloned() else {
+            let key = endpoint_affinity_key(subject_id, resource);
+            self.store()?.delete(ENDPOINT_AFFINITY_NAMESPACE, &key)?;
+            return Ok(None);
+        };
+        let key = endpoint_affinity_key(subject_id, resource);
+        // Existing sessions remain on any still-valid and reachable route even when a new
+        // session would fall outside the latency envelope. Only new assignments use the
+        // narrower pool; this avoids moving active users just because a measurement shifted.
+        let sticky_candidate_nodes: BTreeMap<&str, &serde_json::Value> = valid_candidates
+            .iter()
+            .filter_map(|candidate| candidate["node_id"].as_str().map(|id| (id, candidate)))
+            .collect();
+        let balanced_node_ids: BTreeSet<&str> = candidates
+            .iter()
+            .filter_map(|candidate| candidate["node_id"].as_str())
+            .collect();
+        self.store()?.transaction(|transaction| {
+            let exists = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+                (ENDPOINT_AFFINITY_NAMESPACE, &key),
+                |row| row.get::<_, bool>(0),
+            )?;
+            if exists {
+                let value = transaction.query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (ENDPOINT_AFFINITY_NAMESPACE, &key),
+                    |row| row.get::<_, String>(0),
+                )?;
+                if let Ok(existing) = serde_json::from_str::<EndpointAffinity>(&value)
+                    && existing.resource == resource
+                    && existing.expires_at_unix_seconds > now
+                    && let Some(candidate) =
+                        sticky_candidate_nodes.get(existing.node_id.as_str())
+                {
+                    return Ok(Some((*candidate).clone()));
+                }
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (ENDPOINT_AFFINITY_NAMESPACE, &key),
+                )?;
+            }
+
+            // Affinity is a convenience cache. Keep it bounded and evict expired or malformed
+            // entries before adding a new subject/resource pair.
+            let mut statement = transaction
+                .prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+            let entries = statement
+                .query_map([ENDPOINT_AFFINITY_NAMESPACE], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(statement);
+            let mut active_affinities = BTreeMap::<String, i64>::new();
+            for (stored_key, stored_value) in entries {
+                let affinity = serde_json::from_str::<EndpointAffinity>(&stored_value);
+                let expired = affinity
+                    .as_ref()
+                    .map(|value| value.expires_at_unix_seconds <= now)
+                    .unwrap_or(true);
+                if expired {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (ENDPOINT_AFFINITY_NAMESPACE, stored_key),
+                    )?;
+                } else if let Ok(affinity) = affinity
+                    && affinity.resource == resource
+                    && balanced_node_ids.contains(affinity.node_id.as_str())
+                {
+                    *active_affinities.entry(affinity.node_id).or_default() += 1;
+                }
+            }
+            let count = transaction.query_row(
+                "SELECT COUNT(*) FROM kv WHERE namespace=?1",
+                [ENDPOINT_AFFINITY_NAMESPACE],
+                |row| row.get::<_, i64>(0),
+            )?;
+            // Choose the lowest assigned-affinity load relative to the node's signed,
+            // operator-configured capacity weight. Ties prefer lower latency, then a stable
+            // subject/node hash; existing sessions remain sticky regardless of later weights.
+            let selected = candidates
+                .iter()
+                .min_by(|left, right| {
+                    let left_id = left["node_id"].as_str().unwrap_or_default();
+                    let right_id = right["node_id"].as_str().unwrap_or_default();
+                    let left_load = active_affinities
+                        .get(left_id)
+                        .copied()
+                        .unwrap_or_default() as u64;
+                    let right_load = active_affinities
+                        .get(right_id)
+                        .copied()
+                        .unwrap_or_default() as u64;
+                    let left_weight = left["capacity_weight"].as_u64().unwrap_or(1).max(1);
+                    let right_weight = right["capacity_weight"].as_u64().unwrap_or(1).max(1);
+                    (left_load * right_weight)
+                        .cmp(&(right_load * left_weight))
+                        .then(
+                            left["selection_latency_millis"]
+                                .as_u64()
+                                .cmp(&right["selection_latency_millis"].as_u64()),
+                        )
+                        .then_with(|| {
+                            endpoint_affinity_tie_break(subject_id, resource, right_id).cmp(
+                                &endpoint_affinity_tie_break(subject_id, resource, left_id),
+                            )
+                        })
+                })
+                .cloned()
+                .unwrap_or(fallback);
+            let selected_node_id = selected["node_id"]
+                .as_str()
+                .context("selected endpoint has no node identity")?
+                .to_owned();
+            let affinity = EndpointAffinity {
+                resource: resource.to_owned(),
+                node_id: selected_node_id,
+                expires_at_unix_seconds: now.saturating_add(ENDPOINT_AFFINITY_LIFETIME_SECONDS),
+            };
+            if count < MAX_ENDPOINT_AFFINITIES {
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (ENDPOINT_AFFINITY_NAMESPACE, key, serde_json::to_string(&affinity)?),
+                )?;
+            }
+            Ok(Some(selected))
+        })
+    }
+
+    async fn measure_endpoint_latencies(&self, resource: &str) -> Result<serde_json::Value> {
+        validate_resource(resource)?;
+        let now = now_unix_seconds()?;
+        let mut eligible = Vec::new();
+        for peer in self.peers()? {
+            if peer.revoked {
+                continue;
+            }
+            let advertisements = self.endpoint_advertisements(&peer.node_id)?;
+            if advertisements.iter().any(|advertisement| {
+                advertisement.resource == resource
+                    && validate_advertisement(advertisement, &peer, now).is_ok()
+            }) {
+                eligible.push(peer.node_id);
+            }
+        }
+        if eligible.len() > MAX_ENDPOINT_PROBES {
+            bail!("endpoint discovery exceeds the configured peer limit")
+        }
+
+        let store = self.store()?;
+        let secrets = self.secrets.clone();
+        let transport = self.transport.clone();
+        let probe_semaphore = self.probe_semaphore.clone();
+        let mut remaining = eligible.into_iter();
+        let mut workers = tokio::task::JoinSet::new();
+        for _ in 0..MAX_CONCURRENT_ENDPOINT_PROBES {
+            spawn_endpoint_probe(
+                &mut workers,
+                &mut remaining,
+                store.clone(),
+                secrets.clone(),
+                transport.clone(),
+                probe_semaphore.clone(),
+            );
+        }
+
+        let mut observations = Vec::new();
+        while let Some(result) = workers.join_next().await {
+            let (node_id, result) = result.context("endpoint probe worker terminated")?;
+            let peer = self.peer(&node_id)?;
+            let observation_key =
+                endpoint_observation_key(&peer.node_id, &peer.identity_public_key, resource);
+            match result {
+                Ok(latency_millis) => {
+                    let observation = EndpointLatencyObservation {
+                        measured_at_unix_seconds: now,
+                        latency_millis,
+                        reachable: true,
+                    };
+                    persist_endpoint_observation(&store, &observation_key, &observation, now)?;
+                    observations.push(serde_json::json!({
+                        "node_id": node_id,
+                        "reachable": true,
+                        "latency_millis": latency_millis,
+                    }));
+                }
+                Err(_) => {
+                    let observation = EndpointLatencyObservation {
+                        measured_at_unix_seconds: now,
+                        latency_millis: 0,
+                        reachable: false,
+                    };
+                    persist_endpoint_observation(&store, &observation_key, &observation, now)?;
+                    observations.push(serde_json::json!({
+                        "node_id": node_id,
+                        "reachable": false,
+                    }));
+                }
+            }
+            spawn_endpoint_probe(
+                &mut workers,
+                &mut remaining,
+                store.clone(),
+                secrets.clone(),
+                transport.clone(),
+                probe_semaphore.clone(),
+            );
+        }
+        observations
+            .sort_by(|left, right| left["node_id"].as_str().cmp(&right["node_id"].as_str()));
+        Ok(serde_json::json!({
+            "resource": resource,
+            "observations": observations,
+            "fresh_for_seconds": MAX_ENDPOINT_OBSERVATION_AGE_SECONDS,
+        }))
+    }
+
+    async fn discover_endpoint_advertisements(&self, resource: &str) -> Result<serde_json::Value> {
+        validate_resource(resource)?;
+        let local_node_id = self
+            .configuration()?
+            .context("nodes.core must be configured before endpoint discovery")?
+            .local_node_id;
+        let store = self.store()?;
+        let mut configured_peers = Vec::new();
+        for peer in self.peers()? {
+            if peer.revoked || peer.node_id == local_node_id {
+                continue;
+            }
+            if store
+                .get(TRANSPORT_CONFIG_NAMESPACE, &peer.node_id)?
+                .is_some()
+            {
+                configured_peers.push(peer.node_id);
+            }
+        }
+        if configured_peers.len() > MAX_ENDPOINT_PROBES {
+            bail!("endpoint discovery exceeds the configured peer limit")
+        }
+
+        let mut remaining = configured_peers.into_iter();
+        let mut workers = tokio::task::JoinSet::new();
+        let concurrency = MAX_CONCURRENT_ENDPOINT_PROBES.min(MAX_ENDPOINT_PROBES);
+        for _ in 0..concurrency {
+            spawn_endpoint_discovery(
+                &mut workers,
+                &mut remaining,
+                store.clone(),
+                self.secrets.clone(),
+                self.transport.clone(),
+                resource.to_owned(),
+            );
+        }
+
+        let mut discovered = 0usize;
+        let mut results = Vec::new();
+        while let Some(result) = workers.join_next().await {
+            let (peer_id, response) = result.context("endpoint discovery worker terminated")?;
+            let outcome = match response {
+                Ok(advertisements) => {
+                    if discovered.saturating_add(advertisements.len())
+                        > MAX_ENDPOINT_ADVERTISEMENTS_PER_DISCOVERY
+                    {
+                        json!({
+                            "node_id": peer_id,
+                            "success": false,
+                            "reason": "discovery advertisement limit exceeded",
+                        })
+                    } else {
+                        let validated = advertisements
+                            .into_iter()
+                            .map(|advertisement| {
+                                if advertisement.resource != resource {
+                                    bail!("peer returned an advertisement for another resource")
+                                }
+                                let peer = self.peer(&advertisement.node_id)?;
+                                validate_advertisement(&advertisement, &peer, now_unix_seconds()?)?;
+                                Ok(advertisement)
+                            })
+                            .collect::<Result<Vec<_>>>();
+                        match validated {
+                            Ok(advertisements) => {
+                                match self.upsert_endpoint_advertisements(advertisements.clone()) {
+                                    Ok(imported) => {
+                                        discovered += imported;
+                                        json!({
+                                            "node_id": peer_id,
+                                            "success": true,
+                                            "advertisements": advertisements.len(),
+                                            "imported": imported,
+                                        })
+                                    }
+                                    Err(_) => json!({
+                                        "node_id": peer_id,
+                                        "success": false,
+                                        "reason": "peer returned a stale or conflicting endpoint revision",
+                                    }),
+                                }
+                            }
+                            Err(_) => json!({
+                                "node_id": peer_id,
+                                "success": false,
+                                "reason": "peer returned an invalid or untrusted endpoint advertisement",
+                            }),
+                        }
+                    }
+                }
+                Err(_) => json!({
+                    "node_id": peer_id,
+                    "success": false,
+                    "reason": "peer endpoint discovery failed",
+                }),
+            };
+            results.push(outcome);
+            spawn_endpoint_discovery(
+                &mut workers,
+                &mut remaining,
+                store.clone(),
+                self.secrets.clone(),
+                self.transport.clone(),
+                resource.to_owned(),
+            );
+        }
+        results.sort_by(|left, right| left["node_id"].as_str().cmp(&right["node_id"].as_str()));
+        let complete = !results.is_empty()
+            && results
+                .iter()
+                .all(|result| result["success"].as_bool() == Some(true));
+        Ok(json!({
+            "resource": resource,
+            "peers_queried": results.len(),
+            "advertisements_imported": discovered,
+            "complete": complete,
+            "results": results,
+        }))
     }
 
     /// Remove one stale hint after the consumer observes a connection failure. This is a
@@ -490,6 +1338,223 @@ impl NodesPlugin {
         Ok(())
     }
 
+    fn next_endpoint_sequence(&self, node_id: &str, resource: &str) -> Result<u64> {
+        let state = self.store()?;
+        let key = format!("{node_id}/{resource}");
+        state.transaction(|transaction| {
+            let previous = transaction
+                .query_row(
+                    "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                    (ENDPOINT_SEQUENCE_NAMESPACE, &key),
+                    |row| row.get::<_, String>(0),
+                )?
+                .parse::<u64>()
+                .context("stored node endpoint sequence is invalid")?;
+            let next = previous
+                .checked_add(1)
+                .context("node endpoint sequence is exhausted")?;
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (ENDPOINT_SEQUENCE_NAMESPACE, &key, next.to_string()),
+            )?;
+            Ok(next)
+        })
+    }
+
+    fn reserve_policy_export_sequence(&self, requested: Option<u64>) -> Result<u64> {
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before synchronizing policy")?;
+        if configuration.mode != NodeMode::MasterSlave
+            || configuration.master_node_id.as_deref() != Some(&configuration.local_node_id)
+        {
+            bail!("only the configured primary may synchronize policy")
+        }
+        let store = self.store()?;
+        store.transaction(|transaction| {
+            let previous = transaction
+                .query_row(
+                    "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                    (POLICY_EXPORT_SEQUENCE_NAMESPACE, &configuration.local_node_id),
+                    |row| row.get::<_, String>(0),
+                )?
+                .parse::<u64>()
+                .context("stored policy export sequence is invalid")?;
+            let next = match requested {
+                Some(sequence) if sequence > previous => sequence,
+                Some(_) => bail!("policy export sequence must increase monotonically"),
+                None => previous
+                    .checked_add(1)
+                    .context("policy export sequence is exhausted")?,
+            };
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (
+                    POLICY_EXPORT_SEQUENCE_NAMESPACE,
+                    &configuration.local_node_id,
+                    next.to_string(),
+                ),
+            )?;
+            Ok(next)
+        })
+    }
+
+    fn current_policy_revision(&self) -> Result<u64> {
+        PolicyEngine::new(self.store()?).revision()
+    }
+
+    fn is_local_primary(&self) -> Result<bool> {
+        let Some(configuration) = self.configuration()? else {
+            return Ok(false);
+        };
+        Ok(configuration.mode == NodeMode::MasterSlave
+            && configuration.master_node_id.as_deref() == Some(&configuration.local_node_id))
+    }
+
+    fn policy_replication_pending(&self) -> Result<bool> {
+        if !self.is_local_primary()? {
+            return Ok(false);
+        }
+        let store = self.store()?;
+        let Some(acknowledged) =
+            store.get(POLICY_REPLICATION_ACK_NAMESPACE, POLICY_REPLICATION_ACK_KEY)?
+        else {
+            return Ok(true);
+        };
+        let acknowledged = acknowledged
+            .parse::<u64>()
+            .context("stored policy replication acknowledgment is invalid")?;
+        Ok(self.current_policy_revision()? != acknowledged)
+    }
+
+    fn publish_nodes_changed(&self) {
+        let Ok(events) = self.events.read() else {
+            return;
+        };
+        if let Some(events) = events.as_ref() {
+            events.publish(Event::new(
+                NODES_CHANGED_TOPIC,
+                "nodes.core",
+                serde_json::json!({}),
+            ));
+        }
+    }
+
+    async fn automatic_policy_sync_loop(
+        self,
+        mut events: tokio::sync::broadcast::Receiver<Event>,
+        mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut pending = self.policy_replication_pending().unwrap_or(false);
+        let mut retry_seconds = 1_u64;
+        loop {
+            if pending {
+                let synchronized = self
+                    .sync_policy_to_secondaries()
+                    .await
+                    .is_ok_and(|result| result["complete"] == true);
+                if synchronized {
+                    pending = false;
+                    retry_seconds = 1;
+                    continue;
+                }
+
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    _ = tokio::time::sleep(Duration::from_secs(retry_seconds)) => {
+                        retry_seconds = (retry_seconds.saturating_mul(2)).min(300);
+                    }
+                    received = events.recv() => match received {
+                        Ok(event) if matches!(event.topic.as_str(), POLICY_CHANGED_TOPIC | NODES_CHANGED_TOPIC) => {
+                            if event.topic == NODES_CHANGED_TOPIC {
+                                pending = self.is_local_primary().unwrap_or(true);
+                            }
+                            retry_seconds = 1;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            retry_seconds = 1;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                continue;
+            }
+
+            tokio::select! {
+                _ = &mut shutdown => break,
+                received = events.recv() => match received {
+                    Ok(event) if matches!(event.topic.as_str(), POLICY_CHANGED_TOPIC | NODES_CHANGED_TOPIC) => {
+                        pending = if event.topic == NODES_CHANGED_TOPIC {
+                            self.is_local_primary().unwrap_or(true)
+                        } else {
+                            self.policy_replication_pending().unwrap_or(true)
+                        };
+                        retry_seconds = 1;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        pending = self.is_local_primary().unwrap_or(true);
+                        retry_seconds = 1;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    async fn sync_policy_to_secondaries(&self) -> Result<serde_json::Value> {
+        let store = self.store()?;
+        let revision = PolicyEngine::new(store.clone()).revision()?;
+        let sequence = self.reserve_policy_export_sequence(None)?;
+        let snapshot = self.create_policy_snapshot(sequence).await?;
+        let mut results = Vec::new();
+        for peer in self.peers()?.into_iter().filter(|peer| !peer.revoked) {
+            let configured = self
+                .store()?
+                .get(TRANSPORT_CONFIG_NAMESPACE, &peer.node_id)?;
+            let result = if configured.is_none() {
+                Err(anyhow!("peer HTTPS transport is not configured"))
+            } else {
+                self.send_to_peer(
+                    &peer.node_id,
+                    "apply_policy_snapshot",
+                    serde_json::to_value(&snapshot)?,
+                )
+                .await
+                .map(|_| ())
+            };
+            results.push(match result {
+                Ok(()) => serde_json::json!({"node_id": peer.node_id, "success": true}),
+                Err(error) => serde_json::json!({
+                    "node_id": peer.node_id,
+                    "success": false,
+                    "error": format!("{error:#}"),
+                }),
+            });
+        }
+        let all_peers_succeeded = results
+            .iter()
+            .all(|result| result["success"].as_bool() == Some(true));
+        let policy_changed_during_sync = PolicyEngine::new(store.clone()).revision()? != revision;
+        let complete = all_peers_succeeded && !policy_changed_during_sync;
+        if complete {
+            store.put(
+                POLICY_REPLICATION_ACK_NAMESPACE,
+                POLICY_REPLICATION_ACK_KEY,
+                &revision.to_string(),
+            )?;
+        }
+        Ok(serde_json::json!({
+            "authority_node_id": self.configuration()?.context("nodes.core must be configured")?.local_node_id,
+            "sequence": sequence,
+            "secondaries_attempted": results.len(),
+            "complete": complete,
+            "policy_changed_during_sync": policy_changed_during_sync,
+            "results": results,
+        }))
+    }
+
     fn apply_policy_snapshot(&self, snapshot: NodePolicySnapshot, now: u64) -> Result<()> {
         let configuration = self
             .configuration()?
@@ -506,16 +1571,6 @@ impl NodesPlugin {
         let peer = self.peer(&snapshot.authority_node_id)?;
         validate_policy_snapshot(&snapshot, &peer, now)?;
 
-        let previous_sequence = self
-            .store()?
-            .get(POLICY_SYNC_NAMESPACE, &snapshot.authority_node_id)?
-            .map(|value| value.parse::<u64>().map_err(anyhow::Error::from))
-            .transpose()?
-            .unwrap_or(0);
-        if snapshot.sequence <= previous_sequence {
-            bail!("policy snapshot sequence is not newer than the applied snapshot")
-        }
-
         // Validate the complete replacement set off-line before changing the active policy.
         // A malformed rule must never leave a half-imported remote policy behind.
         let validator = PolicyEngine::new(StateStore::open(":memory:")?);
@@ -530,33 +1585,17 @@ impl NodesPlugin {
             imported_rules.push(imported);
         }
 
-        let policy = PolicyEngine::new(self.store()?);
-        let mut imported_ids = Vec::with_capacity(imported_rules.len());
-        for rule in imported_rules {
-            imported_ids.push(rule.id.clone());
-            policy.upsert_rule(&rule)?;
-        }
-
         let store = self.store()?;
-        let previous_ids: Vec<String> = store
-            .get(POLICY_SYNC_RULES_NAMESPACE, &snapshot.authority_node_id)?
-            .map(|value| serde_json::from_str(&value).map_err(anyhow::Error::from))
-            .transpose()?
-            .unwrap_or_default();
-        for id in previous_ids {
-            if !imported_ids.contains(&id) {
-                policy.remove_rule(&id)?;
-            }
-        }
-        store.put(
-            POLICY_SYNC_RULES_NAMESPACE,
-            &snapshot.authority_node_id,
-            &serde_json::to_string(&imported_ids)?,
-        )?;
-        store.put(
+        // Only one primary authority is active at a time. Replace the entire provider-owned ACL
+        // namespace and advance its sequence in one SQLite transaction. This removes stale rules
+        // after a primary change, prevents partially-applied snapshots, and serializes concurrent
+        // snapshot delivery so an older revision cannot overwrite a newer one.
+        PolicyEngine::new(store.clone()).replace_rules_with_id_prefix_at_revision(
+            "node-policy.",
+            &imported_rules,
             POLICY_SYNC_NAMESPACE,
             &snapshot.authority_node_id,
-            &snapshot.sequence.to_string(),
+            snapshot.sequence,
         )?;
         Ok(())
     }
@@ -611,6 +1650,238 @@ impl NodesPlugin {
         Ok(request)
     }
 
+    async fn create_app_open_authorization_handoff(
+        &self,
+        request: CreateAppOpenHandoffRequest,
+        context: &InvocationContext,
+    ) -> Result<AppOpenAuthorizationHandoff> {
+        use ed25519_dalek::Signer;
+
+        validate_node_id(&request.audience_node_id)?;
+        validate_app_resource(&request.resource)?;
+        validate_app_endpoint(&request.endpoint)?;
+        if !context.can(&request.resource, "app.open").await? {
+            bail!("source node ACL denied app.open")
+        }
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before issuing a route handoff")?;
+        let audience = self.peer(&request.audience_node_id)?;
+        if audience.revoked {
+            bail!("a revoked peer cannot receive an app-open handoff")
+        }
+        let now = now_unix_seconds()?;
+        let advertised_endpoint = self
+            .endpoint_advertisements(&request.audience_node_id)?
+            .into_iter()
+            .any(|advertisement| {
+                advertisement.resource == request.resource
+                    && advertisement.endpoint == request.endpoint
+                    && validate_advertisement(&advertisement, &audience, now).is_ok()
+            });
+        if !advertised_endpoint {
+            bail!("handoff endpoint is not a current signed advertisement from its destination")
+        }
+        let key = self.identity_signing_key().await?;
+        let mut nonce = [0_u8; 32];
+        getrandom::fill(&mut nonce)
+            .map_err(|error| anyhow!("generate app-open handoff nonce: {error}"))?;
+        let mut handoff = AppOpenAuthorizationHandoff {
+            version: APP_OPEN_HANDOFF_VERSION,
+            issuer_node_id: configuration.local_node_id,
+            audience_node_id: request.audience_node_id,
+            subject_id: context.subject.id.to_string(),
+            subject_username: context.subject.username.clone(),
+            resource: request.resource,
+            endpoint: request.endpoint,
+            action: "app.open".into(),
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_APP_OPEN_HANDOFF_LIFETIME_SECONDS,
+            nonce: hex_encode(&nonce),
+            signature: String::new(),
+        };
+        validate_handoff_username(&handoff.subject_username)?;
+        handoff.signature = hex_encode(
+            &key.sign(&app_open_handoff_signing_bytes(&handoff))
+                .to_bytes(),
+        );
+        Ok(handoff)
+    }
+
+    async fn validate_app_open_authorization_handoff(
+        &self,
+        request: ValidateAppOpenHandoffRequest,
+        context: &InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before validating a route handoff")?;
+        let issuer = self.peer(&request.handoff.issuer_node_id)?;
+        let now = now_unix_seconds()?;
+        validate_app_open_handoff(
+            &request.handoff,
+            &issuer,
+            &configuration.local_node_id,
+            &request.resource,
+            &request.action,
+            now,
+        )?;
+        let local_identity = self.identity_signing_key().await?;
+        let local_peer = NodePeer {
+            node_id: configuration.local_node_id.clone(),
+            identity_public_key: hex_encode(&local_identity.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        let is_local_endpoint = self
+            .endpoint_advertisements(&configuration.local_node_id)?
+            .into_iter()
+            .any(|advertisement| {
+                advertisement.resource == request.resource
+                    && advertisement.endpoint == request.handoff.endpoint
+                    && validate_advertisement(&advertisement, &local_peer, now).is_ok()
+            });
+        if !is_local_endpoint {
+            bail!("handoff endpoint is not a current signed advertisement from this node")
+        }
+        // The source's signed identity claims identify the handoff but do not create a local
+        // principal. The destination requires a real local session for the same username and
+        // evaluates its own ACL/groups/roles; no source roles or groups cross this boundary.
+        if request.handoff.subject_username != context.subject.username {
+            bail!("app-open handoff subject does not match the authenticated local user")
+        }
+        if !context.can(&request.resource, "app.open").await? {
+            bail!("destination node ACL denied app.open")
+        }
+        consume_app_open_handoff_nonce(&self.store()?, &request.handoff, now_unix_seconds()?)?;
+        Ok(serde_json::json!({
+            "authorized": true,
+            "resource": request.resource,
+            "endpoint": request.handoff.endpoint,
+            "action": "app.open",
+            "audience_node_id": configuration.local_node_id,
+            "expires_at_unix_seconds": request.handoff.expires_at_unix_seconds,
+        }))
+    }
+
+    async fn create_app_proxy_authorization_ticket(
+        &self,
+        request: CreateAppProxyTicketRequest,
+        context: &InvocationContext,
+    ) -> Result<AppProxyAuthorizationTicket> {
+        use ed25519_dalek::Signer;
+
+        validate_node_id(&request.audience_node_id)?;
+        validate_app_resource(&request.resource)?;
+        validate_app_proxy_request_target(&request.method, &request.path_and_query)?;
+        if !context.can(&request.resource, "app.open").await? {
+            bail!("source node ACL denied app.open")
+        }
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before issuing an app proxy ticket")?;
+        if configuration.local_node_id == request.audience_node_id {
+            bail!("app proxy ticket audience must be another enrolled node")
+        }
+        let audience = self.peer(&request.audience_node_id)?;
+        if audience.revoked {
+            bail!("a revoked peer cannot receive an app proxy ticket")
+        }
+        let now = now_unix_seconds()?;
+        let has_live_endpoint = self
+            .endpoint_advertisements(&request.audience_node_id)?
+            .into_iter()
+            .any(|advertisement| {
+                advertisement.resource == request.resource
+                    && validate_advertisement(&advertisement, &audience, now).is_ok()
+            });
+        if !has_live_endpoint {
+            bail!("app proxy audience has no current signed endpoint for this application")
+        }
+
+        let key = self.identity_signing_key().await?;
+        let mut nonce = [0_u8; 32];
+        getrandom::fill(&mut nonce)
+            .map_err(|error| anyhow!("generate app proxy ticket nonce: {error}"))?;
+        let mut ticket = AppProxyAuthorizationTicket {
+            version: APP_PROXY_TICKET_VERSION,
+            issuer_node_id: configuration.local_node_id,
+            audience_node_id: request.audience_node_id,
+            subject_id: context.subject.id.to_string(),
+            subject_username: context.subject.username.clone(),
+            resource: request.resource,
+            action: "app.open".into(),
+            method: request.method,
+            path_and_query: request.path_and_query,
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_APP_PROXY_TICKET_LIFETIME_SECONDS,
+            nonce: hex_encode(&nonce),
+            signature: String::new(),
+        };
+        validate_handoff_username(&ticket.subject_username)?;
+        ticket.signature = hex_encode(
+            &key.sign(&app_proxy_ticket_signing_bytes(&ticket))
+                .to_bytes(),
+        );
+        Ok(ticket)
+    }
+
+    async fn validate_app_proxy_authorization_ticket(
+        &self,
+        request: ValidateAppProxyTicketRequest,
+        context: &InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before validating an app proxy ticket")?;
+        let issuer = self.peer(&request.ticket.issuer_node_id)?;
+        let now = now_unix_seconds()?;
+        validate_app_proxy_ticket(
+            &request.ticket,
+            &issuer,
+            &configuration.local_node_id,
+            &request.resource,
+            &request.method,
+            &request.path_and_query,
+            now,
+        )?;
+
+        let local_identity = self.identity_signing_key().await?;
+        let local_peer = NodePeer {
+            node_id: configuration.local_node_id.clone(),
+            identity_public_key: hex_encode(&local_identity.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        let has_local_endpoint = self
+            .endpoint_advertisements(&configuration.local_node_id)?
+            .into_iter()
+            .any(|advertisement| {
+                advertisement.resource == request.resource
+                    && validate_advertisement(&advertisement, &local_peer, now).is_ok()
+            });
+        if !has_local_endpoint {
+            bail!("destination has no current signed endpoint for this application")
+        }
+        if request.ticket.subject_username != context.subject.username {
+            bail!("app proxy ticket subject does not match the local authenticated user")
+        }
+        // In mesh mode, an enrolled peer's exact one-use signed ticket carries the source
+        // app.open decision. In primary-secondary mode, policy is replicated and this node keeps
+        // its own ACL check so a stale or mismatched source grant cannot open the local app.
+        let source_ticket_authority = configuration.mode == NodeMode::Mesh;
+        if !source_ticket_authority && !context.can(&request.resource, "app.open").await? {
+            bail!("destination node ACL denied app.open")
+        }
+        consume_app_proxy_ticket_nonce(&self.store()?, &request.ticket, now_unix_seconds()?)?;
+        Ok(serde_json::json!({
+            "authorized": true,
+            "source_ticket_authority": source_ticket_authority,
+            "resource": request.resource,
+            "action": "app.open",
+            "audience_node_id": configuration.local_node_id,
+            "expires_at_unix_seconds": request.ticket.expires_at_unix_seconds,
+        }))
+    }
+
     async fn create_policy_snapshot(&self, sequence: u64) -> Result<NodePolicySnapshot> {
         use ed25519_dalek::Signer;
 
@@ -654,11 +1925,13 @@ impl NodesPlugin {
         resource: String,
         endpoint: String,
         latency_millis: u32,
+        capacity_weight: u16,
     ) -> Result<serde_json::Value> {
         use ed25519_dalek::Signer;
 
         validate_node_id(node_id)?;
         validate_resource(&resource)?;
+        validate_capacity_weight(capacity_weight)?;
         let parsed = url::Url::parse(&endpoint).context("node endpoint URL is invalid")?;
         if parsed.scheme() != "https"
             || parsed.host_str().is_none()
@@ -668,16 +1941,20 @@ impl NodesPlugin {
             bail!("node endpoint must be an absolute HTTPS URL without credentials")
         }
         let now = now_unix_seconds()?;
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before publishing an endpoint")?;
+        let sequence = self.next_endpoint_sequence(&configuration.local_node_id, &resource)?;
         let key = self.identity_signing_key().await?;
         let mut advertisement = NodeEndpointAdvertisement {
             version: ENDPOINT_ADVERTISEMENT_VERSION,
-            node_id: self
-                .configuration()?
-                .context("nodes.core must be configured before publishing an endpoint")?
-                .local_node_id,
+            node_id: configuration.local_node_id,
             resource,
             endpoint,
             latency_millis,
+            capacity_weight,
+            sequence,
+            issued_at_unix_seconds: now,
             expires_at_unix_seconds: now + MAX_ENDPOINT_LIFETIME_SECONDS,
             signature: String::new(),
         };
@@ -685,6 +1962,11 @@ impl NodesPlugin {
             &key.sign(&advertisement_signing_bytes(&advertisement))
                 .to_bytes(),
         );
+        self.persist_local_endpoint_advertisement(
+            advertisement.clone(),
+            &key.verifying_key(),
+            now,
+        )?;
         self.send_to_peer(
             node_id,
             "publish_endpoint",
@@ -703,6 +1985,7 @@ impl NodesPlugin {
         resource: String,
         endpoint: String,
         latency_millis: u32,
+        capacity_weight: u16,
     ) -> Result<serde_json::Value> {
         use ed25519_dalek::Signer;
 
@@ -713,6 +1996,7 @@ impl NodesPlugin {
             bail!("mesh endpoint discovery requires mesh mode")
         }
         validate_resource(&resource)?;
+        validate_capacity_weight(capacity_weight)?;
         let parsed = url::Url::parse(&endpoint).context("node endpoint URL is invalid")?;
         if parsed.scheme() != "https"
             || parsed.host_str().is_none()
@@ -722,6 +2006,8 @@ impl NodesPlugin {
             bail!("node endpoint must be an absolute HTTPS URL without credentials")
         }
 
+        let now = now_unix_seconds()?;
+        let sequence = self.next_endpoint_sequence(&configuration.local_node_id, &resource)?;
         let key = self.identity_signing_key().await?;
         let mut advertisement = NodeEndpointAdvertisement {
             version: ENDPOINT_ADVERTISEMENT_VERSION,
@@ -729,13 +2015,21 @@ impl NodesPlugin {
             resource,
             endpoint,
             latency_millis,
-            expires_at_unix_seconds: now_unix_seconds()? + MAX_ENDPOINT_LIFETIME_SECONDS,
+            capacity_weight,
+            sequence,
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_ENDPOINT_LIFETIME_SECONDS,
             signature: String::new(),
         };
         advertisement.signature = hex_encode(
             &key.sign(&advertisement_signing_bytes(&advertisement))
                 .to_bytes(),
         );
+        self.persist_local_endpoint_advertisement(
+            advertisement.clone(),
+            &key.verifying_key(),
+            now,
+        )?;
 
         let mut deliveries = Vec::new();
         for peer in self.peers()? {
@@ -778,6 +2072,266 @@ fn validate_node_id(value: &str) -> Result<()> {
     Ok(())
 }
 
+async fn send_node_message(
+    store: StateStore,
+    secrets: Option<Arc<dyn SecretStore>>,
+    transport: Option<Arc<dyn NodeTransport>>,
+    node_id: String,
+    operation: String,
+    input: serde_json::Value,
+) -> Result<serde_json::Value> {
+    validate_transport_operation(&operation)?;
+    validate_node_id(&node_id)?;
+    let peer: NodePeer = store
+        .get(PEERS_NAMESPACE, &node_id)?
+        .context("node peer does not exist")
+        .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
+    if peer.revoked {
+        bail!("refusing to contact a revoked node")
+    }
+    let configuration: NodeTransportConfiguration = store
+        .get(TRANSPORT_CONFIG_NAMESPACE, &node_id)?
+        .context("node transport is not configured")
+        .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
+    validate_transport_endpoint(&configuration.endpoint)?;
+    validate_secret_key_reference(&configuration.credential_secret_key)?;
+    let endpoint = url::Url::parse(&configuration.endpoint)?;
+    let secrets = secrets.context("nodes transport requires a configured SecretStore")?;
+    let token = secrets
+        .get(
+            TRANSPORT_SECRET_NAMESPACE,
+            &configuration.credential_secret_key,
+        )
+        .await?
+        .context("node transport credential does not exist")?;
+    let token = std::str::from_utf8(&token).context("node transport credential is not UTF-8")?;
+    if token.is_empty() {
+        bail!("node transport credential is empty")
+    }
+    let transport = transport.context("no nodes transport provider is deployed")?;
+    transport.invoke(&endpoint, token, &operation, input).await
+}
+
+fn spawn_endpoint_discovery(
+    workers: &mut tokio::task::JoinSet<(String, Result<Vec<NodeEndpointAdvertisement>>)>,
+    remaining: &mut std::vec::IntoIter<String>,
+    store: StateStore,
+    secrets: Option<Arc<dyn SecretStore>>,
+    transport: Option<Arc<dyn NodeTransport>>,
+    resource: String,
+) {
+    let Some(node_id) = remaining.next() else {
+        return;
+    };
+    workers.spawn(async move {
+        let response = send_node_message(
+            store,
+            secrets,
+            transport,
+            node_id.clone(),
+            "list_endpoint_advertisements".into(),
+            json!({"resource":resource}),
+        )
+        .await
+        .and_then(|value| {
+            let advertisements: Vec<NodeEndpointAdvertisement> =
+                serde_json::from_value(value).context("decode peer endpoint advertisements")?;
+            if advertisements.len() > MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE {
+                bail!("peer endpoint response exceeds its advertisement limit")
+            }
+            Ok(advertisements)
+        });
+        (node_id, response)
+    });
+}
+
+fn spawn_endpoint_probe(
+    workers: &mut tokio::task::JoinSet<(String, Result<u32>)>,
+    remaining: &mut std::vec::IntoIter<String>,
+    store: StateStore,
+    secrets: Option<Arc<dyn SecretStore>>,
+    transport: Option<Arc<dyn NodeTransport>>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+) {
+    let Some(node_id) = remaining.next() else {
+        return;
+    };
+    workers.spawn(async move {
+        let permit = tokio::time::timeout(ENDPOINT_PROBE_TIMEOUT, semaphore.acquire_owned()).await;
+        let Ok(Ok(_permit)) = permit else {
+            return (node_id, Err(anyhow!("node probe capacity is unavailable")));
+        };
+        let started = Instant::now();
+        let probe = tokio::time::timeout(
+            ENDPOINT_PROBE_TIMEOUT,
+            send_node_message(
+                store,
+                secrets,
+                transport,
+                node_id.clone(),
+                "probe".into(),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        let result = match probe {
+            Ok(Ok(response)) if response == serde_json::json!({"reachable": true}) => {
+                Ok(started.elapsed().as_millis().min(u32::MAX as u128) as u32)
+            }
+            Ok(Ok(_)) => Err(anyhow!("node probe response was invalid")),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(anyhow!("node probe timed out")),
+        };
+        (node_id, result)
+    });
+}
+
+fn endpoint_affinity_key(subject_id: uuid::Uuid, resource: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(subject_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(resource.as_bytes());
+    hex_encode(&hasher.finalize())
+}
+
+fn endpoint_conflict_key(node_id: &str, resource: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((node_id.len() as u64).to_be_bytes());
+    hasher.update(node_id.as_bytes());
+    hasher.update((resource.len() as u64).to_be_bytes());
+    hasher.update(resource.as_bytes());
+    hex_encode(&hasher.finalize())
+}
+
+fn endpoint_affinity_tie_break(subject_id: uuid::Uuid, resource: &str, node_id: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(subject_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(resource.as_bytes());
+    hasher.update([0]);
+    hasher.update(node_id.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Balance new sessions only among the fresher measured routes when any exist, or among
+/// advertised-latency routes otherwise. The two-times-plus-25ms envelope avoids assigning a
+/// session to an endpoint that is materially slower than the best available candidate.
+fn latency_eligible_endpoint_candidates(
+    candidates: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let has_measurements = candidates
+        .iter()
+        .any(|candidate| candidate["latency_source"] == "measured");
+    let mut preferred = candidates
+        .into_iter()
+        .filter(|candidate| !has_measurements || candidate["latency_source"] == "measured")
+        .collect::<Vec<_>>();
+    let best_latency = preferred
+        .iter()
+        .filter_map(|candidate| candidate["selection_latency_millis"].as_u64())
+        .min()
+        .unwrap_or_default();
+    let latency_limit = best_latency
+        .saturating_mul(u64::from(MAX_ENDPOINT_LATENCY_RATIO))
+        .saturating_add(u64::from(MAX_ENDPOINT_LATENCY_SKEW_MILLIS));
+    preferred.retain(|candidate| {
+        candidate["selection_latency_millis"]
+            .as_u64()
+            .is_some_and(|latency| latency <= latency_limit)
+    });
+    preferred
+}
+
+fn endpoint_observation_key(node_id: &str, identity_public_key: &str, resource: &str) -> String {
+    hex_encode(&Sha256::digest(
+        format!("{node_id}\n{identity_public_key}\n{resource}").as_bytes(),
+    ))
+}
+
+fn persist_endpoint_observation(
+    store: &StateStore,
+    key: &str,
+    observation: &EndpointLatencyObservation,
+    now: u64,
+) -> Result<()> {
+    let entries = store.list(ENDPOINT_OBSERVATIONS_NAMESPACE)?;
+    let mut oldest: Option<(String, u64)> = None;
+    let mut count = 0;
+    let mut contains_key = false;
+    for (existing_key, value) in entries {
+        let parsed = serde_json::from_str::<EndpointLatencyObservation>(&value);
+        let Ok(existing) = parsed else {
+            store.delete(ENDPOINT_OBSERVATIONS_NAMESPACE, &existing_key)?;
+            continue;
+        };
+        if existing.measured_at_unix_seconds > now
+            || now.saturating_sub(existing.measured_at_unix_seconds)
+                > MAX_ENDPOINT_OBSERVATION_AGE_SECONDS
+        {
+            store.delete(ENDPOINT_OBSERVATIONS_NAMESPACE, &existing_key)?;
+            continue;
+        }
+        count += 1;
+        if existing_key == key {
+            contains_key = true;
+        } else if oldest
+            .as_ref()
+            .is_none_or(|(_, timestamp)| existing.measured_at_unix_seconds < *timestamp)
+        {
+            oldest = Some((existing_key, existing.measured_at_unix_seconds));
+        }
+    }
+    if count >= MAX_ENDPOINT_OBSERVATIONS && !contains_key {
+        if let Some((oldest_key, _)) = oldest {
+            store.delete(ENDPOINT_OBSERVATIONS_NAMESPACE, &oldest_key)?;
+        } else if store.get(ENDPOINT_OBSERVATIONS_NAMESPACE, key)?.is_none() {
+            bail!("endpoint observation cache is at capacity")
+        }
+    }
+    store.put(
+        ENDPOINT_OBSERVATIONS_NAMESPACE,
+        key,
+        &serde_json::to_string(observation)?,
+    )
+}
+
+/// Merge one revision into an inventory and return whether it changed the stored state.
+fn merge_endpoint_advertisement(
+    entries: &mut Vec<NodeEndpointAdvertisement>,
+    advertisement: NodeEndpointAdvertisement,
+) -> Result<bool> {
+    if let Some(existing) = entries
+        .iter()
+        .find(|entry| entry.resource == advertisement.resource)
+    {
+        let is_older = existing.version > advertisement.version
+            || (existing.version >= 2 && advertisement.version == 1)
+            || (existing.version >= 2
+                && advertisement.version >= 2
+                && existing.sequence > advertisement.sequence);
+        if is_older {
+            bail!("stale node endpoint advertisement conflicts with a newer revision")
+        }
+        if existing.version >= 2
+            && advertisement.version >= 2
+            && existing.sequence == advertisement.sequence
+            && existing != &advertisement
+        {
+            bail!("node endpoint advertisement revision conflicts with different content")
+        }
+        if existing == &advertisement {
+            return Ok(false);
+        }
+    } else if entries.len() >= MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE {
+        bail!("node endpoint inventory exceeds its advertisement limit")
+    }
+
+    entries.retain(|entry| entry.resource != advertisement.resource);
+    entries.push(advertisement);
+    entries.sort_by(|left, right| left.resource.cmp(&right.resource));
+    Ok(true)
+}
+
 fn validate_public_key(value: &str) -> Result<()> {
     if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("node identity key must be a 32-byte hexadecimal public key")
@@ -817,7 +2371,11 @@ fn validate_transport_endpoint(value: &str) -> Result<()> {
 
 fn validate_transport_operation(operation: &str) -> Result<()> {
     match operation {
-        "accept_enrollment" | "apply_policy_snapshot" | "publish_endpoint" => Ok(()),
+        "accept_enrollment"
+        | "apply_policy_snapshot"
+        | "publish_endpoint"
+        | "list_endpoint_advertisements"
+        | "probe" => Ok(()),
         _ => bail!("nodes transport operation is not allowed"),
     }
 }
@@ -825,6 +2383,9 @@ fn validate_transport_operation(operation: &str) -> Result<()> {
 fn validate_resource(value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 256
+        || value
+            .split('/')
+            .any(|component| matches!(component, "." | ".."))
         || !value.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'_' | b'-' | b'/')
         })
@@ -835,15 +2396,43 @@ fn validate_resource(value: &str) -> Result<()> {
 }
 
 fn advertisement_signing_bytes(advertisement: &NodeEndpointAdvertisement) -> Vec<u8> {
-    format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        advertisement.version,
-        advertisement.node_id,
-        advertisement.resource,
-        advertisement.endpoint,
-        advertisement.latency_millis,
-        advertisement.expires_at_unix_seconds,
-    )
+    if advertisement.version == 1 {
+        // Keep verification compatible with endpoint hints already persisted by V1 nodes.
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            advertisement.version,
+            advertisement.node_id,
+            advertisement.resource,
+            advertisement.endpoint,
+            advertisement.latency_millis,
+            advertisement.expires_at_unix_seconds,
+        )
+    } else if advertisement.version == 2 {
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            advertisement.version,
+            advertisement.node_id,
+            advertisement.resource,
+            advertisement.endpoint,
+            advertisement.latency_millis,
+            advertisement.sequence,
+            advertisement.issued_at_unix_seconds,
+            advertisement.expires_at_unix_seconds,
+        )
+    } else {
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            advertisement.version,
+            advertisement.node_id,
+            advertisement.resource,
+            advertisement.endpoint,
+            advertisement.latency_millis,
+            advertisement.capacity_weight,
+            advertisement.sequence,
+            advertisement.issued_at_unix_seconds,
+            advertisement.expires_at_unix_seconds,
+        )
+    }
     .into_bytes()
 }
 
@@ -877,6 +2466,346 @@ pub fn policy_snapshot_signing_bytes(snapshot: &NodePolicySnapshot) -> Result<Ve
         serde_json::to_string(&rules)?,
     )
     .into_bytes())
+}
+
+/// Canonical, domain-separated bytes for the app-open handoff signature. Its claims are kept
+/// deliberately small and ordered explicitly so Rust/serde implementation details do not leak
+/// into the peer protocol.
+pub fn app_open_handoff_signing_bytes(handoff: &AppOpenAuthorizationHandoff) -> Vec<u8> {
+    format!(
+        "homekhelper/app-open-handoff/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        handoff.version,
+        handoff.issuer_node_id,
+        handoff.audience_node_id,
+        handoff.subject_id,
+        handoff.subject_username,
+        handoff.resource,
+        handoff.endpoint,
+        handoff.action,
+        handoff.issued_at_unix_seconds,
+        handoff.expires_at_unix_seconds,
+        handoff.nonce,
+    )
+    .into_bytes()
+}
+
+/// Canonical, domain-separated bytes for one signed app proxy request. Every field is included
+/// explicitly so a ticket cannot be retargeted to another node, app, method, or URI.
+pub fn app_proxy_ticket_signing_bytes(ticket: &AppProxyAuthorizationTicket) -> Vec<u8> {
+    format!(
+        "homekhelper/app-proxy-ticket/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        ticket.version,
+        ticket.issuer_node_id,
+        ticket.audience_node_id,
+        ticket.subject_id,
+        ticket.subject_username,
+        ticket.resource,
+        ticket.action,
+        ticket.method,
+        ticket.path_and_query,
+        ticket.issued_at_unix_seconds,
+        ticket.expires_at_unix_seconds,
+        ticket.nonce,
+    )
+    .into_bytes()
+}
+
+/// Validate a peer signature and exact app-proxy request binding. The source node's short-lived
+/// signed ticket carries its `app.open` decision across the proxy boundary; destination identity
+/// matching and nonce consumption are performed by `NodesPlugin` after this check succeeds.
+pub fn validate_app_proxy_ticket(
+    ticket: &AppProxyAuthorizationTicket,
+    peer: &NodePeer,
+    local_node_id: &str,
+    requested_resource: &str,
+    requested_method: &str,
+    requested_path_and_query: &str,
+    now: u64,
+) -> Result<()> {
+    if peer.revoked {
+        bail!("revoked node peers cannot issue app proxy tickets")
+    }
+    validate_node_id(local_node_id)?;
+    validate_node_id(&ticket.issuer_node_id)?;
+    validate_node_id(&ticket.audience_node_id)?;
+    if ticket.version != APP_PROXY_TICKET_VERSION
+        || ticket.issuer_node_id != peer.node_id
+        || ticket.audience_node_id != local_node_id
+    {
+        bail!("app proxy ticket has an incompatible version or node identity")
+    }
+    validate_app_resource(&ticket.resource)?;
+    validate_app_resource(requested_resource)?;
+    validate_app_proxy_request_target(&ticket.method, &ticket.path_and_query)?;
+    validate_app_proxy_request_target(requested_method, requested_path_and_query)?;
+    if ticket.resource != requested_resource
+        || ticket.action != "app.open"
+        || ticket.method != requested_method
+        || ticket.path_and_query != requested_path_and_query
+    {
+        bail!("app proxy ticket does not match the requested app, method or target")
+    }
+    uuid::Uuid::parse_str(&ticket.subject_id)
+        .map_err(|_| anyhow!("app proxy ticket subject id is invalid"))?;
+    validate_handoff_username(&ticket.subject_username)?;
+    if ticket.nonce.len() != 64
+        || !ticket
+            .nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        bail!("app proxy ticket nonce must be lowercase 32-byte hexadecimal")
+    }
+    if ticket.issued_at_unix_seconds > now.saturating_add(5)
+        || ticket.expires_at_unix_seconds <= now
+        || ticket.expires_at_unix_seconds <= ticket.issued_at_unix_seconds
+        || ticket
+            .expires_at_unix_seconds
+            .saturating_sub(ticket.issued_at_unix_seconds)
+            > MAX_APP_PROXY_TICKET_LIFETIME_SECONDS
+        || ticket.expires_at_unix_seconds
+            > now.saturating_add(MAX_APP_PROXY_TICKET_LIFETIME_SECONDS)
+    {
+        bail!("app proxy ticket expiry is invalid")
+    }
+    let public_key = decode_hex::<32>(&peer.identity_public_key, "node peer public key")?;
+    let verifying_key = VerifyingKey::from_bytes(&public_key)
+        .map_err(|_| anyhow!("node peer public key is invalid"))?;
+    let signature = decode_hex::<64>(&ticket.signature, "app proxy ticket signature")?;
+    verifying_key
+        .verify(
+            &app_proxy_ticket_signing_bytes(ticket),
+            &Signature::from_bytes(&signature),
+        )
+        .map_err(|_| anyhow!("app proxy ticket signature does not match peer identity"))
+}
+
+fn validate_app_proxy_request_target(method: &str, path_and_query: &str) -> Result<()> {
+    if !matches!(
+        method,
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+    ) {
+        bail!("app proxy HTTP method is not allowed")
+    }
+    if path_and_query.is_empty()
+        || path_and_query.len() > MAX_APP_PROXY_TARGET_BYTES
+        || !path_and_query.starts_with('/')
+        || path_and_query.starts_with("//")
+        || path_and_query.contains('#')
+        || path_and_query.contains('\\')
+        || !path_and_query
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        bail!("app proxy target must be a bounded origin-form URI")
+    }
+    let bytes = path_and_query.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                bail!("app proxy target contains invalid percent encoding")
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn validate_app_resource(resource: &str) -> Result<()> {
+    validate_resource(resource)?;
+    let Some(app_id) = resource.strip_prefix("app:") else {
+        bail!("app-open handoff resource must be an app resource")
+    };
+    if app_id.is_empty()
+        || app_id.len() > 128
+        || !app_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("app-open handoff resource is invalid")
+    }
+    Ok(())
+}
+
+fn validate_handoff_username(username: &str) -> Result<()> {
+    if !(3..=64).contains(&username.len())
+        || !username.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+    {
+        bail!("app-open handoff subject username is invalid")
+    }
+    Ok(())
+}
+
+/// Validate a handoff's issuer signature and the exact destination request. This does not
+/// authorize a user; the caller must authenticate that user and apply the destination's ACL.
+pub fn validate_app_open_handoff(
+    handoff: &AppOpenAuthorizationHandoff,
+    peer: &NodePeer,
+    local_node_id: &str,
+    requested_resource: &str,
+    requested_action: &str,
+    now: u64,
+) -> Result<()> {
+    if peer.revoked {
+        bail!("revoked node peers cannot issue app-open handoffs")
+    }
+    validate_node_id(local_node_id)?;
+    validate_node_id(&handoff.issuer_node_id)?;
+    validate_node_id(&handoff.audience_node_id)?;
+    if handoff.version != APP_OPEN_HANDOFF_VERSION
+        || handoff.issuer_node_id != peer.node_id
+        || handoff.audience_node_id != local_node_id
+    {
+        bail!("app-open handoff has an incompatible version or node identity")
+    }
+    validate_app_resource(&handoff.resource)?;
+    validate_app_resource(requested_resource)?;
+    if handoff.resource != requested_resource
+        || validate_app_endpoint(&handoff.endpoint).is_err()
+        || handoff.action != "app.open"
+        || requested_action != "app.open"
+    {
+        bail!("app-open handoff resource or action does not match the request")
+    }
+    uuid::Uuid::parse_str(&handoff.subject_id)
+        .map_err(|_| anyhow!("app-open handoff subject id is invalid"))?;
+    validate_handoff_username(&handoff.subject_username)?;
+    if handoff.nonce.len() != 64
+        || !handoff
+            .nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        bail!("app-open handoff nonce must be lowercase 32-byte hexadecimal")
+    }
+    if handoff.issued_at_unix_seconds > now.saturating_add(5)
+        || handoff.expires_at_unix_seconds <= now
+        || handoff.expires_at_unix_seconds <= handoff.issued_at_unix_seconds
+        || handoff
+            .expires_at_unix_seconds
+            .saturating_sub(handoff.issued_at_unix_seconds)
+            > MAX_APP_OPEN_HANDOFF_LIFETIME_SECONDS
+        || handoff.expires_at_unix_seconds
+            > now.saturating_add(MAX_APP_OPEN_HANDOFF_LIFETIME_SECONDS)
+    {
+        bail!("app-open handoff expiry is invalid")
+    }
+    let public_key = decode_hex::<32>(&peer.identity_public_key, "node peer public key")?;
+    let verifying_key = VerifyingKey::from_bytes(&public_key)
+        .map_err(|_| anyhow!("node peer public key is invalid"))?;
+    let signature = decode_hex::<64>(&handoff.signature, "app-open handoff signature")?;
+    verifying_key
+        .verify(
+            &app_open_handoff_signing_bytes(handoff),
+            &Signature::from_bytes(&signature),
+        )
+        .map_err(|_| anyhow!("app-open handoff signature does not match peer identity"))
+}
+
+fn validate_app_endpoint(value: &str) -> Result<()> {
+    let endpoint = url::Url::parse(value).map_err(|_| anyhow!("app endpoint is invalid"))?;
+    if !matches!(endpoint.scheme(), "http" | "https")
+        || endpoint.host_str().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        bail!("app endpoint must be an absolute HTTP(S) URL without credentials or query data")
+    }
+    Ok(())
+}
+
+fn consume_app_open_handoff_nonce(
+    state: &StateStore,
+    handoff: &AppOpenAuthorizationHandoff,
+    now: u64,
+) -> Result<()> {
+    let digest = Sha256::digest(
+        format!(
+            "{}\n{}\n{}",
+            handoff.issuer_node_id, handoff.audience_node_id, handoff.nonce
+        )
+        .as_bytes(),
+    );
+    let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let now_sql = i64::try_from(now).context("Unix timestamp exceeds SQLite integer range")?;
+    state.transaction(|transaction| {
+        transaction.execute(
+            "DELETE FROM kv WHERE namespace=?1 AND CAST(value AS INTEGER)<=?2",
+            (APP_OPEN_HANDOFF_NONCES_NAMESPACE, now_sql),
+        )?;
+        let active: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM kv WHERE namespace=?1",
+            [APP_OPEN_HANDOFF_NONCES_NAMESPACE],
+            |row| row.get(0),
+        )?;
+        if active >= MAX_ACTIVE_APP_OPEN_HANDOFFS {
+            bail!("app-open handoff replay cache is at capacity")
+        }
+        let inserted = transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO NOTHING",
+            (
+                APP_OPEN_HANDOFF_NONCES_NAMESPACE,
+                key,
+                handoff.expires_at_unix_seconds.to_string(),
+            ),
+        )?;
+        if inserted != 1 {
+            bail!("app-open handoff was already used")
+        }
+        Ok(())
+    })
+}
+
+fn consume_app_proxy_ticket_nonce(
+    state: &StateStore,
+    ticket: &AppProxyAuthorizationTicket,
+    now: u64,
+) -> Result<()> {
+    let digest = Sha256::digest(
+        format!(
+            "app-proxy\n{}\n{}\n{}",
+            ticket.issuer_node_id, ticket.audience_node_id, ticket.nonce
+        )
+        .as_bytes(),
+    );
+    let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let now_sql = i64::try_from(now).context("Unix timestamp exceeds SQLite integer range")?;
+    state.transaction(|transaction| {
+        transaction.execute(
+            "DELETE FROM kv WHERE namespace=?1 AND CAST(value AS INTEGER)<=?2",
+            (APP_PROXY_TICKET_NONCES_NAMESPACE, now_sql),
+        )?;
+        let active: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM kv WHERE namespace=?1",
+            [APP_PROXY_TICKET_NONCES_NAMESPACE],
+            |row| row.get(0),
+        )?;
+        if active >= MAX_ACTIVE_APP_PROXY_TICKETS {
+            bail!("app proxy ticket replay cache is at capacity")
+        }
+        let inserted = transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO NOTHING",
+            (
+                APP_PROXY_TICKET_NONCES_NAMESPACE,
+                key,
+                ticket.expires_at_unix_seconds.to_string(),
+            ),
+        )?;
+        if inserted != 1 {
+            bail!("app proxy ticket was already used")
+        }
+        Ok(())
+    })
 }
 
 /// Verify a self-signed request before it is presented to an administrator for acceptance.
@@ -967,12 +2896,19 @@ fn validate_advertisement(
     if peer.revoked {
         bail!("revoked node peers cannot advertise endpoints")
     }
-    if advertisement.version != ENDPOINT_ADVERTISEMENT_VERSION
-        || advertisement.node_id != peer.node_id
+    if !matches!(
+        advertisement.version,
+        1 | 2 | ENDPOINT_ADVERTISEMENT_VERSION
+    ) || advertisement.node_id != peer.node_id
     {
         bail!("node endpoint advertisement has an incompatible identity or version")
     }
     validate_resource(&advertisement.resource)?;
+    if advertisement.version >= 3 {
+        validate_capacity_weight(advertisement.capacity_weight)?;
+    } else if advertisement.capacity_weight != DEFAULT_ENDPOINT_CAPACITY_WEIGHT {
+        bail!("legacy node endpoint capacity weight must use the default")
+    }
     let endpoint = url::Url::parse(&advertisement.endpoint)
         .map_err(|_| anyhow!("node endpoint URL is invalid"))?;
     if endpoint.scheme() != "https"
@@ -987,6 +2923,19 @@ fn validate_advertisement(
     {
         bail!("node endpoint advertisement expiry is invalid")
     }
+    if advertisement.version >= 2
+        && (advertisement.sequence == 0
+            || advertisement.issued_at_unix_seconds > now.saturating_add(30)
+            || now.saturating_sub(advertisement.issued_at_unix_seconds)
+                > MAX_ENDPOINT_LIFETIME_SECONDS
+            || advertisement.expires_at_unix_seconds <= advertisement.issued_at_unix_seconds
+            || advertisement
+                .expires_at_unix_seconds
+                .saturating_sub(advertisement.issued_at_unix_seconds)
+                > MAX_ENDPOINT_LIFETIME_SECONDS)
+    {
+        bail!("node endpoint advertisement revision or issue time is invalid")
+    }
     let public_key = decode_hex::<32>(&peer.identity_public_key, "node peer public key")?;
     let verifying_key = VerifyingKey::from_bytes(&public_key)
         .map_err(|_| anyhow!("node peer public key is invalid"))?;
@@ -997,6 +2946,13 @@ fn validate_advertisement(
             &Signature::from_bytes(&signature),
         )
         .map_err(|_| anyhow!("node endpoint signature does not match peer identity"))
+}
+
+fn validate_capacity_weight(weight: u16) -> Result<()> {
+    if !(1..=MAX_ENDPOINT_CAPACITY_WEIGHT).contains(&weight) {
+        bail!("node endpoint capacity weight must be between 1 and {MAX_ENDPOINT_CAPACITY_WEIGHT}")
+    }
+    Ok(())
 }
 
 fn decode_hex<const N: usize>(value: &str, label: &str) -> Result<[u8; N]> {
@@ -1033,6 +2989,53 @@ impl Plugin for NodesPlugin {
             .state
             .write()
             .map_err(|_| anyhow!("node state lock is poisoned"))? = Some(context.state);
+        *self
+            .events
+            .write()
+            .map_err(|_| anyhow!("node event bus lock is poisoned"))? = Some(context.events);
+        Ok(())
+    }
+
+    async fn start(&self) -> Result<()> {
+        let event_bus = self
+            .events
+            .read()
+            .map_err(|_| anyhow!("node event bus lock is poisoned"))?
+            .clone()
+            .context("nodes plugin was not initialized with an event bus")?;
+        let state = self.store()?;
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
+        {
+            let mut current = self
+                .sync_worker_shutdown
+                .lock()
+                .map_err(|_| anyhow!("node sync worker lock is poisoned"))?;
+            if current.is_some() {
+                bail!("nodes policy replication worker is already running")
+            }
+            *current = Some(shutdown_sender);
+        }
+        let worker = Self {
+            state: RwLock::new(Some(state)),
+            events: RwLock::new(Some(event_bus.clone())),
+            secrets: self.secrets.clone(),
+            transport: self.transport.clone(),
+            probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
+            sync_worker_shutdown: Mutex::new(None),
+        };
+        tokio::spawn(worker.automatic_policy_sync_loop(event_bus.subscribe(), shutdown_receiver));
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<()> {
+        let shutdown = self
+            .sync_worker_shutdown
+            .lock()
+            .map_err(|_| anyhow!("node sync worker lock is poisoned"))?
+            .take();
+        if let Some(shutdown) = shutdown {
+            let _ = shutdown.send(());
+        }
         Ok(())
     }
 
@@ -1110,20 +3113,92 @@ impl Plugin for NodesPlugin {
             PluginOperation {
                 id: "publish_endpoint".into(),
                 title: "Publish signed node endpoint".into(),
-                description: "Accept a peer-signed, short-lived HTTPS endpoint hint; it never grants resource access."
+                description: "Accept a peer-signed, short-lived HTTPS endpoint hint with a bounded operator-configured capacity weight; it never grants resource access."
                     .into(),
                 kind: OperationKind::Command,
                 capability: "nodes.endpoints.manage".into(),
-                input_example: serde_json::json!({"version":1,"node_id":"home-b","resource":"app:jellyfin","endpoint":"https://home-b.example.test/jellyfin","latency_millis":12,"expires_at_unix_seconds":1900000000,"signature":"<128 hex characters>"}),
+                input_example: serde_json::json!({"version":3,"node_id":"home-b","resource":"app:jellyfin","endpoint":"https://home-b.example.test/jellyfin","latency_millis":12,"capacity_weight":2,"sequence":1,"issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000300,"signature":"<128 hex characters>"}),
             },
             PluginOperation {
                 id: "select_endpoint".into(),
                 title: "Select nearest valid endpoint".into(),
-                description: "Return the lowest-latency non-revoked, non-expired signed endpoint hint. Authorization remains at the selected endpoint."
+                description: "Choose a reachable signed endpoint using fresh measured latency where available; advertised latency is only a fallback. Authorization remains at the selected endpoint."
                     .into(),
                 kind: OperationKind::Query,
                 capability: "nodes.endpoints.view".into(),
                 input_example: serde_json::json!({"resource":"app:jellyfin"}),
+            },
+            PluginOperation {
+                id: "create_app_open_handoff".into(),
+                title: "Authorize app routing to a node".into(),
+                description: "After source-node app.open authorization, issue a 30-second, destination-bound, one-use signature. The destination still needs a local authenticated user and its own ACL allow.".into(),
+                kind: OperationKind::Command,
+                capability: "app.open".into(),
+                input_example: serde_json::json!({"audience_node_id":"home-b","resource":"app:jellyfin","endpoint":"https://home-b.example.test/jellyfin"}),
+            },
+            PluginOperation {
+                id: "select_authorized_app_endpoint".into(),
+                title: "Select an authorized app node".into(),
+                description: "Select the nearest valid signed endpoint and issue its short-lived app.open handoff. The destination still requires a local authenticated session and its own ACL allow.".into(),
+                kind: OperationKind::Command,
+                capability: "app.open".into(),
+                input_example: serde_json::json!({"resource":"app:jellyfin"}),
+            },
+            PluginOperation {
+                id: "validate_app_open_handoff".into(),
+                title: "Validate app routing authorization".into(),
+                description: "Validate a peer-signed, one-use handoff for the authenticated local username and re-check this destination's app.open ACL before routing.".into(),
+                kind: OperationKind::Command,
+                capability: "app.open".into(),
+                input_example: serde_json::json!({"resource":"app:jellyfin","action":"app.open","handoff":{"version":1,"issuer_node_id":"home-a","audience_node_id":"home-b","subject_id":"<source user UUID>","subject_username":"alice","resource":"app:jellyfin","endpoint":"https://home-b.example.test/jellyfin","action":"app.open","issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000030,"nonce":"<64 lowercase hex characters>","signature":"<128 hex characters>"}}),
+            },
+            PluginOperation {
+                id: "create_app_proxy_ticket".into(),
+                title: "Authorize one proxied app request".into(),
+                description: "Issue a short-lived, one-use node signature bound to the exact application, HTTP method and request target after source-node app.open authorization.".into(),
+                kind: OperationKind::Command,
+                capability: "app.open".into(),
+                input_example: serde_json::json!({"audience_node_id":"home-b","resource":"app:jellyfin","method":"GET","path_and_query":"/web/index.html?theme=dark"}),
+            },
+            PluginOperation {
+                id: "validate_app_proxy_ticket".into(),
+                title: "Validate one proxied app request".into(),
+                description: "Validate and consume a peer-signed app proxy request. In mesh mode the source grant is authoritative after matching the local username; primary-secondary mode also enforces this node's app.open ACL.".into(),
+                kind: OperationKind::Command,
+                capability: "app.open".into(),
+                input_example: serde_json::json!({"resource":"app:jellyfin","method":"GET","path_and_query":"/web/index.html?theme=dark","ticket":{"version":1,"issuer_node_id":"home-a","audience_node_id":"home-b","subject_id":"<source user UUID>","subject_username":"alice","resource":"app:jellyfin","action":"app.open","method":"GET","path_and_query":"/web/index.html?theme=dark","issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000030,"nonce":"<64 lowercase hex characters>","signature":"<128 hex characters>"}}),
+            },
+            PluginOperation {
+                id: "list_endpoint_advertisements".into(),
+                title: "List trusted endpoint advertisements".into(),
+                description: "Return fresh signed endpoint hints learned from enrolled, non-revoked peers for one resource. The result grants no access and is bounded.".into(),
+                kind: OperationKind::Query,
+                capability: "nodes.endpoints.view".into(),
+                input_example: serde_json::json!({"resource":"app:jellyfin"}),
+            },
+            PluginOperation {
+                id: "discover_endpoints".into(),
+                title: "Discover endpoints from peers".into(),
+                description: "On demand, fetch endpoint hints from configured peers, verify each hint against enrolled identity keys, and merge valid routes. No background polling is started.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.endpoints.discover".into(),
+                input_example: serde_json::json!({"resource":"app:jellyfin"}),
+            },
+            PluginOperation {
+                id: "measure_endpoint_latencies".into(),
+                title: "Measure endpoint latency".into(),
+                description: "Probe active signed endpoints on demand, using authenticated HTTPS requests. Results are cached for 30 seconds; no background polling is started.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.endpoints.measure".into(),
+                input_example: serde_json::json!({"resource":"app:jellyfin"}),
+            },
+            PluginOperation {
+                id: "probe".into(),
+                title: "Verify node transport".into(),
+                description: "Internal authenticated health probe used by a trusted peer to measure reachability. It does not expose node inventory or grant resource access.".into(),
+                kind: OperationKind::Query,
+                capability: "nodes.view".into(),
+                input_example: serde_json::json!({}),
             },
             PluginOperation {
                 id: "report_endpoint_failure".into(),
@@ -1166,20 +3241,28 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"node_id":"home-secondary","sequence":1}),
             },
             PluginOperation {
+                id: "sync_policy_to_secondaries".into(),
+                title: "Synchronize policy to all secondaries".into(),
+                description: "Allocate the next persistent policy revision and deliver one signed snapshot to every enrolled secondary with a configured transport. Results show partial failures for retry. Only the configured primary may use this operation.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.policy.sync".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
                 id: "publish_endpoint_to_peer".into(),
                 title: "Publish endpoint to peer".into(),
-                description: "Sign and deliver a short-lived HTTPS endpoint hint to one configured peer. Endpoint selection never bypasses authorization.".into(),
+                description: "Sign and deliver a short-lived HTTPS endpoint hint with a bounded operator-configured capacity weight to one configured peer. Endpoint selection never bypasses authorization.".into(),
                 kind: OperationKind::Command,
                 capability: "nodes.endpoints.manage".into(),
-                input_example: serde_json::json!({"node_id":"home-b","resource":"app:jellyfin","endpoint":"https://home-a.tailnet.example/jellyfin","latency_millis":10}),
+                input_example: serde_json::json!({"node_id":"home-b","resource":"app:jellyfin","endpoint":"https://home-a.tailnet.example/jellyfin","latency_millis":10,"capacity_weight":2}),
             },
             PluginOperation {
                 id: "publish_endpoint_to_mesh".into(),
                 title: "Broadcast endpoint to mesh peers".into(),
-                description: "Sign and send this node's endpoint hint to every active peer with an explicit transport. Delivery is reported per peer and never bypasses authorization.".into(),
+                description: "Sign and send this node's endpoint hint with a bounded operator-configured capacity weight to every active peer with an explicit transport. Delivery is reported per peer and never bypasses authorization.".into(),
                 kind: OperationKind::Command,
                 capability: "nodes.endpoints.manage".into(),
-                input_example: serde_json::json!({"resource":"app:jellyfin","endpoint":"https://home-a.tailnet.example/jellyfin","latency_millis":10}),
+                input_example: serde_json::json!({"resource":"app:jellyfin","endpoint":"https://home-a.tailnet.example/jellyfin","latency_millis":10,"capacity_weight":2}),
             },
             PluginOperation {
                 id: "create_policy_snapshot".into(),
@@ -1194,7 +3277,9 @@ impl Plugin for NodesPlugin {
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "status" | "configure" | "create_enrollment_request" => Ok("plugin:nodes.core".into()),
+            "status" | "configure" | "create_enrollment_request" | "probe" => {
+                Ok("plugin:nodes.core".into())
+            }
             "upsert_peer"
             | "revoke_peer"
             | "remove_peer"
@@ -1202,7 +3287,14 @@ impl Plugin for NodesPlugin {
             | "configure_transport"
             | "send_enrollment"
             | "sync_policy_to_peer"
+            | "sync_policy_to_secondaries"
             | "publish_endpoint_to_peer" => {
+                if operation == "sync_policy_to_secondaries" {
+                    if *input != serde_json::json!({}) {
+                        bail!("sync_policy_to_secondaries does not accept input")
+                    }
+                    return Ok("node-policy:primary".into());
+                }
                 let id = input
                     .get("node_id")
                     .and_then(serde_json::Value::as_str)
@@ -1226,13 +3318,28 @@ impl Plugin for NodesPlugin {
                 validate_resource(resource)?;
                 Ok(format!("node-endpoint:{resource}"))
             }
-            "select_endpoint" => {
+            "select_endpoint"
+            | "list_endpoint_advertisements"
+            | "discover_endpoints"
+            | "measure_endpoint_latencies" => {
                 let resource = input
                     .get("resource")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow!("resource is required"))?;
                 validate_resource(resource)?;
                 Ok(format!("node-endpoint:{resource}"))
+            }
+            "create_app_open_handoff"
+            | "validate_app_open_handoff"
+            | "create_app_proxy_ticket"
+            | "validate_app_proxy_ticket"
+            | "select_authorized_app_endpoint" => {
+                let resource = input
+                    .get("resource")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("resource is required"))?;
+                validate_app_resource(resource)?;
+                Ok(resource.into())
             }
             "apply_policy_snapshot" => {
                 let authority = input
@@ -1247,8 +3354,91 @@ impl Plugin for NodesPlugin {
         }
     }
 
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        match operation {
+            "select_authorized_app_endpoint" => {
+                let request: SelectAuthorizedAppEndpointRequest = serde_json::from_value(input)?;
+                validate_app_resource(&request.resource)?;
+                // Refresh only on demand when route hints or probe results need updating. This
+                // also retries a recovered peer after its bounded failure cooldown.
+                self.refresh_endpoint_routes_if_needed(&request.resource)
+                    .await?;
+                let selection = self
+                    .select_sticky_endpoint(
+                        &request.resource,
+                        context.subject.id,
+                        now_unix_seconds()?,
+                    )?
+                    .context("no valid remote endpoint is available for this application")?;
+                let audience_node_id = selection
+                    .get("node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("selected endpoint has no node identity")?
+                    .to_owned();
+                let endpoint = selection
+                    .get("endpoint")
+                    .and_then(serde_json::Value::as_str)
+                    .context("selected endpoint has no URL")?
+                    .to_owned();
+                let node_api_origin = self.transport_endpoint(&audience_node_id)?;
+                let handoff = self
+                    .create_app_open_authorization_handoff(
+                        CreateAppOpenHandoffRequest {
+                            audience_node_id,
+                            resource: request.resource,
+                            endpoint: endpoint.clone(),
+                        },
+                        &context,
+                    )
+                    .await?;
+                Ok(serde_json::json!({
+                    "endpoint": selection.get("endpoint"),
+                    "node_id": selection.get("node_id"),
+                    "node_api_origin": node_api_origin,
+                    "handoff": handoff,
+                }))
+            }
+            "create_app_open_handoff" => {
+                let request: CreateAppOpenHandoffRequest = serde_json::from_value(input)?;
+                let handoff = self
+                    .create_app_open_authorization_handoff(request, &context)
+                    .await?;
+                Ok(serde_json::to_value(handoff)?)
+            }
+            "validate_app_open_handoff" => {
+                let request: ValidateAppOpenHandoffRequest = serde_json::from_value(input)?;
+                self.validate_app_open_authorization_handoff(request, &context)
+                    .await
+            }
+            "create_app_proxy_ticket" => {
+                let request: CreateAppProxyTicketRequest = serde_json::from_value(input)?;
+                let ticket = self
+                    .create_app_proxy_authorization_ticket(request, &context)
+                    .await?;
+                Ok(serde_json::to_value(ticket)?)
+            }
+            "validate_app_proxy_ticket" => {
+                let request: ValidateAppProxyTicketRequest = serde_json::from_value(input)?;
+                self.validate_app_proxy_authorization_ticket(request, &context)
+                    .await
+            }
+            _ => self.invoke(operation, input).await,
+        }
+    }
+
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
+            "probe" => {
+                if input != serde_json::json!({}) {
+                    bail!("probe does not accept input")
+                }
+                Ok(serde_json::json!({"reachable": true}))
+            }
             "status" => Ok(serde_json::json!({
                 "configuration": self.configuration()?,
                 "peers": self.peers()?,
@@ -1262,23 +3452,36 @@ impl Plugin for NodesPlugin {
                     CONFIG_KEY,
                     &serde_json::to_string(&configuration)?,
                 )?;
+                self.publish_nodes_changed();
                 Ok(serde_json::to_value(configuration)?)
             }
             "upsert_peer" => {
                 let mut peer: NodePeer = serde_json::from_value(input)?;
                 self.validate_peer(&peer)?;
                 peer.identity_public_key.make_ascii_lowercase();
+                self.ensure_peer_identity_matches(&peer.node_id, &peer.identity_public_key)?;
                 self.store()?.put(
                     PEERS_NAMESPACE,
                     &peer.node_id,
                     &serde_json::to_string(&peer)?,
                 )?;
+                self.publish_nodes_changed();
                 Ok(serde_json::to_value(peer)?)
             }
             "accept_enrollment" => {
                 let request: NodeEnrollmentRequest = serde_json::from_value(input)?;
                 validate_enrollment_request(&request, now_unix_seconds()?)?;
                 self.validate_enrollment_target(&request)?;
+                self.ensure_peer_identity_matches(&request.node_id, &request.identity_public_key)?;
+                if self
+                    .store()?
+                    .get(PEERS_NAMESPACE, &request.node_id)?
+                    .map(|value| serde_json::from_str::<NodePeer>(&value))
+                    .transpose()?
+                    .is_some_and(|peer| peer.revoked)
+                {
+                    bail!("revoked node peers require explicit administrator reactivation")
+                }
                 let peer = NodePeer {
                     node_id: request.node_id,
                     identity_public_key: request.identity_public_key.to_ascii_lowercase(),
@@ -1289,6 +3492,7 @@ impl Plugin for NodesPlugin {
                     &peer.node_id,
                     &serde_json::to_string(&peer)?,
                 )?;
+                self.publish_nodes_changed();
                 Ok(serde_json::to_value(peer)?)
             }
             "create_enrollment_request" => {
@@ -1313,6 +3517,7 @@ impl Plugin for NodesPlugin {
                 peer.revoked = true;
                 self.store()?
                     .put(PEERS_NAMESPACE, id, &serde_json::to_string(&peer)?)?;
+                self.publish_nodes_changed();
                 Ok(serde_json::to_value(peer)?)
             }
             "remove_peer" => {
@@ -1322,6 +3527,7 @@ impl Plugin for NodesPlugin {
                     .ok_or_else(|| anyhow!("node_id is required"))?;
                 validate_node_id(id)?;
                 self.store()?.delete(PEERS_NAMESPACE, id)?;
+                self.publish_nodes_changed();
                 Ok(serde_json::json!({"removed": id}))
             }
             "publish_endpoint" => {
@@ -1336,9 +3542,43 @@ impl Plugin for NodesPlugin {
                     .get("resource")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow!("resource is required"))?;
+                self.refresh_endpoint_routes_if_needed(resource).await?;
                 Ok(serde_json::to_value(
                     self.select_endpoint(resource, now_unix_seconds()?)?,
                 )?)
+            }
+            "list_endpoint_advertisements" => {
+                let resource = input
+                    .get("resource")
+                    .and_then(serde_json::Value::as_str)
+                    .context("resource is required")?;
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("list_endpoint_advertisements accepts only resource")
+                }
+                Ok(serde_json::to_value(self.valid_endpoint_advertisements(
+                    resource,
+                    now_unix_seconds()?,
+                )?)?)
+            }
+            "discover_endpoints" => {
+                let resource = input
+                    .get("resource")
+                    .and_then(serde_json::Value::as_str)
+                    .context("resource is required")?;
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("discover_endpoints accepts only resource")
+                }
+                self.discover_endpoint_advertisements(resource).await
+            }
+            "measure_endpoint_latencies" => {
+                let resource = input
+                    .get("resource")
+                    .and_then(serde_json::Value::as_str)
+                    .context("resource is required")?;
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("measure_endpoint_latencies accepts only resource")
+                }
+                self.measure_endpoint_latencies(resource).await
             }
             "report_endpoint_failure" => {
                 let node_id = input
@@ -1372,6 +3612,7 @@ impl Plugin for NodesPlugin {
                     .get("sequence")
                     .and_then(serde_json::Value::as_u64)
                     .ok_or_else(|| anyhow!("sequence is required"))?;
+                let sequence = self.reserve_policy_export_sequence(Some(sequence))?;
                 Ok(serde_json::to_value(
                     self.create_policy_snapshot(sequence).await?,
                 )?)
@@ -1384,6 +3625,7 @@ impl Plugin for NodesPlugin {
                     &configuration.node_id,
                     &serde_json::to_string(&configuration)?,
                 )?;
+                self.publish_nodes_changed();
                 Ok(serde_json::json!({
                     "node_id": configuration.node_id,
                     "endpoint": configuration.endpoint,
@@ -1414,6 +3656,7 @@ impl Plugin for NodesPlugin {
                 if input.as_object().is_none_or(|object| object.len() != 2) {
                     bail!("sync_policy_to_peer accepts node_id and sequence")
                 }
+                let sequence = self.reserve_policy_export_sequence(Some(sequence))?;
                 let snapshot = self.create_policy_snapshot(sequence).await?;
                 self.send_to_peer(
                     node_id,
@@ -1422,6 +3665,12 @@ impl Plugin for NodesPlugin {
                 )
                 .await
             }
+            "sync_policy_to_secondaries" => {
+                if input != serde_json::json!({}) {
+                    bail!("sync_policy_to_secondaries does not accept input")
+                }
+                self.sync_policy_to_secondaries().await
+            }
             "publish_endpoint_to_peer" => {
                 #[derive(Deserialize)]
                 struct Input {
@@ -1429,6 +3678,8 @@ impl Plugin for NodesPlugin {
                     resource: String,
                     endpoint: String,
                     latency_millis: u32,
+                    #[serde(default = "default_endpoint_capacity_weight")]
+                    capacity_weight: u16,
                 }
                 let request: Input = serde_json::from_value(input)?;
                 self.publish_endpoint_to_peer(
@@ -1436,6 +3687,7 @@ impl Plugin for NodesPlugin {
                     request.resource,
                     request.endpoint,
                     request.latency_millis,
+                    request.capacity_weight,
                 )
                 .await
             }
@@ -1445,12 +3697,15 @@ impl Plugin for NodesPlugin {
                     resource: String,
                     endpoint: String,
                     latency_millis: u32,
+                    #[serde(default = "default_endpoint_capacity_weight")]
+                    capacity_weight: u16,
                 }
                 let request: Input = serde_json::from_value(input)?;
                 self.publish_endpoint_to_mesh(
                     request.resource,
                     request.endpoint,
                     request.latency_millis,
+                    request.capacity_weight,
                 )
                 .await
             }
@@ -1465,14 +3720,102 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use homekhelper_core::{AclEffect, AclSubject};
     use homekhelper_events::EventBus;
+    use homekhelper_plugin_api::InvocationAuthorizer;
     use homekhelper_secrets::SecretBackendKind;
     use std::{collections::BTreeMap, sync::Mutex};
 
     #[derive(Default)]
     struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>);
 
+    struct HandoffAuthorizer {
+        allowed: bool,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for HandoffAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(self.allowed && resource == "app:jellyfin" && action == "app.open")
+        }
+    }
+
+    fn handoff_context(username: &str, allowed: bool) -> InvocationContext {
+        let mut subject = homekhelper_auth::Subject::bootstrap_admin();
+        subject.id = uuid::Uuid::new_v4();
+        subject.username = username.into();
+        InvocationContext::new(subject, Arc::new(HandoffAuthorizer { allowed }))
+    }
+
+    fn node_plugin_with_identity(
+        state: StateStore,
+        node_id: &str,
+        identity_key: [u8; 32],
+    ) -> NodesPlugin {
+        let secrets = Arc::new(TestSecrets::default());
+        secrets.0.lock().unwrap().insert(
+            (IDENTITY_SECRET_NAMESPACE.into(), IDENTITY_SECRET_KEY.into()),
+            identity_key.to_vec(),
+        );
+        let plugin = NodesPlugin::with_secret_store(secrets);
+        configure_node_state(&plugin, state, node_id);
+        plugin
+    }
+
+    fn configure_node_state(plugin: &NodesPlugin, state: StateStore, node_id: &str) {
+        *plugin.state.write().unwrap() = Some(state.clone());
+        state
+            .put(
+                CONFIG_NAMESPACE,
+                CONFIG_KEY,
+                &serde_json::to_string(&NodeConfiguration {
+                    mode: NodeMode::Mesh,
+                    local_node_id: node_id.into(),
+                    master_node_id: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+    }
+
+    fn sign_handoff(
+        signing_key: &SigningKey,
+        subject: &homekhelper_auth::Subject,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> AppOpenAuthorizationHandoff {
+        let mut handoff = AppOpenAuthorizationHandoff {
+            version: APP_OPEN_HANDOFF_VERSION,
+            issuer_node_id: "node-a".into(),
+            audience_node_id: "node-b".into(),
+            subject_id: subject.id.to_string(),
+            subject_username: subject.username.clone(),
+            resource: "app:jellyfin".into(),
+            endpoint: "https://node-b.example.test/jellyfin".into(),
+            action: "app.open".into(),
+            issued_at_unix_seconds: issued_at,
+            expires_at_unix_seconds: expires_at,
+            nonce: "ab".repeat(32),
+            signature: String::new(),
+        };
+        handoff.signature = hex_encode(
+            &signing_key
+                .sign(&app_open_handoff_signing_bytes(&handoff))
+                .to_bytes(),
+        );
+        handoff
+    }
+
     #[derive(Default)]
     struct RecordedTransport(Mutex<Vec<(String, String, String, serde_json::Value)>>);
+
+    #[derive(Default)]
+    struct LatencyTransport(Mutex<BTreeMap<String, Duration>>);
+
+    #[derive(Default)]
+    struct AutomaticDiscoveryTransport {
+        advertisements: BTreeMap<String, Vec<NodeEndpointAdvertisement>>,
+        probe_delays: Arc<Mutex<BTreeMap<String, Duration>>>,
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
 
     /// A deliberately small in-process transport used to prove the complete node protocol
     /// without opening a listener in unit tests.  It preserves the same outbound-only shape as
@@ -1492,6 +3835,10 @@ mod tests {
                 .unwrap()
                 .insert(endpoint.into(), credential.into());
         }
+
+        fn remove_target(&self, endpoint: &str) {
+            self.targets.lock().unwrap().remove(endpoint);
+        }
     }
 
     #[async_trait]
@@ -1510,6 +3857,78 @@ mod tests {
                 input,
             ));
             Ok(serde_json::json!({"accepted":true}))
+        }
+    }
+
+    #[async_trait]
+    impl NodeTransport for LatencyTransport {
+        async fn invoke(
+            &self,
+            endpoint: &url::Url,
+            bearer_token: &str,
+            operation: &str,
+            input: serde_json::Value,
+        ) -> Result<serde_json::Value> {
+            validate_transport_operation(operation)?;
+            if operation != "probe" || input != serde_json::json!({}) || bearer_token.is_empty() {
+                bail!("invalid latency probe")
+            }
+            let delay = self
+                .0
+                .lock()
+                .unwrap()
+                .get(endpoint.as_str())
+                .copied()
+                .context("latency probe endpoint is not configured")?;
+            tokio::time::sleep(delay).await;
+            Ok(serde_json::json!({"reachable": true}))
+        }
+    }
+
+    #[async_trait]
+    impl NodeTransport for AutomaticDiscoveryTransport {
+        async fn invoke(
+            &self,
+            endpoint: &url::Url,
+            bearer_token: &str,
+            operation: &str,
+            input: serde_json::Value,
+        ) -> Result<serde_json::Value> {
+            validate_transport_operation(operation)?;
+            if bearer_token.is_empty() {
+                bail!("automatic discovery peer credential is empty")
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push((endpoint.to_string(), operation.to_owned()));
+            match operation {
+                "list_endpoint_advertisements" => {
+                    if input != serde_json::json!({"resource":"app:jellyfin"}) {
+                        bail!("invalid discovery request")
+                    }
+                    Ok(serde_json::to_value(
+                        self.advertisements
+                            .get(endpoint.as_str())
+                            .context("discovery peer is not configured")?,
+                    )?)
+                }
+                "probe" => {
+                    if input != serde_json::json!({}) {
+                        bail!("invalid latency probe")
+                    }
+                    let delay = self
+                        .probe_delays
+                        .lock()
+                        .unwrap()
+                        .get(endpoint.as_str())
+                        .copied()
+                        .context("latency peer is not configured")?;
+                    tokio::time::sleep(delay).await;
+                    Ok(serde_json::json!({"reachable": true}))
+                }
+                _ => bail!("unexpected automatic discovery operation"),
+            }
         }
     }
 
@@ -1577,6 +3996,1074 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn app_open_handoff_round_trip_checks_local_acl_and_rejects_replay() {
+        let issuer_key = SigningKey::from_bytes(&[71; 32]);
+        let audience_key = SigningKey::from_bytes(&[72; 32]);
+        let secrets = Arc::new(TestSecrets::default());
+        secrets
+            .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &[71; 32])
+            .await
+            .unwrap();
+
+        let source_state = StateStore::open(":memory:").unwrap();
+        let source = NodesPlugin::with_secret_store(secrets);
+        *source.state.write().unwrap() = Some(source_state.clone());
+        source_state
+            .put(
+                CONFIG_NAMESPACE,
+                CONFIG_KEY,
+                &serde_json::to_string(&NodeConfiguration {
+                    mode: NodeMode::Mesh,
+                    local_node_id: "node-a".into(),
+                    master_node_id: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let audience_peer = NodePeer {
+            node_id: "node-b".into(),
+            identity_public_key: hex_encode(&audience_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        let app_endpoint = "https://node-b.example.test/jellyfin";
+        let now = now_unix_seconds().unwrap();
+        let destination_advertisement = advertisement(
+            &audience_key,
+            "node-b",
+            "app:jellyfin",
+            app_endpoint,
+            9,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+        );
+        source_state
+            .put(
+                PEERS_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&audience_peer).unwrap(),
+            )
+            .unwrap();
+        source_state
+            .put(
+                ENDPOINTS_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&vec![destination_advertisement.clone()]).unwrap(),
+            )
+            .unwrap();
+
+        let source_context = handoff_context("alice", true);
+        let handoff = serde_json::from_value::<AppOpenAuthorizationHandoff>(
+            source
+                .invoke_with_context(
+                    "create_app_open_handoff",
+                    serde_json::json!({
+                        "audience_node_id":"node-b",
+                        "resource":"app:jellyfin",
+                        "endpoint":app_endpoint
+                    }),
+                    source_context,
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(handoff.issuer_node_id, "node-a");
+        assert_eq!(handoff.audience_node_id, "node-b");
+        assert_eq!(handoff.endpoint, app_endpoint);
+        assert_eq!(handoff.action, "app.open");
+        assert_eq!(
+            handoff.expires_at_unix_seconds - handoff.issued_at_unix_seconds,
+            30
+        );
+
+        let destination_state = StateStore::open(":memory:").unwrap();
+        let destination = node_plugin_with_identity(destination_state.clone(), "node-b", [72; 32]);
+        let issuer_peer = NodePeer {
+            node_id: "node-a".into(),
+            identity_public_key: hex_encode(&issuer_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        destination_state
+            .put(
+                PEERS_NAMESPACE,
+                "node-a",
+                &serde_json::to_string(&issuer_peer).unwrap(),
+            )
+            .unwrap();
+        destination_state
+            .put(
+                ENDPOINTS_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&vec![destination_advertisement]).unwrap(),
+            )
+            .unwrap();
+        let request = serde_json::json!({
+            "handoff": handoff,
+            "resource":"app:jellyfin",
+            "action":"app.open"
+        });
+        let authorized = destination
+            .invoke_with_context(
+                "validate_app_open_handoff",
+                request.clone(),
+                handoff_context("alice", true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authorized["authorized"], true);
+        assert_eq!(authorized["resource"], "app:jellyfin");
+
+        assert!(
+            destination
+                .invoke_with_context(
+                    "validate_app_open_handoff",
+                    request,
+                    handoff_context("alice", true),
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn app_proxy_ticket_binds_request_checks_identity_and_mode_policy() {
+        let issuer_key = SigningKey::from_bytes(&[81; 32]);
+        let audience_key = SigningKey::from_bytes(&[82; 32]);
+        let source_state = StateStore::open(":memory:").unwrap();
+        let source = node_plugin_with_identity(source_state.clone(), "node-a", [81; 32]);
+        let audience_peer = NodePeer {
+            node_id: "node-b".into(),
+            identity_public_key: hex_encode(&audience_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        source_state
+            .put(
+                PEERS_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&audience_peer).unwrap(),
+            )
+            .unwrap();
+        let now = now_unix_seconds().unwrap();
+        let local_endpoint = "https://node-b.example.test/jellyfin";
+        let advertisement = advertisement(
+            &audience_key,
+            "node-b",
+            "app:jellyfin",
+            local_endpoint,
+            5,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+        );
+        source_state
+            .put(
+                ENDPOINTS_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&vec![advertisement.clone()]).unwrap(),
+            )
+            .unwrap();
+
+        let target = "/web/index.html?theme=dark";
+        let create_input = serde_json::json!({
+            "audience_node_id":"node-b",
+            "resource":"app:jellyfin",
+            "method":"GET",
+            "path_and_query":target,
+        });
+        assert!(
+            source
+                .invoke_with_context(
+                    "create_app_proxy_ticket",
+                    create_input.clone(),
+                    handoff_context("alice", false),
+                )
+                .await
+                .is_err()
+        );
+        let ticket = serde_json::from_value::<AppProxyAuthorizationTicket>(
+            source
+                .invoke_with_context(
+                    "create_app_proxy_ticket",
+                    create_input,
+                    handoff_context("alice", true),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ticket.issuer_node_id, "node-a");
+        assert_eq!(ticket.audience_node_id, "node-b");
+        assert_eq!(ticket.method, "GET");
+        assert_eq!(ticket.path_and_query, target);
+        assert_eq!(ticket.action, "app.open");
+        assert_eq!(
+            ticket.expires_at_unix_seconds - ticket.issued_at_unix_seconds,
+            MAX_APP_PROXY_TICKET_LIFETIME_SECONDS
+        );
+        assert!(
+            validate_app_proxy_ticket(
+                &ticket,
+                &NodePeer {
+                    node_id: "node-a".into(),
+                    identity_public_key: hex_encode(
+                        &SigningKey::from_bytes(&[83; 32]).verifying_key().to_bytes()
+                    ),
+                    revoked: false,
+                },
+                "node-b",
+                "app:jellyfin",
+                "GET",
+                target,
+                now,
+            )
+            .is_err()
+        );
+
+        let destination_state = StateStore::open(":memory:").unwrap();
+        let destination = node_plugin_with_identity(destination_state.clone(), "node-b", [82; 32]);
+        destination_state
+            .put(
+                PEERS_NAMESPACE,
+                "node-a",
+                &serde_json::to_string(&NodePeer {
+                    node_id: "node-a".into(),
+                    identity_public_key: hex_encode(&issuer_key.verifying_key().to_bytes()),
+                    revoked: false,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        destination_state
+            .put(
+                ENDPOINTS_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&vec![advertisement]).unwrap(),
+            )
+            .unwrap();
+
+        let validate_input = serde_json::json!({
+            "ticket":ticket,
+            "resource":"app:jellyfin",
+            "method":"GET",
+            "path_and_query":target,
+        });
+        // The source-signed ticket carries the source app.open decision. The destination still
+        // requires a matching local account, but its independent ACL may differ in mesh mode.
+        let authorized_without_destination_acl = destination
+            .invoke_with_context(
+                "validate_app_proxy_ticket",
+                validate_input.clone(),
+                handoff_context("alice", false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authorized_without_destination_acl["authorized"], true);
+        assert_eq!(
+            authorized_without_destination_acl["source_ticket_authority"],
+            true
+        );
+
+        let mut altered_method = validate_input.clone();
+        altered_method["method"] = serde_json::json!("POST");
+        assert!(
+            destination
+                .invoke_with_context(
+                    "validate_app_proxy_ticket",
+                    altered_method,
+                    handoff_context("alice", true),
+                )
+                .await
+                .is_err()
+        );
+        let mut altered_path = validate_input.clone();
+        altered_path["path_and_query"] = serde_json::json!("/admin");
+        assert!(
+            destination
+                .invoke_with_context(
+                    "validate_app_proxy_ticket",
+                    altered_path,
+                    handoff_context("alice", true),
+                )
+                .await
+                .is_err()
+        );
+        let mut altered_audience = validate_input.clone();
+        altered_audience["ticket"]["audience_node_id"] = serde_json::json!("node-c");
+        assert!(
+            destination
+                .invoke_with_context(
+                    "validate_app_proxy_ticket",
+                    altered_audience,
+                    handoff_context("alice", true),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            destination
+                .invoke_with_context(
+                    "validate_app_proxy_ticket",
+                    validate_input.clone(),
+                    handoff_context("bob", true),
+                )
+                .await
+                .is_err()
+        );
+
+        // A successfully authorized ticket cannot be replayed, even if the destination ACL
+        // happens to allow the request locally.
+        assert!(
+            destination
+                .invoke_with_context(
+                    "validate_app_proxy_ticket",
+                    validate_input,
+                    handoff_context("alice", true),
+                )
+                .await
+                .is_err()
+        );
+
+        // Primary-secondary mode does not give the source ticket authority over the destination
+        // ACL. The same signed issuer and matching local identity are still insufficient when
+        // destination policy denies; a fresh ticket succeeds only after the local allow.
+        destination_state
+            .put(
+                CONFIG_NAMESPACE,
+                CONFIG_KEY,
+                &serde_json::to_string(&NodeConfiguration {
+                    mode: NodeMode::MasterSlave,
+                    local_node_id: "node-b".into(),
+                    master_node_id: Some("node-a".into()),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let second_ticket = source
+            .invoke_with_context(
+                "create_app_proxy_ticket",
+                serde_json::json!({"audience_node_id":"node-b","resource":"app:jellyfin","method":"GET","path_and_query":target}),
+                handoff_context("alice", true),
+            )
+            .await
+            .unwrap();
+        let second_validation = serde_json::json!({
+            "ticket": second_ticket,
+            "resource":"app:jellyfin",
+            "method":"GET",
+            "path_and_query":target,
+        });
+        assert!(
+            destination
+                .invoke_with_context(
+                    "validate_app_proxy_ticket",
+                    second_validation.clone(),
+                    handoff_context("alice", false),
+                )
+                .await
+                .is_err()
+        );
+        let primary_secondary_allow = destination
+            .invoke_with_context(
+                "validate_app_proxy_ticket",
+                second_validation,
+                handoff_context("alice", true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(primary_secondary_allow["source_ticket_authority"], false);
+    }
+
+    #[test]
+    fn app_proxy_ticket_rejects_unsafe_methods_and_request_targets() {
+        for method in ["CONNECT", "TRACE", "get", "PURGE"] {
+            assert!(validate_app_proxy_request_target(method, "/health").is_err());
+        }
+        for target in [
+            "https://node-b.example.test/path",
+            "//other.example.test/path",
+            "/path#fragment",
+            "/path\\..\\secret",
+            "/bad%encoding",
+            "/has space",
+        ] {
+            assert!(validate_app_proxy_request_target("GET", target).is_err());
+        }
+        assert!(validate_app_proxy_request_target("GET", "/ok?q=a%20b").is_ok());
+    }
+
+    #[test]
+    fn sticky_endpoint_selection_expires_and_fails_over_when_route_is_withdrawn() {
+        let now = now_unix_seconds().unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = node_plugin_with_identity(state.clone(), "source", [74; 32]);
+        let key_a = SigningKey::from_bytes(&[75; 32]);
+        let key_b = SigningKey::from_bytes(&[76; 32]);
+        for (node_id, key, endpoint, latency) in [
+            ("node-a", &key_a, "https://node-a.test/", 5),
+            ("node-b", &key_b, "https://node-b.test/", 20),
+        ] {
+            state
+                .put(
+                    PEERS_NAMESPACE,
+                    node_id,
+                    &serde_json::to_string(&NodePeer {
+                        node_id: node_id.into(),
+                        identity_public_key: hex_encode(&key.verifying_key().to_bytes()),
+                        revoked: false,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            state
+                .put(
+                    ENDPOINTS_NAMESPACE,
+                    node_id,
+                    &serde_json::to_string(&vec![advertisement(
+                        key,
+                        node_id,
+                        "app:jellyfin",
+                        endpoint,
+                        latency,
+                        now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                    )])
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+
+        let subject_id = uuid::Uuid::new_v4();
+        let initial = plugin
+            .select_sticky_endpoint("app:jellyfin", subject_id, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial["node_id"], "node-a");
+
+        // A second subject is assigned to B because A already has one live affinity, despite
+        // B being slightly slower and still within the latency envelope.
+        let second_subject_id = uuid::Uuid::new_v4();
+        let second_initial = plugin
+            .select_sticky_endpoint("app:jellyfin", second_subject_id, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_initial["node_id"], "node-b");
+
+        // New measurements reorder the endpoints, but both remain within the latency envelope
+        // and the active subjects keep their existing routes, including after plugin recreation.
+        for (node_id, key, latency) in [("node-a", &key_a, 20), ("node-b", &key_b, 10)] {
+            let key = endpoint_observation_key(
+                node_id,
+                &hex_encode(&key.verifying_key().to_bytes()),
+                "app:jellyfin",
+            );
+            state
+                .put(
+                    ENDPOINT_OBSERVATIONS_NAMESPACE,
+                    &key,
+                    &serde_json::to_string(&EndpointLatencyObservation {
+                        measured_at_unix_seconds: now,
+                        latency_millis: latency,
+                        reachable: true,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        // Recreate the plugin with the same StateStore as on a daemon restart. Persisted
+        // affinity keeps the subject on A even though B is now the fastest candidate.
+        let restarted_plugin = node_plugin_with_identity(state.clone(), "source", [74; 32]);
+        let sticky = restarted_plugin
+            .select_sticky_endpoint("app:jellyfin", subject_id, now + 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sticky["node_id"], "node-a");
+        let second_sticky = restarted_plugin
+            .select_sticky_endpoint("app:jellyfin", second_subject_id, now + 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_sticky["node_id"], "node-b");
+
+        // A valid but now much slower route remains sticky for its current subject, while a new
+        // subject is balanced only across routes inside the latency envelope.
+        for (node_id, key, latency) in [("node-a", &key_a, 1_000), ("node-b", &key_b, 10)] {
+            let key = endpoint_observation_key(
+                node_id,
+                &hex_encode(&key.verifying_key().to_bytes()),
+                "app:jellyfin",
+            );
+            state
+                .put(
+                    ENDPOINT_OBSERVATIONS_NAMESPACE,
+                    &key,
+                    &serde_json::to_string(&EndpointLatencyObservation {
+                        measured_at_unix_seconds: now + 1,
+                        latency_millis: latency,
+                        reachable: true,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let slow_but_valid_sticky = restarted_plugin
+            .select_sticky_endpoint("app:jellyfin", subject_id, now + 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(slow_but_valid_sticky["node_id"], "node-a");
+        let new_subject = uuid::Uuid::new_v4();
+        let new_subject_route = restarted_plugin
+            .select_sticky_endpoint("app:jellyfin", new_subject, now + 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_subject_route["node_id"], "node-b");
+
+        // Expired affinities are removed and new sessions return to the fastest eligible node.
+        for (subject, node) in [(subject_id, "node-a"), (second_subject_id, "node-b")] {
+            state
+                .put(
+                    ENDPOINT_AFFINITY_NAMESPACE,
+                    &endpoint_affinity_key(subject, "app:jellyfin"),
+                    &serde_json::to_string(&EndpointAffinity {
+                        resource: "app:jellyfin".into(),
+                        node_id: node.into(),
+                        expires_at_unix_seconds: now + 2,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let after_expiry = plugin
+            .select_sticky_endpoint("app:jellyfin", subject_id, now + 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_expiry["node_id"], "node-b");
+
+        // A selected node failure bypasses affinity immediately, before its TTL expires.
+        plugin
+            .report_endpoint_failure("node-b", "app:jellyfin")
+            .unwrap();
+        let after_withdrawal = plugin
+            .select_sticky_endpoint("app:jellyfin", subject_id, now + 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_withdrawal["node_id"], "node-a");
+    }
+
+    #[test]
+    fn session_distribution_stays_within_the_latency_envelope() {
+        let eligible = latency_eligible_endpoint_candidates(vec![
+            serde_json::json!({
+                "node_id":"fast",
+                "latency_source":"measured",
+                "selection_latency_millis":10
+            }),
+            serde_json::json!({
+                "node_id":"nearby",
+                "latency_source":"measured",
+                "selection_latency_millis":40
+            }),
+            serde_json::json!({
+                "node_id":"slow",
+                "latency_source":"measured",
+                "selection_latency_millis":100
+            }),
+            serde_json::json!({
+                "node_id":"advertised-only",
+                "latency_source":"advertised",
+                "selection_latency_millis":1
+            }),
+        ]);
+        assert_eq!(
+            eligible
+                .iter()
+                .map(|candidate| candidate["node_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["fast", "nearby"]
+        );
+    }
+
+    #[test]
+    fn signed_capacity_weight_affects_new_sessions_but_not_existing_affinity() {
+        let now = now_unix_seconds().unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = node_plugin_with_identity(state.clone(), "source", [93; 32]);
+        let key_a = SigningKey::from_bytes(&[94; 32]);
+        let key_b = SigningKey::from_bytes(&[95; 32]);
+        for (node_id, key, weight) in [("node-a", &key_a, 3), ("node-b", &key_b, 1)] {
+            state
+                .put(
+                    PEERS_NAMESPACE,
+                    node_id,
+                    &serde_json::to_string(&NodePeer {
+                        node_id: node_id.into(),
+                        identity_public_key: hex_encode(&key.verifying_key().to_bytes()),
+                        revoked: false,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            state
+                .put(
+                    ENDPOINTS_NAMESPACE,
+                    node_id,
+                    &serde_json::to_string(&vec![advertisement_with_weight(
+                        key,
+                        node_id,
+                        "app:jellyfin",
+                        &format!("https://{node_id}.test/"),
+                        10,
+                        now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                        (1, weight),
+                    )])
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+
+        let active_a = [uuid::Uuid::from_u128(101), uuid::Uuid::from_u128(102)];
+        let active_b = uuid::Uuid::from_u128(103);
+        for subject_id in active_a {
+            state
+                .put(
+                    ENDPOINT_AFFINITY_NAMESPACE,
+                    &endpoint_affinity_key(subject_id, "app:jellyfin"),
+                    &serde_json::to_string(&EndpointAffinity {
+                        resource: "app:jellyfin".into(),
+                        node_id: "node-a".into(),
+                        expires_at_unix_seconds: now + ENDPOINT_AFFINITY_LIFETIME_SECONDS,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        state
+            .put(
+                ENDPOINT_AFFINITY_NAMESPACE,
+                &endpoint_affinity_key(active_b, "app:jellyfin"),
+                &serde_json::to_string(&EndpointAffinity {
+                    resource: "app:jellyfin".into(),
+                    node_id: "node-b".into(),
+                    expires_at_unix_seconds: now + ENDPOINT_AFFINITY_LIFETIME_SECONDS,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let existing = plugin
+            .select_sticky_endpoint("app:jellyfin", active_b, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(existing["node_id"], "node-b");
+        let new_session = plugin
+            .select_sticky_endpoint("app:jellyfin", uuid::Uuid::from_u128(104), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_session["node_id"], "node-a");
+        assert_eq!(new_session["capacity_weight"], 3);
+        assert!(validate_capacity_weight(0).is_err());
+        assert!(validate_capacity_weight(MAX_ENDPOINT_CAPACITY_WEIGHT + 1).is_err());
+        assert!(validate_capacity_weight(1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn authorized_endpoint_selection_binds_handoff_to_the_selected_peer() {
+        let destination_key = SigningKey::from_bytes(&[76; 32]);
+        let secrets = Arc::new(TestSecrets::default());
+        secrets
+            .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &[75; 32])
+            .await
+            .unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        let source = NodesPlugin::with_secret_store(secrets);
+        *source.state.write().unwrap() = Some(state.clone());
+        state
+            .put(
+                CONFIG_NAMESPACE,
+                CONFIG_KEY,
+                &serde_json::to_string(&NodeConfiguration {
+                    mode: NodeMode::Mesh,
+                    local_node_id: "node-a".into(),
+                    master_node_id: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                PEERS_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&NodePeer {
+                    node_id: "node-b".into(),
+                    identity_public_key: hex_encode(&destination_key.verifying_key().to_bytes()),
+                    revoked: false,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let now = now_unix_seconds().unwrap();
+        let advertisement = advertisement(
+            &destination_key,
+            "node-b",
+            "app:jellyfin",
+            "https://node-b.example.test/jellyfin",
+            9,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+        );
+        state
+            .put(
+                ENDPOINTS_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&vec![advertisement]).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                TRANSPORT_CONFIG_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&NodeTransportConfiguration {
+                    node_id: "node-b".into(),
+                    endpoint: "https://node-b.example.test/".into(),
+                    credential_secret_key: "node-b-token".into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let result = source
+            .invoke_with_context(
+                "select_authorized_app_endpoint",
+                serde_json::json!({"resource":"app:jellyfin"}),
+                handoff_context("alice", true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["endpoint"], "https://node-b.example.test/jellyfin");
+        assert_eq!(result["node_id"], "node-b");
+        assert_eq!(result["node_api_origin"], "https://node-b.example.test/");
+        assert_eq!(result["handoff"]["audience_node_id"], "node-b");
+        assert_eq!(result["handoff"]["resource"], "app:jellyfin");
+        assert!(
+            source
+                .invoke_with_context(
+                    "select_authorized_app_endpoint",
+                    serde_json::json!({"resource":"app:jellyfin"}),
+                    handoff_context("alice", false),
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn authorized_app_open_discovers_and_measures_routes_on_demand() {
+        let now = now_unix_seconds().unwrap();
+        let key_b = SigningKey::from_bytes(&[111; 32]);
+        let key_c = SigningKey::from_bytes(&[112; 32]);
+        let advertisement_b = advertisement(
+            &key_b,
+            "node-b",
+            "app:jellyfin",
+            "https://node-b.example.test/jellyfin",
+            500,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+        );
+        let advertisement_c = advertisement(
+            &key_c,
+            "node-c",
+            "app:jellyfin",
+            "https://node-c.example.test/jellyfin",
+            500,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+        );
+        let automatic_transport = Arc::new(AutomaticDiscoveryTransport {
+            advertisements: BTreeMap::from([
+                ("https://node-b.api.test/".into(), vec![advertisement_b]),
+                ("https://node-c.api.test/".into(), vec![advertisement_c]),
+            ]),
+            probe_delays: Arc::new(Mutex::new(BTreeMap::from([
+                ("https://node-b.api.test/".into(), Duration::from_millis(40)),
+                ("https://node-c.api.test/".into(), Duration::from_millis(2)),
+            ]))),
+            calls: Arc::default(),
+        });
+        let calls = automatic_transport.calls.clone();
+        let probe_delays = automatic_transport.probe_delays.clone();
+        let transport: Arc<dyn NodeTransport> = automatic_transport;
+        let secrets = Arc::new(TestSecrets::default());
+        secrets
+            .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &[110; 32])
+            .await
+            .unwrap();
+        secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "node-b-token", b"node-b-secret")
+            .await
+            .unwrap();
+        secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "node-c-token", b"node-c-secret")
+            .await
+            .unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        let source = NodesPlugin::with_secret_store_and_transport(secrets, Arc::clone(&transport));
+        configure_node_state(&source, state.clone(), "node-a");
+
+        for (node_id, key, endpoint, credential_secret_key) in [
+            ("node-b", &key_b, "https://node-b.api.test/", "node-b-token"),
+            ("node-c", &key_c, "https://node-c.api.test/", "node-c-token"),
+        ] {
+            state
+                .put(
+                    PEERS_NAMESPACE,
+                    node_id,
+                    &serde_json::to_string(&NodePeer {
+                        node_id: node_id.into(),
+                        identity_public_key: hex_encode(&key.verifying_key().to_bytes()),
+                        revoked: false,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            state
+                .put(
+                    TRANSPORT_CONFIG_NAMESPACE,
+                    node_id,
+                    &serde_json::to_string(&NodeTransportConfiguration {
+                        node_id: node_id.into(),
+                        endpoint: endpoint.into(),
+                        credential_secret_key: credential_secret_key.into(),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+
+        let alice = handoff_context("alice", true);
+        let bob = handoff_context("bob", true);
+        let bob_affinity_key = endpoint_affinity_key(bob.subject.id, "app:jellyfin");
+        let first = source
+            .invoke_with_context(
+                "select_authorized_app_endpoint",
+                serde_json::json!({"resource":"app:jellyfin"}),
+                alice.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["node_id"], "node-c");
+        let calls_after_first_open = calls.lock().unwrap().clone();
+        assert_eq!(calls_after_first_open.len(), 4);
+        assert!(
+            calls_after_first_open
+                .iter()
+                .any(|(_, op)| op == "list_endpoint_advertisements")
+        );
+        assert!(calls_after_first_open.iter().any(|(_, op)| op == "probe"));
+
+        // Fresh measurements are reused for later opens, so this remains demand-driven rather
+        // than turning app traffic into continuous peer polling.
+        let second = source
+            .invoke_with_context(
+                "select_authorized_app_endpoint",
+                serde_json::json!({"resource":"app:jellyfin"}),
+                bob,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second["node_id"], "node-c");
+        assert_eq!(calls.lock().unwrap().len(), calls_after_first_open.len());
+
+        // A fresh failed observation causes immediate failover, while the recovered peer is
+        // retried after a short failure cooldown even if another peer still has fresh latency.
+        probe_delays
+            .lock()
+            .unwrap()
+            .remove("https://node-c.api.test/");
+        let failed_probe = source
+            .measure_endpoint_latencies("app:jellyfin")
+            .await
+            .unwrap();
+        assert_eq!(
+            failed_probe["observations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|observation| observation["node_id"] == "node-c")
+                .unwrap()["reachable"],
+            false
+        );
+        let failover = source
+            .invoke_with_context(
+                "select_authorized_app_endpoint",
+                serde_json::json!({"resource":"app:jellyfin"}),
+                alice,
+            )
+            .await
+            .unwrap();
+        assert_eq!(failover["node_id"], "node-b");
+        state
+            .delete(ENDPOINT_AFFINITY_NAMESPACE, &bob_affinity_key)
+            .unwrap();
+
+        let peer_c = source.peer("node-c").unwrap();
+        let observation_key =
+            endpoint_observation_key(&peer_c.node_id, &peer_c.identity_public_key, "app:jellyfin");
+        let mut failed_observation: EndpointLatencyObservation = serde_json::from_str(
+            &state
+                .get(ENDPOINT_OBSERVATIONS_NAMESPACE, &observation_key)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        failed_observation.measured_at_unix_seconds = now_unix_seconds()
+            .unwrap()
+            .saturating_sub(MAX_FAILED_ENDPOINT_RETRY_SECONDS + 1);
+        state
+            .put(
+                ENDPOINT_OBSERVATIONS_NAMESPACE,
+                &observation_key,
+                &serde_json::to_string(&failed_observation).unwrap(),
+            )
+            .unwrap();
+        probe_delays
+            .lock()
+            .unwrap()
+            .insert("https://node-c.api.test/".into(), Duration::from_millis(2));
+
+        let recovered = source
+            .invoke_with_context(
+                "select_authorized_app_endpoint",
+                serde_json::json!({"resource":"app:jellyfin"}),
+                handoff_context("carol", true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered["node_id"], "node-c");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            calls_after_first_open.len() + 6
+        );
+    }
+
+    #[tokio::test]
+    async fn app_open_handoff_uses_local_authenticated_subject_and_acl() {
+        let issuer_key = SigningKey::from_bytes(&[73; 32]);
+        let destination_key = SigningKey::from_bytes(&[74; 32]);
+        let destination_state = StateStore::open(":memory:").unwrap();
+        let destination = node_plugin_with_identity(destination_state.clone(), "node-b", [74; 32]);
+        destination_state
+            .put(
+                PEERS_NAMESPACE,
+                "node-a",
+                &serde_json::to_string(&NodePeer {
+                    node_id: "node-a".into(),
+                    identity_public_key: hex_encode(&issuer_key.verifying_key().to_bytes()),
+                    revoked: false,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let now = now_unix_seconds().unwrap();
+        destination_state
+            .put(
+                ENDPOINTS_NAMESPACE,
+                "node-b",
+                &serde_json::to_string(&vec![advertisement(
+                    &destination_key,
+                    "node-b",
+                    "app:jellyfin",
+                    "https://node-b.example.test/jellyfin",
+                    3,
+                    now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                )])
+                .unwrap(),
+            )
+            .unwrap();
+        let subject = handoff_context("alice", true).subject;
+        let handoff = sign_handoff(&issuer_key, &subject, now, now + 30);
+
+        let request = |resource: &str, action: &str| {
+            serde_json::json!({
+                "handoff": handoff.clone(),
+                "resource": resource,
+                "action": action
+            })
+        };
+        assert!(
+            destination
+                .invoke_with_context(
+                    "validate_app_open_handoff",
+                    request("app:jellyfin", "app.open"),
+                    handoff_context("bob", true),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            destination
+                .invoke_with_context(
+                    "validate_app_open_handoff",
+                    request("app:jellyfin", "app.open"),
+                    handoff_context("alice", false),
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn app_open_handoff_rejects_expiry_resource_action_and_signature_mismatch() {
+        let signing_key = SigningKey::from_bytes(&[74; 32]);
+        let peer = NodePeer {
+            node_id: "node-a".into(),
+            identity_public_key: hex_encode(&signing_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        let subject = handoff_context("alice", true).subject;
+        let valid = sign_handoff(&signing_key, &subject, 100, 130);
+        validate_app_open_handoff(&valid, &peer, "node-b", "app:jellyfin", "app.open", 110)
+            .unwrap();
+
+        assert!(
+            validate_app_open_handoff(&valid, &peer, "node-b", "app:jellyfin", "app.open", 131,)
+                .is_err()
+        );
+        assert!(
+            validate_app_open_handoff(&valid, &peer, "node-b", "app:photos", "app.open", 110,)
+                .is_err()
+        );
+        assert!(
+            validate_app_open_handoff(&valid, &peer, "node-b", "app:jellyfin", "app.restart", 110,)
+                .is_err()
+        );
+
+        let mut altered = valid.clone();
+        altered.resource = "app:photos".into();
+        assert!(
+            validate_app_open_handoff(&altered, &peer, "node-b", "app:photos", "app.open", 110,)
+                .is_err()
+        );
+        let mut altered_subject = valid;
+        altered_subject.subject_id = uuid::Uuid::new_v4().to_string();
+        assert!(
+            validate_app_open_handoff(
+                &altered_subject,
+                &peer,
+                "node-b",
+                "app:jellyfin",
+                "app.open",
+                110,
+            )
+            .is_err()
+        );
+        let mut altered_endpoint = sign_handoff(&signing_key, &subject, 100, 130);
+        altered_endpoint.endpoint = "https://attacker.example.test/".into();
+        assert!(
+            validate_app_open_handoff(
+                &altered_endpoint,
+                &peer,
+                "node-b",
+                "app:jellyfin",
+                "app.open",
+                110,
+            )
+            .is_err()
+        );
+    }
+
     fn advertisement(
         signing_key: &SigningKey,
         node_id: &str,
@@ -1585,12 +5072,57 @@ mod tests {
         latency_millis: u32,
         expires_at_unix_seconds: u64,
     ) -> NodeEndpointAdvertisement {
+        advertisement_with_sequence(
+            signing_key,
+            node_id,
+            resource,
+            endpoint,
+            latency_millis,
+            expires_at_unix_seconds,
+            1,
+        )
+    }
+
+    fn advertisement_with_sequence(
+        signing_key: &SigningKey,
+        node_id: &str,
+        resource: &str,
+        endpoint: &str,
+        latency_millis: u32,
+        expires_at_unix_seconds: u64,
+        sequence: u64,
+    ) -> NodeEndpointAdvertisement {
+        advertisement_with_weight(
+            signing_key,
+            node_id,
+            resource,
+            endpoint,
+            latency_millis,
+            expires_at_unix_seconds,
+            (sequence, DEFAULT_ENDPOINT_CAPACITY_WEIGHT),
+        )
+    }
+
+    fn advertisement_with_weight(
+        signing_key: &SigningKey,
+        node_id: &str,
+        resource: &str,
+        endpoint: &str,
+        latency_millis: u32,
+        expires_at_unix_seconds: u64,
+        sequence_and_capacity_weight: (u64, u16),
+    ) -> NodeEndpointAdvertisement {
+        let (sequence, capacity_weight) = sequence_and_capacity_weight;
         let mut advertisement = NodeEndpointAdvertisement {
             version: ENDPOINT_ADVERTISEMENT_VERSION,
             node_id: node_id.into(),
             resource: resource.into(),
             endpoint: endpoint.into(),
             latency_millis,
+            capacity_weight,
+            sequence,
+            issued_at_unix_seconds: expires_at_unix_seconds
+                .saturating_sub(MAX_ENDPOINT_LIFETIME_SECONDS),
             expires_at_unix_seconds,
             signature: String::new(),
         };
@@ -1690,6 +5222,12 @@ mod tests {
                 .as_str(),
             "https://node.example.test/api/v1/plugins/nodes.core/operations/publish_endpoint"
         );
+        assert_eq!(
+            HttpsNodeTransport::operation_url(&endpoint, "list_endpoint_advertisements")
+                .unwrap()
+                .as_str(),
+            "https://node.example.test/api/v1/plugins/nodes.core/operations/list_endpoint_advertisements"
+        );
 
         for rejected in [
             "http://node.example.test/",
@@ -1713,6 +5251,23 @@ mod tests {
         let plugin = NodesPlugin::default();
         assert_eq!(
             plugin
+                .operation_resource(
+                    "discover_endpoints",
+                    &serde_json::json!({"resource":"app:photos"}),
+                )
+                .unwrap(),
+            "node-endpoint:app:photos"
+        );
+        assert!(
+            plugin
+                .operation_resource(
+                    "discover_endpoints",
+                    &serde_json::json!({"resource":"../unsafe"}),
+                )
+                .is_err()
+        );
+        assert_eq!(
+            plugin
                 .operation_resource("revoke_peer", &serde_json::json!({"node_id":"home-b"}))
                 .unwrap(),
             "node:home-b"
@@ -1722,6 +5277,22 @@ mod tests {
                 .operation_resource("revoke_peer", &serde_json::json!({"node_id":"../unsafe"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn endpoint_ingestion_operation_documents_the_current_signed_revision() {
+        let plugin = NodesPlugin::default();
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "publish_endpoint")
+            .unwrap();
+        assert_eq!(
+            operation.input_example["version"],
+            ENDPOINT_ADVERTISEMENT_VERSION
+        );
+        assert_eq!(operation.input_example["sequence"], 1);
+        assert!(operation.input_example["issued_at_unix_seconds"].is_number());
     }
 
     #[tokio::test]
@@ -1771,6 +5342,116 @@ mod tests {
             status["peers"][0]["identity_public_key"],
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
+    }
+
+    #[tokio::test]
+    async fn enrollment_conflicts_cannot_rebind_or_reactivate_a_revoked_identity() {
+        let now = now_unix_seconds().unwrap();
+        let current_key = SigningKey::from_bytes(&[31; 32]);
+        let replacement_key = SigningKey::from_bytes(&[32; 32]);
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"primary",
+                    "master_node_id":"primary",
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"secondary",
+                    "identity_public_key":hex_encode(&current_key.verifying_key().to_bytes()),
+                    "revoked":false,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let previous_identity_hint = advertisement(
+            &current_key,
+            "secondary",
+            "app:jellyfin",
+            "https://secondary.example.test/jellyfin",
+            5,
+            now + 60,
+        );
+        plugin
+            .invoke(
+                "publish_endpoint",
+                serde_json::to_value(previous_identity_hint).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let rebound_request = enrollment_request(&replacement_key, "secondary", now);
+        assert!(
+            plugin
+                .invoke(
+                    "accept_enrollment",
+                    serde_json::to_value(rebound_request).unwrap()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            plugin.peer("secondary").unwrap().identity_public_key,
+            hex_encode(&current_key.verifying_key().to_bytes())
+        );
+
+        // Key rotation is an explicit remove/re-enroll flow. Cached hints from the removed
+        // identity remain inert because route selection validates their signatures again.
+        plugin
+            .invoke("remove_peer", serde_json::json!({"node_id":"secondary"}))
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"secondary",
+                    "identity_public_key":hex_encode(&replacement_key.verifying_key().to_bytes()),
+                    "revoked":false,
+                }),
+            )
+            .await
+            .unwrap();
+        let selected = plugin
+            .invoke(
+                "select_endpoint",
+                serde_json::json!({"resource":"app:jellyfin"}),
+            )
+            .await
+            .unwrap();
+        assert!(selected.is_null());
+
+        plugin
+            .invoke("revoke_peer", serde_json::json!({"node_id":"secondary"}))
+            .await
+            .unwrap();
+        let reactivation_request = enrollment_request(&replacement_key, "secondary", now);
+        assert!(
+            plugin
+                .invoke(
+                    "accept_enrollment",
+                    serde_json::to_value(reactivation_request).unwrap(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(plugin.peer("secondary").unwrap().revoked);
     }
 
     #[tokio::test]
@@ -1878,6 +5559,220 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn on_demand_probe_uses_measured_latency_and_excludes_unreachable_nodes() {
+        let secrets = Arc::new(TestSecrets::default());
+        let transport = Arc::new(LatencyTransport::default());
+        transport.0.lock().unwrap().extend([
+            (
+                "https://near.example.test/".into(),
+                Duration::from_millis(5),
+            ),
+            (
+                "https://far.example.test/".into(),
+                Duration::from_millis(45),
+            ),
+        ]);
+        let plugin =
+            NodesPlugin::with_secret_store_and_transport(secrets.clone(), transport.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let near_key = SigningKey::from_bytes(&[41; 32]);
+        let far_key = SigningKey::from_bytes(&[42; 32]);
+        let now = now_unix_seconds().unwrap();
+        for (node_id, key, endpoint, advertised_latency, secret_key) in [
+            (
+                "home-near",
+                &near_key,
+                "https://near.example.test/",
+                900,
+                "near-token",
+            ),
+            (
+                "home-far",
+                &far_key,
+                "https://far.example.test/",
+                1,
+                "far-token",
+            ),
+        ] {
+            plugin
+                .invoke(
+                    "upsert_peer",
+                    serde_json::json!({
+                        "node_id": node_id,
+                        "identity_public_key": hex_encode(&key.verifying_key().to_bytes()),
+                        "revoked": false,
+                    }),
+                )
+                .await
+                .unwrap();
+            plugin
+                .invoke(
+                    "publish_endpoint",
+                    serde_json::to_value(advertisement(
+                        key,
+                        node_id,
+                        "app:jellyfin",
+                        endpoint,
+                        advertised_latency,
+                        now + 120,
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            secrets
+                .put(TRANSPORT_SECRET_NAMESPACE, secret_key, b"peer-token")
+                .await
+                .unwrap();
+            plugin
+                .invoke(
+                    "configure_transport",
+                    serde_json::json!({
+                        "node_id": node_id,
+                        "endpoint": endpoint,
+                        "credential_secret_key": secret_key,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        let offline_key = SigningKey::from_bytes(&[43; 32]);
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id": "home-offline",
+                    "identity_public_key": hex_encode(&offline_key.verifying_key().to_bytes()),
+                    "revoked": false,
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "publish_endpoint",
+                serde_json::to_value(advertisement(
+                    &offline_key,
+                    "home-offline",
+                    "app:jellyfin",
+                    "https://offline.example.test/",
+                    0,
+                    now + 120,
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "offline-token", b"peer-token")
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure_transport",
+                serde_json::json!({
+                    "node_id":"home-offline",
+                    "endpoint":"https://offline.example.test/",
+                    "credential_secret_key":"offline-token",
+                }),
+            )
+            .await
+            .unwrap();
+
+        let measured = plugin
+            .invoke(
+                "measure_endpoint_latencies",
+                serde_json::json!({"resource":"app:jellyfin"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(measured["observations"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            measured["observations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|observation| observation["node_id"] == "home-offline")
+                .unwrap()["reachable"],
+            false
+        );
+        let selected = plugin
+            .invoke(
+                "select_endpoint",
+                serde_json::json!({"resource":"app:jellyfin"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected["node_id"], "home-near");
+        assert_eq!(selected["latency_source"], "measured");
+
+        // A transiently unreachable peer must become eligible again as soon as a fresh probe
+        // succeeds; selection must not wait for the negative observation's TTL to expire.
+        transport.0.lock().unwrap().insert(
+            "https://offline.example.test/".into(),
+            Duration::from_millis(2),
+        );
+        let recovered_measurement = plugin
+            .invoke(
+                "measure_endpoint_latencies",
+                serde_json::json!({"resource":"app:jellyfin"}),
+            )
+            .await
+            .unwrap();
+        let recovered_observation = recovered_measurement["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|observation| observation["node_id"] == "home-offline")
+            .unwrap();
+        assert_eq!(recovered_observation["reachable"], true);
+        let recovered_selection = plugin
+            .invoke(
+                "select_endpoint",
+                serde_json::json!({"resource":"app:jellyfin"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered_selection["node_id"], "home-offline");
+        assert_eq!(recovered_selection["latency_source"], "measured");
+        assert_eq!(
+            recovered_selection["selection_latency_millis"],
+            recovered_observation["latency_millis"]
+        );
+
+        // Withdraw the failed endpoint before its short reachability suppression expires.
+        plugin
+            .invoke(
+                "report_endpoint_failure",
+                serde_json::json!({
+                    "node_id":"home-offline",
+                    "resource":"app:jellyfin",
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Once measurements age out, selection falls back to the signed advertised hint.
+        // Base this on the clock after probing: setup can cross a whole-second boundary, so
+        // adding the expiry interval to the earlier advertisement timestamp may leave the
+        // observation fresh for one more second and make this assertion timing-dependent.
+        let expired_at = now_unix_seconds().unwrap() + MAX_ENDPOINT_OBSERVATION_AGE_SECONDS + 1;
+        let fallback = plugin
+            .select_endpoint("app:jellyfin", expired_at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback["node_id"], "home-far");
+        assert_eq!(fallback["latency_source"], "advertised");
+    }
+
     #[test]
     fn endpoint_advertisements_reject_bad_signatures_and_unsafe_urls() {
         let key = SigningKey::from_bytes(&[7; 32]);
@@ -1899,10 +5794,674 @@ mod tests {
         let mut changed = valid.clone();
         changed.endpoint = "https://other.example.test".into();
         assert!(validate_advertisement(&changed, &peer, now).is_err());
+        let mut changed_capacity = valid.clone();
+        changed_capacity.capacity_weight = 2;
+        assert!(validate_advertisement(&changed_capacity, &peer, now).is_err());
+        let mut invalid_capacity = valid.clone();
+        invalid_capacity.capacity_weight = MAX_ENDPOINT_CAPACITY_WEIGHT + 1;
+        invalid_capacity.signature = hex_encode(
+            &key.sign(&advertisement_signing_bytes(&invalid_capacity))
+                .to_bytes(),
+        );
+        assert!(validate_advertisement(&invalid_capacity, &peer, now).is_err());
         let mut unsafe_url = valid;
         unsafe_url.endpoint = "http://home-b.example.test".into();
         unsafe_url.signature = "00".repeat(64);
         assert!(validate_advertisement(&unsafe_url, &peer, now).is_err());
+    }
+
+    #[tokio::test]
+    async fn endpoint_discovery_imports_only_fresh_signatures_from_known_peers() {
+        let transport = Arc::new(RoutedTransport::default());
+        let a_secrets = Arc::new(TestSecrets::default());
+        let node_a = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            a_secrets.clone(),
+            transport.clone(),
+        ));
+        let node_b = Arc::new(NodesPlugin::default());
+        let a_state = StateStore::open(":memory:").unwrap();
+        let b_state = StateStore::open(":memory:").unwrap();
+        node_a
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: a_state.clone(),
+            })
+            .await
+            .unwrap();
+        node_b
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: b_state.clone(),
+            })
+            .await
+            .unwrap();
+        node_a
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"mesh","local_node_id":"mesh-a","master_node_id":null}),
+            )
+            .await
+            .unwrap();
+        node_b
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"mesh","local_node_id":"mesh-b","master_node_id":null}),
+            )
+            .await
+            .unwrap();
+
+        let b_key = SigningKey::from_bytes(&[7; 32]);
+        let c_key = SigningKey::from_bytes(&[9; 32]);
+        for (plugin, node_id, identity_key) in [
+            (&*node_a, "mesh-b", &b_key),
+            (&*node_a, "mesh-c", &c_key),
+            (&*node_b, "mesh-c", &c_key),
+        ] {
+            plugin
+                .invoke(
+                    "upsert_peer",
+                    serde_json::json!({
+                        "node_id": node_id,
+                        "identity_public_key": hex_encode(&identity_key.verifying_key().to_bytes()),
+                        "revoked": false,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let now = now_unix_seconds().unwrap();
+        let fresh = advertisement(
+            &c_key,
+            "mesh-c",
+            "app:photos",
+            "https://mesh-c.test/photos",
+            8,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+        );
+        let forged = advertisement(
+            &b_key,
+            "mesh-c",
+            "app:photos",
+            "https://attacker.test/photos",
+            1,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+        );
+        let expired = advertisement(
+            &c_key,
+            "mesh-c",
+            "app:photos",
+            "https://expired.test/photos",
+            1,
+            now,
+        );
+        b_state
+            .put(
+                ENDPOINTS_NAMESPACE,
+                "mesh-c",
+                &serde_json::to_string(&vec![fresh, forged, expired]).unwrap(),
+            )
+            .unwrap();
+        transport.add_target("https://mesh-b.test/", "a-to-b", node_b.clone());
+        a_secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "mesh-b-token", b"a-to-b")
+            .await
+            .unwrap();
+        node_a
+            .invoke(
+                "configure_transport",
+                serde_json::json!({
+                    "node_id":"mesh-b",
+                    "endpoint":"https://mesh-b.test/",
+                    "credential_secret_key":"mesh-b-token",
+                }),
+            )
+            .await
+            .unwrap();
+
+        let discovered = node_a
+            .invoke(
+                "discover_endpoints",
+                serde_json::json!({"resource":"app:photos"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(discovered["complete"], true);
+        assert_eq!(discovered["peers_queried"], 1);
+        assert_eq!(discovered["advertisements_imported"], 1);
+        let selected = node_a
+            .invoke(
+                "select_endpoint",
+                serde_json::json!({"resource":"app:photos"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected["node_id"], "mesh-c");
+        assert_eq!(selected["endpoint"], "https://mesh-c.test/photos");
+        let listed = node_b
+            .invoke(
+                "list_endpoint_advertisements",
+                serde_json::json!({"resource":"app:photos"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["endpoint"], "https://mesh-c.test/photos");
+    }
+
+    #[tokio::test]
+    async fn endpoint_discovery_keeps_processing_healthy_peers_after_a_revision_conflict() {
+        let transport = Arc::new(RoutedTransport::default());
+        let secrets = Arc::new(TestSecrets::default());
+        let node_a = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            secrets.clone(),
+            transport.clone(),
+        ));
+        let node_b = Arc::new(NodesPlugin::default());
+        let node_c = Arc::new(NodesPlugin::default());
+        let a_state = StateStore::open(":memory:").unwrap();
+        let b_state = StateStore::open(":memory:").unwrap();
+        let c_state = StateStore::open(":memory:").unwrap();
+        for (plugin, state, local_node_id) in [
+            (&*node_a, a_state.clone(), "mesh-a"),
+            (&*node_b, b_state.clone(), "mesh-b"),
+            (&*node_c, c_state.clone(), "mesh-c"),
+        ] {
+            plugin
+                .init(PluginContext {
+                    events: EventBus::default(),
+                    state,
+                })
+                .await
+                .unwrap();
+            plugin
+                .invoke(
+                    "configure",
+                    serde_json::json!({
+                        "mode":"mesh",
+                        "local_node_id":local_node_id,
+                        "master_node_id":null
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let b_key = SigningKey::from_bytes(&[61; 32]);
+        let c_key = SigningKey::from_bytes(&[62; 32]);
+        let d_key = SigningKey::from_bytes(&[63; 32]);
+        for (plugin, node_id, key) in [
+            (&*node_a, "mesh-b", &b_key),
+            (&*node_a, "mesh-c", &c_key),
+            (&*node_a, "mesh-d", &d_key),
+            (&*node_b, "mesh-c", &c_key),
+            (&*node_c, "mesh-d", &d_key),
+        ] {
+            plugin
+                .invoke(
+                    "upsert_peer",
+                    serde_json::json!({
+                        "node_id":node_id,
+                        "identity_public_key":hex_encode(&key.verifying_key().to_bytes()),
+                        "revoked":false,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let now = now_unix_seconds().unwrap();
+        let current_c = advertisement_with_sequence(
+            &c_key,
+            "mesh-c",
+            "app:photos",
+            "https://mesh-c.test/photos-v2",
+            5,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            2,
+        );
+        node_a
+            .upsert_endpoint_advertisement(current_c.clone())
+            .unwrap();
+        let stale_c = advertisement_with_sequence(
+            &c_key,
+            "mesh-c",
+            "app:photos",
+            "https://mesh-c.test/photos-v1",
+            1,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            1,
+        );
+        node_b.upsert_endpoint_advertisement(stale_c).unwrap();
+        let fresh_d = advertisement_with_sequence(
+            &d_key,
+            "mesh-d",
+            "app:photos",
+            "https://mesh-d.test/photos",
+            12,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            1,
+        );
+        node_c
+            .upsert_endpoint_advertisement(fresh_d.clone())
+            .unwrap();
+
+        for (peer_id, endpoint, token, target) in [
+            ("mesh-b", "https://mesh-b.test/", "a-to-b", node_b.clone()),
+            ("mesh-c", "https://mesh-c.test/", "a-to-c", node_c.clone()),
+        ] {
+            transport.add_target(endpoint, token, target);
+            secrets
+                .put(
+                    TRANSPORT_SECRET_NAMESPACE,
+                    &format!("{peer_id}-token"),
+                    token.as_bytes(),
+                )
+                .await
+                .unwrap();
+            node_a
+                .invoke(
+                    "configure_transport",
+                    serde_json::json!({
+                        "node_id":peer_id,
+                        "endpoint":endpoint,
+                        "credential_secret_key":format!("{peer_id}-token"),
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let result = node_a
+            .invoke(
+                "discover_endpoints",
+                serde_json::json!({"resource":"app:photos"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["complete"], false);
+        assert_eq!(result["peers_queried"], 2);
+        assert_eq!(result["advertisements_imported"], 1);
+        let peer_results = result["results"].as_array().unwrap();
+        let b_result = peer_results
+            .iter()
+            .find(|entry| entry["node_id"] == "mesh-b")
+            .unwrap();
+        let c_result = peer_results
+            .iter()
+            .find(|entry| entry["node_id"] == "mesh-c")
+            .unwrap();
+        assert_eq!(b_result["success"], false);
+        assert_eq!(c_result["success"], true);
+        assert_eq!(
+            node_a.endpoint_advertisements("mesh-c").unwrap(),
+            vec![current_c]
+        );
+        assert_eq!(
+            node_a.endpoint_advertisements("mesh-d").unwrap(),
+            vec![fresh_d]
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_inventory_is_bounded_but_existing_resources_can_be_refreshed() {
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        for index in 0..MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE {
+            plugin
+                .upsert_endpoint_advertisement(NodeEndpointAdvertisement {
+                    version: ENDPOINT_ADVERTISEMENT_VERSION,
+                    node_id: "peer".into(),
+                    resource: format!("app:service-{index}"),
+                    endpoint: format!("https://peer.test/service-{index}"),
+                    latency_millis: 1,
+                    capacity_weight: DEFAULT_ENDPOINT_CAPACITY_WEIGHT,
+                    sequence: 1,
+                    issued_at_unix_seconds: 0,
+                    expires_at_unix_seconds: 0,
+                    signature: String::new(),
+                })
+                .unwrap();
+        }
+        let overflow = NodeEndpointAdvertisement {
+            version: ENDPOINT_ADVERTISEMENT_VERSION,
+            node_id: "peer".into(),
+            resource: "app:overflow".into(),
+            endpoint: "https://peer.test/overflow".into(),
+            latency_millis: 1,
+            capacity_weight: DEFAULT_ENDPOINT_CAPACITY_WEIGHT,
+            sequence: 1,
+            issued_at_unix_seconds: 0,
+            expires_at_unix_seconds: 0,
+            signature: String::new(),
+        };
+        assert!(plugin.upsert_endpoint_advertisement(overflow).is_err());
+
+        let refreshed = NodeEndpointAdvertisement {
+            version: ENDPOINT_ADVERTISEMENT_VERSION,
+            node_id: "peer".into(),
+            resource: "app:service-0".into(),
+            endpoint: "https://peer.test/refreshed".into(),
+            latency_millis: 1,
+            capacity_weight: DEFAULT_ENDPOINT_CAPACITY_WEIGHT,
+            sequence: 2,
+            issued_at_unix_seconds: 0,
+            expires_at_unix_seconds: 0,
+            signature: String::new(),
+        };
+        plugin.upsert_endpoint_advertisement(refreshed).unwrap();
+        assert_eq!(plugin.endpoint_advertisements("peer").unwrap().len(), 256);
+    }
+
+    #[tokio::test]
+    async fn endpoint_revisions_reject_replays_and_conflicting_content() {
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[31; 32]);
+        let now = now_unix_seconds().unwrap();
+        let newest = advertisement_with_sequence(
+            &signing_key,
+            "peer",
+            "app:photos",
+            "https://node-new.test/photos",
+            10,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            2,
+        );
+        plugin
+            .upsert_endpoint_advertisement(newest.clone())
+            .unwrap();
+
+        let delayed = advertisement_with_sequence(
+            &signing_key,
+            "peer",
+            "app:photos",
+            "https://node-old.test/photos",
+            5,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            1,
+        );
+        assert!(plugin.upsert_endpoint_advertisement(delayed).is_err());
+
+        let equivocation = advertisement_with_sequence(
+            &signing_key,
+            "peer",
+            "app:photos",
+            "https://node-conflict.test/photos",
+            10,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            2,
+        );
+        assert!(plugin.upsert_endpoint_advertisement(equivocation).is_err());
+        // Equivocation removes the contested route and quarantines the whole revision. Neither
+        // original nor conflicting signed bytes may restore it; only a newer sequence can.
+        assert!(plugin.endpoint_advertisements("peer").unwrap().is_empty());
+        assert!(
+            plugin
+                .upsert_endpoint_advertisement(newest.clone())
+                .is_err()
+        );
+        assert!(plugin.endpoint_advertisements("peer").unwrap().is_empty());
+        let restored = advertisement_with_sequence(
+            &signing_key,
+            "peer",
+            "app:photos",
+            "https://node-newer.test/photos",
+            11,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            3,
+        );
+        plugin
+            .upsert_endpoint_advertisement(restored.clone())
+            .unwrap();
+        let stored = plugin.endpoint_advertisements("peer").unwrap();
+        assert_eq!(stored, vec![restored]);
+
+        let mut legacy_downgrade = stored[0].clone();
+        legacy_downgrade.version = 1;
+        legacy_downgrade.sequence = 0;
+        legacy_downgrade.issued_at_unix_seconds = 0;
+        legacy_downgrade.endpoint = "https://legacy-rollback.test/photos".into();
+        legacy_downgrade.signature = hex_encode(
+            &signing_key
+                .sign(&advertisement_signing_bytes(&legacy_downgrade))
+                .to_bytes(),
+        );
+        assert!(
+            plugin
+                .upsert_endpoint_advertisement(legacy_downgrade)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_discovery_batch_conflict_rolls_back_all_imports() {
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let node_z_key = SigningKey::from_bytes(&[47; 32]);
+        let now = now_unix_seconds().unwrap();
+        let existing = advertisement_with_sequence(
+            &node_z_key,
+            "node-z",
+            "app:photos",
+            "https://node-z.test/photos-v2",
+            2,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            2,
+        );
+        plugin
+            .upsert_endpoint_advertisement(existing.clone())
+            .unwrap();
+
+        let node_a_key = SigningKey::from_bytes(&[48; 32]);
+        let new_first = advertisement(
+            &node_a_key,
+            "node-a",
+            "app:photos",
+            "https://node-a.test/photos",
+            1,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+        );
+        let stale_later = advertisement_with_sequence(
+            &node_z_key,
+            "node-z",
+            "app:photos",
+            "https://node-z.test/photos-v1",
+            1,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            1,
+        );
+
+        assert!(
+            plugin
+                .upsert_endpoint_advertisements(vec![new_first, stale_later])
+                .is_err()
+        );
+        assert!(plugin.endpoint_advertisements("node-a").unwrap().is_empty());
+        assert_eq!(
+            plugin.endpoint_advertisements("node-z").unwrap(),
+            vec![existing]
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_sequences_are_durable_per_resource() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let database = std::env::temp_dir().join(format!(
+            "homekhelper-node-endpoint-sequences-{}-{unique}.db",
+            std::process::id()
+        ));
+        assert!(!database.exists());
+        let state = StateStore::open(&database).unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            plugin
+                .next_endpoint_sequence("node-a", "app:photos")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            plugin
+                .next_endpoint_sequence("node-a", "app:photos")
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            plugin
+                .next_endpoint_sequence("node-a", "app:music")
+                .unwrap(),
+            1
+        );
+        drop(plugin);
+        drop(state);
+
+        let reloaded = NodesPlugin::default();
+        reloaded
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(&database).unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reloaded
+                .next_endpoint_sequence("node-a", "app:photos")
+                .unwrap(),
+            3
+        );
+        drop(reloaded);
+        std::fs::remove_file(&database).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_endpoint_publications_receive_unique_sequences() {
+        const WORKERS: usize = 16;
+        const SEQUENCES_PER_WORKER: usize = 32;
+
+        let plugin = Arc::new(NodesPlugin::default());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(WORKERS));
+        let workers = (0..WORKERS)
+            .map(|_| {
+                let plugin = plugin.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (0..SEQUENCES_PER_WORKER)
+                        .map(|_| {
+                            plugin
+                                .next_endpoint_sequence("node-a", "app:photos")
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut sequences = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        sequences.sort_unstable();
+        assert_eq!(sequences.len(), WORKERS * SEQUENCES_PER_WORKER);
+        assert_eq!(
+            sequences,
+            (1..=(WORKERS * SEQUENCES_PER_WORKER) as u64).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn legacy_v1_endpoint_signatures_remain_verifiable() {
+        let signing_key = SigningKey::from_bytes(&[33; 32]);
+        let now = now_unix_seconds().unwrap();
+        // Match a V1 JSON row written before sequence and issue-time fields existed.
+        let mut legacy: NodeEndpointAdvertisement = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "node_id": "peer",
+            "resource": "app:photos",
+            "endpoint": "https://node.test/photos",
+            "latency_millis": 12,
+            "expires_at_unix_seconds": now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            "signature": "",
+        }))
+        .unwrap();
+        legacy.signature = hex_encode(
+            &signing_key
+                .sign(&advertisement_signing_bytes(&legacy))
+                .to_bytes(),
+        );
+        let peer = NodePeer {
+            node_id: "peer".into(),
+            identity_public_key: hex_encode(&signing_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        assert!(validate_advertisement(&legacy, &peer, now).is_ok());
+    }
+
+    #[test]
+    fn v2_endpoint_signatures_keep_default_weight_and_reject_unsigned_weight() {
+        let signing_key = SigningKey::from_bytes(&[34; 32]);
+        let now = now_unix_seconds().unwrap();
+        let mut legacy: NodeEndpointAdvertisement = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "node_id": "peer",
+            "resource": "app:photos",
+            "endpoint": "https://node.test/photos",
+            "latency_millis": 12,
+            "sequence": 1,
+            "issued_at_unix_seconds": now,
+            "expires_at_unix_seconds": now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            "signature": "",
+        }))
+        .unwrap();
+        legacy.signature = hex_encode(
+            &signing_key
+                .sign(&advertisement_signing_bytes(&legacy))
+                .to_bytes(),
+        );
+        let peer = NodePeer {
+            node_id: "peer".into(),
+            identity_public_key: hex_encode(&signing_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        assert_eq!(legacy.capacity_weight, DEFAULT_ENDPOINT_CAPACITY_WEIGHT);
+        assert!(validate_advertisement(&legacy, &peer, now).is_ok());
+        legacy.capacity_weight = 2;
+        assert!(validate_advertisement(&legacy, &peer, now).is_err());
     }
 
     #[tokio::test]
@@ -2078,6 +6637,70 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|rule| !rule.id.starts_with("node-policy."))
+        );
+
+        // Switching the configured primary replaces, rather than accumulating, the previous
+        // authority's policy namespace.
+        let replacement_key = SigningKey::from_bytes(&[22; 32]);
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"primary-next",
+                    "identity_public_key":hex_encode(&replacement_key.verifying_key().to_bytes()),
+                    "revoked":false
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"secondary",
+                    "master_node_id":"primary-next"
+                }),
+            )
+            .await
+            .unwrap();
+        let replacement_snapshot = policy_snapshot(
+            &replacement_key,
+            "primary-next",
+            1,
+            now,
+            vec![AclRule {
+                id: "replacement-policy".into(),
+                priority: 10,
+                subject: AclSubject::Group("new-family".into()),
+                resource: "file:shared/*".into(),
+                action: "file.read".into(),
+                effect: AclEffect::Allow,
+            }],
+        );
+        plugin
+            .invoke(
+                "apply_policy_snapshot",
+                serde_json::to_value(replacement_snapshot).unwrap(),
+            )
+            .await
+            .unwrap();
+        let final_rules = policy.rules().unwrap();
+        assert!(
+            final_rules
+                .iter()
+                .any(|rule| rule.id == "local-break-glass")
+        );
+        assert!(
+            final_rules
+                .iter()
+                .any(|rule| rule.id == replicated_rule_id("primary-next", "replacement-policy"))
+        );
+        assert!(
+            final_rules
+                .iter()
+                .all(|rule| !rule.id.starts_with("node-policy.")
+                    || rule.id == replicated_rule_id("primary-next", "replacement-policy"))
         );
     }
 
@@ -2327,6 +6950,16 @@ mod tests {
                 .iter()
                 .any(|rule| rule.id == replicated_rule_id("primary", "family-jellyfin"))
         );
+        assert!(
+            primary
+                .invoke(
+                    "sync_policy_to_peer",
+                    serde_json::json!({"node_id":"secondary","sequence":1}),
+                )
+                .await
+                .is_err(),
+            "a repeated policy revision must not be re-signed with different issue times"
+        );
 
         let status = primary
             .invoke("status", serde_json::json!({}))
@@ -2337,6 +6970,284 @@ mod tests {
             "https://secondary.test/"
         );
         assert_eq!(status["transports"][0]["configured"], true);
+    }
+
+    #[tokio::test]
+    async fn primary_policy_sync_fans_out_with_persistent_sequences_and_reports_partial_failure() {
+        let transport = Arc::new(RecordedTransport::default());
+        let secrets = Arc::new(TestSecrets::default());
+        secrets
+            .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &[91; 32])
+            .await
+            .unwrap();
+        secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "secondary-a-token", b"token-a")
+            .await
+            .unwrap();
+        let plugin =
+            NodesPlugin::with_secret_store_and_transport(secrets.clone(), transport.clone());
+        let state = StateStore::open(":memory:").unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"primary",
+                    "master_node_id":"primary"
+                }),
+            )
+            .await
+            .unwrap();
+
+        let peer_key = SigningKey::from_bytes(&[92; 32]);
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"secondary-a",
+                    "identity_public_key":hex_encode(&peer_key.verifying_key().to_bytes()),
+                    "revoked":false
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure_transport",
+                serde_json::json!({
+                    "node_id":"secondary-a",
+                    "endpoint":"https://secondary-a.test/",
+                    "credential_secret_key":"secondary-a-token"
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"secondary-unconfigured",
+                    "identity_public_key":hex_encode(&SigningKey::from_bytes(&[93; 32]).verifying_key().to_bytes()),
+                    "revoked":false
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"secondary-revoked",
+                    "identity_public_key":hex_encode(&SigningKey::from_bytes(&[94; 32]).verifying_key().to_bytes()),
+                    "revoked":true
+                }),
+            )
+            .await
+            .unwrap();
+
+        PolicyEngine::new(state)
+            .upsert_rule(&AclRule {
+                id: "family-media".into(),
+                priority: 10,
+                subject: AclSubject::Group("family".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+
+        let first = plugin
+            .invoke("sync_policy_to_secondaries", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(first["sequence"], 1);
+        assert_eq!(first["secondaries_attempted"], 2);
+        assert_eq!(first["complete"], false);
+        assert_eq!(first["results"][0]["node_id"], "secondary-a");
+        assert_eq!(first["results"][0]["success"], true);
+        assert_eq!(first["results"][1]["node_id"], "secondary-unconfigured");
+        assert_eq!(first["results"][1]["success"], false);
+        assert_eq!(transport.0.lock().unwrap().len(), 1);
+
+        let second = plugin
+            .invoke("sync_policy_to_secondaries", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(second["sequence"], 2);
+        let calls = transport.0.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].2, "apply_policy_snapshot");
+        assert_eq!(calls[1].2, "apply_policy_snapshot");
+        let first_snapshot: NodePolicySnapshot =
+            serde_json::from_value(calls[0].3.clone()).unwrap();
+        let second_snapshot: NodePolicySnapshot =
+            serde_json::from_value(calls[1].3.clone()).unwrap();
+        assert_eq!(first_snapshot.sequence, 1);
+        assert_eq!(second_snapshot.sequence, 2);
+        assert_eq!(
+            serde_json::to_value(&first_snapshot.rules).unwrap(),
+            serde_json::to_value(&second_snapshot.rules).unwrap()
+        );
+        validate_policy_snapshot(
+            &second_snapshot,
+            &NodePeer {
+                node_id: "primary".into(),
+                identity_public_key: hex_encode(
+                    &SigningKey::from_bytes(&[91; 32]).verifying_key().to_bytes(),
+                ),
+                revoked: false,
+            },
+            now_unix_seconds().unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn primary_replicates_policy_changes_automatically_from_durable_revision() {
+        let transport = Arc::new(RecordedTransport::default());
+        let secrets = Arc::new(TestSecrets::default());
+        secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "secondary-token", b"token")
+            .await
+            .unwrap();
+        let events = EventBus::default();
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin =
+            NodesPlugin::with_secret_store_and_transport(secrets.clone(), transport.clone());
+        plugin
+            .init(PluginContext {
+                events: events.clone(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"primary",
+                    "master_node_id":"primary"
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"secondary",
+                    "identity_public_key":hex_encode(&SigningKey::from_bytes(&[95; 32]).verifying_key().to_bytes()),
+                    "revoked":false
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure_transport",
+                serde_json::json!({
+                    "node_id":"secondary",
+                    "endpoint":"https://secondary.test/",
+                    "credential_secret_key":"secondary-token"
+                }),
+            )
+            .await
+            .unwrap();
+        plugin.start().await.unwrap();
+
+        PolicyEngine::with_events(state.clone(), events)
+            .upsert_rule(&AclRule {
+                id: "family-media".into(),
+                priority: 10,
+                subject: AclSubject::Group("family".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if state
+                    .get(POLICY_REPLICATION_ACK_NAMESPACE, POLICY_REPLICATION_ACK_KEY)
+                    .unwrap()
+                    .as_deref()
+                    == Some("1")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("policy event should be replicated and acknowledged");
+
+        let calls = transport.0.lock().unwrap().clone();
+        assert!(calls.iter().any(|call| call.2 == "apply_policy_snapshot"));
+        let latest: NodePolicySnapshot = serde_json::from_value(
+            calls
+                .iter()
+                .rev()
+                .find(|call| call.2 == "apply_policy_snapshot")
+                .unwrap()
+                .3
+                .clone(),
+        )
+        .unwrap();
+        assert!(latest.sequence >= 1);
+        assert_eq!(latest.rules.len(), 1);
+        assert_eq!(latest.rules[0].id, "family-media");
+        secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "secondary-b-token", b"token-b")
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"secondary-b",
+                    "identity_public_key":hex_encode(&SigningKey::from_bytes(&[96; 32]).verifying_key().to_bytes()),
+                    "revoked":false
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure_transport",
+                serde_json::json!({
+                    "node_id":"secondary-b",
+                    "endpoint":"https://secondary-b.test/",
+                    "credential_secret_key":"secondary-b-token"
+                }),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if transport
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|call| call.0 == "https://secondary-b.test/")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("newly configured secondary should receive the current snapshot");
+        plugin.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -2464,6 +7375,7 @@ mod tests {
             .unwrap();
         assert_eq!(broadcast["complete"], true);
         assert_eq!(broadcast["deliveries"].as_array().unwrap().len(), 2);
+        assert_eq!(node_a.endpoint_advertisements("mesh-a").unwrap().len(), 1);
         for node in [&node_b, &node_c] {
             assert_eq!(
                 node.invoke(
@@ -2495,6 +7407,8 @@ mod tests {
             .await
             .unwrap();
         }
+        assert_eq!(node_b.endpoint_advertisements("mesh-b").unwrap().len(), 1);
+        assert_eq!(node_c.endpoint_advertisements("mesh-c").unwrap().len(), 1);
         assert_eq!(
             node_a
                 .invoke(
@@ -2505,15 +7419,27 @@ mod tests {
                 .unwrap()["node_id"],
             "mesh-b"
         );
-        node_a
+
+        // Simulate a network partition by dropping B's routed transport while keeping its
+        // signed advertisement and membership intact. A fresh probe must select C without
+        // withdrawing B's endpoint or weakening the enrollment checks.
+        transport.remove_target("https://mesh-b.test/");
+        let partitioned = node_a
             .invoke(
-                "report_endpoint_failure",
-                serde_json::json!({"node_id":"mesh-b","resource":"app:dashboard"}),
+                "measure_endpoint_latencies",
+                serde_json::json!({"resource":"app:dashboard"}),
             )
             .await
             .unwrap();
-        // A's own endpoint is never stored as a local candidate, so after B is withdrawn C is
-        // the remaining remote target.
+        assert_eq!(
+            partitioned["observations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|observation| observation["node_id"] == "mesh-b")
+                .unwrap()["reachable"],
+            false
+        );
         assert_eq!(
             node_a
                 .invoke(
@@ -2524,6 +7450,46 @@ mod tests {
                 .unwrap()["node_id"],
             "mesh-c"
         );
+
+        // Restore B's authenticated transport and measure again before the failure cache TTL.
+        transport.add_target("https://mesh-b.test/", "a-to-b", node_b.clone());
+        let reconnected = node_a
+            .invoke(
+                "measure_endpoint_latencies",
+                serde_json::json!({"resource":"app:dashboard"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reconnected["observations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|observation| observation["node_id"] == "mesh-b")
+                .unwrap()["reachable"],
+            true
+        );
+        node_a
+            .invoke(
+                "report_endpoint_failure",
+                serde_json::json!({"node_id":"mesh-c","resource":"app:dashboard"}),
+            )
+            .await
+            .unwrap();
+        // A's own endpoint is never stored as a local candidate; after C is withdrawn, the
+        // recovered B route is available immediately, with the new measured observation.
+        let recovered_selection = node_a
+            .invoke(
+                "select_endpoint",
+                serde_json::json!({"resource":"app:dashboard"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered_selection["node_id"], "mesh-b",
+            "the recovered peer should be selected before a negative observation expires"
+        );
+        assert_eq!(recovered_selection["latency_source"], "measured");
     }
 
     #[tokio::test]

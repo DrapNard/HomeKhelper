@@ -1,15 +1,21 @@
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
+use homekhelper_module_apps::SecretEnvironment;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier,
+    UiContribution,
 };
-use homekhelper_privileged::{ContainerAction, ContainerDevice, ContainerPort, ContainerVolume};
+use homekhelper_privileged::{
+    ContainerAction, ContainerDevice, ContainerEnvironment, ContainerPort, ContainerVolume,
+};
 #[cfg(not(target_os = "macos"))]
 use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
+use homekhelper_secrets::SecretStore;
 #[cfg(target_os = "macos")]
 use std::{ffi::OsString, process::Stdio};
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 #[cfg(not(target_os = "macos"))]
@@ -32,6 +38,7 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub struct PodmanPlugin {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     socket: PathBuf,
+    secrets: Option<Arc<dyn SecretStore>>,
 }
 
 impl PodmanPlugin {
@@ -42,6 +49,14 @@ impl PodmanPlugin {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            secrets: None,
+        }
+    }
+
+    pub fn with_secret_store(socket: impl Into<PathBuf>, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            socket: socket.into(),
+            secrets: Some(secrets),
         }
     }
 
@@ -74,15 +89,47 @@ impl PodmanPlugin {
         network: Option<String>,
         confirmation: Option<String>,
     ) -> Result<serde_json::Value> {
+        self.call_with_environment(
+            action,
+            id,
+            None,
+            image,
+            devices,
+            ports,
+            volumes,
+            Vec::new(),
+            network,
+            confirmation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_environment(
+        &self,
+        action: ContainerAction,
+        id: Option<String>,
+        new_id: Option<String>,
+        image: Option<String>,
+        devices: Vec<ContainerDevice>,
+        ports: Vec<ContainerPort>,
+        volumes: Vec<ContainerVolume>,
+        environment: Vec<ContainerEnvironment>,
+        network: Option<String>,
+        confirmation: Option<String>,
+    ) -> Result<serde_json::Value> {
+        validate_container_environment(&environment, matches!(action, ContainerAction::Create))?;
         #[cfg(target_os = "macos")]
         {
             call_macos_podman(
                 action,
                 id,
+                new_id,
                 image,
                 devices,
                 ports,
                 volumes,
+                environment,
                 network,
                 confirmation,
             )
@@ -90,18 +137,27 @@ impl PodmanPlugin {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let timeout = if matches!(&action, ContainerAction::RecompressManagedVolume) {
+                Duration::from_secs(
+                    homekhelper_privileged::MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS + 30,
+                )
+            } else {
+                HELPER_TIMEOUT
+            };
             let request = serde_json::to_vec(&PrivilegedRequest::Container {
                 runtime: ContainerRuntime::Podman,
                 action,
                 id,
+                new_id,
                 image,
                 devices,
                 ports,
                 volumes,
+                environment,
                 network,
                 confirmation,
             })?;
-            let response = tokio::time::timeout(HELPER_TIMEOUT, async {
+            let response = tokio::time::timeout(timeout, async {
                 let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
                 stream.write_all(&request).await?;
                 stream.shutdown().await?;
@@ -151,7 +207,10 @@ fn macos_home() -> Result<OsString> {
 }
 
 #[cfg(target_os = "macos")]
-async fn run_macos_podman(arguments: Vec<String>) -> Result<serde_json::Value> {
+async fn run_macos_podman(
+    arguments: Vec<String>,
+    environment: &[ContainerEnvironment],
+) -> Result<serde_json::Value> {
     let home = macos_home()?;
     let output = tokio::time::timeout(HELPER_TIMEOUT, async {
         let mut command = Command::new(podman_binary());
@@ -164,6 +223,9 @@ async fn run_macos_podman(arguments: Vec<String>) -> Result<serde_json::Value> {
             .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for variable in environment {
+            command.env(&variable.name, &variable.value);
+        }
         let child = command.spawn()?;
         Ok::<_, anyhow::Error>(child.wait_with_output().await?)
     })
@@ -188,7 +250,6 @@ async fn run_macos_podman(arguments: Vec<String>) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"output": output}))
 }
 
-#[cfg(target_os = "macos")]
 fn valid_image(value: &str) -> bool {
     let Some((repository, digest)) = value.split_once("@sha256:") else {
         return false;
@@ -251,10 +312,12 @@ fn macos_volume_name(container: &str, volume: &ContainerVolume) -> Result<String
 async fn call_macos_podman(
     action: ContainerAction,
     id: Option<String>,
+    new_id: Option<String>,
     image: Option<String>,
     devices: Vec<ContainerDevice>,
     ports: Vec<ContainerPort>,
     volumes: Vec<ContainerVolume>,
+    environment: Vec<ContainerEnvironment>,
     network: Option<String>,
     confirmation: Option<String>,
 ) -> Result<serde_json::Value> {
@@ -305,14 +368,7 @@ async fn call_macos_podman(
                 if port.host_port == 0 || port.container_port == 0 {
                     bail!("published port is invalid")
                 }
-                let protocol = match port.protocol {
-                    homekhelper_privileged::ContainerPortProtocol::Tcp => "",
-                    homekhelper_privileged::ContainerPortProtocol::Udp => "/udp",
-                };
-                args.extend([
-                    "--publish".into(),
-                    format!("{}:{}{protocol}", port.host_port, port.container_port),
-                ]);
+                args.extend(["--publish".into(), port.publish_argument()]);
             }
             for volume in volumes {
                 let name = macos_volume_name(&id, &volume)?;
@@ -326,6 +382,9 @@ async fn call_macos_podman(
                         if volume.read_only { ",readonly" } else { "" }
                     ),
                 ]);
+            }
+            for variable in &environment {
+                args.extend(["--env".into(), variable.name.clone()]);
             }
             args.push(image);
             args
@@ -369,6 +428,10 @@ async fn call_macos_podman(
             validated_id(id)?,
         ],
         ContainerAction::Remove => vec!["rm".into(), validated_id(id)?],
+        ContainerAction::Rename => {
+            let _ = (id, new_id);
+            bail!("transactional container rename is unsupported for Podman on macOS")
+        }
         ContainerAction::PurgeManagedVolumes => {
             let _ = confirmation;
             // Podman's volume API on macOS is backed by its Linux VM. A safe purge needs the
@@ -378,8 +441,43 @@ async fn call_macos_podman(
         ContainerAction::SetManagedVolumeCompression => {
             bail!("Btrfs compression is unsupported for Podman on macOS")
         }
+        ContainerAction::RecompressManagedVolume => {
+            bail!("Btrfs recompression is unsupported for Podman on macOS")
+        }
     };
-    run_macos_podman(args).await
+    run_macos_podman(args, &environment).await
+}
+
+fn validate_container_environment(
+    environment: &[ContainerEnvironment],
+    allowed: bool,
+) -> Result<()> {
+    if !allowed && !environment.is_empty() {
+        bail!("container environment values are only valid when creating a container")
+    }
+    if environment.len() > homekhelper_privileged::MAX_CONTAINER_ENVIRONMENT_VARIABLES {
+        bail!("too many container environment variables")
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for variable in environment {
+        let mut bytes = variable.name.bytes();
+        if variable.name.len() > 128
+            || !matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !names.insert(variable.name.as_str())
+            || variable.value.contains('\0')
+        {
+            bail!("container environment variable is invalid")
+        }
+        total = total
+            .saturating_add(variable.name.len())
+            .saturating_add(variable.value.len());
+        if total > homekhelper_privileged::MAX_CONTAINER_ENVIRONMENT_BYTES {
+            bail!("container environment values exceed their size limit")
+        }
+    }
+    Ok(())
 }
 
 fn runtime_is_available_at(path: &Path) -> bool {
@@ -423,6 +521,34 @@ impl Plugin for PodmanPlugin {
 
     fn operations(&self) -> Vec<PluginOperation> {
         [
+            (
+                "preflight_list",
+                "Check container inventory access",
+                "Authorize reading Podman workload state without contacting Podman.",
+                OperationKind::Query,
+                "containers.view",
+            ),
+            (
+                "preflight_create",
+                "Check container update access",
+                "Authorize a typed container replacement without contacting Podman.",
+                OperationKind::Query,
+                "containers.manage",
+            ),
+            (
+                "preflight_pull",
+                "Check image pull access",
+                "Authorize an immutable image pull without contacting Podman.",
+                OperationKind::Query,
+                "containers.manage",
+            ),
+            (
+                "preflight_network",
+                "Check network management access",
+                "Authorize a network creation without contacting Podman.",
+                OperationKind::Query,
+                "containers.network.manage",
+            ),
             (
                 "pull_image",
                 "Pull immutable image",
@@ -515,6 +641,13 @@ impl Plugin for PodmanPlugin {
                 "containers.manage",
             ),
             (
+                "rename",
+                "Rename container",
+                "Rename one Podman container without recreating its writable layer.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
+            (
                 "purge_managed_volumes",
                 "Permanently delete managed data",
                 "Permanently delete helper-managed volumes only after the Podman container has been removed. This cannot be undone.",
@@ -525,6 +658,13 @@ impl Plugin for PodmanPlugin {
                 "set_managed_volume_compression",
                 "Set managed volume compression",
                 "Set Btrfs compression on retained Podman data before recreating its removed workload. This requires explicit confirmation and never creates a volume.",
+                OperationKind::Command,
+                "containers.manage",
+            ),
+            (
+                "recompress_managed_volume",
+                "Recompress existing volume data",
+                "Recompress existing files in one Btrfs volume after removing its container. This may break reflink/shared-extent savings and increase disk use; exact confirmation is required and an interrupted operation is safe to retry.",
                 OperationKind::Command,
                 "containers.manage",
             ),
@@ -541,14 +681,26 @@ impl Plugin for PodmanPlugin {
                     serde_json::json!({})
                 } else if id == "pull_image" {
                     serde_json::json!({"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+                } else if id == "preflight_list" {
+                    serde_json::json!({})
+                } else if id == "preflight_pull" {
+                    serde_json::json!({"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+                } else if id == "preflight_create" {
+                    serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+                } else if id == "preflight_network" {
+                    serde_json::json!({"id":"media-private"})
                 } else if id == "create" {
                     serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]})
                 } else if matches!(id, "ensure_network" | "remove_network" | "logs") {
                     serde_json::json!({"id": "media-private"})
                 } else if id == "purge_managed_volumes" {
-                    serde_json::json!({"id":"jellyfin","confirmation":"PURGE MANAGED VOLUMES jellyfin"})
+                    serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","storage_root":"default"}],"confirmation":"PURGE MANAGED VOLUMES jellyfin"})
                 } else if id == "set_managed_volume_compression" {
                     serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","btrfs_compression":"zstd"}],"confirmation":"SET MANAGED VOLUME COMPRESSION jellyfin/config zstd"})
+                } else if id == "recompress_managed_volume" {
+                    serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","btrfs_compression":"zstd"}],"confirmation":"RECOMPRESS MANAGED VOLUME jellyfin/config zstd"})
+                } else if id == "rename" {
+                    serde_json::json!({"id":"jellyfin","new_id":"hk-rb-transaction"})
                 } else if matches!(id, "connect_network" | "disconnect_network") {
                     serde_json::json!({"id":"jellyfin","network":"media-private"})
                 } else {
@@ -561,25 +713,112 @@ impl Plugin for PodmanPlugin {
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "list_networks" | "pull_image" => Ok("plugin:containers.podman".into()),
+            "list" | "list_networks" | "pull_image" | "preflight_list" | "preflight_pull" => {
+                Ok("plugin:containers.podman".into())
+            }
             "logs"
+            | "preflight_create"
             | "create"
             | "start"
             | "stop"
             | "restart"
             | "remove"
+            | "rename"
             | "purge_managed_volumes"
             | "set_managed_volume_compression"
+            | "recompress_managed_volume"
             | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
-            "ensure_network" | "remove_network" => {
+            "ensure_network" | "remove_network" | "preflight_network" => {
                 Ok(format!("container-network:{}", container_id(input)?))
             }
             _ => bail!("unknown operation {operation}"),
         }
     }
-
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        let references = parse_secret_environment(&input)?;
+        if !references.is_empty() {
+            bail!("container secret references require an authorized invocation context")
+        }
+        self.invoke_with_environment(operation, input, Vec::new())
+            .await
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let references = parse_secret_environment(&input)?;
+        if references.is_empty() {
+            return self
+                .invoke_with_environment(operation, input, Vec::new())
+                .await;
+        }
+        if !matches!(operation, "create" | "preflight_create") {
+            bail!("secret environment is only valid when creating a container")
+        }
+        let store = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| anyhow!("container SecretStore is unavailable"))?;
+        let mut environment = Vec::with_capacity(references.len());
+        for reference in references {
+            let resource = format!("secret:apps/{}", reference.secret_ref);
+            if !context.can(&resource, "secret.use").await? {
+                bail!("not authorized to use a container secret")
+            }
+            let secret = store
+                .get("apps", &reference.secret_ref)
+                .await?
+                .ok_or_else(|| anyhow!("container secret reference was not found"))?;
+            let value = String::from_utf8(secret)
+                .map_err(|_| anyhow!("container secret is not valid UTF-8"))?;
+            if value.contains('\0') {
+                bail!("container secret contains an invalid null byte")
+            }
+            environment.push(ContainerEnvironment {
+                name: reference.environment,
+                value,
+            });
+        }
+        self.invoke_with_environment(operation, input, environment)
+            .await
+    }
+}
+
+impl PodmanPlugin {
+    async fn invoke_with_environment(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        environment: Vec<ContainerEnvironment>,
+    ) -> Result<serde_json::Value> {
+        if operation == "preflight_list" {
+            if input != serde_json::json!({}) {
+                bail!("container inventory preflight accepts no fields")
+            }
+            return Ok(serde_json::json!({"authorized":true}));
+        }
+        if operation == "preflight_pull" {
+            let image = input
+                .get("image")
+                .and_then(serde_json::Value::as_str)
+                .filter(|image| valid_image(image))
+                .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
+            if input.as_object().is_some_and(|object| object.len() != 1) {
+                bail!("image pull preflight accepts only image")
+            }
+            return Ok(serde_json::json!({"authorized":true,"image":image}));
+        }
+        if operation == "preflight_network" {
+            let id = container_id(&input)?;
+            if input.as_object().is_some_and(|object| object.len() != 1) {
+                bail!("network preflight accepts only id")
+            }
+            return Ok(serde_json::json!({"authorized":true,"id":id}));
+        }
         let id = input
             .get("id")
             .and_then(|value| value.as_str())
@@ -610,6 +849,37 @@ impl Plugin for PodmanPlugin {
             .get("network")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
+        let new_id = input
+            .get("new_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if operation == "preflight_create" {
+            let id = id
+                .as_deref()
+                .filter(|id| container_id(&serde_json::json!({"id":id})).is_ok())
+                .ok_or_else(|| anyhow!("container id is required"))?;
+            let image = image
+                .as_deref()
+                .filter(|image| valid_image(image))
+                .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
+            if input.as_object().is_some_and(|object| {
+                object.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "id" | "image"
+                            | "devices"
+                            | "ports"
+                            | "volumes"
+                            | "network"
+                            | "secret_environment"
+                    )
+                })
+            }) {
+                bail!("container create preflight contains unsupported fields")
+            }
+            validate_container_environment(&environment, true)?;
+            return Ok(serde_json::json!({"authorized":true,"id":id,"image":image}));
+        }
         let confirmation = input
             .get("confirmation")
             .and_then(serde_json::Value::as_str)
@@ -652,14 +922,42 @@ impl Plugin for PodmanPlugin {
                 .await
             }
             "create" => {
-                self.call(
+                self.call_with_environment(
                     ContainerAction::Create,
                     id,
+                    None,
                     image,
                     devices,
                     ports,
                     volumes,
+                    environment,
                     network,
+                    None,
+                )
+                .await
+            }
+            "rename" => {
+                if input.as_object().is_none_or(|object| object.len() != 2) {
+                    bail!("container rename accepts only id and new_id")
+                }
+                let id = id.ok_or_else(|| anyhow!("container id is required"))?;
+                let new_id = new_id.ok_or_else(|| anyhow!("new container id is required"))?;
+                container_id(&serde_json::json!({"id":id}))?;
+                container_id(&serde_json::json!({"id":new_id}))?;
+                if id == new_id {
+                    bail!("container rename target must differ from its current id")
+                }
+                self.call_with_environment(
+                    ContainerAction::Rename,
+                    Some(id),
+                    Some(new_id),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    None,
                 )
                 .await
             }
@@ -778,7 +1076,7 @@ impl Plugin for PodmanPlugin {
                     None,
                     Vec::new(),
                     Vec::new(),
-                    Vec::new(),
+                    volumes,
                     None,
                     confirmation,
                 )
@@ -797,9 +1095,51 @@ impl Plugin for PodmanPlugin {
                 )
                 .await
             }
+            "recompress_managed_volume" => {
+                self.call_with_confirmation(
+                    ContainerAction::RecompressManagedVolume,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    volumes,
+                    None,
+                    confirmation,
+                )
+                .await
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
+}
+
+fn parse_secret_environment(input: &serde_json::Value) -> Result<Vec<SecretEnvironment>> {
+    let references: Vec<SecretEnvironment> = input
+        .get("secret_environment")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map(|references| references.unwrap_or_default())
+        .map_err(|_| anyhow!("container secret references are invalid"))?;
+    let mut names = std::collections::BTreeSet::new();
+    if references.len() > homekhelper_privileged::MAX_CONTAINER_ENVIRONMENT_VARIABLES
+        || references.iter().any(|reference| {
+            let mut bytes = reference.environment.bytes();
+            !matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+                || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                || reference.environment.len() > 128
+                || reference.secret_ref.is_empty()
+                || reference.secret_ref.len() > 128
+                || !reference
+                    .secret_ref
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+                || !names.insert(reference.environment.as_str())
+        })
+    {
+        bail!("container secret references are invalid")
+    }
+    Ok(references)
 }
 
 #[cfg(test)]
@@ -807,11 +1147,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn existing_volume_recompression_is_explicit_and_scoped_to_the_container() {
+        let plugin = PodmanPlugin::new("/run/homekhelper/privileged.sock");
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "recompress_managed_volume")
+            .expect("recompression operation is declared");
+        assert!(operation.description.contains("reflink/shared-extent"));
+        assert_eq!(
+            operation.input_example["confirmation"],
+            "RECOMPRESS MANAGED VOLUME jellyfin/config zstd"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource("recompress_managed_volume", &operation.input_example)
+                .unwrap(),
+            "container:jellyfin"
+        );
+    }
+
+    struct TestSecrets;
+
+    #[async_trait]
+    impl SecretStore for TestSecrets {
+        fn kind(&self) -> homekhelper_secrets::SecretBackendKind {
+            homekhelper_secrets::SecretBackendKind::EncryptedVault
+        }
+
+        async fn put(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            Ok((namespace == "apps" && key == "database-password")
+                .then(|| b"transient-secret-value".to_vec()))
+        }
+
+        async fn delete(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct AllowSecretUse(bool);
+
+    #[async_trait]
+    impl homekhelper_plugin_api::InvocationAuthorizer for AllowSecretUse {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(self.0 && resource == "secret:apps/database-password" && action == "secret.use")
+        }
+    }
+
+    fn invocation_context(allow: bool) -> InvocationContext {
+        InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            Arc::new(AllowSecretUse(allow)),
+        )
+    }
+
+    #[test]
     fn resources_are_scoped_to_safe_container_identifiers() {
         let plugin = PodmanPlugin::new("/run/homekhelper/helper.sock");
         assert_eq!(
             plugin
                 .operation_resource("restart", &serde_json::json!({"id": "media-server"}))
+                .unwrap(),
+            "container:media-server"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource(
+                    "rename",
+                    &serde_json::json!({"id":"media-server","new_id":"hk-rollback-1"}),
+                )
                 .unwrap(),
             "container:media-server"
         );
@@ -836,5 +1244,190 @@ mod tests {
         assert!(!runtime_is_available_at(Path::new(
             "/not-a-homekhelper-runtime/podman"
         )));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn purge_forwards_declared_volume_roots_to_the_privileged_helper() {
+        use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let socket = Path::new("/tmp").join(format!(
+            "hkp{}{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+            match request {
+                PrivilegedRequest::Container {
+                    runtime: ContainerRuntime::Podman,
+                    action: ContainerAction::PurgeManagedVolumes,
+                    id: Some(id),
+                    volumes,
+                    confirmation: Some(confirmation),
+                    ..
+                } => {
+                    assert_eq!(id, "media-app");
+                    assert_eq!(confirmation, "PURGE MANAGED VOLUMES media-app");
+                    assert_eq!(volumes.len(), 1);
+                    assert_eq!(volumes[0].name, "data");
+                    assert_eq!(volumes[0].storage_root.as_deref(), Some("archive-ssd"));
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::Containers {
+                        output: String::new(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let plugin = PodmanPlugin::new(&socket);
+        plugin
+            .invoke(
+                "purge_managed_volumes",
+                serde_json::json!({
+                    "id":"media-app",
+                    "volumes":[{"name":"data","mount_path":"/data","storage_root":"archive-ssd"}],
+                    "confirmation":"PURGE MANAGED VOLUMES media-app"
+                }),
+            )
+            .await
+            .unwrap();
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn rename_sends_a_typed_container_request_to_the_helper() {
+        let socket = Path::new("/tmp").join(format!(
+            "hkp-rename-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            match serde_json::from_slice::<PrivilegedRequest>(&bytes).unwrap() {
+                PrivilegedRequest::Container {
+                    runtime: ContainerRuntime::Podman,
+                    action: ContainerAction::Rename,
+                    id: Some(id),
+                    new_id: Some(new_id),
+                    image: None,
+                    ..
+                } => {
+                    assert_eq!(id, "media-app");
+                    assert_eq!(new_id, "hk-rollback-transaction");
+                }
+                request => panic!("unexpected privileged request: {request:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::Containers {
+                        output: "renamed".into(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        PodmanPlugin::new(&socket)
+            .invoke(
+                "rename",
+                serde_json::json!({"id":"media-app","new_id":"hk-rollback-transaction"}),
+            )
+            .await
+            .unwrap();
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn container_secret_is_acl_checked_and_forwarded_without_debug_leak() {
+        use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let socket = Path::new("/tmp").join(format!(
+            "hkp-secret-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+            match request {
+                PrivilegedRequest::Container {
+                    runtime: ContainerRuntime::Podman,
+                    action: ContainerAction::Create,
+                    environment,
+                    ..
+                } => {
+                    assert_eq!(environment.len(), 1);
+                    assert_eq!(environment[0].name, "DATABASE_PASSWORD");
+                    assert_eq!(environment[0].value, "transient-secret-value");
+                    assert!(!format!("{environment:?}").contains("transient-secret-value"));
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::Containers {
+                        output: "created".into(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let plugin = PodmanPlugin::with_secret_store(&socket, Arc::new(TestSecrets));
+        let input = serde_json::json!({
+            "id":"media-app",
+            "image":"registry.example/media@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "secret_environment":[{"environment":"DATABASE_PASSWORD","secret_ref":"database-password"}]
+        });
+        let error = plugin
+            .invoke_with_context("create", input.clone(), invocation_context(false))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not authorized"));
+        assert!(!error.to_string().contains("transient-secret-value"));
+        assert!(plugin.invoke("create", input.clone()).await.is_err());
+        let result = plugin
+            .invoke_with_context("create", input, invocation_context(true))
+            .await
+            .unwrap();
+        assert_eq!(result, serde_json::json!({"output":"created"}));
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
     }
 }

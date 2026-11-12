@@ -1,0 +1,931 @@
+//! Optional public-DNS synchronization for a single explicitly configured Cloudflare zone.
+//! `dns.core` remains the provider-neutral source of desired records. This adapter only mutates
+//! records whose remote identifiers it has persisted itself and whose ownership comment matches.
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use homekhelper_module_dns_core::{DnsRecord, RecordType, load_records, valid_name};
+use homekhelper_plugin_api::{
+    InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
+};
+use homekhelper_secrets::SecretStore;
+use homekhelper_state::StateStore;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock};
+use zeroize::Zeroizing;
+
+const STATE_NAMESPACE: &str = "dns.cloudflare.owned-records";
+const SECRET_NAMESPACE: &str = "dns.cloudflare";
+const MAX_RECORDS: usize = 256;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const API_ORIGIN: &str = "https://api.cloudflare.com/client/v4";
+const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Clone, Debug)]
+pub struct CloudflareConfig {
+    pub zone_id: String,
+    pub zone_name: String,
+    pub token_secret_key: String,
+}
+
+impl CloudflareConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.zone_id.len() != 32
+            || !self.zone_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !valid_name(&self.zone_name)
+            || self.token_secret_key.is_empty()
+            || self.token_secret_key.len() > 128
+            || !self
+                .token_secret_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            bail!("Cloudflare DNS zone configuration is invalid")
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProviderRecord {
+    pub id: String,
+    pub comment: Option<String>,
+}
+
+#[async_trait]
+pub trait CloudflareApi: Send + Sync {
+    async fn create(
+        &self,
+        token: &str,
+        zone_id: &str,
+        record: &DnsRecord,
+    ) -> Result<ProviderRecord>;
+    async fn update(
+        &self,
+        token: &str,
+        zone_id: &str,
+        remote_id: &str,
+        owner_comment: &str,
+        record: &DnsRecord,
+    ) -> Result<()>;
+    async fn delete(
+        &self,
+        token: &str,
+        zone_id: &str,
+        remote_id: &str,
+        owner_comment: &str,
+    ) -> Result<()>;
+}
+
+pub struct HttpCloudflareApi {
+    client: reqwest::Client,
+    origin: String,
+}
+
+impl HttpCloudflareApi {
+    pub fn new() -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .context("build HTTPS-only Cloudflare client")?;
+        Ok(Self {
+            client,
+            origin: API_ORIGIN.into(),
+        })
+    }
+
+    async fn decode<T: for<'de> Deserialize<'de>>(mut response: reqwest::Response) -> Result<T> {
+        let status = response.status();
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
+            bail!("Cloudflare API response exceeds 1 MiB")
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("read Cloudflare API response")?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                bail!("Cloudflare API response exceeds 1 MiB")
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            // Do not include provider bodies in errors; they can contain account identifiers or
+            // reflected request content. The credential itself is never surfaced to logs/UI.
+            bail!("Cloudflare API request failed with HTTP {status}")
+        }
+        let envelope: ApiEnvelope<T> = serde_json::from_slice(&bytes)
+            .context("Cloudflare API returned an invalid response")?;
+        if !envelope.success {
+            bail!("Cloudflare API rejected the DNS operation")
+        }
+        envelope
+            .result
+            .ok_or_else(|| anyhow!("Cloudflare API response has no result"))
+    }
+
+    #[cfg(test)]
+    fn with_test_origin(origin: String) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            origin,
+        }
+    }
+
+    fn record_url(&self, zone_id: &str, record_id: Option<&str>) -> String {
+        match record_id {
+            Some(id) => format!("{}/zones/{zone_id}/dns_records/{id}", self.origin),
+            None => format!("{}/zones/{zone_id}/dns_records", self.origin),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiEnvelope<T> {
+    success: bool,
+    result: Option<T>,
+}
+
+#[derive(Serialize)]
+struct ApiRecord<'a> {
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    name: &'a str,
+    content: &'a str,
+    ttl: u32,
+    proxied: bool,
+    comment: String,
+}
+
+#[derive(Deserialize)]
+struct ApiRecordResult {
+    id: String,
+    comment: Option<String>,
+}
+
+fn owner_comment(record: &DnsRecord) -> String {
+    format!("homekhelper-managed:{}", record.id)
+}
+
+fn validate_owned_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("Cloudflare DNS record identifier is invalid")
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl CloudflareApi for HttpCloudflareApi {
+    async fn create(
+        &self,
+        token: &str,
+        zone_id: &str,
+        record: &DnsRecord,
+    ) -> Result<ProviderRecord> {
+        let body = ApiRecord {
+            record_type: provider_record_type(record),
+            name: &record.name,
+            content: &record.value,
+            ttl: record.ttl_seconds,
+            proxied: false,
+            comment: owner_comment(record),
+        };
+        let response = self
+            .client
+            .post(self.record_url(zone_id, None))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .context("send Cloudflare DNS create request")?;
+        let result: ApiRecordResult = Self::decode(response).await?;
+        validate_owned_id(&result.id)?;
+        if result.comment.as_deref() != Some(body.comment.as_str()) {
+            bail!("Cloudflare did not confirm record ownership")
+        }
+        Ok(ProviderRecord {
+            id: result.id,
+            comment: result.comment,
+        })
+    }
+
+    async fn update(
+        &self,
+        token: &str,
+        zone_id: &str,
+        remote_id: &str,
+        expected_comment: &str,
+        record: &DnsRecord,
+    ) -> Result<()> {
+        validate_owned_id(remote_id)?;
+        let url = self.record_url(zone_id, Some(remote_id));
+        self.ensure_owner(token, &url, expected_comment).await?;
+        let body = ApiRecord {
+            record_type: provider_record_type(record),
+            name: &record.name,
+            content: &record.value,
+            ttl: record.ttl_seconds,
+            proxied: false,
+            comment: expected_comment.to_owned(),
+        };
+        let response = self
+            .client
+            .put(url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .context("send Cloudflare DNS update request")?;
+        let result: ApiRecordResult = Self::decode(response).await?;
+        if result.id != remote_id || result.comment.as_deref() != Some(expected_comment) {
+            bail!("Cloudflare did not confirm updated record ownership")
+        }
+        Ok(())
+    }
+
+    async fn delete(
+        &self,
+        token: &str,
+        zone_id: &str,
+        remote_id: &str,
+        expected_comment: &str,
+    ) -> Result<()> {
+        validate_owned_id(remote_id)?;
+        let url = self.record_url(zone_id, Some(remote_id));
+        self.ensure_owner(token, &url, expected_comment).await?;
+        let response = self
+            .client
+            .delete(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .context("send Cloudflare DNS delete request")?;
+        let result: ApiRecordResult = Self::decode(response).await?;
+        if result.id != remote_id {
+            bail!("Cloudflare deleted an unexpected DNS record")
+        }
+        Ok(())
+    }
+}
+
+impl HttpCloudflareApi {
+    async fn ensure_owner(&self, token: &str, url: &str, expected_comment: &str) -> Result<()> {
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .context("read Cloudflare DNS record ownership")?;
+        let result: ApiRecordResult = Self::decode(response).await?;
+        if result.comment.as_deref() != Some(expected_comment) {
+            bail!("Cloudflare record is no longer owned by HomeKhelper")
+        }
+        Ok(())
+    }
+}
+
+fn provider_record_type(record: &DnsRecord) -> &'static str {
+    match record.record_type {
+        RecordType::A => "A",
+        RecordType::Aaaa => "AAAA",
+        RecordType::Cname => "CNAME",
+        RecordType::Txt => "TXT",
+    }
+}
+
+pub struct CloudflareDnsPlugin {
+    config: CloudflareConfig,
+    secrets: Arc<dyn SecretStore>,
+    api: Arc<dyn CloudflareApi>,
+    state: RwLock<Option<StateStore>>,
+}
+
+impl CloudflareDnsPlugin {
+    pub fn new(config: CloudflareConfig, secrets: Arc<dyn SecretStore>) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            secrets,
+            api: Arc::new(HttpCloudflareApi::new()?),
+            state: RwLock::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_api(
+        config: CloudflareConfig,
+        secrets: Arc<dyn SecretStore>,
+        api: Arc<dyn CloudflareApi>,
+    ) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            secrets,
+            api,
+            state: RwLock::new(None),
+        })
+    }
+
+    fn state(&self) -> Result<StateStore> {
+        self.state
+            .read()
+            .map_err(|_| anyhow!("Cloudflare state lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("Cloudflare DNS provider is not initialized"))
+    }
+
+    fn ensure_zone_record(&self, record: &DnsRecord) -> Result<()> {
+        let name = record.name.to_ascii_lowercase();
+        let zone = self.config.zone_name.to_ascii_lowercase();
+        if name != zone && !name.ends_with(&format!(".{zone}")) {
+            bail!("DNS record is outside the configured Cloudflare zone")
+        }
+        Ok(())
+    }
+
+    async fn token(&self, context: &InvocationContext) -> Result<Zeroizing<String>> {
+        let resource = format!("secret:{SECRET_NAMESPACE}/{}", self.config.token_secret_key);
+        if !context.can(&resource, "secret.use").await? {
+            bail!("not authorized to use the Cloudflare DNS token")
+        }
+        let bytes = self
+            .secrets
+            .get(SECRET_NAMESPACE, &self.config.token_secret_key)
+            .await?
+            .ok_or_else(|| anyhow!("Cloudflare API token is missing from SecretStore"))?;
+        if bytes.is_empty() || bytes.len() > 8192 || bytes.contains(&0) {
+            bail!("Cloudflare API token has an invalid format")
+        }
+        let token = String::from_utf8(bytes).context("Cloudflare API token is not valid UTF-8")?;
+        Ok(Zeroizing::new(token))
+    }
+
+    async fn apply(&self, token: &str) -> Result<usize> {
+        tokio::time::timeout(SYNC_TIMEOUT, self.apply_inner(token))
+            .await
+            .context("Cloudflare DNS synchronization exceeded two minutes")?
+    }
+
+    async fn apply_inner(&self, token: &str) -> Result<usize> {
+        let state = self.state()?;
+        let records = load_records(&state)?;
+        if records.len() > MAX_RECORDS {
+            bail!("Cloudflare DNS synchronization is limited to 256 records")
+        }
+        for record in &records {
+            self.ensure_zone_record(record)?;
+            if record.ttl_seconds < 60 {
+                bail!("Cloudflare DNS TTL must be at least 60 seconds")
+            }
+        }
+        let desired: std::collections::BTreeSet<_> =
+            records.iter().map(|record| record.id.clone()).collect();
+        let existing: Vec<_> = state
+            .list(STATE_NAMESPACE)?
+            .into_iter()
+            .map(|(key, value)| {
+                let remote_id: String = serde_json::from_str(&value)?;
+                validate_owned_id(&remote_id)?;
+                Ok((key, remote_id))
+            })
+            .collect::<Result<_>>()?;
+        if existing.len() > MAX_RECORDS {
+            bail!("Cloudflare DNS ownership inventory exceeds 256 records")
+        }
+        let mut applied = 0;
+        for record in &records {
+            let comment = owner_comment(record);
+            if let Some((_, remote_id)) = existing.iter().find(|(id, _)| id == &record.id) {
+                self.api
+                    .update(token, &self.config.zone_id, remote_id, &comment, record)
+                    .await?;
+            } else {
+                let remote = self.api.create(token, &self.config.zone_id, record).await?;
+                validate_owned_id(&remote.id)?;
+                if remote.comment.as_deref() != Some(comment.as_str()) {
+                    bail!("Cloudflare create did not return the HomeKhelper ownership marker")
+                }
+                if let Err(error) = state.put(
+                    STATE_NAMESPACE,
+                    &record.id,
+                    &serde_json::to_string(&remote.id)?,
+                ) {
+                    // Best-effort compensation for a failed local commit. A process crash between
+                    // remote create and state persistence is still harmless but may require manual
+                    // cleanup of the uniquely marked orphan record.
+                    let _ = self
+                        .api
+                        .delete(token, &self.config.zone_id, &remote.id, &comment)
+                        .await;
+                    return Err(error);
+                }
+            }
+            applied += 1;
+        }
+        // Delete stale provider records only after every desired record was successfully applied.
+        // Remote IDs come exclusively from the protected StateStore and still require the marker.
+        for (record_id, remote_id) in existing {
+            if !desired.contains(&record_id) {
+                self.api
+                    .delete(
+                        token,
+                        &self.config.zone_id,
+                        &remote_id,
+                        &format!("homekhelper-managed:{record_id}"),
+                    )
+                    .await?;
+                state.delete(STATE_NAMESPACE, &record_id)?;
+            }
+        }
+        Ok(applied)
+    }
+}
+
+#[async_trait]
+impl Plugin for CloudflareDnsPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "dns.cloudflare".into(),
+            name: "Cloudflare DNS".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+            tier: PluginTier::CompileTime,
+            platforms: vec!["linux".into(), "macos".into()],
+        }
+    }
+
+    async fn init(&self, context: PluginContext) -> Result<()> {
+        *self
+            .state
+            .write()
+            .map_err(|_| anyhow!("Cloudflare state lock poisoned"))? = Some(context.state);
+        Ok(())
+    }
+
+    fn ui(&self) -> Vec<UiContribution> {
+        vec![UiContribution::WorkspacePage {
+            workspace_id: "network-access".into(),
+            workspace_title: "Network & access".into(),
+            workspace_icon: "network".into(),
+            route: "/network/dns/cloudflare".into(),
+            title: "Public DNS".into(),
+            icon: "globe".into(),
+        }]
+    }
+
+    fn operations(&self) -> Vec<PluginOperation> {
+        vec![PluginOperation {
+            id: "apply".into(),
+            title: "Synchronize DNS records".into(),
+            description: "Apply dns.core records inside the configured zone and remove only records previously created by this provider.".into(),
+            kind: OperationKind::Command,
+            capability: "dns.public.publish".into(),
+            input_example: serde_json::json!({}),
+        }]
+    }
+
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        if operation == "apply" && input == &serde_json::json!({}) {
+            Ok("plugin:dns.cloudflare".into())
+        } else {
+            bail!("unknown Cloudflare DNS operation")
+        }
+    }
+
+    async fn invoke(
+        &self,
+        _operation: &str,
+        _input: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        bail!("Cloudflare DNS token access requires an authorized invocation context")
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if operation != "apply" || input != serde_json::json!({}) {
+            bail!("unknown Cloudflare DNS operation")
+        }
+        let token = self.token(&context).await?;
+        let applied = self.apply(&token).await?;
+        Ok(serde_json::json!({"applied":applied,"zone":self.config.zone_name}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use homekhelper_auth::Subject;
+    use homekhelper_events::EventBus;
+    use homekhelper_plugin_api::InvocationAuthorizer;
+    use homekhelper_secrets::SecretBackendKind;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    struct FakeApi {
+        created: Mutex<Vec<DnsRecord>>,
+        updated: Mutex<Vec<String>>,
+        deleted: Mutex<Vec<String>>,
+        foreign_owner: bool,
+        fail_update: bool,
+    }
+
+    #[async_trait]
+    impl CloudflareApi for FakeApi {
+        async fn create(&self, _: &str, _: &str, record: &DnsRecord) -> Result<ProviderRecord> {
+            self.created.lock().unwrap().push(record.clone());
+            Ok(ProviderRecord {
+                id: format!("{:032x}", self.created.lock().unwrap().len()),
+                comment: Some(owner_comment(record)),
+            })
+        }
+
+        async fn update(
+            &self,
+            _: &str,
+            _: &str,
+            id: &str,
+            owner: &str,
+            _: &DnsRecord,
+        ) -> Result<()> {
+            if self.foreign_owner || !owner.starts_with("homekhelper-managed:") {
+                bail!("ownership marker mismatch")
+            }
+            self.updated.lock().unwrap().push(id.into());
+            if self.fail_update {
+                bail!("injected update failure")
+            }
+            Ok(())
+        }
+
+        async fn delete(&self, _: &str, _: &str, id: &str, owner: &str) -> Result<()> {
+            if self.foreign_owner || !owner.starts_with("homekhelper-managed:") {
+                bail!("ownership marker mismatch")
+            }
+            self.deleted.lock().unwrap().push(id.into());
+            Ok(())
+        }
+    }
+
+    struct FakeSecrets {
+        reads: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl SecretStore for FakeSecrets {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::Unavailable
+        }
+        async fn put(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+            bail!("unused")
+        }
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            assert_eq!(namespace, SECRET_NAMESPACE);
+            assert_eq!(key, "api-token");
+            *self.reads.lock().unwrap() += 1;
+            Ok(Some(b"test-token".to_vec()))
+        }
+        async fn delete(&self, _: &str, _: &str) -> Result<()> {
+            bail!("unused")
+        }
+    }
+
+    struct AllowSecret(bool);
+    #[async_trait]
+    impl InvocationAuthorizer for AllowSecret {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(self.0 && resource == "secret:dns.cloudflare/api-token" && action == "secret.use")
+        }
+    }
+
+    fn config() -> CloudflareConfig {
+        CloudflareConfig {
+            zone_id: "0123456789abcdef0123456789abcdef".into(),
+            zone_name: "example.test".into(),
+            token_secret_key: "api-token".into(),
+        }
+    }
+
+    fn record(id: &str) -> DnsRecord {
+        DnsRecord {
+            id: id.into(),
+            name: format!("{id}.example.test"),
+            record_type: RecordType::A,
+            value: "203.0.113.7".into(),
+            ttl_seconds: 300,
+        }
+    }
+
+    async fn plugin(
+        api: Arc<FakeApi>,
+        secrets: Arc<FakeSecrets>,
+        state: StateStore,
+    ) -> CloudflareDnsPlugin {
+        let plugin = CloudflareDnsPlugin::with_api(config(), secrets, api).unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+        plugin
+    }
+
+    fn invocation(allow: bool) -> InvocationContext {
+        InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowSecret(allow)))
+    }
+
+    #[test]
+    fn zone_configuration_is_strict_and_records_cannot_escape_zone() {
+        assert!(config().validate().is_ok());
+        let mut invalid = config();
+        invalid.zone_id = "../../etc/passwd".into();
+        assert!(invalid.validate().is_err());
+        let plugin = CloudflareDnsPlugin::with_api(
+            config(),
+            Arc::new(FakeSecrets {
+                reads: Mutex::new(0),
+            }),
+            Arc::new(FakeApi::default()),
+        )
+        .unwrap();
+        assert!(plugin.ensure_zone_record(&record("home")).is_ok());
+        assert!(
+            plugin
+                .ensure_zone_record(&DnsRecord {
+                    name: "example.test.attacker".into(),
+                    ..record("home")
+                })
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_creates_provider_records_and_persists_only_remote_ids() {
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                "dns.records",
+                "home",
+                &serde_json::to_string(&record("home")).unwrap(),
+            )
+            .unwrap();
+        let api = Arc::new(FakeApi::default());
+        let secrets = Arc::new(FakeSecrets {
+            reads: Mutex::new(0),
+        });
+        let plugin = plugin(api.clone(), secrets.clone(), state.clone()).await;
+        let result = plugin
+            .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+            .await
+            .unwrap();
+        assert_eq!(result["applied"], 1);
+        assert_eq!(api.created.lock().unwrap().len(), 1);
+        assert_eq!(
+            state.get(STATE_NAMESPACE, "home").unwrap().unwrap(),
+            format!("\"{:032x}\"", 1)
+        );
+        assert_eq!(*secrets.reads.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn denied_secret_use_never_reads_or_sends_the_token() {
+        let state = StateStore::open(":memory:").unwrap();
+        let api = Arc::new(FakeApi::default());
+        let secrets = Arc::new(FakeSecrets {
+            reads: Mutex::new(0),
+        });
+        let plugin = plugin(api.clone(), secrets.clone(), state).await;
+        assert!(
+            plugin
+                .invoke_with_context("apply", serde_json::json!({}), invocation(false))
+                .await
+                .is_err()
+        );
+        assert_eq!(*secrets.reads.lock().unwrap(), 0);
+        assert!(api.created.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn foreign_owned_remote_records_are_never_updated_or_deleted() {
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                "dns.records",
+                "home",
+                &serde_json::to_string(&record("home")).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                STATE_NAMESPACE,
+                "home",
+                &serde_json::to_string(&format!("{:032x}", 1)).unwrap(),
+            )
+            .unwrap();
+        let api = Arc::new(FakeApi {
+            foreign_owner: true,
+            ..FakeApi::default()
+        });
+        let secrets = Arc::new(FakeSecrets {
+            reads: Mutex::new(0),
+        });
+        let plugin = plugin(api.clone(), secrets, state).await;
+        assert!(
+            plugin
+                .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+                .await
+                .is_err()
+        );
+        assert!(api.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_desired_update_does_not_prune_stale_records() {
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                "dns.records",
+                "home",
+                &serde_json::to_string(&record("home")).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                STATE_NAMESPACE,
+                "home",
+                &serde_json::to_string(&format!("{:032x}", 1)).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                STATE_NAMESPACE,
+                "removed",
+                &serde_json::to_string(&format!("{:032x}", 2)).unwrap(),
+            )
+            .unwrap();
+        let api = Arc::new(FakeApi {
+            fail_update: true,
+            ..FakeApi::default()
+        });
+        let plugin = plugin(
+            api.clone(),
+            Arc::new(FakeSecrets {
+                reads: Mutex::new(0),
+            }),
+            state,
+        )
+        .await;
+        assert!(
+            plugin
+                .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+                .await
+                .is_err()
+        );
+        assert!(api.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn successful_apply_removes_only_persisted_homekhelper_records() {
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                STATE_NAMESPACE,
+                "removed",
+                &serde_json::to_string(&format!("{:032x}", 2)).unwrap(),
+            )
+            .unwrap();
+        let api = Arc::new(FakeApi::default());
+        let plugin = plugin(
+            api.clone(),
+            Arc::new(FakeSecrets {
+                reads: Mutex::new(0),
+            }),
+            state.clone(),
+        )
+        .await;
+        let result = plugin
+            .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+            .await
+            .unwrap();
+        assert_eq!(result["applied"], 0);
+        assert_eq!(*api.deleted.lock().unwrap(), [format!("{:032x}", 2)]);
+        assert!(state.get(STATE_NAMESPACE, "removed").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_rejects_ttl_below_cloudflare_public_dns_minimum() {
+        let state = StateStore::open(":memory:").unwrap();
+        let mut short_ttl = record("home");
+        short_ttl.ttl_seconds = 30;
+        state
+            .put(
+                "dns.records",
+                "home",
+                &serde_json::to_string(&short_ttl).unwrap(),
+            )
+            .unwrap();
+        let api = Arc::new(FakeApi::default());
+        let plugin = plugin(
+            api.clone(),
+            Arc::new(FakeSecrets {
+                reads: Mutex::new(0),
+            }),
+            state,
+        )
+        .await;
+        assert!(
+            plugin
+                .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+                .await
+                .is_err()
+        );
+        assert!(api.created.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_adapter_sends_a_bounded_dns_only_record_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            let (header_end, content_length) = loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&buffer[..read]);
+                assert!(request.len() <= MAX_RESPONSE_BYTES);
+                if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..index + 4]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (index + 4, content_length);
+                }
+            };
+            while request.len() < header_end + content_length {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&buffer[..read]);
+                assert!(request.len() <= MAX_RESPONSE_BYTES);
+            }
+            let response = r#"{"success":true,"result":{"id":"0123456789abcdef0123456789abcdef","comment":"homekhelper-managed:home"}}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            request
+        });
+        let api = HttpCloudflareApi::with_test_origin(format!("http://{address}"));
+        let response = api
+            .create(
+                "fixture-token",
+                "0123456789abcdef0123456789abcdef",
+                &record("home"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.id, "0123456789abcdef0123456789abcdef");
+        let request = String::from_utf8(server.await.unwrap()).unwrap();
+        let request_lowercase = request.to_ascii_lowercase();
+        assert!(
+            request_lowercase
+                .starts_with("post /zones/0123456789abcdef0123456789abcdef/dns_records http/1.1")
+        );
+        assert!(request_lowercase.contains("authorization: bearer fixture-token"));
+        let body = request.split_once("\r\n\r\n").unwrap().1;
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["name"], "home.example.test");
+        assert_eq!(body["type"], "A");
+        assert_eq!(body["proxied"], false);
+        assert_eq!(body["comment"], "homekhelper-managed:home");
+    }
+}

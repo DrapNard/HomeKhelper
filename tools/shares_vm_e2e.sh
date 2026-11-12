@@ -16,31 +16,55 @@ jar="\$(mktemp)"
 csrf=''
 smb_user='hkh-e2e'
 smb_secret_key='hkh-e2e-password'
+smb_auth_file="\$(mktemp)"
+wrong_smb_auth_file="\$(mktemp)"
+smb_response_file="\$(mktemp)"
 smb_id='integration-smb-e2e'
+failed_smb_id='integration-smb-failed'
 nfs_id='integration-nfs-e2e'
+invalid_nfs_id='integration-nfs-invalid-cidr'
+testparm_failure_id='integration-smb-testparm-failure'
+unsafe_smb_user_id='integration-smb-unsafe-user'
 shares='/srv/homekhelper/shares'
 nfs_mount='/mnt/homekhelper-nfs-e2e'
 samba_main='/etc/samba/smb.conf'
 samba_include='include = /etc/samba/smb.conf.d/homekhelper.conf'
 samba_marker='# HomeKhelper disposable E2E include'
 samba_include_added=false
+smbd_stopped=false
+testparm_real=''
+testparm_original=''
+testparm_failure_marker='/run/homekhelper-e2e-testparm-fail'
 cleanup() {
+  rm -f -- "\$testparm_failure_marker"
+  if [ -n "\$testparm_original" ] && [ -e "\$testparm_original" ]; then
+    mv -f -- "\$testparm_original" "\$testparm_real"
+    testparm_original=''
+  fi
+  if [ "\$smbd_stopped" = true ]; then
+    systemctl start smbd 2>/dev/null || true
+  fi
   umount "\$nfs_mount" 2>/dev/null || true
   rmdir "\$nfs_mount" 2>/dev/null || true
-  smbpasswd -x "\$smb_user" >/dev/null 2>&1 || true
-  userdel "\$smb_user" >/dev/null 2>&1 || true
   if [ -n "\$csrf" ]; then
-    for id in "\$smb_id" "\$nfs_id"; do
+    for id in "\$smb_id" "\$nfs_id" "\$invalid_nfs_id" "\$testparm_failure_id"; do
       curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove || true
     done
+    curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"confirmation\":\"remove-samba-account:\$smb_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account || true
   fi
+  smbpasswd -x "\$smb_user" >/dev/null 2>&1 || true
+  userdel "\$smb_user" >/dev/null 2>&1 || true
   if [ "\$samba_include_added" = true ]; then
     sed -i "\\|^\$samba_marker\\$|d;\\|^\$samba_include\\$|d" "\$samba_main"
     systemctl reload smbd 2>/dev/null || true
   fi
-  rm -f -- "\$jar"
+  rm -f -- "\$jar" "\$smb_auth_file" "\$wrong_smb_auth_file" "\$smb_response_file"
   rmdir "\$shares/\$smb_id" 2>/dev/null || true
+  rmdir "\$shares/\$failed_smb_id" 2>/dev/null || true
   rmdir "\$shares/\$nfs_id" 2>/dev/null || true
+  rmdir "\$shares/\$invalid_nfs_id" 2>/dev/null || true
+  rmdir "\$shares/\$testparm_failure_id" 2>/dev/null || true
+  rmdir "\$shares/\$unsafe_smb_user_id" 2>/dev/null || true
 }
 trap cleanup EXIT
 # The base installer intentionally does not install optional share providers.  This disposable
@@ -58,6 +82,7 @@ digest_or_absent() {
   fi
 }
 test ! -e "\$shares/\$smb_id"
+test ! -e "\$shares/\$failed_smb_id"
 test ! -e "\$shares/\$nfs_id"
 ! id --user "\$smb_user" >/dev/null 2>&1
 if ! grep --fixed-strings --quiet "\$samba_include" "\$samba_main"; then
@@ -80,6 +105,13 @@ unsafe_nfs_status=\$(curl -q --silent --output /dev/null --write-out '%{http_cod
 test "\$unsafe_nfs_status" = 400
 test "\$exports_before" = "\$(digest_or_absent "\$exports_file")"
 test ! -e "\$shares/unsafe-nfs-e2e"
+invalid_nfs_cidr_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' \\
+  --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' \\
+  --data '{"id":"integration-nfs-invalid-cidr","name":"Invalid NFS CIDR E2E","path":"integration-nfs-invalid-cidr","protocol":"nfs","read_only":true,"allowed_clients":["192.0.2.0/999"]}' \\
+  http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
+test "\$invalid_nfs_cidr_status" = 400
+test "\$exports_before" = "\$(digest_or_absent "\$exports_file")"
+test ! -e "\$shares/integration-nfs-invalid-cidr"
 samba_before=\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)
 unsafe_smb_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' \
   --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' \
@@ -88,14 +120,40 @@ unsafe_smb_status=\$(curl -q --silent --output /dev/null --write-out '%{http_cod
 test "\$unsafe_smb_status" = 400
 test "\$samba_before" = "\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)"
 test ! -e "\$shares/unsafe-smb-e2e"
+# An invalid Samba username must be rejected before changing the generated config or share state.
+install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$unsafe_smb_user_id"
+unsafe_smb_user_status=\$(curl -q --silent --show-error --output "\$smb_response_file" --write-out '%{http_code}' \
+  --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' \
+  --data '{"id":"integration-smb-unsafe-user","name":"Unsafe SMB user E2E","path":"integration-smb-unsafe-user","protocol":"smb","read_only":true,"allowed_clients":["127.0.0.1"],"allowed_users":["user;include=/etc/shadow"]}' \
+  http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
+test "\$unsafe_smb_user_status" = 400
+python3 - "\$smb_response_file" <<'PY'
+import json,sys
+error = json.load(open(sys.argv[1], encoding='utf-8'))['error']
+assert 'invalid or duplicate Samba username' in error, error
+PY
+test "\$samba_before" = "\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)"
+unsafe_share_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list)
+! printf '%s' "\$unsafe_share_list" | grep --fixed-strings --quiet "\$unsafe_smb_user_id"
+printf '%s\\n' 'Unsafe Samba account restrictions were rejected without changing config or state.'
 useradd --system --groups homekhelper --home-dir /nonexistent --shell /usr/sbin/nologin "\$smb_user"
 install --directory --owner "\$smb_user" --group "\$smb_user" --mode 0700 "\$shares/\$smb_id"
+install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$failed_smb_id"
 install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$nfs_id"
 smb_password=\$(openssl rand -base64 24 | tr -d '\n' | tr '/+' 'AZ')
 # The password is written as the daemon account into SecretStore, then resolved only transiently
 # by the share plugin. This test must not provision Samba directly with smbpasswd.
 printf '%s' "\$smb_password" | runuser -u homekhelper -- /usr/bin/homectl secret put shares.samba "\$smb_secret_key" --state-path /var/lib/homekhelper/homekhelper.db >/dev/null
-curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"password_secret_key\":\"\$smb_secret_key\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert_samba_account
+samba_plan_status=\$(curl -q --silent --show-error --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"password_secret_key\":\"\$smb_secret_key\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert_samba_account)
+if [ "\$samba_plan_status" != 200 ]; then
+  cat "\$smb_response_file" >&2
+  printf 'Samba account plan request returned HTTP %s.\n' "\$samba_plan_status" >&2
+  exit 1
+fi
+account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
+printf '%s' "\$account_list" | grep --fixed-strings --quiet "\$smb_user"
+printf '%s' "\$account_list" | grep --fixed-strings --quiet "\$smb_secret_key"
+! printf '%s' "\$account_list" | grep --fixed-strings --quiet "\$smb_password"
 missing_samba_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"missing-samba-e2e\",\"password_secret_key\":\"\$smb_secret_key\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert_samba_account)
 test "\$missing_samba_status" = 200
 missing_samba_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"username":"missing-samba-e2e"}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/provision_samba_account)
@@ -105,12 +163,72 @@ curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --heade
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\",\"name\":\"Integration SMB E2E\",\"path\":\"\$smb_id\",\"protocol\":\"smb\",\"read_only\":false,\"allowed_clients\":[\"127.0.0.1\"],\"allowed_users\":[\"\$smb_user\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
 testparm --suppress-prompt >/dev/null
 printf '%s\n' 'SMB configuration passed.'
-smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -U "\$smb_user%\$smb_password" -c 'ls' >/dev/null
-if smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -U "\$smb_user%wrong-password" -c 'ls' >/dev/null 2>&1; then
+# Force testparm itself to fail once, then prove the share plan and generated config are rolled
+# back. This executable substitution is confined to this disposable guest and is restored by the
+# EXIT trap even if an assertion fails.
+testparm_path=\$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v testparm)
+testparm_real=\$(readlink -f "\$testparm_path")
+test -x "\$testparm_real"
+testparm_original="\$testparm_real.homekhelper-e2e-original"
+test ! -e "\$testparm_original"
+cp --preserve=mode,ownership,timestamps "\$testparm_real" "\$testparm_original"
+printf '#!/bin/sh\nif [ -e %s ]; then\n  exit 1\nfi\nexec %s "\$@"\n' \
+  "\$testparm_failure_marker" "\$testparm_original" > "\$testparm_real"
+chmod --reference="\$testparm_original" "\$testparm_real"
+install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$testparm_failure_id"
+share_config_before_testparm_failure=\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)
+touch "\$testparm_failure_marker"
+testparm_failure_status=\$(curl -q --silent --show-error --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"id":"integration-smb-testparm-failure","name":"Testparm failure E2E","path":"integration-smb-testparm-failure","protocol":"smb","read_only":true,"allowed_clients":["127.0.0.1"]}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
+test "\$testparm_failure_status" = 400
+python3 - "\$smb_response_file" <<'PY'
+import json,sys
+error = json.load(open(sys.argv[1], encoding='utf-8'))['error']
+assert 'Samba configuration validation failed' in error, error
+PY
+rm -f -- "\$testparm_failure_marker"
+mv -f -- "\$testparm_original" "\$testparm_real"
+testparm_original=''
+test "\$share_config_before_testparm_failure" = "\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)"
+testparm_failure_share_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list)
+! printf '%s' "\$testparm_failure_share_list" | grep --fixed-strings --quiet "\$testparm_failure_id"
+printf '%s\n' 'Samba testparm validation failure preserved the prior config and share state.'
+share_config_before_failure=\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)
+systemctl stop smbd
+smbd_stopped=true
+reload_failure_status=\$(curl -q --silent --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$failed_smb_id\",\"name\":\"Failed reload E2E\",\"path\":\"\$failed_smb_id\",\"protocol\":\"smb\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
+test "\$reload_failure_status" = 400
+systemctl start smbd
+smbd_stopped=false
+test "\$share_config_before_failure" = "\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)"
+share_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list)
+! printf '%s' "\$share_list" | grep --fixed-strings --quiet "\$failed_smb_id"
+printf '%s\n' 'Samba apply failure restored the prior config and share state.'
+remove_while_authorized_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"confirmation\":\"remove-samba-account:\$smb_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account)
+test "\$remove_while_authorized_status" = 400
+pdbedit -L -u "\$smb_user" >/dev/null
+chmod 0600 "\$smb_auth_file" "\$wrong_smb_auth_file"
+printf 'username = %s\npassword = %s\ndomain = WORKGROUP\n' "\$smb_user" "\$smb_password" > "\$smb_auth_file"
+printf 'username = %s\npassword = %s\ndomain = WORKGROUP\n' "\$smb_user" 'wrong-password' > "\$wrong_smb_auth_file"
+smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -A "\$smb_auth_file" -c 'ls' >/dev/null
+if smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -A "\$wrong_smb_auth_file" -c 'ls' >/dev/null 2>&1; then
   echo 'SMB accepted an invalid account password' >&2
   exit 1
 fi
 printf '%s\n' 'SMB provider passed.'
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"confirmation\":\"remove-samba-account:\$smb_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account
+! pdbedit -L | grep --fixed-strings --quiet "\$smb_user:"
+id --user "\$smb_user" >/dev/null
+account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
+! printf '%s' "\$account_list" | grep --fixed-strings --quiet "\$smb_user"
+printf '%s' "\$account_list" | grep --fixed-strings --quiet missing-samba-e2e
+test -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"username":"missing-samba-e2e","confirmation":"remove-samba-account:missing-samba-e2e"}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account
+account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
+! printf '%s' "\$account_list" | grep --fixed-strings --quiet missing-samba-e2e
+test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.cred"
+test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
+printf '%s\n' 'Samba account removal preserved the Unix user and retained shared credentials until the final reference was removed.'
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$nfs_id\",\"name\":\"Integration NFS E2E\",\"path\":\"\$nfs_id\",\"protocol\":\"nfs\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
 exportfs -v | grep --fixed-strings --quiet "\$shares/\$nfs_id"
 printf '%s\n' 'NFS export passed.'

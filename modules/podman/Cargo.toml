@@ -12,3 +12,8 @@ serde_json.workspace = true
 tokio.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 homekhelper-privileged = { path = "../../crates/homekhelper-privileged" }
+homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
+homekhelper-module-apps = { path = "../apps" }
+
+[dev-dependencies]
+homekhelper-auth = { path = "../../crates/homekhelper-auth" }

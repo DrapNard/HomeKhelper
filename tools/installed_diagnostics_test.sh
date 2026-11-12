@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Exercise the read-only service and health checks with local command stubs (no host services/network).
+set -Eeuo pipefail
+
+readonly root_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-diagnostics.XXXXXXXX")
+readonly stubs="$temporary_directory/bin"
+readonly diagnostics_root="$temporary_directory/install-root"
+trap 'rm -rf -- "$temporary_directory"' EXIT
+mkdir -p -- "$stubs" "$diagnostics_root/usr/bin" "$diagnostics_root/usr/lib/homekhelper" \
+    "$diagnostics_root/etc/systemd/system"
+
+inventory="$diagnostics_root/usr/lib/homekhelper/installed-artifacts.sha256"
+: > "$inventory"
+for relative in \
+    usr/bin/homekhelperd usr/bin/homekhelper-privileged usr/bin/homekhelper-webdav \
+    usr/bin/homekhelper-generation-resolver usr/bin/homekhelper-buildd \
+    usr/bin/homectl usr/bin/corec \
+    etc/systemd/system/homekhelperd.service \
+    etc/systemd/system/mnt-homekhelper-storage.mount \
+    etc/systemd/system/homekhelper-privileged.service \
+    etc/systemd/system/homekhelper-webdav.service \
+    etc/systemd/system/homekhelper-buildd@.service \
+    etc/systemd/system/homekhelper-builder.service \
+    etc/systemd/system/homekhelper-openvpn@.service \
+    etc/systemd/system/homekhelper-openvpn-client@.service; do
+    printf 'diagnostic fixture: %s\n' "$relative" > "$diagnostics_root/$relative"
+    if [[ $relative == usr/bin/* ]]; then chmod 0755 "$diagnostics_root/$relative"; else chmod 0644 "$diagnostics_root/$relative"; fi
+    digest=$(sha256sum -- "$diagnostics_root/$relative" | cut -d' ' -f1)
+    printf '%s  %s\n' "$digest" "$relative" >> "$inventory"
+done
+chmod 0644 "$inventory"
+
+cat > "$stubs/uname" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "${TEST_PLATFORM:-Linux}"
+STUB
+cat > "$stubs/systemctl" <<'STUB'
+#!/usr/bin/env bash
+unit=${!#}
+if [[ $1 == is-active && $unit == homekhelper-builder.service ]]; then
+    [[ ${TEST_BUILDER_STATE:-disabled} == active ]]
+    exit
+fi
+if [[ $1 == is-enabled && $unit == homekhelper-builder.service ]]; then
+    [[ ${TEST_BUILDER_STATE:-disabled} == enabled ]]
+    exit
+fi
+[[ ${TEST_SERVICE_STATE:-active} == active ]]
+STUB
+cat > "$stubs/launchctl" <<'STUB'
+#!/usr/bin/env bash
+[[ ${TEST_SERVICE_STATE:-active} == active ]]
+STUB
+cat > "$stubs/curl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "${TEST_HEALTH:-{\"status\":\"ok\",\"platform\":{\"os\":\"linux\",\"architecture\":\"x86_64\",\"support_level\":\"experimental\"}}}"
+STUB
+chmod 0755 "$stubs"/*
+cat > "$stubs/stat" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == --format && "$2" == %u:%g:%a ]]; then
+    mode=$(/usr/bin/stat --format '%a' "$3")
+    owner_group=0:0
+    if [[ -n $TEST_INSTALLED_OWNER_GROUP ]]; then owner_group=$TEST_INSTALLED_OWNER_GROUP; fi
+    printf '%s:%s\n' "$owner_group" "$mode"
+else
+    exec /usr/bin/stat "$@"
+fi
+STUB
+chmod 0755 "$stubs/stat"
+
+HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" \
+    > "$temporary_directory/linux.out"
+grep -Fxq 'health: ok' "$temporary_directory/linux.out"
+grep -Fxq 'installed artifacts: verified (15 files)' "$temporary_directory/linux.out"
+grep -Fxq 'optional remote builder service: disabled' "$temporary_directory/linux.out"
+grep -Fxq 'optional remote builder client: disabled' "$temporary_directory/linux.out"
+TEST_BUILDER_STATE=active HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-active.out"
+grep -Fxq 'optional remote builder service: active' "$temporary_directory/builder-active.out"
+install -d "$diagnostics_root/etc/homekhelper"
+printf '%s\n' 'test-only optional builder configuration' \
+    > "$diagnostics_root/etc/homekhelper/builder-client.env"
+HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-client.out"
+grep -Fxq 'optional remote builder client: configured' "$temporary_directory/builder-client.out"
+rm -rf -- "$diagnostics_root/etc/homekhelper"
+TEST_PLATFORM=Darwin PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/macos.out"
+grep -Fxq 'service org.homekhelper.daemon: loaded' "$temporary_directory/macos.out"
+
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" TEST_SERVICE_STATE=inactive PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics accepted an inactive Linux service' >&2
+    exit 1
+fi
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" TEST_HEALTH='{"status":"unavailable"}' PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics accepted an unhealthy API response' >&2
+    exit 1
+fi
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" TEST_HEALTH='not json' PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics accepted an invalid health response' >&2
+    exit 1
+fi
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" TEST_HEALTH='{"status":"ok"}' PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics accepted a health response without platform details' >&2
+    exit 1
+fi
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" TEST_PLATFORM=Plan9 PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics accepted an unsupported operating system' >&2
+    exit 1
+fi
+printf '%s\n' 'tampered installed daemon' >> "$diagnostics_root/usr/bin/homekhelperd"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics accepted an installed binary with a changed digest' >&2
+    exit 1
+fi
+printf 'diagnostic fixture: usr/bin/homekhelperd\n' > "$diagnostics_root/usr/bin/homekhelperd"
+
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" TEST_INSTALLED_OWNER_GROUP=1000:1000 \
+    PATH="$stubs:$PATH" "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics accepted an inventory owned by an unprivileged identity' >&2
+    exit 1
+fi
+
+mkdir -p -- "$diagnostics_root/var/tmp/homekhelper-installer-rollback.pending"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics did not report an interrupted installer transaction' >&2
+    exit 1
+fi
+printf '%s\n' 'Linux/macOS service checks, malformed health rejection and platform validation passed using local stubs.'

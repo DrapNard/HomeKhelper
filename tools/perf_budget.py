@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import statistics
 import subprocess
 import tempfile
 import time
@@ -22,6 +23,7 @@ import urllib.request
 TARGET_RSS_MIB = 50.0
 TARGET_STARTUP_MS = 500.0
 TARGET_WEB_SHELL_GZIP_BYTES = 500 * 1024
+STARTUP_SAMPLES = 3
 
 
 def current_rss_mib(pid: int) -> float | None:
@@ -75,7 +77,11 @@ def wait_for_health(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/homekhelperd")
+    target_directory = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    parser.add_argument(
+        "--binary",
+        default=str(target_directory / "release" / "homekhelperd"),
+    )
     parser.add_argument("--enforce", action="store_true")
     args = parser.parse_args()
 
@@ -83,57 +89,67 @@ def main() -> int:
     if not binary.exists():
         raise SystemExit(f"missing daemon binary: {binary}")
 
-    port = reserve_loopback_port()
-    base_url = f"http://127.0.0.1:{port}"
-    with tempfile.TemporaryDirectory(prefix="homekhelper-perf-") as workdir:
-        with tempfile.TemporaryFile() as stderr:
-            proc = subprocess.Popen(
-                [str(binary)],
-                cwd=workdir,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr,
-                env={
-                    **os.environ,
-                    "HOMEKHELPER_LISTEN": f"127.0.0.1:{port}",
-                    "RUST_BACKTRACE": "0",
-                },
-            )
-            try:
-                startup_ms = wait_for_health(base_url, 5.0, proc, stderr)
-                # Give allocator/runtime startup temporaries time to settle.
-                time.sleep(0.5)
-                rss_mib = current_rss_mib(proc.pid)
-                result = {
-                    "startup_ms": round(startup_ms, 2),
-                    "startup_target_ms": TARGET_STARTUP_MS,
-                    "rss_mib": round(rss_mib, 2) if rss_mib is not None else None,
-                    "rss_target_mib": TARGET_RSS_MIB,
-                    "web_shell_gzip_bytes": compressed_web_shell_bytes(),
-                    "web_shell_gzip_target_bytes": TARGET_WEB_SHELL_GZIP_BYTES,
-                }
-                print(json.dumps(result, indent=2))
+    startup_samples = []
+    rss_samples = []
+    for _ in range(STARTUP_SAMPLES):
+        port = reserve_loopback_port()
+        base_url = f"http://127.0.0.1:{port}"
+        with tempfile.TemporaryDirectory(prefix="homekhelper-perf-") as workdir:
+            with tempfile.TemporaryFile() as stderr:
+                proc = subprocess.Popen(
+                    [str(binary)],
+                    cwd=workdir,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr,
+                    env={
+                        **os.environ,
+                        "HOMEKHELPER_LISTEN": f"127.0.0.1:{port}",
+                        "RUST_BACKTRACE": "0",
+                    },
+                )
+                try:
+                    startup_samples.append(wait_for_health(base_url, 5.0, proc, stderr))
+                    # Give allocator/runtime startup temporaries time to settle.
+                    time.sleep(0.5)
+                    rss_mib = current_rss_mib(proc.pid)
+                    if rss_mib is not None:
+                        rss_samples.append(rss_mib)
+                finally:
+                    if proc.poll() is None:
+                        proc.send_signal(signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
 
-                if args.enforce:
-                    if startup_ms > TARGET_STARTUP_MS:
-                        print(f"startup target exceeded: {startup_ms:.2f} ms")
-                        return 1
-                    if rss_mib is not None and rss_mib > TARGET_RSS_MIB:
-                        print(f"RSS target exceeded: {rss_mib:.2f} MiB")
-                        return 1
-                    if result["web_shell_gzip_bytes"] > TARGET_WEB_SHELL_GZIP_BYTES:
-                        print(
-                            "web shell gzip target exceeded: "
-                            f"{result['web_shell_gzip_bytes']} bytes"
-                        )
-                        return 1
-                return 0
-            finally:
-                if proc.poll() is None:
-                    proc.send_signal(signal.SIGTERM)
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+    startup_ms = statistics.median(startup_samples)
+    rss_mib = statistics.median(rss_samples) if rss_samples else None
+    result = {
+        "startup_ms": round(startup_ms, 2),
+        "startup_median_of_samples": STARTUP_SAMPLES,
+        "startup_max_ms": round(max(startup_samples), 2),
+        "startup_target_ms": TARGET_STARTUP_MS,
+        "rss_mib": round(rss_mib, 2) if rss_mib is not None else None,
+        "rss_target_mib": TARGET_RSS_MIB,
+        "web_shell_gzip_bytes": compressed_web_shell_bytes(),
+        "web_shell_gzip_target_bytes": TARGET_WEB_SHELL_GZIP_BYTES,
+    }
+    print(json.dumps(result, indent=2))
+
+    if args.enforce:
+        if startup_ms > TARGET_STARTUP_MS:
+            print(f"median startup target exceeded: {startup_ms:.2f} ms")
+            return 1
+        if rss_mib is not None and rss_mib > TARGET_RSS_MIB:
+            print(f"RSS target exceeded: {rss_mib:.2f} MiB")
+            return 1
+        if result["web_shell_gzip_bytes"] > TARGET_WEB_SHELL_GZIP_BYTES:
+            print(
+                "web shell gzip target exceeded: "
+                f"{result['web_shell_gzip_bytes']} bytes"
+            )
+            return 1
+    return 0
 
 
 if __name__ == "__main__":

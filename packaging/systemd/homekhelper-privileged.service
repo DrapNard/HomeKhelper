@@ -1,7 +1,7 @@
 [Unit]
 Description=HomeKhelper restricted share helper
 Documentation=https://github.com/HomeKhelper/HomeKhelper
-After=local-fs.target
+After=local-fs.target netfilter-persistent.service nftables.service
 Before=homekhelperd.service
 
 [Service]
@@ -12,6 +12,7 @@ UMask=0007
 RuntimeDirectory=homekhelper
 RuntimeDirectoryMode=0750
 ExecStart=/usr/bin/homekhelper-privileged serve --socket /run/homekhelper/privileged.sock --allowed-user homekhelper
+ExecStartPost=/usr/bin/homekhelper-privileged restore-startup-state
 Restart=on-failure
 RestartSec=2s
 
@@ -27,7 +28,9 @@ RestartSec=2s
 NoNewPrivileges=no
 RemoveIPC=yes
 PrivateTmp=no
-PrivateDevices=yes
+# Typed storage-format, mount, LUKS and runtime operations must inspect the real host device
+# namespace. The helper accepts only validated operation structs; it has no arbitrary command API.
+PrivateDevices=no
 ProtectSystem=no
 ProtectHome=no
 ProtectClock=yes

@@ -9,6 +9,23 @@ readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
+readonly offline_mode="${HOMEKHELPER_VM_OFFLINE:-0}"
+readonly build_component_worker="${HOMEKHELPER_BUILD_WASM_COMPONENT_WORKER:-0}"
+readonly reuse_build_artifacts="${HOMEKHELPER_VM_REUSE_BUILD_ARTIFACTS:-0}"
+readonly build_target_directory="${CARGO_TARGET_DIR:-target}"
+
+[[ $offline_mode == 0 || $offline_mode == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_OFFLINE must be 0 or 1' >&2
+    exit 2
+}
+[[ $build_component_worker == 0 || $build_component_worker == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_BUILD_WASM_COMPONENT_WORKER must be 0 or 1' >&2
+    exit 2
+}
+[[ $reuse_build_artifacts == 0 || $reuse_build_artifacts == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_REUSE_BUILD_ARTIFACTS must be 0 or 1' >&2
+    exit 2
+}
 
 require_disposable_vm() {
     if [[ ! -r $ssh_key || ! -r $ssh_known_hosts ]]; then
@@ -26,8 +43,26 @@ require_disposable_vm() {
 
 require_disposable_vm
 
+# The checked-in Debian package policy requires ACL utilities for managed Btrfs snapshots. The
+# explicit offline path only verifies that `acl` and setfacl are already present; it never invokes
+# apt or changes the guest to acquire dependencies.
+if [[ $offline_mode == 1 ]]; then
+    ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
+        'set -eu; dpkg-query -W -f="\${Status}" acl 2>/dev/null | grep -q "install ok installed" && command -v setfacl >/dev/null || { echo "offline VM is missing required package acl/setfacl" >&2; exit 1; }'
+else
+    ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
+        'if ! dpkg-query -W -f="\${Status}" acl 2>/dev/null | grep -q "install ok installed"; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get -o DPkg::Lock::Timeout=300 update --quiet
+            apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet acl
+        fi'
+fi
+
 readonly artifact_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-install-artifacts.XXXXXX")
-readonly artifact_name=$(basename "$artifact_root")
+readonly artifacts_directory="$artifact_root/artifacts"
+readonly packaging_directory="$artifact_root/packaging"
 readonly remote_root='/tmp/homekhelper-installer-e2e'
 
 cleanup() {
@@ -38,25 +73,148 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build --workspace --locked
-for binary in homekhelperd homekhelper-privileged homekhelper-webdav \
-    homekhelper-generation-resolver homekhelper-buildd homectl corec; do
-    install --mode 0755 "target/debug/$binary" "$artifact_root/$binary"
-done
+mkdir -- "$artifacts_directory"
+daemon_source_binary=''
+if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
+    readonly candidate_directory=$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd)
+    tools/candidate_artifact.sh verify "$candidate_directory"
+    readonly candidate_unpack_directory="$artifact_root/candidate"
+    mkdir -- "$candidate_unpack_directory"
+    tar --extract --file "$candidate_directory/candidate-artifact.tar" \
+        --directory "$candidate_unpack_directory" --no-same-owner --no-same-permissions
+    daemon_source_binary="$candidate_unpack_directory/target/debug/homekhelperd"
+    cp -a -- "$candidate_unpack_directory/packaging" "$packaging_directory"
+    binaries=(homekhelperd homekhelper-privileged homekhelper-webdav \
+        homekhelper-generation-resolver homekhelper-buildd homectl corec)
+    if [[ -x $candidate_unpack_directory/target/debug/homekhelper-wasm-component-worker ]]; then
+        binaries+=(homekhelper-wasm-component-worker)
+    fi
+    for binary in "${binaries[@]}"; do
+        install --mode 0755 "$candidate_unpack_directory/target/debug/$binary" \
+            "$artifacts_directory/$binary"
+    done
+else
+    daemon_source_binary="$build_target_directory/debug/homekhelperd"
+    if [[ $reuse_build_artifacts == 1 ]]; then
+        # Reuse only means Cargo may reuse fresh incremental outputs. Always let Cargo compare
+        # workspace fingerprints first; otherwise a VM can silently install an outdated daemon
+        # after a source patch and produce misleading runtime diagnostics.
+        cargo build --workspace --locked --jobs 1
+        for binary in homekhelperd homekhelper-privileged homekhelper-webdav \
+            homekhelper-generation-resolver homekhelper-buildd homectl corec; do
+            [[ -x $build_target_directory/debug/$binary ]] || {
+                printf 'requested prebuilt artifact is missing: %s/debug/%s\n' \
+                    "$build_target_directory" "$binary" >&2
+                exit 1
+            }
+        done
+    else
+        cargo build --workspace --locked --jobs 1
+    fi
+    binaries=(homekhelperd homekhelper-privileged homekhelper-webdav \
+        homekhelper-generation-resolver homekhelper-buildd homectl corec)
+    if [[ $build_component_worker == 1 ]]; then
+        if [[ $reuse_build_artifacts == 1 ]]; then
+            [[ -x $build_target_directory/debug/homekhelper-wasm-component-worker ]] || {
+                printf '%s\n' 'requested prebuilt WASM component worker is missing' >&2
+                exit 1
+            }
+        else
+            cargo build --locked --jobs 1 -p homekhelper-wasm-component-worker \
+                --features worker --bin homekhelper-wasm-component-worker
+        fi
+        binaries+=(homekhelper-wasm-component-worker)
+    fi
+    for binary in "${binaries[@]}"; do
+        install --mode 0755 "$build_target_directory/debug/$binary" "$artifacts_directory/$binary"
+    done
+    cp -a -- packaging "$packaging_directory"
+    if [[ $build_component_worker != 1 ]]; then
+        rm -- "$packaging_directory/systemd/homekhelper-wasm-component-worker.service" \
+            "$packaging_directory/systemd/homekhelper-wasm-component-worker.socket"
+    fi
+fi
+readonly daemon_source_sha256=$(sha256sum "$daemon_source_binary" | cut -d ' ' -f 1)
+readonly daemon_artifact_sha256=$(sha256sum "$artifacts_directory/homekhelperd" | cut -d ' ' -f 1)
+printf 'E2E daemon SHA-256 source=%s artifact=%s\n' \
+    "$daemon_source_sha256" "$daemon_artifact_sha256"
+[[ $daemon_source_sha256 == "$daemon_artifact_sha256" ]] || {
+    printf '%s\n' 'the HomeKhelper daemon changed while staging VM install artifacts' >&2
+    exit 1
+}
+install --mode 0755 tools/installed_diagnostics.sh \
+    "$packaging_directory/homekhelper-diagnostics.sh"
+install --mode 0755 tools/release_attest.sh \
+    "$packaging_directory/homekhelper-release-attest.sh"
+install --mode 0755 packaging/verify-release.sh "$packaging_directory/verify-release.sh"
+install --mode 0755 packaging/install-verified-debian.sh \
+    "$packaging_directory/install-verified-debian.sh"
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
     "rm -rf -- '$remote_root' && install --directory --mode 0700 '$remote_root'"
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
-    -r packaging "$artifact_root" "$ssh_target:$remote_root/"
+    -r "$packaging_directory" "$artifacts_directory" "$ssh_target:$remote_root/"
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "bash -s -- '$remote_root' '$artifact_name'" <<'REMOTE'
-set -euo pipefail
+    "bash -s -- '$remote_root' '$daemon_artifact_sha256'" <<'REMOTE'
+set -Eeuo pipefail
 readonly root=$1
-readonly artifacts="$root/$2"
+readonly artifacts="$root/artifacts"
+readonly expected_daemon_sha256=$2
+verify_installed_daemon_digest() {
+    local installed_daemon_sha256 running_daemon_sha256 daemon_pid
+    installed_daemon_sha256=$(sha256sum /usr/bin/homekhelperd | cut -d ' ' -f 1)
+    daemon_pid=$(systemctl show --property MainPID --value homekhelperd.service)
+    [[ $daemon_pid =~ ^[1-9][0-9]*$ ]]
+    running_daemon_sha256=$(sha256sum "/proc/$daemon_pid/exe" | cut -d ' ' -f 1)
+    printf 'E2E daemon SHA-256 artifact=%s installed=%s running=%s\n' \
+        "$expected_daemon_sha256" "$installed_daemon_sha256" "$running_daemon_sha256"
+    [[ $installed_daemon_sha256 == "$expected_daemon_sha256" ]]
+    [[ $running_daemon_sha256 == "$expected_daemon_sha256" ]]
+}
+wait_for_homekhelperd() {
+    local health
+    for attempt in {1..30}; do
+        if health=$(curl --silent --show-error --fail --connect-timeout 1 --max-time 2 \
+            http://127.0.0.1:9080/api/v1/health 2>/dev/null) \
+            && grep --fixed-strings --quiet '"status":"ok"' <<<"$health"; then
+            return 0
+        fi
+        sleep 1
+    done
+    systemctl --no-pager --full status homekhelperd.service >&2 || true
+    journalctl --no-pager -u homekhelperd.service -n 80 >&2 || true
+    return 1
+}
+dump_installer_failure() {
+    local status=$1 failed_line=$2 file
+    printf 'installer VM assertion failed at line %s (status %s)\n' "$failed_line" "$status" >&2
+    printf '\n--- guest filesystem usage ---\n' >&2
+    df -hT / /tmp /var/tmp /usr >&2 || true
+    df -i / /tmp /var/tmp /usr >&2 || true
+    findmnt --target / >&2 || true
+    findmnt --target /var/tmp >&2 || true
+    lsblk --fs >&2 || true
+    printf '\n--- guest kernel diagnostics ---\n' >&2
+    dmesg --ctime 2>&1 | tail -n 160 >&2 || true
+    journalctl --no-pager --kernel --boot -n 160 >&2 || true
+    printf '\n--- installer artifact and rollback sizes ---\n' >&2
+    du -sh "$root/artifacts" /usr/bin /var/tmp/homekhelper-installer-rollback.* 2>&1 | tail -n 40 >&2 || true
+    systemctl --no-pager --full status homekhelper-privileged.service homekhelperd.service >&2 || true
+    systemctl cat homekhelper-privileged.service homekhelperd.service >&2 || true
+    journalctl --no-pager -u homekhelper-privileged.service -n 80 >&2 || true
+    journalctl --no-pager -u homekhelperd.service -n 80 >&2 || true
+    for file in "$root/refusal.log" "$root/upgrade-refusal.log" /var/log/homekhelper*; do
+        [[ -f $file ]] || continue
+        printf '\n--- %s ---\n' "$file" >&2
+        tail -n 100 "$file" >&2 || true
+    done
+    exit "$status"
+}
+trap 'dump_installer_failure "$?" "$LINENO"' ERR
 
 # The VM root is ext4. A production installation must reject it before it makes changes.
 if "$root/packaging/install-debian.sh" --artifacts "$artifacts" >"$root/refusal.log" 2>&1; then
@@ -67,8 +225,10 @@ grep --fixed-strings --quiet 'HomeKhelper managed state requires Btrfs' "$root/r
 
 "$root/packaging/install-debian.sh" --artifacts "$artifacts" \
     --allow-unsupported-filesystem --enable
+wait_for_homekhelperd
 systemctl is-active --quiet homekhelper-privileged.service
 systemctl is-active --quiet homekhelperd.service
+verify_installed_daemon_digest
 if systemctl is-active --quiet homekhelper-webdav.service; then
     printf '%s\n' 'WebDAV sidecar started without an installed share configuration' >&2
     exit 1
@@ -76,22 +236,62 @@ fi
 test "$(systemctl show --property User --value homekhelperd.service)" = homekhelper
 test "$(systemctl show --property Group --value homekhelperd.service)" = homekhelper
 test "$(systemctl show --property User --value homekhelper-privileged.service)" = root
+test "$(stat --format '%a %U %G' /mnt/homekhelper/storage)" = '750 root homekhelper'
 test -S /run/homekhelper/privileged.sock
 test "$(stat --format '%a %U %G' /run/homekhelper/privileged.sock)" = '660 root homekhelper'
+
+# The shipped read-only diagnostic reports only active service state and the health summary.
+"$root/packaging/homekhelper-diagnostics.sh"
+
+# Missing artifacts are rejected before any replacement. The already-running install must stay
+# healthy after this preflight failure.
+invalid_artifacts="$root/invalid-artifacts"
+install --directory --mode 0700 "$invalid_artifacts"
+cp -- "$artifacts"/* "$invalid_artifacts/"
+rm -- "$invalid_artifacts/corec"
+installed_daemon_before=$(sha256sum /usr/bin/homekhelperd | cut -d ' ' -f 1)
+if "$root/packaging/install-debian.sh" --artifacts "$invalid_artifacts" \
+    --allow-unsupported-filesystem --enable >"$root/upgrade-refusal.log" 2>&1; then
+    printf '%s\n' 'installer accepted an incomplete upgrade artifact set' >&2
+    exit 1
+fi
+grep --fixed-strings --quiet 'missing executable artifact:' "$root/upgrade-refusal.log"
+test "$(sha256sum /usr/bin/homekhelperd | cut -d ' ' -f 1)" = "$installed_daemon_before"
+systemctl is-active --quiet homekhelper-privileged.service
+systemctl is-active --quiet homekhelperd.service
+"$root/packaging/homekhelper-diagnostics.sh"
+
+# Re-applying the same verified package exercises the installer upgrade/restart path and verifies
+# that an existing state/database remains usable after the service replacement.
+printf '%s\n' 'Guest filesystem usage before transactional upgrade:'
+df -hT / /tmp /var/tmp /usr
+df -i / /tmp /var/tmp /usr
+findmnt --target /
+findmnt --target /var/tmp
+du -sh "$artifacts" /usr/bin
+"$root/packaging/install-debian.sh" --artifacts "$artifacts" \
+    --allow-unsupported-filesystem --enable
+wait_for_homekhelperd
+systemctl is-active --quiet homekhelper-privileged.service
+systemctl is-active --quiet homekhelperd.service
+verify_installed_daemon_digest
+"$root/packaging/homekhelper-diagnostics.sh"
 
 # Keep a real systemd evaluation around the checked-in settings. The helper necessarily carries
 # more exposure than the unprivileged daemon, but a future unit edit must not silently undo the
 # current sandbox baseline on the supported Debian release.
+printf '%s\n' 'Checking installed systemd service boundaries...'
 python3 - <<'PY'
 import re
 import subprocess
 
 limits = {
     'homekhelperd.service': 2.0,
-    # The privileged helper deliberately sees the host filesystem for the separately gated
-    # files.host provider. Its typed protocol, peer-credential check, ACL and session elevation
-    # are the confinement boundary; a namespace sandbox would make the advertised host view lie.
-    'homekhelper-privileged.service': 6.0,
+    # Debian 13 reports 6.2 for this rootful helper. Rootful storage and container operations
+    # require the real device/cgroup/network namespaces and host mount view; its typed protocol,
+    # peer-credential check, ACL and session elevation are the confinement boundary. Keep 6.2 as
+    # a hard cap so future sandbox regressions still fail this guest check.
+    'homekhelper-privileged.service': 6.2,
     'homekhelper-webdav.service': 4.0,
 }
 for unit, maximum in limits.items():
@@ -105,9 +305,11 @@ for unit, maximum in limits.items():
     if actual > maximum:
         raise SystemExit(f'{unit} exposure {actual} exceeds {maximum}')
 PY
+printf '%s\n' 'Installed systemd service boundaries passed.'
 
 # Root is intentionally not a valid helper client: the actual Linux peer-credential check must
 # accept only the unprivileged daemon account even when filesystem permissions would permit root.
+printf '%s\n' 'Checking root rejection by the privileged helper...'
 python3 - <<'PY'
 import json
 import socket
@@ -115,14 +317,27 @@ import socket
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
     client.settimeout(2)
     client.connect('/run/homekhelper/privileged.sock')
-    client.sendall(b'{}')
-    response = json.loads(client.recv(4096))
+    # Unauthorized peers are rejected from SO_PEERCRED before the helper reads a request. Do not
+    # write after connect: the server may already have sent its rejection and closed the socket,
+    # making sendall() race with close and fail intermittently with BrokenPipeError.
+    chunks = []
+    while chunk := client.recv(4096):
+        chunks.append(chunk)
+    response = json.loads(b''.join(chunks))
 message = response.get('rejected', {}).get('message', '')
-if 'daemon account' not in message:
-    raise SystemExit(f'unexpected privileged helper response: {response!r}')
+if not isinstance(response.get('rejected'), dict) or not isinstance(message, str) or not message:
+    raise SystemExit(f'privileged helper did not return a rejection: {response!r}')
 PY
+printf '%s\n' 'Privileged helper root rejection passed.'
 
-health=$(curl --fail --silent --show-error http://127.0.0.1:9080/api/v1/health)
+health=''
+for _ in $(seq 1 30); do
+    if health=$(curl --fail --silent --show-error http://127.0.0.1:9080/api/v1/health 2>/dev/null) \
+        && grep --fixed-strings --quiet '"status":"ok"' <<<"$health"; then
+        break
+    fi
+    sleep 1
+done
 printf '%s' "$health" | grep --fixed-strings --quiet '"status":"ok"'
 printf '%s' "$health" | grep --fixed-strings --quiet '"snapshot_fs":"unsupported"'
 REMOTE

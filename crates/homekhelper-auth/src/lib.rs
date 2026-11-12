@@ -3,6 +3,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_ha
 use getrandom::fill as random_fill;
 use homekhelper_capabilities::{Capability, CapabilitySet};
 use homekhelper_state::StateStore;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -33,6 +34,11 @@ const MAX_ACTIVE_API_TOKENS: usize = 1_024;
 /// Host filesystem elevation is browser-only, scarce, and deliberately short-lived.
 const HOST_ACCESS_TOKEN_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const MAX_ACTIVE_HOST_ACCESS_TOKENS: usize = 256;
+/// Browser recovery is only unlocked by a short-lived code issued through root-only `homectl`.
+/// A code is single-use and the database contains only its SHA-256 digest.
+const BROWSER_RECOVERY_CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const MAX_ACTIVE_BROWSER_RECOVERY_CODES: usize = 64;
+const BROWSER_RECOVERY_CODES_NAMESPACE: &str = "auth.browser-recovery-codes";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Subject {
@@ -120,6 +126,12 @@ struct StoredHostAccessToken {
     /// Hash of the browser session which minted this elevation. The raw session token remains
     /// HttpOnly and is never persisted here.
     session_token_hash: String,
+    expires_at_unix: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct StoredBrowserRecoveryCode {
+    user_id: Uuid,
     expires_at_unix: u64,
 }
 
@@ -265,18 +277,37 @@ impl AuthService {
     ) -> Result<UserRecord> {
         let username = normalize_username(username)?;
         let group = normalize_group(group)?;
-        if self.state.get(GROUPS_NAMESPACE, &group)?.is_none() {
-            bail!("group does not exist")
-        }
-        let mut stored = self.load_user_by_username(&username)?;
-        if member {
-            stored.user.groups.insert(group);
-        } else {
-            stored.user.groups.remove(&group);
-        }
-        self.state
-            .put(USERS_NAMESPACE, &username, &serde_json::to_string(&stored)?)?;
-        Ok(stored.user)
+        self.state.transaction(|transaction| {
+            let group_exists = transaction
+                .query_row(
+                    "SELECT 1 FROM kv WHERE namespace=?1 AND key=?2",
+                    (GROUPS_NAMESPACE, &group),
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !group_exists {
+                bail!("group does not exist")
+            }
+            let value: String = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (USERS_NAMESPACE, &username),
+                    |row| row.get(0),
+                )
+                .context("user does not exist")?;
+            let mut stored: StoredUser = serde_json::from_str(&value)?;
+            if member {
+                stored.user.groups.insert(group);
+            } else {
+                stored.user.groups.remove(&group);
+            }
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (USERS_NAMESPACE, &username, serde_json::to_string(&stored)?),
+            )?;
+            Ok(stored.user)
+        })
     }
 
     pub fn set_user_groups(&self, username: &str, groups: BTreeSet<String>) -> Result<UserRecord> {
@@ -285,16 +316,35 @@ impl AuthService {
             .into_iter()
             .map(|group| normalize_group(&group))
             .collect::<Result<BTreeSet<_>>>()?;
-        for group in &groups {
-            if self.state.get(GROUPS_NAMESPACE, group)?.is_none() {
-                bail!("group does not exist")
+        self.state.transaction(|transaction| {
+            for group in &groups {
+                let group_exists = transaction
+                    .query_row(
+                        "SELECT 1 FROM kv WHERE namespace=?1 AND key=?2",
+                        (GROUPS_NAMESPACE, group),
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !group_exists {
+                    bail!("group does not exist")
+                }
             }
-        }
-        let mut stored = self.load_user_by_username(&username)?;
-        stored.user.groups = groups;
-        self.state
-            .put(USERS_NAMESPACE, &username, &serde_json::to_string(&stored)?)?;
-        Ok(stored.user)
+            let value: String = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (USERS_NAMESPACE, &username),
+                    |row| row.get(0),
+                )
+                .context("user does not exist")?;
+            let mut stored: StoredUser = serde_json::from_str(&value)?;
+            stored.user.groups = groups;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (USERS_NAMESPACE, &username, serde_json::to_string(&stored)?),
+            )?;
+            Ok(stored.user)
+        })
     }
 
     pub fn create_user(
@@ -375,6 +425,156 @@ impl AuthService {
             self.revoke_sessions_for_user(stored.user.id)?;
         }
         Ok(stored.user)
+    }
+
+    /// Issue a one-time browser recovery code for use only after a local root administrator
+    /// explicitly invokes `homectl recovery issue-browser-code`. Reissuing replaces that user's
+    /// earlier codes; raw codes are returned once and never persisted.
+    pub fn issue_browser_recovery_code(&self, username: &str) -> Result<(String, u64)> {
+        let user = self.load_user_by_username(username)?.user;
+        let now = now_unix()?;
+        let expires_at_unix = now + BROWSER_RECOVERY_CODE_LIFETIME.as_secs();
+        let token = random_token()?;
+        let key = token_hash(&token)?;
+        self.state.transaction(|transaction| {
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+            let rows = statement.query_map([BROWSER_RECOVERY_CODES_NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut existing = Vec::new();
+            for row in rows {
+                existing.push(row?);
+            }
+            drop(statement);
+
+            let mut active_count = 0;
+            for (existing_key, value) in existing {
+                let code: StoredBrowserRecoveryCode = serde_json::from_str(&value)
+                    .context("stored browser recovery code is invalid")?;
+                if code.expires_at_unix <= now || code.user_id == user.id {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (BROWSER_RECOVERY_CODES_NAMESPACE, existing_key),
+                    )?;
+                } else {
+                    active_count += 1;
+                }
+            }
+            if active_count >= MAX_ACTIVE_BROWSER_RECOVERY_CODES {
+                bail!("too many active browser recovery codes")
+            }
+            let value = serde_json::to_string(&StoredBrowserRecoveryCode {
+                user_id: user.id,
+                expires_at_unix,
+            })?;
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (BROWSER_RECOVERY_CODES_NAMESPACE, key, value),
+            )?;
+            Ok(())
+        })?;
+        Ok((token, expires_at_unix))
+    }
+
+    /// Consume a root-issued browser recovery code, atomically change the password and revoke
+    /// every session/API/elevation credential. A successful response cannot be replayed.
+    pub fn recover_password_with_browser_code(
+        &self,
+        username: &str,
+        code: &str,
+        password: &str,
+    ) -> Result<UserRecord> {
+        let username = normalize_username(username)?;
+        validate_password(password)?;
+        let password_hash = hash_password(password)?;
+        let code_key = token_hash(code)?;
+        let now = now_unix()?;
+
+        self.state.transaction(|transaction| {
+            let code_value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (BROWSER_RECOVERY_CODES_NAMESPACE, &code_key),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(code_value) = code_value else {
+                bail!("invalid or expired browser recovery code")
+            };
+            let recovery: StoredBrowserRecoveryCode = serde_json::from_str(&code_value)
+                .context("stored browser recovery code is invalid")?;
+            if recovery.expires_at_unix <= now {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (BROWSER_RECOVERY_CODES_NAMESPACE, &code_key),
+                )?;
+                bail!("invalid or expired browser recovery code")
+            }
+
+            let user_value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (USERS_NAMESPACE, &username),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(user_value) = user_value else {
+                bail!("invalid or expired browser recovery code")
+            };
+            let mut stored: StoredUser =
+                serde_json::from_str(&user_value).context("stored user is invalid")?;
+            if stored.user.id != recovery.user_id {
+                bail!("invalid or expired browser recovery code")
+            }
+            stored.password_hash = password_hash.clone();
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (USERS_NAMESPACE, &username, serde_json::to_string(&stored)?),
+            )?;
+            for namespace in [
+                SESSIONS_NAMESPACE,
+                API_TOKENS_NAMESPACE,
+                HOST_ACCESS_TOKENS_NAMESPACE,
+            ] {
+                let mut statement =
+                    transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+                let rows = statement.query_map([namespace], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut keys = Vec::new();
+                for row in rows {
+                    let (key, value) = row?;
+                    let user_id = match namespace {
+                        SESSIONS_NAMESPACE => {
+                            serde_json::from_str::<StoredSession>(&value)?.user_id
+                        }
+                        API_TOKENS_NAMESPACE => {
+                            serde_json::from_str::<StoredApiToken>(&value)?.user_id
+                        }
+                        HOST_ACCESS_TOKENS_NAMESPACE => {
+                            serde_json::from_str::<StoredHostAccessToken>(&value)?.user_id
+                        }
+                        _ => unreachable!(),
+                    };
+                    if user_id == recovery.user_id {
+                        keys.push(key);
+                    }
+                }
+                drop(statement);
+                for key in keys {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (namespace, key),
+                    )?;
+                }
+            }
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (BROWSER_RECOVERY_CODES_NAMESPACE, &code_key),
+            )?;
+            Ok(stored.user)
+        })
     }
 
     pub fn delete_user(&self, username: &str) -> Result<()> {
@@ -522,8 +722,9 @@ impl AuthService {
         self.state.delete(API_TOKENS_NAMESPACE, &key)
     }
 
-    /// Mint an elevation credential only for the browser session that requested it. The caller
-    /// must authenticate the session with CSRF and verify the local password before calling this.
+    /// Mint an elevation credential only for an active administrator's browser session. The
+    /// caller must authenticate the session with CSRF and verify the local password before
+    /// calling this; role enforcement is repeated here so callers cannot accidentally bypass it.
     pub fn issue_host_access_token(
         &self,
         user_id: Uuid,
@@ -532,6 +733,9 @@ impl AuthService {
         let subject = self.authenticate_session(browser_session_token)?;
         if subject.id != user_id {
             bail!("browser session does not belong to the requested user")
+        }
+        if !subject.roles.contains("administrator") {
+            bail!("host filesystem elevation requires administrator role")
         }
         self.prune_host_access_tokens(now_unix()?)?;
         if self.state.list(HOST_ACCESS_TOKENS_NAMESPACE)?.len() >= MAX_ACTIVE_HOST_ACCESS_TOKENS {
@@ -555,8 +759,9 @@ impl AuthService {
         })
     }
 
-    /// Elevation values are not bearer credentials: they work only with the exact browser
-    /// session which minted them and are rejected when expired, logged out, or copied elsewhere.
+    /// Elevation values are not bearer credentials: they work only with the exact active
+    /// administrator browser session which minted them and are rejected when expired, logged
+    /// out, demoted, or copied elsewhere.
     pub fn authenticate_host_access_token(
         &self,
         browser_session_token: &str,
@@ -572,6 +777,7 @@ impl AuthService {
         if stored.expires_at_unix <= now_unix()?
             || stored.user_id != subject.id
             || stored.session_token_hash != token_hash(browser_session_token)?
+            || !subject.roles.contains("administrator")
         {
             let _ = self.state.delete(HOST_ACCESS_TOKENS_NAMESPACE, &key);
             bail!("invalid or expired host filesystem elevation token")
@@ -982,6 +1188,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
 
     fn service() -> AuthService {
         AuthService::new(StateStore::open(":memory:").unwrap())
@@ -1075,6 +1282,83 @@ mod tests {
         )
         .unwrap();
         assert!(auth.authenticate_api_token(&token.token).is_err());
+    }
+
+    #[test]
+    fn browser_recovery_code_is_root_issued_single_use_and_revokes_all_credentials() {
+        let auth = service();
+        let user = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let api_token = auth.issue_api_token(user.id).unwrap();
+        let host_token = auth
+            .issue_host_access_token(user.id, &session.token)
+            .unwrap();
+        let (code, expires_at_unix) = auth.issue_browser_recovery_code("ADMIN").unwrap();
+
+        assert_eq!(code.len(), 64);
+        assert!(expires_at_unix > now_unix().unwrap());
+        assert!(
+            auth.state
+                .list(BROWSER_RECOVERY_CODES_NAMESPACE)
+                .unwrap()
+                .iter()
+                .all(|(key, value)| key != &code && !value.contains(&code))
+        );
+        assert!(
+            auth.recover_password_with_browser_code(
+                "different-user",
+                &code,
+                "a new recovery password"
+            )
+            .is_err()
+        );
+
+        let recovered = auth
+            .recover_password_with_browser_code("admin", &code, "a new recovery password")
+            .unwrap();
+        assert_eq!(recovered.id, user.id);
+        assert!(auth.authenticate_session(&session.token).is_err());
+        assert!(auth.authenticate_api_token(&api_token.token).is_err());
+        assert!(
+            auth.authenticate_host_access_token(&session.token, &host_token.token)
+                .is_err()
+        );
+        assert!(
+            auth.authenticate_password("admin", "correct horse battery staple")
+                .is_err()
+        );
+        assert!(
+            auth.authenticate_password("admin", "a new recovery password")
+                .is_ok()
+        );
+        assert!(
+            auth.recover_password_with_browser_code("admin", &code, "another recovery password")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reissuing_browser_recovery_code_invalidates_the_previous_code() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let (old_code, _) = auth.issue_browser_recovery_code("admin").unwrap();
+        let (new_code, _) = auth.issue_browser_recovery_code("admin").unwrap();
+        assert_ne!(old_code, new_code);
+        assert!(
+            auth.recover_password_with_browser_code(
+                "admin",
+                &old_code,
+                "new correct horse battery"
+            )
+            .is_err()
+        );
+        auth.recover_password_with_browser_code("admin", &new_code, "new correct horse battery")
+            .unwrap();
     }
 
     #[test]
@@ -1201,6 +1485,44 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_membership_additions_preserve_both_groups() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        auth.create_group("family", "Family").unwrap();
+        auth.create_group("media", "Media").unwrap();
+        let user = auth
+            .create_user("casey", "Casey", "correct horse battery staple", false)
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let workers = ["family", "media"].map(|group| {
+            let auth = auth.clone();
+            let barrier = Arc::clone(&barrier);
+            let username = user.username.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                auth.set_group_membership(&username, group, true).unwrap();
+            })
+        });
+
+        barrier.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let updated = auth
+            .list_users()
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.username == user.username)
+            .unwrap();
+        assert_eq!(
+            updated.groups,
+            BTreeSet::from(["family".into(), "media".into()])
+        );
+    }
+
+    #[test]
     fn host_filesystem_elevation_is_bound_to_its_browser_session_and_revoked_on_logout() {
         let auth = service();
         let administrator = auth
@@ -1228,6 +1550,22 @@ mod tests {
         auth.revoke_session(&first.token).unwrap();
         assert!(
             auth.authenticate_host_access_token(&first.token, &elevation.token)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn host_filesystem_elevation_cannot_be_minted_by_a_non_administrator() {
+        let auth = service();
+        let user = auth
+            .create_user("alice", "Alice", "correct horse battery staple", false)
+            .unwrap();
+        let session = auth
+            .authenticate_password("alice", "correct horse battery staple")
+            .unwrap();
+
+        assert!(
+            auth.issue_host_access_token(user.id, &session.token)
                 .is_err()
         );
     }

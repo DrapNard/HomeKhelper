@@ -1,0 +1,815 @@
+#!/usr/bin/env node
+// Exercise admin form handlers with a fake API; no daemon, disk, or network is used.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../web/style.css', import.meta.url), 'utf8');
+const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+const browserFlow = readFileSync(new URL('./ui_browser_vm_e2e.py', import.meta.url), 'utf8');
+
+class ElementStub {
+  constructor(tag = 'div') {
+    this.tagName = tag;
+    this.children = [];
+    this.attributes = {};
+    this.classList = { add() {}, remove() {}, toggle() {} };
+    this.dataset = {};
+    this.parentElement = null;
+  }
+  append(...children) {
+    for (const child of children) child.parentElement = this;
+    this.children.push(...children);
+  }
+  replaceChildren(...children) {
+    for (const child of this.children) child.parentElement = null;
+    for (const child of children) child.parentElement = this;
+    this.children = children;
+  }
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+  getAttribute(name) {
+    return this.attributes[name] ?? null;
+  }
+  focus() {
+    this.focused = true;
+  }
+  querySelectorAll(selector) {
+    const descendants = [];
+    const visit = (node) => {
+      for (const child of node.children || []) {
+        descendants.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    if (selector === '.setting-row') {
+      return descendants.filter((node) => node.className?.split(/\s+/).includes('setting-row'));
+    }
+    if (selector === '.setting-row-actions button') {
+      return descendants.filter((node) => {
+        if (node.tagName !== 'button') return false;
+        for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+          if (parent.className?.split(/\s+/).includes('setting-row-actions')) return true;
+        }
+        return false;
+      });
+    }
+    if (selector === 'button') return descendants.filter((node) => node.tagName === 'button');
+    return [];
+  }
+  querySelector(selector) {
+    if (selector === '.section-title button') {
+      return this.querySelectorAll('button').find((node) => {
+        for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+          if (parent.className?.split(/\s+/).includes('section-title')) return true;
+        }
+        return false;
+      }) || null;
+    }
+    if (selector === 'button') return this.querySelectorAll('button')[0] || null;
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+const functionSource = (name) => {
+  const signature = `function ${name}(`;
+  const start = app.indexOf(signature);
+  assert.ok(start >= 0, `${name} is present`);
+  const open = app.indexOf('{', start + signature.length);
+  let depth = 0;
+  for (let index = open; index < app.length; index += 1) {
+    if (app[index] === '{') depth += 1;
+    if (app[index] === '}') depth -= 1;
+    if (depth === 0) return app.slice(start, index + 1);
+  }
+  assert.fail(`${name} is complete`);
+};
+
+const asyncFunctionSource = (name) => {
+  const signature = `async function ${name}(`;
+  const start = app.indexOf(signature);
+  assert.ok(start >= 0, `${name} is present`);
+  const open = app.indexOf('{', start + signature.length);
+  let depth = 0;
+  for (let index = open; index < app.length; index += 1) {
+    if (app[index] === '{') depth += 1;
+    if (app[index] === '}') depth -= 1;
+    if (depth === 0) return app.slice(start, index + 1);
+  }
+  assert.fail(`${name} is complete`);
+};
+
+const assignmentSource = (startNeedle, endNeedle) => {
+  const start = app.indexOf(startNeedle);
+  const end = app.indexOf(endNeedle, start);
+  assert.ok(start >= 0 && end > start, `${startNeedle} handler is present`);
+  return app.slice(start, end);
+};
+
+class FormDataStub {
+  constructor(form) {
+    this.values = form.values;
+  }
+  get(key) {
+    return this.values[key] ?? null;
+  }
+}
+
+const setContext = (context, entries) => Object.assign(context, entries);
+
+async function createUserFlow() {
+  const requests = [];
+  const form = {
+    values: {
+      username: 'casey',
+      display_name: 'Casey Home',
+      password: 'a strong test password',
+      administrator: 'on',
+    },
+  };
+  const error = new ElementStub();
+  error.hidden = true;
+  const dialog = {
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  };
+  const document = {
+    querySelector(selector) {
+      return {
+        '#create-user-form': form,
+        '#create-user-error': error,
+        '#create-user-dialog': dialog,
+      }[selector];
+    },
+    querySelectorAll: () => [],
+  };
+  let fail = true;
+  const context = vm.createContext({
+    document,
+    FormData: FormDataStub,
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      if (fail) throw Object.assign(new Error('Access denied by policy.'), { status: 403 });
+      return url === '/api/v1/users'
+        ? [{ username: 'casey', groups: [], enabled: true, roles: ['administrator'] }]
+        : {};
+    },
+    renderServerUsers() {},
+    toast() {},
+    errorMessage: (error) => error.message,
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#create-user-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-create-group"]\')')}\nthis.handler = document.querySelector('#create-user-form').onsubmit;`,
+    context,
+  );
+  const event = { currentTarget: form, preventDefault() {} };
+  await context.handler(event);
+  assert.equal(error.textContent, 'Access denied by policy.');
+  assert.equal(error.hidden, false);
+  assert.equal(error.focused, true, 'failed account creation focuses its announced error');
+  assert.equal(error.attributes.tabindex, '-1');
+  assert.equal(requests[0][1].method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0][1].body), {
+    username: 'casey',
+    display_name: 'Casey Home',
+    password: 'a strong test password',
+    administrator: true,
+  });
+  fail = false;
+  await context.handler(event);
+  assert.equal(dialog.closed, true);
+  assert.equal(
+    requests.filter(([url]) => url === '/api/v1/users' && !url.endsWith('/users/casey')).length,
+    3,
+  );
+}
+
+async function userEditDeleteFlow() {
+  const requests = [];
+  let currentUser = {
+    username: 'casey',
+    display_name: 'Casey',
+    groups: [],
+    enabled: true,
+    roles: [],
+  };
+  const root = new ElementStub();
+  const document = {
+    querySelector: (selector) => (selector === '#server-users' ? root : new ElementStub()),
+    createElement: (tag) => new ElementStub(tag),
+  };
+  const context = vm.createContext({
+    document,
+    window: { confirm: () => true },
+    serverGroups: [],
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      if (url === '/api/v1/users/casey' && options.method === 'PATCH') {
+        currentUser = { ...currentUser, enabled: JSON.parse(options.body).enabled };
+        return currentUser;
+      }
+      if (url === '/api/v1/users/casey' && options.method === 'DELETE') {
+        currentUser = null;
+        return {};
+      }
+      if (url === '/api/v1/users') return currentUser ? [currentUser] : [];
+      throw new Error(`Unexpected API request: ${url}`);
+    },
+    openMembershipEditor() {},
+    openPasswordReset() {},
+    toast() {},
+    errorMessage: (error) => error.message,
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminRowAction')}\n${functionSource('focusAdminNamedAction')}\n${functionSource('renderServerUsers')}\nthis.render = renderServerUsers`,
+    context,
+  );
+  context.render([currentUser]);
+  const controls = root.children[1].children[1].children;
+  assert.equal(root.children[1].attributes.role, 'group');
+  assert.match(root.children[1].attributes['aria-label'], /User Casey, casey/);
+  await controls.find((button) => button.textContent === 'Disable').onclick();
+  assert.equal(requests[0][0], '/api/v1/users/casey');
+  assert.equal(requests[0][1].method, 'PATCH');
+  assert.deepEqual(JSON.parse(requests[0][1].body), { enabled: false });
+  assert.equal(controls.at(-1).attributes['aria-label'], 'Delete user casey');
+  await controls.at(-1).onclick();
+  assert.ok(
+    requests.some(([url, options]) => url === '/api/v1/users/casey' && options.method === 'DELETE'),
+  );
+  assert.equal(root.children[0].children[1].focused, true, 'focus returns to Create user after deletion');
+}
+
+async function groupMembershipFlow() {
+  const requests = [];
+  const checkbox = { checked: true };
+  const dialog = { dataset: { username: 'casey' }, close() {} };
+  const form = {};
+  const error = new ElementStub();
+  error.hidden = true;
+  const selectors = [];
+  const document = {
+    querySelector(selector) {
+      selectors.push(selector);
+      if (selector === '#group-membership-dialog') return dialog;
+      if (selector === '#group-membership-error') return error;
+      if (selector === '#group-membership-form') return form;
+      if (selector.includes('#group-membership-options input')) return checkbox;
+      return new ElementStub();
+    },
+  };
+  const context = vm.createContext({
+    document,
+    CSS: { escape: (value) => value },
+    serverGroups: [{ name: 'family', display_name: 'Family' }],
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      return [{ username: 'casey', groups: ['family'] }];
+    },
+    renderServerUsers() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${assignmentSource("document.querySelector('#group-membership-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-manage-group-members"]\')')}\nthis.handler = document.querySelector('#group-membership-form').onsubmit;`,
+    context,
+  );
+  await context.handler({ preventDefault() {} });
+  assert.equal(requests[0][0], '/api/v1/users/casey/groups');
+  assert.equal(requests[0][1].method, 'PUT');
+  assert.deepEqual(JSON.parse(requests[0][1].body), { groups: ['family'] });
+  assert.ok(selectors.some((selector) => selector.includes('name="family"')));
+}
+
+async function groupCreateDeleteFlow() {
+  const requests = [];
+  const form = { values: { name: 'family', display_name: 'Family' } };
+  const error = new ElementStub();
+  error.hidden = true;
+  const dialog = {
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  };
+  const document = {
+    querySelector(selector) {
+      return {
+        '#create-group-form': form,
+        '#create-group-error': error,
+        '#create-group-dialog': dialog,
+      }[selector];
+    },
+    querySelectorAll: () => [],
+  };
+  const createContext = vm.createContext({
+    document,
+    FormData: FormDataStub,
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      return [{ name: 'family', display_name: 'Family' }];
+    },
+    renderServerGroups() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${assignmentSource("document.querySelector('#create-group-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-membership"]\')')}\nthis.handler = document.querySelector('#create-group-form').onsubmit;`,
+    createContext,
+  );
+  await createContext.handler({ currentTarget: form, preventDefault() {} });
+  assert.equal(dialog.closed, true);
+  assert.equal(requests[0][0], '/api/v1/groups');
+  assert.equal(requests[0][1].method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0][1].body), { name: 'family', display_name: 'Family' });
+
+  let groups = [{ name: 'family', display_name: 'Family' }];
+  const root = new ElementStub();
+  const removeContext = vm.createContext({
+    document: {
+      querySelector: (selector) => (selector === '#server-groups' ? root : new ElementStub()),
+      createElement: (tag) => new ElementStub(tag),
+    },
+    window: { confirm: () => true },
+    serverUsers: [{ username: 'casey', groups: ['family'] }],
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      if (url === '/api/v1/groups/family' && options.method === 'DELETE') {
+        groups = [];
+        return {};
+      }
+      if (url === '/api/v1/groups') return groups;
+      if (url === '/api/v1/users') return [{ username: 'casey', groups: [] }];
+      throw new Error(`Unexpected API request: ${url}`);
+    },
+    openGroupMembersEditor() {},
+    renderServerUsers() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminRowAction')}\n${functionSource('renderServerGroups')}\nthis.render = renderServerGroups`,
+    removeContext,
+  );
+  removeContext.render(groups);
+  const actions = root.children[1].children[1].children;
+  assert.equal(root.children[1].attributes.role, 'group');
+  assert.match(root.children[1].attributes['aria-label'], /Group Family, family, 1 member/);
+  const remove = actions.find((button) => button.textContent === 'Delete');
+  assert.equal(remove.attributes['aria-label'], 'Delete group Family');
+  await remove.onclick();
+  assert.ok(
+    requests.some(
+      ([url, options]) => url === '/api/v1/groups/family' && options.method === 'DELETE',
+    ),
+  );
+  assert.equal(root.children[0].children[1].focused, true, 'focus returns to Create group after deletion');
+}
+
+async function aclRuleRemovalFlow() {
+  const rules = [
+    {
+      id: 'family-files',
+      priority: 10,
+      subject: { group: 'family' },
+      resource: 'file:/photos',
+      action: 'files.read',
+      effect: 'allow',
+    },
+    {
+      id: 'guest-files',
+      priority: 20,
+      subject: { group: 'guest' },
+      resource: 'file:/photos',
+      action: 'files.read',
+      effect: 'deny',
+    },
+  ];
+  const requests = [];
+  const confirmations = [];
+  const root = new ElementStub();
+  const context = vm.createContext({
+    document: {
+      querySelector: () => root,
+      createElement: (tag) => new ElementStub(tag),
+    },
+    window: {
+      confirm(message) {
+        confirmations.push(message);
+        return confirmations.length > 1;
+      },
+    },
+    renderQuickAccess: () => new ElementStub('section'),
+    toast() {},
+    errorMessage: (error) => error.message,
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      if (options.method === 'DELETE') {
+        const id = decodeURIComponent(url.split('/').at(-1));
+        rules.splice(rules.findIndex((rule) => rule.id === id), 1);
+        return {};
+      }
+      return rules;
+    },
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminRowAction')}\n${functionSource('subjectLabel')}\n${functionSource('renderAclRules')}\nthis.render = renderAclRules;`,
+    context,
+  );
+  context.render(rules);
+  const initialRows = root.querySelectorAll('.setting-row');
+  assert.equal(initialRows.length, 2);
+  assert.equal(initialRows[0].attributes.role, 'group');
+  assert.match(initialRows[0].attributes['aria-label'], /Access rule family-files/);
+  const remove = initialRows[0].querySelectorAll('.setting-row-actions button')[1];
+  await remove.onclick();
+  assert.equal(requests.some(([, options]) => options.method === 'DELETE'), false);
+  assert.match(confirmations[0], /takes effect immediately/);
+
+  await remove.onclick();
+  assert.equal(requests.filter(([, options]) => options.method === 'DELETE').length, 1);
+  assert.equal(rules[0].id, 'guest-files');
+  const nextEdit = root.querySelectorAll('.setting-row-actions button')[0];
+  assert.equal(nextEdit.getAttribute('aria-label'), 'Edit access rule guest-files');
+  assert.equal(nextEdit.focused, true, 'focus moves to the remaining ACL rule after removal');
+}
+
+async function aclPriorityDenyFlow() {
+  const requests = [];
+  const formElement = { dataset: { ensureAppsWorkspace: '' } };
+  const values = {
+    id: 'casey-jellyfin-deny',
+    priority: '25',
+    subject_kind: 'group',
+    subject_value: 'family',
+    resource: 'app:jellyfin',
+    action: 'app.view',
+    effect: 'deny',
+  };
+  const error = new ElementStub();
+  error.hidden = true;
+  const document = {
+    querySelector(selector) {
+      return selector === '#create-acl-rule-form'
+        ? formElement
+        : selector === '#create-acl-rule-error'
+          ? error
+          : new ElementStub();
+    },
+  };
+  const context = vm.createContext({
+    document,
+    FormData: FormDataStub,
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      if (requests.length === 1)
+        throw Object.assign(new Error('Policy denied this action.'), { status: 403 });
+      return [];
+    },
+    subjectLabel: (subject) => `${Object.keys(subject)[0]}:${Object.values(subject)[0]}`,
+    renderAclRules() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#create-acl-rule-form').onsubmit", 'function selectView(')}\nthis.handler = document.querySelector('#create-acl-rule-form').onsubmit;`,
+    context,
+  );
+  await context.handler({ currentTarget: { values }, preventDefault() {} });
+  assert.equal(error.textContent, 'Policy denied this action.');
+  assert.equal(error.hidden, false);
+  await context.handler({ currentTarget: { values }, preventDefault() {} });
+  assert.equal(requests[0][0], '/api/v1/policy/rules');
+  assert.equal(requests[0][1].method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0][1].body), {
+    id: 'casey-jellyfin-deny',
+    priority: 25,
+    subject: { group: 'family' },
+    resource: 'app:jellyfin',
+    action: 'app.view',
+    effect: 'deny',
+  });
+}
+
+async function aclTrustedSubjectFlow() {
+  const submit = assignmentSource(
+    "document.querySelector('#create-acl-rule-form').onsubmit",
+    'function selectView(',
+  );
+  const cases = [
+    {
+      kind: 'network_login',
+      value: 'alice@example.test',
+      expected: { network_login: 'alice@example.test' },
+    },
+    {
+      kind: 'network_node',
+      value: 'guest-laptop',
+      expected: { network_node: 'guest-laptop' },
+    },
+    {
+      kind: 'network_tag',
+      value: 'tag:family',
+      expected: { network_tag: 'tag:family' },
+    },
+    {
+      kind: 'context',
+      key: 'network_login',
+      value: 'alice@example.test',
+      expected: { context: { key: 'network_login', value: 'alice@example.test' } },
+    },
+  ];
+  for (const [index, candidate] of cases.entries()) {
+    const requests = [];
+    const formElement = { dataset: { ensureAppsWorkspace: '' } };
+    const values = {
+      id: `trusted-subject-${index}`,
+      priority: '100',
+      subject_kind: candidate.kind,
+      subject_key: candidate.key || '',
+      subject_value: candidate.value,
+      resource: 'app:jellyfin',
+      action: 'app.view',
+      effect: 'allow',
+    };
+    formElement.values = values;
+    const error = new ElementStub();
+    error.hidden = true;
+    const dialog = { close() {} };
+    const context = vm.createContext({
+      document: {
+        querySelector(selector) {
+          return selector === '#create-acl-rule-form'
+            ? formElement
+            : selector === '#create-acl-rule-error'
+              ? error
+              : dialog;
+        },
+      },
+      FormData: FormDataStub,
+      json: async (url, options = {}) => {
+        requests.push([url, options]);
+        return url === '/api/v1/policy/rules' && options.method === 'POST' ? {} : [];
+      },
+      renderAclRules() {},
+      toast() {},
+      errorMessage: (reason) => reason.message,
+    });
+    vm.runInContext(
+      `${functionSource('focusAdminError')}\n${submit}\nthis.handler = document.querySelector('#create-acl-rule-form').onsubmit;`,
+      context,
+    );
+    await context.handler({ currentTarget: formElement, preventDefault() {} });
+    assert.equal(error.hidden, true, `${candidate.kind} subject is accepted: ${error.textContent}`);
+    assert.deepEqual(JSON.parse(requests[0][1].body).subject, candidate.expected);
+  }
+
+  const labelContext = vm.createContext({});
+  vm.runInContext(`${functionSource('subjectLabel')}\nthis.label = subjectLabel;`, labelContext);
+  assert.equal(
+    labelContext.label({ context: { key: 'network_login', value: 'alice@example.test' } }),
+    'context:network_login=alice@example.test',
+  );
+  for (const kind of ['network_login', 'network_node', 'network_tag', 'context']) {
+    assert.ok(html.includes(`<option value="${kind}">`), `${kind} appears in the ACL form`);
+  }
+}
+
+async function aclRuleEditFlow() {
+  const rule = {
+    id: 'deny-family-files',
+    priority: 42,
+    subject: { context: { key: 'network_tag', value: 'tag:family' } },
+    resource: 'file:/photos',
+    action: 'files.write',
+    effect: 'deny',
+  };
+  const root = new ElementStub();
+  const seeds = [];
+  const renderContext = vm.createContext({
+    document: {
+      querySelector: () => root,
+      createElement: (tag) => new ElementStub(tag),
+    },
+    renderQuickAccess: () => new ElementStub('section'),
+    openRuleDialog: (seed) => seeds.push(seed),
+    window: { confirm: () => true },
+    json: async () => [],
+    toast() {},
+    errorMessage: (error) => error.message,
+  });
+  vm.runInContext(
+    `${functionSource('subjectLabel')}\n${functionSource('renderAclRules')}\nthis.render = renderAclRules;`,
+    renderContext,
+  );
+  renderContext.render([rule]);
+  const edit = root.children[3].children[1].children[0];
+  assert.equal(edit.textContent, 'Edit');
+  assert.equal(edit.attributes['aria-label'], `Edit access rule ${rule.id}`);
+  edit.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(seeds[0])), {
+    editing: true,
+    id: rule.id,
+    priority: rule.priority,
+    subjectKind: 'context',
+    subjectValue: 'tag:family',
+    subjectKey: 'network_tag',
+    resource: rule.resource,
+    action: rule.action,
+    effect: rule.effect,
+  });
+
+  const editorDialog = { showModal() {} };
+  const editorTitle = new ElementStub('h2');
+  const contextField = new ElementStub('label');
+  const valueLabel = new ElementStub('span');
+  const editorError = new ElementStub('p');
+  editorError.hidden = true;
+  const editorForm = {
+    dataset: {},
+    elements: {
+      id: {},
+      priority: {},
+      subject_kind: { value: '' },
+      subject_value: {},
+      subject_key: {},
+      resource: {},
+      action: {},
+      effect: {},
+    },
+    reset() {
+      for (const element of Object.values(this.elements)) element.value = '';
+    },
+  };
+  const editorContext = vm.createContext({
+    document: {
+      querySelector(selector) {
+        return {
+          '#create-acl-rule-dialog': editorDialog,
+          '#create-acl-rule-form': editorForm,
+          '#acl-rule-dialog-title': editorTitle,
+          '#acl-subject-key-field': contextField,
+          '#acl-subject-value-label': valueLabel,
+          '#create-acl-rule-error': editorError,
+        }[selector];
+      },
+    },
+  });
+  vm.runInContext(
+    `${functionSource('updateAclSubjectFields')}\n${assignmentSource('function openRuleDialog(', 'function openAccessRuleForResource(')}\nthis.open = openRuleDialog;`,
+    editorContext,
+  );
+  editorContext.open(seeds[0]);
+  assert.equal(editorTitle.textContent, 'Edit ACL rule');
+  assert.equal(editorForm.elements.id.value, rule.id);
+  assert.equal(editorForm.elements.id.readOnly, true);
+  assert.equal(editorForm.elements.priority.value, String(rule.priority));
+  assert.equal(editorForm.elements.subject_kind.value, 'context');
+  assert.equal(editorForm.elements.subject_key.value, 'network_tag');
+  assert.equal(editorForm.elements.subject_value.value, 'tag:family');
+  assert.equal(editorForm.elements.resource.value, rule.resource);
+  assert.equal(editorForm.elements.action.value, rule.action);
+  assert.equal(editorForm.elements.effect.value, rule.effect);
+
+  const requests = [];
+  const error = new ElementStub();
+  error.hidden = true;
+  const dialog = {
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  };
+  const form = {
+    dataset: { editing: 'true', ensureAppsWorkspace: '' },
+    values: {
+      id: rule.id,
+      priority: String(rule.priority),
+      subject_kind: 'context',
+      subject_key: 'network_tag',
+      subject_value: 'tag:family',
+      resource: rule.resource,
+      action: rule.action,
+      effect: rule.effect,
+    },
+  };
+  const saveContext = vm.createContext({
+    document: {
+      querySelector(selector) {
+        return selector === '#create-acl-rule-form'
+          ? form
+          : selector === '#create-acl-rule-error'
+            ? error
+            : dialog;
+      },
+    },
+    FormData: FormDataStub,
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      return [];
+    },
+    renderAclRules() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#create-acl-rule-form').onsubmit", 'function selectView(')}\nthis.handler = document.querySelector('#create-acl-rule-form').onsubmit;`,
+    saveContext,
+  );
+  await saveContext.handler({ currentTarget: form, preventDefault() {} });
+  assert.equal(requests[0][0], `/api/v1/policy/rules/${rule.id}`);
+  assert.equal(requests[0][1].method, 'PUT');
+  assert.deepEqual(JSON.parse(requests[0][1].body), rule);
+  assert.equal(dialog.closed, true);
+}
+
+async function sftpWorkspaceShowsLoadingState() {
+  const root = new ElementStub();
+  let resolvePlans;
+  const context = vm.createContext({
+    document: {
+      createElement: (tag) => new ElementStub(tag),
+    },
+    ui: {
+      emptyState: (title, description) => {
+        const state = new ElementStub();
+        state.title = title;
+        state.description = description;
+        return state;
+      },
+      alert: (message) => Object.assign(new ElementStub(), { textContent: message }),
+    },
+    pluginOperation: () =>
+      new Promise((resolve) => {
+        resolvePlans = resolve;
+      }),
+    errorMessage: (error) => error.message,
+  });
+  vm.runInContext(
+    `${asyncFunctionSource('renderSftpBackupsManager')}\nthis.render = renderSftpBackupsManager;`,
+    context,
+  );
+  const pending = context.render(root);
+  assert.equal(
+    root.children.length,
+    1,
+    'the SFTP workspace is visible before its API request resolves',
+  );
+  const shell = root.children[0];
+  assert.equal(shell.children[0].children[0].textContent, 'SFTP backup destinations');
+  const grid = shell.children[2];
+  assert.equal(grid.attributes['aria-busy'], 'true');
+  assert.equal(grid.children[0].title, 'Loading SFTP destinations');
+
+  resolvePlans([]);
+  await pending;
+  assert.equal(grid.attributes['aria-busy'], 'false');
+  assert.equal(grid.children[0].title, 'No SFTP destinations configured');
+}
+
+await createUserFlow();
+await userEditDeleteFlow();
+await groupCreateDeleteFlow();
+await groupMembershipFlow();
+await aclPriorityDenyFlow();
+await aclTrustedSubjectFlow();
+await aclRuleEditFlow();
+await aclRuleRemovalFlow();
+await sftpWorkspaceShowsLoadingState();
+
+const mobileStart = css.lastIndexOf('@media (max-width: 600px)');
+assert.ok(mobileStart >= 0);
+let depth = 0;
+let mobileEnd = -1;
+for (let index = css.indexOf('{', mobileStart); index < css.length; index += 1) {
+  if (css[index] === '{') depth += 1;
+  if (css[index] === '}') depth -= 1;
+  if (depth === 0) {
+    mobileEnd = index;
+    break;
+  }
+}
+const mobileCss = css.slice(mobileStart, mobileEnd + 1);
+assert.ok(mobileCss.includes('#server-users .setting-row-actions > button'));
+assert.ok(mobileCss.includes('#server-groups .setting-row-actions > button'));
+assert.ok(mobileCss.includes('#server-acl .setting-row-actions > button'));
+assert.ok(mobileCss.includes('min-height: 44px'));
+assert.ok(mobileCss.includes('flex-wrap: wrap'));
+assert.ok(browserFlow.includes('mobileAdminTargets'));
+assert.ok(browserFlow.includes("button.textContent.trim() === '+ Create rule'"));
+assert.ok(browserFlow.includes("denyForm.elements.effect.value = 'deny'"));
+assert.ok(browserFlow.includes('rule.priority === 100'));
+const browserDenyStart = browserFlow.indexOf(
+  "const settingsDialog = document.querySelector('#server-settings-dialog')",
+  browserFlow.indexOf('const file_acl_ui'),
+);
+const browserDenyEnd = browserFlow.indexOf('return JSON.stringify({', browserDenyStart);
+const browserDenyUi = browserFlow.slice(browserDenyStart, browserDenyEnd);
+assert.ok(browserDenyUi.includes('denyForm.requestSubmit()'));
+assert.ok(!browserDenyUi.includes("request('/api/v1/policy/rules', {"));
+console.log('Admin user/group/ACL interaction and mobile checks passed');

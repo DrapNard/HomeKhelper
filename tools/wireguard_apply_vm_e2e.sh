@@ -16,7 +16,7 @@ readonly interface='wg-hkh-e2e'
 cleanup() {
   /usr/sbin/ip route delete 198.18.0.2/32 dev lo 2>/dev/null || true
   /usr/sbin/ip link delete dev "$interface" 2>/dev/null || true
-  sed -i "/^${interface}$/d" /var/lib/homekhelper/privileged-wireguard-interfaces 2>/dev/null || true
+  sed -i "/^${interface}$/d" /var/lib/homekhelper-privileged/wireguard-interfaces 2>/dev/null || true
 }
 trap cleanup EXIT
 

@@ -1,0 +1,728 @@
+#!/usr/bin/env bash
+# Validate a real cross-filesystem Btrfs workload-volume copy using sparse image files inside a
+# disposable Debian VM. No host block device is opened or modified.
+set -euo pipefail
+umask 077
+
+: "${HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E:?set to 1 to run the disposable VM migration test}"
+[[ $HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E must be 1' >&2
+    exit 2
+}
+
+readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
+readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
+readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
+readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
+readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
+readonly token="$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+readonly remote_root="/var/tmp/homekhelper-storage-copy-${token}"
+
+[[ -r $ssh_key && -r $ssh_known_hosts ]] || {
+    printf 'missing disposable VM SSH key or known-hosts file under %s\n' "$vm_root" >&2
+    exit 2
+}
+
+ssh_vm() {
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" "$@"
+}
+
+scp_vm() {
+    scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" "$@"
+}
+
+nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build --offline --locked --jobs 1 \
+    --manifest-path "$project_root/Cargo.toml" -p homekhelper-privileged --bin homekhelper-privileged
+
+ssh_vm "test ! -e '$remote_root' && install -d -o root -g root -m 0700 '$remote_root'"
+scp_vm "$project_root/target/debug/homekhelper-privileged" "$ssh_target:$remote_root/helper"
+ssh_vm "bash -s -- '$remote_root' '$token'" <<'REMOTE'
+set -euo pipefail
+umask 077
+trap 'status=$?; printf "storage migration guest failed: %s (status %s)\\n" "$BASH_COMMAND" "$status" >&2' ERR
+stage=$1
+token=$2
+[[ $token =~ ^[a-f0-9]{12}$ && $stage == "/var/tmp/homekhelper-storage-copy-$token" ]]
+readonly helper="$stage/helper"
+readonly work="$stage/data"
+readonly registry=/etc/homekhelper/container-volume-roots.json
+readonly lock=/etc/homekhelper/.container-volume-roots.lock
+readonly registry_backup="$stage/registry.backup"
+readonly lock_backup="$stage/lock.backup"
+readonly source_image="$work/source.img"
+readonly target_image="$work/target.img"
+readonly source_mount="$work/source-mount"
+readonly target_mount="$work/target-mount"
+readonly source_loop_file="$work/source.loop"
+readonly target_loop_file="$work/target.loop"
+readonly source_root_id="copy-src-$token"
+readonly target_root_id="copy-dst-$token"
+readonly container_id="copy-e2e-$token"
+readonly volume_name=config
+readonly source_data="$source_mount/.homekhelper/containers/$container_id/$volume_name"
+readonly target_data="$target_mount/.homekhelper/containers/$container_id/$volume_name"
+readonly source_failure_data="$source_mount/.homekhelper/containers/$container_id/failure-data"
+readonly target_failure_data="$target_mount/.homekhelper/containers/$container_id/failure-data"
+readonly backup_snapshot_source="$source_mount/.homekhelper/containers/$container_id/backup-test"
+registry_saved=false
+lock_saved=false
+registry_written=false
+mounted_source=false
+mounted_target=false
+source_loop=''
+target_loop=''
+
+cleanup() {
+  status=$?
+  trap - EXIT
+  set +e
+  docker rm --force "$container_id" >/dev/null 2>&1
+  docker image rm "homekhelper-storage-copy-e2e:$token" >/dev/null 2>&1
+  if [[ $mounted_target == true ]]; then umount "$target_mount"; fi
+  if [[ $mounted_source == true ]]; then umount "$source_mount"; fi
+  if [[ -n $target_loop ]]; then losetup -d "$target_loop"; fi
+  if [[ -n $source_loop ]]; then losetup -d "$source_loop"; fi
+  if [[ $registry_saved == true ]]; then
+    mv -fT -- "$registry_backup" "$registry"
+  elif [[ $registry_written == true ]]; then
+    rm -f -- "$registry"
+  fi
+  if [[ $lock_saved == true ]]; then
+    mv -fT -- "$lock_backup" "$lock"
+  elif [[ -e $lock && -f $lock ]]; then
+    rm -f -- "$lock"
+  fi
+  if [[ -d $stage && ! -L $stage && $stage == "/var/tmp/homekhelper-storage-copy-$token" ]]; then
+    rm -rf -- "$stage"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+
+[[ -x $helper && -d /etc/homekhelper && ! -L /etc/homekhelper ]]
+command -v setfacl >/dev/null
+command -v runuser >/dev/null
+id homekhelper >/dev/null
+[[ ! -e $work && ! -L $work ]]
+install -d -o root -g root -m 0700 "$work" "$source_mount" "$target_mount"
+# The fixture's parent directories are intentionally private. Grant only traversal to the
+# service identity for the duration of this guest test so its snapshot-read assertion exercises
+# the exact service-only ACL path without opening the source roots themselves.
+setfacl -m u:homekhelper:--x "$stage" "$work"
+if [[ -e $registry ]]; then
+  [[ -f $registry && ! -L $registry ]]
+  cp -a -- "$registry" "$registry_backup"
+  registry_saved=true
+fi
+if [[ -e $lock ]]; then
+  [[ -f $lock && ! -L $lock ]]
+  cp -a -- "$lock" "$lock_backup"
+  lock_saved=true
+fi
+
+# Both files live inside this uniquely named guest-only stage. Their loop devices are checked
+# against the backing filenames before Btrfs formatting is allowed.
+truncate -s 320M "$source_image" "$target_image"
+source_loop=$(losetup --find --show "$source_image")
+target_loop=$(losetup --find --show "$target_image")
+[[ $(losetup --list --noheadings --output BACK-FILE "$source_loop" | xargs) == "$source_image" ]]
+[[ $(losetup --list --noheadings --output BACK-FILE "$target_loop" | xargs) == "$target_image" ]]
+mkfs.btrfs --force --quiet "$source_loop"
+mkfs.btrfs --force --quiet "$target_loop"
+mount -t btrfs -o nosuid,nodev,noexec "$source_loop" "$source_mount"
+mounted_source=true
+mount -t btrfs -o nosuid,nodev,noexec "$target_loop" "$target_mount"
+mounted_target=true
+chmod 0700 "$source_mount" "$target_mount"
+install -d -o root -g root -m 0700 "$source_mount/.homekhelper/containers" \
+  "$target_mount/.homekhelper/containers"
+chmod 0700 "$source_mount/.homekhelper" "$target_mount/.homekhelper"
+# Mounting the guest-only Btrfs filesystems replaces the underlying directories and their ACLs.
+# Reapply traversal grants afterwards so the daemon can reach the narrowly ACL-authorized lease.
+setfacl -m u:homekhelper:--x "$stage" "$work" "$source_mount" "$target_mount"
+btrfs subvolume create "$source_mount/.homekhelper/containers/$container_id" >/dev/null
+btrfs subvolume create "$source_data" >/dev/null
+printf 'homekhelper btrfs migration fixture %s\n' "$token" > "$source_data/config.txt"
+chmod 0640 "$source_data/config.txt"
+ln -s config.txt "$source_data/current"
+ln "$source_data/config.txt" "$source_data/config-hardlink"
+btrfs subvolume create "$source_failure_data" >/dev/null
+printf 'failure cleanup fixture %s\n' "$token" > "$source_failure_data/sentinel.txt"
+btrfs subvolume create "$backup_snapshot_source" >/dev/null
+printf 'before snapshot %s\n' "$token" > "$backup_snapshot_source/payload.txt"
+python3 - "$source_data/config.txt" <<'PY'
+import os
+import struct
+import sys
+
+os.setxattr(sys.argv[1], "user.homekhelper-migration-test", b"xattr-preserved")
+
+undefined_id = 0xFFFFFFFF
+
+def acl_entry(tag, permission, identifier=undefined_id):
+    return struct.pack("<HHI", tag, permission, identifier)
+
+version = struct.pack("<I", 2)
+access_acl = version + b"".join(
+    [
+        acl_entry(0x01, 0x06),  # ACL_USER_OBJ: rw-
+        acl_entry(0x02, 0x04, 12345),  # ACL_USER: r--
+        acl_entry(0x04, 0x00),  # ACL_GROUP_OBJ: ---
+        acl_entry(0x10, 0x04),  # ACL_MASK: r--
+        acl_entry(0x20, 0x00),  # ACL_OTHER: ---
+    ]
+)
+default_acl = version + b"".join(
+    [
+        acl_entry(0x01, 0x07),  # ACL_USER_OBJ: rwx
+        acl_entry(0x02, 0x05, 12345),  # ACL_USER: r-x
+        acl_entry(0x04, 0x05),  # ACL_GROUP_OBJ: r-x
+        acl_entry(0x10, 0x05),  # ACL_MASK: r-x
+        acl_entry(0x20, 0x00),  # ACL_OTHER: ---
+    ]
+)
+os.setxattr(sys.argv[1], "system.posix_acl_access", access_acl)
+os.setxattr(os.path.dirname(sys.argv[1]), "system.posix_acl_default", default_acl)
+PY
+
+registry_written=true
+printf '%s\n' 'Checking managed-root directory ownership before helper invocation:'
+stat --format='%a:%u:%g %n' "$source_mount" "$source_mount/.homekhelper" \
+  "$source_mount/.homekhelper/containers" "$target_mount" "$target_mount/.homekhelper" \
+  "$target_mount/.homekhelper/containers"
+python3 - "$registry" "$source_root_id" "$target_root_id" "$source_mount" "$target_mount" "$token" <<'PY'
+import json
+import os
+import sys
+
+path, source_id, target_id, source_mount, target_mount, token = sys.argv[1:]
+roots = json.load(open(path, encoding="utf-8"))["roots"] if os.path.exists(path) else {}
+if source_id in roots or target_id in roots:
+    raise SystemExit("temporary root identifier unexpectedly already exists")
+roots[source_id] = os.path.join(source_mount, ".homekhelper", "containers")
+roots[target_id] = os.path.join(target_mount, ".homekhelper", "containers")
+temporary = f"{path}.storage-copy-e2e-{token}.tmp"
+descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(descriptor, "w", encoding="utf-8") as registry:
+    json.dump({"roots": roots}, registry, separators=(",", ":"))
+    registry.flush()
+    os.fsync(registry.fileno())
+os.replace(temporary, path)
+directory_fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(directory_fd)
+os.close(directory_fd)
+PY
+
+python3 - "$stage/request.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+path, container, source, target = sys.argv[1:]
+request = {
+    "copy_managed_volume": {
+        "copy": {
+            "runtime": "docker",
+            "container": container,
+            "volume": "config",
+            "source_root": source,
+            "target_root": target,
+            "compression": "zstd",
+            "confirmation": f"COPY MANAGED VOLUME {container}/config FROM {source} TO {target}",
+        }
+    }
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump(request, output, separators=(",", ":"))
+PY
+python3 - "$stage/failure-request.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+path, container, source, target = sys.argv[1:]
+request = {
+    "copy_managed_volume": {
+        "copy": {
+            "runtime": "docker",
+            "container": container,
+            "volume": "failure-data",
+            "source_root": source,
+            "target_root": target,
+            "confirmation": f"COPY MANAGED VOLUME {container}/failure-data FROM {source} TO {target}",
+        }
+    }
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump(request, output, separators=(",", ":"))
+PY
+python3 - "$stage/interrupted-request.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+path, container, source, target = sys.argv[1:]
+request = {
+    "copy_managed_volume": {
+        "copy": {
+            "runtime": "docker",
+            "container": container,
+            "volume": "interrupted-data",
+            "source_root": source,
+            "target_root": target,
+            "confirmation": f"COPY MANAGED VOLUME {container}/interrupted-data FROM {source} TO {target}",
+        }
+    }
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump(request, output, separators=(",", ":"))
+PY
+printf '%s\n' 'Applying managed-volume copy request.'
+"$helper" apply < "$stage/request.json" > "$stage/response.json"
+cat -- "$stage/response.json"
+copy_receipt=$(python3 - "$stage/response.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+raw = open(sys.argv[1], encoding="utf-8").read()
+lines = [line for line in raw.splitlines() if line.strip()]
+if not lines:
+    raise SystemExit("migration helper returned an empty response")
+response = json.loads(lines[-1])
+expected = {
+    "managed_volume_copied": {
+        "container": sys.argv[2],
+        "volume": "config",
+        "source_root": sys.argv[3],
+        "target_root": sys.argv[4],
+    }
+}
+actual = response.get("managed_volume_copied") if isinstance(response, dict) else None
+if not isinstance(actual, dict) or any(actual.get(key) != value for key, value in expected["managed_volume_copied"].items()):
+    raise SystemExit(f"unexpected migration result: {response!r}")
+receipt = actual.get("target_subvolume_uuid")
+if not isinstance(receipt, str):
+    raise SystemExit("migration result omitted its target subvolume UUID receipt")
+print(receipt)
+PY
+)
+[[ $copy_receipt =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]
+
+test -f "$source_data/config.txt"
+test -f "$target_data/config.txt"
+cmp -- "$source_data/config.txt" "$target_data/config.txt"
+test "$(stat --format='%a' "$target_data/config.txt")" = 640
+test "$(stat --format='%u:%g' "$target_data/config.txt")" = 0:0
+test "$(stat --format='%i' "$target_data/config.txt")" = "$(stat --format='%i' "$target_data/config-hardlink")"
+test "$(readlink -- "$target_data/current")" = config.txt
+python3 - "$target_data/config.txt" <<'PY'
+import os
+import struct
+import sys
+
+if os.getxattr(sys.argv[1], "user.homekhelper-migration-test") != b"xattr-preserved":
+    raise SystemExit("user xattr was not preserved")
+
+undefined_id = 0xFFFFFFFF
+
+def acl_entry(tag, permission, identifier=undefined_id):
+    return struct.pack("<HHI", tag, permission, identifier)
+
+version = struct.pack("<I", 2)
+expected_access_acl = version + b"".join(
+    [
+        acl_entry(0x01, 0x06),
+        acl_entry(0x02, 0x04, 12345),
+        acl_entry(0x04, 0x00),
+        acl_entry(0x10, 0x04),
+        acl_entry(0x20, 0x00),
+    ]
+)
+expected_default_acl = version + b"".join(
+    [
+        acl_entry(0x01, 0x07),
+        acl_entry(0x02, 0x05, 12345),
+        acl_entry(0x04, 0x05),
+        acl_entry(0x10, 0x05),
+        acl_entry(0x20, 0x00),
+    ]
+)
+if os.getxattr(sys.argv[1], "system.posix_acl_access") != expected_access_acl:
+    raise SystemExit("POSIX access ACL was not preserved")
+if os.getxattr(os.path.dirname(sys.argv[1]), "system.posix_acl_default") != expected_default_acl:
+    raise SystemExit("POSIX default ACL was not preserved")
+PY
+btrfs subvolume show "$source_data" >/dev/null
+btrfs subvolume show "$target_data" >/dev/null
+test "$(btrfs property get "$target_data" ro | cut -d= -f2)" = false
+test "$(btrfs property get "$target_data" compression | cut -d= -f2)" = zstd
+test "$(find "$source_mount/.homekhelper/containers/$container_id" -maxdepth 1 -name 'homekhelper-copy-*' | wc -l)" = 0
+test "$(find "$target_mount/.homekhelper/containers/$container_id" -maxdepth 1 -name 'homekhelper-copy-*' | wc -l)" = 0
+
+# A receipt-bound rollback must refuse an active workload and a substituted target UUID, retain
+# the source in both cases, and delete only the exact copied destination after confirmation.
+runtime_image="homekhelper-storage-copy-e2e:$token"
+mkdir "$work/runtime-root"
+printf 'local rollback test image %s\n' "$token" > "$work/runtime-root/marker"
+tar --create --file "$work/runtime-image.tar" --directory "$work/runtime-root" .
+docker import "$work/runtime-image.tar" "$runtime_image" >/dev/null
+docker create --name "$container_id" --network none --restart=no "$runtime_image" \
+  /bin/sh -c 'sleep 600' >/dev/null
+wrong_receipt=123e4567-e89b-42d3-a456-426614174001
+python3 - "$stage/rollback-active-request.json" "$container_id" "$source_root_id" "$target_root_id" "$wrong_receipt" <<'PY'
+import json
+import sys
+
+path, container, source, target, receipt = sys.argv[1:]
+rollback = {
+    "runtime": "docker",
+    "container": container,
+    "volume": "config",
+    "source_root": source,
+    "target_root": target,
+    "target_subvolume_uuid": receipt,
+    "confirmation": f"ROLL BACK MANAGED VOLUME COPY {container}/config FROM {source} TO {target} UUID {receipt}",
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump({"rollback_managed_volume_copy": {"rollback": rollback}}, output, separators=(",", ":"))
+PY
+if "$helper" apply < "$stage/rollback-active-request.json" > "$stage/rollback-active-response.json" 2>&1; then
+  echo 'managed-volume rollback unexpectedly removed a destination with a matching live workload' >&2
+  exit 1
+fi
+test -f "$source_data/config.txt"
+test -f "$target_data/config.txt"
+docker rm "$container_id" >/dev/null
+python3 - "$stage/rollback-wrong-receipt-request.json" "$container_id" "$source_root_id" "$target_root_id" "$wrong_receipt" <<'PY'
+import json
+import sys
+
+path, container, source, target, receipt = sys.argv[1:]
+rollback = {
+    "runtime": "docker",
+    "container": container,
+    "volume": "config",
+    "source_root": source,
+    "target_root": target,
+    "target_subvolume_uuid": receipt,
+    "confirmation": f"ROLL BACK MANAGED VOLUME COPY {container}/config FROM {source} TO {target} UUID {receipt}",
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump({"rollback_managed_volume_copy": {"rollback": rollback}}, output, separators=(",", ":"))
+PY
+if "$helper" apply < "$stage/rollback-wrong-receipt-request.json" > "$stage/rollback-wrong-receipt-response.json" 2>&1; then
+  echo 'managed-volume rollback unexpectedly accepted a different destination UUID' >&2
+  exit 1
+fi
+test -f "$source_data/config.txt"
+test -f "$target_data/config.txt"
+python3 - "$stage/rollback-request.json" "$container_id" "$source_root_id" "$target_root_id" "$copy_receipt" <<'PY'
+import json
+import sys
+
+path, container, source, target, receipt = sys.argv[1:]
+rollback = {
+    "runtime": "docker",
+    "container": container,
+    "volume": "config",
+    "source_root": source,
+    "target_root": target,
+    "target_subvolume_uuid": receipt,
+    "confirmation": f"ROLL BACK MANAGED VOLUME COPY {container}/config FROM {source} TO {target} UUID {receipt}",
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump({"rollback_managed_volume_copy": {"rollback": rollback}}, output, separators=(",", ":"))
+PY
+printf '%s\n' 'Applying receipt-bound rollback request.'
+"$helper" apply < "$stage/rollback-request.json" > "$stage/rollback-response.json"
+cat -- "$stage/rollback-response.json"
+python3 - "$stage/rollback-response.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+response = json.load(open(sys.argv[1], encoding="utf-8"))
+expected = {
+    "managed_volume_copy_rolled_back": {
+        "container": sys.argv[2],
+        "volume": "config",
+        "source_root": sys.argv[3],
+        "target_root": sys.argv[4],
+        "already_rolled_back": False,
+    }
+}
+if response != expected:
+    raise SystemExit(f"unexpected managed-volume rollback result: {response!r}")
+PY
+test -f "$source_data/config.txt"
+test ! -e "$target_data"
+
+# A managed-volume backup lease gives the daemon one exact, read-only point-in-time tree. The
+# source is deliberately changed while the lease exists to prove the snapshot remains stable.
+python3 - "$stage/backup-snapshot-request.json" "$source_root_id" "$container_id" <<'PY'
+import json
+import sys
+import uuid
+
+path, root, app = sys.argv[1:]
+request = {
+    "create_managed_backup_snapshot": {
+        "source": {
+            "storage_root_id": root,
+            "app_id": app,
+            "volume_id": "backup-test",
+        },
+        "lease_id": str(uuid.uuid4()),
+    }
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump(request, output, separators=(",", ":"))
+PY
+printf '%s\n' 'Creating managed backup snapshot lease.'
+"$helper" apply < "$stage/backup-snapshot-request.json" > "$stage/backup-snapshot-response.json"
+cat -- "$stage/backup-snapshot-response.json"
+read -r backup_lease_id backup_snapshot_path < <(python3 - "$stage/backup-snapshot-response.json" <<'PY'
+import json
+import sys
+
+response = json.load(open(sys.argv[1], encoding="utf-8"))["managed_backup_snapshot_created"]["lease"]
+print(response["lease_id"], response["snapshot_path"])
+PY
+)
+[[ $backup_lease_id =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]
+[[ $backup_snapshot_path == "$source_mount/.homekhelper/backup-snapshots/$backup_lease_id" ]]
+test "$(btrfs property get "$backup_snapshot_path" ro | cut -d= -f2)" = true
+[[ $(runuser -u homekhelper -- cat "$backup_snapshot_path/payload.txt") == "before snapshot ${token}" ]]
+printf 'after snapshot %s\n' "$token" > "$backup_snapshot_source/payload.txt"
+[[ $(cat "$backup_snapshot_source/payload.txt") == "after snapshot ${token}" ]]
+[[ $(runuser -u homekhelper -- cat "$backup_snapshot_path/payload.txt") == "before snapshot ${token}" ]]
+python3 - "$stage/backup-snapshot-release-request.json" "$backup_lease_id" <<'PY'
+import json
+import sys
+
+path, lease_id = sys.argv[1:]
+with open(path, "x", encoding="utf-8") as output:
+    json.dump({"release_managed_backup_snapshot": {"lease_id": lease_id}}, output, separators=(",", ":"))
+PY
+"$helper" apply < "$stage/backup-snapshot-release-request.json" > "$stage/backup-snapshot-release-response.json"
+python3 - "$stage/backup-snapshot-release-response.json" "$backup_lease_id" <<'PY'
+import json
+import sys
+
+response = json.load(open(sys.argv[1], encoding="utf-8"))["managed_backup_snapshot_released"]
+if response != {"lease_id": sys.argv[2], "already_released": False}:
+    raise SystemExit(f"unexpected snapshot release result: {response!r}")
+PY
+test ! -e "$backup_snapshot_path"
+[[ $(cat "$backup_snapshot_source/payload.txt") == "after snapshot ${token}" ]]
+"$helper" apply < "$stage/backup-snapshot-release-request.json" > "$stage/backup-snapshot-release-retry.json"
+python3 - "$stage/backup-snapshot-release-retry.json" "$backup_lease_id" <<'PY'
+import json
+import sys
+
+response = json.load(open(sys.argv[1], encoding="utf-8"))["managed_backup_snapshot_released"]
+if response != {"lease_id": sys.argv[2], "already_released": True}:
+    raise SystemExit(f"snapshot release retry was not idempotent: {response!r}")
+PY
+
+btrfs subvolume create "$target_mount/.homekhelper/containers/$container_id" >/dev/null
+btrfs subvolume create "$target_data" >/dev/null
+printf 'occupied target %s\n' "$token" > "$target_data/marker.txt"
+if "$helper" apply < "$stage/request.json" >/dev/null 2>&1; then
+  echo 'managed-volume copy unexpectedly replaced an existing destination' >&2
+  exit 1
+fi
+test -f "$target_data/marker.txt"
+btrfs subvolume delete "$target_data" >/dev/null
+"$helper" apply < "$stage/request.json" > "$stage/recreated-copy-response.json"
+test -f "$target_data/config.txt"
+
+stale_uuid="${token:0:8}-${token:8:4}-4000-8000-000000000001"
+stale_name="homekhelper-copy-${stale_uuid}"
+btrfs subvolume snapshot -r "$source_data" \
+  "$source_mount/.homekhelper/containers/$container_id/$stale_name" >/dev/null
+btrfs subvolume create \
+  "$target_mount/.homekhelper/containers/$container_id/$stale_name" >/dev/null
+malformed_name="homekhelper-copy-${token:0:8}-beef-4000-8000-000000000002"
+ln -s /etc/passwd \
+  "$target_mount/.homekhelper/containers/$container_id/$malformed_name"
+python3 - "$stage/recovery-request.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+path, container, source, target = sys.argv[1:]
+request = {
+    "recover_managed_volume_copies": {
+        "recovery": {
+            "runtime": "docker",
+            "container": container,
+            "source_root": source,
+            "target_root": target,
+            "confirmation": f"RECOVER MANAGED VOLUME COPIES {container} FROM {source} TO {target}",
+        }
+    }
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump(request, output, separators=(",", ":"))
+PY
+if "$helper" apply < "$stage/recovery-request.json" > "$stage/malformed-recovery-response.json" 2>&1; then
+  echo 'managed-volume recovery unexpectedly accepted a symlink staging entry' >&2
+  exit 1
+fi
+# Recovery must validate every candidate on both roots before deleting any staging subvolume.
+test -d "$source_mount/.homekhelper/containers/$container_id/$stale_name"
+test -d "$target_mount/.homekhelper/containers/$container_id/$stale_name"
+test -L "$target_mount/.homekhelper/containers/$container_id/$malformed_name"
+rm -- "$target_mount/.homekhelper/containers/$container_id/$malformed_name"
+"$helper" apply < "$stage/recovery-request.json" > "$stage/recovery-response.json"
+python3 - "$stage/recovery-response.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+lines = [line for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+response = json.loads(lines[-1])
+expected = {
+    "managed_volume_copies_recovered": {
+        "container": sys.argv[2],
+        "source_root": sys.argv[3],
+        "target_root": sys.argv[4],
+        "removed_subvolumes": 2,
+    }
+}
+if response != expected:
+    raise SystemExit(f"unexpected migration recovery result: {response!r}")
+PY
+test ! -e "$source_mount/.homekhelper/containers/$container_id/$stale_name"
+test ! -e "$target_mount/.homekhelper/containers/$container_id/$stale_name"
+
+# Kill the helper and its Btrfs send/receive children after a real receive subvolume appears.
+# A fresh helper invocation then exercises recovery from state left by abrupt process loss.
+interrupted_source="$source_mount/.homekhelper/containers/$container_id/interrupted-data"
+interrupted_target="$target_mount/.homekhelper/containers/$container_id/interrupted-data"
+btrfs subvolume create "$interrupted_source" >/dev/null
+python3 - "$interrupted_source/payload.bin" <<'PY'
+import os
+import sys
+
+with open(sys.argv[1], "xb") as payload:
+    remaining = 48 * 1024 * 1024
+    while remaining:
+        block = os.urandom(min(1024 * 1024, remaining))
+        payload.write(block)
+        remaining -= len(block)
+PY
+setsid "$helper" apply < "$stage/interrupted-request.json" > "$stage/interrupted-response.json" 2>&1 &
+interrupted_pid=$!
+interrupted_stage=''
+for _ in $(seq 1 10000); do
+  source_stage=$(find "$source_mount/.homekhelper/containers/$container_id" -maxdepth 1 \
+    -type d -name 'homekhelper-copy-*' -print -quit)
+  target_stage=$(find "$target_mount/.homekhelper/containers/$container_id" -maxdepth 1 \
+    -type d -name 'homekhelper-copy-*' -print -quit)
+  if [[ -n $source_stage && -n $target_stage ]]; then
+    interrupted_stage=${target_stage##*/}
+    break
+  fi
+  if ! kill -0 "$interrupted_pid" 2>/dev/null; then
+    break
+  fi
+  sleep 0.001
+done
+if [[ -z $interrupted_stage ]]; then
+  wait "$interrupted_pid" || true
+  echo 'managed-volume copy completed or failed before an interrupted receive could be captured' >&2
+  exit 1
+fi
+kill -KILL -- "-$interrupted_pid"
+wait "$interrupted_pid" 2>/dev/null || true
+test -f "$interrupted_source/payload.bin"
+test ! -e "$interrupted_target"
+test -e "$target_mount/.homekhelper/containers/$container_id/$interrupted_stage"
+python3 - "$stage/interrupted-recovery-request.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+path, container, source, target = sys.argv[1:]
+request = {
+    "recover_managed_volume_copies": {
+        "recovery": {
+            "runtime": "docker",
+            "container": container,
+            "source_root": source,
+            "target_root": target,
+            "confirmation": f"RECOVER MANAGED VOLUME COPIES {container} FROM {source} TO {target}",
+        }
+    }
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump(request, output, separators=(",", ":"))
+PY
+"$helper" apply < "$stage/interrupted-recovery-request.json" > "$stage/interrupted-recovery-response.json"
+python3 - "$stage/interrupted-recovery-response.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+lines = [line for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+response = json.loads(lines[-1])
+expected = {
+    "managed_volume_copies_recovered": {
+        "container": sys.argv[2],
+        "source_root": sys.argv[3],
+        "target_root": sys.argv[4],
+        "removed_subvolumes": 2,
+    }
+}
+if response != expected:
+    raise SystemExit(f"unexpected post-crash recovery result: {response!r}")
+PY
+test -f "$interrupted_source/payload.bin"
+test ! -e "$interrupted_target"
+test "$(find "$source_mount/.homekhelper/containers/$container_id" -maxdepth 1 -name 'homekhelper-copy-*' | wc -l)" = 0
+test "$(find "$target_mount/.homekhelper/containers/$container_id" -maxdepth 1 -name 'homekhelper-copy-*' | wc -l)" = 0
+
+# Explicit purge removes only the named volume beneath the selected registered root and leaves
+# sibling data untouched. This exercises the helper boundary that Docker and Podman call.
+purge_selected="$target_mount/.homekhelper/containers/$container_id/purge-selected"
+purge_sibling="$target_mount/.homekhelper/containers/$container_id/purge-sibling"
+btrfs subvolume create "$purge_selected" >/dev/null
+btrfs subvolume create "$purge_sibling" >/dev/null
+printf 'selected fixture %s\n' "$token" > "$purge_selected/marker.txt"
+printf 'retained sibling %s\n' "$token" > "$purge_sibling/marker.txt"
+python3 - "$stage/purge-request.json" "$container_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+path, container, root = sys.argv[1:]
+request = {
+    "container": {
+        "runtime": "docker",
+        "action": "purge_managed_volumes",
+        "id": container,
+        "volumes": [{"name": "purge-selected", "mount_path": "/selected", "storage_root": root}],
+        "confirmation": f"PURGE MANAGED VOLUMES {container}",
+    }
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump(request, output, separators=(",", ":"))
+PY
+"$helper" apply < "$stage/purge-request.json" > "$stage/purge-response.json"
+test ! -e "$purge_selected"
+test -f "$purge_sibling/marker.txt"
+
+test -f "$source_data/config.txt"
+test -f "$target_data/config.txt"
+
+# A read-only destination forces the receive command to fail after the source snapshot exists.
+# The helper must remove temporary source state and leave both original data and destination intact.
+mount -o remount,ro "$target_mount"
+if "$helper" apply < "$stage/failure-request.json" > "$stage/failure-response.json" 2>&1; then
+  echo 'managed-volume copy unexpectedly succeeded with a read-only destination' >&2
+  exit 1
+fi
+test -f "$source_failure_data/sentinel.txt"
+test ! -e "$target_failure_data"
+test "$(find "$source_mount/.homekhelper/containers/$container_id" -maxdepth 1 -name 'homekhelper-copy-*' | wc -l)" = 0
+test "$(find "$target_mount/.homekhelper/containers/$container_id" -maxdepth 1 -name 'homekhelper-copy-*' | wc -l)" = 0
+mount -o remount,rw "$target_mount"
+printf '%s\n' 'Cross-filesystem Btrfs copy passed: data, POSIX access/default ACLs, xattrs and file metadata preserved; compression verified; source retained; workload-present and mismatched-receipt rollbacks refused; receipt-bound rollback removed only the copied target; occupied targets refused; scoped volume purge; failed receive cleanup; seeded staging recovery and helper-kill/restart recovery passed; guest images removed.'
+REMOTE

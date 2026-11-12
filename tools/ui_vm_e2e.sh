@@ -14,7 +14,7 @@ readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 # Chromium having been left behind by another optional integration suite.
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \
     -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    'if ! command -v chromium >/dev/null; then apt-get update >/dev/null && apt-get install --yes chromium >/dev/null; fi'
+    'if ! command -v chromium >/dev/null; then export TMPDIR=/var/tmp; apt-get update >/dev/null && apt-get install --yes chromium >/dev/null; fi'
 
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \
     -i "$ssh_key" -P "$ssh_port" tools/ui_browser_vm_e2e.py \

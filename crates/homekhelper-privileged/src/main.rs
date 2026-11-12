@@ -6,39 +6,60 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
-    ContainerAction, ContainerCommand, ContainerPortProtocol, ContainerRuntime, ContainerVolume,
-    ContainerVolumeBtrfsCompression, HelperPaths, HostFilesystemEntry, OpenVpnClientApply,
-    OpenVpnServerApply, PowerAction, PrivilegedResponse, SambaAccountApply, ShareDefinition,
-    ShareProvider, StorageFilesystemFormat, StorageFormatCommand, SystemActions,
-    WireGuardInterfaceApply, handle_request, plan, request_from_reader,
+    ContainerAction, ContainerCommand, ContainerRuntime, ContainerVolume,
+    ContainerVolumeBtrfsCompression, ExternalFirewallBinding, HelperPaths, HostFilesystemEntry,
+    LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksOpenCommand,
+    LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand,
+    LuksStatusCommand, ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease,
+    ManagedBackupSnapshotLeaseSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
+    ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback,
+    ManagedVolumeRetirement, ManagedVolumeRoot, OPENVSCODE_HELPER_ACTION_TIMEOUT,
+    OpenVpnClientApply, OpenVpnClientDnsApply, OpenVpnServerApply, OpenVsCodeAction,
+    OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction, PrivilegedRequest, PrivilegedResponse,
+    SambaAccountApply, ShareDefinition, ShareProvider, StorageFilesystemFormat,
+    StorageFormatCommand, StorageMountCommand, StorageUnmountCommand, SystemActions,
+    WireGuardInterfaceApply, handle_request, plan, redact_openvscode_diagnostic,
+    request_from_reader, validate_openvscode_endpoint,
 };
 use serde::Deserialize;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::DirBuilderExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs::{self, OpenOptions},
     io::{Read, Write},
     os::unix::{
-        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::Duration,
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Root-owned inventory of interfaces the helper itself created. It is intentionally separate
 /// from daemon state: losing daemon state must never turn an administrator interface into a
 /// deletable one.
-const WIREGUARD_OWNERSHIP_FILE: &str = "/var/lib/homekhelper/privileged-wireguard-interfaces";
+const PRIVILEGED_STATE_DIRECTORY: &str = "/var/lib/homekhelper-privileged";
+const WIREGUARD_OWNERSHIP_FILE: &str = "/var/lib/homekhelper-privileged/wireguard-interfaces";
+const LEGACY_WIREGUARD_OWNERSHIP_FILE: &str =
+    "/var/lib/homekhelper/privileged-wireguard-interfaces";
 /// Administrator-owned registry of named managed container storage roots. The daemon can select
 /// a name, but never supplies a path. The built-in `default` remains available when this file is
 /// absent so upgrades retain the original managed-volume boundary.
 const CONTAINER_VOLUME_ROOTS_FILE: &str = "/etc/homekhelper/container-volume-roots.json";
-const DEFAULT_CONTAINER_VOLUME_ROOT: &str = "/var/lib/homekhelper/privileged-containers";
+const DEFAULT_CONTAINER_VOLUME_ROOT: &str = "/var/lib/homekhelper-privileged/containers";
+/// Root-owned records for transient mounts created by the optional storage.mount provider.
+const STORAGE_MOUNTS_FILE: &str = "/etc/homekhelper/storage-mounts.json";
+const STORAGE_MOUNT_ROOT: &str = "/mnt/homekhelper/storage";
+/// Root-owned lease ledger for temporary Btrfs snapshots exposed to backup providers.
+const BACKUP_SNAPSHOT_LEASES_FILE: &str = "/etc/homekhelper/backup-snapshot-leases.json";
+/// Durable desired state for explicitly enabled, HomeKhelper-owned inbound HTTPS rules. The
+/// privileged service reapplies this exact set at startup after distro firewall restoration.
+const EXTERNAL_FIREWALL_STATE_FILE: &str = "/var/lib/homekhelper-privileged/external-firewall.json";
+const LEGACY_EXTERNAL_FIREWALL_STATE_FILE: &str =
+    "/var/lib/homekhelper/privileged-external-firewall.json";
 
 /// macOS build deployments always use this root-owned worker.  The daemon can submit only an
 /// opaque UUID over the local authenticated socket; it never controls a program, a path, or
@@ -50,6 +71,53 @@ const MACOS_BUILDD_PATH: &str = "/usr/local/libexec/homekhelper-buildd";
 #[serde(deny_unknown_fields)]
 struct ContainerVolumeRootRegistry {
     roots: BTreeMap<String, PathBuf>,
+}
+
+#[derive(serde::Serialize)]
+struct ContainerVolumeRootRegistryWrite<'a> {
+    roots: BTreeMap<&'a str, &'a Path>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct StorageMountRecord {
+    id: String,
+    filesystem_uuid: String,
+    filesystem: ManagedStorageFilesystem,
+    mount_path: PathBuf,
+    device_source: PathBuf,
+    description: String,
+    device_major_minor: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageMountRegistry {
+    mounts: BTreeMap<String, StorageMountRecord>,
+}
+
+#[derive(serde::Serialize)]
+struct StorageMountRegistryWrite<'a> {
+    mounts: BTreeMap<&'a str, &'a StorageMountRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct BackupSnapshotLeaseRecord {
+    source: ManagedBackupVolumeSource,
+    #[serde(default)]
+    created_at_unix_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupSnapshotLeaseRegistry {
+    leases: BTreeMap<String, BackupSnapshotLeaseRecord>,
+}
+
+#[derive(serde::Serialize)]
+struct BackupSnapshotLeaseRegistryWrite<'a> {
+    leases: BTreeMap<&'a str, &'a BackupSnapshotLeaseRecord>,
 }
 
 struct BoundedCapture {
@@ -119,6 +187,11 @@ enum CommandName {
         #[arg(long, default_value = "homekhelper")]
         allowed_user: String,
     },
+    /// Best-effort restore of registered storage mounts after boot. Every volume is rechecked
+    /// against its recorded UUID, filesystem and major:minor identity before mounting.
+    RestoreStorageMounts,
+    /// Restore root-owned firewall rules and registered storage mounts after service startup.
+    RestoreStartupState,
 }
 
 struct LinuxActions;
@@ -169,6 +242,76 @@ fn system_command(program: &str) -> Command {
     command
 }
 
+fn container_action_timeout(action: &ContainerAction) -> Duration {
+    match action {
+        // Pulling a large image can take a while on a slow or metered connection. Keep a firm
+        // ceiling, but don't apply the short interactive timeout used by local lifecycle calls.
+        ContainerAction::PullImage => Duration::from_secs(30 * 60),
+        ContainerAction::RecompressManagedVolume => {
+            Duration::from_secs(homekhelper_privileged::MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS)
+        }
+        ContainerAction::Create => Duration::from_secs(5 * 60),
+        ContainerAction::Start | ContainerAction::Stop | ContainerAction::Restart => {
+            Duration::from_secs(150)
+        }
+        ContainerAction::Remove
+        | ContainerAction::Rename
+        | ContainerAction::NetworkCreate
+        | ContainerAction::NetworkRemove
+        | ContainerAction::NetworkConnect
+        | ContainerAction::NetworkDisconnect => Duration::from_secs(120),
+        ContainerAction::List | ContainerAction::NetworkList | ContainerAction::Logs => {
+            Duration::from_secs(30)
+        }
+        // These operations are implemented without starting a runtime process.
+        ContainerAction::PurgeManagedVolumes | ContainerAction::SetManagedVolumeCompression => {
+            Duration::from_secs(120)
+        }
+    }
+}
+
+/// Wait for a fixed privileged provider command without allowing a stuck runtime client to
+/// block the helper forever. On timeout the child is killed and reaped before returning.
+fn wait_for_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    operation: &str,
+) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("wait for {operation}"))?
+        {
+            return Ok(status);
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            // `kill` can report that the process exited between try_wait and kill. In either
+            // case wait() reaps the child; if kill genuinely fails while it is still alive,
+            // return that error rather than risk waiting without a deadline.
+            if let Err(kill_error) = child.kill()
+                && child
+                    .try_wait()
+                    .with_context(|| format!("check {operation} after timeout"))?
+                    .is_none()
+            {
+                return Err(kill_error).with_context(|| format!("terminate timed-out {operation}"));
+            }
+            child
+                .wait()
+                .with_context(|| format!("reap timed-out {operation}"))?;
+            bail!(
+                "{operation} timed out after {:.3} seconds",
+                timeout.as_secs_f64()
+            )
+        }
+
+        std::thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(now)));
+    }
+}
+
 fn wireguard_config(interface: &WireGuardInterfaceApply) -> String {
     let mut config = format!(
         "[Interface]\nPrivateKey = {}\nListenPort = {}\n",
@@ -211,43 +354,298 @@ fn delete_wireguard_interface(name: &str) -> Result<()> {
     )
 }
 
-fn owned_wireguard_interfaces() -> Result<BTreeSet<String>> {
-    match fs::read_to_string(WIREGUARD_OWNERSHIP_FILE) {
-        Ok(contents) => contents
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                if line.len() > 15
-                    || !line
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-                {
-                    bail!("helper-owned WireGuard interface inventory is invalid")
-                }
-                Ok(line.to_owned())
-            })
-            .collect(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(error) => Err(error).context("read helper-owned WireGuard interface inventory"),
+fn validate_privileged_state_parent(path: &Path, require_root_owner: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("privileged state file has no parent")?;
+    let metadata = fs::symlink_metadata(parent).context("inspect privileged state directory")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || (require_root_owner && (metadata.uid() != 0 || metadata.mode() & 0o777 != 0o700))
+    {
+        bail!("privileged state directory is not root-owned mode 0700")
     }
+    Ok(())
+}
+
+fn open_checked_state_file(path: &Path, require_root_owner: bool) -> Result<Option<fs::File>> {
+    validate_privileged_state_parent(path, require_root_owner)?;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("open privileged state without following links"),
+    };
+    let metadata = file.metadata().context("inspect opened privileged state")?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o777 != 0o600
+        || (require_root_owner && metadata.uid() != 0)
+    {
+        bail!("privileged state file has unsafe owner, mode, type or link count")
+    }
+    Ok(Some(file))
+}
+
+fn publish_privileged_state(path: &Path, bytes: &[u8], require_root_owner: bool) -> Result<()> {
+    validate_privileged_state_parent(path, require_root_owner)?;
+    let parent = path
+        .parent()
+        .context("privileged state file has no parent")?;
+    let name = path
+        .file_name()
+        .context("privileged state file has no name")?
+        .to_string_lossy();
+    let temporary = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .context("create temporary privileged state file")?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path).context("publish privileged state file")?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn read_legacy_state_file(path: &Path, require_root_owner: bool) -> Result<Option<Vec<u8>>> {
+    let parent = path
+        .parent()
+        .context("legacy privileged state file has no parent")?;
+    let parent_metadata = fs::symlink_metadata(parent).context("inspect legacy state parent")?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        bail!("legacy privileged state parent is not a real directory")
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).context("open legacy privileged state without following links");
+        }
+    };
+    let metadata = file
+        .metadata()
+        .context("inspect opened legacy privileged state")?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o777 != 0o600
+        || (require_root_owner && metadata.uid() != 0)
+        || metadata.len() > homekhelper_privileged::MAX_REQUEST_BYTES
+    {
+        bail!(
+            "legacy privileged state has unsafe owner, mode, type, link count or size; preserve it and follow the documented recovery steps"
+        )
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn migrate_legacy_firewall_state_at(
+    legacy: &Path,
+    current: &Path,
+    backup: &Path,
+    require_root_owner: bool,
+) -> Result<bool> {
+    if open_checked_state_file(current, require_root_owner)?.is_some() {
+        return Ok(false);
+    }
+    let Some(bytes) = read_legacy_state_file(legacy, require_root_owner)? else {
+        return Ok(false);
+    };
+    let parsed: Vec<ExternalFirewallBinding> = serde_json::from_slice(&bytes).context(
+        "decode legacy external firewall intent; preserve it and follow recovery instructions",
+    )?;
+    homekhelper_privileged::validate_external_firewall_bindings(&parsed).context(
+        "legacy external firewall intent is invalid; preserve it and follow recovery instructions",
+    )?;
+    if let Some(mut previous) = open_checked_state_file(backup, require_root_owner)? {
+        let mut saved = Vec::new();
+        previous.read_to_end(&mut saved)?;
+        if saved != bytes {
+            bail!(
+                "legacy firewall migration backup conflicts with the source; preserve both for manual recovery"
+            )
+        }
+    } else {
+        publish_privileged_state(backup, &bytes, require_root_owner)?;
+    }
+    publish_privileged_state(current, &bytes, require_root_owner)?;
+    Ok(true)
+}
+
+fn migrate_legacy_wireguard_state_at(
+    legacy: &Path,
+    current: &Path,
+    backup: &Path,
+    require_root_owner: bool,
+) -> Result<bool> {
+    if open_checked_state_file(current, require_root_owner)?.is_some() {
+        return Ok(false);
+    }
+    let Some(bytes) = read_legacy_state_file(legacy, require_root_owner)? else {
+        return Ok(false);
+    };
+    let contents = std::str::from_utf8(&bytes).context("legacy WireGuard intent is not UTF-8")?;
+    valid_wireguard_inventory(contents).context(
+        "legacy WireGuard intent is invalid; preserve it and follow recovery instructions",
+    )?;
+    if let Some(mut previous) = open_checked_state_file(backup, require_root_owner)? {
+        let mut saved = Vec::new();
+        previous.read_to_end(&mut saved)?;
+        if saved != bytes {
+            bail!(
+                "legacy WireGuard migration backup conflicts with the source; preserve both for manual recovery"
+            )
+        }
+    } else {
+        publish_privileged_state(backup, &bytes, require_root_owner)?;
+    }
+    publish_privileged_state(current, &bytes, require_root_owner)?;
+    Ok(true)
+}
+
+struct LegacyPrivilegedStatePaths<'a> {
+    legacy_firewall: &'a Path,
+    firewall: &'a Path,
+    firewall_backup: &'a Path,
+    legacy_wireguard: &'a Path,
+    wireguard: &'a Path,
+    wireguard_backup: &'a Path,
+    completion_receipt: &'a Path,
+}
+
+fn migrate_legacy_privileged_state_at(
+    paths: &LegacyPrivilegedStatePaths<'_>,
+    require_root_owner: bool,
+) -> Result<()> {
+    if let Some(mut receipt) =
+        open_checked_state_file(paths.completion_receipt, require_root_owner)?
+    {
+        let mut contents = String::new();
+        receipt.read_to_string(&mut contents)?;
+        if contents != "homekhelper-legacy-imports-complete-v1\n" {
+            bail!(
+                "privileged state migration receipt is invalid; preserve the state for manual recovery"
+            )
+        }
+        return Ok(());
+    }
+    migrate_legacy_firewall_state_at(
+        paths.legacy_firewall,
+        paths.firewall,
+        paths.firewall_backup,
+        require_root_owner,
+    )?;
+    migrate_legacy_wireguard_state_at(
+        paths.legacy_wireguard,
+        paths.wireguard,
+        paths.wireguard_backup,
+        require_root_owner,
+    )?;
+    publish_privileged_state(
+        paths.completion_receipt,
+        b"homekhelper-legacy-imports-complete-v1\n",
+        require_root_owner,
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn migrate_legacy_privileged_state() -> Result<()> {
+    let root = Path::new(PRIVILEGED_STATE_DIRECTORY);
+    validate_privileged_state_parent(&root.join(".check"), true)?;
+    let backup_directory = root.join("legacy-imports");
+    if fs::symlink_metadata(&backup_directory).is_err() {
+        fs::create_dir(&backup_directory)
+            .context("create root-only legacy state backup directory")?;
+        fs::set_permissions(&backup_directory, fs::Permissions::from_mode(0o700))?;
+    }
+    let backup_metadata = fs::symlink_metadata(&backup_directory)
+        .context("inspect root-only legacy state backup directory")?;
+    if backup_metadata.file_type().is_symlink()
+        || !backup_metadata.is_dir()
+        || backup_metadata.uid() != 0
+        || backup_metadata.mode() & 0o777 != 0o700
+    {
+        bail!("legacy privileged state backup directory is not root-owned mode 0700")
+    }
+    let paths = LegacyPrivilegedStatePaths {
+        legacy_firewall: Path::new(LEGACY_EXTERNAL_FIREWALL_STATE_FILE),
+        firewall: Path::new(EXTERNAL_FIREWALL_STATE_FILE),
+        firewall_backup: &backup_directory.join("external-firewall.json"),
+        legacy_wireguard: Path::new(LEGACY_WIREGUARD_OWNERSHIP_FILE),
+        wireguard: Path::new(WIREGUARD_OWNERSHIP_FILE),
+        wireguard_backup: &backup_directory.join("wireguard-interfaces"),
+        completion_receipt: &backup_directory.join("legacy-imports-complete-v1"),
+    };
+    migrate_legacy_privileged_state_at(&paths, true)
+}
+
+fn valid_wireguard_inventory(contents: &str) -> Result<BTreeSet<String>> {
+    contents
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            if line.len() > 15
+                || !line
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+            {
+                bail!("helper-owned WireGuard interface inventory is invalid")
+            }
+            Ok(line.to_owned())
+        })
+        .collect()
+}
+
+fn read_owned_wireguard_interfaces_at(
+    path: &Path,
+    require_root_owner: bool,
+) -> Result<BTreeSet<String>> {
+    let Some(mut file) = open_checked_state_file(path, require_root_owner)? else {
+        return Ok(BTreeSet::new());
+    };
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .context("read helper-owned WireGuard interface inventory")?;
+    valid_wireguard_inventory(&contents)
+}
+
+fn owned_wireguard_interfaces() -> Result<BTreeSet<String>> {
+    read_owned_wireguard_interfaces_at(Path::new(WIREGUARD_OWNERSHIP_FILE), true)
 }
 
 fn write_owned_wireguard_interfaces(names: &BTreeSet<String>) -> Result<()> {
     let path = Path::new(WIREGUARD_OWNERSHIP_FILE);
-    fs::create_dir_all(path.parent().context("WireGuard inventory parent")?)?;
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .context("create helper-owned WireGuard interface inventory")?;
+    validate_privileged_state_parent(path, true)?;
+    let mut contents = Vec::new();
     for name in names {
-        writeln!(file, "{name}")?;
+        if name.len() > 15
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            bail!("helper-owned WireGuard interface inventory is invalid")
+        }
+        writeln!(contents, "{name}")?;
     }
-    file.sync_all()?;
-    fs::rename(&temporary, path).context("atomically update WireGuard interface inventory")?;
-    Ok(())
+    publish_privileged_state(path, &contents, true)
 }
 
 fn record_owned_wireguard_interface(name: &str) -> Result<()> {
@@ -281,7 +679,10 @@ fn wireguard_interface_exists(name: &str) -> Result<bool> {
 /// Create only a previously absent interface. A pre-existing interface could belong to an
 /// administrator or another provider, and mutating it would make a failed apply impossible to
 /// restore safely without retaining its private key.
-fn apply_new_wireguard_interface(interface: &WireGuardInterfaceApply) -> Result<()> {
+fn apply_new_wireguard_interface(
+    interface: &WireGuardInterfaceApply,
+    dns_applier: &dyn WireGuardDnsApplier,
+) -> Result<()> {
     if wireguard_interface_exists(&interface.name)? {
         bail!("WireGuard interface already exists and is not helper-owned")
     }
@@ -340,9 +741,20 @@ fn apply_new_wireguard_interface(interface: &WireGuardInterfaceApply) -> Result<
                 )?;
             }
         }
+        if !interface.dns_resolvers.is_empty() || !interface.dns_domains.is_empty() {
+            apply_wireguard_dns(
+                dns_applier,
+                &interface.name,
+                &WireGuardDnsSnapshot {
+                    resolvers: interface.dns_resolvers.clone(),
+                    domains: interface.dns_domains.clone(),
+                },
+            )?;
+        }
         Ok(())
     })();
     if result.is_err() {
+        let _ = dns_applier.revert(&interface.name);
         let _ = delete_wireguard_interface(&interface.name);
     }
     result
@@ -356,6 +768,144 @@ struct WireGuardRuntimeSnapshot {
     addresses: Vec<String>,
     routes: Vec<String>,
     was_up: bool,
+    dns: Option<WireGuardDnsSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WireGuardDnsSnapshot {
+    resolvers: Vec<std::net::IpAddr>,
+    domains: Vec<String>,
+}
+
+trait WireGuardDnsApplier: Send + Sync {
+    fn snapshot(&self, interface: &str) -> Result<Option<WireGuardDnsSnapshot>>;
+    fn apply(&self, interface: &str, snapshot: &WireGuardDnsSnapshot) -> Result<()>;
+    fn revert(&self, interface: &str) -> Result<()>;
+}
+
+struct ResolvectlWireGuardDnsApplier;
+
+impl WireGuardDnsApplier for ResolvectlWireGuardDnsApplier {
+    fn snapshot(&self, interface: &str) -> Result<Option<WireGuardDnsSnapshot>> {
+        if !Path::new("/usr/bin/resolvectl").is_file() {
+            return Ok(None);
+        }
+        Ok(Some(WireGuardDnsSnapshot {
+            resolvers: resolvectl_output_values(interface, "dns")?
+                .into_iter()
+                .map(|value| value.parse().context("parse resolved DNS server"))
+                .collect::<Result<_>>()?,
+            domains: resolvectl_output_values(interface, "domain")?,
+        }))
+    }
+
+    fn apply(&self, interface: &str, snapshot: &WireGuardDnsSnapshot) -> Result<()> {
+        if !Path::new("/usr/bin/resolvectl").is_file() {
+            bail!("WireGuard split DNS requires systemd-resolved's resolvectl")
+        }
+        if snapshot.resolvers.is_empty() || snapshot.domains.is_empty() {
+            bail!("WireGuard split DNS requires both resolver addresses and route domains")
+        }
+        let mut dns_arguments = vec!["dns".to_owned(), interface.to_owned()];
+        dns_arguments.extend(snapshot.resolvers.iter().map(ToString::to_string));
+        run_resolvectl(&dns_arguments, "set WireGuard link DNS servers")?;
+
+        let mut domain_arguments = vec!["domain".to_owned(), interface.to_owned()];
+        domain_arguments.extend(snapshot.domains.iter().map(|domain| {
+            if domain.starts_with('~') {
+                domain.clone()
+            } else {
+                format!("~{domain}")
+            }
+        }));
+        run_resolvectl(&domain_arguments, "set WireGuard split-DNS route domains")
+    }
+
+    fn revert(&self, interface: &str) -> Result<()> {
+        if !Path::new("/usr/bin/resolvectl").is_file() {
+            return Ok(());
+        }
+        run_resolvectl(
+            &["revert".into(), interface.into()],
+            "revert HomeKhelper WireGuard link DNS",
+        )
+    }
+}
+
+fn run_resolvectl(arguments: &[String], action: &str) -> Result<()> {
+    let status = system_command("/usr/bin/resolvectl")
+        .args(arguments)
+        .status()
+        .with_context(|| format!("run {action}"))?;
+    if !status.success() {
+        bail!("{action} failed")
+    }
+    Ok(())
+}
+
+fn resolvectl_output_values(interface: &str, property: &str) -> Result<Vec<String>> {
+    let output = system_command("/usr/bin/resolvectl")
+        .args([property, interface])
+        .output()
+        .with_context(|| format!("read WireGuard link {property}"))?;
+    if !output.status.success() {
+        bail!("could not read WireGuard link {property}")
+    }
+    let text = String::from_utf8(output.stdout).context("resolvectl output is not UTF-8")?;
+    let Some((_, values)) = text.trim().split_once("):") else {
+        bail!("resolvectl returned an invalid per-link {property} row")
+    };
+    Ok(values
+        .trim()
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect())
+}
+
+fn apply_wireguard_dns(
+    applier: &dyn WireGuardDnsApplier,
+    interface: &str,
+    snapshot: &WireGuardDnsSnapshot,
+) -> Result<()> {
+    if snapshot.resolvers.is_empty() && snapshot.domains.is_empty() {
+        applier.revert(interface)
+    } else {
+        applier.apply(interface, snapshot)
+    }
+}
+
+fn restore_wireguard_dns(
+    applier: &dyn WireGuardDnsApplier,
+    interface: &str,
+    snapshot: Option<&WireGuardDnsSnapshot>,
+) -> Result<()> {
+    if let Some(snapshot) = snapshot {
+        if snapshot.resolvers.is_empty() && snapshot.domains.is_empty() {
+            applier.revert(interface)
+        } else {
+            applier.apply(interface, snapshot)
+        }
+    } else {
+        applier.revert(interface)
+    }
+}
+
+fn remove_wireguard_interface_with_dns(
+    interface: &str,
+    dns_applier: &dyn WireGuardDnsApplier,
+    remove_interface: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let previous_dns = dns_applier.snapshot(interface)?;
+    dns_applier.revert(interface)?;
+    if let Err(error) = remove_interface(interface) {
+        return match restore_wireguard_dns(dns_applier, interface, previous_dns.as_ref()) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(error.context(format!(
+                "WireGuard interface removal failed and per-link DNS rollback also failed: {rollback:#}"
+            ))),
+        };
+    }
+    Ok(())
 }
 
 fn wireguard_command_output(command: &mut Command, action: &str) -> Result<Vec<u8>> {
@@ -371,7 +921,10 @@ fn wireguard_command_output(command: &mut Command, action: &str) -> Result<Vec<u
     Ok(output.stdout)
 }
 
-fn owned_wireguard_snapshot(name: &str) -> Result<WireGuardRuntimeSnapshot> {
+fn owned_wireguard_snapshot(
+    name: &str,
+    dns_applier: &dyn WireGuardDnsApplier,
+) -> Result<WireGuardRuntimeSnapshot> {
     let configuration = wireguard_command_output(
         system_command("/usr/bin/wg").args(["showconf", name]),
         "configuration snapshot",
@@ -417,6 +970,7 @@ fn owned_wireguard_snapshot(name: &str) -> Result<WireGuardRuntimeSnapshot> {
         addresses,
         routes,
         was_up,
+        dns: dns_applier.snapshot(name)?,
     })
 }
 
@@ -514,7 +1068,11 @@ fn configure_wireguard_network(
     )
 }
 
-fn restore_wireguard_snapshot(name: &str, snapshot: &WireGuardRuntimeSnapshot) -> Result<()> {
+fn restore_wireguard_snapshot(
+    name: &str,
+    snapshot: &WireGuardRuntimeSnapshot,
+    dns_applier: &dyn WireGuardDnsApplier,
+) -> Result<()> {
     set_wireguard_configuration(name, &snapshot.configuration, "configuration rollback")?;
     flush_wireguard_network(name)?;
     configure_wireguard_network(
@@ -523,41 +1081,64 @@ fn restore_wireguard_snapshot(name: &str, snapshot: &WireGuardRuntimeSnapshot) -
         snapshot.routes.clone().into_iter(),
         snapshot.was_up,
         true,
-    )
+    )?;
+    restore_wireguard_dns(dns_applier, name, snapshot.dns.as_ref())
 }
 
 /// Update an interface only when it was created by this helper. The old private key is kept only
 /// in an in-memory `wg showconf` snapshot and is restored if any replacement step fails.
-fn update_owned_wireguard_interface(interface: &WireGuardInterfaceApply) -> Result<()> {
-    let snapshot = owned_wireguard_snapshot(&interface.name)?;
+fn update_owned_wireguard_interface(
+    interface: &WireGuardInterfaceApply,
+    dns_applier: &dyn WireGuardDnsApplier,
+) -> Result<()> {
+    let snapshot = owned_wireguard_snapshot(&interface.name, dns_applier)?;
     let new_configuration = wireguard_config(interface);
     let new_routes = interface
         .peers
         .iter()
         .flat_map(|peer| peer.allowed_ips.iter().cloned())
         .collect::<Vec<_>>();
-    let result = (|| {
-        set_wireguard_configuration(
-            &interface.name,
-            new_configuration.as_bytes(),
-            "configuration replacement",
-        )?;
-        flush_wireguard_network(&interface.name)?;
-        configure_wireguard_network(
-            &interface.name,
-            &interface.addresses,
-            new_routes.into_iter(),
-            true,
-            false,
-        )
-    })();
-    if let Err(error) = result {
-        if let Err(rollback) = restore_wireguard_snapshot(&interface.name, &snapshot) {
-            return Err(error.context(format!("WireGuard rollback also failed: {rollback:#}")));
-        }
-        return Err(error);
+    apply_with_rollback(
+        || {
+            set_wireguard_configuration(
+                &interface.name,
+                new_configuration.as_bytes(),
+                "configuration replacement",
+            )?;
+            flush_wireguard_network(&interface.name)?;
+            configure_wireguard_network(
+                &interface.name,
+                &interface.addresses,
+                new_routes.into_iter(),
+                true,
+                false,
+            )?;
+            apply_wireguard_dns(
+                dns_applier,
+                &interface.name,
+                &WireGuardDnsSnapshot {
+                    resolvers: interface.dns_resolvers.clone(),
+                    domains: interface.dns_domains.clone(),
+                },
+            )
+        },
+        || restore_wireguard_snapshot(&interface.name, &snapshot, dns_applier),
+        "WireGuard rollback also failed",
+    )
+}
+
+fn apply_with_rollback(
+    apply: impl FnOnce() -> Result<()>,
+    rollback: impl FnOnce() -> Result<()>,
+    rollback_context: &str,
+) -> Result<()> {
+    match apply() {
+        Ok(()) => Ok(()),
+        Err(error) => match rollback() {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(error.context(format!("{rollback_context}: {rollback:#}"))),
+        },
     }
-    Ok(())
 }
 
 fn openvpn_server_config(server: &OpenVpnServerApply, directory: &Path) -> Result<String> {
@@ -597,14 +1178,53 @@ fn apply_openvpn_runtime(
     runtime: &Path,
     unit: &str,
 ) -> Result<()> {
+    ensure_private_openvpn_directory(runtime)?;
+    apply_openvpn_runtime_with(
+        OpenVpnRuntimeApply {
+            id,
+            config,
+            ca_certificate,
+            certificate,
+            private_key,
+            runtime,
+            unit,
+        },
+        restart_openvpn_service,
+    )
+}
+
+struct OpenVpnRuntimeApply<'a> {
+    id: &'a str,
+    config: String,
+    ca_certificate: &'a str,
+    certificate: &'a str,
+    private_key: &'a str,
+    runtime: &'a Path,
+    unit: &'a str,
+}
+
+fn apply_openvpn_runtime_with(
+    apply: OpenVpnRuntimeApply<'_>,
+    mut restart: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let OpenVpnRuntimeApply {
+        id,
+        config,
+        ca_certificate,
+        certificate,
+        private_key,
+        runtime,
+        unit,
+    } = apply;
     let live = runtime.join(id);
     let staged = runtime.join(format!(".{id}-{}.new", std::process::id()));
     let backup = runtime.join(format!(".{id}-{}.old", std::process::id()));
-    fs::create_dir_all(runtime).context("create OpenVPN runtime directory")?;
     if staged.exists() || backup.exists() {
         bail!("OpenVPN staging path already exists")
     }
+    let had_previous_runtime = live.exists();
     fs::create_dir(&staged).context("create OpenVPN staging directory")?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o700))?;
     let write = |name: &str, value: &[u8]| -> Result<()> {
         let path = staged.join(name);
         let mut file = OpenOptions::new()
@@ -625,33 +1245,94 @@ fn apply_openvpn_runtime(
             fs::rename(&live, &backup).context("backup active OpenVPN runtime")?;
         }
         fs::rename(&staged, &live).context("activate OpenVPN runtime")?;
-        restart_openvpn_service(unit)?;
+        restart(unit)?;
         if backup.exists() {
             fs::remove_dir_all(&backup).context("remove OpenVPN runtime backup")?;
         }
         Ok(())
     })();
     if let Err(error) = result {
-        if live.exists() && backup.exists() {
+        let rollback = if backup.exists() {
             let failed = runtime.join(format!(".{id}-{}.failed", std::process::id()));
-            let _ = fs::rename(&live, &failed);
-            let _ = fs::rename(&backup, &live);
-            let _ = system_command("/usr/bin/systemctl")
-                .args(["restart", unit])
-                .status();
-            let _ = fs::remove_dir_all(failed);
-        } else if live.exists() {
-            // A first activation has no previous runtime to restore.  Do not leave its failed
-            // credential material on disk or let systemd retry a configuration we rejected.
-            let _ = system_command("/usr/bin/systemctl")
+            restore_openvpn_runtime_files(&live, &backup, &failed).and_then(|displaced| {
+                let restart = restart(unit);
+                let cleanup = if displaced {
+                    fs::remove_dir_all(&failed).context("remove failed OpenVPN runtime")
+                } else {
+                    Ok(())
+                };
+                match (restart, cleanup) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(restart), Ok(())) => Err(restart),
+                    (Ok(()), Err(cleanup)) => Err(cleanup),
+                    (Err(restart), Err(cleanup)) => Err(restart.context(format!(
+                        "OpenVPN failed-runtime cleanup also failed: {cleanup:#}"
+                    ))),
+                }
+            })
+        } else if !had_previous_runtime && live.exists() {
+            let status = system_command("/usr/bin/systemctl")
                 .args(["stop", unit])
-                .status();
-            let _ = fs::remove_dir_all(&live);
-        }
-        let _ = fs::remove_dir_all(&staged);
-        return Err(error);
+                .status()
+                .context("stop failed first OpenVPN activation");
+            match status {
+                Ok(status) if status.success() => {
+                    fs::remove_dir_all(&live).context("remove failed OpenVPN runtime")
+                }
+                Ok(_) => Err(anyhow::anyhow!(
+                    "failed first OpenVPN activation could not be stopped"
+                )),
+                Err(error) => Err(error),
+            }
+        } else if live.exists() {
+            // The old live directory is still in place if the rename to backup did not happen.
+            Ok(())
+        } else {
+            Ok(())
+        };
+        let staging_cleanup = if staged.exists() {
+            fs::remove_dir_all(&staged).context("remove failed OpenVPN staging directory")
+        } else {
+            Ok(())
+        };
+        return match (rollback, staging_cleanup) {
+            (Ok(()), Ok(())) => Err(error),
+            (Err(rollback), Ok(())) => Err(error.context(format!(
+                "OpenVPN rollback also failed: {rollback:#}"
+            ))),
+            (Ok(()), Err(cleanup)) => Err(error.context(format!(
+                "OpenVPN staging cleanup also failed: {cleanup:#}"
+            ))),
+            (Err(rollback), Err(cleanup)) => Err(error.context(format!(
+                "OpenVPN rollback also failed: {rollback:#}; staging cleanup also failed: {cleanup:#}"
+            ))),
+        };
     }
     Ok(())
+}
+
+/// Restore the prior helper-owned runtime even when activation failed after the old directory
+/// was moved aside but before the staged replacement became the live directory.
+fn restore_openvpn_runtime_files(live: &Path, backup: &Path, failed: &Path) -> Result<bool> {
+    if !backup.is_dir() {
+        bail!("OpenVPN backup runtime is unavailable for rollback")
+    }
+    if failed.exists() {
+        bail!("OpenVPN failed-runtime rollback path already exists")
+    }
+    let displaced = live.exists();
+    if displaced {
+        fs::rename(live, failed).context("move failed OpenVPN runtime aside")?;
+    }
+    if let Err(error) = fs::rename(backup, live) {
+        if displaced && let Err(restore_error) = fs::rename(failed, live) {
+            return Err(error).context(format!(
+                "restore prior OpenVPN runtime failed; recovery of displaced runtime also failed: {restore_error}"
+            ));
+        }
+        return Err(error).context("restore previous OpenVPN runtime directory");
+    }
+    Ok(displaced)
 }
 
 /// `systemctl restart` succeeds once a `Type=simple` process has been spawned, even when
@@ -689,12 +1370,22 @@ fn apply_openvpn_server(server: &OpenVpnServerApply, runtime: &Path) -> Result<(
     )
 }
 
+fn openvpn_client_device_name(id: &str) -> String {
+    // Stable 48-bit FNV-1a suffix, prefixed with `hk`; the resulting Linux interface name is
+    // always 14 characters and deterministic across daemon restarts/builds.
+    let hash = id.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("hk{:012x}", hash & 0x0000_ffff_ffff_ffff)
+}
+
 fn openvpn_client_config(client: &OpenVpnClientApply, directory: &Path) -> String {
     let prefix = directory.join(&client.id);
     format!(
-        "client\nnobind\nproto udp\nremote {} {}\ndev tun\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\n",
+        "client\nnobind\nproto udp\nremote {} {}\ndev {}\nca {}\ncert {}\nkey {}\npersist-key\npersist-tun\n",
         client.remote_host,
         client.remote_port,
+        openvpn_client_device_name(&client.id),
         prefix.join("ca.crt").display(),
         prefix.join("server.crt").display(),
         prefix.join("server.key").display(),
@@ -702,15 +1393,136 @@ fn openvpn_client_config(client: &OpenVpnClientApply, directory: &Path) -> Strin
 }
 
 fn apply_openvpn_client(client: &OpenVpnClientApply, runtime: &Path) -> Result<()> {
+    ensure_private_openvpn_directory(runtime)?;
+    let client_runtime = runtime.join("clients");
+    ensure_openvpn_client_device_name_is_unique(&client_runtime, &client.id)?;
     apply_openvpn_runtime(
         &client.id,
-        openvpn_client_config(client, runtime),
+        openvpn_client_config(client, &client_runtime),
         &client.ca_certificate,
         &client.certificate,
         &client.private_key,
-        runtime,
+        &client_runtime,
         &format!("homekhelper-openvpn-client@{}.service", client.id),
     )
+}
+
+fn ensure_private_openvpn_directory(directory: &Path) -> Result<()> {
+    fs::create_dir_all(directory).context("create HomeKhelper OpenVPN runtime directory")?;
+    let metadata =
+        fs::symlink_metadata(directory).context("inspect HomeKhelper OpenVPN runtime directory")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != 0 {
+        bail!("HomeKhelper OpenVPN runtime directory is not a root-owned directory")
+    }
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+        .context("restrict HomeKhelper OpenVPN runtime directory")?;
+    ensure_root_owned_directory(directory, 0o700)
+}
+
+fn ensure_openvpn_client_device_name_is_unique(runtime: &Path, id: &str) -> Result<()> {
+    if !valid_openvpn_client_id(id) {
+        bail!("OpenVPN client id is invalid")
+    }
+    if !runtime.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(runtime).context("inspect managed OpenVPN clients")? {
+        let entry = entry?;
+        let other_id = entry.file_name();
+        let Some(other_id) = other_id.to_str() else {
+            bail!("managed OpenVPN client id is not UTF-8")
+        };
+        if other_id != id
+            && valid_openvpn_client_id(other_id)
+            && openvpn_client_device_name(other_id) == openvpn_client_device_name(id)
+        {
+            bail!("OpenVPN client tunnel interface name collides with another managed client")
+        }
+    }
+    Ok(())
+}
+
+fn validate_owned_openvpn_client_runtime(id: &str, runtime: &Path) -> Result<String> {
+    if !valid_openvpn_client_id(id) {
+        bail!("OpenVPN client id is invalid")
+    }
+    let clients = runtime.join("clients");
+    let client_directory = clients.join(id);
+    for directory in [runtime, &clients, &client_directory] {
+        let metadata = fs::symlink_metadata(directory).with_context(|| {
+            format!(
+                "inspect HomeKhelper OpenVPN directory {}",
+                directory.display()
+            )
+        })?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_dir()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o777 != 0o700
+        {
+            bail!("OpenVPN client runtime directory is not root-owned and private")
+        }
+    }
+    let config = client_directory.join("server.conf");
+    let metadata =
+        fs::symlink_metadata(&config).context("inspect managed OpenVPN client config")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.len() > 64 * 1024
+    {
+        bail!("OpenVPN client config is not a root-owned private regular file")
+    }
+    let contents = fs::read_to_string(config).context("read managed OpenVPN client config")?;
+    let expected = format!("dev {}\n", openvpn_client_device_name(id));
+    if !contents.lines().any(|line| line == expected.trim_end()) {
+        bail!("OpenVPN client config does not declare its HomeKhelper tunnel interface")
+    }
+    Ok(openvpn_client_device_name(id))
+}
+
+fn valid_openvpn_client_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn apply_openvpn_client_dns(request: &OpenVpnClientDnsApply, runtime: &Path) -> Result<()> {
+    let interface = validate_owned_openvpn_client_runtime(&request.id, runtime)?;
+    if !wireguard_interface_exists(&interface)? {
+        bail!("OpenVPN client tunnel link is not active; split DNS was not applied")
+    }
+    let dns = ResolvectlWireGuardDnsApplier;
+    let previous = dns.snapshot(&interface)?.unwrap_or_default();
+    let desired = WireGuardDnsSnapshot {
+        resolvers: request.resolvers.clone(),
+        domains: request.domains.clone(),
+    };
+    if let Err(error) = dns.apply(&interface, &desired) {
+        let rollback = if previous.resolvers.is_empty() && previous.domains.is_empty() {
+            dns.revert(&interface)
+        } else {
+            dns.apply(&interface, &previous)
+        };
+        return match rollback {
+            Ok(()) => Err(error).context("OpenVPN split-DNS apply failed and previous link DNS was restored"),
+            Err(rollback_error) => Err(error).context(format!(
+                "OpenVPN split-DNS apply failed; restoring previous link DNS also failed: {rollback_error:#}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn clear_openvpn_client_dns(id: &str, runtime: &Path) -> Result<()> {
+    let interface = validate_owned_openvpn_client_runtime(id, runtime)?;
+    if !wireguard_interface_exists(&interface)? {
+        return Ok(());
+    }
+    ResolvectlWireGuardDnsApplier.revert(&interface)
 }
 
 fn remove_openvpn_runtime(
@@ -718,24 +1530,336 @@ fn remove_openvpn_runtime(
     runtime_directory: &Path,
     unit_prefix: &str,
 ) -> Result<()> {
-    for id in ids {
-        let live = runtime_directory.join(id);
-        if !live.is_dir() {
-            bail!("OpenVPN runtime is not owned by the privileged helper")
-        }
+    remove_openvpn_runtime_with(ids, runtime_directory, unit_prefix, |unit| {
         let status = system_command("/usr/bin/systemctl")
-            .args(["stop", &format!("{unit_prefix}@{id}.service")])
+            .args(["stop", unit])
             .status()
             .context("stop OpenVPN service")?;
         if !status.success() {
             bail!("OpenVPN service stop failed")
         }
+        Ok(())
+    })
+}
+
+fn remove_openvpn_runtime_with(
+    ids: &[String],
+    runtime_directory: &Path,
+    unit_prefix: &str,
+    mut stop: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    for id in ids {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            bail!("OpenVPN runtime id is invalid")
+        }
+        let live = runtime_directory.join(id);
+        if !live.is_dir() {
+            bail!("OpenVPN runtime is not owned by the privileged helper")
+        }
+        stop(&format!("{unit_prefix}@{id}.service"))?;
         fs::remove_dir_all(&live).context("remove OpenVPN runtime material")?;
     }
     Ok(())
 }
 
+const EXTERNAL_FIREWALL_COMMENT_PREFIX: &str = "homekhelper-managed-exposure:";
+
+fn external_firewall_rule_args(binding: &ExternalFirewallBinding) -> Vec<String> {
+    vec![
+        "-d".into(),
+        binding.address.to_string(),
+        "-p".into(),
+        "tcp".into(),
+        "-m".into(),
+        "tcp".into(),
+        "--dport".into(),
+        binding.port.to_string(),
+        "-m".into(),
+        "comment".into(),
+        "--comment".into(),
+        format!("{EXTERNAL_FIREWALL_COMMENT_PREFIX}{}", binding.exposure_id),
+        "-m".into(),
+        "conntrack".into(),
+        "--ctstate".into(),
+        "NEW,ESTABLISHED".into(),
+        "-j".into(),
+        "ACCEPT".into(),
+    ]
+}
+
+fn firewall_program(binding: &ExternalFirewallBinding) -> &'static str {
+    if binding.address.is_ipv4() {
+        "/usr/sbin/iptables"
+    } else {
+        "/usr/sbin/ip6tables"
+    }
+}
+
+fn firewall_save_program(ipv4: bool) -> &'static str {
+    if ipv4 {
+        "/usr/sbin/iptables-save"
+    } else {
+        "/usr/sbin/ip6tables-save"
+    }
+}
+
+fn owned_firewall_rules(program: &str, ipv4: bool) -> Result<Vec<ExternalFirewallBinding>> {
+    let output = system_command(firewall_save_program(ipv4))
+        .args(["-t", "filter"])
+        .output()
+        .context("read current Linux firewall filter rules")?;
+    if !output.status.success() {
+        bail!("could not read current Linux firewall rules")
+    }
+    let listing = String::from_utf8(output.stdout).context("firewall rule listing is not UTF-8")?;
+    parse_owned_firewall_rules(program, &listing)
+}
+
+/// Parse only rules carrying HomeKhelper's ownership marker. Kept pure so reconciliation shape
+/// and fail-closed behavior can be tested without reading or changing the host firewall.
+fn parse_owned_firewall_rules(
+    program: &str,
+    listing: &str,
+) -> Result<Vec<ExternalFirewallBinding>> {
+    let mut bindings = Vec::new();
+    for line in listing
+        .lines()
+        .filter(|line| line.contains(EXTERNAL_FIREWALL_COMMENT_PREFIX))
+    {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() != 20
+            || fields[0] != "-A"
+            || fields[1] != "INPUT"
+            || fields[2] != "-d"
+            || fields[4] != "-p"
+            || fields[5] != "tcp"
+            || fields[6] != "-m"
+            || fields[7] != "tcp"
+            || fields[8] != "--dport"
+            || fields[10] != "-m"
+            || fields[11] != "comment"
+            || fields[12] != "--comment"
+            || fields[14] != "-m"
+            || fields[15] != "conntrack"
+            || fields[16] != "--ctstate"
+            || fields[17] != "NEW,ESTABLISHED"
+            || fields[18] != "-j"
+            || fields[19] != "ACCEPT"
+        {
+            bail!("managed firewall rule has an unexpected shape; refusing to alter it")
+        }
+        let address_text = fields[3];
+        let address_text = if let Some((address, prefix)) = address_text.split_once('/') {
+            let ip: std::net::IpAddr = address.parse().context("managed firewall address")?;
+            let expected_prefix = if ip.is_ipv4() { "32" } else { "128" };
+            if prefix != expected_prefix {
+                bail!("managed firewall destination is broader than one host address")
+            }
+            address
+        } else {
+            address_text
+        };
+        let address: std::net::IpAddr = address_text.parse().context("managed firewall address")?;
+        let marker = fields[13];
+        let marker = match (marker.strip_prefix('"'), marker.strip_suffix('"')) {
+            (Some(without_opening_quote), Some(_)) => without_opening_quote
+                .strip_suffix('"')
+                .context("managed firewall marker has mismatched quotes")?,
+            (None, None) if !marker.contains('"') => marker,
+            _ => bail!("managed firewall marker has malformed quotes"),
+        };
+        let exposure_id = marker
+            .strip_prefix(EXTERNAL_FIREWALL_COMMENT_PREFIX)
+            .ok_or_else(|| anyhow::anyhow!("managed firewall marker is malformed"))?;
+        let port = fields[9].parse().context("managed firewall port")?;
+        let binding = ExternalFirewallBinding {
+            exposure_id: exposure_id.into(),
+            address,
+            port,
+        };
+        homekhelper_privileged::validate_external_firewall_bindings(std::slice::from_ref(
+            &binding,
+        ))?;
+        if firewall_program(&binding) != program {
+            bail!("managed firewall rule is in the wrong address-family table")
+        }
+        if bindings.contains(&binding) {
+            bail!("duplicate managed firewall rules require manual repair")
+        }
+        bindings.push(binding);
+    }
+    if bindings.len() > 128 {
+        bail!("managed firewall rule limit exceeded")
+    }
+    Ok(bindings)
+}
+
+fn read_persisted_firewall_bindings(
+    path: &Path,
+    require_root_owner: bool,
+) -> Result<Vec<ExternalFirewallBinding>> {
+    let Some(mut file) = open_checked_state_file(path, require_root_owner)? else {
+        return Ok(Vec::new());
+    };
+    let metadata = file.metadata()?;
+    if metadata.len() > homekhelper_privileged::MAX_REQUEST_BYTES {
+        bail!("persisted external firewall state exceeds its size limit")
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)
+        .context("read persisted external firewall state")?;
+    let bindings: Vec<ExternalFirewallBinding> =
+        serde_json::from_slice(&bytes).context("decode persisted external firewall state")?;
+    homekhelper_privileged::validate_external_firewall_bindings(&bindings)?;
+    Ok(bindings)
+}
+
+fn write_persisted_firewall_bindings(
+    path: &Path,
+    bindings: &[ExternalFirewallBinding],
+    require_root_owner: bool,
+) -> Result<()> {
+    homekhelper_privileged::validate_external_firewall_bindings(bindings)?;
+    publish_privileged_state(path, &serde_json::to_vec(bindings)?, require_root_owner)
+}
+
+/// Persist and apply a complete managed set as one lifecycle operation. The durable intent is
+/// written first so a crash during activation is repaired at the next helper startup. Failed
+/// activation restores both the old state file and the old live set.
+fn reconcile_persisted_firewall_bindings(
+    path: &Path,
+    desired: &[ExternalFirewallBinding],
+    require_root_owner: bool,
+    mut apply_live: impl FnMut(&[ExternalFirewallBinding]) -> Result<()>,
+) -> Result<()> {
+    homekhelper_privileged::validate_external_firewall_bindings(desired)?;
+    let previous = read_persisted_firewall_bindings(path, require_root_owner)?;
+    write_persisted_firewall_bindings(path, desired, require_root_owner)?;
+    if let Err(error) = apply_live(desired) {
+        let mut rollback_failures = Vec::new();
+        if let Err(rollback) =
+            write_persisted_firewall_bindings(path, &previous, require_root_owner)
+        {
+            rollback_failures.push(format!("restore persistent firewall state: {rollback:#}"));
+        }
+        if let Err(rollback) = apply_live(&previous) {
+            rollback_failures.push(format!("restore live firewall rules: {rollback:#}"));
+        }
+        return if rollback_failures.is_empty() {
+            Err(error).context("restore previous firewall state after failed apply")
+        } else {
+            Err(error).context(format!(
+                "firewall apply failed and rollback also failed: {}",
+                rollback_failures.join("; ")
+            ))
+        };
+    }
+    Ok(())
+}
+
+fn run_firewall_rule(program: &str, action: &str, binding: &ExternalFirewallBinding) -> Result<()> {
+    let mut command = system_command(program);
+    command.args([action, "INPUT"]);
+    if action == "-I" {
+        command.arg("1");
+    }
+    command.args(external_firewall_rule_args(binding));
+    let output = command
+        .output()
+        .context("run fixed Linux firewall rule operation")?;
+    if !output.status.success() {
+        bail!("Linux firewall rule operation failed")
+    }
+    Ok(())
+}
+
+fn reconcile_firewall_rules(
+    current: &[ExternalFirewallBinding],
+    desired: &[ExternalFirewallBinding],
+    mut remove: impl FnMut(&ExternalFirewallBinding) -> Result<()>,
+    mut insert: impl FnMut(&ExternalFirewallBinding) -> Result<()>,
+) -> Result<()> {
+    let mut apply = || -> Result<()> {
+        for binding in current {
+            remove(binding)?;
+        }
+        for binding in desired.iter().rev() {
+            insert(binding)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = apply() {
+        for binding in current.iter().chain(desired) {
+            let _ = remove(binding);
+        }
+        return match current.iter().rev().try_for_each(&mut insert) {
+            Ok(()) => Err(error).context("restore prior managed firewall rules"),
+            Err(rollback) => Err(error).context(format!(
+                "firewall apply failed and rollback also failed: {rollback:#}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn replace_firewall_family(
+    program: &str,
+    current: &[ExternalFirewallBinding],
+    desired: &[ExternalFirewallBinding],
+) -> Result<()> {
+    reconcile_firewall_rules(
+        current,
+        desired,
+        |binding| run_firewall_rule(program, "-D", binding),
+        |binding| run_firewall_rule(program, "-I", binding),
+    )
+}
+
+fn apply_external_firewall_live(bindings: &[ExternalFirewallBinding]) -> Result<()> {
+    homekhelper_privileged::validate_external_firewall_bindings(bindings)?;
+    let ipv4: Vec<_> = bindings
+        .iter()
+        .filter(|binding| binding.address.is_ipv4())
+        .cloned()
+        .collect();
+    let ipv6: Vec<_> = bindings
+        .iter()
+        .filter(|binding| binding.address.is_ipv6())
+        .cloned()
+        .collect();
+    let old_ipv4 = owned_firewall_rules("/usr/sbin/iptables", true)?;
+    let old_ipv6 = owned_firewall_rules("/usr/sbin/ip6tables", false)?;
+    replace_firewall_family("/usr/sbin/iptables", &old_ipv4, &ipv4)?;
+    if let Err(error) = replace_firewall_family("/usr/sbin/ip6tables", &old_ipv6, &ipv6) {
+        return match replace_firewall_family("/usr/sbin/iptables", &ipv4, &old_ipv4) {
+            Ok(()) => Err(error).context("restore prior IPv4 firewall rules after IPv6 failure"),
+            Err(rollback) => Err(error).context(format!(
+                "IPv6 firewall apply failed and IPv4 rollback also failed: {rollback:#}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn apply_external_firewall_rules(bindings: &[ExternalFirewallBinding]) -> Result<()> {
+    reconcile_persisted_firewall_bindings(
+        Path::new(EXTERNAL_FIREWALL_STATE_FILE),
+        bindings,
+        true,
+        apply_external_firewall_live,
+    )
+}
+
 impl SystemActions for LinuxActions {
+    fn apply_external_firewall(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
+        apply_external_firewall_rules(bindings)
+    }
+
     fn validate_samba(&self, configuration: &Path) -> Result<()> {
         let status = system_command("testparm")
             .args([
@@ -793,6 +1917,25 @@ impl SystemActions for LinuxActions {
                 .context("wait for Samba account provisioning")?;
             if !status.success() {
                 bail!("Samba account provisioning failed")
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_samba_accounts(&self, usernames: &[String]) -> Result<()> {
+        for username in usernames {
+            // `pdbedit` mutates only Samba's password database. It must never delete the
+            // corresponding Unix user, home directory, or files. Names were validated by the
+            // helper protocol before reaching this method.
+            if !self.samba_account_exists(username)? {
+                continue;
+            }
+            let status = system_command("/usr/bin/pdbedit")
+                .args(["-x", username])
+                .status()
+                .context("remove Samba passdb account")?;
+            if !status.success() {
+                bail!("Samba passdb removal failed for {username}")
             }
         }
         Ok(())
@@ -936,16 +2079,18 @@ impl SystemActions for LinuxActions {
 
     fn apply_wireguard(&self, interfaces: &[WireGuardInterfaceApply]) -> Result<()> {
         let mut created: Vec<&str> = Vec::new();
+        let dns_applier = ResolvectlWireGuardDnsApplier;
         for interface in interfaces {
             let owned = owned_wireguard_interfaces()?;
             let exists = wireguard_interface_exists(&interface.name)?;
             let result = if owned.contains(&interface.name) && exists {
-                update_owned_wireguard_interface(interface)
+                update_owned_wireguard_interface(interface, &dns_applier)
             } else {
-                apply_new_wireguard_interface(interface)
+                apply_new_wireguard_interface(interface, &dns_applier)
             };
             if let Err(error) = result {
                 for name in created.iter().rev() {
+                    let _ = dns_applier.revert(name);
                     let _ = delete_wireguard_interface(name);
                     let _ = forget_owned_wireguard_interfaces(&[(*name).to_owned()]);
                 }
@@ -957,8 +2102,10 @@ impl SystemActions for LinuxActions {
                 continue;
             }
             if let Err(error) = record_owned_wireguard_interface(&interface.name) {
+                let _ = dns_applier.revert(&interface.name);
                 let _ = delete_wireguard_interface(&interface.name);
                 for name in created.iter().rev() {
+                    let _ = dns_applier.revert(name);
                     let _ = delete_wireguard_interface(name);
                     let _ = forget_owned_wireguard_interfaces(&[(*name).to_owned()]);
                 }
@@ -974,8 +2121,9 @@ impl SystemActions for LinuxActions {
         if names.iter().any(|name| !owned.contains(name)) {
             bail!("WireGuard interface is not owned by the privileged helper")
         }
+        let dns_applier = ResolvectlWireGuardDnsApplier;
         for name in names {
-            delete_wireguard_interface(name)?;
+            remove_wireguard_interface_with_dns(name, &dns_applier, delete_wireguard_interface)?;
         }
         forget_owned_wireguard_interfaces(names)
     }
@@ -1009,7 +2157,26 @@ impl SystemActions for LinuxActions {
     }
 
     fn remove_openvpn_clients(&self, ids: &[String], runtime_directory: &Path) -> Result<()> {
-        remove_openvpn_runtime(ids, runtime_directory, "homekhelper-openvpn-client")
+        for id in ids {
+            clear_openvpn_client_dns(id, runtime_directory)?;
+        }
+        remove_openvpn_runtime(
+            ids,
+            &runtime_directory.join("clients"),
+            "homekhelper-openvpn-client",
+        )
+    }
+
+    fn apply_openvpn_client_dns(
+        &self,
+        request: &OpenVpnClientDnsApply,
+        runtime_directory: &Path,
+    ) -> Result<()> {
+        apply_openvpn_client_dns(request, runtime_directory)
+    }
+
+    fn clear_openvpn_client_dns(&self, id: &str, runtime_directory: &Path) -> Result<()> {
+        clear_openvpn_client_dns(id, runtime_directory)
     }
 
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
@@ -1017,10 +2184,12 @@ impl SystemActions for LinuxActions {
             runtime,
             action,
             id,
+            new_id,
             image,
             devices,
             ports,
             volumes,
+            environment,
             network,
             confirmation: _,
         } = request;
@@ -1029,6 +2198,7 @@ impl SystemActions for LinuxActions {
             ContainerRuntime::Podman => ("/usr/bin/podman", "Podman"),
         };
         let rollback_after_failure = matches!(action, ContainerAction::Create);
+        let command_timeout = container_action_timeout(action);
         let mut newly_created_volumes = Vec::new();
         let result = (|| -> Result<String> {
             let mut command = system_command(binary);
@@ -1053,6 +2223,15 @@ impl SystemActions for LinuxActions {
                     set_managed_volume_compression(id, volume)?;
                     return Ok(String::new());
                 }
+                ContainerAction::RecompressManagedVolume => {
+                    let id = id.expect("validated container id");
+                    if container_runtime_has_id(binary, id)? {
+                        bail!("remove the container before recompressing its managed volume")
+                    }
+                    let volume = volumes.first().expect("validated single managed volume");
+                    recompress_managed_volume(id, volume)?;
+                    return Ok(String::new());
+                }
                 ContainerAction::List => {
                     command.args(["ps", "--all", "--format", "{{json .}}"]);
                 }
@@ -1073,6 +2252,10 @@ impl SystemActions for LinuxActions {
                     if let Some(network) = network {
                         command.args(["--network", network]);
                     }
+                    for variable in environment {
+                        command.arg("--env").arg(&variable.name);
+                        command.env(&variable.name, &variable.value);
+                    }
                     for device in devices {
                         let device_path = verified_device_path(&device.host_path)?;
                         let access = if device.read_only { "r" } else { "rwm" };
@@ -1083,14 +2266,7 @@ impl SystemActions for LinuxActions {
                         ));
                     }
                     for port in ports {
-                        let protocol = match port.protocol {
-                            ContainerPortProtocol::Tcp => "",
-                            ContainerPortProtocol::Udp => "/udp",
-                        };
-                        command.arg("--publish").arg(format!(
-                            "{}:{}{protocol}",
-                            port.host_port, port.container_port
-                        ));
+                        command.arg("--publish").arg(port.publish_argument());
                     }
                     for volume in volumes {
                         let source =
@@ -1152,6 +2328,13 @@ impl SystemActions for LinuxActions {
                 ContainerAction::Remove => {
                     command.args(["rm", "--force", id.expect("validated container id")]);
                 }
+                ContainerAction::Rename => {
+                    command.args([
+                        "rename",
+                        id.expect("validated container id"),
+                        new_id.expect("validated new container id"),
+                    ]);
+                }
             };
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = command
@@ -1171,11 +2354,16 @@ impl SystemActions for LinuxActions {
             // Error details are useful for an authorized administrator, but only a small prefix is
             // retained. The rest is still drained to avoid deadlocking a noisy runtime process.
             let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
-            let status = child
-                .wait()
-                .with_context(|| format!("wait for {display_name} lifecycle command"))?;
-            let stdout = join_capture(stdout_capture, "container runtime stdout")?;
-            let stderr = join_capture(stderr_capture, "container runtime stderr")?;
+            let status_result = wait_for_child_with_timeout(
+                &mut child,
+                command_timeout,
+                &format!("{display_name} lifecycle command"),
+            );
+            let stdout_result = join_capture(stdout_capture, "container runtime stdout");
+            let stderr_result = join_capture(stderr_capture, "container runtime stderr");
+            let status = status_result?;
+            let stdout = stdout_result?;
+            let stderr = stderr_result?;
             if stdout.exceeded {
                 bail!("{display_name} lifecycle command output exceeds its limit")
             }
@@ -1197,6 +2385,104 @@ impl SystemActions for LinuxActions {
             rollback_newly_created_managed_volumes(&newly_created_volumes);
         }
         result
+    }
+
+    fn manage_openvscode(&self, request: OpenVsCodeCommand<'_>) -> Result<String> {
+        let binary = match request.runtime {
+            ContainerRuntime::Docker => "/usr/bin/docker",
+            ContainerRuntime::Podman => "/usr/bin/podman",
+        };
+        match request.action {
+            OpenVsCodeAction::Create { id, image } => {
+                let workspace = checked_openvscode_workspace(
+                    request.workspace_root,
+                    *id,
+                    request.uid,
+                    request.gid,
+                )?;
+                let container = openvscode_container_id(*id);
+                let network = openvscode_network_id(*id);
+                run_openvscode_stage(
+                    binary,
+                    openvscode_network_create_argv(&network),
+                    "network_create",
+                )?;
+                if let Err(error) = run_openvscode_stage(
+                    binary,
+                    openvscode_create_argv(
+                        &container,
+                        &network,
+                        image,
+                        &workspace,
+                        request.uid,
+                        request.gid,
+                    ),
+                    "container_create",
+                ) {
+                    let _ = run_openvscode_argv(
+                        binary,
+                        vec!["network".into(), "rm".into(), network.into()],
+                    );
+                    return Err(error).context("create isolated OpenVSCode container");
+                }
+                if let Err(error) = run_openvscode_stage(
+                    binary,
+                    vec!["start".into(), container.clone().into()],
+                    "container_start",
+                ) {
+                    let _ = run_openvscode_argv(
+                        binary,
+                        vec!["rm".into(), "--force".into(), container.into()],
+                    );
+                    let _ = run_openvscode_argv(
+                        binary,
+                        vec!["network".into(), "rm".into(), network.into()],
+                    );
+                    return Err(error).context("start OpenVSCode container");
+                }
+                match openvscode_container_endpoint(binary, *id) {
+                    Ok(endpoint) => serde_json::to_string(&endpoint)
+                        .context("encode isolated OpenVSCode endpoint"),
+                    Err(error) => {
+                        let _ = run_openvscode_argv(
+                            binary,
+                            vec!["rm".into(), "--force".into(), container.into()],
+                        );
+                        let _ = run_openvscode_argv(
+                            binary,
+                            vec!["network".into(), "rm".into(), network.into()],
+                        );
+                        Err(error).context("resolve isolated OpenVSCode endpoint")
+                    }
+                }
+            }
+            OpenVsCodeAction::Stop { id } => {
+                let container = openvscode_container_id(*id);
+                run_openvscode_argv(
+                    binary,
+                    vec!["stop".into(), "--time".into(), "5".into(), container.into()],
+                )?;
+                Ok(String::new())
+            }
+            OpenVsCodeAction::Remove { id } => {
+                let container = openvscode_container_id(*id);
+                let remove = run_openvscode_argv(
+                    binary,
+                    vec!["rm".into(), "--force".into(), container.into()],
+                );
+                let network_remove = run_openvscode_argv(
+                    binary,
+                    vec![
+                        "network".into(),
+                        "rm".into(),
+                        openvscode_network_id(*id).into(),
+                    ],
+                );
+                remove.context("remove OpenVSCode container")?;
+                network_remove.context("remove isolated OpenVSCode network")?;
+                Ok(String::new())
+            }
+        }
     }
 
     fn format_storage(&self, command: &StorageFormatCommand) -> Result<()> {
@@ -1221,6 +2507,283 @@ impl SystemActions for LinuxActions {
             bail!("storage formatting command failed")
         }
         Ok(())
+    }
+
+    fn mount_storage(&self, command: &StorageMountCommand) -> Result<PathBuf> {
+        mount_managed_storage(command)
+    }
+
+    fn unmount_storage(&self, command: &StorageUnmountCommand) -> Result<bool> {
+        unmount_managed_storage(command)
+    }
+
+    fn recover_storage_mount(
+        &self,
+        command: &homekhelper_privileged::StorageMountRecoveryCommand,
+    ) -> Result<(PathBuf, bool)> {
+        recover_managed_storage_mount(command)
+    }
+
+    fn list_storage_mounts(&self) -> Result<Vec<ManagedStorageMount>> {
+        list_managed_storage_mounts()
+    }
+
+    fn format_luks(&self, command: &LuksFormatCommand) -> Result<()> {
+        verify_luks_device_identity(&command.device, &command.device_identity)?;
+        ensure_storage_device_is_unmounted(&command.device)?;
+        ensure_luks_device_has_no_holders(&command.device)?;
+        let mapper = command.mapper_name();
+        let status = luks_mapper_status(&command.device, &command.device_identity, &mapper)?;
+        if status {
+            bail!("cannot format a device while its HomeKhelper mapper is open")
+        }
+        let mut child = system_command("/usr/sbin/cryptsetup")
+            .args([
+                "luksFormat",
+                "--batch-mode",
+                "--type",
+                "luks2",
+                "--key-file",
+                "-",
+                "--",
+            ])
+            .arg(&command.device)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("start fixed LUKS formatter")?;
+        write_luks_key(&mut child, &command.key.0)?;
+        if !child
+            .wait()
+            .context("wait for fixed LUKS formatter")?
+            .success()
+        {
+            bail!("LUKS formatting command failed")
+        }
+        Ok(())
+    }
+
+    fn open_luks(&self, command: &LuksOpenCommand) -> Result<bool> {
+        verify_luks_device_identity(&command.device, &command.device_identity)?;
+        let already_open =
+            luks_mapper_status(&command.device, &command.device_identity, &command.mapper)?;
+        if already_open {
+            return Ok(true);
+        }
+        ensure_storage_device_is_unmounted(&command.device)?;
+        ensure_luks_device_has_no_holders(&command.device)?;
+        let mut child = system_command("/usr/sbin/cryptsetup")
+            .args(["open", "--type", "luks", "--key-file", "-", "--"])
+            .arg(&command.device)
+            .arg(&command.mapper)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("start fixed LUKS opener")?;
+        write_luks_key(&mut child, &command.key.0)?;
+        if !child
+            .wait()
+            .context("wait for fixed LUKS opener")?
+            .success()
+        {
+            bail!("LUKS open command failed")
+        }
+        if !luks_mapper_status(&command.device, &command.device_identity, &command.mapper)? {
+            bail!("LUKS mapper did not become active")
+        }
+        Ok(false)
+    }
+
+    fn close_luks(&self, command: &LuksCloseCommand) -> Result<bool> {
+        verify_luks_device_identity(&command.device, &command.device_identity)?;
+        if !luks_mapper_status(&command.device, &command.device_identity, &command.mapper)? {
+            return Ok(true);
+        }
+        let mapper_device = Path::new("/dev/mapper").join(&command.mapper);
+        ensure_storage_device_is_unmounted(&mapper_device)?;
+        ensure_luks_device_has_no_holders(&mapper_device)?;
+        let status = system_command("/usr/sbin/cryptsetup")
+            .args(["close", "--", &command.mapper])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("close fixed HomeKhelper LUKS mapper")?;
+        if !status.success() {
+            bail!("LUKS close command failed")
+        }
+        if luks_mapper_status(&command.device, &command.device_identity, &command.mapper)? {
+            bail!("LUKS mapper remained active after close")
+        }
+        Ok(false)
+    }
+
+    fn luks_status(&self, command: &LuksStatusCommand) -> Result<bool> {
+        verify_luks_device_identity(&command.device, &command.device_identity)?;
+        luks_mapper_status(&command.device, &command.device_identity, &command.mapper)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rotate_luks_key(&self, command: &LuksRotateKeyCommand) -> Result<()> {
+        verify_luks_device_identity(&command.device, &command.device_identity)?;
+        ensure_storage_device_is_unmounted(&command.device)?;
+        ensure_luks_device_has_no_holders(&command.device)?;
+
+        if command.old_key.0 == command.new_key.0 {
+            bail!("replacement LUKS key must differ from the current key")
+        }
+
+        // A caller may retry after losing the response to an earlier rotation. If the old
+        // secret is already invalid and the replacement works, the requested state is reached.
+        let old_key_works = test_luks_key(
+            &command.device,
+            &command.device_identity,
+            &command.old_key.0,
+        )?;
+        let new_key_works = test_luks_key(
+            &command.device,
+            &command.device_identity,
+            &command.new_key.0,
+        )?;
+        if !old_key_works {
+            if new_key_works {
+                return Ok(());
+            }
+            bail!("neither supplied LUKS key is valid")
+        }
+
+        if !new_key_works {
+            add_luks_key(
+                &command.device,
+                &command.device_identity,
+                &command.old_key.0,
+                &command.new_key.0,
+            )?;
+            if !test_luks_key(
+                &command.device,
+                &command.device_identity,
+                &command.new_key.0,
+            )? {
+                bail!("replacement LUKS key verification failed; the old key remains usable")
+            }
+        }
+
+        // A LUKS passphrase can be enrolled in more than one slot. Remove matching slots
+        // one at a time while the new key is known-good, then verify that the old material no
+        // longer unlocks anything. LUKS2 has at most 32 slots; the bound also prevents loops
+        // if a provider returns misleading test-passphrase results.
+        for _ in 0..32 {
+            if !test_luks_key(
+                &command.device,
+                &command.device_identity,
+                &command.old_key.0,
+            )? {
+                break;
+            }
+            let removal = remove_luks_key(
+                &command.device,
+                &command.device_identity,
+                &command.old_key.0,
+            );
+            let old_key_still_works = test_luks_key(
+                &command.device,
+                &command.device_identity,
+                &command.old_key.0,
+            )?;
+            if removal.is_err() && old_key_still_works {
+                return removal
+                    .context("remove previous LUKS key while retaining the verified replacement");
+            }
+            if old_key_still_works {
+                bail!("previous LUKS key remains valid after removing a matching keyslot")
+            }
+        }
+        if test_luks_key(
+            &command.device,
+            &command.device_identity,
+            &command.old_key.0,
+        )? {
+            bail!("previous LUKS key remains valid after keyslot rotation")
+        }
+        if !test_luks_key(
+            &command.device,
+            &command.device_identity,
+            &command.new_key.0,
+        )? {
+            bail!("replacement LUKS key could not be verified after removing the previous key")
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enroll_luks_recovery_key(&self, command: &LuksEnrollRecoveryKeyCommand) -> Result<()> {
+        verify_luks_device_identity(&command.device, &command.device_identity)?;
+        ensure_storage_device_is_unmounted(&command.device)?;
+        ensure_luks_device_has_no_holders(&command.device)?;
+        if command.current_key.0 == command.recovery_key.0 {
+            bail!("recovery LUKS key must differ from the current key")
+        }
+        if !test_luks_key(
+            &command.device,
+            &command.device_identity,
+            &command.current_key.0,
+        )? {
+            bail!("current LUKS key is invalid")
+        }
+        // A lost response is safe to retry. Require the current key on every retry, then
+        // confirm the recovery credential is present before reporting the desired state.
+        if test_luks_key(
+            &command.device,
+            &command.device_identity,
+            &command.recovery_key.0,
+        )? {
+            return Ok(());
+        }
+        add_luks_key(
+            &command.device,
+            &command.device_identity,
+            &command.current_key.0,
+            &command.recovery_key.0,
+        )?;
+        if !test_luks_key(
+            &command.device,
+            &command.device_identity,
+            &command.recovery_key.0,
+        )? {
+            bail!("recovery LUKS key verification failed; the current key remains usable")
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remove_luks_recovery_key(&self, command: &LuksRemoveRecoveryKeyCommand) -> Result<()> {
+        verify_luks_device_identity(&command.device, &command.device_identity)?;
+        ensure_storage_device_is_unmounted(&command.device)?;
+        ensure_luks_device_has_no_holders(&command.device)?;
+        if command.current_key.0 == command.recovery_key.0 {
+            bail!("recovery LUKS key must differ from the current key")
+        }
+        remove_luks_recovery_key_slots(
+            &command.device,
+            &command.device_identity,
+            &command.current_key.0,
+            &command.recovery_key.0,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rotate_luks_recovery_key(&self, command: &LuksRotateRecoveryKeyCommand) -> Result<()> {
+        verify_luks_device_identity(&command.device, &command.device_identity)?;
+        ensure_storage_device_is_unmounted(&command.device)?;
+        ensure_luks_device_has_no_holders(&command.device)?;
+        rotate_luks_recovery_key_slots(
+            &command.device,
+            &command.device_identity,
+            &command.current_key.0,
+            &command.old_recovery_key.0,
+            &command.new_recovery_key.0,
+        )
     }
 
     fn power(&self, action: &PowerAction) -> Result<()> {
@@ -1248,6 +2811,61 @@ impl SystemActions for LinuxActions {
             bail!("signed generation deployment job failed")
         }
         Ok(())
+    }
+
+    fn list_managed_volume_roots(&self) -> Result<Vec<ManagedVolumeRoot>> {
+        list_managed_volume_roots()
+    }
+
+    fn register_managed_volume_root(
+        &self,
+        id: &str,
+        mount_path: &Path,
+    ) -> Result<ManagedVolumeRoot> {
+        register_managed_volume_root(id, mount_path)
+    }
+
+    fn unregister_managed_volume_root(&self, id: &str) -> Result<()> {
+        unregister_managed_volume_root(id)
+    }
+
+    fn copy_managed_volume(&self, copy: &ManagedVolumeCopy) -> Result<String> {
+        copy_managed_volume(copy)
+    }
+
+    fn recover_managed_volume_copies(&self, recovery: &ManagedVolumeCopyRecovery) -> Result<usize> {
+        recover_managed_volume_copies(recovery)
+    }
+
+    fn rollback_managed_volume_copy(&self, rollback: &ManagedVolumeCopyRollback) -> Result<bool> {
+        rollback_managed_volume_copy(rollback)
+    }
+
+    fn retire_managed_volume(&self, retirement: &ManagedVolumeRetirement) -> Result<()> {
+        retire_managed_volume(retirement)
+    }
+
+    fn create_managed_backup_snapshot(
+        &self,
+        source: &ManagedBackupVolumeSource,
+        lease_id: &str,
+    ) -> Result<ManagedBackupSnapshotLease> {
+        create_managed_backup_snapshot(source, lease_id)
+    }
+
+    fn release_managed_backup_snapshot(&self, lease_id: &str) -> Result<bool> {
+        release_managed_backup_snapshot(lease_id)
+    }
+
+    fn list_managed_backup_snapshots(&self) -> Result<Vec<ManagedBackupSnapshotLeaseSummary>> {
+        list_managed_backup_snapshots()
+    }
+
+    fn cleanup_managed_backup_snapshot(
+        &self,
+        cleanup: &ManagedBackupSnapshotCleanup,
+    ) -> Result<bool> {
+        cleanup_managed_backup_snapshot(cleanup)
     }
 
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
@@ -1362,6 +2980,14 @@ impl SystemActions for MacosActions {
         bail!("OpenVPN configuration is unavailable through the macOS helper")
     }
 
+    fn apply_openvpn_client_dns(&self, _: &OpenVpnClientDnsApply, _: &Path) -> Result<()> {
+        bail!("OpenVPN DNS is unavailable through the macOS helper")
+    }
+
+    fn clear_openvpn_client_dns(&self, _: &str, _: &Path) -> Result<()> {
+        bail!("OpenVPN DNS is unavailable through the macOS helper")
+    }
+
     fn manage_container(&self, _: ContainerCommand<'_>) -> Result<String> {
         bail!("container management is unavailable through the macOS helper")
     }
@@ -1415,7 +3041,7 @@ fn ensure_storage_device_is_unmounted(device: &Path) -> Result<()> {
         .args([
             "--json",
             "--output",
-            "PATH,MOUNTPOINTS",
+            "PATH,MOUNTPOINTS,FSTYPE",
             "--",
             &device.display().to_string(),
         ])
@@ -1429,9 +3055,1617 @@ fn ensure_storage_device_is_unmounted(device: &Path) -> Result<()> {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout)
         .context("storage mount inspection returned invalid JSON")?;
     if storage_mounts_present(&value) {
-        bail!("refusing to format a mounted storage device")
+        bail!("refusing to alter mounted or active-swap storage")
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn managed_storage_mount_path(id: &str) -> Result<PathBuf> {
+    homekhelper_privileged::validate_storage_mount_id(id)?;
+    Ok(Path::new(STORAGE_MOUNT_ROOT).join(id))
+}
+
+#[cfg(target_os = "linux")]
+fn validate_storage_mount_record(
+    registry_id: &str,
+    record: &StorageMountRecord,
+    mount_root: &Path,
+) -> Result<()> {
+    homekhelper_privileged::validate_storage_mount_id(registry_id)?;
+    let command = StorageMountCommand {
+        id: registry_id.to_owned(),
+        filesystem_uuid: record.filesystem_uuid.clone(),
+        filesystem: record.filesystem.clone(),
+    };
+    command.validate()?;
+    if record.id != registry_id
+        || record.mount_path != mount_root.join(registry_id)
+        || !valid_systemd_device_source(&record.device_source)
+        || record.description != storage_mount_description(registry_id)
+        || !valid_major_minor(&record.device_major_minor)
+    {
+        bail!("storage mount registry entry is inconsistent")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_root_owned_directory(path: &Path, final_mode: u32) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    if !path.is_absolute() || path == Path::new("/") {
+        bail!("storage mount directory must be a non-root absolute path")
+    }
+    let mut current = PathBuf::from("/");
+    for component in path.components() {
+        let std::path::Component::Normal(name) = component else {
+            if matches!(component, std::path::Component::RootDir) {
+                continue;
+            }
+            bail!("storage mount directory contains an unsafe component")
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink()
+                    || !metadata.is_dir()
+                    || metadata.uid() != 0
+                    || metadata.mode() & 0o022 != 0
+                {
+                    bail!("storage mount directory has unsafe ownership or permissions")
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(if current == path { final_mode } else { 0o755 })
+                    .create(&current)
+                    .with_context(|| {
+                        format!("create storage mount directory {}", current.display())
+                    })?;
+                let metadata = fs::symlink_metadata(&current)?;
+                if metadata.file_type().is_symlink()
+                    || !metadata.is_dir()
+                    || metadata.uid() != 0
+                    || metadata.mode() & 0o022 != 0
+                {
+                    bail!("created storage mount directory has unsafe ownership or permissions")
+                }
+            }
+            Err(error) => return Err(error).context("inspect storage mount directory"),
+        }
+    }
+    if fs::symlink_metadata(path)?.permissions().mode() & 0o777 != final_mode {
+        bail!("storage mount directory permissions do not match the managed policy")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn with_storage_mount_registry_lock<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent = Path::new(STORAGE_MOUNTS_FILE)
+        .parent()
+        .context("storage mount registry has no parent")?;
+    let metadata = fs::symlink_metadata(parent).context("inspect storage mount registry parent")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+    {
+        bail!("storage mount registry parent is not securely owned")
+    }
+    let lock_path = parent.join(".storage-mounts.lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .context("open storage mount registry lock")?;
+    let lock_metadata = fs::symlink_metadata(&lock_path)?;
+    if lock_metadata.file_type().is_symlink()
+        || !lock_metadata.is_file()
+        || lock_metadata.uid() != 0
+        || lock_metadata.mode() & 0o077 != 0
+    {
+        bail!("storage mount registry lock is not securely owned")
+    }
+    // SAFETY: `lock` remains live for the complete critical section and is unlocked before drop.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock storage mount registry");
+    }
+    let result = operation();
+    // SAFETY: this is the same live descriptor successfully locked above.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("unlock storage mount registry");
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn read_storage_mount_registry() -> Result<BTreeMap<String, StorageMountRecord>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = Path::new(STORAGE_MOUNTS_FILE);
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error).context("inspect storage mount registry"),
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > 64 * 1024
+    {
+        bail!("storage mount registry is not securely owned or exceeds its limit")
+    }
+    let registry: StorageMountRegistry =
+        serde_json::from_slice(&fs::read(path)?).context("parse storage mount registry")?;
+    if registry.mounts.len() > 128 {
+        bail!("storage mount registry exceeds its entry limit")
+    }
+    for (id, record) in &registry.mounts {
+        validate_storage_mount_record(id, record, Path::new(STORAGE_MOUNT_ROOT))?;
+    }
+    Ok(registry.mounts)
+}
+
+#[cfg(target_os = "linux")]
+fn write_storage_mount_registry(mounts: &BTreeMap<String, StorageMountRecord>) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let destination = Path::new(STORAGE_MOUNTS_FILE);
+    let parent = destination
+        .parent()
+        .context("storage mount registry has no parent")?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    if parent_metadata.file_type().is_symlink()
+        || !parent_metadata.is_dir()
+        || parent_metadata.uid() != 0
+        || parent_metadata.mode() & 0o022 != 0
+    {
+        bail!("storage mount registry parent is not securely owned")
+    }
+    if let Ok(metadata) = fs::symlink_metadata(destination)
+        && (metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o077 != 0)
+    {
+        bail!("storage mount registry is not securely owned")
+    }
+    let borrowed = mounts
+        .iter()
+        .map(|(id, record)| (id.as_str(), record))
+        .collect();
+    let bytes = serde_json::to_vec(&StorageMountRegistryWrite { mounts: borrowed })?;
+    if bytes.len() > 64 * 1024 {
+        bail!("storage mount registry exceeds its size limit")
+    }
+    let temporary = parent.join(format!(".storage-mounts-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .context("create temporary storage mount registry")?;
+    let result = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, destination)?;
+        sync_directory(parent)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn storage_mount_description(id: &str) -> String {
+    format!("HomeKhelper managed storage volume {id}")
+}
+
+#[cfg(target_os = "linux")]
+fn valid_major_minor(value: &str) -> bool {
+    let mut parts = value.split(':');
+    parts.next().is_some_and(|part| part.parse::<u32>().is_ok())
+        && parts.next().is_some_and(|part| part.parse::<u32>().is_ok())
+        && parts.next().is_none()
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostMountInfo {
+    device_major_minor: String,
+    mount_path: PathBuf,
+    filesystem_type: String,
+    source: String,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_host_mountinfo(input: &str) -> Vec<HostMountInfo> {
+    input
+        .lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let before: Vec<_> = before.split_whitespace().collect();
+            let after: Vec<_> = after.split_whitespace().collect();
+            if before.len() < 6 || after.len() < 2 || !valid_major_minor(before[2]) {
+                return None;
+            }
+            Some(HostMountInfo {
+                device_major_minor: before[2].to_owned(),
+                mount_path: PathBuf::from(unescape_mount_field(before[4])),
+                filesystem_type: after[0].to_owned(),
+                source: unescape_mount_field(after[1]),
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn host_mount_at(target: &Path) -> Result<Option<HostMountInfo>> {
+    let contents = fs::read_to_string("/proc/1/mountinfo")
+        .context("read host mount inventory through PID 1")?;
+    Ok(parse_host_mountinfo(&contents)
+        .into_iter()
+        .rfind(|mount| mount.mount_path == target))
+}
+
+#[cfg(target_os = "linux")]
+fn storage_mount_unit(target: &Path) -> Result<String> {
+    let output = system_command("/usr/bin/systemd-escape")
+        .args(["--path", "--suffix=mount"])
+        .arg(target)
+        .output()
+        .context("derive transient systemd mount unit")?;
+    if !output.status.success() || output.stdout.len() > 256 {
+        bail!("could not derive the managed systemd mount unit")
+    }
+    let unit = String::from_utf8(output.stdout)?.trim().to_owned();
+    if unit.is_empty()
+        || !unit
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'\\'))
+        || !unit.ends_with(".mount")
+    {
+        bail!("systemd returned an invalid mount unit name")
+    }
+    Ok(unit)
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_mount_properties(target: &Path) -> Result<BTreeMap<String, String>> {
+    let unit = storage_mount_unit(target)?;
+    let output = system_command("/usr/bin/systemctl")
+        .args([
+            "show",
+            "--no-pager",
+            "--property=LoadState",
+            "--property=ActiveState",
+            "--property=Where",
+            "--property=What",
+            "--property=Type",
+            "--property=Options",
+            "--property=Description",
+            "--property=FragmentPath",
+            "--property=SubState",
+            "--property=Result",
+        ])
+        .arg(&unit)
+        .output()
+        .context("inspect transient systemd mount unit")?;
+    if !output.status.success() || output.stdout.len() > 16 * 1024 {
+        bail!("could not inspect the transient systemd mount unit")
+    }
+    let text =
+        std::str::from_utf8(&output.stdout).context("systemd mount properties are not UTF-8")?;
+    let mut properties = BTreeMap::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if properties
+            .insert(key.to_owned(), value.to_owned())
+            .is_some()
+        {
+            bail!("systemd returned duplicate mount properties")
+        }
+    }
+    Ok(properties)
+}
+
+#[cfg(target_os = "linux")]
+fn normalized_mount_options(value: &str) -> BTreeSet<&str> {
+    value
+        .split(',')
+        .filter(|option| !option.is_empty())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn storage_mount_options_are_safe(
+    filesystem: &ManagedStorageFilesystem,
+    options: &BTreeSet<&str>,
+) -> bool {
+    options.iter().all(|option| {
+        matches!(
+            *option,
+            "rw" | "nosuid"
+                | "nodev"
+                | "noexec"
+                | "relatime"
+                | "noatime"
+                | "strictatime"
+                | "lazytime"
+                | "diratime"
+                | "seclabel"
+        ) || match filesystem {
+            ManagedStorageFilesystem::Btrfs => {
+                matches!(
+                    *option,
+                    "discard=async"
+                        | "discard=sync"
+                        | "nodiscard"
+                        | "space_cache=v1"
+                        | "space_cache=v2"
+                        | "ssd"
+                        | "ssd_spread"
+                        | "nossd"
+                ) || option
+                    .strip_prefix("subvolid=")
+                    .is_some_and(|id| id.parse::<u64>().is_ok_and(|id| id >= 5))
+                    || option
+                        .strip_prefix("subvol=")
+                        .is_some_and(valid_btrfs_subvolume_option)
+            }
+            ManagedStorageFilesystem::Ext4 => false,
+            ManagedStorageFilesystem::Ntfs3 => {
+                matches!(
+                    *option,
+                    "acl"
+                        | "noacsrules"
+                        | "windows_names"
+                        | "showmeta"
+                        | "hide_dot_files"
+                        | "nohidden"
+                        | "sys_immutable"
+                        | "sparse"
+                        | "disable_sparse"
+                        | "nocase"
+                ) || ["uid=", "gid=", "iocharset=", "fmask=", "dmask="]
+                    .iter()
+                    .any(|prefix| {
+                        option.strip_prefix(prefix).is_some_and(|value| {
+                            !value.is_empty()
+                                && value.len() <= 64
+                                && value.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric()
+                                        || matches!(byte, b'_' | b'-' | b'.')
+                                })
+                        })
+                    })
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn validate_inactive_storage_mount_unit(
+    record: &StorageMountRecord,
+    properties: &BTreeMap<String, String>,
+) -> Result<()> {
+    if properties.get("ActiveState").map(String::as_str) == Some("active") {
+        bail!("storage recovery cannot replace an active mount unit")
+    }
+    match properties.get("LoadState").map(String::as_str) {
+        Some("not-found") => {
+            if properties.get("ActiveState").map(String::as_str) != Some("inactive") {
+                bail!("missing storage mount unit has an unexpected active state")
+            }
+            if ["Where", "What", "Type", "Options", "FragmentPath"]
+                .iter()
+                .any(|key| properties.get(*key).is_some_and(|value| !value.is_empty()))
+            {
+                bail!("missing storage mount unit returned unexpected metadata")
+            }
+            return Ok(());
+        }
+        Some("loaded") => {}
+        _ => bail!("storage recovery found an unexpected systemd unit state"),
+    }
+    let fragment_path = properties
+        .get("FragmentPath")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let where_path = properties
+        .get("Where")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let what_path = properties
+        .get("What")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let fs_type = properties
+        .get("Type")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let description = properties
+        .get("Description")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let actual_options = normalized_mount_options(
+        properties
+            .get("Options")
+            .map(String::as_str)
+            .unwrap_or_default(),
+    );
+    let required_options = normalized_mount_options("rw,nosuid,nodev,noexec");
+    let unsafe_options = normalized_mount_options("ro,suid,dev,exec,bind,rbind,remount");
+    if !fragment_path.starts_with("/run/systemd/transient/")
+        || where_path != record.mount_path.to_string_lossy()
+        || what_path != record.device_source.to_string_lossy()
+        || fs_type != record.filesystem.systemd_type()
+        || description != record.description
+        || !required_options.is_subset(&actual_options)
+        || !actual_options.is_disjoint(&unsafe_options)
+        || !storage_mount_options_are_safe(&record.filesystem, &actual_options)
+    {
+        bail!("inactive storage mount unit does not match the recorded safe HomeKhelper mount")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_storage_recovery_target_unoccupied(
+    target: &Path,
+    mount: Option<&HostMountInfo>,
+) -> Result<()> {
+    if mount.is_some_and(|mount| mount.mount_path == target) {
+        bail!("storage recovery target is occupied by an unverified filesystem")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn storage_blkid_filesystem_type(filesystem: &ManagedStorageFilesystem) -> &'static str {
+    match filesystem {
+        ManagedStorageFilesystem::Btrfs => "btrfs",
+        ManagedStorageFilesystem::Ext4 => "ext4",
+        ManagedStorageFilesystem::Ntfs3 => "ntfs",
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_storage_block_identity(output: &[u8], record: &StorageMountRecord) -> Result<()> {
+    if output.len() > 4096 {
+        bail!("storage device identity output exceeds its limit")
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(output).context("storage device identity is invalid JSON")?;
+    let devices = value
+        .get("blockdevices")
+        .and_then(serde_json::Value::as_array)
+        .context("storage device identity omitted blockdevices")?;
+    if devices.len() != 1 {
+        bail!("storage UUID did not resolve to exactly one block device")
+    }
+    let device = &devices[0];
+    let path = device
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .context("storage identity omitted the device path")?;
+    let identity = device
+        .get("maj:min")
+        .and_then(serde_json::Value::as_str)
+        .context("storage identity omitted the device number")?;
+    let filesystem_type = device
+        .get("fstype")
+        .and_then(serde_json::Value::as_str)
+        .context("storage identity omitted its filesystem type")?;
+    let filesystem_uuid = device
+        .get("uuid")
+        .and_then(serde_json::Value::as_str)
+        .context("storage identity omitted its filesystem UUID")?;
+    if path != record.device_source.to_string_lossy()
+        || identity != record.device_major_minor
+        || filesystem_uuid != record.filesystem_uuid
+        || filesystem_type != storage_blkid_filesystem_type(&record.filesystem)
+    {
+        bail!("storage UUID, filesystem, or device identity changed since registration")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_recorded_storage_device(record: &StorageMountRecord) -> Result<()> {
+    let uuid_path = format!("/dev/disk/by-uuid/{}", record.filesystem_uuid);
+    let unit = format!(
+        "homekhelper-storage-verify-{}.service",
+        uuid::Uuid::new_v4()
+    );
+    let output = system_command("/usr/bin/systemd-run")
+        .args([
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--unit",
+            &unit,
+            "--property=PrivateDevices=no",
+            "--property=ProtectSystem=strict",
+            "--property=ProtectHome=yes",
+            "--property=PrivateTmp=yes",
+            "--property=NoNewPrivileges=yes",
+            "--property=CapabilityBoundingSet=",
+            "--property=RestrictAddressFamilies=AF_UNIX",
+            "--property=User=root",
+            "--property=Group=root",
+            "--property=TimeoutStartSec=15s",
+            "/usr/bin/lsblk",
+            "--paths",
+            "--nodeps",
+            "--json",
+            "--output",
+            "NAME,MAJ:MIN,FSTYPE,UUID",
+            "--",
+            &uuid_path,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .context("query host block identity for the recorded filesystem UUID")?;
+    if !output.status.success() {
+        bail!("recorded storage UUID is missing or could not be inspected")
+    }
+    parse_storage_block_identity(&output.stdout, record)
+}
+
+#[cfg(target_os = "linux")]
+fn valid_btrfs_subvolume_option(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 256
+        && !path.contains(',')
+        && !path.bytes().any(|byte| byte.is_ascii_control())
+        && path
+            .split('/')
+            .all(|component| !matches!(component, "." | ".."))
+}
+
+#[cfg(target_os = "linux")]
+fn valid_systemd_device_source(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(std::path::Component::RootDir))
+        && matches!(components.next(), Some(std::path::Component::Normal(name)) if name == "dev")
+        && components.all(|component| {
+            matches!(component, std::path::Component::Normal(name)
+            if !name.is_empty()
+                && name.to_string_lossy().len() <= 128
+                && name.to_string_lossy().bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                }))
+        })
+        && path.components().count() >= 3
+}
+
+#[cfg(target_os = "linux")]
+fn verify_homekhelper_storage_mount(record: &StorageMountRecord) -> Result<bool> {
+    let properties = systemd_mount_properties(&record.mount_path)?;
+    let active = properties.get("ActiveState").map(String::as_str) == Some("active");
+    if !active {
+        return Ok(false);
+    }
+    let required_options = normalized_mount_options("rw,nosuid,nodev,noexec");
+    let unsafe_options = normalized_mount_options("ro,suid,dev,exec,bind,rbind,remount");
+    let actual_options = normalized_mount_options(
+        properties
+            .get("Options")
+            .map(String::as_str)
+            .unwrap_or_default(),
+    );
+    let device_source = properties
+        .get("What")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let fragment_path = properties
+        .get("FragmentPath")
+        .map(String::as_str)
+        .unwrap_or_default();
+    if properties.get("Where").map(String::as_str)
+        != Some(record.mount_path.to_string_lossy().as_ref())
+        || !valid_systemd_device_source(&device_source)
+        || device_source != record.device_source
+        || properties.get("Type").map(String::as_str) != Some(record.filesystem.systemd_type())
+        || !required_options.is_subset(&actual_options)
+        || !actual_options.is_disjoint(&unsafe_options)
+        || !storage_mount_options_are_safe(&record.filesystem, &actual_options)
+        || properties.get("Description").map(String::as_str) != Some(&record.description)
+        || !fragment_path.starts_with("/run/systemd/transient/")
+    {
+        bail!("mountpoint is active but is not the recorded HomeKhelper transient mount")
+    }
+    let host_mount = host_mount_at(&record.mount_path)?.ok_or_else(|| {
+        anyhow::anyhow!("systemd reports the mount active but the host mount table does not")
+    })?;
+    if host_mount.device_major_minor != record.device_major_minor
+        || host_mount.filesystem_type != record.filesystem.systemd_type()
+        || host_mount.source != record.device_source.to_string_lossy()
+    {
+        bail!("host mount identity no longer matches the HomeKhelper record")
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn run_systemd_mount_command(args: &[&str]) -> Result<()> {
+    // The main privileged helper must keep `PrivateDevices=yes`. A minimal, one-shot
+    // systemd-mount client needs host /dev only to resolve UUID=; it still asks PID 1 to mount.
+    // Run that fixed client in a transient, capability-free service rather than widening the
+    // long-lived helper's device namespace.
+    let unit = format!("homekhelper-storage-mount-{}.service", uuid::Uuid::new_v4());
+    let mut child = system_command("/usr/bin/systemd-run")
+        .args([
+            "--quiet",
+            "--wait",
+            "--collect",
+            "--unit",
+            &unit,
+            "--property=PrivateDevices=no",
+            "--property=ProtectSystem=strict",
+            "--property=ProtectHome=yes",
+            "--property=PrivateTmp=yes",
+            "--property=NoNewPrivileges=yes",
+            "--property=CapabilityBoundingSet=",
+            "--property=RestrictAddressFamilies=AF_UNIX",
+            "--property=User=root",
+            "--property=Group=root",
+            "/usr/bin/systemd-mount",
+        ])
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start the isolated systemd mount client")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("wait for systemd mount operation")?
+        {
+            if !status.success() {
+                bail!("systemd mount operation failed")
+            }
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("systemd mount operation timed out")
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mount_managed_storage(command: &StorageMountCommand) -> Result<PathBuf> {
+    command.validate()?;
+    let target = managed_storage_mount_path(&command.id)?;
+    ensure_root_owned_directory(Path::new(STORAGE_MOUNT_ROOT), 0o700)?;
+    with_storage_mount_registry_lock(|| {
+        let mut mounts = read_storage_mount_registry()?;
+        if let Some(record) = mounts.get(&command.id) {
+            if record.filesystem_uuid != command.filesystem_uuid
+                || record.filesystem != command.filesystem
+            {
+                bail!("storage mount id is already registered to a different volume")
+            }
+            if verify_homekhelper_storage_mount(record)? {
+                return Ok(record.mount_path.clone());
+            }
+            bail!("recorded storage mount is inactive; recover it before reusing this id")
+        }
+        ensure_storage_uuid_is_unique(&mounts, &command.id, &command.filesystem_uuid)?;
+        // The target directory must be private before a new filesystem covers it. Once mounted,
+        // however, its mode belongs to the filesystem and must not block an idempotent request;
+        // the registered systemd unit and host mount identity above are the ownership proof.
+        ensure_root_owned_directory(&target, 0o700)?;
+        if host_mount_at(&target)?.is_some() {
+            bail!("storage mount target is already mounted outside the HomeKhelper registry")
+        }
+        if fs::read_dir(&target)?.next().is_some() {
+            bail!("storage mount target contains files and will not be covered")
+        }
+        let existing = systemd_mount_properties(&target)?;
+        if existing.get("ActiveState").map(String::as_str) == Some("active") {
+            bail!("storage mount target is already used by another mount")
+        }
+        let uuid_source = format!("UUID={}", command.filesystem_uuid);
+        let description = storage_mount_description(&command.id);
+        let fs_type = command.filesystem.systemd_type();
+        let target_text = target
+            .to_str()
+            .context("storage mount target is not UTF-8")?;
+        run_systemd_mount_command(&[
+            "--no-block",
+            "--collect",
+            "--quiet",
+            "--no-ask-password",
+            "--fsck=no",
+            "--type",
+            fs_type,
+            "--options",
+            "rw,nosuid,nodev,noexec",
+            "--description",
+            &description,
+            &uuid_source,
+            target_text,
+        ])?;
+        let record_result = (|| -> Result<StorageMountRecord> {
+            // The transient unit is asynchronous. Wait for its systemd state in a bounded interval,
+            // then compare the host mount table before publishing ownership to the daemon.
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let mut active_properties = None;
+            while std::time::Instant::now() < deadline {
+                let properties = systemd_mount_properties(&target)?;
+                match properties.get("ActiveState").map(String::as_str) {
+                    Some("active") => {
+                        active_properties = Some(properties);
+                        break;
+                    }
+                    Some("failed") => bail!("systemd rejected the requested filesystem mount"),
+                    _ => std::thread::sleep(Duration::from_millis(250)),
+                }
+            }
+            let properties = active_properties.ok_or_else(|| {
+                anyhow::anyhow!("systemd mount did not become active before timeout")
+            })?;
+            let host_mount = host_mount_at(&target)?.ok_or_else(|| {
+                anyhow::anyhow!("systemd mount is active but absent from the host mount table")
+            })?;
+            if host_mount.filesystem_type != fs_type {
+                bail!("host mounted an unexpected filesystem type")
+            }
+            let device_source = properties
+                .get("What")
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("systemd mount has no source path"))?;
+            if !valid_systemd_device_source(&device_source)
+                || host_mount.source != device_source.to_string_lossy()
+            {
+                bail!("host mount source does not match the systemd mount source")
+            }
+            let record = StorageMountRecord {
+                id: command.id.clone(),
+                filesystem_uuid: command.filesystem_uuid.clone(),
+                filesystem: command.filesystem.clone(),
+                mount_path: target.clone(),
+                device_source,
+                description,
+                device_major_minor: host_mount.device_major_minor,
+            };
+            // Verify all transient unit properties and PID 1 mount identity before writing the
+            // root-owned ownership record. This prevents later unmounts from trusting daemon state.
+            if !verify_homekhelper_storage_mount(&record)? {
+                bail!("new storage mount did not pass ownership verification")
+            }
+            Ok(record)
+        })();
+        let record = match record_result {
+            Ok(record) => record,
+            Err(error) => {
+                let rollback = run_systemd_mount_command(&["--umount", "--quiet", target_text]);
+                return match rollback {
+                    Ok(()) => Err(error)
+                        .context("mount validation failed; the temporary mount was rolled back"),
+                    Err(rollback_error) => Err(error).context(format!(
+                        "mount validation failed and rollback also failed: {rollback_error:#}"
+                    )),
+                };
+            }
+        };
+        mounts.insert(command.id.clone(), record);
+        if let Err(error) = write_storage_mount_registry(&mounts) {
+            mounts.remove(&command.id);
+            let registry_rollback = write_storage_mount_registry(&mounts);
+            let mount_rollback = run_systemd_mount_command(&["--umount", "--quiet", target_text]);
+            return match (registry_rollback, mount_rollback) {
+                (Ok(()), Ok(())) => Err(error).context(
+                    "could not persist mount ownership; the temporary mount was rolled back",
+                ),
+                (registry, mount) => Err(error).context(format!(
+                    "could not persist mount ownership; rollback results: registry={}, mount={}",
+                    registry
+                        .err()
+                        .map(|error| format!("failed ({error:#})"))
+                        .unwrap_or_else(|| "restored".into()),
+                    mount
+                        .err()
+                        .map(|error| format!("failed ({error:#})"))
+                        .unwrap_or_else(|| "unmounted".into()),
+                )),
+            };
+        }
+        Ok(target)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_storage_uuid_is_unique(
+    mounts: &BTreeMap<String, StorageMountRecord>,
+    requested_id: &str,
+    requested_uuid: &str,
+) -> Result<()> {
+    if mounts.iter().any(|(registered_id, record)| {
+        registered_id != requested_id && record.filesystem_uuid.eq_ignore_ascii_case(requested_uuid)
+    }) {
+        bail!("filesystem UUID is already registered under another HomeKhelper mount id")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn recover_managed_storage_mount(
+    command: &homekhelper_privileged::StorageMountRecoveryCommand,
+) -> Result<(PathBuf, bool)> {
+    command.validate()?;
+    with_storage_mount_registry_lock(|| {
+        let mounts = read_storage_mount_registry()?;
+        let record = mounts
+            .get(&command.id)
+            .ok_or_else(|| anyhow::anyhow!("storage mount has no persistent HomeKhelper record"))?;
+        validate_storage_mount_record(&command.id, record, Path::new(STORAGE_MOUNT_ROOT))?;
+
+        verify_recorded_storage_device(record)?;
+        if verify_homekhelper_storage_mount(record)? {
+            return Ok((record.mount_path.clone(), true));
+        }
+
+        // A stale root-owned record is not permission to cover an arbitrary directory or mount.
+        // Recovery is allowed only when the exact fixed target is presently unoccupied.
+        let occupied_mount = host_mount_at(&record.mount_path)?;
+        ensure_storage_recovery_target_unoccupied(&record.mount_path, occupied_mount.as_ref())?;
+        let properties = systemd_mount_properties(&record.mount_path)?;
+        validate_inactive_storage_mount_unit(record, &properties)?;
+        ensure_root_owned_directory(Path::new(STORAGE_MOUNT_ROOT), 0o700)?;
+        ensure_root_owned_directory(&record.mount_path, 0o700)?;
+        if fs::read_dir(&record.mount_path)?.next().is_some() {
+            bail!("storage recovery target is not empty")
+        }
+
+        // The source path and every mount setting are reconstructed from the validated record
+        // and fixed policy. The only source selector sent to PID 1 is its previously recorded UUID.
+        let target_text = record
+            .mount_path
+            .to_str()
+            .context("recorded storage target is not UTF-8")?;
+        let uuid_source = format!("UUID={}", record.filesystem_uuid);
+        run_systemd_mount_command(&[
+            "--no-block",
+            "--collect",
+            "--quiet",
+            "--no-ask-password",
+            "--fsck=no",
+            "--type",
+            record.filesystem.systemd_type(),
+            "--options",
+            "rw,nosuid,nodev,noexec",
+            "--description",
+            &record.description,
+            &uuid_source,
+            target_text,
+        ])?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match verify_homekhelper_storage_mount(record) {
+                Ok(true) => {
+                    verify_recorded_storage_device(record)?;
+                    return Ok((record.mount_path.clone(), false));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let rollback = rollback_verified_storage_mount(record);
+                    return match rollback {
+                        Ok(()) => Err(error).context("recovered mount failed validation and was rolled back"),
+                        Err(rollback_error) => Err(error).context(format!(
+                            "recovered mount failed validation and could not be safely rolled back: {rollback_error:#}"
+                        )),
+                    };
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let error = anyhow::anyhow!(
+                    "systemd mount did not pass recovery verification before timeout"
+                );
+                let rollback = rollback_verified_storage_mount(record);
+                return match rollback {
+                    Ok(()) => Err(error),
+                    Err(rollback_error) => Err(error).context(format!(
+                        "recovered mount could not be verified or safely rolled back: {rollback_error:#}"
+                    )),
+                };
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn rollback_verified_storage_mount(record: &StorageMountRecord) -> Result<()> {
+    if !verify_homekhelper_storage_mount(record)? {
+        bail!("mount identity cannot be proven for a safe recovery rollback")
+    }
+    run_systemd_mount_command(&[
+        "--umount",
+        "--quiet",
+        record
+            .mount_path
+            .to_str()
+            .context("recorded storage target is not UTF-8")?,
+    ])
+}
+
+#[cfg(target_os = "linux")]
+fn unmount_managed_storage(command: &StorageUnmountCommand) -> Result<bool> {
+    command.validate()?;
+    let target = managed_storage_mount_path(&command.id)?;
+    with_storage_mount_registry_lock(|| {
+        let mut mounts = read_storage_mount_registry()?;
+        let Some(record) = mounts.get(&command.id).cloned() else {
+            let properties = systemd_mount_properties(&target)?;
+            if properties.get("ActiveState").map(String::as_str) == Some("active") {
+                bail!("refusing to unmount a target not registered by HomeKhelper")
+            }
+            return Ok(true);
+        };
+        if !verify_homekhelper_storage_mount(&record)? {
+            if host_mount_at(&target)?.is_some() {
+                bail!("recorded systemd unit is inactive but the target remains mounted")
+            }
+            mounts.remove(&command.id);
+            write_storage_mount_registry(&mounts)?;
+            return Ok(true);
+        }
+        let roots = configured_managed_volume_roots()?;
+        for (root_id, root) in &roots {
+            if registered_managed_root_mount_path(root_id, root)?.as_deref()
+                == Some(target.as_path())
+            {
+                bail!("unregister the managed workload root before unmounting its filesystem")
+            }
+        }
+        let host_mounts = fs::read_to_string("/proc/1/mountinfo")
+            .context("read host mount inventory before unmount")?;
+        if parse_host_mountinfo(&host_mounts)
+            .iter()
+            .any(|mount| mount.mount_path != target && mount.mount_path.starts_with(&target))
+        {
+            bail!("refusing to unmount a filesystem with mounted child filesystems")
+        }
+        let target_text = target
+            .to_str()
+            .context("storage mount target is not UTF-8")?;
+        run_systemd_mount_command(&["--umount", "--quiet", target_text])?;
+        let properties = systemd_mount_properties(&target)?;
+        if properties.get("ActiveState").map(String::as_str) == Some("active")
+            || host_mount_at(&target)?.is_some()
+        {
+            bail!("systemd did not remove the HomeKhelper storage mount")
+        }
+        mounts.remove(&command.id);
+        write_storage_mount_registry(&mounts)?;
+        Ok(false)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn list_managed_storage_mounts() -> Result<Vec<ManagedStorageMount>> {
+    with_storage_mount_registry_lock(|| {
+        read_storage_mount_registry()?
+            .into_values()
+            .map(|record| {
+                let mounted = verify_homekhelper_storage_mount(&record)?;
+                if !mounted && host_mount_at(&record.mount_path)?.is_some() {
+                    bail!("registered storage mount target is occupied by an unverified filesystem")
+                }
+                Ok(ManagedStorageMount {
+                    id: record.id,
+                    filesystem_uuid: record.filesystem_uuid,
+                    filesystem: record.filesystem,
+                    mount_path: record.mount_path,
+                    mounted,
+                })
+            })
+            .collect()
+    })
+}
+
+fn verify_luks_device_identity(device: &Path, expected: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::metadata(device).context("inspect LUKS target device")?;
+    if !metadata.file_type().is_block_device() {
+        bail!("LUKS target is not a block device")
+    }
+    let actual = format!(
+        "{}:{}",
+        libc::major(metadata.rdev()),
+        libc::minor(metadata.rdev())
+    );
+    if actual != expected {
+        bail!("LUKS target identity changed since storage inventory")
+    }
+    Ok(())
+}
+
+fn ensure_luks_device_has_no_holders(device: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::metadata(device).context("inspect LUKS target device")?;
+    let holders = PathBuf::from(format!(
+        "/sys/dev/block/{}:{}/holders",
+        libc::major(metadata.rdev()),
+        libc::minor(metadata.rdev())
+    ));
+    let mut entries = fs::read_dir(&holders).context("inspect active LUKS device holders")?;
+    if entries.next().transpose()?.is_some() {
+        bail!("refusing to alter a LUKS device currently used by another storage mapping")
+    }
+    Ok(())
+}
+
+fn write_luks_key(child: &mut std::process::Child, key: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let mut input = child
+        .stdin
+        .take()
+        .context("LUKS stdin pipe is unavailable")?;
+    input
+        .write_all(key)
+        .context("write transient LUKS key to stdin")?;
+    input.flush().context("flush transient LUKS key to stdin")?;
+    drop(input);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn test_luks_key(device: &Path, identity: &str, key: &[u8]) -> Result<bool> {
+    verify_luks_device_identity(device, identity)?;
+    let mut child = system_command("/usr/sbin/cryptsetup")
+        .args([
+            "open",
+            "--type",
+            "luks",
+            "--test-passphrase",
+            "--key-file",
+            "-",
+            "--",
+        ])
+        .arg(device)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start LUKS key verification")?;
+    write_luks_key(&mut child, key)?;
+    let status = child.wait().context("wait for LUKS key verification")?;
+    match status.code() {
+        Some(0) => Ok(true),
+        // cryptsetup uses exit status 2 for an invalid passphrase/key file. Other errors
+        // (I/O, malformed header, missing device) must remain hard failures.
+        Some(2) => Ok(false),
+        _ => bail!("LUKS key verification failed for a reason other than an invalid key"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn test_luks_key_slot(device: &Path, identity: &str, key: &[u8], slot: u8) -> Result<bool> {
+    verify_luks_device_identity(device, identity)?;
+    let slot = slot.to_string();
+    let mut child = system_command("/usr/sbin/cryptsetup")
+        .args([
+            "open",
+            "--type",
+            "luks",
+            "--test-passphrase",
+            "--key-file",
+            "-",
+            "--key-slot",
+            &slot,
+            "--",
+        ])
+        .arg(device)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start LUKS keyslot verification")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("LUKS keyslot verification stderr was not captured")?;
+    let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
+    write_luks_key(&mut child, key)?;
+    let status = child.wait().context("wait for LUKS keyslot verification")?;
+    let stderr = join_capture(stderr_capture, "LUKS keyslot verification stderr")?;
+    if stderr.exceeded {
+        bail!("LUKS keyslot verification error output exceeded its limit")
+    }
+    classify_luks_keyslot_test(status.code(), &stderr.bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn classify_luks_keyslot_test(status: Option<i32>, stderr: &[u8]) -> Result<bool> {
+    match status {
+        Some(0) => Ok(true),
+        Some(2) => Ok(false),
+        // cryptsetup returns 1 (rather than 2) when the requested slot is no longer active.
+        // This is the expected postcondition after removing that slot; classify only its exact
+        // fixed C-locale diagnostic as absence and keep every other status fail-closed.
+        Some(1) if stderr == b"No usable keyslot is available.\n" => Ok(false),
+        _ => bail!("LUKS keyslot verification failed for a reason other than an invalid key"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn luks2_keyslot_ids(device: &Path, identity: &str) -> Result<Vec<u8>> {
+    verify_luks_device_identity(device, identity)?;
+    let mut child = system_command("/usr/sbin/cryptsetup")
+        .args(["luksDump", "--dump-json-metadata", "--"])
+        .arg(device)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start bounded LUKS2 metadata query")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("LUKS metadata stdout was not captured")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("LUKS metadata stderr was not captured")?;
+    let stdout_capture = std::thread::spawn(move || drain_bounded(stdout, 64 * 1024));
+    let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
+    let status = child.wait().context("wait for LUKS2 metadata query")?;
+    let stdout = join_capture(stdout_capture, "LUKS metadata stdout")?;
+    let _stderr = join_capture(stderr_capture, "LUKS metadata stderr")?;
+    if stdout.exceeded {
+        bail!("LUKS2 metadata exceeds its inspection limit")
+    }
+    if !status.success() {
+        bail!("could not read LUKS2 keyslot metadata")
+    }
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&stdout.bytes).context("parse LUKS2 keyslot metadata")?;
+    let keyslots = metadata
+        .get("keyslots")
+        .and_then(serde_json::Value::as_object)
+        .context("LUKS2 metadata has no keyslot map")?;
+    if keyslots.len() > 32 {
+        bail!("LUKS2 metadata exceeds the supported keyslot count")
+    }
+    let mut slots = Vec::with_capacity(keyslots.len());
+    for id in keyslots.keys() {
+        let slot = id
+            .parse::<u8>()
+            .context("LUKS2 metadata contains an invalid keyslot id")?;
+        if slot >= 32 {
+            bail!("LUKS2 metadata contains an out-of-range keyslot id")
+        }
+        slots.push(slot);
+    }
+    slots.sort_unstable();
+    Ok(slots)
+}
+
+#[cfg(target_os = "linux")]
+fn add_luks_key(device: &Path, identity: &str, old_key: &[u8], new_key: &[u8]) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    verify_luks_device_identity(device, identity)?;
+    ensure_storage_device_is_unmounted(device)?;
+    ensure_luks_device_has_no_holders(device)?;
+    // Cryptsetup accepts separate key-file inputs for the old and replacement keys. Each
+    // is exposed only through an inherited anonymous pipe descriptor, never a named file,
+    // environment value, stdin concatenation, or command-line secret.
+    let old_key_fd = linux_secret_pipe(old_key)?;
+    let new_key_fd = linux_secret_pipe(new_key)?;
+    let old_key_path = format!("/proc/self/fd/{}", old_key_fd.as_raw_fd());
+    let new_key_path = format!("/proc/self/fd/{}", new_key_fd.as_raw_fd());
+    let status = system_command("/usr/sbin/cryptsetup")
+        .args([
+            "luksAddKey",
+            "--batch-mode",
+            "--key-file",
+            &old_key_path,
+            "--new-keyfile",
+            &new_key_path,
+            "--",
+        ])
+        .arg(device)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("add replacement LUKS keyslot")?;
+    if !status.success() {
+        bail!("LUKS refused the replacement key; existing keys were not intentionally removed")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn remove_luks_key(device: &Path, identity: &str, key: &[u8]) -> Result<()> {
+    verify_luks_device_identity(device, identity)?;
+    ensure_storage_device_is_unmounted(device)?;
+    ensure_luks_device_has_no_holders(device)?;
+    let mut child = system_command("/usr/sbin/cryptsetup")
+        .args(["luksRemoveKey", "--key-file", "-", "--"])
+        .arg(device)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start previous LUKS key removal")?;
+    write_luks_key(&mut child, key)?;
+    if !child
+        .wait()
+        .context("wait for previous LUKS key removal")?
+        .success()
+    {
+        bail!("cryptsetup refused to remove the previous key")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn remove_luks_key_slot(device: &Path, identity: &str, key: &[u8], slot: u8) -> Result<()> {
+    verify_luks_device_identity(device, identity)?;
+    ensure_storage_device_is_unmounted(device)?;
+    ensure_luks_device_has_no_holders(device)?;
+    if slot >= 32 {
+        bail!("LUKS keyslot id is out of range")
+    }
+    let slot = slot.to_string();
+    let mut child = system_command("/usr/sbin/cryptsetup")
+        .args(["luksKillSlot", "--batch-mode", "--key-file", "-", "--"])
+        .arg(device)
+        .arg(&slot)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start LUKS recovery keyslot removal")?;
+    write_luks_key(&mut child, key)?;
+    if !child
+        .wait()
+        .context("wait for LUKS recovery keyslot removal")?
+        .success()
+    {
+        bail!("cryptsetup refused to remove the selected recovery keyslot")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn test_luks_key_in_slots(
+    device: &Path,
+    identity: &str,
+    key: &[u8],
+    slots: &BTreeSet<u8>,
+) -> Result<bool> {
+    for slot in slots {
+        if test_luks_key_slot(device, identity, key, *slot)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn remove_luks_recovery_key_slots(
+    device: &Path,
+    identity: &str,
+    current_key: &[u8],
+    recovery_key: &[u8],
+) -> Result<()> {
+    if current_key == recovery_key {
+        bail!("recovery LUKS key must differ from the current key")
+    }
+    let slots = luks2_keyslot_ids(device, identity)?;
+    let mut current_slots = BTreeSet::new();
+    let mut recovery_slots = Vec::new();
+    for slot in slots {
+        let current_matches = test_luks_key_slot(device, identity, current_key, slot)?;
+        let recovery_matches = test_luks_key_slot(device, identity, recovery_key, slot)?;
+        if current_matches && recovery_matches {
+            bail!("current and recovery credentials resolve to the same LUKS keyslot")
+        }
+        if current_matches {
+            current_slots.insert(slot);
+        }
+        if recovery_matches {
+            recovery_slots.push(slot);
+        }
+    }
+    if current_slots.is_empty() {
+        bail!("current LUKS key is invalid")
+    }
+    if recovery_slots.is_empty() {
+        return Ok(());
+    }
+
+    for slot in recovery_slots {
+        if !test_luks_key_slot(device, identity, recovery_key, slot)? {
+            continue;
+        }
+        if !test_luks_key_in_slots(device, identity, current_key, &current_slots)? {
+            bail!("current LUKS key stopped verifying before recovery removal")
+        }
+        // Authenticate slot deletion with the distinct current key, not the recovery key
+        // occupying the slot being removed. cryptsetup may refuse to kill a slot using only
+        // that slot's own credential.
+        let removal = remove_luks_key_slot(device, identity, current_key, slot);
+        let recovery_still_works = test_luks_key_slot(device, identity, recovery_key, slot)?;
+        let current_still_works =
+            test_luks_key_in_slots(device, identity, current_key, &current_slots)?;
+        if !current_still_works {
+            if test_luks_key(device, identity, recovery_key)? {
+                add_luks_key(device, identity, recovery_key, current_key).context(
+                    "restore the current LUKS credential after unexpected keyslot removal",
+                )?;
+                if test_luks_key(device, identity, current_key)? {
+                    bail!("current LUKS key was restored; recovery-key removal stopped")
+                }
+            }
+            bail!("current LUKS key no longer verifies after recovery keyslot removal")
+        }
+        if recovery_still_works {
+            if let Err(error) = removal {
+                return Err(error).context("remove recovery keyslot while preserving current key");
+            }
+            bail!("recovery LUKS key remains valid in the selected keyslot")
+        }
+    }
+
+    if test_luks_key(device, identity, recovery_key)? {
+        bail!("recovery LUKS key remains valid after removal")
+    }
+    if !test_luks_key(device, identity, current_key)? {
+        bail!("current LUKS key could not be verified after recovery-key removal")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn recovery_keyslot_matches(
+    device: &Path,
+    identity: &str,
+    current_key: &[u8],
+    old_recovery_key: &[u8],
+    new_recovery_key: &[u8],
+) -> Result<(BTreeSet<u8>, BTreeSet<u8>, BTreeSet<u8>)> {
+    let mut current_slots = BTreeSet::new();
+    let mut old_slots = BTreeSet::new();
+    let mut new_slots = BTreeSet::new();
+    for slot in luks2_keyslot_ids(device, identity)? {
+        let current = test_luks_key_slot(device, identity, current_key, slot)?;
+        let old = test_luks_key_slot(device, identity, old_recovery_key, slot)?;
+        let new = test_luks_key_slot(device, identity, new_recovery_key, slot)?;
+        if current {
+            current_slots.insert(slot);
+        }
+        if old {
+            old_slots.insert(slot);
+        }
+        if new {
+            new_slots.insert(slot);
+        }
+    }
+    ensure_recovery_keyslot_sets_safe(&current_slots, &old_slots, &new_slots)?;
+    Ok((current_slots, old_slots, new_slots))
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_recovery_keyslot_sets_safe(
+    current_slots: &BTreeSet<u8>,
+    old_slots: &BTreeSet<u8>,
+    new_slots: &BTreeSet<u8>,
+) -> Result<()> {
+    for old_slot in old_slots {
+        if current_slots.contains(old_slot) || new_slots.contains(old_slot) {
+            bail!("LUKS credentials share a keyslot; refusing recovery-key replacement")
+        }
+    }
+    if current_slots.iter().any(|slot| new_slots.contains(slot)) {
+        bail!("LUKS credentials share a keyslot; refusing recovery-key replacement")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn rotate_luks_recovery_key_slots(
+    device: &Path,
+    identity: &str,
+    current_key: &[u8],
+    old_recovery_key: &[u8],
+    new_recovery_key: &[u8],
+) -> Result<()> {
+    if current_key == old_recovery_key
+        || current_key == new_recovery_key
+        || old_recovery_key == new_recovery_key
+    {
+        bail!("current and old/new recovery LUKS keys must all differ")
+    }
+
+    let (current_slots, old_slots, new_slots) = recovery_keyslot_matches(
+        device,
+        identity,
+        current_key,
+        old_recovery_key,
+        new_recovery_key,
+    )?;
+    if current_slots.is_empty() {
+        bail!("current LUKS key is invalid")
+    }
+
+    // If the old recovery credential is gone and both the current and replacement credentials
+    // verify, the desired state was reached before a caller lost its response. Do not create an
+    // additional keyslot on this retry.
+    if old_slots.is_empty() {
+        if new_slots.is_empty() {
+            bail!("new recovery LUKS key is invalid and old recovery key is absent")
+        }
+        return Ok(());
+    }
+
+    if new_slots.is_empty() {
+        let addition = add_luks_key(device, identity, current_key, new_recovery_key);
+        let new_works = test_luks_key(device, identity, new_recovery_key)?;
+        if !new_works {
+            return match addition {
+                Err(error) => Err(error)
+                    .context("add replacement recovery key; the old recovery key remains usable"),
+                Ok(()) => bail!(
+                    "replacement recovery LUKS key verification failed; the old recovery key remains usable"
+                ),
+            };
+        }
+        // A reported add failure can mean the keyslot was committed before the response was
+        // lost. Continue only after independently proving the desired credential works.
+    }
+
+    let (current_slots, old_slots, new_slots) = recovery_keyslot_matches(
+        device,
+        identity,
+        current_key,
+        old_recovery_key,
+        new_recovery_key,
+    )?;
+    if current_slots.is_empty() || new_slots.is_empty() {
+        bail!("current or replacement recovery LUKS key failed verification before removal")
+    }
+
+    for slot in old_slots {
+        let (current_slots, old_slots, new_slots) = recovery_keyslot_matches(
+            device,
+            identity,
+            current_key,
+            old_recovery_key,
+            new_recovery_key,
+        )?;
+        if current_slots.is_empty() || new_slots.is_empty() {
+            bail!("current or replacement recovery LUKS key stopped verifying")
+        }
+        if !old_slots.contains(&slot) {
+            continue;
+        }
+        if current_slots.contains(&slot) || new_slots.contains(&slot) {
+            bail!("old recovery keyslot also accepts a retained key; refusing removal")
+        }
+
+        let removal = remove_luks_key_slot(device, identity, current_key, slot);
+        let (current_slots_after, old_slots_after, new_slots_after) = recovery_keyslot_matches(
+            device,
+            identity,
+            current_key,
+            old_recovery_key,
+            new_recovery_key,
+        )?;
+        if current_slots_after.is_empty() || new_slots_after.is_empty() {
+            bail!("current or replacement recovery key failed after old-key removal")
+        }
+        if old_slots_after.contains(&slot) {
+            return removal.context("remove old recovery keyslot while retaining both valid keys");
+        }
+    }
+
+    if test_luks_key(device, identity, old_recovery_key)? {
+        bail!("old recovery LUKS key remains valid after replacement")
+    }
+    if !test_luks_key(device, identity, current_key)?
+        || !test_luks_key(device, identity, new_recovery_key)?
+    {
+        bail!("current or replacement recovery LUKS key failed final verification")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_secret_pipe(secret: &[u8]) -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut descriptors = [-1; 2];
+    // SAFETY: `descriptors` points to two writable integers, and `pipe2` initializes both on
+    // success. Ownership is taken immediately below; on failure the array owns no descriptors.
+    if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("create transient LUKS key pipe");
+    }
+    // SAFETY: `pipe2` returned two live, unique descriptors that are transferred into OwnedFd.
+    let read_end = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+    // SAFETY: `pipe2` returned the second live, unique descriptor, transferred into OwnedFd.
+    let write_end = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+    // SAFETY: F_GETFD only reads the descriptor flags for a live descriptor owned above.
+    let flags = unsafe { libc::fcntl(read_end.as_raw_fd(), libc::F_GETFD) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error()).context("inspect transient LUKS key pipe");
+    }
+    // The read descriptor must survive exec so cryptsetup can open its /proc/self/fd path.
+    // SAFETY: F_SETFD updates flags for the owned descriptor and does not change its ownership.
+    if unsafe {
+        libc::fcntl(
+            read_end.as_raw_fd(),
+            libc::F_SETFD,
+            flags & !libc::FD_CLOEXEC,
+        )
+    } == -1
+    {
+        return Err(std::io::Error::last_os_error()).context("prepare transient LUKS key pipe");
+    }
+    let mut writer = fs::File::from(write_end);
+    writer
+        .write_all(secret)
+        .context("write transient LUKS key to anonymous pipe")?;
+    writer
+        .flush()
+        .context("flush transient LUKS key anonymous pipe")?;
+    drop(writer); // EOF makes the key-file reader terminate after the supplied key.
+    Ok(read_end)
+}
+
+fn luks_mapper_status(device: &Path, identity: &str, mapper: &str) -> Result<bool> {
+    let mapper_path = Path::new("/dev/mapper").join(mapper);
+    if !mapper_path.exists() {
+        return Ok(false);
+    }
+    let output = system_command("/usr/sbin/cryptsetup")
+        .args(["status", "--", mapper])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .context("inspect HomeKhelper LUKS mapper")?;
+    if !output.status.success() || output.stdout.len() > 64 * 1024 {
+        bail!("could not inspect HomeKhelper LUKS mapper")
+    }
+    let text = std::str::from_utf8(&output.stdout).context("LUKS status is not UTF-8")?;
+    let reported_device = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("device:").map(str::trim))
+        .ok_or_else(|| anyhow::anyhow!("LUKS status did not identify its backing device"))?;
+    if Path::new(reported_device) != device {
+        bail!("HomeKhelper LUKS mapper belongs to a different device")
+    }
+    verify_luks_device_identity(device, identity)?;
+    Ok(true)
 }
 
 fn storage_mounts_present(value: &serde_json::Value) -> bool {
@@ -1444,7 +4678,8 @@ fn storage_mounts_present(value: &serde_json::Value) -> bool {
                     .any(|path| path.as_str().is_some_and(|path| !path.is_empty())),
                 serde_json::Value::Null => false,
                 _ => true,
-            }) || map.values().any(storage_mounts_present)
+            }) || map.get("fstype").and_then(serde_json::Value::as_str) == Some("swap")
+                || map.values().any(storage_mounts_present)
         }
         serde_json::Value::Array(values) => values.iter().any(storage_mounts_present),
         _ => false,
@@ -1454,15 +4689,263 @@ fn storage_mounts_present(value: &serde_json::Value) -> bool {
 /// Network creation is an `ensure` operation at the plugin API. Check through the fixed runtime
 /// command first so a retry or another workload in the same stack never fails merely because the
 /// named network already exists.
+fn openvscode_container_id(id: uuid::Uuid) -> String {
+    format!("hk-openvscode-{id}")
+}
+
+fn openvscode_network_id(id: uuid::Uuid) -> String {
+    format!("hk-openvscode-net-{id}")
+}
+
+fn openvscode_network_create_argv(network: &str) -> Vec<OsString> {
+    [
+        "network".into(),
+        "create".into(),
+        "--driver".into(),
+        "bridge".into(),
+        "--internal".into(),
+        network.into(),
+    ]
+    .into()
+}
+
+fn checked_openvscode_workspace(
+    root: &Path,
+    id: uuid::Uuid,
+    daemon_uid: u32,
+    daemon_gid: u32,
+) -> Result<PathBuf> {
+    let root_metadata =
+        fs::symlink_metadata(root).context("inspect dedicated OpenVSCode workspace root")?;
+    if root_metadata.file_type().is_symlink()
+        || !root_metadata.is_dir()
+        || root_metadata.uid() != daemon_uid
+        || root_metadata.gid() != daemon_gid
+        || root_metadata.permissions().mode() & 0o777 != 0o700
+    {
+        bail!("dedicated OpenVSCode workspace root is not a real directory")
+    }
+    let root = fs::canonicalize(root).context("resolve OpenVSCode workspace root")?;
+    let session = root.join(id.to_string());
+    let session_metadata =
+        fs::symlink_metadata(&session).context("inspect staged OpenVSCode session directory")?;
+    if session_metadata.file_type().is_symlink()
+        || !session_metadata.is_dir()
+        || session_metadata.uid() != daemon_uid
+        || session_metadata.gid() != daemon_gid
+        || session_metadata.permissions().mode() & 0o777 != 0o700
+    {
+        bail!("staged OpenVSCode session directory is not private to the daemon identity")
+    }
+    let workspace = session.join("workspace");
+    let metadata =
+        fs::symlink_metadata(&workspace).context("inspect staged OpenVSCode workspace")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != daemon_uid
+        || metadata.gid() != daemon_gid
+        || metadata.permissions().mode() & 0o777 != 0o700
+    {
+        bail!("staged OpenVSCode workspace is not a real directory")
+    }
+    let canonical = fs::canonicalize(&workspace).context("resolve staged OpenVSCode workspace")?;
+    if canonical != workspace || !canonical.starts_with(&root) {
+        bail!("staged OpenVSCode workspace escaped its managed root")
+    }
+    let entries = fs::read_dir(&canonical)
+        .context("list staged OpenVSCode workspace")?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    if entries.len() != 1 {
+        bail!("staged OpenVSCode workspace must contain exactly one file")
+    }
+    let item_type = entries[0]
+        .file_type()
+        .context("inspect staged OpenVSCode file")?;
+    if !item_type.is_file() {
+        bail!("staged OpenVSCode workspace may contain only one regular file")
+    }
+    let file_metadata = entries[0]
+        .metadata()
+        .context("inspect staged OpenVSCode file metadata")?;
+    if file_metadata.uid() != daemon_uid
+        || file_metadata.gid() != daemon_gid
+        || file_metadata.permissions().mode() & 0o777 != 0o600
+    {
+        bail!("staged OpenVSCode file ownership or mode is invalid")
+    }
+    Ok(canonical)
+}
+
+fn openvscode_create_argv(
+    container: &str,
+    network: &str,
+    image: &str,
+    workspace: &Path,
+    uid: u32,
+    gid: u32,
+) -> Vec<OsString> {
+    [
+        "create".into(),
+        "--pull".into(),
+        "never".into(),
+        "--name".into(),
+        container.into(),
+        "--user".into(),
+        format!("{uid}:{gid}").into(),
+        "--env".into(),
+        "HOME=/tmp/home".into(),
+        "--read-only".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--security-opt".into(),
+        "no-new-privileges:true".into(),
+        "--memory".into(),
+        "2g".into(),
+        "--pids-limit".into(),
+        "256".into(),
+        "--network".into(),
+        network.into(),
+        "--tmpfs".into(),
+        "/tmp:rw,nosuid,nodev,size=128m".into(),
+        "--mount".into(),
+        // Read/write is the container runtime default; the --mount parser rejects `rw` as a
+        // bare option (unlike --volume), so omit it explicitly for Docker/Podman compatibility.
+        format!("type=bind,src={},dst=/workspace", workspace.display()).into(),
+        "--workdir".into(),
+        "/workspace".into(),
+        image.into(),
+    ]
+    .into()
+}
+
+fn run_openvscode_argv(binary: &str, argv: Vec<OsString>) -> Result<()> {
+    run_openvscode_output(binary, argv).map(|_| ())
+}
+
+/// Add timing-only diagnostics for the fixed editor lifecycle. Stage names are static and the
+/// log deliberately excludes runtime arguments, paths, identities, and subprocess output.
+fn run_openvscode_stage(binary: &str, argv: Vec<OsString>, stage: &'static str) -> Result<String> {
+    let started = std::time::Instant::now();
+    let result = run_openvscode_output(binary, argv);
+    eprintln!(
+        "OpenVSCode runtime stage {stage} outcome={} elapsed_ms={}",
+        if result.is_ok() { "success" } else { "error" },
+        started.elapsed().as_millis()
+    );
+    result
+}
+
+fn run_openvscode_output(binary: &str, argv: Vec<OsString>) -> Result<String> {
+    let mut child = system_command(binary)
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("run OpenVSCode runtime command via {binary}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("OpenVSCode runtime stdout was not captured")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("OpenVSCode runtime stderr was not captured")?;
+    let stdout_capture = std::thread::spawn(move || drain_bounded(stdout, 4 * 1024));
+    let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 4 * 1024));
+    let status_result = wait_for_child_with_timeout(
+        &mut child,
+        OPENVSCODE_HELPER_ACTION_TIMEOUT,
+        "OpenVSCode runtime command",
+    );
+    let stdout_result = join_capture(stdout_capture, "OpenVSCode runtime command stdout");
+    let stderr_result = join_capture(stderr_capture, "OpenVSCode runtime command");
+    let status = status_result?;
+    let stdout = stdout_result?;
+    let stderr = stderr_result?;
+    if stdout.exceeded {
+        bail!("OpenVSCode runtime response exceeds its output limit")
+    }
+    if !status.success() {
+        let raw_details = String::from_utf8_lossy(&stderr.bytes);
+        let details = redact_openvscode_diagnostic(&raw_details);
+        let truncation = if stderr.exceeded { " (truncated)" } else { "" };
+        bail!("OpenVSCode runtime command failed with {status}{truncation}: {details}")
+    }
+    String::from_utf8(stdout.bytes).context("OpenVSCode runtime response is not UTF-8")
+}
+
+#[derive(Deserialize)]
+struct OpenVsCodeRuntimeNetwork {
+    #[serde(rename = "IPAddress")]
+    ip_address: String,
+}
+
+fn openvscode_container_endpoint(binary: &str, id: uuid::Uuid) -> Result<OpenVsCodeEndpoint> {
+    let container_id = openvscode_container_id(id);
+    let network = openvscode_network_id(id);
+    let inspected_name = run_openvscode_stage(
+        binary,
+        ["inspect", "--format", "{{.Name}}", &container_id]
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
+        "container_inspect_name",
+    )?;
+    if !openvscode_inspected_name_matches(&inspected_name, &container_id) {
+        bail!("OpenVSCode runtime inspected an unexpected container")
+    }
+    let network_output = run_openvscode_stage(
+        binary,
+        [
+            "inspect",
+            "--format",
+            "{{json .NetworkSettings.Networks}}",
+            &container_id,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect(),
+        "container_inspect_network",
+    )?;
+    let networks: BTreeMap<String, OpenVsCodeRuntimeNetwork> =
+        serde_json::from_str(network_output.trim())
+            .context("parse OpenVSCode container network inspection")?;
+    let network_state = networks
+        .get(&network)
+        .context("OpenVSCode container is not attached to its exact private network")?;
+    let address: std::net::Ipv4Addr = network_state
+        .ip_address
+        .parse()
+        .context("OpenVSCode runtime returned an invalid private network address")?;
+    let endpoint = OpenVsCodeEndpoint {
+        container_id,
+        address: std::net::SocketAddr::from((address, 3000)),
+    };
+    validate_openvscode_endpoint(&endpoint, id)?;
+    Ok(endpoint)
+}
+
+fn openvscode_inspected_name_matches(inspected_name: &str, expected_name: &str) -> bool {
+    let inspected_name = inspected_name.trim();
+    let inspected_name = inspected_name.strip_prefix('/').unwrap_or(inspected_name);
+    inspected_name == expected_name
+}
+
 fn container_network_exists(binary: &str, network: &str) -> Result<bool> {
-    let status = system_command(binary)
+    let mut child = system_command(binary)
         .args(["network", "inspect", network])
         // Runtime network inspection may include arbitrary container metadata. This check only
         // needs the exit status, so never stream it to the helper journal or buffer it in memory.
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .with_context(|| format!("inspect container network {network}"))?;
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        Duration::from_secs(30),
+        "inspect container network",
+    )?;
     Ok(status.success())
 }
 
@@ -1482,10 +4965,14 @@ fn container_runtime_has_id(binary: &str, id: &str) -> Result<bool> {
         .take()
         .context("container list stdout was not captured")?;
     let captured = std::thread::spawn(move || drain_bounded(stdout, 32 * 1024));
-    let status = child
-        .wait()
-        .context("wait for container list before managed volume purge")?;
-    let captured = join_capture(captured, "container list before managed volume purge")?;
+    let status_result = wait_for_child_with_timeout(
+        &mut child,
+        Duration::from_secs(30),
+        "container list before managed volume purge",
+    );
+    let captured_result = join_capture(captured, "container list before managed volume purge");
+    let status = status_result?;
+    let captured = captured_result?;
     if captured.exceeded {
         bail!("container list before managed volume purge exceeds its limit")
     }
@@ -1519,10 +5006,14 @@ fn container_network_is_attached(binary: &str, container: &str, network: &str) -
         .take()
         .context("container network inspection stdout was not captured")?;
     let stdout_capture = std::thread::spawn(move || drain_bounded(stdout, 32 * 1024));
-    let status = child
-        .wait()
-        .with_context(|| format!("wait for container network inspection for {container}"))?;
-    let stdout = join_capture(stdout_capture, "container network inspection")?;
+    let status_result = wait_for_child_with_timeout(
+        &mut child,
+        Duration::from_secs(30),
+        &format!("container network inspection for {container}"),
+    );
+    let stdout_result = join_capture(stdout_capture, "container network inspection");
+    let status = status_result?;
+    let stdout = stdout_result?;
     if stdout.exceeded {
         bail!("container network inspection output exceeds its limit")
     }
@@ -1608,13 +5099,7 @@ fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<Mana
                 ContainerVolumeBtrfsCompression::Lzo => "lzo",
                 ContainerVolumeBtrfsCompression::Zlib => "zlib",
             };
-            run_btrfs([
-                "property",
-                "set",
-                path.to_str().context("managed volume path")?,
-                "compression",
-                algorithm,
-            ])?;
+            set_btrfs_compression(path.to_str().context("managed volume path")?, algorithm)?;
         }
         Ok(path)
     })();
@@ -1665,12 +5150,80 @@ fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> 
         ContainerVolumeBtrfsCompression::Lzo => "lzo",
         ContainerVolumeBtrfsCompression::Zlib => "zlib",
     };
-    run_btrfs([
-        "property",
-        "set",
-        path.to_str().context("managed volume path")?,
-        "compression",
-        algorithm,
+    set_btrfs_compression(path.to_str().context("managed volume path")?, algorithm)
+}
+
+/// Recompress existing extents of one stopped managed Btrfs volume. Setting a subvolume's
+/// compression property alone only affects newly written data; recursive defragmentation is an
+/// explicit, separately confirmed operation because Btrfs may break reflink/shared-extent links.
+fn recompress_managed_volume(container: &str, volume: &ContainerVolume) -> Result<()> {
+    let root = managed_volume_root(volume.storage_root.as_deref())?;
+    if !filesystem_is_btrfs(&root)? {
+        bail!("managed volume recompression requires a Btrfs storage root")
+    }
+    let container_root = root.join(container);
+    let container_metadata = fs::symlink_metadata(&container_root)
+        .context("inspect retained managed container volume root")?;
+    if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
+        bail!("managed container volume root is not a real directory")
+    }
+    let container_root = fs::canonicalize(container_root)?;
+    if container_root.parent() != Some(root.as_path()) {
+        bail!("managed container volume root escaped its boundary")
+    }
+    let path = container_root.join(&volume.name);
+    let metadata = fs::symlink_metadata(&path).context("inspect retained managed volume")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed container volume is not a real directory")
+    }
+    let path = fs::canonicalize(path)?;
+    if path.parent() != Some(container_root.as_path()) {
+        bail!("managed container volume escaped its boundary")
+    }
+    validate_existing_managed_subvolume(&path, &container_root)?;
+
+    let compression = volume
+        .btrfs_compression
+        .as_ref()
+        .expect("validated compression request");
+    let algorithm = match compression {
+        ContainerVolumeBtrfsCompression::Zstd => "zstd",
+        ContainerVolumeBtrfsCompression::Lzo => "lzo",
+        ContainerVolumeBtrfsCompression::Zlib => "zlib",
+    };
+    set_btrfs_compression(path.to_str().context("managed volume path")?, algorithm)?;
+
+    let arguments = managed_volume_recompression_arguments(&path, algorithm)?;
+    let mut child = system_command("/usr/bin/btrfs")
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start Btrfs managed-volume recompression")?;
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        Duration::from_secs(homekhelper_privileged::MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS),
+        "managed volume recompression",
+    )?;
+    if !status.success() {
+        bail!(
+            "Btrfs recompression did not complete; retrying is safe and the new-write policy remains active"
+        )
+    }
+    Ok(())
+}
+
+fn managed_volume_recompression_arguments(path: &Path, algorithm: &str) -> Result<Vec<OsString>> {
+    if !matches!(algorithm, "zstd" | "lzo" | "zlib") || !path.is_absolute() {
+        bail!("managed volume recompression arguments are invalid")
+    }
+    Ok(vec![
+        "filesystem".into(),
+        "defragment".into(),
+        "-r".into(),
+        format!("-c{algorithm}").into(),
+        path.as_os_str().to_owned(),
     ])
 }
 
@@ -1686,6 +5239,16 @@ fn managed_volume_root(requested_root: Option<&str>) -> Result<PathBuf> {
     let root = roots
         .remove(root_id)
         .ok_or_else(|| anyhow::anyhow!("managed container storage root is not registered"))?;
+    if root_id == "default" {
+        validate_privileged_state_parent(&root, true)?;
+    }
+    if let Some(mount_path) = registered_managed_root_mount_path(root_id, &root)? {
+        // A removable or otherwise external Btrfs root may disappear after registration. Check
+        // the exact live mount before inspecting or creating anything below its former path;
+        // otherwise an ordinary directory left underneath the mount could receive app data.
+        validate_live_btrfs_mountpoint(&mount_path)?;
+        validate_secure_managed_directory(&mount_path.join(".homekhelper"))?;
+    }
     let metadata = fs::symlink_metadata(&root)
         .context("inspect managed container volume root; rerun the HomeKhelper installer")?;
     if metadata.file_type().is_symlink()
@@ -1696,6 +5259,25 @@ fn managed_volume_root(requested_root: Option<&str>) -> Result<PathBuf> {
         bail!("managed container volume root is not securely owned")
     }
     fs::canonicalize(&root).context("canonicalize managed container volume root")
+}
+
+fn registered_managed_root_mount_path(root_id: &str, root: &Path) -> Result<Option<PathBuf>> {
+    if root_id == "default" {
+        return Ok(None);
+    }
+    let containers = root
+        .parent()
+        .context("registered managed volume root has no reserved parent")?;
+    let mount_path = containers
+        .parent()
+        .context("registered managed volume root has no mountpoint")?;
+    if containers.file_name() != Some(std::ffi::OsStr::new(".homekhelper"))
+        || root.file_name() != Some(std::ffi::OsStr::new("containers"))
+        || root != mount_path.join(".homekhelper/containers")
+    {
+        bail!("registered managed volume root is outside its fixed mount directory")
+    }
+    Ok(Some(mount_path.to_path_buf()))
 }
 
 fn configured_managed_volume_roots() -> Result<BTreeMap<String, PathBuf>> {
@@ -1731,7 +5313,11 @@ fn merge_configured_managed_volume_roots(
         bail!("managed container storage root registry exceeds its limit")
     }
     for (id, path) in registry.roots {
-        if !valid_container_component(&id) || !path.is_absolute() || path == Path::new("/") {
+        if id == "default"
+            || !valid_container_component(&id)
+            || !path.is_absolute()
+            || path == Path::new("/")
+        {
             bail!("managed container storage root registry entry is invalid")
         }
         roots.insert(id, path);
@@ -1739,106 +5325,526 @@ fn merge_configured_managed_volume_roots(
     Ok(roots)
 }
 
+fn list_managed_volume_roots() -> Result<Vec<ManagedVolumeRoot>> {
+    let roots = configured_managed_volume_roots()?;
+    roots
+        .into_keys()
+        .map(|id| {
+            let directory = managed_volume_root(Some(&id))?;
+            let mount_path = live_mount_containing(&directory)?
+                .map(|mount| mount.mount_path)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("managed volume root is not on a mounted filesystem")
+                })?;
+            Ok(ManagedVolumeRoot {
+                id,
+                mount_path,
+                directory,
+            })
+        })
+        .collect()
+}
+
+fn register_managed_volume_root(id: &str, mount_path: &Path) -> Result<ManagedVolumeRoot> {
+    homekhelper_privileged::validate_managed_volume_root_id(id)?;
+    homekhelper_privileged::validate_managed_volume_mount_path(mount_path)?;
+    with_container_volume_registry_lock(|| {
+        validate_live_btrfs_mountpoint(mount_path)?;
+        let directory = mount_path.join(".homekhelper/containers");
+        let mut roots = configured_managed_volume_roots()?;
+        if roots.contains_key(id) {
+            bail!("managed workload storage root identifier is already registered")
+        }
+        if roots.values().any(|root| root == &directory) {
+            bail!("managed workload storage mount is already registered")
+        }
+
+        let reserved_parent = mount_path.join(".homekhelper");
+        let created_parent = create_secure_managed_directory(&reserved_parent, true)?;
+        let created_root = match create_secure_managed_directory(&directory, false) {
+            Ok(created) => created,
+            Err(error) => {
+                if created_parent {
+                    let _ = fs::remove_dir(&reserved_parent);
+                }
+                return Err(error);
+            }
+        };
+        roots.insert(id.to_owned(), directory.clone());
+        if let Err(error) = write_container_volume_root_registry(&roots) {
+            if created_root {
+                let _ = fs::remove_dir(&directory);
+            }
+            if created_parent {
+                let _ = fs::remove_dir(&reserved_parent);
+            }
+            return Err(error);
+        }
+        sync_directory(&reserved_parent)?;
+        Ok(ManagedVolumeRoot {
+            id: id.to_owned(),
+            mount_path: mount_path.to_path_buf(),
+            directory,
+        })
+    })
+}
+
+fn unregister_managed_volume_root(id: &str) -> Result<()> {
+    homekhelper_privileged::validate_managed_volume_root_id(id)?;
+    with_container_volume_registry_lock(|| {
+        let mut roots = configured_managed_volume_roots()?;
+        let directory = roots
+            .remove(id)
+            .ok_or_else(|| anyhow::anyhow!("managed workload storage root is not registered"))?;
+        let suffix = Path::new(".homekhelper/containers");
+        let mount_path = directory
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| anyhow::anyhow!("registered managed volume root has no mountpoint"))?;
+        if directory != mount_path.join(suffix) {
+            bail!("registered managed volume root is outside its fixed directory")
+        }
+        validate_live_btrfs_mountpoint(mount_path)?;
+        validate_secure_managed_directory(&mount_path.join(".homekhelper"))?;
+        validate_secure_managed_directory(&directory)?;
+        if fs::read_dir(&directory)?.next().is_some() {
+            bail!("managed workload storage root is not empty; remove its workloads first")
+        }
+
+        // Hide the empty directory before publishing the registry update. If the update fails,
+        // restore the original name. The helper never recursively removes a volume or file.
+        let retired =
+            directory.with_file_name(format!(".containers-remove-{}", uuid::Uuid::new_v4()));
+        fs::rename(&directory, &retired).context("stage empty managed volume root removal")?;
+        let parent = directory.parent().context("managed root has no parent")?;
+        sync_directory(parent)?;
+        if let Err(error) = write_container_volume_root_registry(&roots) {
+            let _ = fs::rename(&retired, &directory);
+            let _ = sync_directory(parent);
+            return Err(error);
+        }
+        if let Err(error) = fs::remove_dir(&retired) {
+            // The root is already unregistered but remains as an empty hidden directory. Do not
+            // recurse or risk deleting data if a concurrent writer raced the empty check.
+            return Err(error).context("remove retired empty managed volume root");
+        }
+        sync_directory(parent)?;
+        Ok(())
+    })
+}
+
+fn create_secure_managed_directory(path: &Path, allow_existing: bool) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            validate_secure_managed_directory(path)?;
+            if allow_existing {
+                return Ok(false);
+            }
+            bail!("reserved managed volume directory already exists without a registry entry")
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect managed volume directory"),
+    }
+    fs::create_dir(path)
+        .with_context(|| format!("create managed volume directory {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    validate_secure_managed_directory(path)?;
+    sync_directory(
+        path.parent()
+            .context("managed volume directory has no parent")?,
+    )?;
+    Ok(true)
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    fs::File::open(path)
+        .with_context(|| format!("open directory {} for sync", path.display()))?
+        .sync_all()
+        .with_context(|| format!("sync directory {}", path.display()))
+}
+
+fn validate_secure_managed_directory(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context("inspect managed volume directory")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != 0 {
+        bail!("managed volume directory is not securely owned")
+    }
+    let permissions = metadata.mode() & 0o077;
+    if permissions != 0 && !(permissions == 0o010 && has_only_homekhelper_traverse_acl(path)?) {
+        bail!("managed volume directory is not securely owned")
+    }
+    Ok(())
+}
+
+/// The backup snapshot lease needs traversal through `.homekhelper` while keeping the directory
+/// unlistable. POSIX ACLs expose their mask in the group mode bits, so permit that one exact
+/// state only when `getfacl` confirms there are no additional named users/groups or permissions.
+fn has_only_homekhelper_traverse_acl(path: &Path) -> Result<bool> {
+    let uid = system_command("/usr/bin/id")
+        .args(["-u", "homekhelper"])
+        .output()
+        .context("resolve HomeKhelper service UID for managed-directory ACL validation")?;
+    if !uid.status.success() {
+        return Ok(false);
+    }
+    let uid = std::str::from_utf8(&uid.stdout)
+        .context("HomeKhelper service UID is not UTF-8")?
+        .trim();
+    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(false);
+    }
+
+    let acl = system_command("/usr/bin/getfacl")
+        .args(["-cpn", "--"])
+        .arg(path)
+        .output()
+        .context("inspect HomeKhelper managed-directory ACL")?;
+    if !acl.status.success() {
+        return Ok(false);
+    }
+    let acl =
+        std::str::from_utf8(&acl.stdout).context("managed-directory ACL output is not UTF-8")?;
+    Ok(managed_directory_acl_is_only_homekhelper_traverse(acl, uid))
+}
+
+fn managed_directory_acl_is_only_homekhelper_traverse(acl: &str, uid: &str) -> bool {
+    let entries: Vec<_> = acl
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let expected = [
+        "user::rwx".to_owned(),
+        format!("user:{uid}:--x"),
+        "group::---".to_owned(),
+        "mask::--x".to_owned(),
+        "other::---".to_owned(),
+    ];
+    entries
+        .iter()
+        .copied()
+        .eq(expected.iter().map(String::as_str))
+}
+
+fn validate_live_btrfs_mountpoint(path: &Path) -> Result<()> {
+    homekhelper_privileged::validate_managed_volume_mount_path(path)?;
+    validate_no_symlink_path_components(path)?;
+    if fs::canonicalize(path)? != path {
+        bail!("managed workload mountpoint must not use a path alias")
+    }
+    let mount = live_mount_at(path)?;
+    validate_btrfs_mount_snapshot(path, mount.as_ref(), filesystem_is_btrfs(path)?)
+}
+
+fn validate_btrfs_mount_snapshot(
+    expected_path: &Path,
+    mount: Option<&LiveMount>,
+    filesystem_btrfs: bool,
+) -> Result<()> {
+    let mount = mount
+        .filter(|mount| mount.mount_path == expected_path)
+        .ok_or_else(|| anyhow::anyhow!("selected path is not an exact live mountpoint"))?;
+    if mount.filesystem_type != "btrfs" || mount.read_only || !filesystem_btrfs {
+        bail!("managed workload roots require an exact writable Btrfs mount")
+    }
+    Ok(())
+}
+
+fn validate_no_symlink_path_components(path: &Path) -> Result<()> {
+    let mut current = PathBuf::from("/");
+    for component in path.components().skip(1) {
+        let std::path::Component::Normal(name) = component else {
+            bail!("managed workload mountpoint is not normalized")
+        };
+        current.push(name);
+        let metadata = fs::symlink_metadata(&current)
+            .with_context(|| format!("inspect mountpoint component {}", current.display()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("managed workload mountpoint has a symlink or non-directory component")
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveMount {
+    mount_path: PathBuf,
+    filesystem_type: String,
+    read_only: bool,
+}
+
+fn parse_mountinfo_mounts(input: &str) -> Vec<LiveMount> {
+    let mut mounts = Vec::new();
+    for line in input.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        let before: Vec<_> = before.split_whitespace().collect();
+        let after: Vec<_> = after.split_whitespace().collect();
+        if before.len() < 6 || after.len() < 2 {
+            continue;
+        }
+        mounts.push(LiveMount {
+            mount_path: PathBuf::from(unescape_mount_field(before[4])),
+            filesystem_type: after[0].to_owned(),
+            read_only: before[5].split(',').any(|option| option == "ro"),
+        });
+    }
+    mounts
+}
+
+fn unescape_mount_field(value: &str) -> String {
+    value
+        .replace(r"\040", " ")
+        .replace(r"\011", "\t")
+        .replace(r"\012", "\n")
+        .replace(r"\134", r"\")
+}
+
+fn live_mount_at(path: &Path) -> Result<Option<LiveMount>> {
+    let contents =
+        fs::read_to_string("/proc/self/mountinfo").context("read live Linux mount inventory")?;
+    // Mountinfo may contain overmounts. The last entry is the visible mount at that path.
+    Ok(parse_mountinfo_mounts(&contents)
+        .into_iter()
+        .rfind(|mount| mount.mount_path == path))
+}
+
+fn live_mount_containing(path: &Path) -> Result<Option<LiveMount>> {
+    let contents =
+        fs::read_to_string("/proc/self/mountinfo").context("read live Linux mount inventory")?;
+    Ok(parse_mountinfo_mounts(&contents)
+        .into_iter()
+        .filter(|mount| path.starts_with(&mount.mount_path))
+        .max_by_key(|mount| mount.mount_path.components().count()))
+}
+
+fn with_container_volume_registry_lock<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    let parent = Path::new(CONTAINER_VOLUME_ROOTS_FILE)
+        .parent()
+        .context("managed volume registry has no parent directory")?;
+    validate_root_owned_registry_parent(parent)?;
+    let lock_path = parent.join(".container-volume-roots.lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .context("open managed volume registry lock")?;
+    let metadata = fs::symlink_metadata(&lock_path)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("managed volume registry lock is not securely owned")
+    }
+    // SAFETY: `lock` remains alive across both lock and unlock calls; flock does not retain the
+    // descriptor after this function returns.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock managed volume registry");
+    }
+    let result = operation();
+    // SAFETY: the same live file descriptor is unlocked before drop.
+    let unlock_result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+    if unlock_result != 0 {
+        return Err(std::io::Error::last_os_error()).context("unlock managed volume registry");
+    }
+    result
+}
+
+fn validate_root_owned_registry_parent(parent: &Path) -> Result<()> {
+    let metadata =
+        fs::symlink_metadata(parent).context("inspect managed volume registry parent")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+    {
+        bail!("managed volume registry parent is not securely owned")
+    }
+    Ok(())
+}
+
+fn write_container_volume_root_registry(roots: &BTreeMap<String, PathBuf>) -> Result<()> {
+    let parent = Path::new(CONTAINER_VOLUME_ROOTS_FILE)
+        .parent()
+        .context("managed volume registry has no parent directory")?;
+    validate_root_owned_registry_parent(parent)?;
+    let destination = Path::new(CONTAINER_VOLUME_ROOTS_FILE);
+    if let Ok(metadata) = fs::symlink_metadata(destination)
+        && (metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o077 != 0)
+    {
+        bail!("managed volume root registry is not securely owned")
+    }
+    let entries = roots
+        .iter()
+        .filter(|(id, _)| id.as_str() != "default")
+        .map(|(id, path)| (id.as_str(), path.as_path()))
+        .collect();
+    let bytes = serde_json::to_vec(&ContainerVolumeRootRegistryWrite { roots: entries })?;
+    let temporary = parent.join(format!(
+        ".container-volume-roots.{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    let write_result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, destination).context("publish managed volume root registry")?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
 /// Permanently delete data belonging to a *removed* workload. `remove` itself intentionally
 /// retains data, so this is only reached after a separately-confirmed purge request.  On Btrfs
 /// every immediate managed volume is a child subvolume; deleting children before the container
 /// subvolume avoids recursive delete semantics and refuses unexpected layouts.
 fn purge_managed_container_volumes(container: &str, volumes: &[ContainerVolume]) -> Result<()> {
-    // Legacy requests without volume declarations retain the default-root behavior. A workload
-    // which selected another root must name each of those volumes explicitly, preventing an old
-    // client from accidentally traversing a newly registered storage location.
     if volumes.is_empty() {
-        return purge_managed_container_root(container, &managed_volume_root(None)?);
+        bail!("managed-volume purge requires explicit volume declarations")
     }
-    for volume in volumes {
-        let root = managed_volume_root(volume.storage_root.as_deref())?;
-        purge_one_managed_container_volume(container, volume, &root)?;
+
+    // Validate every requested target before deleting any of them. A typo, symlink, unexpected
+    // layout, or non-subvolume on Btrfs must not turn a multi-volume purge into a partial purge.
+    // This cannot make device I/O failures transactional, but it catches all request/layout
+    // failures before the first irreversible operation.
+    let targets = plan_managed_volume_purge(container, volumes)?;
+    execute_managed_volume_purge_targets(targets)
+}
+
+fn execute_managed_volume_purge_targets(targets: Vec<ManagedVolumePurgeTarget>) -> Result<()> {
+    let mut container_roots = BTreeSet::new();
+    for target in targets {
+        let result = if target.is_btrfs_subvolume {
+            run_btrfs([
+                "subvolume",
+                "delete",
+                target.path.to_str().context("managed volume path")?,
+            ])
+        } else {
+            fs::remove_dir_all(&target.path).context("remove managed container volume directory")
+        };
+        result?;
+        container_roots.insert((target.container_root, target.root));
+    }
+    for (container_root, root) in container_roots {
+        remove_empty_managed_container_root(&container_root, &root)?;
     }
     Ok(())
 }
 
-fn purge_managed_container_root(container: &str, root: &Path) -> Result<()> {
-    let container_root = root.join(container);
-    let metadata = match fs::symlink_metadata(&container_root) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("inspect managed container volume root"),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("managed container volume root is not a real directory")
-    }
-    let canonical = fs::canonicalize(&container_root)?;
-    if canonical.parent() != Some(root) {
-        bail!("managed container volume root escaped its boundary")
-    }
-    if !filesystem_is_btrfs(root)? {
-        // `remove_dir_all` unlinks symlinks rather than traversing them. The canonical parent
-        // check above is still essential because workload contents are otherwise untrusted.
-        fs::remove_dir_all(&canonical).context("remove managed container volume directory")?;
-        return Ok(());
-    }
-
-    for entry in fs::read_dir(&canonical).context("list managed container volumes")? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .filter(|name| valid_container_component(name))
-            .context("managed container volume has an invalid name")?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            bail!("managed container volume has an unexpected non-directory entry")
-        }
-        let path = fs::canonicalize(path)?;
-        if path.parent() != Some(canonical.as_path()) || name.is_empty() {
-            bail!("managed container volume escaped its root")
-        }
-        run_btrfs([
-            "subvolume",
-            "delete",
-            path.to_str().context("managed volume path")?,
-        ])?;
-    }
-    run_btrfs([
-        "subvolume",
-        "delete",
-        canonical.to_str().context("managed container root path")?,
-    ])
+struct ManagedVolumePurgeTarget {
+    root: PathBuf,
+    container_root: PathBuf,
+    path: PathBuf,
+    is_btrfs_subvolume: bool,
 }
 
-fn purge_one_managed_container_volume(
+fn plan_managed_volume_purge(
     container: &str,
-    volume: &ContainerVolume,
+    volumes: &[ContainerVolume],
+) -> Result<Vec<ManagedVolumePurgeTarget>> {
+    let mut roots = BTreeMap::<PathBuf, Vec<&ContainerVolume>>::new();
+    for volume in volumes {
+        let root = managed_volume_root(volume.storage_root.as_deref())?;
+        roots.entry(root).or_default().push(volume);
+    }
+
+    let mut targets = Vec::new();
+    for (root, volumes) in roots {
+        let is_btrfs = filesystem_is_btrfs(&root)?;
+        targets.extend(plan_managed_volume_purge_at_root(
+            container, &root, &volumes, is_btrfs,
+        )?);
+    }
+    Ok(targets)
+}
+
+fn plan_managed_volume_purge_at_root(
+    container: &str,
     root: &Path,
-) -> Result<()> {
+    volumes: &[&ContainerVolume],
+    is_btrfs: bool,
+) -> Result<Vec<ManagedVolumePurgeTarget>> {
     let container_root = root.join(container);
-    let path = container_root.join(&volume.name);
-    let metadata = match fs::symlink_metadata(&path) {
+    let container_metadata = match fs::symlink_metadata(&container_root) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("inspect managed container volume"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("inspect managed container volume root"),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("managed container volume is not a real directory")
+    if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
+        bail!("managed container volume root is not a real directory")
     }
-    let canonical = fs::canonicalize(&path)?;
-    if canonical.parent() != Some(container_root.as_path()) {
-        bail!("managed container volume escaped its boundary")
+    let canonical_container_root = fs::canonicalize(&container_root)?;
+    if canonical_container_root.parent() != Some(root) {
+        bail!("managed container volume root escaped its boundary")
     }
-    if filesystem_is_btrfs(root)? {
-        run_btrfs([
-            "subvolume",
-            "delete",
-            canonical.to_str().context("managed volume path")?,
-        ])?;
-    } else {
-        fs::remove_dir_all(&canonical).context("remove managed container volume directory")?;
+
+    let mut targets = Vec::new();
+    for volume in volumes {
+        let path = canonical_container_root.join(&volume.name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("inspect managed container volume"),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("managed container volume is not a real directory")
+        }
+        let canonical_path = fs::canonicalize(&path)?;
+        if canonical_path.parent() != Some(canonical_container_root.as_path()) {
+            bail!("managed container volume escaped its boundary")
+        }
+        if is_btrfs {
+            ensure_btrfs_subvolume(&canonical_path)?;
+        }
+        targets.push(ManagedVolumePurgeTarget {
+            root: root.to_path_buf(),
+            container_root: canonical_container_root.clone(),
+            path: canonical_path,
+            is_btrfs_subvolume: is_btrfs,
+        });
     }
-    remove_empty_managed_container_root(&container_root, root)
+    Ok(targets)
+}
+
+fn ensure_btrfs_subvolume(path: &Path) -> Result<()> {
+    let status = system_command("/usr/bin/btrfs")
+        .args(["subvolume", "show"])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("verify managed Btrfs volume before purge")?;
+    if !status.success() {
+        bail!("managed Btrfs volume is not an eligible subvolume")
+    }
+    Ok(())
 }
 
 fn remove_empty_managed_container_root(container_root: &Path, root: &Path) -> Result<()> {
+    let is_btrfs = filesystem_is_btrfs(root)?;
+    remove_empty_managed_container_root_for_filesystem(container_root, root, is_btrfs)
+}
+
+fn remove_empty_managed_container_root_for_filesystem(
+    container_root: &Path,
+    root: &Path,
+    is_btrfs: bool,
+) -> Result<()> {
     let metadata = match fs::symlink_metadata(container_root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1851,7 +5857,7 @@ fn remove_empty_managed_container_root(container_root: &Path, root: &Path) -> Re
     if canonical.parent() != Some(root) || fs::read_dir(&canonical)?.next().is_some() {
         return Ok(());
     }
-    if filesystem_is_btrfs(root)? {
+    if is_btrfs {
         run_btrfs([
             "subvolume",
             "delete",
@@ -1919,9 +5925,1175 @@ fn filesystem_is_btrfs(_: &Path) -> Result<bool> {
 }
 
 fn run_btrfs<const N: usize>(arguments: [&str; N]) -> Result<()> {
-    let status = system_command("/usr/bin/btrfs").args(arguments).status()?;
+    // Keep the privileged helper's stdout reserved for its single structured response.  Some
+    // Btrfs commands (notably subvolume delete) print successful progress messages to stdout;
+    // inheriting that stream corrupts the helper protocol for clients expecting JSON.
+    let output = system_command("/usr/bin/btrfs")
+        .args(arguments)
+        .output()
+        .context("run Btrfs managed-volume operation")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "Btrfs managed-volume operation failed with {}",
+                output.status
+            )
+        }
+        bail!("Btrfs managed-volume operation failed: {detail}")
+    }
+    Ok(())
+}
+
+fn set_btrfs_compression(path: &str, algorithm: &str) -> Result<()> {
+    if !matches!(algorithm, "zstd" | "lzo" | "zlib") {
+        bail!("unsupported managed-volume compression policy")
+    }
+    run_btrfs(["property", "set", path, "compression", algorithm])?;
+    let output = system_command("/usr/bin/btrfs")
+        .args(["property", "get", path, "compression"])
+        .output()
+        .context("verify Btrfs managed-volume compression")?;
+    if !output.status.success() {
+        bail!("Btrfs managed-volume compression could not be verified")
+    }
+    let stdout = std::str::from_utf8(&output.stdout)
+        .context("Btrfs compression property output is not UTF-8")?;
+    verify_btrfs_compression(stdout, algorithm)
+}
+
+/// Copy one stopped workload subvolume across registered Btrfs roots using a read-only snapshot
+/// and the kernel-checked send/receive stream. The source is deliberately retained until an
+/// administrator verifies the destination and separately chooses to retire the old copy.
+fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
+    let binary = match copy.runtime {
+        ContainerRuntime::Docker => "/usr/bin/docker",
+        ContainerRuntime::Podman => "/usr/bin/podman",
+    };
+    if container_runtime_has_id(binary, &copy.container)? {
+        bail!("remove the workload before copying its managed volume")
+    }
+
+    with_container_volume_registry_lock(|| {
+        let source_root = managed_volume_root(Some(&copy.source_root))?;
+        let target_root = managed_volume_root(Some(&copy.target_root))?;
+        validate_distinct_managed_volume_roots(&source_root, &target_root)?;
+        if !filesystem_is_btrfs(&source_root)? || !filesystem_is_btrfs(&target_root)? {
+            bail!("managed volume copies require Btrfs source and destination roots")
+        }
+
+        let source_container = managed_container_root(&source_root, &copy.container, false)?;
+        let source = source_container.join(&copy.volume);
+        validate_existing_managed_subvolume(&source, &source_container)?;
+
+        let target_container_path = target_root.join(&copy.container);
+        let target_container_preexisting = match fs::symlink_metadata(&target_container_path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("inspect managed volume destination root"),
+        };
+        let target_container = managed_container_root(&target_root, &copy.container, true)?;
+        let target = target_container.join(&copy.volume);
+        match fs::symlink_metadata(&target) {
+            Ok(_) => bail!("managed volume destination already exists"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect managed volume destination"),
+        }
+
+        let snapshot_name = format!("homekhelper-copy-{}", uuid::Uuid::new_v4());
+        let source_snapshot = source_container.join(&snapshot_name);
+        let received_snapshot = target_container.join(&snapshot_name);
+        run_btrfs([
+            "subvolume",
+            "snapshot",
+            "-r",
+            source.to_str().context("managed source volume path")?,
+            source_snapshot
+                .to_str()
+                .context("managed source snapshot path")?,
+        ])?;
+
+        let transfer_result = receive_managed_volume_snapshot(&source_snapshot, &target_container);
+        if let Err(error) = transfer_result {
+            return Err(with_copy_cleanup(
+                error,
+                &source_snapshot,
+                &received_snapshot,
+                (!target_container_preexisting).then_some((&target_container, &target_root)),
+                true,
+            ));
+        }
+
+        let staged_result = (|| -> Result<String> {
+            validate_existing_managed_subvolume(&received_snapshot, &target_container)?;
+            set_btrfs_readonly(&received_snapshot, false)?;
+            if let Some(compression) = &copy.compression {
+                set_btrfs_compression(
+                    received_snapshot
+                        .to_str()
+                        .context("managed destination volume path")?,
+                    match compression {
+                        ContainerVolumeBtrfsCompression::Zstd => "zstd",
+                        ContainerVolumeBtrfsCompression::Lzo => "lzo",
+                        ContainerVolumeBtrfsCompression::Zlib => "zlib",
+                    },
+                )?;
+            }
+            let target_subvolume_uuid = btrfs_subvolume_uuid(&received_snapshot)?;
+            delete_managed_subvolume(&source_snapshot)?;
+            fs::rename(&received_snapshot, &target)
+                .context("publish copied managed volume on destination root")?;
+            Ok(target_subvolume_uuid)
+        })();
+        let target_subvolume_uuid = match staged_result {
+            Ok(uuid) => uuid,
+            Err(error) => {
+                return Err(with_copy_cleanup(
+                    error,
+                    &source_snapshot,
+                    &received_snapshot,
+                    (!target_container_preexisting).then_some((&target_container, &target_root)),
+                    true,
+                ));
+            }
+        };
+        if let Err(sync_error) = sync_directory(&target_container) {
+            match fs::rename(&target, &received_snapshot) {
+                Ok(()) => {
+                    let error = sync_error.context("sync published managed volume directory");
+                    return Err(with_copy_cleanup(
+                        error,
+                        &source_snapshot,
+                        &received_snapshot,
+                        (!target_container_preexisting)
+                            .then_some((&target_container, &target_root)),
+                        true,
+                    ));
+                }
+                Err(rollback_error) => {
+                    bail!(
+                        "managed volume was published at {} but could not be synced or staged for cleanup (sync: {sync_error}; rollback: {rollback_error}); the original source remains intact",
+                        target.display()
+                    )
+                }
+            }
+        }
+        Ok(target_subvolume_uuid)
+    })
+}
+
+fn btrfs_subvolume_uuid(path: &Path) -> Result<String> {
+    let output = system_command("/usr/bin/btrfs")
+        .arg("subvolume")
+        .arg("show")
+        .arg(path)
+        .output()
+        .context("read Btrfs managed-volume copy receipt")?;
+    if !output.status.success() {
+        bail!("Btrfs managed-volume copy receipt could not be read")
+    }
+    let stdout = std::str::from_utf8(&output.stdout)
+        .context("Btrfs managed-volume copy receipt is not UTF-8")?;
+    parse_btrfs_subvolume_uuid(stdout)
+}
+
+fn validate_distinct_managed_volume_roots(source: &Path, target: &Path) -> Result<()> {
+    if source == target || source.starts_with(target) || target.starts_with(source) {
+        bail!("managed volume source and destination roots must be distinct and non-overlapping")
+    }
+    Ok(())
+}
+
+fn parse_btrfs_subvolume_uuid(output: &str) -> Result<String> {
+    let value = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("UUID:").map(str::trim))
+        .context("Btrfs subvolume information has no UUID")?;
+    let uuid = uuid::Uuid::parse_str(value).context("Btrfs subvolume UUID is invalid")?;
+    if uuid.is_nil() || uuid.to_string() != value {
+        bail!("Btrfs subvolume UUID is not canonical")
+    }
+    Ok(value.to_owned())
+}
+
+fn rollback_managed_volume_copy(rollback: &ManagedVolumeCopyRollback) -> Result<bool> {
+    homekhelper_privileged::validate_managed_volume_copy_rollback(rollback)?;
+    let binary = match rollback.runtime {
+        ContainerRuntime::Docker => "/usr/bin/docker",
+        ContainerRuntime::Podman => "/usr/bin/podman",
+    };
+    if container_runtime_has_id(binary, &rollback.container)? {
+        bail!("remove the workload before rolling back its managed volume copy")
+    }
+
+    with_container_volume_registry_lock(|| {
+        let source_root = managed_volume_root(Some(&rollback.source_root))?;
+        let target_root = managed_volume_root(Some(&rollback.target_root))?;
+        validate_distinct_managed_volume_roots(&source_root, &target_root)?;
+        if !filesystem_is_btrfs(&source_root)? || !filesystem_is_btrfs(&target_root)? {
+            bail!("managed volume copy rollback requires Btrfs source and target roots")
+        }
+        let source_container = managed_container_root(&source_root, &rollback.container, false)?;
+        let source = source_container.join(&rollback.volume);
+        validate_existing_managed_subvolume(&source, &source_container)?;
+
+        let target_container = managed_container_root(&target_root, &rollback.container, false)?;
+        let target = target_container.join(&rollback.volume);
+        match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error).context("inspect copied managed-volume target"),
+            Ok(_) => {}
+        }
+        validate_existing_managed_subvolume(&target, &target_container)?;
+        let actual_uuid = btrfs_subvolume_uuid(&target)?;
+        remove_copy_destination_after_receipt(
+            &source,
+            &target,
+            &rollback.target_subvolume_uuid,
+            &actual_uuid,
+            delete_managed_subvolume,
+        )
+        .context("remove only the destination identified by the copy receipt")?;
+        remove_empty_managed_container_root(&target_container, &target_root)?;
+        sync_directory(&target_root)?;
+        Ok(false)
+    })
+}
+
+fn remove_copy_destination_after_receipt(
+    source: &Path,
+    target: &Path,
+    expected_uuid: &str,
+    actual_uuid: &str,
+    remove_target: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let source_metadata = fs::symlink_metadata(source)?;
+    let target_metadata = fs::symlink_metadata(target)?;
+    if source_metadata.file_type().is_symlink()
+        || !source_metadata.is_dir()
+        || target_metadata.file_type().is_symlink()
+        || !target_metadata.is_dir()
+    {
+        bail!("managed-volume rollback source and destination must be real directories")
+    }
+    let source = fs::canonicalize(source)?;
+    let target = fs::canonicalize(target)?;
+    if source == target || source.starts_with(&target) || target.starts_with(&source) {
+        bail!("managed-volume rollback source and destination are not distinct volumes")
+    }
+    if expected_uuid != actual_uuid {
+        bail!("managed volume rollback receipt does not match the current destination")
+    }
+    remove_target(&target)
+}
+
+/// Retire only one old source after an operator-confirmed migration. The target must already
+/// exist as a valid Btrfs subvolume at the corresponding app/volume identity, and no runtime
+/// workload may exist while the old path is removed.
+fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
+    homekhelper_privileged::validate_managed_volume_retirement(retirement)?;
+    let binary = match retirement.runtime {
+        ContainerRuntime::Docker => "/usr/bin/docker",
+        ContainerRuntime::Podman => "/usr/bin/podman",
+    };
+    if container_runtime_has_id(binary, &retirement.container)? {
+        bail!("remove the workload before retiring its old managed volume")
+    }
+
+    with_container_volume_registry_lock(|| {
+        let source_root = managed_volume_root(Some(&retirement.source_root))?;
+        let target_root = managed_volume_root(Some(&retirement.target_root))?;
+        if !filesystem_is_btrfs(&source_root)? || !filesystem_is_btrfs(&target_root)? {
+            bail!("managed volume retirement requires Btrfs source and target roots")
+        }
+        let source_container = managed_container_root(&source_root, &retirement.container, false)?;
+        let target_container = managed_container_root(&target_root, &retirement.container, false)?;
+        let source = source_container.join(&retirement.volume);
+        let target = target_container.join(&retirement.volume);
+        validate_existing_managed_subvolume(&source, &source_container)?;
+        validate_existing_managed_subvolume(&target, &target_container)?;
+        retire_verified_managed_volume_source(&source, &target, delete_managed_subvolume)
+            .context("retire old managed application volume after verified migration")?;
+        remove_empty_managed_container_root(&source_container, &source_root)?;
+        sync_directory(&source_root)?;
+        Ok(())
+    })
+}
+
+fn retire_verified_managed_volume_source(
+    source: &Path,
+    target: &Path,
+    retire_source: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let source_metadata = fs::symlink_metadata(source)
+        .context("inspect old managed volume selected for retirement")?;
+    let target_metadata =
+        fs::symlink_metadata(target).context("inspect retained migrated managed volume")?;
+    if source_metadata.file_type().is_symlink()
+        || !source_metadata.is_dir()
+        || target_metadata.file_type().is_symlink()
+        || !target_metadata.is_dir()
+    {
+        bail!("managed volume retirement source and target must be real directories")
+    }
+    let source = fs::canonicalize(source)?;
+    let target = fs::canonicalize(target)?;
+    if source == target || source.starts_with(&target) || target.starts_with(&source) {
+        bail!("managed volume retirement source and target are not distinct subvolumes")
+    }
+    retire_source(&source)
+}
+
+fn recover_managed_volume_copies(recovery: &ManagedVolumeCopyRecovery) -> Result<usize> {
+    let binary = match recovery.runtime {
+        ContainerRuntime::Docker => "/usr/bin/docker",
+        ContainerRuntime::Podman => "/usr/bin/podman",
+    };
+    if container_runtime_has_id(binary, &recovery.container)? {
+        bail!("remove the workload before recovering interrupted managed-volume copies")
+    }
+
+    with_container_volume_registry_lock(|| {
+        let source_root = managed_volume_root(Some(&recovery.source_root))?;
+        let target_root = managed_volume_root(Some(&recovery.target_root))?;
+        if !filesystem_is_btrfs(&source_root)? || !filesystem_is_btrfs(&target_root)? {
+            bail!("managed volume recovery requires Btrfs source and destination roots")
+        }
+        let mut stale = interrupted_copy_subvolumes(&source_root, &recovery.container)?;
+        stale.extend(interrupted_copy_subvolumes(
+            &target_root,
+            &recovery.container,
+        )?);
+
+        for path in &stale {
+            delete_managed_subvolume(path).with_context(|| {
+                format!("remove interrupted managed-volume copy {}", path.display())
+            })?;
+        }
+        remove_empty_managed_container_root(&source_root.join(&recovery.container), &source_root)?;
+        remove_empty_managed_container_root(&target_root.join(&recovery.container), &target_root)?;
+        Ok(stale.len())
+    })
+}
+
+fn create_managed_backup_snapshot(
+    source: &ManagedBackupVolumeSource,
+    lease_id: &str,
+) -> Result<ManagedBackupSnapshotLease> {
+    homekhelper_privileged::validate_managed_backup_volume_source(source)?;
+    homekhelper_privileged::validate_managed_backup_snapshot_lease_id(lease_id)?;
+    // A repeated request may be a retry after the first response was lost. Its snapshot is
+    // already immutable, so do not stop the workload a second time.
+    let existing = with_container_volume_registry_lock(|| {
+        if backup_snapshot_lease_is_registered(source, lease_id)? {
+            return create_managed_backup_snapshot_locked(source, lease_id).map(Some);
+        }
+        if source.quiesce_runtime.is_some() {
+            // Validate storage before interrupting the workload. The snapshot function repeats
+            // these live checks after the stop signal at the mutation boundary.
+            validate_managed_backup_snapshot_source(source)?;
+        }
+        Ok(None)
+    })?;
+    if let Some(lease) = existing {
+        return Ok(lease);
+    }
+    if let Some(runtime) = source.quiesce_runtime.clone() {
+        let control = LinuxSnapshotContainerControl {
+            runtime,
+            container: &source.app_id,
+        };
+        with_container_gracefully_stopped(&control, || {
+            with_container_volume_registry_lock(|| {
+                create_managed_backup_snapshot_locked(source, lease_id)
+            })
+        })
+    } else {
+        with_container_volume_registry_lock(|| {
+            create_managed_backup_snapshot_locked(source, lease_id)
+        })
+    }
+}
+
+fn validate_managed_backup_snapshot_source(source: &ManagedBackupVolumeSource) -> Result<()> {
+    let root = managed_volume_root(Some(&source.storage_root_id))?;
+    if !filesystem_is_btrfs(&root)? {
+        bail!("app-volume backup snapshots require a registered Btrfs root")
+    }
+    let app_root = managed_container_root(&root, &source.app_id, false)?;
+    validate_existing_managed_subvolume(&app_root.join(&source.volume_id), &app_root)
+}
+
+trait SnapshotContainerControl {
+    fn is_running(&self) -> Result<bool>;
+    fn stop_gracefully(&self) -> Result<()>;
+    fn last_exit_code(&self) -> Result<i32>;
+    fn start(&self) -> Result<()>;
+}
+
+struct LinuxSnapshotContainerControl<'a> {
+    runtime: ContainerRuntime,
+    container: &'a str,
+}
+
+impl SnapshotContainerControl for LinuxSnapshotContainerControl<'_> {
+    fn is_running(&self) -> Result<bool> {
+        match self.inspect("{{.State.Running}}")?.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => bail!("container runtime returned an invalid running state"),
+        }
+    }
+
+    fn stop_gracefully(&self) -> Result<()> {
+        let _ = self.run(
+            &["stop", "--time", "120", self.container],
+            Duration::from_secs(130),
+        )?;
+        Ok(())
+    }
+
+    fn last_exit_code(&self) -> Result<i32> {
+        self.inspect("{{.State.ExitCode}}")?
+            .parse()
+            .context("container runtime returned an invalid exit code")
+    }
+
+    fn start(&self) -> Result<()> {
+        let _ = self.run(&["start", self.container], Duration::from_secs(45))?;
+        Ok(())
+    }
+}
+
+impl LinuxSnapshotContainerControl<'_> {
+    fn inspect(&self, format: &str) -> Result<String> {
+        self.run(
+            &["inspect", "--format", format, self.container],
+            Duration::from_secs(30),
+        )
+    }
+
+    fn run(&self, arguments: &[&str], timeout: Duration) -> Result<String> {
+        let binary = match self.runtime {
+            ContainerRuntime::Docker => "/usr/bin/docker",
+            ContainerRuntime::Podman => "/usr/bin/podman",
+        };
+        let mut child = system_command(binary)
+            .args(arguments)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("start container snapshot lifecycle command")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("container snapshot command stdout was not captured")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("container snapshot command stderr was not captured")?;
+        let stdout_capture = std::thread::spawn(move || drain_bounded(stdout, 4096));
+        let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .context("wait for container snapshot lifecycle command")?
+            {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = join_capture(stdout_capture, "container snapshot command stdout");
+                let _ = join_capture(stderr_capture, "container snapshot command stderr");
+                bail!("container snapshot lifecycle command timed out")
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let stdout = join_capture(stdout_capture, "container snapshot command stdout")?;
+        let stderr = join_capture(stderr_capture, "container snapshot command stderr")?;
+        if stdout.exceeded || stderr.exceeded {
+            bail!("container snapshot lifecycle command output exceeded its limit")
+        }
+        if !status.success() {
+            let detail = String::from_utf8_lossy(&stderr.bytes);
+            let detail = detail.trim();
+            if detail.is_empty() {
+                bail!("container snapshot lifecycle command failed")
+            }
+            bail!("container snapshot lifecycle command failed: {detail}")
+        }
+        let output = String::from_utf8(stdout.bytes)
+            .context("container snapshot command output is not UTF-8")?;
+        Ok(output.trim().to_owned())
+    }
+}
+
+/// Stop a runtime workload before creating a Btrfs snapshot, then restore its previous running
+/// state regardless of snapshot success. A force-killed workload is rejected: returning a
+/// crash-consistent snapshot under the app-consistent source form would be misleading.
+fn with_container_gracefully_stopped<T>(
+    control: &impl SnapshotContainerControl,
+    snapshot: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if !control.is_running()? {
+        return snapshot();
+    }
+
+    if let Err(stop_error) = control.stop_gracefully() {
+        return restore_container_after_snapshot_error(control, stop_error);
+    }
+    let stopped = match control.is_running() {
+        Ok(running) => !running,
+        Err(error) => {
+            return restore_container_after_snapshot_error(
+                control,
+                error.context("verify workload state after graceful stop"),
+            );
+        }
+    };
+    if !stopped {
+        return Err(anyhow::anyhow!(
+            "container remained running after its graceful stop request"
+        ));
+    }
+    let exit_code = match control.last_exit_code() {
+        Ok(exit_code) => exit_code,
+        Err(error) => {
+            return restore_container_after_snapshot_error(
+                control,
+                error.context("verify the graceful workload exit code"),
+            );
+        }
+    };
+    if exit_code == 137 {
+        return restore_container_after_snapshot_error(
+            control,
+            anyhow::anyhow!("container required a force kill; refusing a graceful-stop snapshot"),
+        );
+    }
+
+    let snapshot_result = snapshot();
+    let restart_result = control.start().and_then(|()| {
+        if control.is_running()? {
+            Ok(())
+        } else {
+            bail!("container did not return to its prior running state")
+        }
+    });
+    match (snapshot_result, restart_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(snapshot_error), Ok(())) => Err(snapshot_error),
+        (Ok(_), Err(restart_error)) => Err(restart_error)
+            .context("snapshot was created but workload restart failed; lease cleanup is required"),
+        (Err(snapshot_error), Err(restart_error)) => Err(snapshot_error).context(format!(
+            "workload restart also failed and must be repaired: {restart_error:#}"
+        )),
+    }
+}
+
+fn restore_container_after_snapshot_error<T>(
+    control: &impl SnapshotContainerControl,
+    primary: anyhow::Error,
+) -> Result<T> {
+    match control.is_running() {
+        Ok(true) => Err(primary),
+        Ok(false) => match control.start().and_then(|()| {
+            if control.is_running()? {
+                Ok(())
+            } else {
+                bail!("container did not return to its prior running state")
+            }
+        }) {
+            Ok(()) => Err(primary),
+            Err(restart) => Err(primary).context(format!(
+                "workload restart also failed and must be repaired: {restart:#}"
+            )),
+        },
+        Err(state_error) => Err(primary).context(format!(
+            "cannot determine workload state after stop failure; inspect it manually: {state_error:#}"
+        )),
+    }
+}
+
+fn backup_snapshot_lease_is_registered(
+    source: &ManagedBackupVolumeSource,
+    lease_id: &str,
+) -> Result<bool> {
+    let leases = read_backup_snapshot_lease_registry()?;
+    match leases.get(lease_id) {
+        Some(existing) if existing.source == *source => Ok(true),
+        Some(_) => bail!("backup snapshot lease identifier is already bound to another source"),
+        None => Ok(false),
+    }
+}
+
+fn create_managed_backup_snapshot_locked(
+    source: &ManagedBackupVolumeSource,
+    lease_id: &str,
+) -> Result<ManagedBackupSnapshotLease> {
+    let root = managed_volume_root(Some(&source.storage_root_id))?;
+    if !filesystem_is_btrfs(&root)? {
+        bail!("app-volume backup snapshots require a registered Btrfs root")
+    }
+    let app_root = managed_container_root(&root, &source.app_id, false)?;
+    let volume_path = app_root.join(&source.volume_id);
+    validate_existing_managed_subvolume(&volume_path, &app_root)?;
+
+    let snapshot_root = root
+        .parent()
+        .context("managed app-volume root has no snapshot parent")?
+        .join("backup-snapshots");
+    ensure_backup_snapshot_root(&snapshot_root)?;
+    let snapshot_path = snapshot_root.join(lease_id);
+    let mut leases = read_backup_snapshot_lease_registry()?;
+    if let Some(existing) = leases.get(lease_id) {
+        if existing.source != *source {
+            bail!("backup snapshot lease identifier is already bound to another source")
+        }
+        validate_backup_snapshot_root(&snapshot_root)?;
+        validate_existing_managed_subvolume(&snapshot_path, &snapshot_root)?;
+        verify_backup_snapshot_readonly(&snapshot_path)?;
+        return Ok(ManagedBackupSnapshotLease {
+            lease_id: lease_id.to_owned(),
+            snapshot_path,
+        });
+    }
+    if fs::symlink_metadata(&snapshot_path).is_ok() {
+        bail!("backup snapshot path exists without a matching registered lease")
+    }
+    let record = BackupSnapshotLeaseRecord {
+        source: source.clone(),
+        created_at_unix_seconds: current_unix_seconds()?,
+    };
+    run_btrfs([
+        "subvolume",
+        "snapshot",
+        volume_path.to_str().context("managed app-volume path")?,
+        snapshot_path
+            .to_str()
+            .context("managed backup snapshot path")?,
+    ])?;
+
+    let finalize = (|| -> Result<()> {
+        validate_existing_managed_subvolume(&snapshot_path, &snapshot_root)?;
+        grant_backup_snapshot_read_access(&snapshot_path, &snapshot_root)?;
+        set_btrfs_readonly(&snapshot_path, true)?;
+        verify_backup_snapshot_readonly(&snapshot_path)?;
+        leases.insert(lease_id.to_owned(), record);
+        write_backup_snapshot_lease_registry(&leases)?;
+        Ok(())
+    })();
+    if let Err(error) = finalize {
+        let cleanup = delete_managed_subvolume(&snapshot_path);
+        return match cleanup {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error).context(format!(
+                "backup snapshot creation failed and temporary snapshot {} needs cleanup: {cleanup:#}",
+                snapshot_path.display()
+            )),
+        };
+    }
+    Ok(ManagedBackupSnapshotLease {
+        lease_id: lease_id.to_owned(),
+        snapshot_path,
+    })
+}
+
+fn release_managed_backup_snapshot(lease_id: &str) -> Result<bool> {
+    homekhelper_privileged::validate_managed_backup_snapshot_lease_id(lease_id)?;
+    with_container_volume_registry_lock(|| release_managed_backup_snapshot_locked(lease_id))
+}
+
+fn release_managed_backup_snapshot_locked(lease_id: &str) -> Result<bool> {
+    let mut leases = read_backup_snapshot_lease_registry()?;
+    let Some(record) = leases.get(lease_id).cloned() else {
+        return Ok(true);
+    };
+    let root = managed_volume_root(Some(&record.source.storage_root_id))?;
+    if !filesystem_is_btrfs(&root)? {
+        bail!("backup snapshot root is no longer a registered Btrfs filesystem")
+    }
+    let snapshot_root = root
+        .parent()
+        .context("managed app-volume root has no snapshot parent")?
+        .join("backup-snapshots");
+    validate_backup_snapshot_root(&snapshot_root)?;
+    let snapshot_path = snapshot_root.join(lease_id);
+    match fs::symlink_metadata(&snapshot_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                bail!("leased backup snapshot is not a real directory")
+            }
+            let canonical = fs::canonicalize(&snapshot_path)?;
+            if canonical != snapshot_path || canonical.parent() != Some(snapshot_root.as_path()) {
+                bail!("leased backup snapshot escaped its dedicated root")
+            }
+            ensure_btrfs_subvolume(&canonical)?;
+            verify_backup_snapshot_readonly(&canonical)?;
+            delete_managed_subvolume(&canonical)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect leased backup snapshot"),
+    }
+    leases.remove(lease_id);
+    write_backup_snapshot_lease_registry(&leases)?;
+    Ok(false)
+}
+
+/// Return lease identifiers and app-volume identities only. Host paths remain helper-owned.
+fn list_managed_backup_snapshots() -> Result<Vec<ManagedBackupSnapshotLeaseSummary>> {
+    with_container_volume_registry_lock(|| {
+        let leases = read_backup_snapshot_lease_registry()?;
+        Ok(leases
+            .into_iter()
+            .map(|(lease_id, record)| ManagedBackupSnapshotLeaseSummary {
+                lease_id,
+                source: record.source,
+                created_at_unix_seconds: record.created_at_unix_seconds,
+            })
+            .collect())
+    })
+}
+
+/// Cleanup is deliberately separate from normal backup release. An operator must attest that
+/// the backup job is no longer active, and the helper independently refuses leases younger than
+/// one day to reduce the chance of racing a slow backup.
+fn cleanup_managed_backup_snapshot(cleanup: &ManagedBackupSnapshotCleanup) -> Result<bool> {
+    homekhelper_privileged::validate_managed_backup_snapshot_cleanup(cleanup)?;
+    with_container_volume_registry_lock(|| {
+        let leases = read_backup_snapshot_lease_registry()?;
+        let Some(record) = leases.get(&cleanup.lease_id) else {
+            return Ok(true);
+        };
+        if !backup_snapshot_cleanup_age_allowed(
+            record.created_at_unix_seconds,
+            current_unix_seconds()?,
+        ) {
+            bail!("backup snapshot lease is less than 24 hours old and cannot be recovered yet")
+        }
+        release_managed_backup_snapshot_locked(&cleanup.lease_id)
+    })
+}
+
+fn backup_snapshot_cleanup_age_allowed(created_at: u64, now: u64) -> bool {
+    now.saturating_sub(created_at) >= 24 * 60 * 60
+}
+
+fn current_unix_seconds() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_secs())
+}
+
+fn ensure_backup_snapshot_root(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("backup snapshot root has no parent")?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        bail!("backup snapshot parent is not a real directory")
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => validate_backup_snapshot_root(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(path)?;
+            grant_backup_snapshot_parent_traverse(parent)?;
+            grant_backup_snapshot_directory_access(path)
+        }
+        Err(error) => Err(error).context("inspect backup snapshot root"),
+    }
+}
+
+fn validate_backup_snapshot_root(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("backup snapshot root has no parent")?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if parent_metadata.file_type().is_symlink()
+        || !parent_metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+    {
+        bail!("backup snapshot root is not securely owned")
+    }
+    Ok(())
+}
+
+fn grant_backup_snapshot_parent_traverse(path: &Path) -> Result<()> {
+    let status = system_command("/usr/bin/setfacl")
+        .args(["-m", "u:homekhelper:--x", "--"])
+        .arg(path)
+        .status()
+        .context("grant daemon traversal to managed backup snapshot parent")?;
     if !status.success() {
-        bail!("Btrfs managed-volume operation failed")
+        bail!("could not grant daemon traversal to managed backup snapshot parent")
+    }
+    Ok(())
+}
+
+fn grant_backup_snapshot_directory_access(path: &Path) -> Result<()> {
+    let status = system_command("/usr/bin/setfacl")
+        .args(["-m", "u:homekhelper:--x", "--"])
+        .arg(path)
+        .status()
+        .context("grant daemon access to managed backup snapshot root")?;
+    if !status.success() {
+        bail!("could not grant daemon access to managed backup snapshot root")
+    }
+    Ok(())
+}
+
+fn grant_backup_snapshot_read_access(snapshot: &Path, root: &Path) -> Result<()> {
+    // The dedicated lease root grants traversal only, so the daemon cannot enumerate other
+    // leases. The exact snapshot tree gets read/traverse ACLs and disappears on release. The
+    // managed `containers` directory remains inaccessible to the daemon.
+    let parent = root
+        .parent()
+        .context("backup snapshot root has no parent")?;
+    grant_backup_snapshot_parent_traverse(parent)?;
+    let status = system_command("/usr/bin/setfacl")
+        .args(["-R", "-m", "u:homekhelper:rX", "--"])
+        .arg(snapshot)
+        .status()
+        .context("grant daemon read access to the leased backup snapshot")?;
+    if !status.success() {
+        bail!("could not grant daemon read access to the leased backup snapshot")
+    }
+    Ok(())
+}
+
+fn verify_backup_snapshot_readonly(path: &Path) -> Result<()> {
+    let output = system_command("/usr/bin/btrfs")
+        .args(["property", "get"])
+        .arg(path)
+        .arg("ro")
+        .output()
+        .context("inspect leased Btrfs backup snapshot read-only state")?;
+    if !output.status.success()
+        || std::str::from_utf8(&output.stdout)
+            .context("Btrfs read-only state is not UTF-8")?
+            .lines()
+            .filter(|line| line.trim() == "ro=true")
+            .count()
+            != 1
+    {
+        bail!("managed backup snapshot is not verified read-only")
+    }
+    Ok(())
+}
+
+fn read_backup_snapshot_lease_registry() -> Result<BTreeMap<String, BackupSnapshotLeaseRecord>> {
+    let path = Path::new(BACKUP_SNAPSHOT_LEASES_FILE);
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error).context("inspect backup snapshot lease registry"),
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > 64 * 1024
+    {
+        bail!("backup snapshot lease registry is not securely owned")
+    }
+    let contents = fs::read(path).context("read backup snapshot lease registry")?;
+    let registry: BackupSnapshotLeaseRegistry =
+        serde_json::from_slice(&contents).context("parse backup snapshot lease registry")?;
+    if registry.leases.len() > 4096 {
+        bail!("backup snapshot lease registry exceeds its entry limit")
+    }
+    for (lease_id, record) in &registry.leases {
+        homekhelper_privileged::validate_managed_backup_snapshot_lease_id(lease_id)?;
+        homekhelper_privileged::validate_managed_backup_volume_source(&record.source)?;
+    }
+    Ok(registry.leases)
+}
+
+fn write_backup_snapshot_lease_registry(
+    leases: &BTreeMap<String, BackupSnapshotLeaseRecord>,
+) -> Result<()> {
+    let destination = Path::new(BACKUP_SNAPSHOT_LEASES_FILE);
+    let parent = destination
+        .parent()
+        .context("backup snapshot lease registry has no parent")?;
+    validate_root_owned_registry_parent(parent)?;
+    if let Ok(metadata) = fs::symlink_metadata(destination)
+        && (metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o077 != 0)
+    {
+        bail!("backup snapshot lease registry is not securely owned")
+    }
+    let borrowed = leases
+        .iter()
+        .map(|(id, record)| (id.as_str(), record))
+        .collect();
+    let bytes = serde_json::to_vec(&BackupSnapshotLeaseRegistryWrite { leases: borrowed })?;
+    if bytes.len() > 64 * 1024 {
+        bail!("backup snapshot lease registry exceeds its size limit")
+    }
+    let temporary = parent.join(format!(
+        ".backup-snapshot-leases-{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .context("create temporary backup snapshot lease registry")?;
+    let result = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, destination)?;
+        sync_directory(parent)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn interrupted_copy_subvolumes(root: &Path, container: &str) -> Result<Vec<PathBuf>> {
+    let container_path = root.join(container);
+    let metadata = match fs::symlink_metadata(&container_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("inspect container root during copy recovery"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed container root is not a real directory")
+    }
+    let container_path = fs::canonicalize(container_path)?;
+    if container_path.parent() != Some(root) {
+        bail!("managed container root escaped its storage boundary")
+    }
+
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(&container_path)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix("homekhelper-copy-") else {
+            continue;
+        };
+        let Ok(parsed) = uuid::Uuid::parse_str(suffix) else {
+            continue;
+        };
+        if parsed.to_string() != suffix {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("interrupted managed-volume copy is not a real subvolume")
+        }
+        let canonical = fs::canonicalize(&path)?;
+        if canonical.parent() != Some(container_path.as_path()) {
+            bail!("interrupted managed-volume copy escaped its storage boundary")
+        }
+        ensure_btrfs_subvolume(&canonical)?;
+        stale.push(canonical);
+    }
+    Ok(stale)
+}
+
+fn with_copy_cleanup(
+    error: anyhow::Error,
+    source_snapshot: &Path,
+    received_snapshot: &Path,
+    newly_created_container_root: Option<(&Path, &Path)>,
+    container_root_is_btrfs: bool,
+) -> anyhow::Error {
+    let mut cleanup_errors = Vec::new();
+    for path in [source_snapshot, received_snapshot] {
+        if let Err(cleanup_error) = delete_managed_subvolume(path) {
+            cleanup_errors.push(format!("{}: {cleanup_error}", path.display()));
+        }
+    }
+    if cleanup_errors.is_empty()
+        && let Some((container_root, storage_root)) = newly_created_container_root
+        && let Err(cleanup_error) = remove_empty_managed_container_root_for_filesystem(
+            container_root,
+            storage_root,
+            container_root_is_btrfs,
+        )
+    {
+        cleanup_errors.push(format!("{}: {cleanup_error}", container_root.display()));
+    }
+    if cleanup_errors.is_empty() {
+        error
+    } else {
+        error.context(format!(
+            "temporary Btrfs migration state needs recovery: {}",
+            cleanup_errors.join("; ")
+        ))
+    }
+}
+
+fn managed_container_root(root: &Path, container: &str, create: bool) -> Result<PathBuf> {
+    let path = root.join(container);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            bail!("managed container root is not a real directory")
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+            run_btrfs([
+                "subvolume",
+                "create",
+                path.to_str().context("managed container root path")?,
+            ])?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(error).context("managed source container root does not exist");
+        }
+        Err(error) => return Err(error).context("inspect managed container root"),
+    }
+    let canonical = fs::canonicalize(&path)?;
+    if canonical.parent() != Some(root) {
+        bail!("managed container root escaped its storage boundary")
+    }
+    ensure_btrfs_subvolume(&canonical)?;
+    Ok(canonical)
+}
+
+fn validate_existing_managed_subvolume(path: &Path, parent: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context("inspect managed Btrfs volume")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed Btrfs volume is not a real directory")
+    }
+    let canonical = fs::canonicalize(path)?;
+    if canonical.parent() != Some(parent) {
+        bail!("managed Btrfs volume escaped its storage boundary")
+    }
+    ensure_btrfs_subvolume(&canonical)
+}
+
+fn receive_managed_volume_snapshot(source_snapshot: &Path, target_container: &Path) -> Result<()> {
+    let mut sender = system_command("/usr/bin/btrfs")
+        .args(["send"])
+        .arg(source_snapshot)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start Btrfs managed-volume sender")?;
+    let sender_stdout = sender
+        .stdout
+        .take()
+        .context("Btrfs sender output was not captured")?;
+    let mut receiver = match system_command("/usr/bin/btrfs")
+        .args(["receive"])
+        .arg(target_container)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            let _ = sender.kill();
+            let _ = sender.wait();
+            return Err(error).context("start Btrfs managed-volume receiver");
+        }
+    };
+    let receiver_stdin = receiver
+        .stdin
+        .take()
+        .context("Btrfs receiver input was not captured")?;
+    let mut receiver_stdin = receiver_stdin;
+    let transfer = std::io::copy(
+        &mut std::io::BufReader::new(sender_stdout),
+        &mut receiver_stdin,
+    );
+    drop(receiver_stdin);
+    if transfer.is_err() {
+        let _ = sender.kill();
+        let _ = receiver.kill();
+    }
+    let sender_status = sender.wait().context("wait for Btrfs sender")?;
+    let receiver_status = receiver.wait().context("wait for Btrfs receiver")?;
+    transfer.context("stream Btrfs managed-volume snapshot")?;
+    if !sender_status.success() || !receiver_status.success() {
+        bail!("Btrfs managed-volume copy failed")
+    }
+    Ok(())
+}
+
+fn set_btrfs_readonly(path: &Path, readonly: bool) -> Result<()> {
+    let value = if readonly { "true" } else { "false" };
+    let path = path.to_str().context("managed Btrfs subvolume path")?;
+    // `btrfs receive` marks the received subvolume with a receive UUID. The fixed `-f` is
+    // required to detach that replication identity before making this independent app copy
+    // writable; it does not touch the source subvolume.
+    run_btrfs(["property", "set", "-f", path, "ro", value])?;
+    let output = system_command("/usr/bin/btrfs")
+        .args(["property", "get", path, "ro"])
+        .output()
+        .context("verify Btrfs subvolume read-only state")?;
+    if !output.status.success() {
+        bail!("Btrfs subvolume read-only state could not be verified")
+    }
+    let stdout = std::str::from_utf8(&output.stdout)
+        .context("Btrfs read-only property output is not UTF-8")?;
+    let expected = format!("ro={value}");
+    let matches = stdout
+        .lines()
+        .filter(|line| line.trim() == expected)
+        .count();
+    if matches != 1
+        || stdout
+            .lines()
+            .filter(|line| line.starts_with("ro="))
+            .count()
+            != 1
+    {
+        bail!("Btrfs subvolume read-only state did not match the requested value")
+    }
+    Ok(())
+}
+
+fn delete_managed_subvolume(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("inspect temporary managed subvolume"),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            bail!("temporary managed subvolume is not a real directory")
+        }
+        Ok(_) => {
+            ensure_btrfs_subvolume(path)?;
+            run_btrfs([
+                "subvolume",
+                "delete",
+                path.to_str().context("temporary managed subvolume path")?,
+            ])
+        }
+    }
+}
+
+fn verify_btrfs_compression(output: &str, expected: &str) -> Result<()> {
+    let mut values = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("compression=").map(str::trim));
+    let actual = values
+        .next()
+        .context("Btrfs compression property is missing")?;
+    if values.next().is_some() || actual != expected {
+        bail!("Btrfs did not apply the requested managed-volume compression policy")
     }
     Ok(())
 }
@@ -2018,7 +7190,7 @@ fn gid_for_user(name: &str) -> Result<libc::gid_t> {
 }
 
 #[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> Result<libc::uid_t> {
+fn peer_identity(stream: &UnixStream) -> Result<(libc::uid_t, libc::gid_t)> {
     // SAFETY: `libc::ucred` is a plain C credentials struct; zero is a valid initial buffer for
     // `getsockopt`, which fills every field before this value is observed.
     let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
@@ -2040,11 +7212,11 @@ fn peer_uid(stream: &UnixStream) -> Result<libc::uid_t> {
             "could not read Unix socket peer credentials (status {status}, length {length}, error {error})"
         )
     }
-    Ok(credentials.uid)
+    Ok((credentials.uid, credentials.gid))
 }
 
 #[cfg(target_os = "macos")]
-fn peer_uid(stream: &UnixStream) -> Result<libc::uid_t> {
+fn peer_identity(stream: &UnixStream) -> Result<(libc::uid_t, libc::gid_t)> {
     let mut uid = 0;
     let mut gid = 0;
     // Safety: `stream` owns a valid Unix socket descriptor and both output pointers are valid
@@ -2056,12 +7228,17 @@ fn peer_uid(stream: &UnixStream) -> Result<libc::uid_t> {
             std::io::Error::last_os_error()
         )
     }
-    Ok(uid)
+    Ok((uid, gid))
 }
 
-fn authorize_peer_uid(peer_uid: libc::uid_t, allowed_uid: libc::uid_t) -> Result<()> {
-    if peer_uid != allowed_uid {
-        bail!("privileged helper caller is not the daemon account")
+fn authorize_peer_identity(
+    peer_uid: libc::uid_t,
+    peer_gid: libc::gid_t,
+    allowed_uid: libc::uid_t,
+    allowed_gid: libc::gid_t,
+) -> Result<()> {
+    if peer_uid != allowed_uid || peer_gid != allowed_gid {
+        bail!("privileged helper caller is not the configured daemon identity")
     }
     Ok(())
 }
@@ -2072,7 +7249,7 @@ fn uid_for_user(_: &str) -> Result<u32> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn peer_uid(_: &UnixStream) -> Result<u32> {
+fn peer_identity(_: &UnixStream) -> Result<(u32, u32)> {
     bail!("peer credential checks require a supported Unix platform")
 }
 
@@ -2094,14 +7271,36 @@ fn platform_actions() -> Box<dyn SystemActions> {
 fn serve_connection(
     stream: &mut UnixStream,
     allowed_uid: libc::uid_t,
+    allowed_gid: libc::gid_t,
     paths: &HelperPaths,
     actions: &dyn SystemActions,
 ) {
+    let request_started_at = Instant::now();
+    let mut is_openvscode = false;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let response = match peer_uid(stream) {
-        Ok(uid) => match authorize_peer_uid(uid, allowed_uid) {
+    let response = match peer_identity(stream) {
+        Ok((uid, gid)) => match authorize_peer_identity(uid, gid, allowed_uid, allowed_gid) {
             Ok(()) => match request_from_reader(stream) {
-                Ok(request) => handle_request(&request, paths, actions),
+                Ok(request) => {
+                    is_openvscode = matches!(request, PrivilegedRequest::OpenVsCode { .. });
+                    let response = handle_request(&request, paths, actions);
+                    if is_openvscode {
+                        eprintln!(
+                            "OpenVSCode helper response prepared outcome={} elapsed_ms={}",
+                            if matches!(&response, PrivilegedResponse::Rejected { .. }) {
+                                "rejected"
+                            } else {
+                                "ready"
+                            },
+                            request_started_at.elapsed().as_millis()
+                        );
+                        if let PrivilegedResponse::Rejected { message } = &response {
+                            let detail = redact_openvscode_diagnostic(message);
+                            eprintln!("OpenVSCode helper request rejected: {detail}");
+                        }
+                    }
+                    response
+                }
                 Err(error) => PrivilegedResponse::Rejected {
                     message: error.to_string(),
                 },
@@ -2115,7 +7314,31 @@ fn serve_connection(
         },
     };
     if let Ok(response) = serde_json::to_vec(&response) {
-        let _ = stream.write_all(&response);
+        let write_started_at = Instant::now();
+        let write_result = stream.write_all(&response);
+        if is_openvscode {
+            eprintln!(
+                "OpenVSCode helper response write outcome={} bytes={} elapsed_ms={}",
+                if write_result.is_ok() {
+                    "success"
+                } else {
+                    "error"
+                },
+                response.len(),
+                write_started_at.elapsed().as_millis()
+            );
+        }
+        if write_result.is_ok() && is_openvscode {
+            let shutdown_result = stream.shutdown(std::net::Shutdown::Write);
+            eprintln!(
+                "OpenVSCode helper response EOF outcome={}",
+                if shutdown_result.is_ok() {
+                    "success"
+                } else {
+                    "error"
+                }
+            );
+        }
     }
 }
 
@@ -2125,15 +7348,84 @@ fn serve(socket: &Path, allowed_user: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     prepare_macos_socket_directory(socket)?;
     let listener = bind_socket(socket, allowed_gid)?;
-    let paths = HelperPaths::default();
+    let paths = HelperPaths {
+        openvscode_uid: allowed_uid,
+        openvscode_gid: allowed_gid,
+        ..HelperPaths::default()
+    };
     let actions = platform_actions();
     loop {
         let (mut stream, _) = listener
             .accept()
             .context("accept privileged socket request")?;
-        serve_connection(&mut stream, allowed_uid, &paths, actions.as_ref());
+        serve_connection(
+            &mut stream,
+            allowed_uid,
+            allowed_gid,
+            &paths,
+            actions.as_ref(),
+        );
     }
 }
+
+/// Restore mounts registered by the storage provider during helper startup. A missing or
+/// replaced device must not prevent the daemon/helper from starting; recovery itself verifies
+/// the root-owned record and live block identity before asking systemd to mount anything.
+#[cfg(target_os = "linux")]
+fn reconcile_registered_storage_mounts(
+    mounts: &BTreeMap<String, StorageMountRecord>,
+    mount_root: &Path,
+    mut recover: impl FnMut(
+        &homekhelper_privileged::StorageMountRecoveryCommand,
+    ) -> Result<(PathBuf, bool)>,
+) -> Vec<(String, Result<(PathBuf, bool)>)> {
+    mounts
+        .iter()
+        .map(|(id, record)| {
+            let result = validate_storage_mount_record(id, record, mount_root).and_then(|()| {
+                let command =
+                    homekhelper_privileged::StorageMountRecoveryCommand { id: id.clone() };
+                recover(&command)
+            });
+            (id.clone(), result)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn restore_registered_storage_mounts() {
+    let mounts = match read_storage_mount_registry() {
+        Ok(mounts) => mounts,
+        Err(error) => {
+            eprintln!("HomeKhelper storage auto-restore skipped: {error:#}");
+            return;
+        }
+    };
+    for (id, result) in reconcile_registered_storage_mounts(
+        &mounts,
+        Path::new(STORAGE_MOUNT_ROOT),
+        recover_managed_storage_mount,
+    ) {
+        if let Err(error) = result {
+            eprintln!("HomeKhelper storage auto-restore failed for {id}: {error:#}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_registered_external_firewall() {
+    let result = read_persisted_firewall_bindings(Path::new(EXTERNAL_FIREWALL_STATE_FILE), true)
+        .and_then(|bindings| apply_external_firewall_live(&bindings));
+    if let Err(error) = result {
+        eprintln!("HomeKhelper external firewall restore skipped: {error:#}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restore_registered_storage_mounts() {}
+
+#[cfg(not(target_os = "linux"))]
+fn restore_registered_external_firewall() {}
 
 fn main() -> Result<()> {
     let actions = platform_actions();
@@ -2162,12 +7454,51 @@ fn main() -> Result<()> {
                         serde_json::to_string(&filesystem)?
                     );
                 }
+                response @ (PrivilegedResponse::StorageMounted { .. }
+                | PrivilegedResponse::StorageUnmounted { .. }
+                | PrivilegedResponse::StorageMountRecovered { .. }
+                | PrivilegedResponse::StorageMounts { .. }) => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
+                response @ (PrivilegedResponse::LuksFormatted { .. }
+                | PrivilegedResponse::LuksOpened { .. }
+                | PrivilegedResponse::LuksClosed { .. }
+                | PrivilegedResponse::LuksStatus { .. }
+                | PrivilegedResponse::LuksKeyRotated { .. }
+                | PrivilegedResponse::LuksRecoveryKeyEnrolled { .. }
+                | PrivilegedResponse::LuksRecoveryKeyRemoved { .. }
+                | PrivilegedResponse::LuksRecoveryKeyRotated { .. }) => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
+                response @ (PrivilegedResponse::ManagedBackupSnapshotCreated { .. }
+                | PrivilegedResponse::ManagedBackupSnapshotReleased { .. }) => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
                 PrivilegedResponse::PowerScheduled { action } => {
                     println!("{}", serde_json::to_string(&action)?);
                 }
                 PrivilegedResponse::GenerationJobStarted { job_id } => println!("{job_id}"),
                 PrivilegedResponse::ApfsVolumeManaged { volume } => {
                     println!("{}", serde_json::to_string(&volume)?);
+                }
+                PrivilegedResponse::ManagedVolumeRoots { roots } => {
+                    println!("{}", serde_json::to_string(&roots)?);
+                }
+                response @ PrivilegedResponse::ManagedVolumeCopied { .. } => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
+                response @ PrivilegedResponse::ManagedVolumeCopiesRecovered { .. } => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
+                response @ PrivilegedResponse::ManagedVolumeCopyRolledBack { .. } => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
+                response @ PrivilegedResponse::ManagedVolumeRetired { .. } => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
+                response @ (PrivilegedResponse::ManagedBackupSnapshots { .. }
+                | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. }) => {
+                    println!("{}", serde_json::to_string(&response)?);
                 }
                 PrivilegedResponse::Rejected { message } => bail!(message),
             }
@@ -2176,6 +7507,14 @@ fn main() -> Result<()> {
             socket,
             allowed_user,
         } => serve(&socket, &allowed_user)?,
+        CommandName::RestoreStorageMounts => restore_registered_storage_mounts(),
+        CommandName::RestoreStartupState => {
+            #[cfg(target_os = "linux")]
+            migrate_legacy_privileged_state()
+                .context("privileged state migration failed; preserve all legacy files and follow the recovery instructions")?;
+            restore_registered_storage_mounts();
+            restore_registered_external_firewall();
+        }
     }
     Ok(())
 }
@@ -2184,6 +7523,865 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn managed_directory_traverse_acl_allows_only_the_service_user_execute_bit() {
+        let valid = "user::rwx\nuser:991:--x\ngroup::---\nmask::--x\nother::---\n";
+        assert!(managed_directory_acl_is_only_homekhelper_traverse(
+            valid, "991"
+        ));
+        assert!(!managed_directory_acl_is_only_homekhelper_traverse(
+            valid, "992"
+        ));
+        assert!(!managed_directory_acl_is_only_homekhelper_traverse(
+            &valid.replace("user:991:--x", "user:991:r-x"),
+            "991"
+        ));
+        assert!(!managed_directory_acl_is_only_homekhelper_traverse(
+            &valid.replace("group::---", "group:1000:--x\ngroup::---"),
+            "991"
+        ));
+    }
+
+    #[test]
+    fn openvscode_inspection_accepts_only_exact_docker_or_podman_names() {
+        let expected = "hk-openvscode-12345678-1234-4234-8234-123456789abc";
+
+        assert!(openvscode_inspected_name_matches(expected, expected));
+        assert!(openvscode_inspected_name_matches(
+            &format!("/{expected}"),
+            expected
+        ));
+        assert!(!openvscode_inspected_name_matches(
+            &format!("{expected}-attacker"),
+            expected
+        ));
+        assert!(!openvscode_inspected_name_matches(
+            &format!("{expected}/attacker"),
+            expected
+        ));
+        assert!(!openvscode_inspected_name_matches(
+            &format!("//{expected}"),
+            expected
+        ));
+        assert!(!openvscode_inspected_name_matches(
+            "hk-openvscode-other",
+            expected
+        ));
+    }
+
+    #[test]
+    fn openvscode_runtime_error_diagnostics_are_bounded_and_redacted() {
+        let input = format!(
+            "denied password=hunter2 Authorization: Bearer supersecret api_key=abc {}",
+            "x".repeat(2048)
+        );
+        let output = redact_openvscode_diagnostic(&input);
+
+        assert!(output.contains("password=<redacted>"));
+        assert!(output.contains("Authorization: Bearer <redacted>"));
+        assert!(output.contains("api_key=<redacted>"));
+        assert!(!output.contains("hunter2"));
+        assert!(!output.contains("supersecret"));
+        assert!(!output.contains("abc"));
+        assert!(output.chars().count() <= 1024);
+    }
+
+    #[test]
+    fn container_runtime_child_is_killed_and_reaped_after_timeout() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+
+        let error = wait_for_child_with_timeout(
+            &mut child,
+            Duration::from_millis(50),
+            "test container runtime command",
+        )
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("timed out after 0.050 seconds"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "timed-out child was not reaped"
+        );
+    }
+
+    #[test]
+    fn container_action_timeouts_allow_image_pulls_longer_than_local_queries() {
+        assert!(
+            container_action_timeout(&ContainerAction::PullImage)
+                > container_action_timeout(&ContainerAction::List)
+        );
+        assert_eq!(
+            container_action_timeout(&ContainerAction::List),
+            Duration::from_secs(30)
+        );
+    }
+
+    struct FakeSnapshotContainer {
+        running: std::cell::Cell<bool>,
+        exit_code: i32,
+        calls: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl SnapshotContainerControl for FakeSnapshotContainer {
+        fn is_running(&self) -> Result<bool> {
+            self.calls.borrow_mut().push("inspect");
+            Ok(self.running.get())
+        }
+
+        fn stop_gracefully(&self) -> Result<()> {
+            self.calls.borrow_mut().push("stop");
+            self.running.set(false);
+            Ok(())
+        }
+
+        fn last_exit_code(&self) -> Result<i32> {
+            self.calls.borrow_mut().push("exit_code");
+            Ok(self.exit_code)
+        }
+
+        fn start(&self) -> Result<()> {
+            self.calls.borrow_mut().push("start");
+            self.running.set(true);
+            Ok(())
+        }
+    }
+
+    fn fake_snapshot_container(running: bool, exit_code: i32) -> FakeSnapshotContainer {
+        FakeSnapshotContainer {
+            running: std::cell::Cell::new(running),
+            exit_code,
+            calls: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn app_consistent_snapshot_restores_a_running_workload_after_success_or_failure() {
+        let running = fake_snapshot_container(true, 0);
+        let snapshot = with_container_gracefully_stopped(&running, || {
+            assert!(!running.running.get());
+            Ok("snapshot-lease")
+        })
+        .unwrap();
+        assert_eq!(snapshot, "snapshot-lease");
+        assert!(running.running.get());
+        assert!(running.calls.borrow().contains(&"stop"));
+        assert!(running.calls.borrow().contains(&"start"));
+
+        let failed_snapshot = fake_snapshot_container(true, 0);
+        assert!(
+            with_container_gracefully_stopped(&failed_snapshot, || -> Result<()> {
+                bail!("injected snapshot failure")
+            })
+            .is_err()
+        );
+        assert!(failed_snapshot.running.get());
+        assert!(failed_snapshot.calls.borrow().contains(&"start"));
+    }
+
+    #[test]
+    fn app_consistent_snapshot_leaves_stopped_workloads_stopped_and_rejects_force_kill() {
+        let stopped = fake_snapshot_container(false, 0);
+        with_container_gracefully_stopped(&stopped, || Ok(())).unwrap();
+        assert!(!stopped.calls.borrow().contains(&"stop"));
+        assert!(!stopped.calls.borrow().contains(&"start"));
+
+        let force_killed = fake_snapshot_container(true, 137);
+        let error = with_container_gracefully_stopped(&force_killed, || Ok(())).unwrap_err();
+        assert!(format!("{error:#}").contains("force kill"));
+        assert!(force_killed.running.get());
+    }
+
+    #[test]
+    fn privileged_state_validation_rejects_symlink_parents_and_loose_files() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-priv-state-validation-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let secure = root.join("secure");
+        fs::create_dir_all(&secure).unwrap();
+        let path = secure.join("wireguard");
+        fs::write(&path, "wg-home\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_owned_wireguard_interfaces_at(&path, false).unwrap(),
+            BTreeSet::from(["wg-home".to_owned()])
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_owned_wireguard_interfaces_at(&path, false).is_err());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(root.join("target"), &path).unwrap();
+        assert!(open_checked_state_file(&path, false).is_err());
+
+        let parent_link = root.join("linked-parent");
+        std::os::unix::fs::symlink(&secure, &parent_link).unwrap();
+        assert!(validate_privileged_state_parent(&parent_link.join("state"), false).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_privileged_state_migration_validates_intent_and_never_reimports() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-priv-state-migration-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let legacy_dir = root.join("legacy");
+        let protected = root.join("protected");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::create_dir_all(&protected).unwrap();
+        let legacy_firewall = legacy_dir.join("firewall.json");
+        let firewall = protected.join("firewall.json");
+        let firewall_backup = protected.join("legacy-firewall.json");
+        let legacy_wireguard = legacy_dir.join("wireguard");
+        let wireguard = protected.join("wireguard");
+        let wireguard_backup = protected.join("legacy-wireguard");
+        let receipt = protected.join("migration-complete");
+        let bindings = vec![ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address: "192.168.1.10".parse().unwrap(),
+            port: 443,
+        }];
+        fs::write(&legacy_firewall, serde_json::to_vec(&bindings).unwrap()).unwrap();
+        fs::write(&legacy_wireguard, "wg-home\n").unwrap();
+        fs::set_permissions(&legacy_firewall, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&legacy_wireguard, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let paths = LegacyPrivilegedStatePaths {
+            legacy_firewall: &legacy_firewall,
+            firewall: &firewall,
+            firewall_backup: &firewall_backup,
+            legacy_wireguard: &legacy_wireguard,
+            wireguard: &wireguard,
+            wireguard_backup: &wireguard_backup,
+            completion_receipt: &receipt,
+        };
+        migrate_legacy_privileged_state_at(&paths, false).unwrap();
+        assert_eq!(
+            read_persisted_firewall_bindings(&firewall, false).unwrap(),
+            bindings
+        );
+        assert_eq!(
+            read_owned_wireguard_interfaces_at(&wireguard, false).unwrap(),
+            BTreeSet::from(["wg-home".to_owned()])
+        );
+        assert_eq!(
+            fs::read(&firewall_backup).unwrap(),
+            fs::read(&legacy_firewall).unwrap()
+        );
+        assert!(legacy_firewall.exists() && legacy_wireguard.exists());
+
+        fs::remove_file(&firewall).unwrap();
+        fs::write(&legacy_firewall, b"invalid untrusted replacement").unwrap();
+        assert!(migrate_legacy_privileged_state_at(&paths, false).is_ok());
+        assert!(
+            !firewall.exists(),
+            "completion receipt must prevent reimport from the legacy parent"
+        );
+
+        fs::remove_file(&receipt).unwrap();
+        fs::set_permissions(&legacy_firewall, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(migrate_legacy_privileged_state_at(&paths, false).is_err());
+        assert!(!firewall.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_firewall_reconcile_restores_managed_rules_when_apply_fails() {
+        let previous = ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address: "192.168.1.10".parse().unwrap(),
+            port: 443,
+        };
+        let requested = ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address: "192.168.1.11".parse().unwrap(),
+            port: 443,
+        };
+        let live = std::cell::RefCell::new(vec![previous.clone()]);
+        let result = reconcile_firewall_rules(
+            std::slice::from_ref(&previous),
+            std::slice::from_ref(&requested),
+            |rule| {
+                let mut live = live.borrow_mut();
+                let before = live.len();
+                live.retain(|entry| entry != rule);
+                if before == live.len() {
+                    bail!("rule is not installed")
+                }
+                Ok(())
+            },
+            |rule| {
+                if rule == &requested {
+                    bail!("injected firewall apply failure")
+                }
+                live.borrow_mut().push(rule.clone());
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*live.borrow(), [previous]);
+    }
+
+    #[test]
+    fn external_firewall_parser_only_accepts_exact_owned_rules() {
+        let foreign_rule = "-A INPUT -p tcp --dport 443 -j ACCEPT";
+        let owned_rule = "-A INPUT -d 192.168.1.10/32 -p tcp -m tcp --dport 443 -m comment --comment \"homekhelper-managed-exposure:photos\" -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT";
+        let parsed = parse_owned_firewall_rules(
+            "/usr/sbin/iptables",
+            &format!("{foreign_rule}\n{owned_rule}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            [ExternalFirewallBinding {
+                exposure_id: "photos".into(),
+                address: "192.168.1.10".parse().unwrap(),
+                port: 443,
+            }]
+        );
+        assert!(
+            parse_owned_firewall_rules("/usr/sbin/ip6tables", &format!("{owned_rule}\n"),).is_err()
+        );
+        let malformed_owned_rule = owned_rule.replace("NEW,ESTABLISHED", "NEW");
+        assert!(
+            parse_owned_firewall_rules("/usr/sbin/iptables", &format!("{malformed_owned_rule}\n"),)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn external_firewall_lost_apply_reply_restores_prior_persisted_and_live_state() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-firewall-state-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let state_path = root.join("managed.json");
+        let first = ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address: "192.168.1.10".parse().unwrap(),
+            port: 443,
+        };
+        let second = ExternalFirewallBinding {
+            exposure_id: "music".into(),
+            address: "192.168.1.11".parse().unwrap(),
+            port: 443,
+        };
+        let live = std::cell::RefCell::new(Vec::new());
+
+        reconcile_persisted_firewall_bindings(
+            &state_path,
+            std::slice::from_ref(&first),
+            false,
+            |desired| {
+                *live.borrow_mut() = desired.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_persisted_firewall_bindings(&state_path, false)
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&first)
+        );
+
+        // This is the same typed replay used by the systemd startup command.
+        let restored = read_persisted_firewall_bindings(&state_path, false).unwrap();
+        *live.borrow_mut() = restored;
+        assert_eq!(live.borrow().as_slice(), std::slice::from_ref(&first));
+
+        fs::write(
+            &state_path,
+            serde_json::json!([{
+                "exposure_id":"photos",
+                "address":"192.168.1.10",
+                "port":443,
+                "unexpected":"must fail closed"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let command_called = std::cell::Cell::new(false);
+        assert!(
+            reconcile_persisted_firewall_bindings(&state_path, &[], false, |_| {
+                command_called.set(true);
+                Ok(())
+            },)
+            .is_err()
+        );
+        assert!(!command_called.get());
+        write_persisted_firewall_bindings(&state_path, std::slice::from_ref(&first), false)
+            .unwrap();
+
+        let result = reconcile_persisted_firewall_bindings(
+            &state_path,
+            std::slice::from_ref(&second),
+            false,
+            |desired| {
+                if desired == std::slice::from_ref(&second) {
+                    // Model iptables having committed the full update while the caller loses
+                    // its acknowledgement. The helper's durable transaction must still restore
+                    // the prior rule set before reporting failure.
+                    *live.borrow_mut() = desired.to_vec();
+                    bail!("simulated firewall acknowledgement lost after applying rules")
+                }
+                *live.borrow_mut() = desired.to_vec();
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            read_persisted_firewall_bindings(&state_path, false)
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&first)
+        );
+        assert_eq!(live.borrow().as_slice(), std::slice::from_ref(&first));
+
+        reconcile_persisted_firewall_bindings(&state_path, &[], false, |desired| {
+            *live.borrow_mut() = desired.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            read_persisted_firewall_bindings(&state_path, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(live.borrow().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn luks_keyslot_verification_distinguishes_removed_slots_from_failures() {
+        assert!(classify_luks_keyslot_test(Some(0), b"").unwrap());
+        assert!(!classify_luks_keyslot_test(Some(2), b"").unwrap());
+        assert!(
+            !classify_luks_keyslot_test(Some(1), b"No usable keyslot is available.\n").unwrap()
+        );
+        assert!(classify_luks_keyslot_test(Some(1), b"I/O error\n").is_err());
+        assert!(classify_luks_keyslot_test(Some(3), b"").is_err());
+        assert!(classify_luks_keyslot_test(None, b"").is_err());
+    }
+
+    #[test]
+    fn mountinfo_parser_preserves_live_btrfs_mount_state() {
+        let mounts = parse_mountinfo_mounts(
+            "36 25 0:32 / /mnt/fast\\040disk rw,nosuid,nodev shared:4 - btrfs /dev/vdb rw,compress=zstd:3\n37 25 0:33 / /mnt/readonly ro,nosuid - btrfs /dev/vdc ro\n38 25 0:34 / /mnt/ext4 rw - ext4 /dev/vdd rw\n",
+        );
+        assert_eq!(mounts.len(), 3);
+        assert_eq!(mounts[0].mount_path, Path::new("/mnt/fast disk"));
+        assert_eq!(mounts[0].filesystem_type, "btrfs");
+        assert!(!mounts[0].read_only);
+        assert!(mounts[1].read_only);
+        assert_eq!(mounts[2].filesystem_type, "ext4");
+    }
+
+    #[test]
+    fn host_mountinfo_parser_tracks_exact_path_device_and_filesystem() {
+        let mounts = parse_host_mountinfo(
+            "71 33 8:17 / /mnt/homekhelper/storage/media\\040disk rw,nosuid - ext4 /dev/sdb1 rw\n\
+             72 33 8:18 / /mnt/homekhelper/storage/media-disk/child rw - btrfs /dev/sdc1 rw\n\
+             malformed mountinfo line\n",
+        );
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0].device_major_minor, "8:17");
+        assert_eq!(
+            mounts[0].mount_path,
+            Path::new("/mnt/homekhelper/storage/media disk")
+        );
+        assert_eq!(mounts[0].filesystem_type, "ext4");
+        assert_eq!(mounts[1].device_major_minor, "8:18");
+        assert_eq!(mounts[1].filesystem_type, "btrfs");
+    }
+
+    #[test]
+    fn storage_mount_options_are_compared_as_fixed_sets() {
+        assert_eq!(
+            normalized_mount_options("rw,nosuid,nodev,noexec"),
+            normalized_mount_options("noexec,nodev,rw,nosuid")
+        );
+        assert_ne!(
+            normalized_mount_options("rw,nosuid,nodev,noexec"),
+            normalized_mount_options("rw,exec,nodev,nosuid")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_mount_reconciliation_is_typed_and_locked_devices_stay_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-storage-reconcile-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let mut healthy = storage_mount_test_record();
+        healthy.id = "healthy".into();
+        healthy.mount_path = root.join("healthy");
+        healthy.description = storage_mount_description("healthy");
+
+        let mut locked = storage_mount_test_record();
+        locked.id = "encrypted-closed".into();
+        locked.filesystem_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into();
+        locked.device_source = PathBuf::from("/dev/mapper/hk-locked");
+        locked.device_major_minor = "253:2".into();
+        locked.mount_path = root.join("encrypted-closed");
+        locked.description = storage_mount_description("encrypted-closed");
+
+        let mut changed_target = healthy.clone();
+        changed_target.id = "changed-target".into();
+        changed_target.mount_path = root.join("some-other-target");
+        changed_target.description = storage_mount_description("changed-target");
+
+        let mounts = BTreeMap::from([
+            (healthy.id.clone(), healthy.clone()),
+            (locked.id.clone(), locked),
+            (changed_target.id.clone(), changed_target),
+        ]);
+        let mut seen = Vec::new();
+        let outcomes = reconcile_registered_storage_mounts(&mounts, &root, |command| {
+            let value = serde_json::to_value(command)?;
+            assert_eq!(value.as_object().unwrap().len(), 1);
+            assert!(value.get("filesystem_uuid").is_none());
+            assert!(value.get("device").is_none());
+            assert!(value.get("mount_path").is_none());
+            assert!(value.get("options").is_none());
+            assert!(value.get("key").is_none());
+            seen.push(command.id.clone());
+            match command.id.as_str() {
+                "healthy" => Ok((root.join("healthy"), false)),
+                "encrypted-closed" => Err(anyhow::anyhow!(
+                    "filesystem UUID is unavailable while LUKS is closed"
+                )),
+                _ => panic!("invalid registry entry reached the recovery backend"),
+            }
+        });
+
+        assert_eq!(seen, ["encrypted-closed", "healthy"]);
+        assert_eq!(outcomes.len(), 3);
+        assert!(outcomes[0].1.is_err());
+        assert!(outcomes[1].1.is_err());
+        assert_eq!(outcomes[2].1.as_ref().unwrap().0, root.join("healthy"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn storage_mount_test_record() -> StorageMountRecord {
+        StorageMountRecord {
+            id: "test-disk".into(),
+            filesystem_uuid: "12345678-abcd-90ef-1234-567890abcdef".into(),
+            filesystem: ManagedStorageFilesystem::Ext4,
+            mount_path: PathBuf::from("/mnt/homekhelper/storage/test-disk"),
+            device_source: PathBuf::from("/dev/loop0"),
+            description: storage_mount_description("test-disk"),
+            device_major_minor: "7:0".into(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn storage_mount_registry_cannot_alias_one_filesystem_under_multiple_ids() {
+        let record = storage_mount_test_record();
+        let mounts = BTreeMap::from([(record.id.clone(), record.clone())]);
+
+        assert!(
+            ensure_storage_uuid_is_unique(
+                &mounts,
+                "another-id",
+                "12345678-ABCD-90EF-1234-567890ABCDEF"
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_storage_uuid_is_unique(&mounts, "test-disk", &record.filesystem_uuid).is_ok()
+        );
+        assert!(
+            ensure_storage_uuid_is_unique(
+                &mounts,
+                "another-id",
+                "aaaaaaaa-abcd-90ef-1234-567890abcdef"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn storage_recovery_checks_uuid_filesystem_source_and_major_minor() {
+        let record = storage_mount_test_record();
+        let valid = serde_json::json!({"blockdevices":[{
+            "name":"/dev/loop0",
+            "maj:min":"7:0",
+            "fstype":"ext4",
+            "uuid":"12345678-abcd-90ef-1234-567890abcdef"
+        }]});
+        parse_storage_block_identity(&serde_json::to_vec(&valid).unwrap(), &record).unwrap();
+
+        for (field, value) in [
+            ("uuid", "aaaaaaaa-abcd-90ef-1234-567890abcdef"),
+            ("fstype", "btrfs"),
+            ("maj:min", "7:1"),
+            ("name", "/dev/loop1"),
+        ] {
+            let mut changed = valid.clone();
+            changed["blockdevices"][0][field] = serde_json::json!(value);
+            assert!(
+                parse_storage_block_identity(&serde_json::to_vec(&changed).unwrap(), &record)
+                    .is_err(),
+                "changed {field} must reject recovery"
+            );
+        }
+        assert!(parse_storage_block_identity(b"{\"blockdevices\":[]}", &record).is_err());
+        assert!(parse_storage_block_identity(b"not-json", &record).is_err());
+    }
+
+    #[test]
+    fn storage_recovery_requires_the_recorded_inactive_transient_unit_and_safe_options() {
+        let record = storage_mount_test_record();
+        let expected = BTreeMap::from([
+            ("LoadState".into(), "loaded".into()),
+            ("ActiveState".into(), "inactive".into()),
+            ("Where".into(), record.mount_path.display().to_string()),
+            ("What".into(), record.device_source.display().to_string()),
+            ("Type".into(), "ext4".into()),
+            ("Options".into(), "rw,nosuid,nodev,noexec".into()),
+            ("Description".into(), record.description.clone()),
+            (
+                "FragmentPath".into(),
+                "/run/systemd/transient/mnt-homekhelper-storage-test-disk.mount".into(),
+            ),
+        ]);
+        validate_inactive_storage_mount_unit(&record, &expected).unwrap();
+        validate_inactive_storage_mount_unit(
+            &record,
+            &BTreeMap::from([
+                ("LoadState".into(), "not-found".into()),
+                ("ActiveState".into(), "inactive".into()),
+                (
+                    "Description".into(),
+                    "mnt-homekhelper-storage-test.mount".into(),
+                ),
+            ]),
+        )
+        .unwrap();
+
+        for (key, value) in [
+            ("Where", "/mnt/other"),
+            ("What", "/dev/loop1"),
+            ("Type", "btrfs"),
+            ("Options", "rw,nosuid,nodev,noexec,bind"),
+            ("Options", "ro,nosuid,nodev,noexec"),
+            ("Description", "foreign mount"),
+            ("FragmentPath", "/etc/systemd/system/fake.mount"),
+        ] {
+            let mut changed = expected.clone();
+            changed.insert(key.into(), value.into());
+            assert!(
+                validate_inactive_storage_mount_unit(&record, &changed).is_err(),
+                "changed {key} must reject recovery"
+            );
+        }
+        let active = BTreeMap::from([
+            ("LoadState".into(), "loaded".into()),
+            ("ActiveState".into(), "active".into()),
+        ]);
+        assert!(validate_inactive_storage_mount_unit(&record, &active).is_err());
+        let inconsistent_missing = BTreeMap::from([
+            ("LoadState".into(), "not-found".into()),
+            ("ActiveState".into(), "inactive".into()),
+            ("What".into(), "/dev/loop0".into()),
+        ]);
+        assert!(validate_inactive_storage_mount_unit(&record, &inconsistent_missing).is_err());
+    }
+
+    #[test]
+    fn storage_recovery_refuses_an_occupied_target() {
+        let target = PathBuf::from("/mnt/homekhelper/storage/test-disk");
+        assert!(ensure_storage_recovery_target_unoccupied(&target, None).is_ok());
+        let occupied = HostMountInfo {
+            device_major_minor: "7:0".into(),
+            mount_path: target.clone(),
+            filesystem_type: "ext4".into(),
+            source: "/dev/loop0".into(),
+        };
+        assert!(ensure_storage_recovery_target_unoccupied(&target, Some(&occupied)).is_err());
+        let child = HostMountInfo {
+            mount_path: target.join("child"),
+            ..occupied
+        };
+        assert!(ensure_storage_recovery_target_unoccupied(&target, Some(&child)).is_ok());
+    }
+
+    #[test]
+    fn storage_mount_verifier_accepts_only_safe_filesystem_specific_defaults() {
+        let btrfs = normalized_mount_options(
+            "rw,nosuid,nodev,noexec,relatime,discard=async,space_cache=v2,subvolid=5,subvol=/",
+        );
+        assert!(storage_mount_options_are_safe(
+            &ManagedStorageFilesystem::Btrfs,
+            &btrfs
+        ));
+        assert!(!storage_mount_options_are_safe(
+            &ManagedStorageFilesystem::Ext4,
+            &btrfs
+        ));
+        assert!(!valid_btrfs_subvolume_option("/subvol/../outside"));
+        assert!(!valid_btrfs_subvolume_option("/subvol,exec"));
+
+        let ntfs3 =
+            normalized_mount_options("rw,nosuid,nodev,noexec,relatime,uid=0,gid=0,iocharset=utf8");
+        assert!(storage_mount_options_are_safe(
+            &ManagedStorageFilesystem::Ntfs3,
+            &ntfs3
+        ));
+        assert!(!storage_mount_options_are_safe(
+            &ManagedStorageFilesystem::Ntfs3,
+            &normalized_mount_options("rw,nosuid,nodev,exec,uid=0")
+        ));
+        assert!(!storage_mount_options_are_safe(
+            &ManagedStorageFilesystem::Ntfs3,
+            &normalized_mount_options("rw,nosuid,nodev,noexec,uid=../../etc")
+        ));
+    }
+
+    #[test]
+    fn registered_managed_roots_derive_only_the_fixed_external_mountpoint() {
+        let mount_path = Path::new("/srv/apps");
+        let managed_root = mount_path.join(".homekhelper/containers");
+        assert_eq!(
+            registered_managed_root_mount_path("fast", &managed_root).unwrap(),
+            Some(mount_path.to_path_buf())
+        );
+        assert!(
+            registered_managed_root_mount_path("fast", Path::new("/srv/apps/other/containers"))
+                .is_err()
+        );
+        assert!(
+            registered_managed_root_mount_path(
+                "fast",
+                Path::new("/srv/apps/.homekhelper/not-containers")
+            )
+            .is_err()
+        );
+        assert_eq!(
+            registered_managed_root_mount_path("default", Path::new(DEFAULT_CONTAINER_VOLUME_ROOT))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn external_managed_root_requires_an_exact_writable_btrfs_mount() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mount_path = std::env::temp_dir().join(format!(
+            "homekhelper-offline-root-{}-{unique}",
+            std::process::id()
+        ));
+        let fallback_root = mount_path.join(".homekhelper/containers");
+        fs::create_dir_all(&fallback_root).unwrap();
+        let sentinel = fallback_root.join("must-survive");
+        fs::write(&sentinel, "underlying filesystem data").unwrap();
+
+        let absent = validate_btrfs_mount_snapshot(&mount_path, None, false);
+        assert!(absent.is_err());
+        assert_eq!(
+            fs::read_to_string(&sentinel).unwrap(),
+            "underlying filesystem data"
+        );
+
+        let mount = LiveMount {
+            mount_path: mount_path.clone(),
+            filesystem_type: "btrfs".into(),
+            read_only: false,
+        };
+        assert!(validate_btrfs_mount_snapshot(&mount_path, Some(&mount), true).is_ok());
+        assert!(
+            validate_btrfs_mount_snapshot(
+                &mount_path,
+                Some(&LiveMount {
+                    mount_path: mount_path.join("nested"),
+                    ..mount.clone()
+                }),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_btrfs_mount_snapshot(
+                &mount_path,
+                Some(&LiveMount {
+                    filesystem_type: "ext4".into(),
+                    ..mount.clone()
+                }),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_btrfs_mount_snapshot(
+                &mount_path,
+                Some(&LiveMount {
+                    read_only: true,
+                    ..mount
+                }),
+                true,
+            )
+            .is_err()
+        );
+
+        fs::remove_dir_all(mount_path).unwrap();
+    }
+
+    #[test]
+    fn btrfs_compression_verification_requires_one_exact_reported_policy() {
+        for algorithm in ["zstd", "lzo", "zlib"] {
+            assert!(
+                verify_btrfs_compression(&format!("compression={algorithm}\n"), algorithm).is_ok()
+            );
+        }
+        assert!(verify_btrfs_compression("compression=zstd\n", "lzo").is_err());
+        assert!(verify_btrfs_compression("compression=zstd\ncompression=lzo\n", "zstd").is_err());
+        assert!(verify_btrfs_compression("compression=\n", "zstd").is_err());
+        assert!(verify_btrfs_compression("compression property unavailable\n", "zstd").is_err());
+    }
+
+    #[test]
+    fn mountinfo_parser_uses_visible_last_overmount() {
+        let mounts = parse_mountinfo_mounts(
+            "36 25 0:32 / /mnt/data rw - btrfs /dev/vdb rw\n37 25 0:33 / /mnt/data ro - btrfs /dev/vdc ro\n",
+        );
+        let visible = mounts
+            .into_iter()
+            .rfind(|mount| mount.mount_path == Path::new("/mnt/data"))
+            .unwrap();
+        assert_eq!(visible.filesystem_type, "btrfs");
+        assert!(visible.read_only);
+    }
 
     #[test]
     fn system_commands_use_a_fixed_minimal_environment() {
@@ -2207,6 +8405,118 @@ mod tests {
     }
 
     #[test]
+    fn openvscode_runtime_argv_enforces_the_fixed_isolation_profile() {
+        let id = uuid::Uuid::new_v4();
+        let workspace = PathBuf::from(format!(
+            "/var/lib/homekhelper/files/openvscode/{id}/workspace"
+        ));
+        let argv = openvscode_create_argv(
+            &openvscode_container_id(id),
+            &openvscode_network_id(id),
+            "registry.example/openvscode@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &workspace,
+            1000,
+            1000,
+        )
+        .into_iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+        let joined = argv.join(" ");
+        let network_argv = openvscode_network_create_argv(&openvscode_network_id(id))
+            .into_iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(network_argv.contains("--driver bridge --internal"));
+        assert!(network_argv.contains(&openvscode_network_id(id)));
+        for required in [
+            "--read-only",
+            "--cap-drop ALL",
+            "no-new-privileges:true",
+            "--memory 2g",
+            "--pids-limit 256",
+            "--user 1000:1000",
+            "HOME=/tmp/home",
+            "/tmp:rw,nosuid,nodev,size=128m",
+            "--network hk-openvscode-net-",
+            "--mount type=bind,src=/var/lib/homekhelper/files/openvscode/",
+            "dst=/workspace",
+        ] {
+            assert!(
+                joined.contains(required),
+                "missing {required} from {joined}"
+            );
+        }
+        assert_eq!(
+            argv.iter().filter(|arg| arg.as_str() == "--mount").count(),
+            1
+        );
+        assert!(!joined.contains("/dev"));
+        assert!(!joined.contains("0.0.0.0"));
+        assert!(!joined.contains("--publish"));
+        assert!(argv.last().unwrap().contains("@sha256:"));
+    }
+
+    #[test]
+    fn openvscode_runtime_failure_preserves_bounded_stderr_diagnostics() {
+        let error = run_openvscode_argv(
+            "/bin/sh",
+            vec!["-c".into(), "printf 'runtime failed\\n' >&2; exit 7".into()],
+        )
+        .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("OpenVSCode runtime command failed with exit status: 7"));
+        // Diagnostics deliberately collapse whitespace before returning it to the daemon.
+        assert!(message.contains("runtime failed"));
+    }
+
+    #[test]
+    fn checked_openvscode_workspace_accepts_only_one_regular_file_under_root() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-editor-helper-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let id = uuid::Uuid::new_v4();
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let session = root.join(id.to_string());
+        fs::create_dir(&session).unwrap();
+        fs::set_permissions(&session, fs::Permissions::from_mode(0o700)).unwrap();
+        let workspace = session.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(workspace.join("readme.txt"), b"staged").unwrap();
+        fs::set_permissions(
+            workspace.join("readme.txt"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        // SAFETY: geteuid/getegid read the current process credentials and take no pointers.
+        let daemon_uid = unsafe { libc::geteuid() };
+        // SAFETY: geteuid/getegid read the current process credentials and take no pointers.
+        let daemon_gid = unsafe { libc::getegid() };
+        assert_eq!(
+            checked_openvscode_workspace(&root, id, daemon_uid, daemon_gid).unwrap(),
+            workspace
+        );
+        assert_eq!(
+            fs::metadata(&session).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&workspace).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::write(workspace.join("sibling.txt"), b"unexpected").unwrap();
+        assert!(checked_openvscode_workspace(&root, id, daemon_uid, daemon_gid).is_err());
+        fs::remove_file(workspace.join("sibling.txt")).unwrap();
+        fs::set_permissions(&session, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(checked_openvscode_workspace(&root, id, daemon_uid, daemon_gid).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn openvpn_server_renders_cidr_as_network_and_netmask() {
         let directory = Path::new("/run/homekhelper/openvpn");
         let server = OpenVpnServerApply {
@@ -2226,6 +8536,192 @@ mod tests {
     }
 
     #[test]
+    fn openvpn_client_runtime_is_separate_from_server_runtime() {
+        let directory = Path::new("/run/homekhelper/openvpn/clients");
+        let client = OpenVpnClientApply {
+            id: "home".into(),
+            remote_host: "vpn.example.test".into(),
+            remote_port: 1194,
+            ca_certificate: "ca".into(),
+            certificate: "certificate".into(),
+            private_key: "private-key".into(),
+        };
+        let rendered = openvpn_client_config(&client, directory);
+        let interface = openvpn_client_device_name(&client.id);
+        assert!(rendered.contains(&format!("dev {interface}\n")));
+        assert!(interface.starts_with("hk"));
+        assert!(interface.len() <= 15);
+        assert!(rendered.contains("/run/homekhelper/openvpn/clients/home/ca.crt"));
+        assert!(!rendered.contains("/run/homekhelper/openvpn/home/ca.crt"));
+    }
+
+    #[test]
+    fn openvpn_rollback_restores_backup_when_staged_activation_left_no_live_directory() {
+        let runtime = std::env::temp_dir().join(format!(
+            "homekhelper-openvpn-rollback-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let live = runtime.join("vpn");
+        let backup = runtime.join(".vpn.old");
+        let failed = runtime.join(".vpn.failed");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("server.conf"), b"previous runtime").unwrap();
+
+        let displaced = restore_openvpn_runtime_files(&live, &backup, &failed).unwrap();
+
+        assert!(!displaced);
+        assert_eq!(
+            fs::read(live.join("server.conf")).unwrap(),
+            b"previous runtime"
+        );
+        assert!(!backup.exists());
+        fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn failed_openvpn_apply_restores_every_previous_runtime_file() {
+        let runtime = std::env::temp_dir().join(format!(
+            "homekhelper-openvpn-apply-rollback-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let live = runtime.join("shared");
+        fs::create_dir_all(&live).unwrap();
+        let previous = [
+            ("ca.crt", b"previous CA".as_slice()),
+            ("server.crt", b"previous certificate"),
+            ("server.key", b"previous private key"),
+            ("server.conf", b"previous configuration"),
+        ];
+        for (name, contents) in previous {
+            fs::write(live.join(name), contents).unwrap();
+        }
+
+        let restart_calls = std::cell::Cell::new(0);
+        let result = apply_openvpn_runtime_with(
+            OpenVpnRuntimeApply {
+                id: "shared",
+                config: "new configuration".into(),
+                ca_certificate: "new CA",
+                certificate: "new certificate",
+                private_key: "new private key",
+                runtime: &runtime,
+                unit: "homekhelper-openvpn@shared.service",
+            },
+            |_| {
+                let call = restart_calls.get() + 1;
+                restart_calls.set(call);
+                if call == 1 {
+                    bail!("injected service health failure")
+                }
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(restart_calls.get(), 2, "activation and restored service");
+        for (name, contents) in previous {
+            assert_eq!(fs::read(live.join(name)).unwrap(), contents);
+        }
+        assert_eq!(fs::read_dir(&runtime).unwrap().count(), 1);
+        fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn stopping_openvpn_client_cannot_remove_same_id_server_runtime() {
+        let runtime = std::env::temp_dir().join(format!(
+            "homekhelper-openvpn-stop-isolation-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let server = runtime.join("shared");
+        let client_root = runtime.join("clients");
+        let client = client_root.join("shared");
+        fs::create_dir_all(&server).unwrap();
+        fs::create_dir_all(&client).unwrap();
+        fs::write(server.join("server.conf"), b"server").unwrap();
+        fs::write(client.join("server.conf"), b"client").unwrap();
+        let stopped = std::cell::RefCell::new(Vec::new());
+
+        remove_openvpn_runtime_with(
+            &["shared".into()],
+            &client_root,
+            "homekhelper-openvpn-client",
+            |unit| {
+                stopped.borrow_mut().push(unit.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            *stopped.borrow(),
+            ["homekhelper-openvpn-client@shared.service"]
+        );
+        assert!(!client.exists());
+        assert_eq!(fs::read(server.join("server.conf")).unwrap(), b"server");
+        fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn failed_wireguard_apply_restores_exact_previous_owned_state() {
+        #[derive(Clone)]
+        struct OwnedState {
+            configuration: Vec<u8>,
+            addresses: Vec<String>,
+            routes: Vec<String>,
+            was_up: bool,
+            dns: WireGuardDnsSnapshot,
+        }
+
+        let previous = OwnedState {
+            configuration: b"[Interface]\nPrivateKey = prior-secret\n".to_vec(),
+            addresses: vec!["10.7.0.1/24".into(), "fd42::1/64".into()],
+            routes: vec!["10.7.0.0/24".into(), "fd42::/64".into()],
+            was_up: true,
+            dns: WireGuardDnsSnapshot {
+                resolvers: vec!["100.64.0.53".parse().unwrap()],
+                domains: vec!["home.example.test".into()],
+            },
+        };
+        let live = std::cell::RefCell::new(previous.clone());
+        let apply_result = apply_with_rollback(
+            || {
+                let mut live = live.borrow_mut();
+                live.configuration = b"[Interface]\nPrivateKey = partially-applied\n".to_vec();
+                live.addresses = vec!["192.0.2.7/24".into()];
+                live.routes = vec!["0.0.0.0/0".into()];
+                live.was_up = false;
+                live.dns = WireGuardDnsSnapshot {
+                    resolvers: vec!["192.0.2.53".parse().unwrap()],
+                    domains: vec![".".into()],
+                };
+                bail!("injected WireGuard network apply failure")
+            },
+            || {
+                *live.borrow_mut() = previous.clone();
+                Ok(())
+            },
+            "WireGuard rollback also failed",
+        );
+
+        assert!(apply_result.is_err());
+        let live = live.borrow();
+        assert_eq!(live.configuration, previous.configuration);
+        assert_eq!(live.addresses, previous.addresses);
+        assert_eq!(live.routes, previous.routes);
+        assert_eq!(live.was_up, previous.was_up);
+        assert_eq!(live.dns, previous.dns);
+    }
+
+    #[test]
     fn wireguard_snapshot_routes_accept_only_concrete_cidrs() {
         assert!(valid_wireguard_cidr("10.44.0.2/32"));
         assert!(valid_wireguard_cidr("fd42::2/128"));
@@ -2241,6 +8737,104 @@ mod tests {
             Some("fd42::2/128")
         );
         assert!(normalise_wireguard_route("default").is_none());
+    }
+
+    #[derive(Default)]
+    struct FakeWireGuardDnsApplier {
+        links: std::sync::Mutex<BTreeMap<String, WireGuardDnsSnapshot>>,
+        events: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl WireGuardDnsApplier for FakeWireGuardDnsApplier {
+        fn snapshot(&self, interface: &str) -> Result<Option<WireGuardDnsSnapshot>> {
+            Ok(self.links.lock().unwrap().get(interface).cloned())
+        }
+
+        fn apply(&self, interface: &str, snapshot: &WireGuardDnsSnapshot) -> Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("apply:{interface}"));
+            self.links
+                .lock()
+                .unwrap()
+                .insert(interface.into(), snapshot.clone());
+            Ok(())
+        }
+
+        fn revert(&self, interface: &str) -> Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("revert:{interface}"));
+            self.links.lock().unwrap().remove(interface);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wireguard_split_dns_write_rollback_and_remove_stay_on_the_owned_link() {
+        let applier = FakeWireGuardDnsApplier::default();
+        let previous = WireGuardDnsSnapshot {
+            resolvers: vec!["192.0.2.53".parse().unwrap()],
+            domains: vec!["old.example.test".into()],
+        };
+        let requested = WireGuardDnsSnapshot {
+            resolvers: vec!["100.64.0.53".parse().unwrap()],
+            domains: vec!["home.example.test".into()],
+        };
+        let unrelated = WireGuardDnsSnapshot {
+            resolvers: vec!["192.0.2.54".parse().unwrap()],
+            domains: vec!["other.example.test".into()],
+        };
+        applier
+            .links
+            .lock()
+            .unwrap()
+            .insert("wg-home".into(), previous.clone());
+        applier
+            .links
+            .lock()
+            .unwrap()
+            .insert("wg-other".into(), unrelated.clone());
+
+        let snapshot = applier.snapshot("wg-home").unwrap();
+        apply_wireguard_dns(&applier, "wg-home", &requested).unwrap();
+        assert_eq!(applier.snapshot("wg-home").unwrap(), Some(requested));
+        restore_wireguard_dns(&applier, "wg-home", snapshot.as_ref()).unwrap();
+        assert_eq!(applier.snapshot("wg-home").unwrap(), Some(previous));
+        restore_wireguard_dns(&applier, "wg-home", None).unwrap();
+        assert_eq!(applier.snapshot("wg-home").unwrap(), None);
+        assert_eq!(applier.snapshot("wg-other").unwrap(), Some(unrelated));
+        assert_eq!(
+            *applier.events.lock().unwrap(),
+            ["apply:wg-home", "apply:wg-home", "revert:wg-home"]
+        );
+    }
+
+    #[test]
+    fn wireguard_dns_is_restored_if_owned_interface_removal_fails() {
+        let applier = FakeWireGuardDnsApplier::default();
+        let previous = WireGuardDnsSnapshot {
+            resolvers: vec!["100.64.0.53".parse().unwrap()],
+            domains: vec!["home.example.test".into()],
+        };
+        applier
+            .links
+            .lock()
+            .unwrap()
+            .insert("wg-home".into(), previous.clone());
+
+        let result = remove_wireguard_interface_with_dns("wg-home", &applier, |_| {
+            bail!("injected interface deletion failure")
+        });
+
+        assert!(result.is_err());
+        assert_eq!(applier.snapshot("wg-home").unwrap(), Some(previous));
+        assert_eq!(
+            *applier.events.lock().unwrap(),
+            ["revert:wg-home", "apply:wg-home"]
+        );
     }
 
     #[test]
@@ -2346,6 +8940,409 @@ mod tests {
     }
 
     #[test]
+    fn managed_volume_retirement_removes_only_verified_source() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-volume-retirement-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("old-root/app/config");
+        let target = root.join("new-root/app/config");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("old"), "source data").unwrap();
+        fs::write(target.join("new"), "verified destination data").unwrap();
+
+        let canonical_source = fs::canonicalize(&source).unwrap();
+        let retired_path = std::cell::RefCell::new(None);
+        retire_verified_managed_volume_source(&source, &target, |path| {
+            *retired_path.borrow_mut() = Some(path.to_path_buf());
+            fs::remove_dir_all(path)?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(retired_path.into_inner(), Some(canonical_source));
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read_to_string(target.join("new")).unwrap(),
+            "verified destination data"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_volume_retirement_rejects_symlink_before_deleting() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-volume-retirement-symlink-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let actual_source = root.join("actual-source");
+        let source_alias = root.join("source-alias");
+        let target = root.join("target");
+        fs::create_dir_all(&actual_source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(actual_source.join("keep"), "must remain").unwrap();
+        std::os::unix::fs::symlink(&actual_source, &source_alias).unwrap();
+
+        let mut delete_called = false;
+        assert!(
+            retire_verified_managed_volume_source(&source_alias, &target, |_| {
+                delete_called = true;
+                Ok(())
+            })
+            .is_err()
+        );
+
+        assert!(!delete_called);
+        assert_eq!(
+            fs::read_to_string(actual_source.join("keep")).unwrap(),
+            "must remain"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_snapshot_recovery_waits_a_full_day_and_rejects_future_timestamps() {
+        const DAY: u64 = 24 * 60 * 60;
+        assert!(!backup_snapshot_cleanup_age_allowed(1_000, 1_000 + DAY - 1));
+        assert!(backup_snapshot_cleanup_age_allowed(1_000, 1_000 + DAY));
+        assert!(!backup_snapshot_cleanup_age_allowed(1_001, 1_000 + DAY));
+        assert!(backup_snapshot_cleanup_age_allowed(0, DAY));
+    }
+
+    #[test]
+    fn btrfs_copy_receipt_requires_one_canonical_non_nil_uuid() {
+        let uuid = "123e4567-e89b-42d3-a456-426614174000";
+        assert_eq!(
+            parse_btrfs_subvolume_uuid(&format!("Name: config\nUUID: {uuid}\nParent UUID: -\n"))
+                .unwrap(),
+            uuid
+        );
+        assert!(parse_btrfs_subvolume_uuid("Name: config\nUUID: not-a-uuid\n").is_err());
+        assert!(
+            parse_btrfs_subvolume_uuid(
+                "Name: config\nUUID: 00000000-0000-0000-0000-000000000000\n"
+            )
+            .is_err()
+        );
+        assert!(parse_btrfs_subvolume_uuid("Name: config\n").is_err());
+    }
+
+    #[test]
+    fn managed_volume_copy_roots_must_not_alias_or_nest() {
+        assert!(
+            validate_distinct_managed_volume_roots(
+                Path::new("/mnt/one/.homekhelper/containers"),
+                Path::new("/mnt/two/.homekhelper/containers"),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_distinct_managed_volume_roots(
+                Path::new("/mnt/one/.homekhelper/containers"),
+                Path::new("/mnt/one/.homekhelper/containers"),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_distinct_managed_volume_roots(
+                Path::new("/mnt/one"),
+                Path::new("/mnt/one/nested"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_copy_cleanup_removes_only_a_new_empty_target_container_root() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-copy-cleanup-empty-root-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage_root = root.join("managed");
+        let created_container = storage_root.join("new-container");
+        fs::create_dir_all(&created_container).unwrap();
+
+        let error = with_copy_cleanup(
+            anyhow::anyhow!("injected migration failure"),
+            &created_container.join("homekhelper-copy-source"),
+            &created_container.join("homekhelper-copy-received"),
+            Some((&created_container, &storage_root)),
+            false,
+        );
+        assert!(format!("{error:#}").contains("injected migration failure"));
+        assert!(!created_container.exists());
+
+        let existing_container = storage_root.join("existing-container");
+        fs::create_dir_all(&existing_container).unwrap();
+        with_copy_cleanup(
+            anyhow::anyhow!("injected migration failure"),
+            &existing_container.join("homekhelper-copy-source"),
+            &existing_container.join("homekhelper-copy-received"),
+            None,
+            false,
+        );
+        assert!(existing_container.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copy_rollback_receipt_removes_only_its_temp_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-copy-rollback-receipt-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("source/app/config");
+        let target = root.join("target/app/config");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("keep"), "original volume").unwrap();
+        fs::write(target.join("copied"), "copy from this transaction").unwrap();
+
+        assert!(
+            remove_copy_destination_after_receipt(
+                &source,
+                &target,
+                "123e4567-e89b-42d3-a456-426614174000",
+                "123e4567-e89b-42d3-a456-426614174001",
+                |path| fs::remove_dir_all(path).map_err(Into::into),
+            )
+            .is_err()
+        );
+        assert!(target.exists());
+
+        remove_copy_destination_after_receipt(
+            &source,
+            &target,
+            "123e4567-e89b-42d3-a456-426614174000",
+            "123e4567-e89b-42d3-a456-426614174000",
+            |path| fs::remove_dir_all(path).map_err(Into::into),
+        )
+        .unwrap();
+        assert!(!target.exists());
+        assert_eq!(
+            fs::read_to_string(source.join("keep")).unwrap(),
+            "original volume"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_purge_preflights_all_paths_before_any_deletion() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-volume-purge-plan-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let container_root = root.join("media");
+        let valid_volume = container_root.join("config");
+        let external = root.join("external");
+        fs::create_dir_all(&valid_volume).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(valid_volume.join("keep"), "persistent application data").unwrap();
+        fs::write(external.join("keep"), "outside the managed root").unwrap();
+        std::os::unix::fs::symlink(&external, container_root.join("cache")).unwrap();
+
+        let volumes = [
+            ContainerVolume {
+                name: "config".into(),
+                mount_path: "/config".into(),
+                read_only: false,
+                storage_root: None,
+                btrfs_compression: None,
+            },
+            ContainerVolume {
+                name: "cache".into(),
+                mount_path: "/cache".into(),
+                read_only: false,
+                storage_root: None,
+                btrfs_compression: None,
+            },
+        ];
+        let volume_refs = volumes.iter().collect::<Vec<_>>();
+
+        assert!(plan_managed_volume_purge_at_root("media", &root, &volume_refs, false).is_err());
+        assert_eq!(
+            fs::read_to_string(valid_volume.join("keep")).unwrap(),
+            "persistent application data"
+        );
+        assert_eq!(
+            fs::read_to_string(external.join("keep")).unwrap(),
+            "outside the managed root"
+        );
+
+        fs::remove_file(container_root.join("cache")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_purge_plan_ignores_missing_named_volume_without_touching_siblings() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-volume-purge-missing-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sibling = root.join("media/other");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("keep"), "preserved").unwrap();
+        let missing = ContainerVolume {
+            name: "missing".into(),
+            mount_path: "/missing".into(),
+            read_only: false,
+            storage_root: None,
+            btrfs_compression: None,
+        };
+
+        let plan = plan_managed_volume_purge_at_root("media", &root, &[&missing], false).unwrap();
+        assert!(plan.is_empty());
+        assert_eq!(
+            fs::read_to_string(sibling.join("keep")).unwrap(),
+            "preserved"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_purge_removes_one_workload_and_preserves_all_other_volumes() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-volume-purge-retention-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // Docker and Podman reach the same typed managed-volume purge implementation. The
+        // runtime-specific live-container check happens before this shared filesystem path.
+        for runtime in [ContainerRuntime::Docker, ContainerRuntime::Podman] {
+            let runtime_root = root.join(format!("{runtime:?}").to_lowercase());
+            let media_library = runtime_root.join("media/library");
+            let media_cache = runtime_root.join("media/cache");
+            let photos_uploads = runtime_root.join("photos/uploads");
+            for volume in [&media_library, &media_cache, &photos_uploads] {
+                fs::create_dir_all(volume).unwrap();
+                fs::write(
+                    volume.join("sentinel"),
+                    volume.file_name().unwrap().to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+            }
+
+            let (workload, volume_names) = match runtime {
+                ContainerRuntime::Docker => ("media", ["library", "cache"]),
+                ContainerRuntime::Podman => ("media", ["library", "cache"]),
+            };
+            let volumes = volume_names.map(|name| ContainerVolume {
+                name: name.into(),
+                mount_path: format!("/{name}"),
+                read_only: false,
+                storage_root: None,
+                btrfs_compression: None,
+            });
+            let volume_refs = volumes.iter().collect::<Vec<_>>();
+            let targets =
+                plan_managed_volume_purge_at_root(workload, &runtime_root, &volume_refs, false)
+                    .unwrap();
+            execute_managed_volume_purge_targets(targets).unwrap();
+
+            assert!(
+                !media_library.exists(),
+                "{runtime:?} purge removes its library"
+            );
+            assert!(!media_cache.exists(), "{runtime:?} purge removes its cache");
+            assert!(photos_uploads.join("sentinel").exists());
+            assert!(!runtime_root.join("media").exists());
+            assert_eq!(
+                fs::read_to_string(photos_uploads.join("sentinel")).unwrap(),
+                "uploads"
+            );
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_purge_preserves_undeclared_volume_siblings() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-volume-purge-declared-only-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let declared = root.join("media/config");
+        let undeclared = root.join("media/cache");
+        fs::create_dir_all(&declared).unwrap();
+        fs::create_dir_all(&undeclared).unwrap();
+        fs::write(declared.join("sentinel"), "declared").unwrap();
+        fs::write(undeclared.join("sentinel"), "undeclared").unwrap();
+        let volume = ContainerVolume {
+            name: "config".into(),
+            mount_path: "/config".into(),
+            read_only: false,
+            storage_root: None,
+            btrfs_compression: None,
+        };
+
+        let targets = plan_managed_volume_purge_at_root("media", &root, &[&volume], false).unwrap();
+        execute_managed_volume_purge_targets(targets).unwrap();
+
+        assert!(
+            !declared.exists(),
+            "the explicitly declared volume is purged"
+        );
+        assert_eq!(
+            fs::read_to_string(undeclared.join("sentinel")).unwrap(),
+            "undeclared",
+            "a sibling volume absent from the request remains untouched"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_recompression_uses_fixed_recursive_btrfs_arguments() {
+        for algorithm in ["zstd", "lzo", "zlib"] {
+            let arguments = managed_volume_recompression_arguments(
+                Path::new("/srv/containers/.homekhelper/containers/jellyfin/config"),
+                algorithm,
+            )
+            .unwrap();
+            let arguments = arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                arguments,
+                vec![
+                    "filesystem".to_owned(),
+                    "defragment".to_owned(),
+                    "-r".to_owned(),
+                    format!("-c{algorithm}"),
+                    "/srv/containers/.homekhelper/containers/jellyfin/config".to_owned(),
+                ]
+            );
+        }
+        assert!(managed_volume_recompression_arguments(Path::new("relative"), "zstd").is_err());
+        assert!(managed_volume_recompression_arguments(Path::new("/volume"), "fast").is_err());
+    }
+
+    #[test]
     fn configured_container_roots_require_opaque_ids_and_absolute_paths() {
         let defaults = BTreeMap::from([("default".into(), PathBuf::from("/var/lib/homekhelper"))]);
         let registry = ContainerVolumeRootRegistry {
@@ -2369,19 +9366,42 @@ mod tests {
             roots: BTreeMap::from([("fast-btrfs".into(), PathBuf::from("relative"))]),
         };
         assert!(merge_configured_managed_volume_roots(defaults, relative_path).is_err());
+        let default_override = ContainerVolumeRootRegistry {
+            roots: BTreeMap::from([("default".into(), PathBuf::from("/srv/containers"))]),
+        };
+        assert!(
+            merge_configured_managed_volume_roots(
+                BTreeMap::from([("default".into(), PathBuf::from("/var/lib/homekhelper"))]),
+                default_override
+            )
+            .is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn only_the_configured_daemon_uid_is_authorized() {
-        assert!(authorize_peer_uid(1000, 1000).is_ok());
-        assert!(authorize_peer_uid(1001, 1000).is_err());
+        assert!(authorize_peer_identity(1000, 1000, 1000, 1000).is_ok());
+        assert!(authorize_peer_identity(1001, 1000, 1000, 1000).is_err());
+        assert!(authorize_peer_identity(1000, 1001, 1000, 1000).is_err());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn daemon_account_names_reject_nul_bytes() {
         assert!(uid_for_user("homekhelper\0other").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_rotation_rejects_any_slot_shared_with_a_retained_key() {
+        let current = BTreeSet::from([0, 1]);
+        let old = BTreeSet::from([2, 3]);
+        let new = BTreeSet::from([4]);
+        assert!(ensure_recovery_keyslot_sets_safe(&current, &old, &new).is_ok());
+        assert!(ensure_recovery_keyslot_sets_safe(&current, &BTreeSet::from([1]), &new).is_err());
+        assert!(ensure_recovery_keyslot_sets_safe(&current, &old, &BTreeSet::from([3])).is_err());
+        assert!(ensure_recovery_keyslot_sets_safe(&current, &old, &BTreeSet::from([0])).is_err());
     }
 
     #[cfg(target_os = "linux")]

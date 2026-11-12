@@ -1,14 +1,18 @@
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
+use homekhelper_module_apps::SecretEnvironment;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier,
+    UiContribution,
 };
 use homekhelper_privileged::{
-    ContainerAction, ContainerDevice, ContainerPort, ContainerRuntime, ContainerVolume,
-    PrivilegedRequest, PrivilegedResponse,
+    ContainerAction, ContainerDevice, ContainerEnvironment, ContainerPort, ContainerRuntime,
+    ContainerVolume, PrivilegedRequest, PrivilegedResponse,
 };
+use homekhelper_secrets::SecretStore;
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,6 +25,7 @@ const DOCKER_BINARY: &str = "/usr/bin/docker";
 
 pub struct DockerPlugin {
     socket: PathBuf,
+    secrets: Option<Arc<dyn SecretStore>>,
 }
 impl DockerPlugin {
     /// The privileged helper uses this fixed path too. Checking it before registration keeps a
@@ -32,6 +37,14 @@ impl DockerPlugin {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            secrets: None,
+        }
+    }
+
+    pub fn with_secret_store(socket: impl Into<PathBuf>, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            socket: socket.into(),
+            secrets: Some(secrets),
         }
     }
     // This mirrors the fixed typed helper schema exactly. Keep these fields separate rather than
@@ -63,18 +76,54 @@ impl DockerPlugin {
         network: Option<String>,
         confirmation: Option<String>,
     ) -> Result<serde_json::Value> {
-        let request = serde_json::to_vec(&PrivilegedRequest::Container {
-            runtime: ContainerRuntime::Docker,
+        self.call_with_environment(
             action,
             id,
+            None,
             image,
             devices,
             ports,
             volumes,
+            Vec::new(),
+            network,
+            confirmation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_environment(
+        &self,
+        action: ContainerAction,
+        id: Option<String>,
+        new_id: Option<String>,
+        image: Option<String>,
+        devices: Vec<ContainerDevice>,
+        ports: Vec<ContainerPort>,
+        volumes: Vec<ContainerVolume>,
+        environment: Vec<ContainerEnvironment>,
+        network: Option<String>,
+        confirmation: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let timeout = if matches!(&action, ContainerAction::RecompressManagedVolume) {
+            Duration::from_secs(homekhelper_privileged::MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS + 30)
+        } else {
+            HELPER_TIMEOUT
+        };
+        let request = serde_json::to_vec(&PrivilegedRequest::Container {
+            runtime: ContainerRuntime::Docker,
+            action,
+            id,
+            new_id,
+            image,
+            devices,
+            ports,
+            volumes,
+            environment,
             network,
             confirmation,
         })?;
-        let response = tokio::time::timeout(HELPER_TIMEOUT, async {
+        let response = tokio::time::timeout(timeout, async {
             let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
             stream.write_all(&request).await?;
             stream.shutdown().await?;
@@ -98,6 +147,52 @@ impl DockerPlugin {
             _ => bail!("unexpected privileged container response"),
         }
     }
+}
+
+fn valid_image(value: &str) -> bool {
+    let Some((repository, digest)) = value.split_once("@sha256:") else {
+        return false;
+    };
+    !repository.is_empty()
+        && repository.len() <= 512
+        && !repository.contains("..")
+        && repository.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':')
+        })
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_container_environment(
+    environment: &[ContainerEnvironment],
+    allowed: bool,
+) -> Result<()> {
+    if !allowed && !environment.is_empty() {
+        bail!("container environment values are only valid when creating a container")
+    }
+    if environment.len() > homekhelper_privileged::MAX_CONTAINER_ENVIRONMENT_VARIABLES {
+        bail!("too many container environment variables")
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for variable in environment {
+        let mut bytes = variable.name.bytes();
+        if variable.name.len() > 128
+            || !matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !names.insert(variable.name.as_str())
+            || variable.value.contains('\0')
+        {
+            bail!("container environment variable is invalid")
+        }
+        total = total
+            .saturating_add(variable.name.len())
+            .saturating_add(variable.value.len());
+        if total > homekhelper_privileged::MAX_CONTAINER_ENVIRONMENT_BYTES {
+            bail!("container environment values exceed their size limit")
+        }
+    }
+    Ok(())
 }
 
 fn runtime_is_available_at(path: &Path) -> bool {
@@ -175,6 +270,30 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
             },
             PluginOperation {
+                id: "preflight_create".into(),
+                title: "Check container update access".into(),
+                description: "Authorize a typed container replacement without contacting Docker.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            },
+            PluginOperation {
+                id: "preflight_pull".into(),
+                title: "Check image pull access".into(),
+                description: "Authorize an immutable image pull without contacting Docker.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            },
+            PluginOperation {
+                id: "preflight_network".into(),
+                title: "Check network management access".into(),
+                description: "Authorize a network creation without contacting Docker.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.network.manage".into(),
+                input_example: serde_json::json!({"id":"media-private"}),
+            },
+            PluginOperation {
                 id: "create".into(),
                 title: "Create pre-pulled container".into(),
                 description: "Create a container from an already-present immutable image digest; this operation does not pull images."
@@ -248,13 +367,21 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({"id":"jellyfin"}),
             },
             PluginOperation {
+                id: "rename".into(),
+                title: "Rename container".into(),
+                description: "Rename one Docker container without recreating its writable layer.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin","new_id":"hk-rb-transaction"}),
+            },
+            PluginOperation {
                 id: "purge_managed_volumes".into(),
                 title: "Permanently delete managed data".into(),
                 description: "Permanently delete helper-managed volumes only after the Docker container has been removed. This cannot be undone."
                     .into(),
                 kind: OperationKind::Command,
                 capability: "containers.manage".into(),
-                input_example: serde_json::json!({"id":"jellyfin","confirmation":"PURGE MANAGED VOLUMES jellyfin"}),
+                input_example: serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","storage_root":"default"}],"confirmation":"PURGE MANAGED VOLUMES jellyfin"}),
             },
             PluginOperation {
                 id: "set_managed_volume_compression".into(),
@@ -264,32 +391,125 @@ impl Plugin for DockerPlugin {
                 capability: "containers.manage".into(),
                 input_example: serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","btrfs_compression":"zstd"}],"confirmation":"SET MANAGED VOLUME COMPRESSION jellyfin/config zstd"}),
             },
+            PluginOperation {
+                id: "recompress_managed_volume".into(),
+                title: "Recompress existing volume data".into(),
+                description: "Recompress existing files in one Btrfs volume after removing its container. This may break reflink/shared-extent savings and increase disk use; it requires exact confirmation and is safe to retry after interruption.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.manage".into(),
+                input_example: serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","btrfs_compression":"zstd"}],"confirmation":"RECOMPRESS MANAGED VOLUME jellyfin/config zstd"}),
+            },
         ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "list_networks" | "pull_image" => Ok("plugin:containers.docker".into()),
+            "list" | "list_networks" | "pull_image" | "preflight_pull" => {
+                Ok("plugin:containers.docker".into())
+            }
             "logs"
+            | "preflight_create"
             | "create"
             | "start"
             | "stop"
             | "restart"
             | "remove"
+            | "rename"
             | "purge_managed_volumes"
             | "set_managed_volume_compression"
+            | "recompress_managed_volume"
             | "connect_network"
             | "disconnect_network" => Ok(format!("container:{}", container_id(input)?)),
-            "ensure_network" | "remove_network" => {
+            "ensure_network" | "remove_network" | "preflight_network" => {
                 Ok(format!("container-network:{}", container_id(input)?))
             }
             _ => bail!("unknown operation {operation}"),
         }
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-        let id = input.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+        let references = parse_secret_environment(&input)?;
+        if !references.is_empty() {
+            bail!("container secret references require an authorized invocation context")
+        }
+        self.invoke_with_environment(operation, input, Vec::new())
+            .await
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let references = parse_secret_environment(&input)?;
+        if references.is_empty() {
+            return self
+                .invoke_with_environment(operation, input, Vec::new())
+                .await;
+        }
+        if !matches!(operation, "create" | "preflight_create") {
+            bail!("secret environment is only valid when creating a container")
+        }
+        let store = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| anyhow!("container SecretStore is unavailable"))?;
+        let mut environment = Vec::with_capacity(references.len());
+        for reference in references {
+            let resource = format!("secret:apps/{}", reference.secret_ref);
+            if !context.can(&resource, "secret.use").await? {
+                bail!("not authorized to use a container secret")
+            }
+            let secret = store
+                .get("apps", &reference.secret_ref)
+                .await?
+                .ok_or_else(|| anyhow!("container secret reference was not found"))?;
+            let value = String::from_utf8(secret)
+                .map_err(|_| anyhow!("container secret is not valid UTF-8"))?;
+            if value.contains('\0') {
+                bail!("container secret contains an invalid null byte")
+            }
+            environment.push(ContainerEnvironment {
+                name: reference.environment,
+                value,
+            });
+        }
+        self.invoke_with_environment(operation, input, environment)
+            .await
+    }
+}
+
+impl DockerPlugin {
+    async fn invoke_with_environment(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        environment: Vec<ContainerEnvironment>,
+    ) -> Result<serde_json::Value> {
+        if operation == "preflight_pull" {
+            let image = input
+                .get("image")
+                .and_then(serde_json::Value::as_str)
+                .filter(|image| valid_image(image))
+                .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
+            if input.as_object().is_some_and(|object| object.len() != 1) {
+                bail!("image pull preflight accepts only image")
+            }
+            return Ok(serde_json::json!({"authorized":true,"image":image}));
+        }
+        if operation == "preflight_network" {
+            let id = container_id(&input)?;
+            if input.as_object().is_some_and(|object| object.len() != 1) {
+                bail!("network preflight accepts only id")
+            }
+            return Ok(serde_json::json!({"authorized":true,"id":id}));
+        }
+        let id = input
+            .get("id")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
         let image = input
             .get("image")
-            .and_then(|v| v.as_str())
+            .and_then(|value| value.as_str())
             .map(str::to_owned);
         let devices = input
             .get("devices")
@@ -313,6 +533,37 @@ impl Plugin for DockerPlugin {
             .get("network")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
+        let new_id = input
+            .get("new_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if operation == "preflight_create" {
+            let id = id
+                .as_deref()
+                .filter(|id| container_id(&serde_json::json!({"id":id})).is_ok())
+                .ok_or_else(|| anyhow!("container id is required"))?;
+            let image = image
+                .as_deref()
+                .filter(|image| valid_image(image))
+                .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
+            if input.as_object().is_some_and(|object| {
+                object.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "id" | "image"
+                            | "devices"
+                            | "ports"
+                            | "volumes"
+                            | "network"
+                            | "secret_environment"
+                    )
+                })
+            }) {
+                bail!("container create preflight contains unsupported fields")
+            }
+            validate_container_environment(&environment, true)?;
+            return Ok(serde_json::json!({"authorized":true,"id":id,"image":image}));
+        }
         let confirmation = input
             .get("confirmation")
             .and_then(serde_json::Value::as_str)
@@ -355,14 +606,17 @@ impl Plugin for DockerPlugin {
                 .await
             }
             "create" => {
-                self.call(
+                self.call_with_environment(
                     ContainerAction::Create,
                     id,
+                    None,
                     image,
                     devices,
                     ports,
                     volumes,
+                    environment,
                     network,
+                    None,
                 )
                 .await
             }
@@ -474,6 +728,31 @@ impl Plugin for DockerPlugin {
                 )
                 .await
             }
+            "rename" => {
+                if input.as_object().is_none_or(|object| object.len() != 2) {
+                    bail!("container rename accepts only id and new_id")
+                }
+                let id = id.ok_or_else(|| anyhow!("container id is required"))?;
+                let new_id = new_id.ok_or_else(|| anyhow!("new container id is required"))?;
+                container_id(&serde_json::json!({"id":id}))?;
+                container_id(&serde_json::json!({"id":new_id}))?;
+                if id == new_id {
+                    bail!("container rename target must differ from its current id")
+                }
+                self.call_with_environment(
+                    ContainerAction::Rename,
+                    Some(id),
+                    Some(new_id),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                )
+                .await
+            }
             "purge_managed_volumes" => {
                 self.call_with_confirmation(
                     ContainerAction::PurgeManagedVolumes,
@@ -481,7 +760,7 @@ impl Plugin for DockerPlugin {
                     None,
                     Vec::new(),
                     Vec::new(),
-                    Vec::new(),
+                    volumes,
                     None,
                     confirmation,
                 )
@@ -500,14 +779,128 @@ impl Plugin for DockerPlugin {
                 )
                 .await
             }
+            "recompress_managed_volume" => {
+                self.call_with_confirmation(
+                    ContainerAction::RecompressManagedVolume,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    volumes,
+                    None,
+                    confirmation,
+                )
+                .await
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
 }
 
+fn parse_secret_environment(input: &serde_json::Value) -> Result<Vec<SecretEnvironment>> {
+    let references: Vec<SecretEnvironment> = input
+        .get("secret_environment")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map(|references| references.unwrap_or_default())
+        .map_err(|_| anyhow!("container secret references are invalid"))?;
+    let mut names = std::collections::BTreeSet::new();
+    if references.len() > homekhelper_privileged::MAX_CONTAINER_ENVIRONMENT_VARIABLES
+        || references.iter().any(|reference| {
+            let mut bytes = reference.environment.bytes();
+            !matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+                || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                || reference.environment.len() > 128
+                || reference.secret_ref.is_empty()
+                || reference.secret_ref.len() > 128
+                || !reference
+                    .secret_ref
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+                || !names.insert(reference.environment.as_str())
+        })
+    {
+        bail!("container secret references are invalid")
+    }
+    Ok(references)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_volume_recompression_is_explicit_and_scoped_to_the_container() {
+        let plugin = DockerPlugin::new("/run/homekhelper/privileged.sock");
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "recompress_managed_volume")
+            .expect("recompression operation is declared");
+        assert!(operation.description.contains("reflink/shared-extent"));
+        assert_eq!(
+            operation.input_example["confirmation"],
+            "RECOMPRESS MANAGED VOLUME jellyfin/config zstd"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource("recompress_managed_volume", &operation.input_example)
+                .unwrap(),
+            "container:jellyfin"
+        );
+    }
+
+    #[test]
+    fn image_preflight_requires_an_immutable_digest() {
+        assert!(valid_image(&format!(
+            "registry.example/media@sha256:{}",
+            "a".repeat(64)
+        )));
+        assert!(!valid_image("registry.example/media:latest"));
+        assert!(!valid_image(&format!(
+            "registry.example/media@sha256:{}",
+            "g".repeat(64)
+        )));
+    }
+
+    struct TestSecrets;
+
+    #[async_trait]
+    impl SecretStore for TestSecrets {
+        fn kind(&self) -> homekhelper_secrets::SecretBackendKind {
+            homekhelper_secrets::SecretBackendKind::EncryptedVault
+        }
+
+        async fn put(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            Ok((namespace == "apps" && key == "database-password")
+                .then(|| b"transient-secret-value".to_vec()))
+        }
+
+        async fn delete(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct AllowSecretUse(bool);
+
+    #[async_trait]
+    impl homekhelper_plugin_api::InvocationAuthorizer for AllowSecretUse {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(self.0 && resource == "secret:apps/database-password" && action == "secret.use")
+        }
+    }
+
+    fn invocation_context(allow: bool) -> InvocationContext {
+        InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            Arc::new(AllowSecretUse(allow)),
+        )
+    }
 
     #[test]
     fn operation_resources_are_scoped_to_safe_container_identifiers() {
@@ -516,6 +909,15 @@ mod tests {
         assert_eq!(
             plugin
                 .operation_resource("restart", &serde_json::json!({"id": "jellyfin-1"}))
+                .unwrap(),
+            "container:jellyfin-1"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource(
+                    "rename",
+                    &serde_json::json!({"id":"jellyfin-1","new_id":"hk-rollback-1"}),
+                )
                 .unwrap(),
             "container:jellyfin-1"
         );
@@ -540,5 +942,189 @@ mod tests {
         assert!(!runtime_is_available_at(Path::new(
             "/definitely-not-a-homekhelper-runtime/docker"
         )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn purge_forwards_declared_volume_roots_to_the_privileged_helper() {
+        use homekhelper_privileged::{PrivilegedRequest, PrivilegedResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let socket = Path::new("/tmp").join(format!(
+            "hkd{}{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+            match request {
+                PrivilegedRequest::Container {
+                    runtime: ContainerRuntime::Docker,
+                    action: ContainerAction::PurgeManagedVolumes,
+                    id: Some(id),
+                    volumes,
+                    confirmation: Some(confirmation),
+                    ..
+                } => {
+                    assert_eq!(id, "media-app");
+                    assert_eq!(confirmation, "PURGE MANAGED VOLUMES media-app");
+                    assert_eq!(volumes.len(), 1);
+                    assert_eq!(volumes[0].name, "data");
+                    assert_eq!(volumes[0].storage_root.as_deref(), Some("archive-ssd"));
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::Containers {
+                        output: String::new(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let plugin = DockerPlugin::new(&socket);
+        plugin
+            .invoke(
+                "purge_managed_volumes",
+                serde_json::json!({
+                    "id":"media-app",
+                    "volumes":[{"name":"data","mount_path":"/data","storage_root":"archive-ssd"}],
+                    "confirmation":"PURGE MANAGED VOLUMES media-app"
+                }),
+            )
+            .await
+            .unwrap();
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_sends_a_typed_container_request_to_the_helper() {
+        let socket = Path::new("/tmp").join(format!(
+            "hkd-rename-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            match serde_json::from_slice::<PrivilegedRequest>(&bytes).unwrap() {
+                PrivilegedRequest::Container {
+                    runtime: ContainerRuntime::Docker,
+                    action: ContainerAction::Rename,
+                    id: Some(id),
+                    new_id: Some(new_id),
+                    image: None,
+                    ..
+                } => {
+                    assert_eq!(id, "media-app");
+                    assert_eq!(new_id, "hk-rollback-transaction");
+                }
+                request => panic!("unexpected privileged request: {request:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::Containers {
+                        output: "renamed".into(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        DockerPlugin::new(&socket)
+            .invoke(
+                "rename",
+                serde_json::json!({"id":"media-app","new_id":"hk-rollback-transaction"}),
+            )
+            .await
+            .unwrap();
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn container_secret_is_acl_checked_and_forwarded_without_debug_leak() {
+        use homekhelper_privileged::{PrivilegedRequest, PrivilegedResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let socket = Path::new("/tmp").join(format!(
+            "hkd-secret-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+            match request {
+                PrivilegedRequest::Container {
+                    action: ContainerAction::Create,
+                    environment,
+                    ..
+                } => {
+                    assert_eq!(environment.len(), 1);
+                    assert_eq!(environment[0].name, "DATABASE_PASSWORD");
+                    assert_eq!(environment[0].value, "transient-secret-value");
+                    assert!(!format!("{environment:?}").contains("transient-secret-value"));
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::Containers {
+                        output: "created".into(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let plugin = DockerPlugin::with_secret_store(&socket, Arc::new(TestSecrets));
+        let input = serde_json::json!({
+            "id":"media-app",
+            "image":"registry.example/media@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "secret_environment":[{"environment":"DATABASE_PASSWORD","secret_ref":"database-password"}]
+        });
+        let error = plugin
+            .invoke_with_context("create", input.clone(), invocation_context(false))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not authorized"));
+        assert!(!error.to_string().contains("transient-secret-value"));
+        assert!(plugin.invoke("create", input.clone()).await.is_err());
+        let result = plugin
+            .invoke_with_context("create", input, invocation_context(true))
+            .await
+            .unwrap();
+        assert_eq!(result, serde_json::json!({"output":"created"}));
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
     }
 }

@@ -7,10 +7,15 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     ffi::OsStr,
     fs,
+    io::{Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -18,6 +23,7 @@ use uuid::Uuid;
 
 const JOB_FORMAT_VERSION: u32 = 1;
 const ARTIFACT_DIRECTORY: &str = "generation";
+const MAX_BUILD_JOB_BYTES: u64 = 16 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -40,6 +46,8 @@ struct Cli {
     trusted_public_key: PathBuf,
     #[arg(long, default_value = default_state_directory())]
     state_subvolume: PathBuf,
+    #[arg(long, default_value = default_result_directory())]
+    result_directory: PathBuf,
     #[arg(long, default_value = default_managed_parent())]
     managed_parent: PathBuf,
     #[arg(long, default_value = "homekhelper-snapshots")]
@@ -48,6 +56,15 @@ struct Cli {
     unit: String,
     #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
     health_url: String,
+}
+
+#[cfg(target_os = "macos")]
+const fn default_result_directory() -> &'static str {
+    "/Library/Application Support/HomeKhelper/build-results"
+}
+#[cfg(not(target_os = "macos"))]
+const fn default_result_directory() -> &'static str {
+    "/var/lib/homekhelper-build-results"
 }
 
 #[cfg(target_os = "macos")]
@@ -120,13 +137,23 @@ struct BuildJob {
     /// Activation is an explicit administrator choice; installation alone leaves `current`
     /// untouched.
     activate: bool,
-}
-
-#[derive(Serialize)]
-struct BuildResult {
-    job_id: Uuid,
-    generation_id: Uuid,
-    activated: bool,
+    #[serde(default)]
+    plugin_id: Option<String>,
+    #[serde(default)]
+    version_requirement: Option<String>,
+    #[serde(default)]
+    plugin_operation: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    generation_id: Option<Uuid>,
+    /// Daemon-owned retry pinning metadata carried with the signed install job.
+    #[serde(default)]
+    builder_base_generation_id: Option<Uuid>,
+    #[serde(default)]
+    builder_base_generation_pinned: bool,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +165,66 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     require_root()?;
     validate_cli_paths(&cli)?;
+    validate_result_directory(&cli.result_directory)?;
+    // The daemon lock prevents concurrent starts in one process. This root-owned file lock also
+    // serializes separate buildd units and survives a daemon restart during activation.
+    let _generation_lock = acquire_generation_lock(&cli.generation_root)?;
+    match process_job(&cli) {
+        Ok(generation_id) => {
+            publish_result(
+                &cli.result_directory,
+                cli.job_id,
+                "completed",
+                Some(generation_id),
+            )?;
+            println!("processed signed generation {generation_id}");
+            Ok(())
+        }
+        Err(error) => {
+            publish_result(&cli.result_directory, cli.job_id, "failed", None)
+                .context("publish restart-safe failed deployment receipt")?;
+            Err(error)
+        }
+    }
+}
+
+fn acquire_generation_lock(generation_root: &Path) -> Result<fs::File> {
+    let root_metadata = fs::symlink_metadata(generation_root)
+        .context("inspect generation root before taking deployment lock")?;
+    // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !root_metadata.is_dir()
+        || root_metadata.file_type().is_symlink()
+        || root_metadata.uid() != effective_uid
+        || root_metadata.mode() & 0o022 != 0
+    {
+        bail!("generation root is not a secure directory owned by the build worker")
+    }
+
+    let lock_path = generation_root.join(".homekhelper-build.lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .context("open generation deployment lock")?;
+    let metadata = lock
+        .metadata()
+        .context("inspect generation deployment lock")?;
+    if !metadata.is_file() || metadata.uid() != effective_uid || metadata.mode() & 0o077 != 0 {
+        bail!("generation deployment lock is not a private regular file")
+    }
+    // SAFETY: `lock` owns a valid file descriptor and remains alive for the complete deployment;
+    // flock does not retain the descriptor after it is closed.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock generation deployment");
+    }
+    Ok(lock)
+}
+
+fn process_job(cli: &Cli) -> Result<Uuid> {
     let job = read_job(&cli.inbox, cli.job_id)?;
     let source = cli
         .inbox
@@ -145,52 +232,75 @@ fn main() -> Result<()> {
         .join(ARTIFACT_DIRECTORY);
     let staging_parent = cli.generation_root.join(".buildd-staging");
     let staging = staging_parent.join(cli.job_id.to_string());
-    if staging.exists() {
-        bail!("build job staging directory already exists")
-    }
     fs::create_dir_all(&staging_parent).context("create build staging parent")?;
-    copy_tree_without_links(&source, &staging)?;
-    harden_tree(&staging)?;
-    let generation_id = generation_id(&staging)?;
+    prepare_job_staging(&staging)?;
+    let result = (|| {
+        copy_tree_without_links(&source, &staging)?;
+        harden_tree(&staging)?;
+        let generation_id = generation_id(&staging)?;
+        if job
+            .generation_id
+            .is_some_and(|expected| expected != generation_id)
+        {
+            bail!("build job generation ID does not match its artifact")
+        }
 
-    run_corec(
-        &cli,
-        [
-            OsStr::new("verify"),
-            staging.as_os_str(),
-            OsStr::new("--trusted-public-key"),
-            cli.trusted_public_key.as_os_str(),
-        ],
-    )?;
-    run_corec(
-        &cli,
-        [
-            OsStr::new("install"),
-            staging.as_os_str(),
-            OsStr::new("--root"),
-            cli.generation_root.as_os_str(),
-            OsStr::new("--trusted-public-key"),
-            cli.trusted_public_key.as_os_str(),
-        ],
-    )?;
-    if job.activate {
-        activate_generation(&cli, generation_id)?;
+        run_corec(
+            cli,
+            [
+                OsStr::new("verify"),
+                staging.as_os_str(),
+                OsStr::new("--trusted-public-key"),
+                cli.trusted_public_key.as_os_str(),
+            ],
+        )?;
+        run_corec(
+            cli,
+            [
+                OsStr::new("install"),
+                staging.as_os_str(),
+                OsStr::new("--root"),
+                cli.generation_root.as_os_str(),
+                OsStr::new("--trusted-public-key"),
+                cli.trusted_public_key.as_os_str(),
+            ],
+        )?;
+        if job.activate {
+            activate_generation(cli, generation_id)?;
+        }
+        Ok(generation_id)
+    })();
+    let cleanup = remove_job_staging(&staging);
+    match (result, cleanup) {
+        (Ok(generation_id), Ok(())) => Ok(generation_id),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(error).context("remove completed job staging directory"),
+        (Err(error), Err(cleanup_error)) => Err(error).context(format!(
+            "job failed and staging cleanup also failed: {cleanup_error:#}"
+        )),
     }
-    fs::remove_dir_all(&staging).context("remove verified build staging directory")?;
-    // A completion receipt is intentionally written beside the daemon-owned job, rather than in
-    // the root-only generation store. It carries no authority: `corec` has already verified and
-    // installed the artifact. This lets the unprivileged daemon display durable job state while
-    // keeping installed generations inaccessible to it.
-    write_result(
-        &cli.inbox,
-        BuildResult {
-            job_id: cli.job_id,
-            generation_id,
-            activated: job.activate,
-        },
-    )?;
-    println!("processed signed generation {generation_id}");
-    Ok(())
+}
+
+/// Reuse the job's private staging name after an interrupted worker. A previous worker may have
+/// been killed after creating only part of this directory; refusing it permanently would make
+/// retrying that job impossible. The parent is protected by the generation-root ownership check,
+/// and this helper never follows a staging symlink.
+fn prepare_job_staging(staging: &Path) -> Result<()> {
+    remove_job_staging(staging)
+}
+
+fn remove_job_staging(staging: &Path) -> Result<()> {
+    match fs::symlink_metadata(staging) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("job staging path must not be a symbolic link")
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            fs::remove_dir_all(staging).context("remove stale per-job staging directory")
+        }
+        Ok(_) => bail!("job staging path must be a directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("inspect per-job staging path"),
+    }
 }
 
 fn require_root() -> Result<()> {
@@ -209,6 +319,7 @@ fn validate_cli_paths(cli: &Cli) -> Result<()> {
         ("corec", &cli.corec),
         ("trusted public key", &cli.trusted_public_key),
         ("state subvolume", &cli.state_subvolume),
+        ("result directory", &cli.result_directory),
         ("managed parent", &cli.managed_parent),
     ] {
         if !path.is_absolute() {
@@ -220,6 +331,71 @@ fn validate_cli_paths(cli: &Cli) -> Result<()> {
         bail!("buildd health URL is fixed")
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn validate_result_directory(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path).context("inspect generation result directory")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("generation result directory must be a real directory")
+    }
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 || metadata.mode() & 0o005 != 0o005 {
+        bail!(
+            "generation result directory must be root-owned, readable by the daemon, and not group/world writable"
+        )
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_result_directory(_: &Path) -> Result<()> {
+    bail!("restart-safe generation receipts require a supported Unix filesystem")
+}
+
+#[derive(serde::Serialize)]
+struct BuildResult {
+    job_id: Uuid,
+    state: &'static str,
+    generation_id: Option<Uuid>,
+    message: Option<&'static str>,
+}
+
+fn publish_result(
+    directory: &Path,
+    job_id: Uuid,
+    state: &'static str,
+    generation_id: Option<Uuid>,
+) -> Result<()> {
+    validate_result_directory(directory)?;
+    let destination = directory.join(format!("{job_id}.json"));
+    let temporary = directory.join(format!(".{job_id}.{}.tmp", Uuid::new_v4()));
+    let result = BuildResult {
+        job_id,
+        state,
+        generation_id,
+        message: (state == "failed").then_some("Deployment failed; inspect the server journal."),
+    };
+    let bytes = serde_json::to_vec(&result)?;
+    let publish = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        // Rename is atomic and replaces a leaf symlink itself; it never follows that link. The
+        // UUID destination is derived only from this worker's validated job ID.
+        fs::rename(&temporary, &destination).context("atomically publish job receipt")?;
+        fs::File::open(directory)?.sync_all()?;
+        Ok(())
+    })();
+    if publish.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    publish
 }
 
 #[cfg(target_os = "linux")]
@@ -297,14 +473,73 @@ fn activate_generation(_: &Cli, _: Uuid) -> Result<()> {
 
 fn read_job(inbox: &Path, id: Uuid) -> Result<BuildJob> {
     let path = inbox.join(format!("{id}.json"));
-    let metadata = fs::symlink_metadata(&path).context("inspect build job")?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&path)
+        .context("open build job without following links")?;
+    let metadata = file.metadata().context("inspect opened build job")?;
+    if !metadata.is_file() {
         bail!("build job must be a regular file")
     }
-    let job: BuildJob = serde_json::from_slice(&fs::read(path).context("read build job")?)?;
+    if metadata.len() > MAX_BUILD_JOB_BYTES {
+        bail!("build job exceeds its size limit")
+    }
+    // Bound the read as well as checking the initial file size: the daemon owns the inbox and
+    // could otherwise grow a job after the metadata check while this privileged worker reads it.
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_BUILD_JOB_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("read bounded build job")?;
+    if bytes.len() as u64 > MAX_BUILD_JOB_BYTES {
+        bail!("build job exceeds its size limit")
+    }
+    let job: BuildJob = serde_json::from_slice(&bytes)?;
     if job.format_version != JOB_FORMAT_VERSION {
         bail!("unsupported build job format")
     }
+    let plugin_operation_metadata_is_valid = match job.plugin_operation.as_deref() {
+        Some("install") => job.plugin_id.is_some() && job.version_requirement.is_some(),
+        Some("remove") => job.plugin_id.is_some() && job.version_requirement.is_none(),
+        Some(_) => false,
+        None => true,
+    };
+    if job.plugin_id.as_ref().is_some_and(|plugin_id| {
+        plugin_id.is_empty()
+            || plugin_id.len() > 128
+            || !plugin_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    }) || job.version_requirement.as_ref().is_some_and(|requirement| {
+        requirement.len() > 128 || semver::VersionReq::parse(requirement).is_err()
+    }) || job
+        .plugin_operation
+        .as_deref()
+        .is_some_and(|operation| !matches!(operation, "install" | "remove"))
+        || !plugin_operation_metadata_is_valid
+        || job
+            .message
+            .as_ref()
+            .is_some_and(|message| message.len() > 512)
+        || job.state.as_deref().is_some_and(|state| {
+            !matches!(
+                state,
+                "building" | "staging" | "staged" | "installing" | "failed" | "completed"
+            )
+        })
+    {
+        bail!("build job metadata is invalid")
+    }
+    let _validated_metadata = (
+        &job.plugin_id,
+        &job.version_requirement,
+        &job.plugin_operation,
+        &job.state,
+        &job.generation_id,
+        &job.builder_base_generation_id,
+        &job.builder_base_generation_pinned,
+        &job.message,
+    );
     Ok(job)
 }
 
@@ -380,20 +615,6 @@ where
     Ok(())
 }
 
-fn write_result(inbox: &Path, result: BuildResult) -> Result<()> {
-    let directory = inbox.join("build-results");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("{}.json", result.job_id));
-    fs::write(path, serde_json::to_vec_pretty(&result)?)?;
-    // The daemon created this inbox directory and needs to read the non-authoritative receipt.
-    // Do not leave it at the systemd worker's root-only umask.
-    fs::set_permissions(
-        directory.join(format!("{}.json", result.job_id)),
-        fs::Permissions::from_mode(0o644),
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,11 +631,99 @@ mod tests {
         std::env::temp_dir().join(format!("homekhelper-buildd-{label}-{nonce}"))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn generation_deployments_are_serialized_across_worker_processes() {
+        use std::{process::Stdio, time::Duration};
+
+        let root = temporary_directory("generation-lock");
+        fs::create_dir_all(&root).unwrap();
+        let first_lock = acquire_generation_lock(&root).unwrap();
+        let marker = root.join("second-worker-acquired");
+        let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::generation_lock_child_process",
+                "--nocapture",
+            ])
+            .env("HOMEKHELPER_GENERATION_LOCK_TEST_ROOT", &root)
+            .env("HOMEKHELPER_GENERATION_LOCK_TEST_MARKER", &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(worker.try_wait().unwrap().is_none());
+        assert!(!marker.exists());
+        drop(first_lock);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while worker.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if worker.try_wait().unwrap().is_none() {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            panic!("second build worker did not acquire the released lock");
+        }
+        assert!(worker.wait().unwrap().success());
+        assert!(marker.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_lock_child_process() {
+        let (Some(root), Some(marker)) = (
+            std::env::var_os("HOMEKHELPER_GENERATION_LOCK_TEST_ROOT"),
+            std::env::var_os("HOMEKHELPER_GENERATION_LOCK_TEST_MARKER"),
+        ) else {
+            return;
+        };
+        let _lock = acquire_generation_lock(Path::new(&root)).unwrap();
+        fs::write(marker, b"acquired").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_lock_refuses_symlink_files_and_roots() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary_directory("generation-lock-symlink");
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("target");
+        fs::write(&target, "protected").unwrap();
+        symlink(&target, root.join(".homekhelper-build.lock")).unwrap();
+        assert!(acquire_generation_lock(&root).is_err());
+
+        let linked_root = temporary_directory("generation-root-symlink");
+        symlink(&root, &linked_root).unwrap();
+        assert!(acquire_generation_lock(&linked_root).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "protected");
+        fs::remove_file(linked_root).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn job_format_and_identity_are_strict() {
         let job: BuildJob =
             serde_json::from_str(r#"{"format_version":1,"activate":false}"#).unwrap();
         assert!(!job.activate);
+        assert_eq!(job.builder_base_generation_id, None);
+        assert!(!job.builder_base_generation_pinned);
+        let pinned_generation = Uuid::new_v4();
+        let pinned_job: BuildJob = serde_json::from_value(serde_json::json!({
+            "format_version": 1,
+            "activate": false,
+            "builder_base_generation_id": pinned_generation,
+            "builder_base_generation_pinned": true
+        }))
+        .unwrap();
+        assert_eq!(
+            pinned_job.builder_base_generation_id,
+            Some(pinned_generation)
+        );
+        assert!(pinned_job.builder_base_generation_pinned);
         assert!(
             serde_json::from_str::<BuildJob>(r#"{"format_version":2,"activate":false}"#).is_ok()
         );
@@ -424,6 +733,68 @@ mod tests {
             )
             .is_err()
         );
+        let removal_job: BuildJob = serde_json::from_str(
+            r#"{"format_version":1,"activate":true,"plugin_id":"example.notify","plugin_operation":"remove"}"#,
+        )
+        .unwrap();
+        assert_eq!(removal_job.plugin_operation.as_deref(), Some("remove"));
+        let invalid_operation_inbox = temporary_directory("invalid-plugin-operation");
+        fs::create_dir_all(&invalid_operation_inbox).unwrap();
+        let invalid_operation_id = Uuid::new_v4();
+        fs::write(
+            invalid_operation_inbox.join(format!("{invalid_operation_id}.json")),
+            r#"{"format_version":1,"activate":true,"plugin_operation":"shell"}"#,
+        )
+        .unwrap();
+        assert!(read_job(&invalid_operation_inbox, invalid_operation_id).is_err());
+        fs::remove_dir_all(invalid_operation_inbox).unwrap();
+
+        let inbox = temporary_directory("job-metadata");
+        fs::create_dir_all(&inbox).unwrap();
+        let id = Uuid::new_v4();
+        fs::write(
+            inbox.join(format!("{id}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "format_version": 1,
+                "activate": true,
+                "plugin_id": "example.notify",
+                "version_requirement": "^1.2.0",
+                "state": "staging",
+                "generation_id": Uuid::new_v4(),
+                "message": null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_job(&inbox, id).unwrap().state.as_deref(),
+            Some("staging")
+        );
+        fs::remove_dir_all(inbox).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_job_reader_rejects_symlinks_and_oversized_files_before_parsing() {
+        use std::os::unix::fs::symlink;
+
+        let inbox = temporary_directory("bounded-job");
+        fs::create_dir_all(&inbox).unwrap();
+
+        let linked_id = Uuid::new_v4();
+        let outside = inbox.join("outside.json");
+        fs::write(&outside, r#"{"format_version":1,"activate":false}"#).unwrap();
+        symlink(&outside, inbox.join(format!("{linked_id}.json"))).unwrap();
+        assert!(read_job(&inbox, linked_id).is_err());
+
+        let oversized_id = Uuid::new_v4();
+        fs::write(
+            inbox.join(format!("{oversized_id}.json")),
+            vec![b' '; MAX_BUILD_JOB_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(read_job(&inbox, oversized_id).is_err());
+        fs::remove_dir_all(inbox).unwrap();
     }
 
     #[test]
@@ -466,6 +837,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn interrupted_job_staging_is_recovered_without_following_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary_directory("staging-recovery");
+        let staging = root.join(Uuid::new_v4().to_string());
+        fs::create_dir_all(staging.join("partial/nested")).unwrap();
+        fs::write(staging.join("partial/nested/payload"), b"interrupted").unwrap();
+
+        prepare_job_staging(&staging).unwrap();
+        assert!(!staging.exists());
+        let source = root.join("source");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/payload"), b"fresh").unwrap();
+        copy_tree_without_links(&source, &staging).unwrap();
+        assert_eq!(fs::read(staging.join("nested/payload")).unwrap(), b"fresh");
+
+        let protected = root.join("protected");
+        fs::write(&protected, b"keep").unwrap();
+        fs::remove_dir_all(&staging).unwrap();
+        symlink(&protected, &staging).unwrap();
+        assert!(prepare_job_staging(&staging).is_err());
+        assert_eq!(fs::read(&protected).unwrap(), b"keep");
+
+        fs::remove_file(staging).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn hardening_preserves_executable_payloads_while_removing_write_for_others() {
         use std::os::unix::fs::PermissionsExt;
         let root = temporary_directory("permissions");
@@ -484,6 +884,66 @@ mod tests {
             fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
             0o644
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_publication_replaces_a_symlink_without_following_its_target() {
+        use std::os::unix::fs::symlink;
+
+        // The production writer intentionally requires root-owned trust material. Root is
+        // required here to exercise the same checks as the service-managed integration test.
+        // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let root = temporary_directory("receipt-link");
+        fs::create_dir_all(&root).unwrap();
+        let protected = root.join("protected");
+        fs::write(&protected, "unchanged").unwrap();
+        let id = Uuid::new_v4();
+        symlink(&protected, root.join(format!("{id}.json"))).unwrap();
+
+        publish_result(&root, id, "failed", None).unwrap();
+        assert_eq!(fs::read_to_string(&protected).unwrap(), "unchanged");
+        assert!(
+            !fs::symlink_metadata(root.join(format!("{id}.json")))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_contains_only_the_workers_job_and_is_published_durably() {
+        // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let root = temporary_directory("receipt");
+        fs::create_dir_all(&root).unwrap();
+        let id = Uuid::new_v4();
+        let generation_id = Uuid::new_v4();
+        publish_result(&root, id, "completed", Some(generation_id)).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(format!("{id}.json"))).unwrap()).unwrap();
+        assert_eq!(value["job_id"], id.to_string());
+        assert_eq!(value["generation_id"], generation_id.to_string());
+        assert_eq!(value["state"], "completed");
+        let metadata = fs::metadata(root.join(format!("{id}.json"))).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(metadata.uid(), 0);
+        assert_eq!(metadata.mode() & 0o777, 0o644);
         fs::remove_dir_all(root).unwrap();
     }
 }

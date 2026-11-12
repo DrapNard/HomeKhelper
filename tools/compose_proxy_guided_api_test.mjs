@@ -1,0 +1,255 @@
+#!/usr/bin/env node
+// Focused, local UI/API fixture for guided Compose proxy publication.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const publishedPorts = source.slice(
+  source.indexOf('function catalogPublishedPorts('),
+  source.indexOf('async function applyCatalogProxyRoutePlan('),
+);
+const composeHelpers = source.slice(
+  source.indexOf('async function updateCatalogWorkloadWithRollback('),
+  source.indexOf('function renderComposeImportEditor('),
+);
+const managerField = source.slice(
+  source.indexOf('function managerTextField('),
+  source.indexOf('function shareEditor('),
+);
+
+class FakeElement {
+  constructor(tagName) {
+    this.tagName = tagName;
+    this.children = [];
+    this.value = '';
+    this.checked = false;
+    this.hidden = false;
+    this.required = false;
+    this.textContent = '';
+  }
+
+  append(...children) {
+    this.children.push(...children);
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  querySelectorAll(selector) {
+    const result = [];
+    const visit = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.tagName === selector) result.push(node);
+      for (const child of node.children || []) visit(child);
+    };
+    visit(this);
+    return result;
+  }
+}
+
+const document = {
+  createElement: (tagName) => new FakeElement(tagName),
+  createTextNode: (textContent) => ({ textContent }),
+};
+const providers = ['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'];
+const context = vm.createContext({
+  URL,
+  document,
+  visiblePluginIds: new Set(['vpn.reverse-proxy', ...providers]),
+  errorMessage: (error, fallback) => error?.message || fallback,
+  pluginOperation: async () => ({}),
+  runtimePluginId: (runtime) => `containers.${runtime}`,
+  parseRuntimeContainerNames: (result) => {
+    const output = typeof result?.output === 'string' ? result.output : '[]';
+    const records = JSON.parse(output);
+    return records.flatMap((record) => {
+      const names = record.Names ?? record.Name ?? record.name ?? record.names;
+      return Array.isArray(names) ? names : typeof names === 'string' ? names.split(',') : [];
+    });
+  },
+});
+vm.runInContext(`${publishedPorts}\n${composeHelpers}\n${managerField}`, context);
+
+function chooseThroughGuidedEditor(appId, providerId, exposure) {
+  const item = {
+    id: appId,
+    next: {
+      package: {
+        deployment: {
+          ports: [
+            { host_port: 18080, container_port: 8080, protocol: 'tcp' },
+            { host_port: 5353, container_port: 5353, protocol: 'udp' },
+          ],
+        },
+      },
+    },
+  };
+  const editor = context.renderComposeProxyFields(item);
+  assert.ok(editor, 'guided editor exposes proxy choices for a TCP-published Compose service');
+  const inputs = editor.fieldset.querySelectorAll('input');
+  const selects = editor.fieldset.querySelectorAll('select');
+  inputs[0].checked = true;
+  inputs[1].value = 'web.example.test';
+  inputs[2].value = '100.64.0.10';
+  inputs[3].value = '0.0.0.0';
+  inputs[4].value = '203.0.113.10';
+  selects[0].value = providerId;
+  selects[1].value = exposure;
+  const configuration = editor.read();
+  const itemForRoutes = { id: appId, next: item.next };
+  return {
+    item: itemForRoutes,
+    configuration,
+    publications: context.composeProxyPublicationInputs(itemForRoutes, configuration),
+  };
+}
+
+function createFailureFixture(providerId, publications) {
+  const appId = publications[0].app_id;
+  const entry = {
+    manifest_version: 1,
+    id: appId,
+    name: 'Guided Compose service',
+    runtime: 'docker',
+    description: 'Fixture service',
+    package: {
+      format_version: 1,
+      image: `registry.example/app@sha256:${'a'.repeat(64)}`,
+      deployment: {
+        ports: [{ host_port: 18080, container_port: 8080, protocol: 'tcp' }],
+        volumes: [],
+        networks: [],
+      },
+    },
+  };
+  const unrelatedRoute = {
+    id: 'unrelated-manual-route',
+    app_id: 'another-app',
+    provider_id: providerId,
+    hostname: 'manual.example.test',
+    bind_address: '100.64.0.2',
+    upstream_port: 9000,
+    mode: 'vpn_only',
+  };
+  let routes = [unrelatedRoute];
+  let exposures = [];
+  let apps = [];
+  let catalog = [];
+  let containerPresent = false;
+  let providerApplyCount = 0;
+  let exposureApplyCount = 0;
+  const events = [];
+  const operation = async (plugin, name, input) => {
+    events.push({ plugin, operation: name, input });
+    if (plugin === 'apps.core') {
+      if (name === 'upsert') apps.push(input);
+      else if (name === 'upsert_catalog') catalog.push(input);
+      else if (name === 'list') return [...apps];
+      else if (name === 'list_catalog') return [...catalog];
+      else if (name === 'remove') apps = apps.filter((app) => app.id !== input.id);
+      else if (name === 'remove_catalog') catalog = catalog.filter((entry) => entry.id !== input.id);
+      return {};
+    }
+    if (plugin === 'containers.docker') {
+      if (name === 'list') {
+        return {
+          output: JSON.stringify(containerPresent ? [{ Names: [appId], State: 'running' }] : []),
+        };
+      }
+      if (name === 'create') containerPresent = true;
+      if (name === 'remove') containerPresent = false;
+      return {};
+    }
+    if (plugin === 'vpn.reverse-proxy') {
+      if (name === 'list') return [...routes];
+      if (name === 'upsert') {
+        const index = routes.findIndex((route) => route.id === input.id);
+        if (index < 0) routes.push(input);
+        else routes[index] = input;
+        return input;
+      }
+      if (name === 'remove') routes = routes.filter((route) => route.id !== input.id);
+      return {};
+    }
+    if (plugin === providerId && name === 'apply') {
+      providerApplyCount += 1;
+      if (providerApplyCount === 1) throw new Error(`injected ${providerId} apply failure`);
+      return { applied: true };
+    }
+    if (plugin === 'network.external-exposure') {
+      if (name === 'upsert') exposures.push(input);
+      else if (name === 'list') return [...exposures];
+      else if (name === 'apply') {
+        exposureApplyCount += 1;
+        throw new Error(`injected ${providerId} apply failure`);
+      } else if (name === 'disable' || name === 'remove') {
+        exposures = exposures.filter((exposure) => exposure.id !== input.id);
+      }
+      return {};
+    }
+    return {};
+  };
+  context.pluginOperation = operation;
+  return {
+    entry,
+    events,
+    routes: () => routes,
+    apps: () => apps,
+    catalog: () => catalog,
+    containerPresent: () => containerPresent,
+    providerApplyCount: () => providerApplyCount,
+    exposureApplyCount: () => exposureApplyCount,
+    exposures: () => exposures,
+    unrelatedRoute,
+  };
+}
+
+for (const providerId of providers) {
+  for (const exposure of ['vpn', 'external', 'both']) {
+    const appId = `compose-${providerId.endsWith('caddy') ? 'caddy' : 'traefik'}-${exposure}`;
+    const guided = chooseThroughGuidedEditor(appId, providerId, exposure);
+    assert.ok(guided.configuration.enabled);
+    assert.equal(guided.publications[0].provider_id, providerId);
+    assert.equal(guided.publications[0].upstream_port, 18080);
+    assert.equal(
+      guided.publications.length,
+      exposure === 'both' ? 2 : 1,
+      `${providerId} ${exposure} selection yields the expected route count`,
+    );
+    const actualModes = [...guided.publications.map((route) => route.mode)].sort().join(',');
+    const expectedModes = Array(guided.publications.length).fill('vpn_only').join(',');
+    assert.equal(actualModes, expectedModes);
+    assert.equal(
+      guided.item.proxyExposurePlan.length,
+      exposure === 'vpn' ? 0 : 1,
+      `${exposure} selection creates the expected DNS/exposure intents`,
+    );
+
+    const fixture = createFailureFixture(providerId, guided.publications);
+    const workload = { id: appId, next: fixture.entry };
+    await assert.rejects(
+      context.createComposeWorkload(
+        workload,
+        'containers.docker',
+        'https://web.example.test',
+        guided.publications,
+        guided.item.proxyExposurePlan,
+      ),
+      new RegExp(`injected ${providerId.replaceAll('.', '\\.') } apply failure`),
+      `${providerId} ${exposure} failure should trigger workload and route rollback`,
+    );
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(fixture.routes())),
+      JSON.parse(JSON.stringify([fixture.unrelatedRoute])),
+    );
+    assert.deepEqual(fixture.apps(), []);
+    assert.deepEqual(fixture.catalog(), []);
+    assert.equal(fixture.containerPresent(), false);
+    assert.deepEqual(fixture.exposures(), []);
+    assert.equal(fixture.exposureApplyCount(), exposure === 'vpn' ? 0 : 1);
+  }
+}
+
+console.log('Compose proxy guided/API fixture: Caddy and Traefik VPN, external HTTPS, both, and rollback passed.');

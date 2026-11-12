@@ -11,3 +11,5 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
+homekhelper-module-storage = { path = "../storage" }
+tokio.workspace = true

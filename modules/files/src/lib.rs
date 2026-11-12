@@ -6,11 +6,13 @@ use homekhelper_plugin_api::{
 };
 use std::{
     fs,
+    io::{Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
 const MAX_BINARY_TRANSFER_BYTES: usize = 12 * 1024 * 1024;
+const MAX_BINARY_CHUNK_BYTES: usize = 1024 * 1024;
 
 pub struct FilesPlugin {
     root: PathBuf,
@@ -21,49 +23,80 @@ impl FilesPlugin {
     }
     fn path(&self, value: &str, allow_missing: bool) -> Result<PathBuf> {
         let relative = Path::new(value);
-        if relative.is_absolute()
+        if value.contains('\\')
+            || value.chars().any(char::is_control)
+            || (!value.is_empty()
+                && value
+                    .split('/')
+                    .any(|part| part.is_empty() || matches!(part, "." | "..")))
+            || relative.is_absolute()
             || relative.components().any(|c| {
                 matches!(
                     c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    Component::CurDir
+                        | Component::ParentDir
+                        | Component::RootDir
+                        | Component::Prefix(_)
                 )
             })
         {
-            return Err(anyhow!("path escapes managed data root"));
+            return Err(anyhow!("path is ambiguous or escapes managed data root"));
         }
         fs::create_dir_all(&self.root)?;
         let root = fs::canonicalize(&self.root)?;
-        let candidate = root.join(relative);
-        if candidate.exists() {
-            let canonical = fs::canonicalize(&candidate)?;
-            if !canonical.starts_with(&root) {
-                return Err(anyhow!("symlink escapes managed data root"));
+        let components = relative
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => Some(part),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut current = root;
+        for (index, component) in components.iter().enumerate() {
+            current.push(component);
+            let is_leaf = index + 1 == components.len();
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_missing => {
+                    if is_leaf {
+                        return Ok(current);
+                    }
+                    match fs::create_dir(&current) {
+                        Ok(()) => fs::symlink_metadata(&current)?,
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            fs::symlink_metadata(&current)?
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if metadata.file_type().is_symlink() {
+                return Err(anyhow!("symbolic links are not valid managed file paths"));
             }
-            Ok(canonical)
-        } else if allow_missing {
-            let parent = candidate.parent().ok_or_else(|| anyhow!("invalid path"))?;
-            fs::create_dir_all(parent)?;
-            let canonical_parent = fs::canonicalize(parent)?;
-            if !canonical_parent.starts_with(&root) {
-                return Err(anyhow!("parent escapes managed data root"));
+            if !is_leaf && !metadata.is_dir() {
+                return Err(anyhow!("managed file path parent is not a directory"));
             }
-            Ok(canonical_parent.join(
-                candidate
-                    .file_name()
-                    .ok_or_else(|| anyhow!("invalid path"))?,
-            ))
-        } else {
-            Err(anyhow!("path does not exist"))
         }
+        Ok(current)
     }
 
     fn resource_path(value: &str) -> Result<String> {
         let relative = Path::new(value);
-        if relative.is_absolute()
+        if value.contains('\\')
+            || value.chars().any(char::is_control)
+            || (!value.is_empty()
+                && value
+                    .split('/')
+                    .any(|part| part.is_empty() || matches!(part, "." | "..")))
+            || relative.is_absolute()
             || relative.components().any(|component| {
                 matches!(
                     component,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    Component::CurDir
+                        | Component::ParentDir
+                        | Component::RootDir
+                        | Component::Prefix(_)
                 )
             })
         {
@@ -73,7 +106,6 @@ impl FilesPlugin {
             .components()
             .filter_map(|component| match component {
                 Component::Normal(part) => part.to_str(),
-                Component::CurDir => None,
                 _ => None,
             })
             .collect();
@@ -128,6 +160,14 @@ impl Plugin for FilesPlugin {
                 kind: OperationKind::Query,
                 capability: "files.read".into(),
                 input_example: serde_json::json!({"path":"photos/image.jpg"}),
+            },
+            PluginOperation {
+                id: "read_chunk".into(),
+                title: "Read file chunk".into(),
+                description: "Read a bounded chunk for large browser downloads.".into(),
+                kind: OperationKind::Query,
+                capability: "files.read".into(),
+                input_example: serde_json::json!({"path":"photos/archive.zip","offset":0,"limit":1048576}),
             },
             PluginOperation {
                 id: "write_text".into(),
@@ -219,6 +259,34 @@ impl Plugin for FilesPlugin {
                     return Err(anyhow!("file exceeds the 12 MiB browser transfer limit"));
                 }
                 Ok(serde_json::json!({"base64": STANDARD.encode(bytes)}))
+            }
+            "read_chunk" => {
+                let path = self.path(rel, false)?;
+                let offset = input
+                    .get("offset")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| anyhow!("read offset is required"))?;
+                let limit = input
+                    .get("limit")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|limit| usize::try_from(limit).ok())
+                    .filter(|limit| (1..=MAX_BINARY_CHUNK_BYTES).contains(limit))
+                    .ok_or_else(|| anyhow!("chunk limit must be between 1 byte and 1 MiB"))?;
+                let mut file = fs::File::open(path)?;
+                let size = file.metadata()?.len();
+                if offset > size {
+                    return Err(anyhow!("read offset is beyond end of file"));
+                }
+                file.seek(SeekFrom::Start(offset))?;
+                let available = usize::try_from((size - offset).min(limit as u64))?;
+                let mut bytes = vec![0; available];
+                let count = file.read(&mut bytes)?;
+                bytes.truncate(count);
+                Ok(serde_json::json!({
+                    "base64": STANDARD.encode(bytes),
+                    "size": size,
+                    "next_offset": offset + count as u64
+                }))
             }
             "write_text" => {
                 let p = self.path(rel, true)?;
@@ -357,6 +425,25 @@ mod tests {
                 .unwrap()["base64"],
             "AAEC/w=="
         );
+        let chunk = plugin
+            .invoke(
+                "read_chunk",
+                serde_json::json!({"path":"uploads/data.bin","offset":2,"limit":2}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunk["base64"], "Av8=");
+        assert_eq!(chunk["size"], 4);
+        assert_eq!(chunk["next_offset"], 4);
+        assert!(
+            plugin
+                .invoke(
+                    "read_chunk",
+                    serde_json::json!({"path":"uploads/data.bin","offset":5,"limit":2}),
+                )
+                .await
+                .is_err()
+        );
         assert!(
             plugin
                 .invoke(
@@ -389,12 +476,41 @@ mod tests {
 
     #[test]
     fn authorization_resource_cannot_escape_the_managed_root() {
-        assert_eq!(
-            FilesPlugin::resource_path("notes/./hello.txt").unwrap(),
-            "file:/notes/hello.txt"
-        );
+        assert_eq!(FilesPlugin::resource_path("").unwrap(), "file:/");
+        assert!(FilesPlugin::resource_path("notes/./hello.txt").is_err());
+        assert!(FilesPlugin::resource_path("notes//hello.txt").is_err());
         assert!(FilesPlugin::resource_path("../outside").is_err());
         assert!(FilesPlugin::resource_path("/etc/passwd").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_paths_refuse_internal_symlink_aliases() {
+        use std::os::unix::fs::symlink;
+        let (plugin, root) = plugin();
+        fs::create_dir_all(root.join("private")).unwrap();
+        fs::write(root.join("private/secret.txt"), b"secret").unwrap();
+        symlink(root.join("private"), root.join("shortcut")).unwrap();
+
+        assert!(
+            plugin
+                .invoke(
+                    "read_text",
+                    serde_json::json!({"path":"shortcut/secret.txt"})
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "write_text",
+                    serde_json::json!({"path":"shortcut/other.txt","content":"x"})
+                )
+                .await
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[tokio::test]

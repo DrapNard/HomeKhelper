@@ -1,14 +1,16 @@
 use async_trait::async_trait;
 use axum::{
     Form, Json, Router,
+    body::Body,
     extract::{
-        ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade,
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State,
+        WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header::CACHE_CONTROL},
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{delete, get, patch, post, put},
+    routing::{any, delete, get, patch, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
@@ -18,9 +20,13 @@ use homekhelper_oidc_provider::{
     AuthorizationRequest as ProviderAuthorizationRequest, OidcProviderService, RegisterClient,
     TokenRequest as ProviderTokenRequest,
 };
-use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, OperationKind};
+use homekhelper_plugin_api::{
+    FileOpenAccess, FileOpenTarget, InvocationAuthorizer, InvocationContext, OperationKind,
+    TrustedPolicyContext, UiContribution,
+};
 use homekhelper_webauthn::PasskeyService;
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
@@ -36,6 +42,9 @@ pub trait ExternalPluginController: Send + Sync {
     fn list(&self) -> anyhow::Result<Vec<ExternalPluginStatus>>;
     fn contains(&self, id: &str) -> bool;
     async fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()>;
+    fn validate_removal(&self, _id: &str) -> anyhow::Result<()> {
+        anyhow::bail!("safe plugin removal is unavailable")
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -46,6 +55,20 @@ pub struct ExternalPluginStatus {
     pub kind: String,
     pub enabled: bool,
     pub loaded: bool,
+    /// Direct package dependencies declared by this plugin.
+    pub dependencies: Vec<String>,
+    /// Enabled packages that would be broken by disabling this plugin.
+    pub enabled_dependents: Vec<String>,
+    /// Whether every direct dependency is both enabled and loaded.
+    pub dependencies_ready: bool,
+}
+
+#[derive(Serialize)]
+struct PluginOperationDescriptor {
+    #[serde(flatten)]
+    operation: homekhelper_plugin_api::PluginOperation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_schema: Option<serde_json::Value>,
 }
 
 /// Status for an authenticated, staged signed-generation deployment. The artifact itself is not
@@ -56,6 +79,23 @@ pub struct GenerationJobStatus {
     pub activate: bool,
     pub state: String,
     pub generation_id: Option<String>,
+    /// Safe, actionable summary for failed deployments; never contains helper logs or secrets.
+    pub message: Option<String>,
+    /// Present only for typed plugin-builder jobs, allowing the UI to recover after a restart.
+    pub plugin_id: Option<String>,
+    pub version_requirement: Option<String>,
+    /// `install` or `remove` for typed trusted-builder jobs.
+    pub plugin_operation: Option<String>,
+}
+
+/// Public metadata for one operator-pinned plugin-builder response key. Public key bytes are not
+/// returned; the administrator enters them only during an explicit overlap-rotation operation.
+#[derive(Clone, Serialize)]
+pub struct PluginBuilderTrustKeyStatus {
+    pub label: String,
+    pub fingerprint: String,
+    pub active: bool,
+    pub added_at_unix_seconds: u64,
 }
 
 #[derive(Clone)]
@@ -67,6 +107,41 @@ pub struct GenerationArtifactFile {
 #[async_trait]
 pub trait GenerationJobController: Send + Sync {
     fn list(&self) -> anyhow::Result<Vec<GenerationJobStatus>>;
+    fn plugin_builder_configured(&self) -> bool {
+        false
+    }
+    fn plugin_builder_trust_status(&self) -> anyhow::Result<Vec<PluginBuilderTrustKeyStatus>> {
+        anyhow::bail!("plugin builder trust management is unavailable")
+    }
+    fn add_plugin_builder_trust_key(
+        &self,
+        _label: &str,
+        _public_key_base64: &str,
+        _fingerprint_confirmation: &str,
+    ) -> anyhow::Result<PluginBuilderTrustKeyStatus> {
+        anyhow::bail!("plugin builder trust management is unavailable")
+    }
+    fn revoke_plugin_builder_trust_key(
+        &self,
+        _fingerprint: &str,
+    ) -> anyhow::Result<PluginBuilderTrustKeyStatus> {
+        anyhow::bail!("plugin builder trust management is unavailable")
+    }
+    async fn install_plugin(
+        &self,
+        _job_id: &str,
+        _plugin_id: &str,
+        _version_requirement: &str,
+    ) -> anyhow::Result<GenerationJobStatus> {
+        anyhow::bail!("trusted plugin builder is not configured")
+    }
+    async fn remove_plugin(
+        &self,
+        _job_id: &str,
+        _plugin_id: &str,
+    ) -> anyhow::Result<GenerationJobStatus> {
+        anyhow::bail!("trusted plugin builder does not support removal")
+    }
     async fn create(&self, activate: bool) -> anyhow::Result<GenerationJobStatus>;
     async fn stage(
         &self,
@@ -74,6 +149,95 @@ pub trait GenerationJobController: Send + Sync {
         files: Vec<GenerationArtifactFile>,
     ) -> anyhow::Result<GenerationJobStatus>;
     async fn start(&self, id: &str) -> anyhow::Result<GenerationJobStatus>;
+}
+
+#[derive(Clone, Serialize)]
+pub struct OpenVsCodeApiSession {
+    pub id: String,
+    pub origin: String,
+    pub launch_url: String,
+    pub launch_token: String,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenVsCodeCommitOutcome {
+    Saved,
+    Conflict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenVsCodeCommitError {
+    Denied,
+    Failed,
+}
+
+#[async_trait]
+pub trait OpenVsCodeApiController: Send + Sync {
+    async fn start(
+        &self,
+        subject: &str,
+        selected_file: &str,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+        context: TrustedPolicyContext,
+    ) -> anyhow::Result<OpenVsCodeApiSession>;
+    async fn stop(&self, id: &str, subject: &str) -> anyhow::Result<bool>;
+    async fn commit(
+        &self,
+        id: &str,
+        subject: &str,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+        context: TrustedPolicyContext,
+    ) -> Result<OpenVsCodeCommitOutcome, OpenVsCodeCommitError>;
+}
+
+/// Streaming boundary for same-origin application proxying.
+///
+/// The API authenticates and authorizes browser requests before calling `proxy_browser_request`, removes
+/// HomeKhelper's browser-session and CSRF credentials, and strips the API route prefix from the
+/// request URI. The provider owns upstream selection, node tickets, peer authentication, and
+/// upstream response streaming. `proxy_node_request` must authenticate a short-lived, audience-bound node
+/// ticket itself; a browser session cookie is never a peer identity.
+#[async_trait]
+pub trait ApplicationProxyService: Send + Sync {
+    async fn proxy_browser_request(
+        &self,
+        app_id: &str,
+        subject: Subject,
+        trusted_context: TrustedPolicyContext,
+        request: Request,
+    ) -> anyhow::Result<Response>;
+
+    async fn proxy_node_request(&self, app_id: &str, request: Request) -> anyhow::Result<Response>;
+
+    async fn prepare_browser_websocket(
+        &self,
+        _app_id: &str,
+        _subject: Subject,
+        _trusted_context: TrustedPolicyContext,
+        _request: Request,
+        _protocols: Vec<String>,
+    ) -> anyhow::Result<Box<dyn PreparedApplicationWebSocket>> {
+        anyhow::bail!("application WebSocket proxy is unavailable")
+    }
+
+    async fn prepare_node_websocket(
+        &self,
+        _app_id: &str,
+        _request: Request,
+        _protocols: Vec<String>,
+    ) -> anyhow::Result<Box<dyn PreparedApplicationWebSocket>> {
+        anyhow::bail!("node WebSocket proxy is unavailable")
+    }
+}
+
+/// A fully authorized upstream WebSocket handshake, prepared before the browser receives 101.
+/// Implementations own the remote socket so handshake failures can still be returned as HTTP.
+#[async_trait]
+pub trait PreparedApplicationWebSocket: Send {
+    fn selected_protocol(&self) -> Option<&str>;
+    async fn bridge(self: Box<Self>, browser: WebSocket);
 }
 
 #[derive(Clone)]
@@ -88,6 +252,8 @@ pub struct ApiState {
     passkeys: Option<Arc<PasskeyApiConfiguration>>,
     external_plugins: Option<Arc<dyn ExternalPluginController>>,
     generation_jobs: Option<Arc<dyn GenerationJobController>>,
+    application_proxy: Option<Arc<dyn ApplicationProxyService>>,
+    openvscode: Option<Arc<dyn OpenVsCodeApiController>>,
 }
 
 #[derive(Clone)]
@@ -123,6 +289,8 @@ impl ApiState {
             passkeys: None,
             external_plugins: None,
             generation_jobs: None,
+            application_proxy: None,
+            openvscode: None,
         }
     }
 
@@ -161,6 +329,19 @@ impl ApiState {
         self.generation_jobs = Some(generation_jobs);
         self
     }
+
+    pub fn with_application_proxy(
+        mut self,
+        application_proxy: Arc<dyn ApplicationProxyService>,
+    ) -> Self {
+        self.application_proxy = Some(application_proxy);
+        self
+    }
+
+    pub fn with_openvscode(mut self, controller: Arc<dyn OpenVsCodeApiController>) -> Self {
+        self.openvscode = Some(controller);
+        self
+    }
 }
 
 const LOGIN_FAILURE_LIMIT: u8 = 5;
@@ -175,6 +356,11 @@ const GLOBAL_THEMES_NAMESPACE: &str = "ui.global-themes";
 const MAX_GLOBAL_THEME_BYTES: usize = 1024 * 1024;
 const MAX_GENERATION_ARTIFACT_FILES: usize = 4096;
 const MAX_GENERATION_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_APP_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROXY_HEADER_COUNT: usize = 64;
+const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
+const PROXY_SERVICE_TIMEOUT: Duration = Duration::from_secs(120);
 // This header is stripped and rebuilt by `trusted_request_context` for every routed request. It
 // is never accepted from the network as evidence of client identity.
 const TRUSTED_SOURCE_IP_HEADER: &str = "x-homekhelper-trusted-source-ip";
@@ -198,6 +384,16 @@ struct ApiInvocationAuthorizer {
 #[async_trait]
 impl InvocationAuthorizer for ApiInvocationAuthorizer {
     async fn can(&self, resource: &str, action: &str) -> anyhow::Result<bool> {
+        self.can_with_context(resource, action, &TrustedPolicyContext::default())
+            .await
+    }
+
+    async fn can_with_context(
+        &self,
+        resource: &str,
+        action: &str,
+        context: &TrustedPolicyContext,
+    ) -> anyhow::Result<bool> {
         Ok(self
             .core
             .policy
@@ -206,7 +402,7 @@ impl InvocationAuthorizer for ApiInvocationAuthorizer {
                 &PolicyRequest {
                     resource: resource.into(),
                     action: action.into(),
-                    context: Default::default(),
+                    context: context.as_map().clone(),
                 },
             )
             .await
@@ -283,8 +479,30 @@ struct LoginRequest {
 }
 
 #[derive(Deserialize)]
-struct HostAccessTokenRequest {
+struct BrowserRecoveryRequest {
+    username: String,
+    recovery_code: String,
+    new_password: String,
+}
+
+#[derive(Deserialize)]
+struct HostAccessChallengeRequest {
     password: String,
+}
+
+#[derive(Serialize)]
+struct HostAccessChallengeResponse {
+    requires_passkey: bool,
+    ceremony_id: Option<String>,
+    public_key: Option<webauthn_rs::prelude::RequestChallengeResponse>,
+    token: Option<String>,
+    expires_at_unix: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct AppOpenRedemptionForm {
+    /// The signed, one-use handoff is submitted in the POST body and never placed in a URL.
+    handoff: String,
 }
 
 #[derive(Deserialize)]
@@ -483,7 +701,7 @@ async fn security_headers(mut response: Response, external_tls: bool) -> Respons
         // App embeds are created only from administrator-managed, HTTP(S)-validated launcher
         // records. The shell cannot execute their content because the iframe stays
         // cross-origin; plugin UIs still cannot inject arbitrary browser JavaScript.
-        ("default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'self'; frame-src http: https:; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'")
+        ("default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self'; form-action 'self' https:; frame-ancestors 'self'; frame-src http: https:; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'")
             .parse()
             .expect("static CSP header is valid"),
     );
@@ -792,6 +1010,218 @@ async fn health(State(state): State<ApiState>) -> Response {
             .into_response();
     }
     Json(serde_json::json!({"status":"ok","platform":state.core.platform.info()})).into_response()
+}
+
+#[derive(Deserialize)]
+struct OpenVsCodeStartRequest {
+    selected_file: String,
+}
+
+async fn start_openvscode(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<OpenVsCodeStartRequest>,
+) -> Response {
+    let request_started_at = std::time::Instant::now();
+    tracing::info!("OpenVSCode start handler entered");
+    let Some(controller) = state.openvscode.clone() else {
+        tracing::info!(
+            elapsed_ms = request_started_at.elapsed().as_millis() as u64,
+            outcome = "not_configured",
+            "OpenVSCode start authorization finished"
+        );
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OpenVSCode is not configured")
+            .into_response();
+    };
+    let subject = match authorize_mutating(&state, &headers, "openvscode", "openvscode.start").await
+    {
+        Ok(subject) => subject,
+        Err(error) => {
+            tracing::warn!(
+                elapsed_ms = request_started_at.elapsed().as_millis() as u64,
+                outcome = "authorization_error",
+                "OpenVSCode start authorization finished"
+            );
+            return error.into_response();
+        }
+    };
+    tracing::info!(
+        elapsed_ms = request_started_at.elapsed().as_millis() as u64,
+        outcome = "authorized",
+        "OpenVSCode start authorization finished"
+    );
+    let authorizer = Arc::new(ApiInvocationAuthorizer {
+        core: Arc::clone(&state.core),
+        subject: subject.clone(),
+    });
+    let context = TrustedPolicyContext::from_verified(trusted_policy_context(&headers));
+    // These timing-only records distinguish a request that never reaches the controller from
+    // one delayed by the privileged runtime. Do not log the selected path, identity, or error
+    // chain: those may contain user data or filesystem details.
+    let started_at = std::time::Instant::now();
+    tracing::info!("OpenVSCode start controller call began");
+    match controller
+        .start(
+            &subject.username,
+            &request.selected_file,
+            authorizer,
+            context,
+        )
+        .await
+    {
+        Ok(session) => {
+            tracing::info!(
+                elapsed_ms = started_at.elapsed().as_millis() as u64,
+                outcome = "success",
+                "OpenVSCode start controller call finished"
+            );
+            if let Err(error) =
+                record_operation_outcome(&state, &subject, "openvscode", "openvscode.start", true)
+            {
+                return error.into_response();
+            }
+            Json(session).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(
+                elapsed_ms = started_at.elapsed().as_millis() as u64,
+                outcome = "controller_error",
+                "OpenVSCode start controller call finished"
+            );
+            let _ =
+                record_operation_outcome(&state, &subject, "openvscode", "openvscode.start", false);
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, error.to_string()).into_response()
+        }
+    }
+}
+
+/// Report editor availability to the Files UI without exposing a launch route or bypassing the
+/// normal user policy. The response only indicates whether this account may attempt a session;
+/// the selected file's `file.read` and `file.write` ACLs are still checked on start.
+async fn openvscode_status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let subject =
+        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, false) {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    if state.openvscode.is_none() {
+        return Json(serde_json::json!({
+            "ready": false,
+            "reason": "not_configured",
+        }))
+        .into_response();
+    }
+    let decision = state
+        .core
+        .policy
+        .evaluate(
+            &subject,
+            &PolicyRequest {
+                resource: "openvscode".into(),
+                action: "openvscode.start".into(),
+                context: trusted_policy_context(&headers),
+            },
+        )
+        .await;
+    Json(serde_json::json!({
+        "ready": decision.allowed,
+        "reason": if decision.allowed { "ready" } else { "permission_required" },
+    }))
+    .into_response()
+}
+
+async fn stop_openvscode(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(controller) = state.openvscode.clone() else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OpenVSCode is not configured")
+            .into_response();
+    };
+    let subject = match authorize_mutating(&state, &headers, "openvscode", "openvscode.stop").await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    match controller.stop(&id, &subject.username).await {
+        Ok(stopped) => {
+            if let Err(error) =
+                record_operation_outcome(&state, &subject, "openvscode", "openvscode.stop", stopped)
+            {
+                return error.into_response();
+            }
+            Json(serde_json::json!({"stopped": stopped})).into_response()
+        }
+        Err(error) => {
+            ApiErrorResponse::new(StatusCode::FORBIDDEN, error.to_string()).into_response()
+        }
+    }
+}
+
+async fn commit_openvscode(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(controller) = state.openvscode.clone() else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OpenVSCode is not configured")
+            .into_response();
+    };
+    let subject =
+        match authorize_mutating(&state, &headers, "openvscode", "openvscode.commit").await {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    let authorizer: Arc<dyn InvocationAuthorizer> = Arc::new(ApiInvocationAuthorizer {
+        core: Arc::clone(&state.core),
+        subject: subject.clone(),
+    });
+    let context = TrustedPolicyContext::from_verified(trusted_policy_context(&headers));
+    match controller
+        .commit(&id, &subject.username, authorizer, context)
+        .await
+    {
+        Ok(outcome) => {
+            let successful = matches!(outcome, OpenVsCodeCommitOutcome::Saved);
+            if let Err(error) = record_operation_outcome(
+                &state,
+                &subject,
+                "openvscode",
+                "openvscode.commit",
+                successful,
+            ) {
+                return error.into_response();
+            }
+            Json(serde_json::json!({
+                "saved": successful,
+                "conflict": matches!(outcome, OpenVsCodeCommitOutcome::Conflict),
+            }))
+            .into_response()
+        }
+        Err(OpenVsCodeCommitError::Denied) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "openvscode",
+                "openvscode.commit",
+                false,
+            );
+            ApiErrorResponse::new(StatusCode::FORBIDDEN, "editor file.write access denied")
+                .into_response()
+        }
+        Err(OpenVsCodeCommitError::Failed) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "openvscode",
+                "openvscode.commit",
+                false,
+            );
+            ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "editor save failed")
+                .into_response()
+        }
+    }
 }
 
 fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static str> {
@@ -1173,6 +1603,107 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
             );
             ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid username or password")
                 .into_response()
+        }
+    }
+}
+
+/// Complete an explicitly root-authorized, single-use local recovery ceremony. The code is a
+/// short-lived bearer secret issued by `homectl` on the machine; this endpoint does not mint a
+/// session, so the user must sign in again with the replacement password.
+async fn recover_password(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<BrowserRecoveryRequest>,
+) -> Response {
+    if !state.secure_cookies {
+        let _ = state.core.audit.record(
+            "anonymous",
+            "auth",
+            "auth.recovery",
+            false,
+            "browser password recovery refused without configured HTTPS",
+        );
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "browser recovery requires configured HTTPS; use homectl locally instead",
+        )
+        .into_response();
+    }
+    // Recovery codes are bearer credentials. Require a same-origin browser submission so a
+    // hostile site cannot use a code that happens to be present in the victim's browser context.
+    // This deliberately uses daemon HTTPS configuration and the request Host/Origin pair;
+    // forwarded scheme headers supplied by a client are not trusted here.
+    if !valid_same_origin(&state, &headers)
+        || headers
+            .get("sec-fetch-site")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| !value.eq_ignore_ascii_case("same-origin"))
+    {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "browser recovery requires a same-origin request",
+        )
+        .into_response();
+    }
+    if !state.login_throttle.allows(&request.username) {
+        let _ = state.core.audit.record(
+            "anonymous",
+            "auth",
+            "auth.recovery",
+            false,
+            "browser password recovery throttled",
+        );
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", LOGIN_THROTTLE_DELAY.as_secs().to_string())],
+            Json(ApiError {
+                error: "too many recovery attempts; retry later".into(),
+            }),
+        )
+            .into_response();
+    }
+
+    match state.core.auth.recover_password_with_browser_code(
+        &request.username,
+        &request.recovery_code,
+        &request.new_password,
+    ) {
+        Ok(user) => {
+            state.login_throttle.clear(&request.username);
+            if state
+                .core
+                .audit
+                .record(
+                    &user.username,
+                    "auth",
+                    "auth.recovery",
+                    true,
+                    "root-issued one-time browser recovery code consumed; credentials revoked",
+                )
+                .is_err()
+            {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "password was reset but the audit event could not be recorded",
+                )
+                .into_response();
+            }
+            Json(serde_json::json!({ "recovered": true })).into_response()
+        }
+        Err(_) => {
+            state.login_throttle.record_failure(&request.username);
+            let _ = state.core.audit.record(
+                "anonymous",
+                "auth",
+                "auth.recovery",
+                false,
+                "invalid or expired browser recovery request",
+            );
+            ApiErrorResponse::new(
+                StatusCode::UNAUTHORIZED,
+                "recovery code is invalid, expired, or the password does not meet requirements",
+            )
+            .into_response()
         }
     }
 }
@@ -1908,13 +2439,14 @@ async fn create_api_token(State(state): State<ApiState>, headers: HeaderMap) -> 
     }
 }
 
-/// Mint the additional, short-lived credential required by the optional host-filesystem plugin.
-/// This is intentionally browser-only: bearer/API-token authentication cannot reach this route.
-/// A fresh local-password verification protects a briefly unlocked unattended browser session.
-async fn create_host_access_token(
+/// Begins the browser-only step-up flow for protected host operations. Password is always checked
+/// freshly. When WebAuthn is configured, a session-bound passkey assertion is also mandatory.
+/// Installations without WebAuthn retain password-only step-up until an administrator configures
+/// a second factor.
+async fn create_host_access_challenge(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(request): Json<HostAccessTokenRequest>,
+    Json(request): Json<HostAccessChallengeRequest>,
 ) -> Response {
     let cookie = match browser_session_cookie(&headers) {
         Ok(cookie) => cookie,
@@ -1951,6 +2483,16 @@ async fn create_host_access_token(
         )
         .into_response();
     }
+    if !state.login_throttle.allows(&subject.username) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", LOGIN_THROTTLE_DELAY.as_secs().to_string())],
+            Json(ApiError {
+                error: "too many failed elevation attempts; retry later".into(),
+            }),
+        )
+            .into_response();
+    }
     if state
         .core
         .auth
@@ -1964,17 +2506,164 @@ async fn create_host_access_token(
             false,
             "host filesystem elevation password verification rejected",
         );
+        state.login_throttle.record_failure(&subject.username);
         return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "password verification failed")
             .into_response();
     }
+    if let Some(passkeys) = &state.passkeys {
+        match passkeys.service.list_passkeys(subject.id) {
+            Ok(credentials) if credentials.is_empty() => {
+                let _ = state.core.audit.record(
+                    &subject.username,
+                    "filesystem:host",
+                    "filesystem.host.elevate.challenge",
+                    false,
+                    "WebAuthn elevation rejected because no passkey is registered",
+                );
+                return ApiErrorResponse::new(
+                    StatusCode::PRECONDITION_REQUIRED,
+                    "register a passkey before elevating protected access",
+                )
+                .into_response();
+            }
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not inspect WebAuthn credentials",
+                )
+                .into_response();
+            }
+            Ok(_) => {}
+        }
+        match passkeys
+            .service
+            .begin_elevation_authentication(subject.id, cookie)
+        {
+            Ok((ceremony_id, public_key)) => {
+                let _ = state.core.audit.record(
+                    &subject.username,
+                    "filesystem:host",
+                    "filesystem.host.elevate.challenge",
+                    true,
+                    "password verified; WebAuthn elevation challenge issued",
+                );
+                return Json(HostAccessChallengeResponse {
+                    requires_passkey: true,
+                    ceremony_id: Some(ceremony_id),
+                    public_key: Some(public_key),
+                    token: None,
+                    expires_at_unix: None,
+                })
+                .into_response();
+            }
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not start WebAuthn elevation",
+                )
+                .into_response();
+            }
+        }
+    }
     match state.core.auth.issue_host_access_token(subject.id, cookie) {
         Ok(token) => {
+            state.login_throttle.clear(&subject.username);
             let _ = state.core.audit.record(
                 &subject.username,
                 "filesystem:host",
                 "filesystem.host.elevate",
                 true,
                 "five-minute host filesystem elevation issued",
+            );
+            Json(HostAccessChallengeResponse {
+                requires_passkey: false,
+                ceremony_id: None,
+                public_key: None,
+                token: Some(token.token),
+                expires_at_unix: Some(token.expires_at_unix),
+            })
+            .into_response()
+        }
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create host filesystem elevation",
+        )
+        .into_response(),
+    }
+}
+
+/// Completes the passkey half of a host-operation step-up. The WebAuthn service binds the
+/// challenge to the exact browser session used by the preceding fresh-password check.
+async fn create_host_access_token(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<PasskeyLoginFinishRequest>,
+) -> Response {
+    let Some(passkeys) = &state.passkeys else {
+        return ApiErrorResponse::new(
+            StatusCode::PRECONDITION_FAILED,
+            "WebAuthn elevation is not configured",
+        )
+        .into_response();
+    };
+    let cookie = match browser_session_cookie(&headers) {
+        Ok(cookie) => cookie,
+        Err(error) => return error.into_response(),
+    };
+    let csrf = match headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(csrf) => csrf,
+        None => {
+            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required")
+                .into_response();
+        }
+    };
+    let subject = match state.core.auth.authenticate_browser_session(cookie, csrf) {
+        Ok(subject) => subject,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+                .into_response();
+        }
+    };
+    if !subject.roles.contains("administrator") {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "host filesystem elevation requires administrator role",
+        )
+        .into_response();
+    }
+    if passkeys
+        .service
+        .finish_elevation_authentication(
+            &request.ceremony_id,
+            subject.id,
+            cookie,
+            &request.credential,
+        )
+        .is_err()
+    {
+        let _ = state.core.audit.record(
+            &subject.username,
+            "filesystem:host",
+            "filesystem.host.elevate.passkey",
+            false,
+            "WebAuthn elevation assertion rejected",
+        );
+        state.login_throttle.record_failure(&subject.username);
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "passkey verification failed")
+            .into_response();
+    }
+    match state.core.auth.issue_host_access_token(subject.id, cookie) {
+        Ok(token) => {
+            state.login_throttle.clear(&subject.username);
+            let _ = state.core.audit.record(
+                &subject.username,
+                "filesystem:host",
+                "filesystem.host.elevate",
+                true,
+                "five-minute password and WebAuthn host elevation issued",
             );
             Json(HostAccessTokenResponse {
                 token: token.token,
@@ -2364,6 +3053,38 @@ async fn upsert_acl_rule(
     }
 }
 
+async fn replace_acl_rule(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(rule): Json<AclRule>,
+) -> Response {
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_whitespace) || rule.id != id {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid ACL rule id")
+            .into_response();
+    }
+    let subject = match authorize_mutating(&state, &headers, "policy", "policy.manage").await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let resource = format!("policy:{id}");
+    match state.core.policy.upsert_rule(&rule) {
+        Ok(()) => {
+            match record_operation_outcome(&state, &subject, &resource, "policy.rule.update", true)
+            {
+                Ok(()) => Json(rule).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+        Err(_) => {
+            let _ =
+                record_operation_outcome(&state, &subject, &resource, "policy.rule.update", false);
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update ACL rule")
+                .into_response()
+        }
+    }
+}
+
 async fn delete_acl_rule(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -2559,6 +3280,27 @@ struct CreateGenerationJobRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallPluginRequest {
+    job_id: String,
+    plugin_id: String,
+    #[serde(default = "default_plugin_version_requirement")]
+    version_requirement: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemovePluginRequest {
+    job_id: String,
+    plugin_id: String,
+    confirmation: String,
+}
+
+fn default_plugin_version_requirement() -> String {
+    "*".to_owned()
+}
+
+#[derive(Deserialize)]
 struct GenerationArtifactUpload {
     files: Vec<GenerationArtifactUploadFile>,
 }
@@ -2618,6 +3360,363 @@ async fn generation_jobs(State(state): State<ApiState>, headers: HeaderMap) -> R
             ApiErrorResponse::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "generation job status unavailable",
+            )
+            .into_response()
+        }
+    }
+}
+
+async fn plugin_builder_status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authorize(&state, &headers, "generations", "generation.manage").await {
+        return response.into_response();
+    }
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return Json(serde_json::json!({ "configured": false, "trusted_keys": [] }))
+            .into_response();
+    };
+    if !controller.plugin_builder_configured() {
+        return Json(serde_json::json!({ "configured": false, "trusted_keys": [] }))
+            .into_response();
+    }
+    match controller.plugin_builder_trust_status() {
+        Ok(trusted_keys) => Json(serde_json::json!({
+            "configured": true,
+            "trusted_keys": trusted_keys
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::warn!(error = %error, "plugin builder trust status is unavailable");
+            ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "plugin builder trust status unavailable",
+            )
+            .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddPluginBuilderTrustKeyRequest {
+    label: String,
+    public_key_base64: String,
+    fingerprint_confirmation: String,
+}
+
+async fn add_plugin_builder_trust_key(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<AddPluginBuilderTrustKeyRequest>,
+) -> Response {
+    let subject =
+        match authorize_mutating(&state, &headers, "generations", "generation.manage").await {
+            Ok(subject) => subject,
+            Err(response) => return response.into_response(),
+        };
+    if request.label.trim().is_empty()
+        || request.label.trim().len() > 64
+        || request.label.chars().any(char::is_control)
+        || request.public_key_base64.len() > 128
+        || request.fingerprint_confirmation.len() != 64
+    {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "plugin-builder-key:invalid",
+            "plugin_builder.trust.add",
+            false,
+        );
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "plugin builder public key details are invalid",
+        )
+        .into_response();
+    }
+    let key_bytes = match BASE64.decode(&request.public_key_base64) {
+        Ok(bytes) if bytes.len() == 32 => bytes,
+        _ => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "plugin-builder-key:invalid",
+                "plugin_builder.trust.add",
+                false,
+            );
+            return ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "plugin builder key must be a base64-encoded Ed25519 public key",
+            )
+            .into_response();
+        }
+    };
+    if ed25519_dalek::VerifyingKey::from_bytes(
+        key_bytes
+            .as_slice()
+            .try_into()
+            .expect("length checked above"),
+    )
+    .is_err()
+    {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "plugin-builder-key:invalid",
+            "plugin_builder.trust.add",
+            false,
+        );
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "plugin builder Ed25519 public key is invalid",
+        )
+        .into_response();
+    }
+    let fingerprint = hex::encode(sha2::Sha256::digest(&key_bytes));
+    if request.fingerprint_confirmation != fingerprint {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            &format!("plugin-builder-key:{fingerprint}"),
+            "plugin_builder.trust.add",
+            false,
+        );
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "plugin builder key fingerprint confirmation does not match",
+        )
+        .into_response();
+    }
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            &format!("plugin-builder-key:{fingerprint}"),
+            "plugin_builder.trust.add",
+            false,
+        );
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "plugin builder is not configured",
+        )
+        .into_response();
+    };
+    match controller.add_plugin_builder_trust_key(
+        request.label.trim(),
+        &request.public_key_base64,
+        &request.fingerprint_confirmation,
+    ) {
+        Ok(status) => {
+            let resource = format!("plugin-builder-key:{}", status.fingerprint);
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &resource,
+                "plugin_builder.trust.add",
+                true,
+            );
+            Json(status).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(fingerprint = %fingerprint, error = %error, "plugin builder trust key addition failed");
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("plugin-builder-key:{fingerprint}"),
+                "plugin_builder.trust.add",
+                false,
+            );
+            ApiErrorResponse::new(
+                StatusCode::CONFLICT,
+                "plugin builder key could not be added; it may already be trusted",
+            )
+            .into_response()
+        }
+    }
+}
+
+async fn revoke_plugin_builder_trust_key(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(fingerprint): Path<String>,
+) -> Response {
+    let subject =
+        match authorize_mutating(&state, &headers, "generations", "generation.manage").await {
+            Ok(subject) => subject,
+            Err(response) => return response.into_response(),
+        };
+    let resource = format!("plugin-builder-key:{fingerprint}");
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "plugin builder is not configured",
+        )
+        .into_response();
+    };
+    match controller.revoke_plugin_builder_trust_key(&fingerprint) {
+        Ok(status) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &resource,
+                "plugin_builder.trust.revoke",
+                true,
+            );
+            Json(status).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(fingerprint = %fingerprint, error = %error, "plugin builder trust key revocation failed");
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &resource,
+                "plugin_builder.trust.revoke",
+                false,
+            );
+            ApiErrorResponse::new(
+                StatusCode::CONFLICT,
+                "plugin builder key could not be revoked; the last active key cannot be removed",
+            )
+            .into_response()
+        }
+    }
+}
+
+async fn install_plugin_from_builder(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<InstallPluginRequest>,
+) -> Response {
+    let subject =
+        match authorize_mutating(&state, &headers, "generations", "generation.manage").await {
+            Ok(subject) => subject,
+            Err(response) => return response.into_response(),
+        };
+    let valid_plugin_id = !request.plugin_id.is_empty()
+        && request.plugin_id.len() <= 128
+        && request
+            .plugin_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid_plugin_id
+        || uuid::Uuid::parse_str(&request.job_id).is_err()
+        || request.version_requirement.is_empty()
+        || request.version_requirement.len() > 128
+        || semver::VersionReq::parse(&request.version_requirement).is_err()
+    {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "plugin identifier or version requirement is invalid",
+        )
+        .into_response();
+    }
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "generation deployment is unavailable",
+        )
+        .into_response();
+    };
+    if !controller.plugin_builder_configured() {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "trusted plugin builder is not configured",
+        )
+        .into_response();
+    }
+    let resource = format!("plugin:{}", request.plugin_id);
+    match controller
+        .install_plugin(
+            &request.job_id,
+            &request.plugin_id,
+            &request.version_requirement,
+        )
+        .await
+    {
+        Ok(job) => {
+            let _ = record_operation_outcome(&state, &subject, &resource, "plugin.install", true);
+            Json(job).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(plugin_id = %request.plugin_id, error = %error, "trusted builder plugin installation failed");
+            let _ = record_operation_outcome(&state, &subject, &resource, "plugin.install", false);
+            ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "trusted builder could not produce an installable generation",
+            )
+            .into_response()
+        }
+    }
+}
+
+async fn remove_plugin_from_builder(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<RemovePluginRequest>,
+) -> Response {
+    let subject =
+        match authorize_mutating(&state, &headers, "generations", "generation.manage").await {
+            Ok(subject) => subject,
+            Err(response) => return response.into_response(),
+        };
+    let valid_plugin_id = !request.plugin_id.is_empty()
+        && request.plugin_id.len() <= 128
+        && request
+            .plugin_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid_plugin_id
+        || uuid::Uuid::parse_str(&request.job_id).is_err()
+        || request.confirmation != format!("REMOVE PLUGIN {}", request.plugin_id)
+    {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "plugin removal request or confirmation is invalid",
+        )
+        .into_response();
+    }
+    let Some(plugins) = state.external_plugins.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::CONFLICT,
+            "external plugin generation is unavailable",
+        )
+        .into_response();
+    };
+    if let Err(error) = plugins.validate_removal(&request.plugin_id) {
+        tracing::info!(plugin_id = %request.plugin_id, error = %error, "plugin removal was not eligible");
+        return ApiErrorResponse::new(
+            StatusCode::CONFLICT,
+            "plugin is absent or required by another installed plugin",
+        )
+        .into_response();
+    }
+    let Some(jobs) = state.generation_jobs.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "generation deployment is unavailable",
+        )
+        .into_response();
+    };
+    if !jobs.plugin_builder_configured() {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "trusted plugin builder is not configured",
+        )
+        .into_response();
+    }
+    let resource = format!("plugin:{}", request.plugin_id);
+    match jobs
+        .remove_plugin(&request.job_id, &request.plugin_id)
+        .await
+    {
+        Ok(job) => {
+            let _ = record_operation_outcome(&state, &subject, &resource, "plugin.remove", true);
+            Json(job).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(plugin_id = %request.plugin_id, error = %error, "trusted builder plugin removal failed");
+            let _ = record_operation_outcome(&state, &subject, &resource, "plugin.remove", false);
+            ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "trusted builder could not produce a safe removal generation",
             )
             .into_response()
         }
@@ -2832,16 +3931,39 @@ async fn plugin_operations(
     {
         return r.into_response();
     }
-    match state.core.plugins.operations(&plugin_id) {
-        Some(operations) => Json(operations).into_response(),
-        None => (
+    let Some(plugin) = state.core.plugins.get(&plugin_id) else {
+        return (
             StatusCode::NOT_FOUND,
             Json(ApiError {
                 error: "plugin not found".into(),
             }),
         )
-            .into_response(),
+            .into_response();
+    };
+    let mut descriptors = Vec::new();
+    for operation in plugin.operations() {
+        let input_schema = plugin.operation_input_schema(&operation.id);
+        if let Some(schema) = input_schema.as_ref()
+            && let Err(error) = homekhelper_plugin_api::validate_operation_input_schema(schema)
+        {
+            tracing::warn!(
+                plugin = %plugin_id,
+                operation = %operation.id,
+                error = %error,
+                "plugin declared an invalid operation input schema"
+            );
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "plugin operation schema is invalid",
+            )
+            .into_response();
+        }
+        descriptors.push(PluginOperationDescriptor {
+            operation,
+            input_schema,
+        });
     }
+    Json(descriptors).into_response()
 }
 
 async fn plugin_invoke(
@@ -2872,6 +3994,13 @@ async fn plugin_invoke(
         )
             .into_response();
     };
+    if let Some(schema) = plugin.operation_input_schema(&operation_id)
+        && let Err(error) = homekhelper_plugin_api::validate_operation_input(&schema, &input)
+    {
+        tracing::debug!(plugin = %plugin_id, operation = %operation_id, error = %error, "plugin operation input rejected by declared schema");
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid operation input")
+            .into_response();
+    }
     let resource = match plugin.operation_resource(&operation_id, &input) {
         Ok(resource) => resource,
         Err(_) => {
@@ -2884,7 +4013,64 @@ async fn plugin_invoke(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
-    if operation_requires_administrator_elevation(&plugin_id, &input) {
+    if matches!(
+        plugin_id.as_str(),
+        "containers.docker" | "containers.podman"
+    ) && operation_id == "purge_managed_volumes"
+    {
+        if let Err(error) =
+            validate_declared_managed_volume_purge(&state.core, &plugin_id, &input).await
+        {
+            tracing::debug!(plugin = %plugin_id, error = %error, "managed-volume purge did not match the installed app declaration");
+            return ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "managed-volume purge must name volumes declared by the installed workload",
+            )
+            .into_response();
+        }
+    }
+    let file_opener_access = match managed_file_opener_resource(&plugin.ui(), &operation_id, &input)
+    {
+        Ok(access) => access,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid managed file path")
+                .into_response();
+        }
+    };
+    let host_file_opener_access =
+        match host_file_opener_resource(&plugin.ui(), &operation_id, &input) {
+            Ok(access) => access,
+            Err(_) => {
+                return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid host file path")
+                    .into_response();
+            }
+        };
+    if let Some((file_resource, access)) = file_opener_access {
+        let required_actions: &[&str] = match access {
+            FileOpenAccess::ReadOnly => &["file.read"],
+            FileOpenAccess::ReadWrite => &["file.read", "file.write"],
+        };
+        for action in required_actions {
+            if let Err(error) = authorize(&state, &headers, &file_resource, action).await {
+                return error.into_response();
+            }
+        }
+    }
+    let host_opener_requires_elevation = host_file_opener_access.is_some();
+    if let Some((file_resource, access)) = host_file_opener_access {
+        let required_actions: &[&str] = match access {
+            FileOpenAccess::ReadOnly => &["filesystem.host.read"],
+            FileOpenAccess::ReadWrite => &["filesystem.host.read", "filesystem.host.write"],
+        };
+        for action in required_actions {
+            if let Err(error) = authorize(&state, &headers, &file_resource, action).await {
+                return error.into_response();
+            }
+        }
+    }
+    if operation_requires_administrator_elevation(&plugin_id, &operation_id, &input)
+        || host_opener_requires_elevation
+    {
         let cookie = match browser_session_cookie(&headers) {
             Ok(cookie) => cookie,
             Err(error) => return error.into_response(),
@@ -2921,12 +4107,13 @@ async fn plugin_invoke(
             .into_response();
         }
     }
-    let context = InvocationContext::new(
+    let context = InvocationContext::with_trusted_context(
         subject.clone(),
         Arc::new(ApiInvocationAuthorizer {
             core: state.core.clone(),
             subject: subject.clone(),
         }),
+        TrustedPolicyContext::from_verified(trusted_policy_context(&headers)),
     );
     let audit_plugin_operation = matches!(operation.kind, OperationKind::Command);
     match plugin
@@ -2961,8 +4148,592 @@ async fn plugin_invoke(
     }
 }
 
-fn operation_requires_administrator_elevation(plugin_id: &str, input: &serde_json::Value) -> bool {
-    matches!(plugin_id, "files.host" | "storage.format")
+async fn validate_declared_managed_volume_purge(
+    core: &Core,
+    runtime_plugin_id: &str,
+    input: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let apps = core
+        .plugins
+        .get("apps.core")
+        .ok_or_else(|| anyhow::anyhow!("apps.core is unavailable"))?;
+    let catalog = apps.invoke("list_catalog", serde_json::json!({})).await?;
+    validate_declared_managed_volume_purge_catalog(runtime_plugin_id, input, &catalog)
+}
+
+fn validate_declared_managed_volume_purge_catalog(
+    runtime_plugin_id: &str,
+    input: &serde_json::Value,
+    catalog: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let expected_runtime = match runtime_plugin_id {
+        "containers.docker" => "docker",
+        "containers.podman" => "podman",
+        _ => anyhow::bail!("unsupported container runtime"),
+    };
+    let app_id = input
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("workload id is required"))?;
+    let requested = input
+        .get("volumes")
+        .and_then(serde_json::Value::as_array)
+        .filter(|volumes| !volumes.is_empty() && volumes.len() <= 32)
+        .ok_or_else(|| anyhow::anyhow!("purge must list declared managed volumes"))?;
+    let entries = catalog
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("app catalog response is malformed"))?;
+    let entry = entries
+        .iter()
+        .find(|entry| {
+            entry.get("id").and_then(serde_json::Value::as_str) == Some(app_id)
+                && entry.get("runtime").and_then(serde_json::Value::as_str)
+                    == Some(expected_runtime)
+        })
+        .ok_or_else(|| anyhow::anyhow!("workload is not declared for this runtime"))?;
+    let declared = entry
+        .get("package")
+        .and_then(|package| package.get("deployment"))
+        .and_then(|deployment| deployment.get("volumes"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("workload has no valid managed-volume declarations"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for volume in requested {
+        let name = volume
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("purge volume name is invalid"))?;
+        let mount_path = volume
+            .get("mount_path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("purge volume mount path is invalid"))?;
+        let storage_root = match volume.get("storage_root") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("purge volume storage root is invalid"))?,
+            ),
+        };
+        if volume.get("apfs").is_some_and(|value| !value.is_null()) || !seen.insert(name) {
+            anyhow::bail!("purge volume is unsupported or duplicated")
+        }
+        let is_declared = declared.iter().any(|candidate| {
+            candidate.get("name").and_then(serde_json::Value::as_str) == Some(name)
+                && candidate
+                    .get("mount_path")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(mount_path)
+                && candidate
+                    .get("storage_root")
+                    .and_then(serde_json::Value::as_str)
+                    == storage_root
+                && candidate.get("apfs").is_none_or(serde_json::Value::is_null)
+        });
+        if !is_declared {
+            anyhow::bail!("purge volume is not declared by the installed workload")
+        }
+    }
+    Ok(())
+}
+
+async fn app_open(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(app_id): Path<String>,
+) -> Response {
+    if !valid_app_route_id(&app_id) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid application id")
+            .into_response();
+    }
+    let resource = format!("app:{app_id}");
+    if let Err(error) = authorize_mutating(&state, &headers, &resource, "app.open").await {
+        return error.into_response();
+    }
+    let app = match invoke_via_api_operation(
+        state.clone(),
+        headers.clone(),
+        "apps.core",
+        "resolve_open",
+        serde_json::json!({"id":app_id}),
+    )
+    .await
+    {
+        Ok(app) => app,
+        Err(response) => return response,
+    };
+    let Some(local_url) = app.get("url").and_then(serde_json::Value::as_str) else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application launcher has no usable URL",
+        )
+        .into_response();
+    };
+
+    let Some(_nodes) = state.core.plugins.get("nodes.core") else {
+        return Json(serde_json::json!({"mode":"local","url":local_url})).into_response();
+    };
+    let selected = match invoke_via_api_operation(
+        state.clone(),
+        headers,
+        "nodes.core",
+        "select_authorized_app_endpoint",
+        serde_json::json!({"resource":resource}),
+    )
+    .await
+    {
+        Ok(selected) => selected,
+        Err(_) => {
+            return Json(serde_json::json!({"mode":"local","url":local_url})).into_response();
+        }
+    };
+    let Some(origin) = selected
+        .get("node_api_origin")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "selected node has no browser redemption endpoint",
+        )
+        .into_response();
+    };
+    let Some(endpoint) = selected.get("endpoint").and_then(serde_json::Value::as_str) else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "selected node has no application endpoint",
+        )
+        .into_response();
+    };
+    let Some(handoff) = selected.get("handoff") else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "selected node returned no authorization handoff",
+        )
+        .into_response();
+    };
+    if handoff.get("resource").and_then(serde_json::Value::as_str) != Some(&resource)
+        || handoff.get("endpoint").and_then(serde_json::Value::as_str) != Some(endpoint)
+    {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_GATEWAY,
+            "selected node handoff does not match the application route",
+        )
+        .into_response();
+    }
+    let redemption_url = match app_redemption_url(origin, &app_id) {
+        Ok(url) => url,
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "selected node redemption URL is invalid",
+            )
+            .into_response();
+        }
+    };
+    Json(serde_json::json!({
+        "mode":"handoff",
+        "redemption_url":redemption_url,
+        "handoff":handoff,
+    }))
+    .into_response()
+}
+
+async fn redeem_app_open(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(app_id): Path<String>,
+    Form(form): Form<AppOpenRedemptionForm>,
+) -> Response {
+    if !state.secure_cookies {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "cross-node app routing requires configured HTTPS",
+        )
+        .into_response();
+    }
+    if !valid_app_route_id(&app_id) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid application id")
+            .into_response();
+    }
+    let handoff = match serde_json::from_str::<serde_json::Value>(&form.handoff) {
+        Ok(handoff) => handoff,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid app-open handoff")
+                .into_response();
+        }
+    };
+    let resource = format!("app:{app_id}");
+    let Some(subject_username) = handoff
+        .get("subject_username")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid app-open handoff")
+            .into_response();
+    };
+    if !valid_routing_username(subject_username) {
+        let _ = state.core.audit.record(
+            "anonymous",
+            &resource,
+            "app.open",
+            false,
+            "signed node handoff rejected",
+        );
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination rejected the app-open handoff",
+        )
+        .into_response();
+    }
+    if handoff.get("resource").and_then(serde_json::Value::as_str) != Some(&resource)
+        || handoff.get("action").and_then(serde_json::Value::as_str) != Some("app.open")
+    {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "app-open handoff does not match this application",
+        )
+        .into_response();
+    }
+    let user = match state.core.auth.user_by_username(subject_username) {
+        Ok(user) if user.enabled && user.username == subject_username => user,
+        _ => {
+            let _ = state.core.audit.record(
+                "anonymous",
+                &resource,
+                "app.open",
+                false,
+                "signed node handoff rejected",
+            );
+            return ApiErrorResponse::new(
+                StatusCode::FORBIDDEN,
+                "destination rejected the app-open handoff",
+            )
+            .into_response();
+        }
+    };
+    let subject = user.subject();
+    let node_plugin = match state.core.plugins.get("nodes.core") {
+        Some(plugin) => plugin,
+        None => {
+            return ApiErrorResponse::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "node routing is not installed on this destination",
+            )
+            .into_response();
+        }
+    };
+    let validation_input = serde_json::json!({
+        "handoff":handoff,
+        "resource":resource,
+        "action":"app.open",
+    });
+    let validation_resource =
+        match node_plugin.operation_resource("validate_app_open_handoff", &validation_input) {
+            Ok(resource) => resource,
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid app-open validation request",
+                )
+                .into_response();
+            }
+        };
+    let operation = node_plugin
+        .operations()
+        .into_iter()
+        .find(|operation| operation.id == "validate_app_open_handoff");
+    if validation_resource != resource
+        || operation
+            .as_ref()
+            .is_none_or(|operation| operation.capability != "app.open")
+    {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node routing validation operation is unavailable",
+        )
+        .into_response();
+    }
+    let context = InvocationContext::with_trusted_context(
+        subject.clone(),
+        Arc::new(ApiInvocationAuthorizer {
+            core: state.core.clone(),
+            subject: subject.clone(),
+        }),
+        TrustedPolicyContext::from_verified(trusted_policy_context(&headers)),
+    );
+    let validated = match node_plugin
+        .invoke_with_context("validate_app_open_handoff", validation_input, context)
+        .await
+    {
+        Ok(value) if value.get("authorized").and_then(serde_json::Value::as_bool) == Some(true) => {
+            value
+        }
+        _ => {
+            let _ = state.core.audit.record(
+                "anonymous",
+                &resource,
+                "app.open",
+                false,
+                "signed node handoff validation failed",
+            );
+            return ApiErrorResponse::new(
+                StatusCode::FORBIDDEN,
+                "destination rejected the app-open handoff",
+            )
+            .into_response();
+        }
+    };
+    let Some(endpoint) = validated
+        .get("endpoint")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "destination validated a handoff without an application endpoint",
+        )
+        .into_response();
+    };
+    if state
+        .core
+        .audit
+        .record(
+            &subject.username,
+            &resource,
+            "app.open",
+            true,
+            "signed node handoff validated and local ACL allowed",
+        )
+        .is_err()
+    {
+        return ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "authorization succeeded but audit could not be recorded",
+        )
+        .into_response();
+    }
+    Redirect::to(endpoint).into_response()
+}
+
+async fn invoke_via_api_operation(
+    state: ApiState,
+    headers: HeaderMap,
+    plugin_id: &str,
+    operation_id: &str,
+    input: serde_json::Value,
+) -> Result<serde_json::Value, Response> {
+    let response = plugin_invoke(
+        State(state),
+        headers,
+        Path((plugin_id.to_owned(), operation_id.to_owned())),
+        Json(input),
+    )
+    .await;
+    if !response.status().is_success() {
+        return Err(response);
+    }
+    let body = axum::body::to_bytes(response.into_body(), MAX_REQUEST_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "application route response invalid",
+            )
+            .into_response()
+        })?;
+    serde_json::from_slice(&body).map_err(|_| {
+        ApiErrorResponse::new(
+            StatusCode::BAD_GATEWAY,
+            "application route response invalid",
+        )
+        .into_response()
+    })
+}
+
+fn app_redemption_url(origin: &str, app_id: &str) -> anyhow::Result<String> {
+    let mut origin = url::Url::parse(origin)?;
+    if origin.scheme() != "https"
+        || origin.host_str().is_none()
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.path() != "/"
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+        || !valid_app_route_id(app_id)
+    {
+        anyhow::bail!("node redemption origin or app id is invalid")
+    }
+    origin.set_path(&format!("/api/v1/apps/{app_id}/redeem"));
+    Ok(origin.into())
+}
+
+fn valid_app_route_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 128
+        && app_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_routing_username(username: &str) -> bool {
+    (3..=64).contains(&username.len())
+        && username.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+}
+
+fn managed_file_opener_resource(
+    contributions: &[UiContribution],
+    operation_id: &str,
+    input: &serde_json::Value,
+) -> anyhow::Result<Option<(String, FileOpenAccess)>> {
+    let opener = contributions
+        .iter()
+        .find_map(|contribution| match contribution {
+            UiContribution::FileOpener {
+                operation,
+                targets,
+                access,
+                extensions,
+                ..
+            } if operation == operation_id && targets.contains(&FileOpenTarget::Managed) => {
+                Some((*access, extensions, targets.contains(&FileOpenTarget::Host)))
+            }
+            _ => None,
+        });
+    let Some((access, extensions, supports_host)) = opener else {
+        return Ok(None);
+    };
+
+    let path = input
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("managed file opener path is required"))?;
+    if path.starts_with('/') && supports_host {
+        return Ok(None);
+    }
+    if path.is_empty()
+        || path.len() > 4096
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        anyhow::bail!("managed file opener path is invalid");
+    }
+    ensure_file_opener_extension(path, extensions)?;
+    Ok(Some((format!("file:/{path}"), access)))
+}
+
+fn host_file_opener_resource(
+    contributions: &[UiContribution],
+    operation_id: &str,
+    input: &serde_json::Value,
+) -> anyhow::Result<Option<(String, FileOpenAccess)>> {
+    let opener = contributions
+        .iter()
+        .find_map(|contribution| match contribution {
+            UiContribution::FileOpener {
+                operation,
+                targets,
+                access,
+                extensions,
+                ..
+            } if operation == operation_id && targets.contains(&FileOpenTarget::Host) => Some((
+                *access,
+                extensions,
+                targets.contains(&FileOpenTarget::Managed),
+            )),
+            _ => None,
+        });
+    let Some((access, extensions, supports_managed)) = opener else {
+        return Ok(None);
+    };
+
+    let path = input
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("host file opener path is required"))?;
+    if !path.starts_with('/') && supports_managed {
+        return Ok(None);
+    }
+    if path.is_empty()
+        || path.len() > 4096
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        anyhow::bail!("host file opener path is invalid");
+    }
+    let host_path = std::path::Path::new(path);
+    let raw_components = path.strip_prefix('/').unwrap_or(path).split('/');
+    if !host_path.is_absolute()
+        || raw_components
+            .clone()
+            .any(|component| component.is_empty() || matches!(component, "." | ".."))
+        || host_path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::CurDir
+                    | std::path::Component::ParentDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        anyhow::bail!("host file opener path is not a normalized absolute path");
+    }
+    let normalized = host_path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if normalized.is_empty() {
+        anyhow::bail!("host file opener cannot open the filesystem root");
+    }
+    ensure_file_opener_extension(&normalized, extensions)?;
+    Ok(Some((format!("host-file:/{normalized}"), access)))
+}
+
+fn ensure_file_opener_extension(path: &str, extensions: &[String]) -> anyhow::Result<()> {
+    let extension = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext);
+    let allowed = extension.is_some_and(|extension| {
+        extensions.iter().any(|allowed| {
+            allowed
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case(extension)
+        })
+    });
+    if !allowed {
+        anyhow::bail!("file opener does not support this extension");
+    }
+    Ok(())
+}
+
+fn operation_requires_administrator_elevation(
+    plugin_id: &str,
+    operation_id: &str,
+    input: &serde_json::Value,
+) -> bool {
+    matches!(plugin_id, "files.host" | "storage.format" | "storage.mount")
+        || (plugin_id == "network.external-exposure"
+            && matches!(
+                operation_id,
+                "apply_nat" | "apply_firewall" | "rollback_firewall" | "apply" | "disable"
+            ))
+        || (plugin_id == "vpn.wireguard" && matches!(operation_id, "apply_plan" | "stop_interface"))
+        || (plugin_id == "vpn.openvpn"
+            && matches!(
+                operation_id,
+                "apply_server_plan" | "stop_server" | "apply_client_plan" | "stop_client"
+            ))
+        || (plugin_id == "storage.luks" && operation_id != "status")
         || (plugin_id == "storage.apfs" && input.get("id").is_some())
         || (plugin_id == "containers.apple"
             && input
@@ -3001,6 +4772,10 @@ async fn events_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if !valid_same_origin(&state, &headers) {
+        return ApiErrorResponse::new(StatusCode::FORBIDDEN, "same-origin WebSocket required")
+            .into_response();
+    }
     if let Err(r) = authorize(&state, &headers, "events", "event.subscribe").await {
         return r.into_response();
     }
@@ -3041,6 +4816,564 @@ async fn web_css() -> impl IntoResponse {
     )
 }
 
+async fn app_proxy_browser_root(
+    State(state): State<ApiState>,
+    Path(app_id): Path<String>,
+    request: Request,
+) -> Response {
+    app_proxy_browser(state, app_id, String::new(), request).await
+}
+
+async fn app_proxy_browser_path(
+    State(state): State<ApiState>,
+    Path((app_id, path)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    app_proxy_browser(state, app_id, path, request).await
+}
+
+async fn app_proxy_browser(
+    state: ApiState,
+    app_id: String,
+    path: String,
+    mut request: Request,
+) -> Response {
+    if is_websocket_request(&request) {
+        let upgrade = match take_websocket_upgrade(&state, &mut request).await {
+            Ok(Some(upgrade)) => upgrade,
+            Ok(None) => unreachable!("WebSocket request lost its upgrade headers"),
+            Err(response) => return response,
+        };
+        return app_proxy_browser_websocket(state, app_id, path, request, upgrade).await;
+    }
+    if !valid_proxy_app_id(&app_id) || !valid_proxy_path(&path) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid application proxy path")
+            .into_response();
+    }
+    if !valid_proxy_method(request.method()) {
+        return ApiErrorResponse::new(StatusCode::METHOD_NOT_ALLOWED, "method is not supported")
+            .into_response();
+    }
+
+    let headers = request.headers();
+    if proxy_headers_exceed_limits(headers) {
+        return ApiErrorResponse::new(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "request headers exceed proxy limits",
+        )
+        .into_response();
+    }
+    // Proxying is a browser feature. Do not let a bearer token or the development bootstrap
+    // identity become an alternate credential for an endpoint that forwards browser traffic.
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "browser session cookie required")
+            .into_response();
+    }
+    let cookie = match browser_session_cookie(headers) {
+        Ok(cookie) => cookie,
+        Err(error) => return error.into_response(),
+    };
+    let _ = cookie;
+    let resource = format!("app:{app_id}");
+    let subject = match authorize_with_csrf(
+        &state,
+        headers,
+        &resource,
+        "app.open",
+        !is_safe_proxy_method(request.method()),
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let policy_context = TrustedPolicyContext::from_verified(trusted_policy_context(headers));
+
+    let Some(service) = state.application_proxy else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application proxy is unavailable",
+        )
+        .into_response();
+    };
+    if proxy_content_length_exceeds_limit(request.headers()) {
+        return ApiErrorResponse::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds proxy limit",
+        )
+        .into_response();
+    }
+    strip_homekhelper_credentials(request.headers_mut());
+    if let Err(error) =
+        prepare_proxy_request(&mut request, "/api/v1/apps/", &app_id, "/proxy", &path)
+    {
+        return error.into_response();
+    }
+    let (parts, body) = request.into_parts();
+    let request = Request::from_parts(
+        parts,
+        Body::new(http_body_util::Limited::new(
+            body,
+            MAX_PROXY_REQUEST_BODY_BYTES,
+        )),
+    );
+    match tokio::time::timeout(
+        PROXY_SERVICE_TIMEOUT,
+        service.proxy_browser_request(&app_id, subject, policy_context, request),
+    )
+    .await
+    {
+        Ok(Ok(response)) if !proxy_headers_exceed_limits(response.headers()) => response,
+        Ok(Ok(_)) => ApiErrorResponse::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream response headers exceed proxy limits",
+        )
+        .into_response(),
+        Ok(Err(error)) => {
+            tracing::warn!(app_id, error = %error, "application proxy provider failed");
+            ApiErrorResponse::new(StatusCode::BAD_GATEWAY, "application proxy provider failed")
+                .into_response()
+        }
+        Err(_) => ApiErrorResponse::new(StatusCode::GATEWAY_TIMEOUT, "application proxy timed out")
+            .into_response(),
+    }
+}
+
+async fn app_proxy_node_root(
+    State(state): State<ApiState>,
+    Path(app_id): Path<String>,
+    request: Request,
+) -> Response {
+    app_proxy_node(state, app_id, String::new(), request).await
+}
+
+async fn app_proxy_node_path(
+    State(state): State<ApiState>,
+    Path((app_id, path)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    app_proxy_node(state, app_id, path, request).await
+}
+
+async fn app_proxy_node(
+    state: ApiState,
+    app_id: String,
+    path: String,
+    mut request: Request,
+) -> Response {
+    if is_websocket_request(&request) {
+        let upgrade = match take_websocket_upgrade(&state, &mut request).await {
+            Ok(Some(upgrade)) => upgrade,
+            Ok(None) => unreachable!("WebSocket request lost its upgrade headers"),
+            Err(response) => return response,
+        };
+        return app_proxy_node_websocket(state, app_id, path, request, upgrade).await;
+    }
+    if !valid_proxy_app_id(&app_id) || !valid_proxy_path(&path) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid application proxy path")
+            .into_response();
+    }
+    if !valid_proxy_method(request.method()) {
+        return ApiErrorResponse::new(StatusCode::METHOD_NOT_ALLOWED, "method is not supported")
+            .into_response();
+    }
+    if proxy_headers_exceed_limits(request.headers()) {
+        return ApiErrorResponse::new(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "request headers exceed proxy limits",
+        )
+        .into_response();
+    }
+    if proxy_content_length_exceeds_limit(request.headers()) {
+        return ApiErrorResponse::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds proxy limit",
+        )
+        .into_response();
+    }
+    let Some(service) = state.application_proxy else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application proxy is unavailable",
+        )
+        .into_response();
+    };
+    // The peer provider receives only a normalized request. HomeKhelper browser credentials are
+    // stripped; the provider must authenticate its own node ticket before contacting an app.
+    strip_homekhelper_credentials(request.headers_mut());
+    if let Err(error) =
+        prepare_proxy_request(&mut request, "/api/v1/node-proxy/apps/", &app_id, "", &path)
+    {
+        return error.into_response();
+    }
+    let (parts, body) = request.into_parts();
+    let request = Request::from_parts(
+        parts,
+        Body::new(http_body_util::Limited::new(
+            body,
+            MAX_PROXY_REQUEST_BODY_BYTES,
+        )),
+    );
+    match tokio::time::timeout(
+        PROXY_SERVICE_TIMEOUT,
+        service.proxy_node_request(&app_id, request),
+    )
+    .await
+    {
+        Ok(Ok(response)) if !proxy_headers_exceed_limits(response.headers()) => response,
+        Ok(Ok(_)) => ApiErrorResponse::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream response headers exceed proxy limits",
+        )
+        .into_response(),
+        Ok(Err(error)) => {
+            tracing::warn!(app_id, error = %error, "node application proxy provider failed");
+            ApiErrorResponse::new(StatusCode::BAD_GATEWAY, "node proxy provider failed")
+                .into_response()
+        }
+        Err(_) => ApiErrorResponse::new(StatusCode::GATEWAY_TIMEOUT, "node proxy timed out")
+            .into_response(),
+    }
+}
+
+fn is_websocket_request(request: &Request) -> bool {
+    request
+        .headers()
+        .get(axum::http::header::UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+}
+
+async fn take_websocket_upgrade(
+    state: &ApiState,
+    request: &mut Request,
+) -> Result<Option<WebSocketUpgrade>, Response> {
+    if !is_websocket_request(request) {
+        return Ok(None);
+    }
+    let (mut parts, body) = std::mem::replace(request, Request::new(Body::empty())).into_parts();
+    let upgrade = match WebSocketUpgrade::from_request_parts(&mut parts, state).await {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => return Err(rejection.into_response()),
+    };
+    *request = Request::from_parts(parts, body);
+    Ok(Some(upgrade))
+}
+
+async fn app_proxy_browser_websocket(
+    state: ApiState,
+    app_id: String,
+    path: String,
+    mut request: Request,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let upgrade = upgrade
+        .max_message_size(MAX_APP_WEBSOCKET_MESSAGE_BYTES)
+        .max_frame_size(MAX_APP_WEBSOCKET_MESSAGE_BYTES);
+    if !valid_proxy_app_id(&app_id) || !valid_proxy_path(&path) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid application proxy path")
+            .into_response();
+    }
+    if !valid_same_origin(&state, request.headers()) {
+        return ApiErrorResponse::new(StatusCode::FORBIDDEN, "same-origin WebSocket required")
+            .into_response();
+    }
+    if proxy_headers_exceed_limits(request.headers()) {
+        return ApiErrorResponse::new(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "request headers exceed proxy limits",
+        )
+        .into_response();
+    }
+    if request
+        .headers()
+        .contains_key(axum::http::header::AUTHORIZATION)
+    {
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "browser session cookie required")
+            .into_response();
+    }
+    if let Err(error) = browser_session_cookie(request.headers()) {
+        return error.into_response();
+    }
+    let resource = format!("app:{app_id}");
+    let subject =
+        match authorize_with_csrf(&state, request.headers(), &resource, "app.open", false).await {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    let Some(service) = state.application_proxy else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application proxy is unavailable",
+        )
+        .into_response();
+    };
+    let policy_context =
+        TrustedPolicyContext::from_verified(trusted_policy_context(request.headers()));
+    let protocols = upgrade
+        .requested_protocols()
+        .filter_map(|value| value.to_str().ok().map(str::to_owned))
+        .collect::<Vec<_>>();
+    strip_homekhelper_credentials(request.headers_mut());
+    if let Err(error) =
+        prepare_proxy_request(&mut request, "/api/v1/apps/", &app_id, "/proxy", &path)
+    {
+        return error.into_response();
+    }
+    let prepared = match tokio::time::timeout(
+        PROXY_SERVICE_TIMEOUT,
+        service.prepare_browser_websocket(&app_id, subject, policy_context, request, protocols),
+    )
+    .await
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(error)) => {
+            tracing::warn!(app_id, error = %format!("{error:#}"), "application WebSocket proxy preparation failed");
+            return ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "application WebSocket unavailable",
+            )
+            .into_response();
+        }
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "application WebSocket timed out",
+            )
+            .into_response();
+        }
+    };
+    let Some(protocol) = prepared.selected_protocol().map(str::to_owned) else {
+        return upgrade.on_upgrade(|socket| prepared.bridge(socket));
+    };
+    match HeaderValue::from_str(&protocol) {
+        Ok(protocol) => {
+            let mut upgrade = upgrade;
+            upgrade.set_selected_protocol(protocol);
+            upgrade.on_upgrade(|socket| prepared.bridge(socket))
+        }
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::BAD_GATEWAY,
+            "invalid upstream WebSocket protocol",
+        )
+        .into_response(),
+    }
+}
+
+async fn app_proxy_node_websocket(
+    state: ApiState,
+    app_id: String,
+    path: String,
+    mut request: Request,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let upgrade = upgrade
+        .max_message_size(MAX_APP_WEBSOCKET_MESSAGE_BYTES)
+        .max_frame_size(MAX_APP_WEBSOCKET_MESSAGE_BYTES);
+    if !valid_proxy_app_id(&app_id) || !valid_proxy_path(&path) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid application proxy path")
+            .into_response();
+    }
+    if proxy_headers_exceed_limits(request.headers()) {
+        return ApiErrorResponse::new(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "request headers exceed proxy limits",
+        )
+        .into_response();
+    }
+    let Some(service) = state.application_proxy else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application proxy is unavailable",
+        )
+        .into_response();
+    };
+    let protocols = upgrade
+        .requested_protocols()
+        .filter_map(|value| value.to_str().ok().map(str::to_owned))
+        .collect::<Vec<_>>();
+    strip_homekhelper_credentials(request.headers_mut());
+    if let Err(error) =
+        prepare_proxy_request(&mut request, "/api/v1/node-proxy/apps/", &app_id, "", &path)
+    {
+        return error.into_response();
+    }
+    let prepared = match tokio::time::timeout(
+        PROXY_SERVICE_TIMEOUT,
+        service.prepare_node_websocket(&app_id, request, protocols),
+    )
+    .await
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(error)) => {
+            tracing::warn!(app_id, error = %format!("{error:#}"), "node WebSocket proxy preparation failed");
+            return ApiErrorResponse::new(StatusCode::BAD_GATEWAY, "node WebSocket unavailable")
+                .into_response();
+        }
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::GATEWAY_TIMEOUT, "node WebSocket timed out")
+                .into_response();
+        }
+    };
+    if let Some(protocol) = prepared.selected_protocol() {
+        let Ok(protocol) = HeaderValue::from_str(protocol) else {
+            return ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "invalid upstream WebSocket protocol",
+            )
+            .into_response();
+        };
+        let mut upgrade = upgrade;
+        upgrade.set_selected_protocol(protocol);
+        upgrade.on_upgrade(|socket| prepared.bridge(socket))
+    } else {
+        upgrade.on_upgrade(|socket| prepared.bridge(socket))
+    }
+}
+
+fn valid_same_origin(state: &ApiState, headers: &HeaderMap) -> bool {
+    if headers.get_all(axum::http::header::ORIGIN).iter().count() != 1
+        || headers.get_all(axum::http::header::HOST).iter().count() != 1
+    {
+        return false;
+    }
+    let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Ok(origin) = url::Url::parse(origin) else {
+        return false;
+    };
+    let expected_scheme = if state.secure_cookies {
+        "https"
+    } else {
+        "http"
+    };
+    let Ok(expected) = url::Url::parse(&format!("{expected_scheme}://{host}")) else {
+        return false;
+    };
+    origin.scheme() == expected_scheme
+        && origin.origin().ascii_serialization() == expected.origin().ascii_serialization()
+        && origin.username().is_empty()
+        && origin.password().is_none()
+        && origin.path() == "/"
+        && origin.query().is_none()
+        && origin.fragment().is_none()
+}
+
+fn valid_proxy_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 128
+        && app_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_proxy_path(path: &str) -> bool {
+    path.len() <= 4096
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.bytes().any(|byte| byte.is_ascii_control())
+        && path
+            .split('/')
+            .all(|segment| segment != "." && segment != "..")
+}
+
+fn valid_proxy_method(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET
+            | Method::HEAD
+            | Method::POST
+            | Method::PUT
+            | Method::PATCH
+            | Method::DELETE
+            | Method::OPTIONS
+    )
+}
+
+fn is_safe_proxy_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+fn proxy_headers_exceed_limits(headers: &HeaderMap) -> bool {
+    headers.iter().count() > MAX_PROXY_HEADER_COUNT
+        || headers
+            .iter()
+            .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
+            .sum::<usize>()
+            > MAX_PROXY_HEADER_BYTES
+}
+
+fn proxy_content_length_exceeds_limit(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|length| length > MAX_PROXY_REQUEST_BODY_BYTES)
+}
+
+fn strip_homekhelper_credentials(headers: &mut HeaderMap) {
+    headers.remove("x-csrf-token");
+    let Some(cookie) = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+    else {
+        headers.remove(axum::http::header::COOKIE);
+        return;
+    };
+    let remaining = cookie
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !part.starts_with("homekhelper_session="))
+        .collect::<Vec<_>>();
+    if remaining.is_empty() {
+        headers.remove(axum::http::header::COOKIE);
+    } else if let Ok(value) = HeaderValue::from_str(&remaining.join("; ")) {
+        headers.insert(axum::http::header::COOKIE, value);
+    } else {
+        headers.remove(axum::http::header::COOKIE);
+    }
+}
+
+fn prepare_proxy_request(
+    request: &mut Request,
+    prefix: &str,
+    app_id: &str,
+    suffix: &str,
+    path: &str,
+) -> Result<(), ApiErrorResponse> {
+    let uri = request.uri();
+    let query = uri
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let expected_prefix = format!("{prefix}{app_id}{suffix}");
+    if !uri.path().starts_with(&expected_prefix) {
+        return Err(ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "invalid proxy route",
+        ));
+    }
+    let target_path = if path.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{path}")
+    };
+    *request.uri_mut() = format!("{target_path}{query}")
+        .parse()
+        .map_err(|_| ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid proxy target"))?;
+    Ok(())
+}
+
 pub fn router(state: ApiState) -> Router {
     let external_tls = state.secure_cookies;
     Router::new()
@@ -3053,6 +5386,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/status", get(authentication_status))
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/recovery/password", post(recover_password))
         .route(
             "/api/v1/auth/passkeys/register/start",
             post(passkey_registration_start),
@@ -3109,6 +5443,10 @@ pub fn router(state: ApiState) -> Router {
             post(create_host_access_token),
         )
         .route(
+            "/api/v1/auth/host-access-token/challenge",
+            post(create_host_access_challenge),
+        )
+        .route(
             "/api/v1/auth/tokens/current",
             delete(revoke_current_api_token),
         )
@@ -3131,11 +5469,34 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/groups/{group}", delete(delete_group))
         .route("/api/v1/groups/{group}/members", post(set_membership))
         .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))
-        .route("/api/v1/policy/rules/{id}", delete(delete_acl_rule))
+        .route(
+            "/api/v1/policy/rules/{id}",
+            put(replace_acl_rule).delete(delete_acl_rule),
+        )
         .route("/api/v1/plugins", get(plugins))
         .route(
             "/api/v1/generations/jobs",
             get(generation_jobs).post(create_generation_job),
+        )
+        .route(
+            "/api/v1/generations/plugin-builder",
+            get(plugin_builder_status),
+        )
+        .route(
+            "/api/v1/generations/plugin-builder/trust",
+            post(add_plugin_builder_trust_key),
+        )
+        .route(
+            "/api/v1/generations/plugin-builder/trust/{fingerprint}",
+            delete(revoke_plugin_builder_trust_key),
+        )
+        .route(
+            "/api/v1/generations/plugins/install",
+            post(install_plugin_from_builder),
+        )
+        .route(
+            "/api/v1/generations/plugins/remove",
+            post(remove_plugin_from_builder),
         )
         .route(
             "/api/v1/generations/jobs/{id}/artifact",
@@ -3163,6 +5524,31 @@ pub fn router(state: ApiState) -> Router {
             post(plugin_invoke),
         )
         .route("/api/v1/ui/contributions", get(plugin_ui))
+        .route("/api/v1/apps/{app_id}/open", post(app_open))
+        .route("/api/v1/openvscode/sessions", post(start_openvscode))
+        .route("/api/v1/openvscode/status", get(openvscode_status))
+        .route("/api/v1/openvscode/sessions/{id}", delete(stop_openvscode))
+        .route(
+            "/api/v1/openvscode/sessions/{id}/commit",
+            post(commit_openvscode),
+        )
+        .route("/api/v1/apps/{app_id}/redeem", post(redeem_app_open))
+        .route(
+            "/api/v1/apps/{app_id}/proxy",
+            any(app_proxy_browser_root),
+        )
+        .route(
+            "/api/v1/apps/{app_id}/proxy/{*path}",
+            any(app_proxy_browser_path),
+        )
+        .route(
+            "/api/v1/node-proxy/apps/{app_id}",
+            any(app_proxy_node_root),
+        )
+        .route(
+            "/api/v1/node-proxy/apps/{app_id}/{*path}",
+            any(app_proxy_node_path),
+        )
         .route("/api/v1/performance", get(performance))
         .route("/api/v1/policy/check", post(policy_check))
         .route("/api/v1/audit", get(audit_records))
@@ -3182,9 +5568,967 @@ pub fn router(state: ApiState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ed25519_dalek::SigningKey;
     use homekhelper_oidc::ReqwestOidcHttpClient;
+    use homekhelper_plugin_api::{Plugin, PluginMetadata, PluginOperation, PluginTier};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn browser_recovery_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("home.test"),
+        );
+        headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://home.test"),
+        );
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        headers
+    }
+
+    #[test]
+    fn managed_volume_purge_requires_exact_catalog_declarations() {
+        let catalog = serde_json::json!([{
+            "id": "media",
+            "runtime": "docker",
+            "package": {
+                "deployment": {
+                    "volumes": [
+                        {"name": "config", "mount_path": "/config"},
+                        {"name": "library", "mount_path": "/library", "storage_root": "archive"}
+                    ]
+                }
+            }
+        }]);
+        let input = |volumes| serde_json::json!({"id":"media", "volumes":volumes});
+
+        assert!(
+            validate_declared_managed_volume_purge_catalog(
+                "containers.docker",
+                &input(serde_json::json!([{"name":"config", "mount_path":"/config"}])),
+                &catalog,
+            )
+            .is_ok()
+        );
+        assert!(validate_declared_managed_volume_purge_catalog(
+            "containers.docker",
+            &input(serde_json::json!([{"name":"library", "mount_path":"/library", "storage_root":"archive"}])),
+            &catalog,
+        )
+        .is_ok());
+
+        for (runtime, volumes) in [
+            ("containers.docker", serde_json::json!([])),
+            (
+                "containers.podman",
+                serde_json::json!([{"name":"config", "mount_path":"/config"}]),
+            ),
+            (
+                "containers.docker",
+                serde_json::json!([{"name":"cache", "mount_path":"/cache"}]),
+            ),
+            (
+                "containers.docker",
+                serde_json::json!([{"name":"config", "mount_path":"/elsewhere"}]),
+            ),
+            (
+                "containers.docker",
+                serde_json::json!([{"name":"library", "mount_path":"/library", "storage_root":"default"}]),
+            ),
+            (
+                "containers.docker",
+                serde_json::json!([
+                    {"name":"config", "mount_path":"/config"},
+                    {"name":"config", "mount_path":"/config"}
+                ]),
+            ),
+        ] {
+            assert!(
+                validate_declared_managed_volume_purge_catalog(runtime, &input(volumes), &catalog)
+                    .is_err(),
+                "undeclared, empty, duplicate, or wrong-runtime volume purge must be rejected"
+            );
+        }
+
+        let apfs_catalog = serde_json::json!([{
+            "id": "media",
+            "runtime": "docker",
+            "package": {
+                "deployment": {
+                    "volumes": [{
+                        "name": "config",
+                        "mount_path": "/config",
+                        "apfs": {"volume_id":"managed-apfs"}
+                    }]
+                }
+            }
+        }]);
+        assert!(
+            validate_declared_managed_volume_purge_catalog(
+                "containers.docker",
+                &input(serde_json::json!([{"name":"config", "mount_path":"/config"}])),
+                &apfs_catalog,
+            )
+            .is_err()
+        );
+    }
+
+    struct TestManagedFileOpener(Arc<AtomicBool>);
+
+    struct NestedContextCheckPlugin;
+    struct SchemaGuardTestPlugin(Arc<AtomicBool>);
+    struct AppOpenTestPlugin;
+    struct NodeRoutingTestPlugin;
+    struct OpenVsCodeControllerTestDouble {
+        commits: AtomicUsize,
+        outcome: Mutex<OpenVsCodeCommitOutcome>,
+    }
+
+    #[async_trait]
+    impl OpenVsCodeApiController for OpenVsCodeControllerTestDouble {
+        async fn start(
+            &self,
+            _subject: &str,
+            _selected_file: &str,
+            _authorizer: Arc<dyn InvocationAuthorizer>,
+            _context: TrustedPolicyContext,
+        ) -> anyhow::Result<OpenVsCodeApiSession> {
+            anyhow::bail!("not used by this test")
+        }
+
+        async fn stop(&self, _id: &str, _subject: &str) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        async fn commit(
+            &self,
+            _id: &str,
+            _subject: &str,
+            _authorizer: Arc<dyn InvocationAuthorizer>,
+            _context: TrustedPolicyContext,
+        ) -> Result<OpenVsCodeCommitOutcome, OpenVsCodeCommitError> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            Ok(*self.outcome.lock().unwrap())
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordingApplicationProxy(Arc<Mutex<Vec<ProxyCall>>>);
+
+    struct EchoPreparedWebSocket;
+
+    #[derive(Clone, Debug)]
+    struct ProxyCall {
+        from_node: bool,
+        app_id: String,
+        subject: Option<String>,
+        method: Method,
+        uri: String,
+        homekhelper_cookie: bool,
+        csrf_header: bool,
+        ticket_header: bool,
+    }
+
+    impl RecordingApplicationProxy {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Vec::new())))
+        }
+
+        fn calls(&self) -> Vec<ProxyCall> {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn record(&self, from_node: bool, app_id: &str, subject: Option<String>, request: Request) {
+            let call = ProxyCall {
+                from_node,
+                app_id: app_id.to_owned(),
+                subject,
+                method: request.method().clone(),
+                uri: request.uri().to_string(),
+                homekhelper_cookie: request
+                    .headers()
+                    .get(axum::http::header::COOKIE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.contains("homekhelper_session=")),
+                csrf_header: request.headers().contains_key("x-csrf-token"),
+                ticket_header: request.headers().contains_key("x-homekhelper-node-ticket"),
+            };
+            self.0.lock().unwrap().push(call);
+        }
+    }
+
+    #[async_trait]
+    impl ApplicationProxyService for RecordingApplicationProxy {
+        async fn proxy_browser_request(
+            &self,
+            app_id: &str,
+            subject: Subject,
+            _trusted_context: TrustedPolicyContext,
+            request: Request,
+        ) -> anyhow::Result<Response> {
+            self.record(false, app_id, Some(subject.username), request);
+            Ok((StatusCode::OK, "browser proxy delegated").into_response())
+        }
+
+        async fn proxy_node_request(
+            &self,
+            app_id: &str,
+            request: Request,
+        ) -> anyhow::Result<Response> {
+            self.record(true, app_id, None, request);
+            Ok((StatusCode::OK, "node proxy delegated").into_response())
+        }
+
+        async fn prepare_browser_websocket(
+            &self,
+            app_id: &str,
+            subject: Subject,
+            _trusted_context: TrustedPolicyContext,
+            request: Request,
+            _protocols: Vec<String>,
+        ) -> anyhow::Result<Box<dyn PreparedApplicationWebSocket>> {
+            self.record(false, app_id, Some(subject.username), request);
+            Ok(Box::new(EchoPreparedWebSocket))
+        }
+    }
+
+    #[async_trait]
+    impl PreparedApplicationWebSocket for EchoPreparedWebSocket {
+        fn selected_protocol(&self) -> Option<&str> {
+            None
+        }
+
+        async fn bridge(self: Box<Self>, mut browser: WebSocket) {
+            while let Some(Ok(Message::Text(text))) = browser.recv().await {
+                if browser.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for NestedContextCheckPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "test.context-check".into(),
+                name: "Nested context check".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![PluginOperation {
+                id: "check".into(),
+                title: "Check nested app permission".into(),
+                description: "Ask the central authorizer using this request's verified context."
+                    .into(),
+                kind: OperationKind::Query,
+                capability: "test.invoke".into(),
+                input_example: serde_json::json!({}),
+            }]
+        }
+
+        fn operation_resource(
+            &self,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> anyhow::Result<String> {
+            if operation != "check" || input != &serde_json::json!({}) {
+                anyhow::bail!("invalid nested context check request")
+            }
+            Ok("plugin:test.context-check".into())
+        }
+
+        async fn invoke_with_context(
+            &self,
+            operation: &str,
+            input: serde_json::Value,
+            context: InvocationContext,
+        ) -> anyhow::Result<serde_json::Value> {
+            if operation != "check" || input != serde_json::json!({}) {
+                anyhow::bail!("invalid nested context check request")
+            }
+            Ok(serde_json::json!({
+                "allowed": context.can("app:jellyfin", "app.open").await?
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for SchemaGuardTestPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "test.schema-guard".into(),
+                name: "Schema guard test".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![PluginOperation {
+                id: "run".into(),
+                title: "Run schema test".into(),
+                description: "Verify host-side schema rejection.".into(),
+                kind: OperationKind::Query,
+                capability: "test.invoke".into(),
+                input_example: serde_json::json!({"name":"guest"}),
+            }]
+        }
+
+        fn operation_input_schema(&self, operation: &str) -> Option<serde_json::Value> {
+            (operation == "run").then(|| {
+                serde_json::json!({
+                    "type":"object",
+                    "additionalProperties":false,
+                    "required":["name"],
+                    "properties":{"name":{"type":"string"}}
+                })
+            })
+        }
+
+        fn operation_resource(
+            &self,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> anyhow::Result<String> {
+            self.0.store(true, Ordering::Release);
+            if operation != "run" || !input["name"].is_string() {
+                anyhow::bail!("invalid operation resource input")
+            }
+            Ok("plugin:test.schema-guard".into())
+        }
+
+        async fn invoke(
+            &self,
+            operation: &str,
+            input: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            if operation == "run" {
+                Ok(input)
+            } else {
+                anyhow::bail!("unknown operation")
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for AppOpenTestPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "apps.core".into(),
+                name: "Apps test".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![PluginOperation {
+                id: "resolve_open".into(),
+                title: "Resolve app".into(),
+                description: "Resolve a launcher for an authorized app.".into(),
+                kind: OperationKind::Query,
+                capability: "app.open".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            }]
+        }
+
+        fn operation_resource(
+            &self,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> anyhow::Result<String> {
+            if operation != "resolve_open"
+                || input.get("id").and_then(serde_json::Value::as_str) != Some("jellyfin")
+            {
+                anyhow::bail!("invalid app resolve request");
+            }
+            Ok("app:jellyfin".into())
+        }
+
+        async fn invoke_with_context(
+            &self,
+            operation: &str,
+            input: serde_json::Value,
+            context: InvocationContext,
+        ) -> anyhow::Result<serde_json::Value> {
+            if operation != "resolve_open" || !context.can("app:jellyfin", "app.open").await? {
+                anyhow::bail!("app.open denied");
+            }
+            Ok(serde_json::json!({
+                "id":"jellyfin",
+                "name":"Jellyfin",
+                "url":"https://media.example.test/",
+                "embed_url":null,
+                "enabled":true,
+                "input_id":input.get("id"),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for NodeRoutingTestPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "nodes.core".into(),
+                name: "Nodes test".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![
+                PluginOperation {
+                    id: "select_authorized_app_endpoint".into(),
+                    title: "Select endpoint".into(),
+                    description: "Select an endpoint and create a signed handoff.".into(),
+                    kind: OperationKind::Command,
+                    capability: "app.open".into(),
+                    input_example: serde_json::json!({"resource":"app:jellyfin"}),
+                },
+                PluginOperation {
+                    id: "validate_app_open_handoff".into(),
+                    title: "Validate handoff".into(),
+                    description: "Validate and authorize a local app handoff.".into(),
+                    kind: OperationKind::Command,
+                    capability: "app.open".into(),
+                    input_example: serde_json::json!({}),
+                },
+            ]
+        }
+
+        fn operation_resource(
+            &self,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> anyhow::Result<String> {
+            let resource = input
+                .get("resource")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("resource required"))?;
+            if !matches!(
+                operation,
+                "select_authorized_app_endpoint" | "validate_app_open_handoff"
+            ) || resource != "app:jellyfin"
+            {
+                anyhow::bail!("invalid app route operation");
+            }
+            Ok(resource.into())
+        }
+
+        async fn invoke_with_context(
+            &self,
+            operation: &str,
+            input: serde_json::Value,
+            context: InvocationContext,
+        ) -> anyhow::Result<serde_json::Value> {
+            match operation {
+                "select_authorized_app_endpoint" => {
+                    if !context.can("app:jellyfin", "app.open").await? {
+                        anyhow::bail!("app.open denied");
+                    }
+                    Ok(serde_json::json!({
+                        "endpoint":"https://media-node.example.test/",
+                        "node_id":"node-b",
+                        "node_api_origin":"https://node-b.example.test/",
+                        "handoff":{
+                            "resource":"app:jellyfin",
+                            "action":"app.open",
+                            "endpoint":"https://media-node.example.test/",
+                            "signature":"signed-by-the-node-plugin",
+                            "nonce":"test-nonce",
+                        }
+                    }))
+                }
+                "validate_app_open_handoff" => {
+                    if input["handoff"]["signature"] != "signed-by-the-node-plugin" {
+                        anyhow::bail!("signature invalid");
+                    }
+                    if !context.can("app:jellyfin", "app.open").await? {
+                        anyhow::bail!("app.open denied");
+                    }
+                    Ok(serde_json::json!({
+                        "authorized":true,
+                        "resource":"app:jellyfin",
+                        "action":"app.open",
+                        "endpoint":input["handoff"]["endpoint"],
+                    }))
+                }
+                _ => anyhow::bail!("unknown app route operation"),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for TestManagedFileOpener {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "test.file-opener".into(),
+                name: "Test file opener".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn ui(&self) -> Vec<UiContribution> {
+            vec![UiContribution::FileOpener {
+                id: "document.open".into(),
+                title: "Open document".into(),
+                description: "Open a managed document".into(),
+                targets: vec![FileOpenTarget::Managed],
+                access: FileOpenAccess::ReadWrite,
+                extensions: vec!["pdf".into()],
+                operation: "open".into(),
+            }]
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![PluginOperation {
+                id: "open".into(),
+                title: "Open document".into(),
+                description: "Open a managed document".into(),
+                kind: OperationKind::Query,
+                capability: "documents.open".into(),
+                input_example: serde_json::json!({"path":"documents/report.pdf"}),
+            }]
+        }
+
+        async fn invoke(
+            &self,
+            _operation: &str,
+            _input: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(serde_json::json!({"opened":true}))
+        }
+    }
+
+    #[test]
+    fn managed_file_openers_require_a_confined_path_and_derive_the_file_acl_resource() {
+        let legacy_contribution: UiContribution = serde_json::from_value(serde_json::json!({
+            "type":"file_opener",
+            "id":"legacy.open",
+            "title":"Legacy opener",
+            "description":"Old read-only opener",
+            "targets":["managed"],
+            "extensions":["txt"],
+            "operation":"open"
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_contribution,
+            UiContribution::FileOpener {
+                access: FileOpenAccess::ReadOnly,
+                ..
+            }
+        ));
+
+        let opener = UiContribution::FileOpener {
+            id: "document.open".into(),
+            title: "Open document".into(),
+            description: "Open a managed document".into(),
+            targets: vec![FileOpenTarget::Managed],
+            access: FileOpenAccess::ReadOnly,
+            extensions: vec!["pdf".into()],
+            operation: "open".into(),
+        };
+        assert_eq!(
+            managed_file_opener_resource(
+                std::slice::from_ref(&opener),
+                "open",
+                &serde_json::json!({"path":"documents/manual.pdf"}),
+            )
+            .unwrap(),
+            Some((
+                "file:/documents/manual.pdf".into(),
+                FileOpenAccess::ReadOnly
+            ))
+        );
+        for path in [
+            "",
+            "/etc/passwd",
+            "../secret",
+            "docs/../secret",
+            "docs//secret",
+        ] {
+            assert!(
+                managed_file_opener_resource(
+                    std::slice::from_ref(&opener),
+                    "open",
+                    &serde_json::json!({"path":path}),
+                )
+                .is_err(),
+                "unsafe opener path should be rejected: {path:?}"
+            );
+        }
+        assert_eq!(
+            managed_file_opener_resource(
+                std::slice::from_ref(&opener),
+                "other-operation",
+                &serde_json::json!({}),
+            )
+            .unwrap(),
+            None
+        );
+
+        let editable = UiContribution::FileOpener {
+            id: "document.edit".into(),
+            title: "Edit document".into(),
+            description: "Edit a managed document".into(),
+            targets: vec![FileOpenTarget::Managed],
+            access: FileOpenAccess::ReadWrite,
+            extensions: vec!["pdf".into()],
+            operation: "open".into(),
+        };
+        assert_eq!(
+            managed_file_opener_resource(
+                &[editable],
+                "open",
+                &serde_json::json!({"path":"documents/manual.pdf"}),
+            )
+            .unwrap(),
+            Some((
+                "file:/documents/manual.pdf".into(),
+                FileOpenAccess::ReadWrite
+            ))
+        );
+
+        let dual_target = UiContribution::FileOpener {
+            id: "document.open".into(),
+            title: "Open document".into(),
+            description: "Open on either file surface".into(),
+            targets: vec![FileOpenTarget::Managed, FileOpenTarget::Host],
+            access: FileOpenAccess::ReadOnly,
+            extensions: vec!["pdf".into()],
+            operation: "open".into(),
+        };
+        assert_eq!(
+            managed_file_opener_resource(
+                std::slice::from_ref(&dual_target),
+                "open",
+                &serde_json::json!({"path":"documents/manual.pdf"}),
+            )
+            .unwrap(),
+            Some((
+                "file:/documents/manual.pdf".into(),
+                FileOpenAccess::ReadOnly
+            ))
+        );
+        assert_eq!(
+            host_file_opener_resource(
+                std::slice::from_ref(&dual_target),
+                "open",
+                &serde_json::json!({"path":"documents/manual.pdf"}),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            managed_file_opener_resource(
+                std::slice::from_ref(&dual_target),
+                "open",
+                &serde_json::json!({"path":"/srv/documents/manual.pdf"}),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            host_file_opener_resource(
+                std::slice::from_ref(&dual_target),
+                "open",
+                &serde_json::json!({"path":"/srv/documents/manual.pdf"}),
+            )
+            .unwrap(),
+            Some((
+                "host-file:/srv/documents/manual.pdf".into(),
+                FileOpenAccess::ReadOnly
+            ))
+        );
+    }
+
+    #[test]
+    fn host_file_openers_require_normalized_absolute_paths_and_declared_extensions() {
+        let opener = UiContribution::FileOpener {
+            id: "document.open".into(),
+            title: "Open document".into(),
+            description: "Open a host document".into(),
+            targets: vec![FileOpenTarget::Host],
+            access: FileOpenAccess::ReadOnly,
+            extensions: vec!["docx".into(), "pdf".into()],
+            operation: "open".into(),
+        };
+        assert_eq!(
+            host_file_opener_resource(
+                std::slice::from_ref(&opener),
+                "open",
+                &serde_json::json!({"path":"/srv/documents/Guide.DOCX"}),
+            )
+            .unwrap(),
+            Some((
+                "host-file:/srv/documents/Guide.DOCX".into(),
+                FileOpenAccess::ReadOnly
+            ))
+        );
+        for path in [
+            "",
+            "documents/guide.docx",
+            "/srv/documents/../secret.docx",
+            "/srv/./documents/guide.docx",
+            "/srv/documents/guide.txt",
+            "/",
+        ] {
+            assert!(
+                host_file_opener_resource(
+                    std::slice::from_ref(&opener),
+                    "open",
+                    &serde_json::json!({"path":path}),
+                )
+                .is_err(),
+                "unsafe or unsupported host opener path should be rejected: {path:?}"
+            );
+        }
+        assert_eq!(
+            host_file_opener_resource(
+                std::slice::from_ref(&opener),
+                "another-operation",
+                &serde_json::json!({}),
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_file_opener_api_requires_file_read_and_write_acls_before_invocation() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let reader = core
+            .auth
+            .create_user(
+                "document-reader",
+                "Document Reader",
+                "document-reader-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        let token = core.auth.issue_api_token(reader.id).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "document-opener-capability".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("document-reader".into()),
+                resource: "plugin:test.file-opener".into(),
+                action: "documents.open".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let invoked = Arc::new(AtomicBool::new(false));
+        core.plugins
+            .register(Arc::new(TestManagedFileOpener(Arc::clone(&invoked))))
+            .await
+            .unwrap();
+        let state = State(ApiState::new(Arc::clone(&core), false, false));
+        let headers_for_request = headers.clone();
+        let invoke = || {
+            plugin_invoke(
+                state.clone(),
+                headers_for_request.clone(),
+                Path(("test.file-opener".into(), "open".into())),
+                Json(serde_json::json!({"path":"documents/report.pdf"})),
+            )
+        };
+
+        let denied_without_read = invoke().await;
+        assert_eq!(denied_without_read.status(), StatusCode::FORBIDDEN);
+        assert!(!invoked.load(Ordering::SeqCst));
+
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "document-file-read".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("document-reader".into()),
+                resource: "file:/documents/report.pdf".into(),
+                action: "file.read".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let denied_without_write = invoke().await;
+        assert_eq!(denied_without_write.status(), StatusCode::FORBIDDEN);
+        assert!(!invoked.load(Ordering::SeqCst));
+
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "document-file-write".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("document-reader".into()),
+                resource: "file:/documents/report.pdf".into(),
+                action: "file.write".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "document-file-write-deny".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("document-reader".into()),
+                resource: "file:/documents/report.pdf".into(),
+                action: "file.write".into(),
+                effect: homekhelper_core::AclEffect::Deny,
+            })
+            .unwrap();
+        let denied_by_explicit_rule = invoke().await;
+        assert_eq!(denied_by_explicit_rule.status(), StatusCode::FORBIDDEN);
+        assert!(!invoked.load(Ordering::SeqCst));
+
+        core.policy.remove_rule("document-file-write-deny").unwrap();
+        let allowed = invoke().await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert!(invoked.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn openvscode_commit_requires_csrf_and_reports_conflicts() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "editor-user",
+                "Editor User",
+                "editor-user-password-long-enough",
+                false,
+            )
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("editor-user", "editor-user-password-long-enough")
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "editor-user-commit".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("editor-user".into()),
+                resource: "openvscode".into(),
+                action: "openvscode.commit".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let controller = Arc::new(OpenVsCodeControllerTestDouble {
+            commits: AtomicUsize::new(0),
+            outcome: Mutex::new(OpenVsCodeCommitOutcome::Conflict),
+        });
+        let state = State(ApiState::new(core, false, false).with_openvscode(controller.clone()));
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("homekhelper_session={}", session.token)
+                .parse()
+                .unwrap(),
+        );
+        let missing_csrf =
+            commit_openvscode(state.clone(), Path(id.clone()), headers.clone()).await;
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+        assert_eq!(controller.commits.load(Ordering::SeqCst), 0);
+
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let response = commit_openvscode(state, Path(id), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["saved"], false);
+        assert_eq!(body["conflict"], true);
+        assert_eq!(controller.commits.load(Ordering::SeqCst), 1);
+        let _ = user;
+    }
+
+    #[tokio::test]
+    async fn openvscode_status_distinguishes_configuration_and_account_permission() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .create_user(
+                "editor-status-user",
+                "Editor Status User",
+                "editor-status-password-long-enough",
+                false,
+            )
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("editor-status-user", "editor-status-password-long-enough")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("homekhelper_session={}", session.token)
+                .parse()
+                .unwrap(),
+        );
+
+        let no_runtime = openvscode_status(
+            State(ApiState::new(Arc::clone(&core), false, false)),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(no_runtime.status(), StatusCode::OK);
+        let body = to_bytes(no_runtime.into_body(), 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ready"], false);
+        assert_eq!(value["reason"], "not_configured");
+
+        let controller = Arc::new(OpenVsCodeControllerTestDouble {
+            commits: AtomicUsize::new(0),
+            outcome: Mutex::new(OpenVsCodeCommitOutcome::Saved),
+        });
+        let state = State(ApiState::new(core.clone(), false, false).with_openvscode(controller));
+        let denied = openvscode_status(state.clone(), headers.clone()).await;
+        let body = to_bytes(denied.into_body(), 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ready"], false);
+        assert_eq!(value["reason"], "permission_required");
+
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "editor-status-start".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("editor-status-user".into()),
+                resource: "openvscode".into(),
+                action: "openvscode.start".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let ready = openvscode_status(state, headers).await;
+        let body = to_bytes(ready.into_body(), 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ready"], true);
+        assert_eq!(value["reason"], "ready");
+    }
 
     #[test]
     fn legacy_ui_preferences_default_all_widget_visibility_to_visible() {
@@ -3333,6 +6677,9 @@ mod tests {
                 kind: "wasm".into(),
                 enabled: true,
                 loaded: true,
+                dependencies: Vec::new(),
+                enabled_dependents: Vec::new(),
+                dependencies_ready: true,
             }])
         }
 
@@ -3346,6 +6693,114 @@ mod tests {
                 .expect("test external plugin lock poisoned")
                 .push((id.into(), enabled));
             Ok(())
+        }
+
+        fn validate_removal(&self, id: &str) -> anyhow::Result<()> {
+            if self.contains(id) {
+                Ok(())
+            } else {
+                anyhow::bail!("plugin is not installed")
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TestGenerationJobs {
+        removals: Mutex<Vec<(String, String)>>,
+        trusted_keys: Mutex<Vec<PluginBuilderTrustKeyStatus>>,
+    }
+
+    #[async_trait]
+    impl GenerationJobController for TestGenerationJobs {
+        fn list(&self) -> anyhow::Result<Vec<GenerationJobStatus>> {
+            Ok(Vec::new())
+        }
+
+        fn plugin_builder_configured(&self) -> bool {
+            true
+        }
+
+        fn plugin_builder_trust_status(&self) -> anyhow::Result<Vec<PluginBuilderTrustKeyStatus>> {
+            Ok(self.trusted_keys.lock().unwrap().clone())
+        }
+
+        fn add_plugin_builder_trust_key(
+            &self,
+            label: &str,
+            public_key_base64: &str,
+            fingerprint_confirmation: &str,
+        ) -> anyhow::Result<PluginBuilderTrustKeyStatus> {
+            let key_bytes = BASE64.decode(public_key_base64)?;
+            let fingerprint = hex::encode(sha2::Sha256::digest(&key_bytes));
+            anyhow::ensure!(
+                fingerprint == fingerprint_confirmation,
+                "fingerprint mismatch"
+            );
+            let mut keys = self.trusted_keys.lock().unwrap();
+            anyhow::ensure!(
+                !keys.iter().any(|key| key.fingerprint == fingerprint),
+                "already trusted"
+            );
+            let status = PluginBuilderTrustKeyStatus {
+                label: label.to_owned(),
+                fingerprint,
+                active: true,
+                added_at_unix_seconds: 1,
+            };
+            keys.push(status.clone());
+            Ok(status)
+        }
+
+        fn revoke_plugin_builder_trust_key(
+            &self,
+            fingerprint: &str,
+        ) -> anyhow::Result<PluginBuilderTrustKeyStatus> {
+            let mut keys = self.trusted_keys.lock().unwrap();
+            let active_count = keys.iter().filter(|key| key.active).count();
+            let key = keys
+                .iter_mut()
+                .find(|key| key.fingerprint == fingerprint && key.active)
+                .ok_or_else(|| anyhow::anyhow!("active key not found"))?;
+            anyhow::ensure!(active_count > 1, "cannot revoke last active key");
+            key.active = false;
+            Ok(key.clone())
+        }
+
+        async fn remove_plugin(
+            &self,
+            job_id: &str,
+            plugin_id: &str,
+        ) -> anyhow::Result<GenerationJobStatus> {
+            self.removals
+                .lock()
+                .expect("test generation job lock poisoned")
+                .push((job_id.to_owned(), plugin_id.to_owned()));
+            Ok(GenerationJobStatus {
+                id: job_id.to_owned(),
+                activate: true,
+                state: "installing".into(),
+                generation_id: None,
+                message: None,
+                plugin_id: Some(plugin_id.to_owned()),
+                version_requirement: None,
+                plugin_operation: Some("remove".into()),
+            })
+        }
+
+        async fn create(&self, _activate: bool) -> anyhow::Result<GenerationJobStatus> {
+            anyhow::bail!("unused test operation")
+        }
+
+        async fn stage(
+            &self,
+            _id: &str,
+            _files: Vec<GenerationArtifactFile>,
+        ) -> anyhow::Result<GenerationJobStatus> {
+            anyhow::bail!("unused test operation")
+        }
+
+        async fn start(&self, _id: &str) -> anyhow::Result<GenerationJobStatus> {
+            anyhow::bail!("unused test operation")
         }
     }
 
@@ -3363,8 +6818,372 @@ mod tests {
         headers
     }
 
+    fn application_proxy_test_state(
+        allow: bool,
+        proxy: RecordingApplicationProxy,
+    ) -> (ApiState, Session) {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "proxy-user",
+                "Proxy User",
+                "proxy-user-test-password-long-enough",
+                false,
+            )
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("proxy-user", "proxy-user-test-password-long-enough")
+            .unwrap();
+        if allow {
+            core.policy
+                .upsert_rule(&AclRule {
+                    id: "proxy-user-app-open".into(),
+                    priority: 100,
+                    subject: homekhelper_core::AclSubject::User("proxy-user".into()),
+                    resource: "app:demo".into(),
+                    action: "app.open".into(),
+                    effect: homekhelper_core::AclEffect::Allow,
+                })
+                .unwrap();
+        }
+        let state = ApiState::new(core, true, false).with_application_proxy(Arc::new(proxy));
+        let _ = user;
+        (state, session)
+    }
+
+    #[tokio::test]
+    async fn app_proxy_requires_browser_cookie_and_never_accepts_bearer_only() {
+        let proxy = RecordingApplicationProxy::new();
+        let (state, _) = application_proxy_test_state(true, proxy.clone());
+        let unauthenticated = Request::builder()
+            .uri("/api/v1/apps/demo/proxy/")
+            .body(Body::empty())
+            .unwrap();
+        let response =
+            app_proxy_browser(state.clone(), "demo".into(), String::new(), unauthenticated).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let bearer_only = Request::builder()
+            .uri("/api/v1/apps/demo/proxy/")
+            .header(axum::http::header::AUTHORIZATION, "Bearer some-api-token")
+            .body(Body::empty())
+            .unwrap();
+        let response =
+            app_proxy_browser(state.clone(), "demo".into(), String::new(), bearer_only).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // A bearer header cannot be used as a browser credential even beside a cookie.
+        let with_both = Request::builder()
+            .uri("/api/v1/apps/demo/proxy/")
+            .header(axum::http::header::AUTHORIZATION, "Bearer some-api-token")
+            .header(axum::http::header::COOKIE, "homekhelper_session=present")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_proxy_browser(state, "demo".into(), String::new(), with_both).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(proxy.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn app_proxy_checks_app_open_acl_for_every_request() {
+        let proxy = RecordingApplicationProxy::new();
+        let (state, session) = application_proxy_test_state(false, proxy.clone());
+        let request = Request::builder()
+            .uri("/api/v1/apps/demo/proxy/index.html")
+            .header(
+                axum::http::header::COOKIE,
+                format!("homekhelper_session={}", session.token),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = app_proxy_browser(state, "demo".into(), "index.html".into(), request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(proxy.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn app_proxy_requires_csrf_for_unsafe_method_and_delegates_valid_request() {
+        let proxy = RecordingApplicationProxy::new();
+        let (state, session) = application_proxy_test_state(true, proxy.clone());
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/apps/demo/proxy/api/update?mode=fast")
+            .header(
+                axum::http::header::COOKIE,
+                format!("homekhelper_session={}", session.token),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response =
+            app_proxy_browser(state.clone(), "demo".into(), "api/update".into(), request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(proxy.calls().is_empty());
+
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/apps/demo/proxy/api/update?mode=fast")
+            .header(
+                axum::http::header::COOKIE,
+                format!("homekhelper_session={}; app_session=keep", session.token),
+            )
+            .header("x-csrf-token", session.csrf_token.clone())
+            .body(Body::empty())
+            .unwrap();
+        request.headers_mut().insert(
+            "x-homekhelper-node-ticket",
+            HeaderValue::from_static("opaque-ticket"),
+        );
+        let response = app_proxy_browser(state, "demo".into(), "api/update".into(), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let calls = proxy.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].app_id, "demo");
+        assert_eq!(calls[0].subject.as_deref(), Some("proxy-user"));
+        assert_eq!(calls[0].method, Method::POST);
+        assert_eq!(calls[0].uri, "/api/update?mode=fast");
+        assert!(!calls[0].homekhelper_cookie);
+        assert!(!calls[0].csrf_header);
+        assert!(calls[0].ticket_header);
+        assert!(!calls[0].from_node);
+    }
+
+    #[tokio::test]
+    async fn app_proxy_rejects_traversal_paths() {
+        let proxy = RecordingApplicationProxy::new();
+        let (state, session) = application_proxy_test_state(true, proxy.clone());
+        let request = Request::builder()
+            .uri("/api/v1/apps/demo/proxy/../etc/passwd")
+            .header(
+                axum::http::header::COOKIE,
+                format!("homekhelper_session={}", session.token),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response =
+            app_proxy_browser(state, "demo".into(), "../etc/passwd".into(), request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(proxy.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_websocket_checks_origin_session_acl_and_echoes_frames() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let proxy = RecordingApplicationProxy::new();
+        let (state, session) = application_proxy_test_state(true, proxy.clone());
+        // Reproduce the reported order: an authorized HTTP app request succeeds first, then a
+        // WebSocket for the same app and session must be authorized by the same app.open ACL.
+        let http_request = Request::builder()
+            .uri("/api/v1/apps/demo/proxy/health?probe=before-websocket")
+            .header(
+                axum::http::header::COOKIE,
+                format!("homekhelper_session={}", session.token),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let http_response =
+            app_proxy_browser(state.clone(), "demo".into(), "health".into(), http_request).await;
+        assert_eq!(http_response.status(), StatusCode::OK);
+        assert_eq!(proxy.calls().len(), 1);
+        assert_eq!(proxy.calls()[0].uri, "/health?probe=before-websocket");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+
+        let mut foreign = format!("ws://{address}/api/v1/apps/demo/proxy/socket")
+            .into_client_request()
+            .unwrap();
+        foreign.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://foreign.example"),
+        );
+        foreign.headers_mut().insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        let error = tokio_tungstenite::connect_async(foreign).await.unwrap_err();
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("foreign WebSocket origin must be rejected during HTTP handshake");
+        };
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            proxy.calls().len(),
+            1,
+            "foreign origin must not invoke the app"
+        );
+
+        let mut browser = format!("ws://{address}/api/v1/apps/demo/proxy/socket")
+            .into_client_request()
+            .unwrap();
+        browser.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_str(&format!("http://{address}")).unwrap(),
+        );
+        browser.headers_mut().insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(browser).await.unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                "api-echo".into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            socket.next().await.unwrap().unwrap(),
+            tokio_tungstenite::tungstenite::Message::Text("api-echo".into())
+        );
+        assert_eq!(proxy.calls().len(), 2);
+        assert!(!proxy.calls()[1].homekhelper_cookie);
+        assert_eq!(proxy.calls()[1].app_id, "demo");
+        assert_eq!(proxy.calls()[1].subject.as_deref(), Some("proxy-user"));
+        assert_eq!(proxy.calls()[1].uri, "/socket");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn events_websocket_rejects_cross_site_cookie_handshakes() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let server_core = core.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(ApiState::new(server_core, false, false)))
+                .await
+                .unwrap();
+        });
+
+        let mut foreign = format!("ws://{address}/api/v1/events")
+            .into_client_request()
+            .unwrap();
+        foreign.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://attacker.example"),
+        );
+        foreign.headers_mut().insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        let error = tokio_tungstenite::connect_async(foreign).await.unwrap_err();
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("cross-site event WebSocket must be rejected during HTTP handshake");
+        };
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let mut browser = format!("ws://{address}/api/v1/events")
+            .into_client_request()
+            .unwrap();
+        browser.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_str(&format!("http://{address}")).unwrap(),
+        );
+        browser.headers_mut().insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(browser).await.unwrap();
+        socket.close(None).await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn app_websocket_requires_an_exact_same_origin() {
+        let core = Arc::new(Core::new(
+            homekhelper_state::StateStore::open(":memory:").unwrap(),
+        ));
+        let state = ApiState::new(Arc::clone(&core), false, false);
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::HOST, "home.local:9080".parse().unwrap());
+        headers.insert(
+            axum::http::header::ORIGIN,
+            "http://home.local:9080".parse().unwrap(),
+        );
+        assert!(valid_same_origin(&state, &headers));
+
+        headers.insert(
+            axum::http::header::ORIGIN,
+            "http://home.local.attacker.test:9080".parse().unwrap(),
+        );
+        assert!(!valid_same_origin(&state, &headers));
+        headers.insert(
+            axum::http::header::ORIGIN,
+            "https://home.local:9080".parse().unwrap(),
+        );
+        assert!(!valid_same_origin(&state, &headers));
+        headers.insert(
+            axum::http::header::ORIGIN,
+            "http://home.local:9080/elsewhere".parse().unwrap(),
+        );
+        assert!(!valid_same_origin(&state, &headers));
+
+        let secure_state = ApiState::new(core, false, true);
+        headers.insert(
+            axum::http::header::ORIGIN,
+            "https://home.local:9080".parse().unwrap(),
+        );
+        assert!(valid_same_origin(&secure_state, &headers));
+        headers.remove(axum::http::header::ORIGIN);
+        assert!(!valid_same_origin(&secure_state, &headers));
+        headers.insert(axum::http::header::ORIGIN, "not an origin".parse().unwrap());
+        assert!(!valid_same_origin(&secure_state, &headers));
+        headers.insert(
+            axum::http::header::ORIGIN,
+            "https://home.local:9080".parse().unwrap(),
+        );
+        headers.append(
+            axum::http::header::ORIGIN,
+            "https://home.local:9080".parse().unwrap(),
+        );
+        assert!(!valid_same_origin(&secure_state, &headers));
+    }
+
+    #[tokio::test]
+    async fn node_proxy_delegates_peer_auth_and_strips_browser_session() {
+        let proxy = RecordingApplicationProxy::new();
+        let (state, session) = application_proxy_test_state(true, proxy.clone());
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/node-proxy/apps/demo/health?detail=1")
+            .header(
+                axum::http::header::COOKIE,
+                format!("homekhelper_session={}; app_session=keep", session.token),
+            )
+            .header("x-homekhelper-node-ticket", "signed-peer-ticket")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_proxy_node(state, "demo".into(), "health".into(), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let calls = proxy.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].from_node);
+        assert_eq!(calls[0].uri, "/health?detail=1");
+        assert!(calls[0].ticket_header);
+        assert!(!calls[0].homekhelper_cookie);
+        assert_eq!(calls[0].subject, None);
+    }
+
     #[test]
     fn trusted_policy_context_accepts_only_a_valid_daemon_derived_ip() {
+        let mut untrusted_forwarded = HeaderMap::new();
+        untrusted_forwarded.insert("x-forwarded-for", "100.64.0.12".parse().unwrap());
+        assert!(trusted_policy_context(&untrusted_forwarded).is_empty());
+
         let mut headers = HeaderMap::new();
         headers.insert(TRUSTED_SOURCE_IP_HEADER, "100.64.0.12".parse().unwrap());
         assert_eq!(
@@ -3375,6 +7194,473 @@ mod tests {
         );
         headers.insert(TRUSTED_SOURCE_IP_HEADER, "not-an-ip".parse().unwrap());
         assert!(trusted_policy_context(&headers).is_empty());
+    }
+
+    #[tokio::test]
+    async fn nested_plugin_authorization_receives_only_the_outer_peps_trusted_context() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "context-user",
+                "Context User",
+                "context-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        let token = core.auth.issue_api_token(user.id).unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "nested-context-operation".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("context-user".into()),
+                resource: "plugin:test.context-check".into(),
+                action: "test.invoke".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "nested-context-app-open".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::Context {
+                    key: "source_ip".into(),
+                    value: "100.64.0.12".into(),
+                },
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.plugins
+            .register(Arc::new(NestedContextCheckPlugin))
+            .await
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+        // A caller-supplied forwarded header alone is ignored by trusted_policy_context and
+        // therefore cannot satisfy the app ACL during a nested plugin check.
+        headers.insert("x-forwarded-for", "100.64.0.12".parse().unwrap());
+        let state = State(ApiState::new(Arc::clone(&core), false, false));
+        let response = plugin_invoke(
+            state.clone(),
+            headers.clone(),
+            Path(("test.context-check".into(), "check".into())),
+            Json(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["allowed"],
+            false
+        );
+
+        // This internal header models the value added only by trusted_request_context after
+        // validating the socket peer or the configured TLS proxy. The outer PEP and nested check
+        // receive the same value.
+        headers.insert(TRUSTED_SOURCE_IP_HEADER, "100.64.0.12".parse().unwrap());
+        let response = plugin_invoke(
+            state.clone(),
+            headers,
+            Path(("test.context-check".into(), "check".into())),
+            Json(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["allowed"],
+            true
+        );
+
+        core.policy.remove_rule("nested-context-app-open").unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "nested-context-app-open-local".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("context-user".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let mut context_free_headers = HeaderMap::new();
+        context_free_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+        let response = plugin_invoke(
+            state,
+            context_free_headers,
+            Path(("test.context-check".into(), "check".into())),
+            Json(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["allowed"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_operations_expose_only_validated_input_schema_metadata() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "schema-ui-user",
+                "Schema UI User",
+                "schema-ui-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        let token = core.auth.issue_api_token(user.id).unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "schema-ui-plugin-view".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("schema-ui-user".into()),
+                resource: "plugin:test.schema-guard".into(),
+                action: "plugin.view".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.plugins
+            .register(Arc::new(SchemaGuardTestPlugin(Arc::new(AtomicBool::new(
+                false,
+            )))))
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+
+        let response = plugin_operations(
+            State(ApiState::new(core, false, false)),
+            headers,
+            Path("test.schema-guard".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let operations: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(operations[0]["id"], "run");
+        assert_eq!(operations[0]["input_schema"]["type"], "object");
+        assert_eq!(operations[0]["input_schema"]["required"][0], "name");
+        assert_eq!(
+            operations[0]["input_schema"]["properties"]["name"]["type"],
+            "string"
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_operations_hide_schema_from_callers_without_plugin_view_access() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "schema-ui-denied",
+                "Schema UI Denied",
+                "schema-ui-denied-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        let token = core.auth.issue_api_token(user.id).unwrap();
+        core.plugins
+            .register(Arc::new(SchemaGuardTestPlugin(Arc::new(AtomicBool::new(
+                false,
+            )))))
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+
+        let response = plugin_operations(
+            State(ApiState::new(core, false, false)),
+            headers,
+            Path("test.schema-guard".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn declared_plugin_schema_rejects_input_before_resource_resolution() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "schema-user",
+                "Schema User",
+                "schema-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        let token = core.auth.issue_api_token(user.id).unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "schema-guard-operation".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("schema-user".into()),
+                resource: "plugin:test.schema-guard".into(),
+                action: "test.invoke".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let resource_was_resolved = Arc::new(AtomicBool::new(false));
+        core.plugins
+            .register(Arc::new(SchemaGuardTestPlugin(Arc::clone(
+                &resource_was_resolved,
+            ))))
+            .await
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+        let state = State(ApiState::new(Arc::clone(&core), false, false));
+        let response = plugin_invoke(
+            state.clone(),
+            headers.clone(),
+            Path(("test.schema-guard".into(), "run".into())),
+            Json(serde_json::json!({"name":true})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!resource_was_resolved.load(Ordering::Acquire));
+
+        let response = plugin_invoke(
+            state,
+            headers,
+            Path(("test.schema-guard".into(), "run".into())),
+            Json(serde_json::json!({"name":"guest"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(resource_was_resolved.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn browser_app_open_returns_one_use_post_route_without_token_in_url() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "route-user",
+                "Route User",
+                "route-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        let token = core.auth.issue_api_token(user.id).unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "route-app-open".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("route-user".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.plugins
+            .register(Arc::new(AppOpenTestPlugin))
+            .await
+            .unwrap();
+        core.plugins
+            .register(Arc::new(NodeRoutingTestPlugin))
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+        let response = app_open(
+            State(ApiState::new(Arc::clone(&core), false, true)),
+            headers,
+            Path("jellyfin".into()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["mode"], "handoff");
+        assert_eq!(
+            payload["redemption_url"],
+            "https://node-b.example.test/api/v1/apps/jellyfin/redeem"
+        );
+        assert_eq!(
+            payload["handoff"]["endpoint"],
+            "https://media-node.example.test/"
+        );
+        assert!(!payload["redemption_url"].as_str().unwrap().contains('?'));
+        assert!(
+            !payload["redemption_url"]
+                .as_str()
+                .unwrap()
+                .contains("signature")
+        );
+    }
+
+    #[tokio::test]
+    async fn destination_app_redemption_uses_local_account_and_acl() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "route-user",
+                "Route User",
+                "route-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "destination-app-open".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("route-user".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.plugins
+            .register(Arc::new(NodeRoutingTestPlugin))
+            .await
+            .unwrap();
+        let handoff = serde_json::json!({
+            "version":1,
+            "issuer_node_id":"node-a",
+            "audience_node_id":"node-b",
+            "subject_id":user.id,
+            "subject_username":"route-user",
+            "resource":"app:jellyfin",
+            "endpoint":"https://media-node.example.test/",
+            "action":"app.open",
+            "issued_at_unix_seconds":1,
+            "expires_at_unix_seconds":31,
+            "nonce":"ab".repeat(32),
+            "signature":"signed-by-the-node-plugin",
+        });
+        let response = redeem_app_open(
+            State(ApiState::new(Arc::clone(&core), false, true)),
+            HeaderMap::new(),
+            Path("jellyfin".into()),
+            Form(AppOpenRedemptionForm {
+                handoff: serde_json::to_string(&handoff).unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .unwrap(),
+            "https://media-node.example.test/"
+        );
+
+        let mut invalid_signature = handoff.clone();
+        invalid_signature["signature"] = serde_json::json!("invalid");
+        let invalid_response = redeem_app_open(
+            State(ApiState::new(Arc::clone(&core), false, true)),
+            HeaderMap::new(),
+            Path("jellyfin".into()),
+            Form(AppOpenRedemptionForm {
+                handoff: serde_json::to_string(&invalid_signature).unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(invalid_response.status(), StatusCode::FORBIDDEN);
+        let invalid_body = axum::body::to_bytes(invalid_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        let mut missing_local_account = handoff.clone();
+        missing_local_account["subject_username"] = serde_json::json!("not-a-local-user");
+        let missing_response = redeem_app_open(
+            State(ApiState::new(Arc::clone(&core), false, true)),
+            HeaderMap::new(),
+            Path("jellyfin".into()),
+            Form(AppOpenRedemptionForm {
+                handoff: serde_json::to_string(&missing_local_account).unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(missing_response.status(), StatusCode::FORBIDDEN);
+        let missing_body = axum::body::to_bytes(missing_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(missing_body, invalid_body);
+
+        core.auth
+            .create_user(
+                "disabled-route-user",
+                "Disabled Route User",
+                "disabled-route-user-password-long-enough",
+                false,
+            )
+            .unwrap();
+        core.auth
+            .update_user(
+                "disabled-route-user",
+                UserUpdate {
+                    enabled: Some(false),
+                    ..UserUpdate::default()
+                },
+            )
+            .unwrap();
+        let mut disabled_local_account = handoff.clone();
+        disabled_local_account["subject_username"] = serde_json::json!("disabled-route-user");
+        let disabled_response = redeem_app_open(
+            State(ApiState::new(Arc::clone(&core), false, true)),
+            HeaderMap::new(),
+            Path("jellyfin".into()),
+            Form(AppOpenRedemptionForm {
+                handoff: serde_json::to_string(&disabled_local_account).unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(disabled_response.status(), StatusCode::FORBIDDEN);
+        let disabled_body = axum::body::to_bytes(disabled_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(disabled_body, invalid_body);
+
+        core.policy.remove_rule("destination-app-open").unwrap();
+        let denied = redeem_app_open(
+            State(ApiState::new(core, false, true)),
+            HeaderMap::new(),
+            Path("jellyfin".into()),
+            Form(AppOpenRedemptionForm {
+                handoff: serde_json::to_string(&handoff).unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]
@@ -3505,6 +7791,269 @@ mod tests {
         let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
         let response = health(State(ApiState::new(core, false, false))).await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn browser_recovery_consumes_local_code_without_creating_a_session() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let old_session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let old_api_token = core.auth.issue_api_token(user.id).unwrap();
+        let old_elevation = core
+            .auth
+            .issue_host_access_token(user.id, &old_session.token)
+            .unwrap();
+        let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
+        let response = recover_password(
+            State(ApiState::new(core.clone(), false, true)),
+            browser_recovery_headers(),
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get(axum::http::header::SET_COOKIE)
+                .is_none()
+        );
+        assert!(
+            core.auth
+                .authenticate_password("admin", "correct horse battery staple")
+                .is_err()
+        );
+        assert!(
+            core.auth
+                .authenticate_password("admin", "a replacement password long enough")
+                .is_ok()
+        );
+        assert!(core.auth.authenticate_session(&old_session.token).is_err());
+        assert!(
+            core.auth
+                .authenticate_api_token(&old_api_token.token)
+                .is_err()
+        );
+        assert!(
+            core.auth
+                .authenticate_host_access_token(&old_session.token, &old_elevation.token)
+                .is_err()
+        );
+        let replay = recover_password(
+            State(ApiState::new(core, false, true)),
+            browser_recovery_headers(),
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code,
+                new_password: "another replacement password".into(),
+            }),
+        )
+        .await;
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn browser_recovery_rejects_a_wrong_code_without_disclosing_account_state() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let response = recover_password(
+            State(ApiState::new(core, false, true)),
+            browser_recovery_headers(),
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: "0".repeat(64),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            error["error"],
+            "recovery code is invalid, expired, or the password does not meet requirements"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_recovery_refuses_http_before_consuming_the_local_code() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
+        let response = recover_password(
+            State(ApiState::new(core.clone(), false, false)),
+            browser_recovery_headers(),
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "correct horse battery staple")
+                .is_ok()
+        );
+        let retry = recover_password(
+            State(ApiState::new(core, false, true)),
+            browser_recovery_headers(),
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code,
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(retry.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn browser_recovery_rejects_cross_origin_and_forwarded_scheme_spoofing_without_consuming_code()
+     {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
+
+        let mut hostile_origin = browser_recovery_headers();
+        hostile_origin.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://attacker.test"),
+        );
+        hostile_origin.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let response = recover_password(
+            State(ApiState::new(core.clone(), false, false)),
+            hostile_origin,
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "correct horse battery staple")
+                .is_ok()
+        );
+
+        let mut cross_site = browser_recovery_headers();
+        cross_site.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        let response = recover_password(
+            State(ApiState::new(core.clone(), false, true)),
+            cross_site,
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // A proxy's X-Forwarded-Proto is not treated as authority. HTTPS is accepted only when
+        // the daemon is configured for external TLS and the browser origin matches Host.
+        let mut https_through_proxy = browser_recovery_headers();
+        https_through_proxy.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+        let response = recover_password(
+            State(ApiState::new(core.clone(), false, true)),
+            https_through_proxy,
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code,
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "a replacement password long enough")
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_recovery_rejects_missing_or_ambiguous_origin_without_consuming_code() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
+
+        let mut missing_origin = browser_recovery_headers();
+        missing_origin.remove(axum::http::header::ORIGIN);
+        let response = recover_password(
+            State(ApiState::new(core.clone(), false, true)),
+            missing_origin,
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let mut duplicate_origin = browser_recovery_headers();
+        duplicate_origin.append(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://attacker.test"),
+        );
+        let response = recover_password(
+            State(ApiState::new(core.clone(), false, true)),
+            duplicate_origin,
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "correct horse battery staple")
+                .is_ok()
+        );
+
+        let accepted = recover_password(
+            State(ApiState::new(core.clone(), false, true)),
+            browser_recovery_headers(),
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code,
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "a replacement password long enough")
+                .is_ok()
+        );
     }
 
     #[derive(Default)]
@@ -3645,6 +8194,389 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn browser_password_recovery_requires_https_same_origin_and_throttles_invalid_codes() {
+        let core = Arc::new(Core::new(
+            homekhelper_state::StateStore::open(":memory:").unwrap(),
+        ));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let request = || {
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: "invalid-recovery-code".into(),
+                new_password: "replacement password that is long enough".into(),
+            })
+        };
+
+        let insecure_state = ApiState::new(Arc::clone(&core), false, false);
+        let mut insecure_headers = HeaderMap::new();
+        insecure_headers.insert(axum::http::header::HOST, "home.test".parse().unwrap());
+        insecure_headers.insert(
+            axum::http::header::ORIGIN,
+            "http://home.test".parse().unwrap(),
+        );
+        let insecure = recover_password(State(insecure_state), insecure_headers, request()).await;
+        assert_eq!(insecure.status(), StatusCode::FORBIDDEN);
+
+        let state = ApiState::new(Arc::clone(&core), false, true);
+        let mut cross_origin_headers = HeaderMap::new();
+        cross_origin_headers.insert(axum::http::header::HOST, "home.test".parse().unwrap());
+        cross_origin_headers.insert(
+            axum::http::header::ORIGIN,
+            "https://attacker.test".parse().unwrap(),
+        );
+        cross_origin_headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        let cross_origin =
+            recover_password(State(state.clone()), cross_origin_headers, request()).await;
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+        assert!(state.login_throttle.allows("admin"));
+
+        let mut same_origin_headers = HeaderMap::new();
+        same_origin_headers.insert(axum::http::header::HOST, "home.test".parse().unwrap());
+        same_origin_headers.insert(
+            axum::http::header::ORIGIN,
+            "https://home.test".parse().unwrap(),
+        );
+        same_origin_headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            let failed =
+                recover_password(State(state.clone()), same_origin_headers.clone(), request())
+                    .await;
+            assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+        }
+        let throttled =
+            recover_password(State(state.clone()), same_origin_headers, request()).await;
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!state.login_throttle.allows("admin"));
+        assert!(
+            core.auth
+                .authenticate_password("admin", "correct horse battery staple")
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_builder_status_requires_generation_management_authorization() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let response =
+            plugin_builder_status(State(ApiState::new(core, false, true)), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn plugin_builder_trust_mutations_require_csrf_confirm_fingerprint_and_audit() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let jobs = Arc::new(TestGenerationJobs::default());
+        // Keep an initial key active so rotation can preserve overlap.
+        jobs.trusted_keys
+            .lock()
+            .unwrap()
+            .push(PluginBuilderTrustKeyStatus {
+                label: "initial".into(),
+                fingerprint: "11".repeat(32),
+                active: true,
+                added_at_unix_seconds: 1,
+            });
+        let state =
+            State(ApiState::new(core.clone(), false, true).with_generation_jobs(jobs.clone()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+
+        let keypair = SigningKey::from_bytes(&[42_u8; 32]);
+        let public_key = keypair.verifying_key().to_bytes();
+        let encoded_key = BASE64.encode(public_key);
+        let fingerprint = hex::encode(sha2::Sha256::digest(public_key));
+        let request = || AddPluginBuilderTrustKeyRequest {
+            label: "rotation key".into(),
+            public_key_base64: encoded_key.clone(),
+            fingerprint_confirmation: fingerprint.clone(),
+        };
+
+        let missing_csrf =
+            add_plugin_builder_trust_key(state.clone(), headers.clone(), Json(request())).await;
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+        assert!(jobs.trusted_keys.lock().unwrap().len() == 1);
+
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let mismatch = add_plugin_builder_trust_key(
+            state.clone(),
+            headers.clone(),
+            Json(AddPluginBuilderTrustKeyRequest {
+                fingerprint_confirmation: "00".repeat(32),
+                ..request()
+            }),
+        )
+        .await;
+        assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(jobs.trusted_keys.lock().unwrap().len(), 1);
+
+        let added =
+            add_plugin_builder_trust_key(state.clone(), headers.clone(), Json(request())).await;
+        assert_eq!(added.status(), StatusCode::OK);
+        let keys = jobs.trusted_keys.lock().unwrap().clone();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|key| key.active));
+
+        let revoked = revoke_plugin_builder_trust_key(
+            state.clone(),
+            headers.clone(),
+            Path(fingerprint.clone()),
+        )
+        .await;
+        assert_eq!(revoked.status(), StatusCode::OK);
+        let last_active =
+            revoke_plugin_builder_trust_key(state.clone(), headers, Path("11".repeat(32))).await;
+        assert_eq!(last_active.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            jobs.trusted_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|key| key.active)
+                .count(),
+            1
+        );
+
+        let audit = core.audit.list(100).unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.action == "plugin_builder.trust.add" && record.allowed)
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.action == "plugin_builder.trust.add" && !record.allowed)
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.action == "plugin_builder.trust.revoke" && record.allowed)
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|record| record.action == "plugin_builder.trust.revoke" && !record.allowed)
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_install_validates_typed_selector_and_requires_configured_builder() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let state = State(ApiState::new(core, false, true));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+
+        let invalid = install_plugin_from_builder(
+            state.clone(),
+            headers.clone(),
+            Json(InstallPluginRequest {
+                job_id: uuid::Uuid::new_v4().to_string(),
+                plugin_id: "../untrusted".into(),
+                version_requirement: "*".into(),
+            }),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let invalid_job_id = install_plugin_from_builder(
+            state.clone(),
+            headers.clone(),
+            Json(InstallPluginRequest {
+                job_id: "not-a-uuid".into(),
+                plugin_id: "example.notify".into(),
+                version_requirement: "^1.2.0".into(),
+            }),
+        )
+        .await;
+        assert_eq!(invalid_job_id.status(), StatusCode::BAD_REQUEST);
+
+        let unavailable = install_plugin_from_builder(
+            state,
+            headers,
+            Json(InstallPluginRequest {
+                job_id: uuid::Uuid::new_v4().to_string(),
+                plugin_id: "example.notify".into(),
+                version_requirement: "^1.2.0".into(),
+            }),
+        )
+        .await;
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn plugin_removal_requires_confirmation_and_an_active_external_generation() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let state = State(ApiState::new(core, false, true));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+
+        let invalid_confirmation = remove_plugin_from_builder(
+            state.clone(),
+            headers.clone(),
+            Json(RemovePluginRequest {
+                job_id: uuid::Uuid::new_v4().to_string(),
+                plugin_id: "example.notify".into(),
+                confirmation: "remove it".into(),
+            }),
+        )
+        .await;
+        assert_eq!(invalid_confirmation.status(), StatusCode::BAD_REQUEST);
+
+        let no_generation = remove_plugin_from_builder(
+            state,
+            headers,
+            Json(RemovePluginRequest {
+                job_id: uuid::Uuid::new_v4().to_string(),
+                plugin_id: "example.notify".into(),
+                confirmation: "REMOVE PLUGIN example.notify".into(),
+            }),
+        )
+        .await;
+        assert_eq!(no_generation.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn plugin_removal_api_authorizes_and_dispatches_a_confirmed_typed_job() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        core.auth
+            .create_user("member", "Member", "member password is long enough", false)
+            .unwrap();
+        let administrator = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let member = core
+            .auth
+            .authenticate_password("member", "member password is long enough")
+            .unwrap();
+        let generation_jobs = Arc::new(TestGenerationJobs::default());
+        let state = State(
+            ApiState::new(core, false, true)
+                .with_external_plugins(Arc::new(TestExternalPlugins::default()))
+                .with_generation_jobs(generation_jobs.clone()),
+        );
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let request = || {
+            Json(RemovePluginRequest {
+                job_id: job_id.clone(),
+                plugin_id: "example.wasm".into(),
+                confirmation: "REMOVE PLUGIN example.wasm".into(),
+            })
+        };
+        let headers_for = |session: &homekhelper_auth::Session| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "cookie",
+                HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+            );
+            headers.insert(
+                "x-csrf-token",
+                HeaderValue::from_str(&session.csrf_token).unwrap(),
+            );
+            headers
+        };
+
+        let forbidden =
+            remove_plugin_from_builder(state.clone(), headers_for(&member), request()).await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert!(generation_jobs.removals.lock().unwrap().is_empty());
+
+        let response =
+            remove_plugin_from_builder(state, headers_for(&administrator), request()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8 * 1024)
+            .await
+            .unwrap();
+        let job: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(job["id"], job_id);
+        assert_eq!(job["plugin_id"], "example.wasm");
+        assert_eq!(job["plugin_operation"], "remove");
+        assert_eq!(job["state"], "installing");
+        assert_eq!(
+            generation_jobs.removals.lock().unwrap().as_slice(),
+            &[(job_id, "example.wasm".into())]
+        );
+    }
+
+    #[test]
+    fn plugin_install_request_rejects_browser_supplied_trust_or_command_fields() {
+        let request: InstallPluginRequest = serde_json::from_value(serde_json::json!({
+            "job_id": uuid::Uuid::new_v4(),
+            "plugin_id":"example.notify"
+        }))
+        .unwrap();
+        assert_eq!(request.version_requirement, "*");
+        for extra in ["public_key", "signing_key", "command", "registry_url"] {
+            let mut value = serde_json::json!({
+                "job_id": uuid::Uuid::new_v4(),
+                "plugin_id": "example.notify",
+                "version_requirement": "^1.2.0"
+            });
+            value[extra] = serde_json::Value::String("untrusted".into());
+            assert!(
+                serde_json::from_value::<InstallPluginRequest>(value).is_err(),
+                "browser install request must reject {extra}"
+            );
+        }
+        assert!(
+            serde_json::from_value::<InstallPluginRequest>(serde_json::json!({
+                "plugin_id": "example.notify",
+                "version_requirement": "*"
+            }))
+            .is_err()
+        );
+    }
+
     #[test]
     fn externally_terminated_tls_marks_browser_sessions_secure() {
         assert!(session_cookie("token", 60, true).contains("; Secure"));
@@ -3696,6 +8628,107 @@ mod tests {
         );
         let response = passkey_registration_start(State(state), headers).await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn host_access_requires_fresh_password_and_passkey_when_webauthn_is_configured() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store.clone()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let state = ApiState::new(core, false, true).with_passkeys(PasskeyApiConfiguration {
+            service: Arc::new(
+                PasskeyService::new(store, "home.example", "https://home.example", "HomeKhelper")
+                    .unwrap(),
+            ),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+
+        let response = create_host_access_challenge(
+            State(state.clone()),
+            headers.clone(),
+            Json(HostAccessChallengeRequest {
+                password: "incorrect password".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = create_host_access_challenge(
+            State(state.clone()),
+            headers.clone(),
+            Json(HostAccessChallengeRequest {
+                password: "correct horse battery staple".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn host_access_password_fallback_is_session_and_csrf_protected_without_webauthn() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let state = ApiState::new(core, false, true);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let response = create_host_access_challenge(
+            State(state.clone()),
+            headers.clone(),
+            Json(HostAccessChallengeRequest {
+                password: "correct horse battery staple".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["requires_passkey"], false);
+        assert!(
+            body["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+        );
+
+        headers.insert("x-csrf-token", HeaderValue::from_static("wrong"));
+        let response = create_host_access_challenge(
+            State(state),
+            headers,
+            Json(HostAccessChallengeRequest {
+                password: "correct horse battery staple".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]
@@ -3991,20 +9024,40 @@ mod tests {
         for action in ["create", "mount", "unmount", "delete"] {
             assert!(operation_requires_administrator_elevation(
                 "storage.apfs",
+                "manage",
                 &serde_json::json!({"action": action, "id": "00000000-0000-0000-0000-000000000001"})
             ));
         }
         assert!(!operation_requires_administrator_elevation(
             "storage.apfs",
+            "list",
             &serde_json::json!({})
         ));
         assert!(operation_requires_administrator_elevation(
             "containers.apple",
+            "create",
             &serde_json::json!({"volumes": [{"apfs": {"id": "workload"}}]})
         ));
         assert!(!operation_requires_administrator_elevation(
             "containers.apple",
+            "create",
             &serde_json::json!({"volumes": [{"name": "native", "apfs": null}]})
+        ));
+    }
+
+    #[test]
+    fn managed_storage_mount_lifecycle_requires_fresh_administrator_elevation() {
+        for operation in ["mount", "unmount", "recover"] {
+            assert!(operation_requires_administrator_elevation(
+                "storage.mount",
+                operation,
+                &serde_json::json!({"id":"media-disk"})
+            ));
+        }
+        assert!(!operation_requires_administrator_elevation(
+            "storage.core",
+            "list_filesystems",
+            &serde_json::json!({})
         ));
     }
 
@@ -4012,23 +9065,101 @@ mod tests {
     fn device_grants_require_fresh_administrator_elevation() {
         assert!(operation_requires_administrator_elevation(
             "containers.docker",
+            "create",
             &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128"}]})
         ));
         assert!(operation_requires_administrator_elevation(
             "containers.podman",
+            "create",
             &serde_json::json!({"devices":[{"host_path":"/dev/ttyUSB0"}]})
         ));
         assert!(!operation_requires_administrator_elevation(
             "containers.docker",
+            "create",
             &serde_json::json!({"devices":[]})
         ));
         assert!(operation_requires_administrator_elevation(
             "storage.format",
+            "format",
             &serde_json::json!({"device":"/dev/vdb"})
         ));
         assert!(!operation_requires_administrator_elevation(
             "apps.core",
+            "create",
             &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128"}]})
         ));
+        assert!(!operation_requires_administrator_elevation(
+            "storage.luks",
+            "status",
+            &serde_json::json!({"device":"/dev/vdb"})
+        ));
+        for operation in ["format", "open", "close"] {
+            assert!(operation_requires_administrator_elevation(
+                "storage.luks",
+                operation,
+                &serde_json::json!({"device":"/dev/vdb"})
+            ));
+        }
+    }
+
+    #[test]
+    fn external_exposure_mutations_require_fresh_administrator_elevation() {
+        for operation in [
+            "apply_nat",
+            "apply_firewall",
+            "rollback_firewall",
+            "apply",
+            "disable",
+        ] {
+            assert!(operation_requires_administrator_elevation(
+                "network.external-exposure",
+                operation,
+                &serde_json::json!({})
+            ));
+        }
+        for operation in ["list", "plan", "upsert", "remove"] {
+            assert!(!operation_requires_administrator_elevation(
+                "network.external-exposure",
+                operation,
+                &serde_json::json!({})
+            ));
+        }
+        assert!(!operation_requires_administrator_elevation(
+            "network.other-plugin",
+            "apply_nat",
+            &serde_json::json!({})
+        ));
+    }
+
+    #[test]
+    fn vpn_runtime_changes_require_fresh_administrator_elevation() {
+        for (plugin, operation) in [
+            ("vpn.wireguard", "apply_plan"),
+            ("vpn.wireguard", "stop_interface"),
+            ("vpn.openvpn", "apply_server_plan"),
+            ("vpn.openvpn", "stop_server"),
+            ("vpn.openvpn", "apply_client_plan"),
+            ("vpn.openvpn", "stop_client"),
+        ] {
+            assert!(operation_requires_administrator_elevation(
+                plugin,
+                operation,
+                &serde_json::json!({"id":"vpn-test"})
+            ));
+        }
+        for (plugin, operation) in [
+            ("vpn.wireguard", "list_interfaces"),
+            ("vpn.wireguard", "upsert_plan"),
+            ("vpn.wireguard", "remove_plan"),
+            ("vpn.openvpn", "list_clients"),
+            ("vpn.openvpn", "upsert_server_plan"),
+            ("vpn.openvpn", "upsert_client_plan"),
+        ] {
+            assert!(!operation_requires_administrator_elevation(
+                plugin,
+                operation,
+                &serde_json::json!({})
+            ));
+        }
     }
 }

@@ -12,6 +12,8 @@ members = [
   "crates/homekhelper-plugin-api",
   "crates/homekhelper-plugin-runtime",
   "crates/homekhelper-wasm-runtime",
+  "crates/homekhelper-wasm-component-worker",
+  "crates/homekhelper-wasm-sdk",
   "crates/homekhelper-webdav",
   "crates/homekhelper-oidc",
   "crates/homekhelper-oidc-provider",
@@ -20,12 +22,14 @@ members = [
   "crates/homekhelper-sdk",
   "crates/homekhelper-secrets",
   "crates/homekhelper-snapshotfs",
+  "crates/homekhelper-backup-source",
   "crates/homekhelper-webauthn",
   "modules/system",
   "modules/apps",
   "modules/files",
   "modules/files-host",
   "modules/archive",
+  "modules/office-preview",
   "modules/notifications",
   "modules/audit",
   "modules/shares",
@@ -33,21 +37,29 @@ members = [
   "modules/vpn-core",
   "modules/vpn-dns",
   "modules/docker",
+  "modules/docker-hub",
   "modules/podman",
   "modules/backup",
   "modules/backup-sftp",
   "modules/backup-smb",
+  "modules/backup-removable",
+  "modules/backup-s3",
   "modules/sync",
   "modules/storage",
   "modules/storage-apfs",
   "modules/storage-format",
+  "modules/storage-luks",
+  "modules/storage-mount",
   "modules/reverse-proxy",
   "modules/reverse-proxy-caddy",
   "modules/reverse-proxy-traefik",
+  "modules/external-exposure",
+  "modules/nat-pcp",
   "modules/dns-core",
   "modules/dns-filter",
   "modules/dns-dnsmasq",
   "modules/dns-unbound",
+  "modules/dns-cloudflare",
   "modules/smart",
   "modules/monitoring",
   "modules/network",
@@ -87,24 +99,35 @@ base64 = "0.22"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = "2"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
 libloading = "0.8"
 libc = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
+semver = "1"
 sha2 = "0.10"
+subtle = "2.6"
+quick-xml = { version = "0.42", features = ["serialize"] }
 getrandom = "0.3"
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "process", "rt", "net", "signal", "sync", "time"] }
+jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1", default-features = false, features = ["fs", "io-util", "macros", "process", "rt", "net", "signal", "sync", "time"] }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 wasmi = "0.31"
+x509-parser = "0.16"
 wat = "1"
 webauthn-rs = { version = "0.5.5", default-features = false, features = ["danger-allow-state-serialisation"] }
+zip = { version = "=9.1.2", default-features = false, features = ["deflate"] }
 zeroize = "1"
 
 [profile.release]

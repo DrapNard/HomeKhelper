@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise signed native/WASM generation plugins through a real daemon API."""
+"""Exercise signed native/WASM generation plugins through a real daemon API.
+
+Set HOMEKHELPER_RUN_PLUGIN_REMOVAL_E2E=1 to additionally exercise removal using
+a loopback HTTPS builder and fake privileged helper. That opt-in stage requires
+root inside a disposable Linux VM because production trust pins and worker receipts
+are required to be root-owned.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -17,8 +24,9 @@ import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DAEMON = ROOT / "target/release/homekhelperd"
-COREC = ROOT / "target/debug/corec"
+DAEMON = Path(os.environ.get("HOMEKHELPER_E2E_DAEMON", ROOT / "target/release/homekhelperd"))
+COREC = Path(os.environ.get("HOMEKHELPER_E2E_COREC", ROOT / "target/debug/corec"))
+NATIVE_PLUGIN_BINARY = os.environ.get("HOMEKHELPER_E2E_NATIVE_PLUGIN")
 
 # `(module (func (export "run")))`, encoded directly so the test has no WAT compiler dependency.
 MINIMAL_WASM = bytes.fromhex("0061736d01000000010401600000030201000707010372756e00000a040102000b")
@@ -101,7 +109,7 @@ def main() -> None:
     for binary in (DAEMON, COREC):
         if not binary.is_file():
             raise SystemExit(f"missing built binary: {binary}")
-    if shutil.which("cc") is None:
+    if not NATIVE_PLUGIN_BINARY and shutil.which("cc") is None:
         raise SystemExit("C compiler is required for the native ABI fixture")
 
     with tempfile.TemporaryDirectory(prefix="homekhelper-plugin-generation-") as temporary:
@@ -112,8 +120,11 @@ def main() -> None:
         wasm_payload.write_bytes(MINIMAL_WASM)
         native_source = source / "generation_native.c"
         native_payload = source / "generation.native.so"
-        native_source.write_text(NATIVE_PLUGIN_SOURCE)
-        subprocess.run(["cc", "-shared", "-fPIC", "-o", str(native_payload), str(native_source)], check=True)
+        if NATIVE_PLUGIN_BINARY:
+            shutil.copyfile(NATIVE_PLUGIN_BINARY, native_payload)
+        else:
+            native_source.write_text(NATIVE_PLUGIN_SOURCE)
+            subprocess.run(["cc", "-shared", "-fPIC", "-o", str(native_payload), str(native_source)], check=True)
         (source / "generation.wasm.json").write_text(
             json.dumps(
                 {
@@ -127,6 +138,7 @@ def main() -> None:
                     "capabilities": [],
                     "fuel": 10_000,
                     "max_memory_bytes": 65_536,
+                    "dependencies": {"generation.native": "^1.0"},
                 }
             )
         )
@@ -197,25 +209,84 @@ def main() -> None:
             "HOMEKHELPER_GENERATION_ROOT": str(generation_root),
             "HOMEKHELPER_DEV_BOOTSTRAP_AUTH": "true",
         }
+        # Simulate a valid persisted pre-upgrade choice that disables a newly required provider.
+        # The daemon must remain available, leave the dependent unloaded, then recover the
+        # dependency closure when an administrator enables the provider.
+        with sqlite3.connect(root / "homekhelper.db") as state:
+            state.execute(
+                "CREATE TABLE kv (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(namespace, key))"
+            )
+            state.executemany(
+                "INSERT INTO kv(namespace, key, value) VALUES(?, ?, ?)",
+                [
+                    ("external-plugin.enabled", "generation.native", "disabled"),
+                    ("external-plugin.enabled", "generation.wasm", "enabled"),
+                ],
+            )
+        os.chmod(root / "homekhelper.db", 0o600)
         process = subprocess.Popen([str(DAEMON)], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             wait_for_health(base_url, process)
             catalogue = external_plugins(base_url)
             if set(catalogue) != {"generation.native", "generation.wasm"}:
                 raise RuntimeError(f"unexpected signed plugin catalogue: {catalogue}")
+            if catalogue["generation.native"].get("enabled") or catalogue["generation.native"].get("loaded"):
+                raise RuntimeError("persistently disabled dependency was unexpectedly loaded")
+            if not catalogue["generation.wasm"].get("enabled") or catalogue["generation.wasm"].get("loaded"):
+                raise RuntimeError("dependent plugin did not fail closed when its dependency was disabled")
+            status, _ = request(
+                base_url,
+                "/api/v1/plugins/generation.native/enabled",
+                "PUT",
+                {"enabled": True},
+            )
+            if status != 200:
+                raise RuntimeError(f"could not enable the missing plugin provider: HTTP {status}")
+            catalogue = external_plugins(base_url)
             if not all(item.get("enabled") and item.get("loaded") for item in catalogue.values()):
-                raise RuntimeError("signed generation plugins were not loaded at daemon startup")
+                raise RuntimeError("enabling a provider did not recover its enabled dependency closure")
             status, payload = request(base_url, "/api/v1/plugins/generation.wasm/operations/run", "POST", {})
             if status != 200 or payload != {"status": "completed"}:
                 raise RuntimeError(f"signed WASM plugin invocation failed: HTTP {status}, {payload}")
+            status, _ = request(
+                base_url,
+                "/api/v1/plugins/generation.native/enabled",
+                "PUT",
+                {"enabled": False},
+            )
+            if status != 409:
+                raise RuntimeError(
+                    f"provider dependency was disabled while a dependent remained enabled: HTTP {status}"
+                )
             for plugin_id in ("generation.wasm", "generation.native"):
-                status, _ = request(base_url, f"/api/v1/plugins/{plugin_id}/enabled", "PUT", {"enabled": False})
+                status, _ = request(
+                    base_url,
+                    f"/api/v1/plugins/{plugin_id}/enabled",
+                    "PUT",
+                    {"enabled": False},
+                )
                 if status != 200:
                     raise RuntimeError(f"could not disable signed plugin {plugin_id}: HTTP {status}")
                 state = external_plugins(base_url).get(plugin_id, {})
                 if state.get("enabled") or state.get("loaded"):
                     raise RuntimeError(f"disabled plugin {plugin_id} remained loaded")
-                status, _ = request(base_url, f"/api/v1/plugins/{plugin_id}/enabled", "PUT", {"enabled": True})
+            status, _ = request(
+                base_url,
+                "/api/v1/plugins/generation.wasm/enabled",
+                "PUT",
+                {"enabled": True},
+            )
+            if status != 409:
+                raise RuntimeError(
+                    f"dependent plugin enabled without its provider: HTTP {status}"
+                )
+            for plugin_id in ("generation.native", "generation.wasm"):
+                status, _ = request(
+                    base_url,
+                    f"/api/v1/plugins/{plugin_id}/enabled",
+                    "PUT",
+                    {"enabled": True},
+                )
                 if status != 200:
                     raise RuntimeError(f"could not re-enable signed plugin {plugin_id}: HTTP {status}")
                 state = external_plugins(base_url).get(plugin_id, {})
@@ -234,6 +305,17 @@ def main() -> None:
             if process.returncode not in (0, -15):
                 diagnostics = process.stderr.read().decode(errors="replace")[-2000:]
                 raise RuntimeError(f"generation test daemon exited unexpectedly: {diagnostics}")
+        if os.environ.get("HOMEKHELPER_RUN_PLUGIN_REMOVAL_E2E") == "1":
+            from plugin_removal_builder_fixture import run_plugin_removal_e2e
+
+            run_plugin_removal_e2e(
+                daemon=DAEMON,
+                generation_root=generation_root,
+                base_generation_id=manifest["id"],
+                signing_key=signing_key,
+                plugin_id="generation.wasm",
+                protected_plugin_id="generation.native",
+            )
     print("Signed native/WASM generation plugin API E2E passed.")
 
 

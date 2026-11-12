@@ -1,0 +1,1931 @@
+//! A backup transport for already-mounted removable media.
+//!
+//! This plugin writes only below a configured mount root and never mounts or formats devices. A
+//! separately authorized storage provider must mount removable media first. The system inspector
+//! accepts only Linux block mounts whose backing device reports `removable=1`; unsupported or
+//! ambiguous devices fail closed.
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupSource};
+use homekhelper_plugin_api::{
+    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
+};
+use homekhelper_state::StateStore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+const PLANS_NAMESPACE: &str = "backup.removable.plans";
+const MANIFEST_NAME: &str = ".homekhelper-manifest.json";
+const MANIFEST_SCHEMA_VERSION: u32 = 1;
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MANIFEST_FILES: usize = 100_000;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct BackupManifest {
+    schema_version: u32,
+    files: Vec<BackupManifestFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct BackupManifestFile {
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+/// A versioned backup stored below an already mounted removable filesystem.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RemovableBackupPlan {
+    pub id: String,
+    pub name: String,
+    /// A portable child directory of the plugin's fixed removable-media mount root, never a host path.
+    pub mount_id: String,
+    pub source: String,
+    pub destination: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub keep_versions: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RemovableBackupVersion {
+    pub version: String,
+}
+
+/// Host-specific proof that a resolved directory is backed by removable block media.
+///
+/// The trait is injected so the copy/retention boundaries are testable without a real share.
+pub trait RemovableMountInspector: Send + Sync {
+    fn is_removable_mount(&self, mount: &Path) -> Result<bool>;
+}
+
+#[derive(Default)]
+pub struct SystemRemovableMountInspector;
+
+impl RemovableMountInspector for SystemRemovableMountInspector {
+    fn is_removable_mount(&self, mount: &Path) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            let mountinfo =
+                fs::read_to_string("/proc/self/mountinfo").context("read Linux mount table")?;
+            is_removable_mount_from(
+                mount,
+                &mountinfo,
+                Path::new("/sys/dev/block"),
+                Path::new("/sys"),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = mount;
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_removable_mount_from(
+    mount: &Path,
+    mountinfo: &str,
+    dev_block_root: &Path,
+    sys_root: &Path,
+) -> Result<bool> {
+    let canonical = fs::canonicalize(mount).context("resolve removable-media mount")?;
+    let sys_root = fs::canonicalize(sys_root).context("resolve Linux sysfs root")?;
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut before_fields = before.split_whitespace();
+        let _id = before_fields.next();
+        let _parent = before_fields.next();
+        let Some(major_minor) = before_fields.next() else {
+            continue;
+        };
+        let _root = before_fields.next();
+        let Some(point) = before_fields.next() else {
+            continue;
+        };
+        let filesystem = after.split_whitespace().next().unwrap_or_default();
+        if matches!(
+            filesystem,
+            "tmpfs" | "devtmpfs" | "overlay" | "cifs" | "smb3"
+        ) {
+            continue;
+        }
+        if fs::canonicalize(unescape_mountinfo_path(point))
+            .ok()
+            .as_deref()
+            == Some(canonical.as_path())
+        {
+            return removable_block_device(major_minor, dev_block_root, &sys_root);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn removable_block_device(
+    major_minor: &str,
+    dev_block_root: &Path,
+    sys_root: &Path,
+) -> Result<bool> {
+    if major_minor.len() > 16
+        || !major_minor
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b':')
+        || major_minor.matches(':').count() != 1
+    {
+        return Ok(false);
+    }
+    let device = match fs::canonicalize(dev_block_root.join(major_minor)) {
+        Ok(device) => device,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("resolve removable block device"),
+    };
+    if !device.starts_with(sys_root) {
+        return Ok(false);
+    }
+    let mut current = Some(device.as_path());
+    while let Some(path) = current {
+        if let Ok(value) = fs::read_to_string(path.join("removable")) {
+            return Ok(value.trim() == "1");
+        }
+        if path == sys_root {
+            break;
+        }
+        current = path.parent();
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo_path(value: &str) -> PathBuf {
+    // mountinfo only escapes space, tab, newline and backslash using octal notation.
+    let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 3 < bytes.len() {
+            let digits = &bytes[index + 1..index + 4];
+            if digits.iter().all(u8::is_ascii_digit) {
+                let number = (digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + digits[2] - b'0';
+                output.push(number);
+                index += 4;
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    PathBuf::from(String::from_utf8_lossy(&output).into_owned())
+}
+
+pub struct BackupRemovablePlugin {
+    source_root: PathBuf,
+    files_root: Option<PathBuf>,
+    mount_root: PathBuf,
+    inspector: Arc<dyn RemovableMountInspector>,
+    state: RwLock<Option<StateStore>>,
+    snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>>,
+}
+
+impl BackupRemovablePlugin {
+    pub fn new(source_root: impl Into<PathBuf>, mount_root: impl Into<PathBuf>) -> Self {
+        Self::with_mount_inspector(
+            source_root,
+            mount_root,
+            Arc::new(SystemRemovableMountInspector),
+        )
+    }
+
+    pub fn with_mount_inspector(
+        source_root: impl Into<PathBuf>,
+        mount_root: impl Into<PathBuf>,
+        inspector: Arc<dyn RemovableMountInspector>,
+    ) -> Self {
+        Self {
+            source_root: source_root.into(),
+            files_root: None,
+            mount_root: mount_root.into(),
+            inspector,
+            state: RwLock::new(None),
+            snapshot_manager: None,
+        }
+    }
+
+    /// Expose the managed file-explorer root through the explicit `files/<path>` prefix.
+    /// Unprefixed plan sources keep their existing managed-data meaning.
+    pub fn with_files_root(mut self, files_root: impl Into<PathBuf>) -> Self {
+        self.files_root = Some(files_root.into());
+        self
+    }
+
+    pub fn with_snapshot_manager(mut self, manager: Arc<dyn AppVolumeSnapshotManager>) -> Self {
+        self.snapshot_manager = Some(manager);
+        self
+    }
+
+    fn store(&self) -> Result<StateStore> {
+        self.state
+            .read()
+            .map_err(|_| anyhow!("removable-media backup state lock is poisoned"))?
+            .clone()
+            .context("removable-media backup plugin is not initialized")
+    }
+
+    fn list(&self) -> Result<Vec<RemovableBackupPlan>> {
+        let mut plans: Vec<RemovableBackupPlan> = self
+            .store()?
+            .list(PLANS_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        plans.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
+        Ok(plans)
+    }
+
+    fn plan(&self, id: &str) -> Result<RemovableBackupPlan> {
+        if !portable_identifier(id) {
+            bail!("removable-media backup plan id is invalid")
+        }
+        self.store()?
+            .get(PLANS_NAMESPACE, id)?
+            .context("removable-media backup plan does not exist")
+            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))
+    }
+
+    async fn run(&self, id: &str) -> Result<serde_json::Value> {
+        let plan = self.plan(id)?;
+        if !plan.enabled {
+            bail!("removable-media backup plan is disabled")
+        }
+        let prepared = BackupSource::prepare(
+            &plan.source,
+            &self.source_root,
+            self.files_root.as_deref(),
+            self.snapshot_manager.clone(),
+        )
+        .await?;
+        let app_volume = matches!(prepared.source(), BackupSource::AppVolume(_));
+        let source = app_volume.then(|| prepared.path().to_path_buf());
+        let source_root = self.source_root.clone();
+        let files_root = self.files_root.clone();
+        let mount_root = self.mount_root.clone();
+        let inspector = self.inspector.clone();
+        let operation = tokio::task::spawn_blocking(move || {
+            run_removable_backup_from_source(
+                source,
+                source_root,
+                files_root,
+                mount_root,
+                inspector,
+                plan,
+            )
+        })
+        .await
+        .map_err(|_| anyhow!("removable-media backup worker terminated unexpectedly"))
+        .and_then(|result| result);
+        prepared.finish(operation).await
+    }
+}
+
+fn portable_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn validate_relative_path(value: &str, label: &str) -> Result<()> {
+    let path = Path::new(value);
+    if value.is_empty()
+        || value.len() > 512
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        bail!("{label} must be a portable relative path")
+    }
+    Ok(())
+}
+
+pub fn validate_plan(plan: &RemovableBackupPlan) -> Result<()> {
+    if !portable_identifier(&plan.id) || !portable_identifier(&plan.mount_id) {
+        bail!("removable-media backup ids must be portable identifiers")
+    }
+    if plan.name.trim().is_empty() || plan.name.len() > 128 {
+        bail!("removable-media backup plan name must contain between 1 and 128 characters")
+    }
+    validate_relative_path(&plan.source, "removable-media backup source")?;
+    validate_relative_path(&plan.destination, "removable-media backup destination")?;
+    if plan
+        .keep_versions
+        .is_some_and(|value| value == 0 || value > 3650)
+    {
+        bail!("removable-media backup retention must retain between 1 and 3650 versions")
+    }
+    Ok(())
+}
+
+fn existing_directory_with_files(
+    data_root: &Path,
+    files_root: Option<&Path>,
+    relative: &str,
+    label: &str,
+) -> Result<PathBuf> {
+    validate_relative_path(relative, label)?;
+    if relative == "files" || relative == "files/" {
+        bail!("{label} must name a folder below files/")
+    }
+    let (root, relative) = if let Some(relative) = relative.strip_prefix("files/") {
+        if !Path::new(relative)
+            .components()
+            .any(|component| matches!(component, Component::Normal(_)))
+        {
+            bail!("{label} must name a folder below files/")
+        }
+        (
+            files_root.context("managed file-explorer source root is unavailable")?,
+            relative,
+        )
+    } else {
+        (data_root, relative)
+    };
+    let root = fs::canonicalize(root).with_context(|| format!("resolve {label} root"))?;
+    let path = root.join(relative);
+    let metadata = fs::symlink_metadata(&path).with_context(|| format!("inspect {label}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("{label} must be a non-symlink directory")
+    }
+    let path = fs::canonicalize(path).with_context(|| format!("resolve {label}"))?;
+    if !path.starts_with(&root) {
+        bail!("{label} escapes its managed root")
+    }
+    Ok(path)
+}
+
+fn removable_mount(
+    root: &Path,
+    mount_id: &str,
+    inspector: &dyn RemovableMountInspector,
+) -> Result<PathBuf> {
+    if !portable_identifier(mount_id) {
+        bail!("removable-media mount id is invalid")
+    }
+    let root = fs::canonicalize(root).context("resolve configured removable-media mount root")?;
+    let mount = root.join(mount_id);
+    let metadata = fs::symlink_metadata(&mount).map_err(|error| {
+        anyhow!(
+            "inspect removable-media mount {}: {error} (kind: {:?}, OS code: {:?})",
+            mount.display(),
+            error.kind(),
+            error.raw_os_error()
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("removable-media mount must be a non-symlink directory")
+    }
+    let mount = fs::canonicalize(mount).context("resolve removable-media mount")?;
+    if !mount.starts_with(&root) {
+        bail!("removable-media mount escapes configured mount root")
+    }
+    if !inspector.is_removable_mount(&mount)? {
+        bail!("configured removable-media destination is not an active removable filesystem mount")
+    }
+    Ok(mount)
+}
+
+fn destination_directory(mount: &Path, relative: &str) -> Result<PathBuf> {
+    validate_relative_path(relative, "removable-media backup destination")?;
+    let mount = fs::canonicalize(mount).context("resolve removable-media mount")?;
+    let mut destination = mount.clone();
+    for component in Path::new(relative).components() {
+        let Component::Normal(component) = component else {
+            bail!("removable-media backup destination must be a portable relative path")
+        };
+        destination.push(component);
+        if destination.exists() {
+            let metadata = fs::symlink_metadata(&destination)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                bail!("removable-media backup destination must be a non-symlink directory")
+            }
+            let canonical = fs::canonicalize(&destination)?;
+            if !canonical.starts_with(&mount) {
+                bail!("removable-media backup destination escapes configured mount")
+            }
+        } else {
+            // The immediate parent has already been inspected/canonicalized in the previous
+            // iteration, so creation cannot traverse an unchecked destination component.
+            fs::create_dir(&destination).context("create removable-media backup destination")?;
+        }
+    }
+    fs::canonicalize(destination).context("resolve removable-media backup destination")
+}
+
+/// Resolve a destination for a read-only operation without creating remote directories.
+fn existing_destination_directory(mount: &Path, relative: &str) -> Result<Option<PathBuf>> {
+    validate_relative_path(relative, "removable-media backup destination")?;
+    let mount = fs::canonicalize(mount).context("resolve removable-media mount")?;
+    let destination = mount.join(relative);
+    let metadata = match fs::symlink_metadata(&destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect removable-media backup destination"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("removable-media backup destination must be a non-symlink directory")
+    }
+    let destination =
+        fs::canonicalize(destination).context("resolve removable-media backup destination")?;
+    if !destination.starts_with(&mount) {
+        bail!("removable-media backup destination escapes configured mount")
+    }
+    Ok(Some(destination))
+}
+
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    relative: &Path,
+    manifest_files: &mut Vec<BackupManifestFile>,
+    exclude_root_manifest: bool,
+    create_destination: bool,
+) -> Result<(u64, u64)> {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("removable-media backup source must be a non-symlink directory")
+    }
+    if create_destination {
+        create_private_directory(destination)?;
+    } else {
+        let metadata = fs::symlink_metadata(destination)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("removable restore staging root is not a real directory")
+        }
+    }
+    let mut files = 0;
+    let mut bytes = 0;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = destination.join(entry.file_name());
+        if exclude_root_manifest
+            && relative.as_os_str().is_empty()
+            && entry.file_name() == MANIFEST_NAME
+        {
+            let manifest_metadata = fs::symlink_metadata(&source)?;
+            if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
+                bail!("removable-media backup manifest changed during restore")
+            }
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&source)?;
+        if metadata.file_type().is_symlink() {
+            bail!("removable-media backup refuses symbolic links")
+        }
+        if metadata.is_dir() {
+            let filename = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow!("removable-media backup path is not valid UTF-8"))?;
+            let child_relative = relative.join(filename);
+            let (child_files, child_bytes) = copy_tree(
+                &source,
+                &target,
+                &child_relative,
+                manifest_files,
+                exclude_root_manifest,
+                true,
+            )?;
+            files += child_files;
+            bytes += child_bytes;
+        } else if metadata.is_file() {
+            if manifest_files.len() >= MAX_MANIFEST_FILES {
+                bail!("removable-media backup exceeds its manifest file-count limit")
+            }
+            let filename = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow!("removable-media backup path is not valid UTF-8"))?;
+            let relative_file = relative.join(filename);
+            let relative_text = relative_file
+                .to_str()
+                .context("removable-media backup path is not valid UTF-8")?;
+            validate_manifest_path(relative_text)?;
+            let (size, sha256) = copy_and_hash_file(&source, &target)?;
+            manifest_files.push(BackupManifestFile {
+                path: relative_text.to_owned(),
+                size,
+                sha256,
+            });
+            files += 1;
+            bytes = bytes
+                .checked_add(size)
+                .context("removable-media backup byte count overflow")?;
+        } else {
+            bail!("removable-media backup source contains unsupported filesystem entry")
+        }
+    }
+    Ok((files, bytes))
+}
+
+fn copy_and_hash_file(source: &Path, destination: &Path) -> Result<(u64, String)> {
+    let mut input = open_regular_nofollow(source).context("open removable backup source file")?;
+    let before = input.metadata()?;
+    if !before.is_file() {
+        bail!("removable-media backup source changed to a non-file")
+    }
+    let mut output =
+        create_private_file(destination).context("create staged removable backup file")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut copied = 0_u64;
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        copied = copied
+            .checked_add(read as u64)
+            .context("removable backup file size overflow")?;
+        hasher.update(&buffer[..read]);
+        output.write_all(&buffer[..read])?;
+    }
+    let after = input.metadata()?;
+    if copied != before.len() || copied != after.len() {
+        bail!("removable-media backup source changed while being copied")
+    }
+    output
+        .sync_all()
+        .context("sync staged removable backup file")?;
+    Ok((copied, format!("{:x}", hasher.finalize())))
+}
+
+fn create_private_directory(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
+}
+
+fn open_regular_nofollow(path: &Path) -> Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        Ok(OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(File::open(path)?)
+    }
+}
+
+fn validate_manifest_path(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value == MANIFEST_NAME
+        || Path::new(value).is_absolute()
+        || Path::new(value)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || value.bytes().any(|byte| byte.is_ascii_control())
+    {
+        bail!("removable-media backup manifest contains an unsafe path")
+    }
+    Ok(())
+}
+
+fn validate_manifest(manifest: &BackupManifest) -> Result<()> {
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION
+        || manifest.files.len() > MAX_MANIFEST_FILES
+    {
+        bail!("removable-media backup manifest version or file count is unsupported")
+    }
+    let mut paths = manifest
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect::<Vec<_>>();
+    for file in &manifest.files {
+        validate_manifest_path(&file.path)?;
+        if file.sha256.len() != 64 || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("removable-media backup manifest contains an invalid digest")
+        }
+    }
+    paths.sort_unstable();
+    if paths.windows(2).any(|pair| pair[0] == pair[1]) {
+        bail!("removable-media backup manifest contains duplicate paths")
+    }
+    Ok(())
+}
+
+fn verify_backup_version(version_root: &Path) -> Result<BackupManifest> {
+    let root_metadata =
+        fs::symlink_metadata(version_root).context("inspect removable-media backup version")?;
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        bail!("removable-media backup version must be a real directory")
+    }
+    let root = fs::canonicalize(version_root)?;
+    let manifest_path = root.join(MANIFEST_NAME);
+    let metadata =
+        fs::symlink_metadata(&manifest_path).context("inspect removable-media backup manifest")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_MANIFEST_BYTES
+    {
+        bail!("removable-media backup manifest is not a bounded regular file")
+    }
+    let manifest_file = open_regular_nofollow(&manifest_path)?;
+    let opened_metadata = manifest_file.metadata()?;
+    if !opened_metadata.is_file() || opened_metadata.len() > MAX_MANIFEST_BYTES {
+        bail!("removable-media backup manifest changed or exceeds its size limit")
+    }
+    let mut manifest_bytes = Vec::with_capacity(opened_metadata.len() as usize);
+    manifest_file
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut manifest_bytes)?;
+    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        bail!("removable-media backup manifest exceeds its size limit")
+    }
+    let manifest: BackupManifest =
+        serde_json::from_slice(&manifest_bytes).context("parse removable-media backup manifest")?;
+    validate_manifest(&manifest)?;
+
+    verify_payload(&root, &manifest)?;
+    Ok(manifest)
+}
+
+fn verify_payload(root: &Path, manifest: &BackupManifest) -> Result<()> {
+    let mut actual = Vec::new();
+    collect_payload_files(root, root, Path::new(""), &mut actual)?;
+    actual.sort_unstable();
+    let mut expected = manifest
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    if actual != expected {
+        bail!("removable-media backup contents do not match its manifest")
+    }
+    for file in &manifest.files {
+        let path = root.join(&file.path);
+        let mut reader = open_regular_nofollow(&path)?;
+        let metadata = reader.metadata()?;
+        if !metadata.is_file() || metadata.len() != file.size {
+            bail!("removable-media backup file size does not match its manifest")
+        }
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        let mut read_total = 0_u64;
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            read_total = read_total
+                .checked_add(read as u64)
+                .context("removable backup verification size overflow")?;
+            hasher.update(&buffer[..read]);
+        }
+        if read_total != file.size || format!("{:x}", hasher.finalize()) != file.sha256 {
+            bail!("removable-media backup file failed integrity verification")
+        }
+    }
+    Ok(())
+}
+
+fn collect_payload_files(
+    root: &Path,
+    directory: &Path,
+    relative: &Path,
+    files: &mut Vec<String>,
+) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            bail!("removable-media backup contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            collect_payload_files(root, &path, &relative.join(entry.file_name()), files)?;
+        } else if metadata.is_file() {
+            if path == root.join(MANIFEST_NAME) {
+                continue;
+            }
+            let relative = relative
+                .join(entry.file_name())
+                .to_str()
+                .context("removable-media backup path is not valid UTF-8")?
+                .to_owned();
+            validate_manifest_path(&relative)?;
+            if files.len() >= MAX_MANIFEST_FILES {
+                bail!("removable-media backup exceeds its manifest file-count limit")
+            }
+            files.push(relative);
+        } else {
+            bail!("removable-media backup contains an unsupported filesystem entry")
+        }
+    }
+    Ok(())
+}
+
+fn version_name() -> Result<String> {
+    Ok(format!(
+        "{:020}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
+    ))
+}
+
+fn is_version(value: &str) -> bool {
+    value.len() == 20 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn apply_retention(destination: &Path, keep: u32) -> Result<u32> {
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(destination)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_version(&name) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("removable-media backup version path is not a regular directory")
+        }
+        versions.push((name, entry.path()));
+    }
+    versions.sort_by(|left, right| left.0.cmp(&right.0));
+    let remove_count = versions.len().saturating_sub(keep as usize);
+    let expired = versions.into_iter().take(remove_count).collect::<Vec<_>>();
+    // Validate every candidate before deleting any one version. Numeric directories may have
+    // been created by another program on the mounted device; only our complete manifest-backed
+    // versions are eligible for retention cleanup.
+    for (_, path) in &expired {
+        verify_backup_version(path).context("refuse retention of an unverified backup version")?;
+    }
+    for (_, path) in expired {
+        fs::remove_dir_all(path).context("remove expired removable-media backup version")?;
+    }
+    Ok(remove_count as u32)
+}
+
+fn publish_no_replace(source: &Path, destination: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let source = CString::new(source.as_os_str().as_bytes())
+            .context("removable-media staging path contains a NUL byte")?;
+        let destination = CString::new(destination.as_os_str().as_bytes())
+            .context("removable-media destination path contains a NUL byte")?;
+        // SAFETY: the two absolute paths remain NUL-terminated for the call. renameat2 performs
+        // the destination-existence check and rename atomically, so an existing backup is never
+        // replaced in a check/rename race.
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("atomically publish removable-media backup without replacement");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, destination);
+        bail!("atomic removable-media backup publication is unsupported on this platform")
+    }
+}
+
+fn resolve_restore_target(
+    data_root: &Path,
+    files_root: Option<&Path>,
+    destination: &str,
+) -> Result<PathBuf> {
+    if destination == "files" || destination == "files/" {
+        bail!("restore destination must name a new folder below the Files root")
+    }
+    let (root, relative) = if let Some(relative) = destination.strip_prefix("files/") {
+        (
+            files_root.context("managed file-explorer restore root is unavailable")?,
+            relative,
+        )
+    } else {
+        (data_root, destination)
+    };
+    let relative_path = Path::new(relative);
+    if relative.is_empty()
+        || relative.len() > 512
+        || relative_path.is_absolute()
+        || relative_path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || relative.bytes().any(|byte| byte.is_ascii_control())
+    {
+        bail!("removable-media restore destination must be a normalized managed-root path")
+    }
+    let root = fs::canonicalize(root).context("resolve managed removable restore root")?;
+    let target = root.join(relative_path);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => bail!("restore destination already exists; removable restore never overwrites"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect removable restore destination"),
+    }
+    let parent = target
+        .parent()
+        .context("removable restore destination has no parent")?;
+    let canonical_parent =
+        fs::canonicalize(parent).context("resolve removable restore destination parent")?;
+    if !canonical_parent.starts_with(&root) {
+        bail!("removable restore destination escapes its managed root")
+    }
+    Ok(target)
+}
+
+fn restore_backup_version(
+    version_root: &Path,
+    data_root: &Path,
+    files_root: Option<&Path>,
+    destination: &str,
+) -> Result<serde_json::Value> {
+    let manifest = verify_backup_version(version_root)
+        .map_err(|error| anyhow!("verify backup before restore: {error:#}"))?;
+    let bytes = manifest.files.iter().try_fold(0_u64, |total, file| {
+        total
+            .checked_add(file.size)
+            .context("removable restore byte count overflow")
+    })?;
+    let target = resolve_restore_target(data_root, files_root, destination)?;
+    let parent = target
+        .parent()
+        .context("removable restore destination has no parent")?;
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("removable restore destination must have a valid filename")?;
+    let staging = parent.join(format!(
+        ".{name}.homekhelper-removable-restore-{}.staging",
+        Uuid::new_v4().simple()
+    ));
+    match fs::symlink_metadata(&staging) {
+        Ok(_) => bail!("removable restore staging collision"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect removable restore staging path"),
+    }
+
+    let result = (|| -> Result<u64> {
+        let files = stage_restore_version(version_root, &staging, &manifest)?;
+        publish_no_replace(&staging, &target)
+            .context("publish removable restore without replacing existing data")?;
+        Ok(files)
+    })();
+    let files = match result {
+        Ok(files) => files,
+        Err(error) => match cleanup_restore_staging(parent, &staging) {
+            Ok(()) => return Err(error),
+            Err(cleanup) => {
+                return Err(error.context(format!(
+                    "removable restore staging cleanup failed at {}: {cleanup:#}",
+                    staging.display()
+                )));
+            }
+        },
+    };
+    Ok(serde_json::json!({
+        "version": version_root.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+        "destination": destination,
+        "files_restored": files,
+        "bytes_restored": bytes,
+        "overwrite_policy": "never",
+    }))
+}
+
+fn stage_restore_version(
+    version_root: &Path,
+    staging: &Path,
+    manifest: &BackupManifest,
+) -> Result<u64> {
+    create_private_directory(staging).context("create removable restore staging directory")?;
+    let result = (|| -> Result<u64> {
+        let mut staged_manifest = Vec::new();
+        let (files, _bytes) = copy_tree(
+            version_root,
+            staging,
+            Path::new(""),
+            &mut staged_manifest,
+            true,
+            false,
+        )?;
+        staged_manifest.sort_by(|left, right| left.path.cmp(&right.path));
+        let mut expected_manifest = manifest.files.clone();
+        expected_manifest.sort_by(|left, right| left.path.cmp(&right.path));
+        if staged_manifest != expected_manifest {
+            bail!("restored staging inventory differs from the verified manifest")
+        }
+        verify_payload(staging, manifest).context("verify staged removable restore")?;
+        Ok(files)
+    })();
+    match result {
+        Ok(files) => Ok(files),
+        Err(error) => {
+            let parent = staging
+                .parent()
+                .context("removable restore staging has no parent")?;
+            match cleanup_restore_staging(parent, staging) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(error.context(format!(
+                    "removable restore staging cleanup failed at {}: {cleanup:#}",
+                    staging.display()
+                ))),
+            }
+        }
+    }
+}
+
+fn cleanup_restore_staging(parent: &Path, staging: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(staging) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect removable restore staging after failure"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("removable restore staging path is not a real directory")
+    }
+    let canonical_parent = fs::canonicalize(parent)?;
+    let canonical_staging = fs::canonicalize(staging)?;
+    if canonical_staging.parent() != Some(canonical_parent.as_path()) {
+        bail!("removable restore staging directory escaped its managed destination")
+    }
+    fs::remove_dir_all(canonical_staging).context("remove failed removable restore staging")
+}
+
+#[cfg(test)]
+fn run_removable_backup(
+    source_root: PathBuf,
+    mount_root: PathBuf,
+    inspector: Arc<dyn RemovableMountInspector>,
+    plan: RemovableBackupPlan,
+) -> Result<serde_json::Value> {
+    run_removable_backup_with_files(source_root, None, mount_root, inspector, plan)
+}
+
+#[cfg(test)]
+fn run_removable_backup_with_files(
+    source_root: PathBuf,
+    files_root: Option<PathBuf>,
+    mount_root: PathBuf,
+    inspector: Arc<dyn RemovableMountInspector>,
+    plan: RemovableBackupPlan,
+) -> Result<serde_json::Value> {
+    validate_plan(&plan)?;
+    let source = existing_directory_with_files(
+        &source_root,
+        files_root.as_deref(),
+        &plan.source,
+        "removable-media backup source",
+    )?;
+    run_removable_backup_from_source(
+        Some(source),
+        source_root,
+        files_root,
+        mount_root,
+        inspector,
+        plan,
+    )
+}
+
+fn run_removable_backup_from_source(
+    source: Option<PathBuf>,
+    source_root: PathBuf,
+    files_root: Option<PathBuf>,
+    mount_root: PathBuf,
+    inspector: Arc<dyn RemovableMountInspector>,
+    plan: RemovableBackupPlan,
+) -> Result<serde_json::Value> {
+    validate_plan(&plan)?;
+    let source = match source {
+        Some(source) => source,
+        None => existing_directory_with_files(
+            &source_root,
+            files_root.as_deref(),
+            &plan.source,
+            "removable-media backup source",
+        )?,
+    };
+    let mount = removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
+    let destination = destination_directory(&mount, &plan.destination)?;
+    let destination = fs::canonicalize(destination)?;
+    if !destination.starts_with(&mount) {
+        bail!("removable-media backup destination escapes configured mount")
+    }
+    let version = version_name()?;
+    let staging = destination.join(format!(".homekhelper-{version}-{}", Uuid::new_v4()));
+    let final_path = destination.join(&version);
+    for path in [&staging, &final_path] {
+        match fs::symlink_metadata(path) {
+            Ok(_) => bail!("removable-media backup version collision"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect removable-media backup path"),
+        }
+    }
+    let mut manifest_files = Vec::new();
+    let (files, bytes) = match copy_tree(
+        &source,
+        &staging,
+        Path::new(""),
+        &mut manifest_files,
+        false,
+        true,
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error).context("stage removable-media backup");
+        }
+    };
+    manifest_files.sort_by(|left, right| left.path.cmp(&right.path));
+    let manifest_result = (|| -> Result<()> {
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            files: manifest_files,
+        };
+        validate_manifest(&manifest)?;
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            bail!("removable-media backup manifest exceeds its size limit")
+        }
+        let manifest_path = staging.join(MANIFEST_NAME);
+        let mut manifest_file = create_private_file(&manifest_path)
+            .context("create removable-media backup manifest")?;
+        manifest_file.write_all(&manifest_bytes)?;
+        manifest_file
+            .sync_all()
+            .context("sync removable-media backup manifest")?;
+        Ok(())
+    })();
+    if let Err(error) = manifest_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error).context("write removable-media backup manifest");
+    }
+    if let Err(error) = publish_no_replace(&staging, &final_path) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error).context("publish removable-media backup version");
+    }
+    let removed_versions = match plan.keep_versions {
+        Some(keep) => apply_retention(&destination, keep)?,
+        None => 0,
+    };
+    Ok(serde_json::json!({
+        "id": plan.id,
+        "version": version,
+        "files": files,
+        "bytes": bytes,
+        "removed_versions": removed_versions,
+    }))
+}
+
+#[async_trait]
+impl Plugin for BackupRemovablePlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "backup.removable".into(),
+            name: "removable-media backups".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+            tier: PluginTier::CompileTime,
+            platforms: vec!["linux".into()],
+        }
+    }
+
+    async fn init(&self, context: PluginContext) -> Result<()> {
+        *self
+            .state
+            .write()
+            .map_err(|_| anyhow!("removable-media backup state lock is poisoned"))? =
+            Some(context.state);
+        Ok(())
+    }
+
+    fn status(&self) -> serde_json::Value {
+        serde_json::json!({"state":"healthy","plans":self.list().map(|plans| plans.len()).unwrap_or(0)})
+    }
+
+    fn operations(&self) -> Vec<PluginOperation> {
+        let (source_description, source_example) = if self.snapshot_manager.is_some() {
+            (
+                "Persist a plan. Prefix the source with files/ to select the file-explorer root; use volumes/<root-id>/<container-id>/<volume-id> for a crash-consistent Btrfs snapshot, or volumes-graceful-docker/… and volumes-graceful-podman/… to stop the selected container gracefully during the snapshot. The destination mount must be provisioned separately beneath the configured removable-media mount root.",
+                serde_json::json!({"id":"usb-documents","name":"USB Documents","mount_id":"usb1","source":"volumes/default/media-server/config","destination":"homekhelper/documents","enabled":true,"keep_versions":7}),
+            )
+        } else {
+            (
+                "Persist a plan. Prefix the source with files/ to select the file-explorer root. The destination mount must be provisioned separately beneath the configured removable-media mount root.",
+                serde_json::json!({"id":"usb-documents","name":"USB Documents","mount_id":"usb1","source":"files/documents","destination":"homekhelper/documents","enabled":true,"keep_versions":7}),
+            )
+        };
+        vec![
+            PluginOperation {
+                id: "list".into(),
+                title: "List removable-media backup plans".into(),
+                description: "List plans targeting previously mounted removable block devices."
+                    .into(),
+                kind: OperationKind::Query,
+                capability: "backup.removable.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "upsert".into(),
+                title: "Create or update removable-media backup plan".into(),
+                description: source_description.into(),
+                kind: OperationKind::Command,
+                capability: "backup.removable.manage".into(),
+                input_example: source_example,
+            },
+            PluginOperation {
+                id: "remove".into(),
+                title: "Remove removable-media backup plan".into(),
+                description: "Remove a plan without deleting its stored versions.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.removable.manage".into(),
+                input_example: serde_json::json!({"id":"usb-documents"}),
+            },
+            PluginOperation {
+                id: "run".into(),
+                title: "Run removable-media backup".into(),
+                description: "Create a version on an active removable block-device mount.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.removable.run".into(),
+                input_example: serde_json::json!({"id":"usb-documents"}),
+            },
+            PluginOperation {
+                id: "list_versions".into(),
+                title: "List removable-media backup versions".into(),
+                description: "List provider-created versions without exposing host paths.".into(),
+                kind: OperationKind::Query,
+                capability: "backup.removable.view".into(),
+                input_example: serde_json::json!({"id":"usb-documents"}),
+            },
+            PluginOperation {
+                id: "verify".into(),
+                title: "Verify removable-media backup version".into(),
+                description:
+                    "Check a stored version against its SHA-256 inventory before relying on it."
+                        .into(),
+                kind: OperationKind::Query,
+                capability: "backup.removable.view".into(),
+                input_example: serde_json::json!({"id":"usb-documents","version":"00000000000000000001"}),
+            },
+            PluginOperation {
+                id: "restore".into(),
+                title: "Restore removable-media backup version".into(),
+                description: "Verify a stored version and restore it below a managed data or Files root. Existing paths are never overwritten; choose a new destination.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({"id":"usb-documents","version":"00000000000000000001","destination":"files/restored-documents","overwrite":false}),
+            },
+        ]
+    }
+
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        match operation {
+            "list" => Ok("plugin:backup.removable".into()),
+            "upsert" | "remove" | "run" | "list_versions" | "verify" | "restore" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .context("removable-media backup plan id is required")?;
+                Ok(format!("backup.removable:{id}"))
+            }
+            _ => bail!("unknown removable-media backup operation {operation}"),
+        }
+    }
+
+    async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        match operation {
+            "list" => Ok(serde_json::to_value(self.list()?)?),
+            "upsert" => {
+                let plan: RemovableBackupPlan = serde_json::from_value(input)?;
+                validate_plan(&plan)?;
+                self.store()?
+                    .put(PLANS_NAMESPACE, &plan.id, &serde_json::to_string(&plan)?)?;
+                Ok(serde_json::to_value(plan)?)
+            }
+            "remove" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .context("removable-media backup plan id is required")?;
+                self.store()?.delete(PLANS_NAMESPACE, id)?;
+                Ok(serde_json::json!({"removed":id}))
+            }
+            "run" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("removable-media backup plan id is required")?;
+                self.run(id).await
+            }
+            "list_versions" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("removable-media backup plan id is required")?;
+                let plan = self.plan(id)?;
+                let mount =
+                    removable_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())?;
+                let Some(destination) = existing_destination_directory(&mount, &plan.destination)?
+                else {
+                    return Ok(serde_json::json!([]));
+                };
+                let mut versions = Vec::new();
+                for entry in fs::read_dir(destination)? {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if is_version(&name) {
+                        let metadata = fs::symlink_metadata(entry.path())?;
+                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                            bail!("removable-media backup version path is not a regular directory")
+                        }
+                        versions.push(RemovableBackupVersion { version: name });
+                    }
+                }
+                versions.sort_by(|left, right| right.version.cmp(&left.version));
+                Ok(serde_json::to_value(versions)?)
+            }
+            "verify" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("removable-media backup plan id is required")?;
+                let version = input
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|version| is_version(version))
+                    .context("removable-media backup version is invalid")?;
+                let plan = self.plan(id)?;
+                let mount =
+                    removable_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())?;
+                let Some(destination) = existing_destination_directory(&mount, &plan.destination)?
+                else {
+                    bail!("removable-media backup destination is unavailable")
+                };
+                let version_root = destination.join(version);
+                let manifest =
+                    tokio::task::spawn_blocking(move || verify_backup_version(&version_root))
+                        .await
+                        .map_err(|_| {
+                            anyhow!("removable-media verification worker terminated unexpectedly")
+                        })??;
+                let bytes = manifest.files.iter().try_fold(0_u64, |total, file| {
+                    total
+                        .checked_add(file.size)
+                        .context("removable-media verified byte count overflow")
+                })?;
+                Ok(serde_json::json!({
+                    "version": version,
+                    "files_verified": manifest.files.len(),
+                    "bytes_verified": bytes,
+                }))
+            }
+            "restore" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("removable-media backup plan id is required")?;
+                let version = input
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|version| is_version(version))
+                    .context("removable-media backup version is invalid")?;
+                if let Some(overwrite) = input.get("overwrite")
+                    && overwrite.as_bool() != Some(false)
+                {
+                    bail!("removable-media restore never overwrites existing data")
+                }
+                let destination = input
+                    .get("destination")
+                    .and_then(serde_json::Value::as_str)
+                    .context("managed restore destination is required")?
+                    .to_owned();
+                let plan = self.plan(id)?;
+                let mount =
+                    removable_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())?;
+                let Some(backup_destination) =
+                    existing_destination_directory(&mount, &plan.destination)?
+                else {
+                    bail!("removable-media backup destination is unavailable")
+                };
+                let version_root = backup_destination.join(version);
+                let data_root = self.source_root.clone();
+                let files_root = self.files_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    restore_backup_version(
+                        &version_root,
+                        &data_root,
+                        files_root.as_deref(),
+                        &destination,
+                    )
+                })
+                .await
+                .map_err(|_| anyhow!("removable-media restore worker terminated unexpectedly"))?
+            }
+            _ => bail!("unknown removable-media backup operation {operation}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use homekhelper_events::EventBus;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Mounted;
+    impl RemovableMountInspector for Mounted {
+        fn is_removable_mount(&self, _: &Path) -> Result<bool> {
+            Ok(true)
+        }
+    }
+    struct Unmounted;
+    impl RemovableMountInspector for Unmounted {
+        fn is_removable_mount(&self, _: &Path) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    struct AppVolumeSnapshotFixture {
+        path: PathBuf,
+        publication_root: PathBuf,
+        releases: AtomicUsize,
+        published_at_release: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AppVolumeSnapshotManager for AppVolumeSnapshotFixture {
+        async fn create(
+            &self,
+            _: &homekhelper_backup_source::AppVolumeSource,
+        ) -> Result<homekhelper_backup_source::BackupSnapshotLease> {
+            Ok(homekhelper_backup_source::BackupSnapshotLease {
+                lease_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+                read_only_path: self.path.clone(),
+            })
+        }
+
+        async fn release(&self, lease_id: &str) -> Result<()> {
+            anyhow::ensure!(
+                lease_id == "123e4567-e89b-42d3-a456-426614174000",
+                "unexpected lease id"
+            );
+            let published = fs::read_dir(&self.publication_root)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(std::result::Result::ok)
+                .any(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    is_version(&name) && entry.path().join("config.db").is_file()
+                });
+            self.published_at_release
+                .store(published, Ordering::Release);
+            self.releases.fetch_add(1, Ordering::AcqRel);
+            fs::remove_dir_all(&self.path).context("delete test snapshot lease")?;
+            Ok(())
+        }
+    }
+
+    fn plan() -> RemovableBackupPlan {
+        RemovableBackupPlan {
+            id: "usb-documents".into(),
+            name: "USB documents".into(),
+            mount_id: "usb1".into(),
+            source: "documents".into(),
+            destination: "homekhelper/documents".into(),
+            enabled: true,
+            keep_versions: Some(1),
+        }
+    }
+    fn root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("homekhelper-removable-{label}-{}", Uuid::new_v4()))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
+    #[test]
+    fn system_mount_inspection_requires_removable_sysfs_device() {
+        use std::os::unix::fs::symlink;
+
+        let root = root("sysfs");
+        let mount = root.join("mount root/usb1");
+        let sys = root.join("sys");
+        let device = sys.join("devices/pci0000:00/usb1/block/sda/sda1");
+        fs::create_dir_all(&mount).unwrap();
+        fs::create_dir_all(&device).unwrap();
+        fs::create_dir_all(device.parent().unwrap()).unwrap();
+        fs::write(device.parent().unwrap().join("removable"), "1\n").unwrap();
+        fs::create_dir_all(sys.join("dev/block")).unwrap();
+        symlink(&device, sys.join("dev/block/8:1")).unwrap();
+        let escaped_mount = mount.display().to_string().replace(' ', "\\040");
+        let mountinfo = format!("42 1 8:1 / {escaped_mount} rw - ext4 /dev/sda1 rw\n");
+
+        assert!(
+            is_removable_mount_from(&mount, &mountinfo, &sys.join("dev/block"), &sys,).unwrap()
+        );
+        fs::write(device.parent().unwrap().join("removable"), "0\n").unwrap();
+        assert!(
+            !is_removable_mount_from(&mount, &mountinfo, &sys.join("dev/block"), &sys,).unwrap()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plan_and_resource_reject_host_paths() {
+        let mut invalid = plan();
+        invalid.mount_id = "../mnt".into();
+        assert!(validate_plan(&invalid).is_err());
+        invalid = plan();
+        invalid.destination = "/etc".into();
+        assert!(validate_plan(&invalid).is_err());
+        let plugin = BackupRemovablePlugin::new("source", "mounts");
+        assert_eq!(
+            plugin
+                .operation_resource("run", &serde_json::json!({"id":"usb-documents"}))
+                .unwrap(),
+            "backup.removable:usb-documents"
+        );
+        assert!(
+            plugin
+                .operation_resource("run", &serde_json::json!({"id":"../usb"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn missing_mount_error_includes_path_and_os_cause() {
+        let root = root("missing-mount");
+        let mount_root = root.join("mounts");
+        fs::create_dir_all(&mount_root).unwrap();
+        let error = removable_mount(&mount_root, "usb-missing", &Unmounted).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(mount_root.join("usb-missing").to_str().unwrap()));
+        assert!(message.contains("kind: NotFound"), "{message}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_requires_a_removable_mount_and_publishes_only_after_copy() {
+        let root = root("copy");
+        let data_root = root.join("data");
+        let files_root = root.join("files");
+        fs::create_dir_all(files_root.join("documents/nested")).unwrap();
+        fs::write(files_root.join("documents/nested/a.txt"), b"safe").unwrap();
+        fs::create_dir_all(root.join("mounts/usb1")).unwrap();
+        let mut file_plan = plan();
+        file_plan.source = "files/documents".into();
+        let report = run_removable_backup_with_files(
+            data_root.clone(),
+            Some(files_root.clone()),
+            root.join("mounts"),
+            Arc::new(Mounted),
+            file_plan.clone(),
+        )
+        .unwrap();
+        let version = report["version"].as_str().unwrap();
+        assert_eq!(
+            fs::read(
+                root.join("mounts/usb1/homekhelper/documents")
+                    .join(version)
+                    .join("nested/a.txt")
+            )
+            .unwrap(),
+            b"safe"
+        );
+        assert_eq!(report["files"], 1);
+        let mut empty_prefix_plan = file_plan.clone();
+        empty_prefix_plan.source = "files/".into();
+        assert!(
+            run_removable_backup_with_files(
+                data_root.clone(),
+                Some(files_root.clone()),
+                root.join("mounts"),
+                Arc::new(Mounted),
+                empty_prefix_plan,
+            )
+            .is_err()
+        );
+        assert!(
+            run_removable_backup_with_files(
+                data_root.clone(),
+                Some(files_root.clone()),
+                root.join("mounts"),
+                Arc::new(Unmounted),
+                file_plan.clone()
+            )
+            .is_err()
+        );
+        let mut root_prefix_plan = file_plan.clone();
+        root_prefix_plan.source = "files/.".into();
+        assert!(
+            run_removable_backup_with_files(
+                data_root.clone(),
+                Some(files_root.clone()),
+                root.join("mounts"),
+                Arc::new(Mounted),
+                root_prefix_plan,
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_source_and_retention_entries_fail_closed() {
+        use std::os::unix::fs::symlink;
+        let root = root("symlink");
+        fs::create_dir_all(root.join("source/documents")).unwrap();
+        fs::create_dir_all(root.join("mounts/usb1/homekhelper/documents")).unwrap();
+        symlink("/etc", root.join("source/documents/unsafe")).unwrap();
+        assert!(
+            run_removable_backup(
+                root.join("source"),
+                root.join("mounts"),
+                Arc::new(Mounted),
+                plan()
+            )
+            .is_err()
+        );
+        let destination = root.join("mounts/usb1/homekhelper/documents");
+        fs::create_dir(destination.join("00000000000000000001")).unwrap();
+        symlink("/tmp", destination.join("00000000000000000002")).unwrap();
+        assert!(apply_retention(&destination, 1).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removable_backup_manifest_detects_changed_missing_and_unlisted_files() {
+        let root = root("integrity");
+        let source_root = root.join("source");
+        let files_root = root.join("files");
+        let mount_root = root.join("mounts");
+        let source = source_root.join("documents/nested");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&files_root).unwrap();
+        fs::write(source.join("notes.txt"), b"verified removable backup").unwrap();
+        fs::create_dir_all(mount_root.join("usb1")).unwrap();
+        let plugin = BackupRemovablePlugin::with_mount_inspector(
+            source_root.clone(),
+            mount_root.clone(),
+            Arc::new(Mounted),
+        )
+        .with_files_root(files_root.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+        let result = plugin
+            .invoke("run", serde_json::json!({"id":"usb-documents"}))
+            .await
+            .unwrap();
+        let version = result["version"].as_str().unwrap();
+        let version_root = mount_root.join("usb1/homekhelper/documents").join(version);
+        let manifest = verify_backup_version(&version_root).unwrap();
+        assert_eq!(manifest.files.len(), 1);
+        assert_eq!(manifest.files[0].path, "nested/notes.txt");
+        assert_eq!(
+            manifest.files[0].size,
+            b"verified removable backup".len() as u64
+        );
+        let verified = plugin
+            .invoke(
+                "verify",
+                serde_json::json!({"id":"usb-documents","version":version}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verified["files_verified"], 1);
+        assert_eq!(
+            verified["bytes_verified"],
+            b"verified removable backup".len()
+        );
+
+        let restored = plugin
+            .invoke(
+                "restore",
+                serde_json::json!({
+                    "id":"usb-documents",
+                    "version":version,
+                    "destination":"files/restored-documents",
+                    "overwrite":false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored["overwrite_policy"], "never");
+        assert_eq!(restored["files_restored"], 1);
+        assert_eq!(
+            restored["bytes_restored"],
+            b"verified removable backup".len()
+        );
+        assert_eq!(
+            fs::read(files_root.join("restored-documents/nested/notes.txt")).unwrap(),
+            b"verified removable backup"
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "restore",
+                    serde_json::json!({
+                        "id":"usb-documents",
+                        "version":version,
+                        "destination":"files/restored-documents",
+                        "overwrite":false,
+                    }),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "restore",
+                    serde_json::json!({
+                        "id":"usb-documents",
+                        "version":version,
+                        "destination":"would-overwrite",
+                        "overwrite":true,
+                    }),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "restore",
+                    serde_json::json!({
+                        "id":"usb-documents",
+                        "version":version,
+                        "destination":"files/../outside",
+                    }),
+                )
+                .await
+                .is_err()
+        );
+
+        let backed_up_file = version_root.join("nested/notes.txt");
+        fs::write(&backed_up_file, b"tampered").unwrap();
+        assert!(verify_backup_version(&version_root).is_err());
+        assert!(
+            plugin
+                .invoke(
+                    "verify",
+                    serde_json::json!({"id":"usb-documents","version":version}),
+                )
+                .await
+                .is_err()
+        );
+        let tampered_restore_error = plugin
+            .invoke(
+                "restore",
+                serde_json::json!({
+                    "id":"usb-documents",
+                    "version":version,
+                    "destination":"files/restore-tampered",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            tampered_restore_error
+                .to_string()
+                .contains("removable-media backup file size does not match its manifest"),
+            "{tampered_restore_error:#}"
+        );
+        assert!(!files_root.join("restore-tampered").exists());
+        assert!(fs::read_dir(&files_root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("homekhelper-removable-restore")
+        }));
+        fs::write(&backed_up_file, b"verified removable backup").unwrap();
+        fs::remove_file(&backed_up_file).unwrap();
+        assert!(verify_backup_version(&version_root).is_err());
+        fs::write(&backed_up_file, b"verified removable backup").unwrap();
+        fs::write(version_root.join("unlisted.txt"), b"extra").unwrap();
+        assert!(verify_backup_version(&version_root).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removable_restore_rejects_symlinked_managed_parent_and_traversal() {
+        use std::os::unix::fs::symlink;
+
+        let root = root("restore-path");
+        let managed = root.join("managed");
+        let outside = root.join("outside");
+        fs::create_dir_all(&managed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, managed.join("redirect")).unwrap();
+
+        assert!(resolve_restore_target(&managed, None, "redirect/escape").is_err());
+        assert!(resolve_restore_target(&managed, None, "../outside/escape").is_err());
+        assert!(resolve_restore_target(&managed, None, "/tmp/escape").is_err());
+        assert!(!outside.join("escape").exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_removable_restore_stage_is_rolled_back_after_source_changes() {
+        use std::os::unix::fs::symlink;
+
+        let root = root("restore-rollback");
+        let version_root = root.join("usb/version");
+        let managed_root = root.join("managed");
+        let payload = version_root.join("nested/notes.txt");
+        fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        fs::create_dir_all(&managed_root).unwrap();
+        fs::write(&payload, b"stable bytes").unwrap();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            files: vec![BackupManifestFile {
+                path: "nested/notes.txt".into(),
+                size: b"stable bytes".len() as u64,
+                sha256: format!("{:x}", Sha256::digest(b"stable bytes")),
+            }],
+        };
+        fs::write(
+            version_root.join(MANIFEST_NAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let verified = verify_backup_version(&version_root).unwrap();
+
+        fs::remove_file(&payload).unwrap();
+        symlink(root.join("outside-file"), &payload).unwrap();
+        let staging = managed_root.join(".restore.homekhelper-removable-restore-test.staging");
+        let target = managed_root.join("restore");
+        assert!(stage_restore_version(&version_root, &staging, &verified).is_err());
+        assert!(!staging.exists());
+        assert!(!target.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removable_restore_refuses_special_files_in_a_version() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        let root = root("restore-special");
+        let version_root = root.join("usb/version");
+        fs::create_dir_all(&version_root).unwrap();
+        let fifo = version_root.join("pipe");
+        let fifo_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo_path` is a live, NUL-terminated absolute path for this call. The FIFO is
+        // created only inside this test's temporary directory and is never opened.
+        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            files: Vec::new(),
+        };
+        fs::write(
+            version_root.join(MANIFEST_NAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(verify_backup_version(&version_root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plans_are_persistent_and_mount_paths_are_hidden() {
+        let root = root("state");
+        fs::create_dir_all(root.join("source/documents")).unwrap();
+        fs::create_dir_all(root.join("mounts/usb1")).unwrap();
+        let plugin = BackupRemovablePlugin::with_mount_inspector(
+            root.join("source"),
+            root.join("mounts"),
+            Arc::new(Mounted),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+        let listed = plugin.invoke("list", serde_json::json!({})).await.unwrap();
+        assert_eq!(listed[0]["mount_id"], "usb1");
+        assert!(listed[0].get("mount_path").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_volume_lease_is_released_only_after_removable_version_publish() {
+        let root = root("volume-source");
+        let snapshot = root
+            .join("backup-snapshots")
+            .join("123e4567-e89b-42d3-a456-426614174000");
+        let publication_root = root.join("mounts/usb1/homekhelper/documents");
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::write(snapshot.join("config.db"), b"snapshot config").unwrap();
+        fs::create_dir_all(root.join("mounts/usb1")).unwrap();
+        let manager = Arc::new(AppVolumeSnapshotFixture {
+            path: snapshot.clone(),
+            publication_root,
+            releases: AtomicUsize::new(0),
+            published_at_release: AtomicBool::new(false),
+        });
+        let plugin = BackupRemovablePlugin::with_mount_inspector(
+            root.join("source"),
+            root.join("mounts"),
+            Arc::new(Mounted),
+        )
+        .with_snapshot_manager(manager.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let mut app_volume_plan = plan();
+        app_volume_plan.source = "volumes/default/media/config".into();
+        plugin
+            .invoke("upsert", serde_json::to_value(app_volume_plan).unwrap())
+            .await
+            .unwrap();
+
+        let result = plugin
+            .invoke("run", serde_json::json!({"id":"usb-documents"}))
+            .await
+            .unwrap();
+
+        assert!(result["version"].as_str().is_some());
+        assert_eq!(manager.releases.load(Ordering::Acquire), 1);
+        assert!(manager.published_at_release.load(Ordering::Acquire));
+        assert!(!snapshot.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -30,6 +30,11 @@ is persisted only on the server, expires after ten minutes, and is atomically co
 credential validation, preventing replay. Successful passkey authentication checks the credential's
 stored local account and then issues the ordinary opaque browser session; disabled accounts are
 rejected. Users can revoke only their own passkey records from Server settings.
+Self-service removal cannot delete the last passkey: a stolen browser session must not be enough
+to disable the account's second factor. To recover a lost authenticator, a local administrator
+must verify the account holder out of band and run the separately confirmed
+`homectl recovery reset-passkeys <username>` procedure; the user then signs in and enrolls a
+replacement. This recovery path does not turn off passkey requirements for protected elevation.
 
 ## External SSO
 

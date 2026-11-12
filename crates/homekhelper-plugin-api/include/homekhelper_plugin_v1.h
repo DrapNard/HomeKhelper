@@ -1,0 +1,157 @@
+#ifndef HOMEKHELPER_PLUGIN_V1_H
+#define HOMEKHELPER_PLUGIN_V1_H
+
+/*
+ * Stable HomeKhelper native plugin ABI v1.
+ *
+ * Only fixed-width integers, size_t, pointers, and function pointers cross this boundary. The
+ * plugin owns descriptor strings for the lifetime of its loaded library. Request and payload
+ * pointers are borrowed only for the duration of invoke(); response bytes are written into the
+ * host-owned output buffer. Native plugins are trusted code and are not sandboxed.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define HOMEKHELPER_PLUGIN_ABI_V1 UINT32_C(1)
+#define HOMEKHELPER_PLUGIN_CALLBACK_OK_V1 INT32_C(0)
+#define HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1 (-INT32_C(1))
+#define HOMEKHELPER_PLUGIN_CALLBACK_PANIC_V1 (-INT32_C(127))
+#define HOMEKHELPER_PLUGIN_DESCRIPTOR_V1_SYMBOL "homekhelper_plugin_descriptor_v1"
+#define HOMEKHELPER_PLUGIN_OPERATIONS_V1_SYMBOL "homekhelper_plugin_operations_v1"
+
+#if defined(_WIN32)
+#define HOMEKHELPER_PLUGIN_EXPORT __declspec(dllexport)
+#else
+#define HOMEKHELPER_PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
+
+typedef struct homekhelper_abi_string_v1 {
+    const uint8_t *ptr;
+    size_t len;
+} homekhelper_abi_string_v1;
+
+typedef struct homekhelper_abi_bytes_v1 {
+    const uint8_t *ptr;
+    size_t len;
+} homekhelper_abi_bytes_v1;
+
+/* Borrowed view constructors. The caller must keep each buffer alive through the ABI call. */
+static inline homekhelper_abi_string_v1
+homekhelper_abi_string_v1_make(const uint8_t *ptr, size_t len) {
+    homekhelper_abi_string_v1 value;
+    value.ptr = ptr;
+    value.len = len;
+    return value;
+}
+
+static inline homekhelper_abi_bytes_v1
+homekhelper_abi_bytes_v1_make(const uint8_t *ptr, size_t len) {
+    homekhelper_abi_bytes_v1 value;
+    value.ptr = ptr;
+    value.len = len;
+    return value;
+}
+
+/* Use only with a string literal or a char array whose lifetime covers the library load. */
+#define HOMEKHELPER_ABI_STRING_LITERAL_V1(value) \
+    { (const uint8_t *)(value), sizeof(value) - 1 }
+
+typedef int32_t (*homekhelper_plugin_lifecycle_v1_fn)(void);
+
+typedef struct homekhelper_plugin_lifecycle_v1 {
+    homekhelper_plugin_lifecycle_v1_fn init;
+    homekhelper_plugin_lifecycle_v1_fn start;
+    homekhelper_plugin_lifecycle_v1_fn stop;
+} homekhelper_plugin_lifecycle_v1;
+
+typedef struct homekhelper_plugin_descriptor_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    homekhelper_abi_string_v1 id;
+    homekhelper_abi_string_v1 name;
+    homekhelper_abi_string_v1 version;
+    homekhelper_plugin_lifecycle_v1 lifecycle;
+} homekhelper_plugin_descriptor_v1_t;
+
+static inline homekhelper_plugin_descriptor_v1_t
+homekhelper_plugin_descriptor_v1_make(homekhelper_abi_string_v1 id,
+                                      homekhelper_abi_string_v1 name,
+                                      homekhelper_abi_string_v1 version,
+                                      homekhelper_plugin_lifecycle_v1 lifecycle) {
+    homekhelper_plugin_descriptor_v1_t descriptor;
+    descriptor.abi_version = HOMEKHELPER_PLUGIN_ABI_V1;
+    descriptor.struct_size = (uint32_t)sizeof(descriptor);
+    descriptor.id = id;
+    descriptor.name = name;
+    descriptor.version = version;
+    descriptor.lifecycle = lifecycle;
+    return descriptor;
+}
+
+typedef struct homekhelper_plugin_request_v1 {
+    uint32_t struct_size;
+    homekhelper_abi_string_v1 operation;
+    homekhelper_abi_bytes_v1 payload;
+} homekhelper_plugin_request_v1;
+
+static inline homekhelper_plugin_request_v1
+homekhelper_plugin_request_v1_make(homekhelper_abi_string_v1 operation,
+                                   homekhelper_abi_bytes_v1 payload) {
+    homekhelper_plugin_request_v1 request;
+    request.struct_size = (uint32_t)sizeof(request);
+    request.operation = operation;
+    request.payload = payload;
+    return request;
+}
+
+typedef struct homekhelper_plugin_response_v1 {
+    uint32_t struct_size;
+    int32_t status;
+    size_t payload_len;
+} homekhelper_plugin_response_v1;
+
+static inline homekhelper_plugin_response_v1 homekhelper_plugin_response_v1_make(void) {
+    homekhelper_plugin_response_v1 response;
+    response.struct_size = (uint32_t)sizeof(response);
+    response.status = 0;
+    response.payload_len = 0;
+    return response;
+}
+
+typedef int32_t (*homekhelper_plugin_operation_v1_fn)(
+    const homekhelper_plugin_request_v1 *request,
+    homekhelper_plugin_response_v1 *response,
+    uint8_t *output,
+    size_t output_capacity);
+
+typedef struct homekhelper_plugin_operations_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    homekhelper_plugin_operation_v1_fn invoke;
+} homekhelper_plugin_operations_v1_t;
+
+static inline homekhelper_plugin_operations_v1_t
+homekhelper_plugin_operations_v1_make(homekhelper_plugin_operation_v1_fn invoke) {
+    homekhelper_plugin_operations_v1_t operations;
+    operations.abi_version = HOMEKHELPER_PLUGIN_ABI_V1;
+    operations.struct_size = (uint32_t)sizeof(operations);
+    operations.invoke = invoke;
+    return operations;
+}
+
+HOMEKHELPER_PLUGIN_EXPORT const homekhelper_plugin_descriptor_v1_t *
+homekhelper_plugin_descriptor_v1(void);
+
+HOMEKHELPER_PLUGIN_EXPORT const homekhelper_plugin_operations_v1_t *
+homekhelper_plugin_operations_v1(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HOMEKHELPER_PLUGIN_V1_H */

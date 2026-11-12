@@ -1,4 +1,4 @@
-.PHONY: check test security-audit api-e2e plugins-generation-e2e vm-provision install-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e generation-vm-e2e buildd-vm-e2e release-upgrade-vm-e2e tpm-vm-e2e tpm-host-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e sftp-vm-e2e backup-smb-vm-e2e ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e recovery-vm-e2e nodes-three-vm-e2e linux-v0-acceptance vm-e2e run daemon ui generation perf format format-check packaging-check docs-check release-preflight
+.PHONY: check test security-audit api-e2e plugins-generation-e2e vm-provision install-vm-e2e verified-install-vm-e2e verified-install-aarch64-qemu-e2e verified-install-candidate-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e storage-roots-vm-e2e storage-mount-vm-e2e storage-migration-vm-e2e luks-vm-e2e generation-vm-e2e buildd-vm-e2e release-upgrade-vm-e2e tpm-vm-e2e tpm-host-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e openvscode-vm-e2e wasm-component-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e sftp-vm-e2e backup-smb-vm-e2e backup-removable-vm-e2e backup-s3-garage-vm-e2e ui-vm-e2e sftp-workspace-ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e recovery-vm-e2e nodes-three-vm-e2e linux-v0-acceptance vm-e2e run daemon ui generation perf format format-check packaging-check docs-check reproducibility-check release-preflight
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -13,12 +13,30 @@ check:
 	$(MAKE) packaging-check
 	cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
 	node --check web/app.js
+	node tools/web_elevation_test.mjs
+	node tools/office_preview_ui_test.mjs
+	node tools/ui_accessibility_test.mjs
+	node tools/media_preview_accessibility_test.mjs
+	node tools/docker_hub_store_ui_test.mjs
+	node tools/managed_volume_purge_ui_test.mjs
+	node tools/plugin_component_tree_ui_test.mjs
+	node tools/admin_ui_interaction_test.mjs
 
 packaging-check:
 	python3 tools/packaging_check.py
+	bash tools/reproducible_archive_test.sh
+	bash tools/installer_recovery_test.sh
+	bash tools/installed_diagnostics_test.sh
+	bash tools/release_inputs_test.sh
+	bash tools/candidate_artifact_test.sh
+	bash tools/verified_install_aarch64_qemu_test.sh
 
 docs-check:
 	python3 tools/docs_check.py
+
+# Compare optimized daemon and generation-builder binaries from independent source directories.
+reproducibility-check:
+	bash tools/reproducible_build_check.sh
 
 # This is the safe, host-independent release gate.  Destructive/integration gates remain
 # explicit opt-in commands documented in docs/operations/release-readiness.md.
@@ -27,6 +45,7 @@ release-preflight: check test security-audit perf
 test:
 	cargo test --workspace
 	python3 tools/acceptance_harness_test.py
+	python3 tools/nodes_websocket_diagnostic_test.py
 
 security-audit:
 	cargo audit
@@ -37,11 +56,36 @@ vm-provision:
 install-vm-e2e:
 	tools/install_vm_e2e.sh
 
+# Exercises the signed production wrapper and tamper non-mutation in an existing disposable VM.
+verified-install-vm-e2e:
+	tools/verified_install_vm_e2e.sh
+
+# Signed Debian 13 ARM64/QEMU TCG test. Requires a prepared native artifact directory and QCOW2.
+verified-install-aarch64-qemu-e2e:
+	tools/verified_install_aarch64_qemu_e2e.sh
+
+verified-install-candidate-vm-e2e:
+	tools/verified_install_candidate_vm_e2e.sh
+
 btrfs-vm-e2e:
 	tools/btrfs_vm_e2e.sh
 
 container-btrfs-vm-e2e:
 	tools/container_btrfs_vm_e2e.sh
+
+storage-roots-vm-e2e:
+	HOMEKHELPER_RUN_STORAGE_ROOTS_VM_E2E=1 tools/storage_roots_vm_e2e.sh
+
+storage-mount-vm-e2e:
+	HOMEKHELPER_RUN_STORAGE_MOUNT_VM_E2E=1 HOMEKHELPER_STORAGE_MOUNT_FS=ext4 bash tools/storage_mount_vm_e2e.sh
+	HOMEKHELPER_RUN_STORAGE_MOUNT_VM_E2E=1 HOMEKHELPER_STORAGE_MOUNT_FS=btrfs bash tools/storage_mount_vm_e2e.sh
+	HOMEKHELPER_RUN_STORAGE_MOUNT_VM_E2E=1 HOMEKHELPER_STORAGE_MOUNT_FS=ntfs3 bash tools/storage_mount_vm_e2e.sh
+
+storage-migration-vm-e2e:
+	HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E=1 tools/storage_migration_vm_e2e.sh
+
+luks-vm-e2e:
+	HOMEKHELPER_RUN_LUKS_VM_E2E=1 tools/luks_vm_e2e.sh
 
 generation-vm-e2e:
 	tools/generation_vm_e2e.sh
@@ -70,8 +114,17 @@ tailnet-vm-e2e:
 docker-vm-e2e:
 	tools/docker_vm_e2e.sh
 
+openvscode-vm-e2e:
+	HOMEKHELPER_RUN_OPENVSCODE_RUNTIME_VM_E2E=1 bash tools/openvscode_runtime_vm_runner.sh
+
+wasm-component-vm-e2e:
+	HOMEKHELPER_RUN_WASM_COMPONENT_VM_E2E=1 tools/wasm_component_systemd_vm_e2e.sh
+
 ui-vm-e2e:
 	tools/ui_vm_e2e.sh
+
+sftp-workspace-ui-vm-e2e:
+	HOMEKHELPER_RUN_SFTP_WORKSPACE_UI_VM_E2E=1 bash tools/sftp_workspace_ui_vm_e2e.sh
 
 webdav-vm-e2e:
 	tools/webdav_vm_e2e.sh
@@ -87,6 +140,12 @@ sftp-vm-e2e:
 
 backup-smb-vm-e2e:
 	tools/backup_smb_vm_e2e.sh
+
+backup-removable-vm-e2e:
+	HOMEKHELPER_BACKUP_REMOVABLE_VM_E2E=1 tools/backup_removable_vm_e2e.sh
+
+backup-s3-garage-vm-e2e:
+	tools/backup_s3_garage_vm_e2e.sh
 
 keycloak-oidc-vm-e2e:
 	tools/keycloak_oidc_vm_e2e.sh

@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Exercise the configured OpenVSCode API, isolated HTTPS editor, and idle reaper in a VM."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import time
+import urllib.error
+import uuid
+from urllib.parse import urlparse
+
+from ui_browser_vm_e2e import DevTools, evaluate, page_websocket_url
+
+
+IMAGE = (
+    "gitpod/openvscode-server@sha256:"
+    "5e7b8750749f282940a799ed59ccd02fac698ef6744f9113ac01c0ef8e76485e"
+)
+DASHBOARD_ORIGIN = os.environ.get(
+    "HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN",
+    "https://dashboard.homekhelper.test",
+)
+RUNTIME = os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_RUNTIME", "docker")
+USERNAME = os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_USERNAME", "integration-admin")
+PASSWORD = os.environ["HOMEKHELPER_OPENVSCODE_E2E_PASSWORD"]
+CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
+IDLE_SECONDS = 5 * 60
+
+
+def main() -> None:
+    if RUNTIME not in {"docker", "podman"}:
+        raise RuntimeError("runtime must be docker or podman")
+    if not DASHBOARD_ORIGIN.startswith("https://"):
+        raise RuntimeError("dashboard origin must use HTTPS")
+
+    profile = Path(f"/tmp/homekhelper-openvscode-browser-{secrets.token_hex(12)}")
+    profile.mkdir(mode=0o700)
+    debug_port = 0
+    import socket
+
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        debug_port = reservation.getsockname()[1]
+
+    process = subprocess.Popen(
+        [
+            CHROMIUM,
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--ignore-certificate-errors",
+            "--host-resolver-rules=MAP *.editor.homekhelper.test 127.0.0.1, MAP dashboard.homekhelper.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost",
+            f"--user-data-dir={profile}",
+            "--remote-debugging-address=127.0.0.1",
+            f"--remote-debugging-port={debug_port}",
+            DASHBOARD_ORIGIN,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    devtools: DevTools | None = None
+    session_id: str | None = None
+    fixture_path: str | None = None
+    session_expired = False
+    try:
+        for _ in range(100):
+            try:
+                devtools = DevTools(page_websocket_url(debug_port))
+                break
+            except (OSError, urllib.error.URLError):
+                time.sleep(0.1)
+        if devtools is None:
+            raise RuntimeError("Chromium DevTools endpoint did not start")
+        devtools.command("Page.enable")
+        devtools.command("Page.navigate", url=DASHBOARD_ORIGIN)
+        time.sleep(0.5)
+
+        login = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                    const response = await fetch('/api/v1/auth/login', {{
+                      method: 'POST', headers: {{'content-type': 'application/json'}},
+                      body: JSON.stringify({{username: {json.dumps(USERNAME)}, password: {json.dumps(PASSWORD)}}})
+                    }});
+                    const session = await response.json();
+                    if (session.csrf_token) sessionStorage.setItem('homekhelper.csrf', session.csrf_token);
+                    return JSON.stringify({{status: response.status, csrf: Boolean(session.csrf_token)}});
+                }})()""",
+            )
+        )
+        if login != {"status": 200, "csrf": True}:
+            raise RuntimeError(f"dashboard login/CSRF setup failed: {login}")
+
+        state = json.loads(
+            evaluate(
+                devtools,
+                """(async () => {
+                    const response = await fetch('/api/v1/openvscode/status');
+                    return JSON.stringify({status: response.status, ...(await response.json())});
+                })()""",
+            )
+        )
+        if state.get("status") != 200 or state.get("ready") is not True:
+            raise RuntimeError(f"OpenVSCode API is not ready for this account: {state}")
+
+        fixture_path = f"openvscode-e2e-{secrets.token_hex(8)}.txt"
+        write_result = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                    const csrf = sessionStorage.getItem('homekhelper.csrf');
+                    const response = await fetch('/api/v1/plugins/files.core/operations/write_text', {{
+                      method: 'POST', credentials: 'same-origin',
+                      headers: {{'content-type': 'application/json', 'x-csrf-token': csrf}},
+                      body: JSON.stringify({{path: {json.dumps(fixture_path)}, content: 'runtime e2e editor fixture'}})
+                    }});
+                    return JSON.stringify({{status: response.status, body: await response.text()}});
+                }})()""",
+            )
+        )
+        if write_result["status"] != 200:
+            raise RuntimeError(f"could not create ACL-managed editor fixture: {write_result}")
+
+        started = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                    const response = await fetch('/api/v1/openvscode/sessions', {{
+                      method: 'POST', credentials: 'same-origin',
+                      headers: {{'content-type': 'application/json',
+                        'x-csrf-token': sessionStorage.getItem('homekhelper.csrf')}},
+                      body: JSON.stringify({{selected_file: {json.dumps(fixture_path)}}})
+                    }});
+                    return JSON.stringify({{status: response.status, body: await response.json()}});
+                }})()""",
+            )
+        )
+        if started["status"] != 200:
+            raise RuntimeError(f"API failed to start the pinned editor image: {started}")
+        session = started["body"]
+        session_id = session["id"]
+        uuid.UUID(session_id)
+        launch_url = session["launch_url"]
+        expected_host = f"{session_id}.editor.homekhelper.test"
+        parsed_launch = urlparse(launch_url)
+        parsed_origin = urlparse(session["origin"])
+        if (
+            parsed_launch.scheme != "https"
+            or parsed_origin.scheme != "https"
+            or parsed_origin.hostname != expected_host
+            or parsed_origin.port != 8443
+            or parsed_launch.netloc != parsed_origin.netloc
+            or parsed_launch.path != "/"
+            or "__hk_ticket=" not in parsed_launch.query
+        ):
+            raise RuntimeError("API returned a malformed isolated-origin launch URL")
+
+        devtools.command("Network.enable")
+        devtools.command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            source="""(() => {
+              const NativeWebSocket = window.WebSocket;
+              window.__hkOpenWebSockets = 0;
+              window.WebSocket = class extends NativeWebSocket {
+                constructor(...args) {
+                  super(...args);
+                  this.addEventListener('open', () => { window.__hkOpenWebSockets += 1; });
+                  this.addEventListener('close', () => { window.__hkOpenWebSockets -= 1; });
+                }
+              };
+            })();""",
+        )
+        devtools.command("Page.navigate", url=launch_url)
+        editor = None
+        for _ in range(120):
+            try:
+                editor = json.loads(
+                    evaluate(
+                        devtools,
+                        """JSON.stringify({origin: location.origin, title: document.title,
+                          search: location.search,
+                          workbench: Boolean(document.querySelector('.monaco-workbench')),
+                          openWebSockets: window.__hkOpenWebSockets || 0})""",
+                    )
+                )
+                if editor["workbench"] and editor["openWebSockets"] > 0:
+                    break
+            except (json.JSONDecodeError, RuntimeError):
+                pass
+            time.sleep(1)
+        expected_origin = session["origin"]
+        if (
+            not editor
+            or editor["origin"] != expected_origin
+            or editor["search"]
+            or not editor["workbench"]
+            or editor["openWebSockets"] <= 0
+        ):
+            raise RuntimeError(f"isolated editor browser round trip failed: {editor}")
+        cookies = devtools.command("Network.getAllCookies").get("cookies", [])
+        editor_cookie = next(
+            (cookie for cookie in cookies if cookie.get("name") == "__Host-hk_editor_session"),
+            None,
+        )
+        if (
+            not editor_cookie
+            or editor_cookie.get("domain") != expected_host
+            or editor_cookie.get("path") != "/"
+            or editor_cookie.get("secure") is not True
+            or editor_cookie.get("httpOnly") is not True
+            or editor_cookie.get("sameSite") != "Strict"
+        ):
+            raise RuntimeError(f"isolated editor cookie attributes are incorrect: {editor_cookie}")
+
+        container_name = f"hk-openvscode-{session_id}"
+        time.sleep(IDLE_SECONDS + 30)
+        active_websockets = int(evaluate(devtools, "window.__hkOpenWebSockets || 0"))
+        if active_websockets <= 0:
+            raise RuntimeError("editor WebSocket did not remain active through the idle interval")
+        running = subprocess.run(
+            [RUNTIME, "inspect", "--format", "{{.State.Running}}", container_name],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if running != "true":
+            raise RuntimeError("OpenVSCode stopped while its browser WebSocket lease was open")
+
+        process.terminate()
+        process.wait(timeout=10)
+        devtools.close()
+        devtools = None
+        deadline = time.monotonic() + IDLE_SECONDS + 60
+        while time.monotonic() < deadline:
+            result = subprocess.run(
+                [RUNTIME, "inspect", container_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if result.returncode != 0:
+                remaining = subprocess.run(
+                    [RUNTIME, "ps", "--all", "--format", "{{.Names}}"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.splitlines()
+                if container_name not in remaining:
+                    session_expired = True
+                    break
+            time.sleep(10)
+        if not session_expired:
+            raise RuntimeError("inactive editor container survived its idle timeout")
+        workspace = Path("/var/lib/homekhelper/files/openvscode") / session_id
+        if workspace.exists() or workspace.is_symlink():
+            raise RuntimeError("idle reaper removed the container but left staged workspace data")
+        network = subprocess.run(
+            [RUNTIME, "network", "inspect", f"hk-openvscode-net-{session_id}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if network.returncode == 0:
+            raise RuntimeError("idle reaper removed the container but left its isolated network")
+        print(f"OpenVSCode browser, API, idle shutdown, and cleanup passed ({IMAGE}).")
+    finally:
+        if devtools is not None:
+            if session_id is not None and not session_expired:
+                try:
+                    devtools.command("Page.navigate", url=DASHBOARD_ORIGIN)
+                    time.sleep(0.2)
+                    evaluate(
+                        devtools,
+                        f"""(async () => {{
+                            const csrf = sessionStorage.getItem('homekhelper.csrf');
+                            await fetch('/api/v1/openvscode/sessions/{session_id}', {{
+                              method: 'DELETE', credentials: 'same-origin',
+                              headers: {{'x-csrf-token': csrf}}
+                            }});
+                        }})()""",
+                    )
+                except Exception:
+                    pass
+            devtools.close()
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        shutil.rmtree(profile, ignore_errors=True)
+        if fixture_path is not None:
+            files_root = Path("/var/lib/homekhelper/files")
+            if files_root.is_dir():
+                files_root = files_root.resolve(strict=True)
+                source_file = files_root / fixture_path
+                if source_file.parent == files_root and source_file.is_file() and not source_file.is_symlink():
+                    source_file.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

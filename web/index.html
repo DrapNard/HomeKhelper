@@ -19,6 +19,7 @@
           id="sidebar-collapse"
           class="icon-button sidebar-collapse"
           type="button"
+          aria-label="Collapse navigation"
           title="Collapse navigation"
         >
           <span data-icon="panel"></span><span class="sr-only">Collapse navigation</span>
@@ -103,7 +104,7 @@
             <div class="eyebrow">Personalize</div>
             <h2>Customize</h2>
           </div>
-          <button class="icon-button">×</button>
+          <button class="icon-button" type="submit" aria-label="Close Customize">×</button>
         </div>
         <div class="settings-tabs" role="tablist" aria-label="Customize sections">
           <button
@@ -112,6 +113,7 @@
             role="tab"
             aria-controls="customize-layout"
             aria-selected="true"
+            tabindex="0"
             data-customize-tab="layout"
           >
             Layout
@@ -122,6 +124,7 @@
             role="tab"
             aria-controls="customize-theme-panel"
             aria-selected="false"
+            tabindex="-1"
             data-customize-tab="theme"
           >
             Theme
@@ -132,6 +135,7 @@
           class="settings-section settings-section--personal"
           role="tabpanel"
           aria-labelledby="customize-layout-tab"
+          tabindex="0"
           data-customize-section="layout"
         >
           <p>Choose permitted navigation and dashboard content for your workspace.</p>
@@ -142,6 +146,7 @@
           class="settings-section settings-section--personal"
           role="tabpanel"
           aria-labelledby="customize-theme-tab"
+          tabindex="0"
           data-customize-section="theme"
           hidden
         >
@@ -182,6 +187,61 @@
           Sign in with a passkey
         </button>
         <a id="oidc-login" class="oidc-login" hidden>Sign in with single sign-on</a>
+        <button id="browser-recovery-open" class="link-button" type="button">
+          Recover account with a local code
+        </button>
+      </form>
+    </dialog>
+    <dialog id="browser-recovery-dialog">
+      <form id="browser-recovery-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Local recovery</div>
+            <h2>Reset your password</h2>
+          </div>
+        </div>
+        <p>A one-time code must first be issued locally by a server administrator.</p>
+        <p id="browser-recovery-error" class="login-error" hidden></p>
+        <label class="field-label"
+          >Username<input name="username" autocomplete="username" maxlength="64" required />
+        </label>
+        <label class="field-label"
+          >One-time recovery code<input
+            name="recovery_code"
+            autocomplete="one-time-code"
+            inputmode="text"
+            minlength="64"
+            maxlength="64"
+            pattern="[A-Fa-f0-9]{64}"
+            required
+          />
+        </label>
+        <label class="field-label"
+          >New password<input
+            name="new_password"
+            type="password"
+            autocomplete="new-password"
+            minlength="12"
+            maxlength="1024"
+            required
+          />
+        </label>
+        <label class="field-label"
+          >Confirm new password<input
+            name="password_confirmation"
+            type="password"
+            autocomplete="new-password"
+            minlength="12"
+            maxlength="1024"
+            required
+          />
+        </label>
+        <div class="dialog-actions">
+          <button id="browser-recovery-cancel" class="link-button" type="button">
+            Back to sign in
+          </button>
+          <button class="soft-button" type="submit">Reset password</button>
+        </div>
       </form>
     </dialog>
     <dialog id="bootstrap-dialog">
@@ -237,7 +297,14 @@
             <div class="eyebrow">Applications</div>
             <h2>Add application launcher</h2>
           </div>
-          <button class="icon-button" type="button" data-action="close-add-app">×</button>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close Add application launcher"
+            data-action="close-add-app"
+          >
+            ×
+          </button>
         </div>
         <p>
           Create a launcher for an application you already manage. Only secure HTTP or HTTPS URLs
@@ -288,7 +355,14 @@
           <div class="eyebrow">Embedded application</div>
           <h2 id="embed-app-title"></h2>
         </div>
-        <button class="icon-button" type="button" data-action="close-embed-app">×</button>
+        <button
+          class="icon-button"
+          type="button"
+          aria-label="Close embedded application"
+          data-action="close-embed-app"
+        >
+          ×
+        </button>
       </div>
       <iframe
         id="embed-app-frame"
@@ -331,7 +405,14 @@
             <div class="eyebrow">Managed files</div>
             <h2>Rename item</h2>
           </div>
-          <button class="icon-button" type="button" data-action="close-rename-file">×</button>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close Rename item"
+            data-action="close-rename-file"
+          >
+            ×
+          </button>
         </div>
         <p id="rename-file-error" class="login-error" hidden></p>
         <label class="field-label"
@@ -351,13 +432,23 @@
             <div class="eyebrow">Dangerous access</div>
             <h2>Confirm protected system access</h2>
           </div>
-          <button class="icon-button" type="button" data-action="close-host-access">×</button>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close protected system access"
+            data-action="close-host-access"
+          >
+            ×
+          </button>
         </div>
         <p class="login-error">
           You are about to authorize sensitive operations on the server’s filesystem, storage or
           container devices. Changes can stop the server or operating system.
         </p>
-        <p>The unlock is limited to this browser session and expires after five minutes.</p>
+        <p>
+          The unlock is limited to this browser session and expires after five minutes. When
+          passkeys are configured, a passkey is also required after your password.
+        </p>
         <p id="host-access-error" class="login-error" hidden></p>
         <label class="field-label"
           >Confirm your password<input
@@ -384,7 +475,14 @@
             <div class="eyebrow">Accounts</div>
             <h2>Create user</h2>
           </div>
-          <button class="icon-button" type="button" data-action="close-create-user">×</button>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close Create user"
+            data-action="close-create-user"
+          >
+            ×
+          </button>
         </div>
         <p id="create-user-error" class="login-error" hidden></p>
         <label class="field-label"
@@ -418,7 +516,14 @@
             <div class="eyebrow">Accounts</div>
             <h2>Create group</h2>
           </div>
-          <button class="icon-button" type="button" data-action="close-create-group">×</button>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close Create group"
+            data-action="close-create-group"
+          >
+            ×
+          </button>
         </div>
         <p id="create-group-error" class="login-error" hidden></p>
         <label class="field-label"
@@ -440,7 +545,14 @@
             <div class="eyebrow">Accounts</div>
             <h2 id="reset-user-password-title">Reset password</h2>
           </div>
-          <button class="icon-button" type="button" data-action="close-reset-password">×</button>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close Reset password"
+            data-action="close-reset-password"
+          >
+            ×
+          </button>
         </div>
         <p>
           This replaces the local password immediately. Existing browser sessions are revoked by the
@@ -471,7 +583,14 @@
             <div class="eyebrow">Accounts</div>
             <h2 id="group-membership-title">Group membership</h2>
           </div>
-          <button class="icon-button" type="button" data-action="close-membership">×</button>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close Group membership"
+            data-action="close-membership"
+          >
+            ×
+          </button>
         </div>
         <p id="group-membership-error" class="login-error" hidden></p>
         <div id="group-membership-options" class="settings-list"></div>
@@ -488,7 +607,12 @@
             <div class="eyebrow">Groups</div>
             <h2 id="manage-group-members-title">Manage members</h2>
           </div>
-          <button class="icon-button" type="button" data-action="close-manage-group-members">
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close Manage members"
+            data-action="close-manage-group-members"
+          >
             ×
           </button>
         </div>
@@ -511,9 +635,16 @@
         <div class="dialog-head">
           <div>
             <div class="eyebrow">Authorization</div>
-            <h2>Create ACL rule</h2>
+            <h2 id="acl-rule-dialog-title">Create ACL rule</h2>
           </div>
-          <button class="icon-button" type="button" data-action="close-acl-rule">×</button>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close ACL rule editor"
+            data-action="close-acl-rule"
+          >
+            ×
+          </button>
         </div>
         <p>Explicit deny wins over an allow at the same priority. Rules are enforced by the API.</p>
         <p id="create-acl-rule-error" class="login-error" hidden></p>
@@ -529,10 +660,22 @@
             <option value="group">Group</option>
             <option value="role">Role</option>
             <option value="everyone">Everyone</option>
+            <option value="network_login">Verified network login</option>
+            <option value="network_node">Verified network node</option>
+            <option value="network_tag">Verified network tag</option>
+            <option value="context">Trusted context</option>
           </select>
         </label>
+        <p class="hint">
+          Network subjects match identity supplied by an installed provider. Context values are
+          supplied by trusted server components, never by browser request fields.
+        </p>
+        <label class="field-label" id="acl-subject-key-field" hidden
+          >Context key<input name="subject_key" maxlength="256" placeholder="network_login"
+        /></label>
         <label class="field-label"
-          >Subject value<input name="subject_value" maxlength="128" placeholder="family"
+          ><span id="acl-subject-value-label">Subject value</span
+          ><input name="subject_value" maxlength="256" placeholder="family"
         /></label>
         <label class="field-label"
           >Resource<input name="resource" maxlength="256" placeholder="app:jellyfin" required
@@ -559,7 +702,7 @@
             <div class="eyebrow">Server</div>
             <h2>Server settings</h2>
           </div>
-          <button class="icon-button">×</button>
+          <button class="icon-button" type="submit" aria-label="Close Server settings">×</button>
         </div>
         <p>
           These settings describe the running HomeKhelper server. Personal navigation choices remain
@@ -569,18 +712,32 @@
           <button
             type="button"
             role="tab"
+            id="settings-overview-tab"
             aria-controls="settings-overview"
+            aria-selected="true"
+            tabindex="0"
             data-settings-tab="overview"
           >
             Overview
           </button>
-          <button type="button" role="tab" aria-controls="settings-users" data-settings-tab="users">
+          <button
+            type="button"
+            role="tab"
+            id="settings-users-tab"
+            aria-controls="settings-users"
+            aria-selected="false"
+            tabindex="-1"
+            data-settings-tab="users"
+          >
             Users
           </button>
           <button
             type="button"
             role="tab"
+            id="settings-identity-tab"
             aria-controls="settings-identity"
+            aria-selected="false"
+            tabindex="-1"
             data-settings-tab="identity"
           >
             Identity
@@ -588,7 +745,10 @@
           <button
             type="button"
             role="tab"
+            id="settings-groups-tab"
             aria-controls="settings-groups"
+            aria-selected="false"
+            tabindex="-1"
             data-settings-tab="groups"
           >
             Groups
@@ -596,18 +756,32 @@
           <button
             type="button"
             role="tab"
+            id="settings-access-tab"
             aria-controls="settings-access"
+            aria-selected="false"
+            tabindex="-1"
             data-settings-tab="access"
           >
             Access
           </button>
-          <button type="button" role="tab" aria-controls="settings-apps" data-settings-tab="apps">
+          <button
+            type="button"
+            role="tab"
+            id="settings-apps-tab"
+            aria-controls="settings-apps"
+            aria-selected="false"
+            tabindex="-1"
+            data-settings-tab="apps"
+          >
             Apps
           </button>
           <button
             type="button"
             role="tab"
+            id="settings-network-tab"
             aria-controls="settings-network"
+            aria-selected="false"
+            tabindex="-1"
             data-settings-tab="network"
           >
             Network
@@ -615,7 +789,10 @@
           <button
             type="button"
             role="tab"
+            id="settings-extensions-tab"
             aria-controls="settings-extensions"
+            aria-selected="false"
+            tabindex="-1"
             data-settings-tab="extensions"
           >
             Extensions
@@ -623,15 +800,34 @@
           <button
             type="button"
             role="tab"
+            id="settings-deployments-tab"
             aria-controls="settings-deployments"
+            aria-selected="false"
+            tabindex="-1"
             data-settings-tab="deployments"
           >
             Updates
           </button>
-          <button type="button" role="tab" aria-controls="settings-theme" data-settings-tab="theme">
+          <button
+            type="button"
+            role="tab"
+            id="settings-theme-tab"
+            aria-controls="settings-theme"
+            aria-selected="false"
+            tabindex="-1"
+            data-settings-tab="theme"
+          >
             Theme
           </button>
-          <button type="button" role="tab" aria-controls="settings-audit" data-settings-tab="audit">
+          <button
+            type="button"
+            role="tab"
+            id="settings-audit-tab"
+            aria-controls="settings-audit"
+            aria-selected="false"
+            tabindex="-1"
+            data-settings-tab="audit"
+          >
             Audit
           </button>
         </div>
@@ -639,6 +835,8 @@
           id="settings-overview"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-overview-tab"
+          tabindex="0"
           data-settings-section="overview"
         >
           <div id="server-settings" class="settings-list"></div>
@@ -648,6 +846,8 @@
           id="settings-users"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-users-tab"
+          tabindex="0"
           data-settings-section="users"
           hidden
         >
@@ -657,6 +857,8 @@
           id="settings-groups"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-groups-tab"
+          tabindex="0"
           data-settings-section="groups"
           hidden
         >
@@ -666,6 +868,8 @@
           id="settings-identity"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-identity-tab"
+          tabindex="0"
           data-settings-section="identity"
           hidden
         >
@@ -675,6 +879,8 @@
           id="settings-access"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-access-tab"
+          tabindex="0"
           data-settings-section="access"
           hidden
         >
@@ -684,6 +890,8 @@
           id="settings-apps"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-apps-tab"
+          tabindex="0"
           data-settings-section="apps"
           hidden
         >
@@ -693,6 +901,8 @@
           id="settings-network"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-network-tab"
+          tabindex="0"
           data-settings-section="network"
           hidden
         >
@@ -702,6 +912,8 @@
           id="settings-extensions"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-extensions-tab"
+          tabindex="0"
           data-settings-section="extensions"
           hidden
         >
@@ -711,6 +923,8 @@
           id="settings-theme"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-theme-tab"
+          tabindex="0"
           data-settings-section="theme"
           hidden
         >
@@ -720,6 +934,8 @@
           id="settings-deployments"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-deployments-tab"
+          tabindex="0"
           data-settings-section="deployments"
           hidden
         >
@@ -729,6 +945,8 @@
           id="settings-audit"
           class="settings-section"
           role="tabpanel"
+          aria-labelledby="settings-audit-tab"
+          tabindex="0"
           data-settings-section="audit"
           hidden
         >
@@ -744,7 +962,7 @@
             <div class="eyebrow">Managed file</div>
             <h2 id="file-properties-title">Properties</h2>
           </div>
-          <button class="icon-button" type="submit">×</button>
+          <button class="icon-button" type="submit" aria-label="Close file properties">×</button>
         </div>
         <p id="file-properties-path" class="file-properties-path"></p>
         <div id="file-properties-rules" class="settings-list"></div>

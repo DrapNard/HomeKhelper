@@ -4,6 +4,8 @@ use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use serde::Serialize;
+#[cfg(any(target_os = "macos", test))]
+use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct RaidArray {
@@ -16,7 +18,10 @@ pub struct RaidArray {
 
 pub struct RaidPlugin;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", test))]
+const MAX_APPLE_RAID_VOLUMES: usize = 128;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn portable_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -104,16 +109,125 @@ fn inventory() -> Result<Vec<RaidArray>> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_inventory() -> Result<Vec<RaidArray>> {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let disks = homekhelper_module_storage::diskutil_json(&["list", "-plist"])?;
+    let all_disks = disks["AllDisksAndPartitions"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("diskutil inventory is missing its disk list"))?;
+    let mut array_details = BTreeMap::new();
+    let mut volume_count = 0;
+    for disk in all_disks {
+        for entry in
+            std::iter::once(disk).chain(disk["Partitions"].as_array().into_iter().flatten())
+        {
+            if entry["Content"].as_str() != Some("Apple_RAID") {
+                continue;
+            }
+            volume_count += 1;
+            if volume_count > MAX_APPLE_RAID_VOLUMES {
+                bail!("AppleRAID inventory exceeds the volume limit")
+            }
+            if Instant::now() >= deadline {
+                bail!("AppleRAID inventory exceeded thirty seconds")
+            }
+            let device = entry["DeviceIdentifier"]
+                .as_str()
+                .filter(|value| portable_identifier(value))
+                .ok_or_else(|| anyhow::anyhow!("AppleRAID device identifier is invalid"))?;
+            let details = homekhelper_module_storage::diskutil_json(&["info", "-plist", device])?;
+            if Instant::now() >= deadline {
+                bail!("AppleRAID inventory exceeded thirty seconds")
+            }
+            array_details.insert(device.to_owned(), details);
+        }
+    }
+    parse_apple_raid_inventory(&disks, &array_details)
+}
+
+/// Convert diskutil's documented plist inventory and per-device AppleRAID properties into a
+/// read-only view. macOS does not provide the same health counters as Linux mdstat through these
+/// properties, so an absent status remains explicitly unavailable instead of being guessed.
+#[cfg(any(target_os = "macos", test))]
+fn parse_apple_raid_inventory(
+    disks: &Value,
+    details: &std::collections::BTreeMap<String, Value>,
+) -> Result<Vec<RaidArray>> {
+    let all_disks = disks["AllDisksAndPartitions"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("diskutil inventory is missing its disk list"))?;
+    let mut arrays = std::collections::BTreeMap::<String, RaidArray>::new();
+    let mut volume_count = 0;
+    for disk in all_disks {
+        for entry in
+            std::iter::once(disk).chain(disk["Partitions"].as_array().into_iter().flatten())
+        {
+            if entry["Content"].as_str() != Some("Apple_RAID") {
+                continue;
+            }
+            volume_count += 1;
+            if volume_count > MAX_APPLE_RAID_VOLUMES {
+                bail!("AppleRAID inventory exceeds the volume limit")
+            }
+            let device = entry["DeviceIdentifier"]
+                .as_str()
+                .filter(|value| portable_identifier(value))
+                .ok_or_else(|| anyhow::anyhow!("AppleRAID device identifier is invalid"))?;
+            let detail = details
+                .get(device)
+                .ok_or_else(|| anyhow::anyhow!("AppleRAID device details are missing"))?;
+            let id = detail["RAIDSetUUID"]
+                .as_str()
+                .filter(|value| portable_identifier(value))
+                .ok_or_else(|| anyhow::anyhow!("AppleRAID set UUID is missing or invalid"))?;
+            let members = detail["RAIDSetMembers"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("AppleRAID member list is missing"))?
+                .iter()
+                .map(|member| {
+                    member
+                        .as_str()
+                        .filter(|value| portable_identifier(value))
+                        .map(str::to_owned)
+                        .ok_or_else(|| anyhow::anyhow!("AppleRAID member UUID is invalid"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let array = arrays.entry(id.to_owned()).or_insert_with(|| RaidArray {
+                id: id.to_owned(),
+                state: "status_unavailable".into(),
+                members: Vec::new(),
+                expected_members: None,
+                healthy_members: None,
+            });
+            array.members.extend(members);
+        }
+    }
+    let mut result = arrays.into_values().collect::<Vec<_>>();
+    for array in &mut result {
+        array.members.sort();
+        array.members.dedup();
+    }
+    Ok(result)
+}
+
 #[async_trait]
 impl Plugin for RaidPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
             id: "storage.raid".into(),
-            name: "Linux RAID".into(),
+            name: "RAID inventory".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
             tier: PluginTier::CompileTime,
-            platforms: vec!["linux".into()],
+            platforms: vec![
+                "linux".into(),
+                #[cfg(target_os = "macos")]
+                "macos".into(),
+            ],
         }
     }
 
@@ -128,8 +242,8 @@ impl Plugin for RaidPlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         vec![PluginOperation {
             id: "list_arrays".into(),
-            title: "List Linux RAID arrays".into(),
-            description: "Read Linux md RAID health on demand without assembling, changing, or creating arrays."
+            title: "List RAID arrays".into(),
+            description: "Read Linux md or AppleRAID inventory on demand without assembling, changing, or creating arrays."
                 .into(),
             kind: OperationKind::Query,
             capability: "storage.raid.view".into(),
@@ -153,8 +267,121 @@ impl Plugin for RaidPlugin {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            bail!("RAID inventory is not implemented on this platform")
+            #[cfg(target_os = "macos")]
+            {
+                let arrays = tokio::task::spawn_blocking(macos_inventory)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("AppleRAID inventory worker failed"))??;
+                Ok(serde_json::to_value(arrays)?)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                bail!("RAID inventory is not implemented on this platform")
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod apple_raid_tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    #[test]
+    fn parses_read_only_appleraid_inventory_and_marks_missing_health_unknown() {
+        let disks = json!({
+            "AllDisksAndPartitions": [{
+                "DeviceIdentifier": "disk8",
+                "Content": "Apple_RAID"
+            }]
+        });
+        let details = BTreeMap::from([(
+            "disk8".to_owned(),
+            json!({
+                "RAIDSetUUID": "A50AAB2A-D2DE-44DD-BAF0-7577072C5937",
+                "RAIDSetMembers": ["3BF8BC8C-CE09-447C-8A86-ED51E8515C3E", "A117C08C-B375-469C-A654-EAA902E5A317"]
+            }),
+        )]);
+
+        let arrays = super::parse_apple_raid_inventory(&disks, &details).unwrap();
+        assert_eq!(arrays.len(), 1);
+        assert_eq!(arrays[0].state, "status_unavailable");
+        assert_eq!(arrays[0].expected_members, None);
+        assert_eq!(arrays[0].healthy_members, None);
+        assert_eq!(arrays[0].members.len(), 2);
+    }
+
+    #[test]
+    fn rejects_an_appleraid_volume_without_member_identity() {
+        let disks = json!({
+            "AllDisksAndPartitions": [{
+                "DeviceIdentifier": "disk8",
+                "Content": "Apple_RAID"
+            }]
+        });
+        let details = BTreeMap::from([(
+            "disk8".to_owned(),
+            json!({ "RAIDSetUUID": "A50AAB2A-D2DE-44DD-BAF0-7577072C5937" }),
+        )]);
+
+        assert!(super::parse_apple_raid_inventory(&disks, &details).is_err());
+    }
+
+    #[test]
+    fn combines_multiple_diskutil_entries_for_the_same_set() {
+        let disks = json!({
+            "AllDisksAndPartitions": [
+                {"DeviceIdentifier": "disk8", "Content": "Apple_RAID"},
+                {"DeviceIdentifier": "disk9", "Content": "Apple_RAID"}
+            ]
+        });
+        let details = BTreeMap::from([
+            (
+                "disk8".to_owned(),
+                json!({
+                    "RAIDSetUUID": "A50AAB2A-D2DE-44DD-BAF0-7577072C5937",
+                    "RAIDSetMembers": ["3BF8BC8C-CE09-447C-8A86-ED51E8515C3E"]
+                }),
+            ),
+            (
+                "disk9".to_owned(),
+                json!({
+                    "RAIDSetUUID": "A50AAB2A-D2DE-44DD-BAF0-7577072C5937",
+                    "RAIDSetMembers": ["A117C08C-B375-469C-A654-EAA902E5A317"]
+                }),
+            ),
+        ]);
+
+        let arrays = super::parse_apple_raid_inventory(&disks, &details).unwrap();
+        assert_eq!(arrays.len(), 1);
+        assert_eq!(arrays[0].members.len(), 2);
+        assert_eq!(arrays[0].state, "status_unavailable");
+    }
+
+    #[test]
+    fn rejects_unbounded_appleraid_inventory() {
+        let disks = json!({
+            "AllDisksAndPartitions": (0..=super::MAX_APPLE_RAID_VOLUMES)
+                .map(|index| json!({
+                    "DeviceIdentifier": format!("disk{index}"),
+                    "Content": "Apple_RAID"
+                }))
+                .collect::<Vec<_>>()
+        });
+        let details = (0..=super::MAX_APPLE_RAID_VOLUMES)
+            .map(|index| {
+                (
+                    format!("disk{index}"),
+                    json!({
+                        "RAIDSetUUID": format!("set-{index}"),
+                        "RAIDSetMembers": [format!("member-{index}")]
+                    }),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        assert!(super::parse_apple_raid_inventory(&disks, &details).is_err());
     }
 }
 

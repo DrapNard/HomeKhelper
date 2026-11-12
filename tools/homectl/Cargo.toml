@@ -15,4 +15,5 @@ url.workspace = true
 homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
 homekhelper-auth = { path = "../../crates/homekhelper-auth" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
+homekhelper-webauthn = { path = "../../crates/homekhelper-webauthn" }
 homekhelper-module-apps = { path = "../../modules/apps" }

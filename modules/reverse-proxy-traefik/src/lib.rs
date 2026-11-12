@@ -137,25 +137,36 @@ impl Plugin for TraefikPlugin {
         }]
     }
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![PluginOperation {
-            id: "apply".into(),
-            title: "Apply Traefik publications".into(),
-            description:
-                "Validate and atomically apply proxy publications through the privileged helper."
-                    .into(),
-            kind: OperationKind::Command,
-            capability: "proxy.apply".into(),
-            input_example: serde_json::json!({}),
-        }]
+        vec![
+            PluginOperation {
+                id: "preflight_apply".into(),
+                title: "Check Traefik apply access".into(),
+                description: "Authorize applying publications without reloading Traefik.".into(),
+                kind: OperationKind::Query,
+                capability: "proxy.apply".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "apply".into(),
+                title: "Apply Traefik publications".into(),
+                description: "Validate and atomically apply proxy publications through the privileged helper.".into(),
+                kind: OperationKind::Command,
+                capability: "proxy.apply".into(),
+                input_example: serde_json::json!({}),
+            },
+        ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
-        if operation == "apply" && input == &serde_json::json!({}) {
+        if matches!(operation, "apply" | "preflight_apply") && input == &serde_json::json!({}) {
             Ok("plugin:vpn.reverse-proxy.traefik".into())
         } else {
             bail!("unknown Traefik operation")
         }
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        if operation == "preflight_apply" && input == serde_json::json!({}) {
+            return Ok(serde_json::json!({"authorized":true}));
+        }
         if operation != "apply" || input != serde_json::json!({}) {
             bail!("unknown Traefik operation")
         };

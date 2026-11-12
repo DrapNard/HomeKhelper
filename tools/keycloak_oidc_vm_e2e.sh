@@ -94,7 +94,10 @@ docker run -d --name "$container_name" --restart=no -p "127.0.0.1:${issuer_port}
   --https-certificate-file=/opt/keycloak/conf/tls.crt \
   --https-certificate-key-file=/opt/keycloak/conf/tls.key \
   --hostname="https://localhost:${issuer_port}" >/dev/null
-for _ in $(seq 1 45); do
+# A fresh Keycloak 26 container may spend more than 45 seconds augmenting Quarkus and starting
+# HTTPS on a cold Debian guest. Keep polling the health endpoint rather than turning ordinary
+# first-start latency into a flaky TLS error; the failure trap below still emits provider logs.
+for _ in $(seq 1 120); do
   curl --fail --silent --cacert "$test_root/ca.crt" \
     "https://localhost:${issuer_port}/realms/master/.well-known/openid-configuration" >/dev/null && break
   sleep 1

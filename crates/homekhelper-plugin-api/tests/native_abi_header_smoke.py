@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Compile the stable public C ABI helpers in C11 and C++17 without linking or building Rust."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+
+
+ROOT = Path(__file__).resolve().parents[3]
+INCLUDE = ROOT / "crates/homekhelper-plugin-api/include"
+TESTS = ROOT / "crates/homekhelper-plugin-api/tests"
+EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo.c"
+
+
+def compiler(variable: str, fallback: str) -> list[str]:
+    configured = os.environ.get(variable)
+    if configured:
+        return shlex.split(configured)
+    path = shutil.which(fallback)
+    if path is None:
+        raise RuntimeError(f"{fallback} is required for the native ABI header smoke test")
+    return [path]
+
+
+def check(command: list[str], label: str) -> None:
+    subprocess.run(command, check=True)
+    print(f"{label}: passed")
+
+
+def main() -> None:
+    common = ["-Wall", "-Wextra", "-Werror", "-pedantic", "-fsyntax-only", "-I", str(INCLUDE)]
+    check(
+        compiler("CC", "cc")
+        + ["-std=c11", *common, str(TESTS / "native_abi_header_smoke.c"), str(EXAMPLE)],
+        "C11 ABI header and echo example",
+    )
+    check(
+        compiler("CXX", "c++")
+        + ["-std=c++17", *common, str(TESTS / "native_abi_header_smoke.cpp")],
+        "C++17 ABI header helpers",
+    )
+
+
+if __name__ == "__main__":
+    main()

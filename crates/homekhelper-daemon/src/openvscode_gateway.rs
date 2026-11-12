@@ -1,0 +1,860 @@
+//! Isolated-origin, session-scoped OpenVSCode reverse proxy.
+//!
+//! TLS termination and hostname routing are provided by the configured Caddy boundary. This
+//! router is mounted on the daemon listener, but only accepts the separately configured editor
+//! hostname and exact HTTPS Origin. The editor is never routed through the dashboard origin.
+
+use async_trait::async_trait;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::{
+        FromRequestParts, Path, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header},
+    response::IntoResponse,
+    routing::any,
+};
+use futures_util::{SinkExt, StreamExt};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Semaphore;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use uuid::Uuid;
+
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACTIVE_SOCKETS: usize = 32;
+const TICKET_QUERY: &str = "__hk_ticket";
+const EXCHANGE_COOKIE: &str = "__Host-hk_editor_session";
+
+/// Lifecycle authority. Implementations must check that `id` is live, unexpired, and belongs to
+/// the token/cookie being presented; returned targets must be the managed session's private
+/// container address on its fixed editor port.
+#[async_trait]
+pub trait OpenVsCodeGatewaySessions: Send + Sync {
+    async fn exchange_proxy_ticket(
+        &self,
+        id: Uuid,
+        host: &str,
+        origin: &str,
+        ticket: &str,
+    ) -> Option<(String, SocketAddr)>;
+
+    async fn authorize_proxy(
+        &self,
+        id: Uuid,
+        host: &str,
+        origin: &str,
+        cookie: &str,
+    ) -> Option<SocketAddr>;
+
+    /// Keep an authenticated editor WebSocket alive as an activity lease. The returned guard is
+    /// held through the bridge and releases the lease when either side closes.
+    async fn lease_proxy_websocket(&self, _id: Uuid) -> Option<ProxySocketLease> {
+        Some(ProxySocketLease::new(|| {}))
+    }
+}
+
+pub struct ProxySocketLease(Option<Box<dyn FnOnce() + Send + 'static>>);
+
+impl ProxySocketLease {
+    pub fn new(release: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(release)))
+    }
+}
+
+impl Drop for ProxySocketLease {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct OpenVsCodeGateway {
+    suffix: Arc<str>,
+    public_port: u16,
+    sessions: Arc<dyn OpenVsCodeGatewaySessions>,
+    http: reqwest::Client,
+    sockets: Arc<Semaphore>,
+}
+
+impl OpenVsCodeGateway {
+    pub fn new(
+        suffix: impl Into<String>,
+        public_port: u16,
+        sessions: Arc<dyn OpenVsCodeGatewaySessions>,
+    ) -> anyhow::Result<Self> {
+        let suffix = suffix.into();
+        validate_suffix(&suffix)?;
+        anyhow::ensure!(public_port != 0, "editor HTTPS port must be nonzero");
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            // Never route this proxy through process-wide HTTP_PROXY settings. Session upstreams
+            // are verified private container addresses and requests must connect directly.
+            .no_proxy()
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        Ok(Self {
+            suffix: suffix.into(),
+            public_port,
+            sessions,
+            http,
+            sockets: Arc::new(Semaphore::new(MAX_ACTIVE_SOCKETS)),
+        })
+    }
+
+    pub fn router(self) -> Router {
+        Router::new()
+            .route("/", any(root_handler))
+            .route("/{*path}", any(path_handler))
+            .with_state(Arc::new(self))
+    }
+
+    async fn handle(
+        &self,
+        request: Request<Body>,
+        path: String,
+        ws: Option<WebSocketUpgrade>,
+    ) -> Response<Body> {
+        let host = match request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(host) => host,
+            None => return denied(),
+        };
+        let Some(id) = self.session_id_for_host(host) else {
+            return denied();
+        };
+        let origin = match request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(origin) => origin.to_owned(),
+            None if request.method() == Method::GET
+                && path == "/"
+                && query_value(request.uri().query(), TICKET_QUERY).is_some() =>
+            {
+                format!("https://{host}")
+            }
+            None => return denied(),
+        };
+        let expected_origin = format!("https://{host}");
+        if origin != expected_origin
+            || request.headers().len() > 64
+            || request
+                .headers()
+                .iter()
+                .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
+                .sum::<usize>()
+                > 32 * 1024
+        {
+            return denied();
+        }
+
+        // A ticket is accepted only on the initial document navigation. Strip it before proxying
+        // and redirect to a clean URL after setting the isolated-origin cookie.
+        let uri = request.uri().clone();
+        if request.method() == Method::GET
+            && path == "/"
+            && let Some(ticket) = query_value(uri.query(), TICKET_QUERY)
+        {
+            let Some((cookie, upstream)) = self
+                .sessions
+                .exchange_proxy_ticket(id, host, &origin, &ticket)
+                .await
+            else {
+                return denied();
+            };
+            if !is_private_container_endpoint(upstream) {
+                return denied();
+            }
+            if cookie.len() < 32
+                || cookie.len() > 256
+                || !cookie
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            {
+                return denied();
+            }
+            let mut response = Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, "/")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(
+                    header::SET_COOKIE,
+                    format!(
+                        "{EXCHANGE_COOKIE}={cookie}; Path=/; Secure; HttpOnly; SameSite=Strict"
+                    ),
+                )
+                .body(Body::empty())
+                .expect("valid response");
+            response.headers_mut().insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            return response;
+        }
+        let cookie = cookie_value(request.headers());
+        let Some(cookie) = cookie else {
+            return denied();
+        };
+        let Some(upstream) = self
+            .sessions
+            .authorize_proxy(id, host, &origin, cookie)
+            .await
+        else {
+            return denied();
+        };
+        if !is_private_container_endpoint(upstream) {
+            return denied();
+        }
+        let permit = match self.sockets.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return unavailable(),
+        };
+
+        if request
+            .headers()
+            .get(header::UPGRADE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        {
+            return match ws {
+                Some(ws) => {
+                    let Some(lease) = self.sessions.lease_proxy_websocket(id).await else {
+                        return denied();
+                    };
+                    self.proxy_websocket(request, upstream, path, ws, permit, lease)
+                        .await
+                }
+                None => denied(),
+            };
+        }
+        self.proxy_http(request, upstream, path, permit).await
+    }
+
+    fn session_id_for_host(&self, host: &str) -> Option<Uuid> {
+        let expected_suffix = host_suffix(&self.suffix, self.public_port);
+        let subdomain = host.strip_suffix(&expected_suffix)?;
+        if subdomain.contains('.') {
+            return None;
+        }
+        Uuid::parse_str(subdomain).ok()
+    }
+
+    async fn proxy_http(
+        &self,
+        request: Request<Body>,
+        upstream: SocketAddr,
+        path: String,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Response<Body> {
+        let (parts, body) = request.into_parts();
+        let bytes = match to_bytes(body, MAX_REQUEST_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(_) => return payload_too_large(),
+        };
+        let uri = upstream_uri(upstream, &path, parts.uri.query());
+        let mut outbound = self.http.request(parts.method, uri);
+        for (name, value) in filtered_request_headers(&parts.headers) {
+            outbound = outbound.header(name, value);
+        }
+        let result = match outbound.body(bytes).send().await {
+            Ok(response) => response,
+            Err(_) => return bad_gateway(),
+        };
+        let status = result.status();
+        let headers = result.headers().clone();
+        let mut response_stream = result.bytes_stream();
+        let mut response_bytes = Vec::new();
+        while let Some(chunk) = response_stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => return bad_gateway(),
+            };
+            if response_bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return payload_too_large();
+            }
+            response_bytes.extend_from_slice(&chunk);
+        }
+        let mut response = Response::builder().status(status);
+        if let Some(target) = response.headers_mut() {
+            for (name, value) in filtered_response_headers(&headers) {
+                target.append(name, value);
+            }
+        }
+        response
+            .body(Body::from(response_bytes))
+            .unwrap_or_else(|_| bad_gateway())
+    }
+
+    async fn proxy_websocket(
+        &self,
+        request: Request<Body>,
+        upstream: SocketAddr,
+        path: String,
+        ws: WebSocketUpgrade,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        lease: ProxySocketLease,
+    ) -> Response<Body> {
+        let (parts, _body) = request.into_parts();
+        let ws_uri = format!(
+            "ws://{}{}{}",
+            upstream,
+            path,
+            parts
+                .uri
+                .query()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default()
+        );
+        let mut ws_request = match ws_uri.into_client_request() {
+            Ok(request) => request,
+            Err(_) => return bad_gateway(),
+        };
+        for (name, value) in filtered_request_headers(&parts.headers) {
+            if name != header::HOST
+                && name != header::CONNECTION
+                && name != header::UPGRADE
+                && name != header::SEC_WEBSOCKET_KEY
+                && name != header::SEC_WEBSOCKET_VERSION
+            {
+                ws_request.headers_mut().insert(name, value);
+            }
+        }
+        let upstream_socket = match tokio_tungstenite::connect_async(ws_request).await {
+            Ok((socket, _)) => socket,
+            Err(_) => return bad_gateway(),
+        };
+        ws.max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+            .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+            .on_upgrade(move |browser| async move {
+                bridge_websockets(browser, upstream_socket).await;
+                drop(permit);
+                drop(lease);
+            })
+    }
+}
+
+fn host_suffix(suffix: &str, port: u16) -> String {
+    if port == 443 {
+        format!(".{suffix}")
+    } else {
+        format!(".{suffix}:{port}")
+    }
+}
+
+async fn root_handler(
+    State(gateway): State<Arc<OpenVsCodeGateway>>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let (mut parts, body) = request.into_parts();
+    let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
+        .await
+        .ok();
+    let request = Request::from_parts(parts, body);
+    gateway.handle(request, "/".to_owned(), ws).await
+}
+
+async fn path_handler(
+    State(gateway): State<Arc<OpenVsCodeGateway>>,
+    Path(path): Path<String>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let (mut parts, body) = request.into_parts();
+    let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
+        .await
+        .ok();
+    let request = Request::from_parts(parts, body);
+    gateway.handle(request, format!("/{path}"), ws).await
+}
+
+async fn bridge_websockets(
+    browser: WebSocket,
+    upstream: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) {
+    use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
+    let (mut browser_tx, mut browser_rx) = browser.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+    loop {
+        tokio::select! {
+            incoming = browser_rx.next() => match incoming {
+                Some(Ok(Message::Text(text))) if text.len() <= MAX_WEBSOCKET_MESSAGE_BYTES => if upstream_tx.send(UpstreamMessage::Text(text.to_string().into())).await.is_err() { break },
+                Some(Ok(Message::Binary(bytes))) if bytes.len() <= MAX_WEBSOCKET_MESSAGE_BYTES => if upstream_tx.send(UpstreamMessage::Binary(bytes)).await.is_err() { break },
+                Some(Ok(Message::Ping(bytes))) => if upstream_tx.send(UpstreamMessage::Ping(bytes)).await.is_err() { break },
+                Some(Ok(Message::Pong(bytes))) => if upstream_tx.send(UpstreamMessage::Pong(bytes)).await.is_err() { break },
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => break,
+            },
+            incoming = upstream_rx.next() => match incoming {
+                Some(Ok(UpstreamMessage::Text(text))) if text.len() <= MAX_WEBSOCKET_MESSAGE_BYTES => if browser_tx.send(Message::Text(text.to_string().into())).await.is_err() { break },
+                Some(Ok(UpstreamMessage::Binary(bytes))) if bytes.len() <= MAX_WEBSOCKET_MESSAGE_BYTES => if browser_tx.send(Message::Binary(bytes)).await.is_err() { break },
+                Some(Ok(UpstreamMessage::Ping(bytes))) => if browser_tx.send(Message::Ping(bytes)).await.is_err() { break },
+                Some(Ok(UpstreamMessage::Pong(bytes))) => if browser_tx.send(Message::Pong(bytes)).await.is_err() { break },
+                Some(Ok(UpstreamMessage::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => break,
+            }
+        }
+    }
+}
+
+fn validate_suffix(suffix: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        suffix.len() >= 16 && suffix.len() <= 200,
+        "editor hostname suffix is invalid"
+    );
+    anyhow::ensure!(
+        !suffix.starts_with('.') && !suffix.ends_with('.') && !suffix.contains(".."),
+        "editor hostname suffix is invalid"
+    );
+    anyhow::ensure!(
+        suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')),
+        "editor hostname suffix is invalid"
+    );
+    anyhow::ensure!(
+        !suffix.ends_with("localhost"),
+        "editor hostname suffix must be separately configured"
+    );
+    Ok(())
+}
+
+fn upstream_uri(upstream: SocketAddr, path: &str, query: Option<&str>) -> String {
+    format!(
+        "http://{upstream}{path}{}",
+        query.map(|q| format!("?{q}")).unwrap_or_default()
+    )
+}
+
+fn is_private_container_endpoint(address: SocketAddr) -> bool {
+    #[cfg(test)]
+    if address.ip().is_loopback() && address.port() != 0 {
+        return true;
+    }
+    let IpAddr::V4(ip) = address.ip() else {
+        return false;
+    };
+    let octets = ip.octets();
+    (octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168))
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && address.port() == 3000
+}
+
+fn query_value(query: Option<&str>, key: &str) -> Option<String> {
+    query?.split('&').find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        (name == key && !value.is_empty() && value.len() <= 512).then(|| value.to_owned())
+    })
+}
+
+fn cookie_value(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == EXCHANGE_COOKIE && !value.is_empty() && value.len() <= 512).then_some(value)
+        })
+}
+
+fn filtered_request_headers(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let text = name.as_str();
+            let connection_nominated = headers
+                .get(header::CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(',').any(|n| n.trim().eq_ignore_ascii_case(text)));
+            let forbidden = matches!(
+                text,
+                "host"
+                    | "origin"
+                    | "cookie"
+                    | "authorization"
+                    | "proxy-authorization"
+                    | "connection"
+                    | "upgrade"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "x-forwarded-for"
+                    | "x-forwarded-host"
+                    | "x-forwarded-proto"
+            ) || text.starts_with("x-homekhelper-")
+                || connection_nominated;
+            (!forbidden).then(|| (name.clone(), value.clone()))
+        })
+        .collect()
+}
+
+fn filtered_response_headers(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let text = name.as_str();
+            let forbidden = matches!(
+                text,
+                "connection"
+                    | "transfer-encoding"
+                    | "content-length"
+                    | "set-cookie"
+                    | "location"
+                    | "strict-transport-security"
+            );
+            (!forbidden).then(|| (name.clone(), value.clone()))
+        })
+        .collect()
+}
+
+fn denied() -> Response<Body> {
+    (StatusCode::FORBIDDEN, "editor session authorization denied")
+        .into_response()
+        .map(Body::new)
+}
+fn unavailable() -> Response<Body> {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "editor gateway is at capacity",
+    )
+        .into_response()
+        .map(Body::new)
+}
+fn bad_gateway() -> Response<Body> {
+    (StatusCode::BAD_GATEWAY, "editor upstream unavailable")
+        .into_response()
+        .map(Body::new)
+}
+fn payload_too_large() -> Response<Body> {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "editor request exceeds the gateway limit",
+    )
+        .into_response()
+        .map(Body::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use std::sync::Mutex;
+
+    struct MockSessions {
+        ticket: Mutex<Option<String>>,
+        cookie: String,
+        target: SocketAddr,
+    }
+    #[async_trait]
+    impl OpenVsCodeGatewaySessions for MockSessions {
+        async fn exchange_proxy_ticket(
+            &self,
+            _id: Uuid,
+            host: &str,
+            origin: &str,
+            ticket: &str,
+        ) -> Option<(String, SocketAddr)> {
+            assert_eq!(origin, format!("https://{host}"));
+            let mut value = self.ticket.lock().unwrap();
+            if value.as_deref() != Some(ticket) {
+                return None;
+            }
+            *value = None;
+            Some((self.cookie.clone(), self.target))
+        }
+        async fn authorize_proxy(
+            &self,
+            _id: Uuid,
+            host: &str,
+            origin: &str,
+            cookie: &str,
+        ) -> Option<SocketAddr> {
+            assert_eq!(origin, format!("https://{host}"));
+            (cookie == self.cookie).then_some(self.target)
+        }
+    }
+
+    #[test]
+    fn requires_a_separate_valid_editor_hostname_and_private_container_target() {
+        assert!(validate_suffix("editor.example.test").is_ok());
+        assert!(validate_suffix("localhost").is_err());
+        assert!(validate_suffix("editor.example.test/path").is_err());
+        assert!(is_private_container_endpoint(
+            "127.0.0.1:3000".parse().unwrap()
+        ));
+        assert!(!is_private_container_endpoint(
+            "169.254.169.254:3000".parse().unwrap()
+        ));
+        assert!(!is_private_container_endpoint(
+            "8.8.8.8:3000".parse().unwrap()
+        ));
+        assert!(!is_private_container_endpoint(
+            "172.22.0.2:80".parse().unwrap()
+        ));
+        assert_eq!(
+            host_suffix("editor.example.test", 443),
+            ".editor.example.test"
+        );
+        assert_eq!(
+            host_suffix("editor.example.test", 8443),
+            ".editor.example.test:8443"
+        );
+        let gateway = OpenVsCodeGateway::new(
+            "editor.example.test",
+            443,
+            Arc::new(MockSessions {
+                ticket: Mutex::new(None),
+                cookie: "a".repeat(64),
+                target: "127.0.0.1:1".parse().unwrap(),
+            }),
+        )
+        .unwrap();
+        let id = Uuid::new_v4();
+        assert_eq!(
+            gateway.session_id_for_host(&format!("{id}.editor.example.test")),
+            Some(id)
+        );
+        assert_eq!(
+            gateway.session_id_for_host(&format!("{id}.editor.example.test:443")),
+            None
+        );
+        let gateway_8443 = OpenVsCodeGateway::new(
+            "editor.example.test",
+            8443,
+            Arc::new(MockSessions {
+                ticket: Mutex::new(None),
+                cookie: "a".repeat(64),
+                target: "127.0.0.1:1".parse().unwrap(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            gateway_8443.session_id_for_host(&format!("{id}.editor.example.test:8443")),
+            Some(id)
+        );
+        assert_eq!(
+            gateway_8443.session_id_for_host(&format!("{id}.editor.example.test")),
+            None
+        );
+    }
+
+    #[test]
+    fn strips_dashboard_identity_and_sensitive_response_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "editor.test:443".parse().unwrap());
+        headers.insert(header::COOKIE, "dashboard=session".parse().unwrap());
+        headers.insert(header::AUTHORIZATION, "Bearer dashboard".parse().unwrap());
+        headers.insert("x-homekhelper-user", "admin".parse().unwrap());
+        let filtered = filtered_request_headers(&headers);
+        assert!(filtered.is_empty());
+        assert_eq!(
+            query_value(Some("a=1&__hk_ticket=secret"), TICKET_QUERY).as_deref(),
+            Some("secret")
+        );
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(
+            header::COOKIE,
+            format!("other=x; {EXCHANGE_COOKIE}=cookie")
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(cookie_value(&cookie_headers), Some("cookie"));
+    }
+
+    #[tokio::test]
+    async fn exchanges_one_time_ticket_and_proxies_only_with_session_cookie() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let upstream_app = Router::new().route(
+            "/check",
+            get(|headers: HeaderMap| async move {
+                let leaked = headers.contains_key(header::AUTHORIZATION)
+                    || headers.contains_key(header::COOKIE)
+                    || headers.contains_key("x-homekhelper-user");
+                if leaked {
+                    (StatusCode::BAD_REQUEST, "credential forwarded")
+                } else {
+                    (StatusCode::OK, "isolated")
+                }
+            }),
+        );
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(upstream, upstream_app).await.unwrap();
+        });
+        let id = Uuid::new_v4();
+        let host = format!("{id}.editor.example.test");
+        let origin = format!("https://{host}");
+        let sessions = Arc::new(MockSessions {
+            ticket: Mutex::new(Some("one-use-token".into())),
+            cookie: "c".repeat(64),
+            target: upstream_address,
+        });
+        let gateway = OpenVsCodeGateway::new("editor.example.test", 443, sessions.clone()).unwrap();
+        let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway_listener.local_addr().unwrap();
+        let gateway_task = tokio::spawn(async move {
+            axum::serve(gateway_listener, gateway.router())
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let exchange = client
+            .get(format!(
+                "http://{gateway_address}/?{TICKET_QUERY}=one-use-token"
+            ))
+            .header(header::HOST, &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exchange.status(), StatusCode::SEE_OTHER);
+        let cookie = exchange
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cookie.starts_with("__Host-hk_editor_session="));
+        assert!(!cookie.to_ascii_lowercase().contains("; domain="));
+        assert!(cookie.contains("Secure; HttpOnly; SameSite=Strict"));
+        assert!(cookie.contains("Path=/"));
+        assert_eq!(exchange.headers().get(header::LOCATION).unwrap(), "/");
+        assert!(
+            sessions.ticket.lock().unwrap().is_none(),
+            "the one-time ticket should have been consumed"
+        );
+
+        let rejected_reuse = client
+            .get(format!(
+                "http://{gateway_address}/?{TICKET_QUERY}=one-use-token"
+            ))
+            .header(header::HOST, &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected_reuse.status(), StatusCode::FORBIDDEN);
+
+        let proxied = client
+            .get(format!("http://{gateway_address}/check"))
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, &origin)
+            .header(
+                header::COOKIE,
+                format!(
+                    "homekhelper_session=dashboard; {EXCHANGE_COOKIE}={}",
+                    "c".repeat(64)
+                ),
+            )
+            .header(header::AUTHORIZATION, "Bearer dashboard")
+            .header("x-homekhelper-user", "admin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proxied.status(), StatusCode::OK);
+        assert_eq!(proxied.text().await.unwrap(), "isolated");
+
+        let wrong_origin = client
+            .get(format!("http://{gateway_address}/check"))
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, "https://dashboard.example.test")
+            .header(
+                header::COOKIE,
+                format!("{EXCHANGE_COOKIE}={}", "c".repeat(64)),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
+
+        gateway_task.abort();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_frames_bridge_to_the_bound_test_target() {
+        async fn echo_socket(ws: WebSocketUpgrade) -> impl IntoResponse {
+            ws.on_upgrade(|mut socket| async move {
+                while let Some(Ok(message)) = socket.recv().await {
+                    if socket.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        }
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(upstream, Router::new().route("/socket", get(echo_socket)))
+                .await
+                .unwrap();
+        });
+        let id = Uuid::new_v4();
+        let host = format!("{id}.editor.example.test");
+        let origin = format!("https://{host}");
+        let sessions = Arc::new(MockSessions {
+            ticket: Mutex::new(None),
+            cookie: "d".repeat(64),
+            target: upstream_address,
+        });
+        let gateway = OpenVsCodeGateway::new("editor.example.test", 443, sessions).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway_task = tokio::spawn(async move {
+            axum::serve(listener, gateway.router()).await.unwrap();
+        });
+
+        let mut request = format!("ws://{address}/socket")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(header::HOST, host.parse().unwrap());
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        request.headers_mut().insert(
+            header::COOKIE,
+            format!("{EXCHANGE_COOKIE}={}", "d".repeat(64))
+                .parse()
+                .unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                "hello".into(),
+            ))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.into_text().unwrap(), "hello");
+
+        gateway_task.abort();
+        upstream_task.abort();
+    }
+}

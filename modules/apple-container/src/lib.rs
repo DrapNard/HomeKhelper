@@ -5,8 +5,10 @@ use homekhelper_plugin_api::{
     UiContribution,
 };
 use homekhelper_privileged::{
-    ApfsVolumeCommand, ManagedApfsVolume, PrivilegedRequest, PrivilegedResponse,
+    ApfsVolumeCommand, ContainerEnvironment, ManagedApfsVolume, PrivilegedRequest,
+    PrivilegedResponse,
 };
+use homekhelper_secrets::SecretStore;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -51,6 +53,7 @@ pub struct AppleContainerPlugin {
     executable: PathBuf,
     network_supported: bool,
     apfs: Option<Arc<dyn AppleApfsProvider>>,
+    secrets: Option<Arc<dyn SecretStore>>,
 }
 
 #[async_trait]
@@ -101,6 +104,7 @@ impl Default for AppleContainerPlugin {
             executable: PathBuf::from(APPLE_CONTAINER),
             network_supported: apple_networking_is_available(),
             apfs: None,
+            secrets: None,
         }
     }
 }
@@ -157,6 +161,70 @@ enum ApplePortProtocol {
     Udp,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppleSecretEnvironmentReference {
+    environment: String,
+    secret_ref: String,
+}
+
+fn parse_secret_environment(
+    input: &serde_json::Value,
+) -> Result<Vec<AppleSecretEnvironmentReference>> {
+    let references = input
+        .get("secret_environment")
+        .cloned()
+        .map(serde_json::from_value::<Vec<AppleSecretEnvironmentReference>>)
+        .transpose()
+        .map_err(|_| anyhow!("container secret references are invalid"))?
+        .unwrap_or_default();
+    let mut names = BTreeSet::new();
+    if references.len() > homekhelper_privileged::MAX_CONTAINER_ENVIRONMENT_VARIABLES
+        || references.iter().any(|reference| {
+            let mut bytes = reference.environment.bytes();
+            !matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+                || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                || reference.environment.len() > 128
+                || reference.secret_ref.is_empty()
+                || reference.secret_ref.len() > 128
+                || !reference
+                    .secret_ref
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+                || !names.insert(reference.environment.as_str())
+        })
+    {
+        bail!("container secret references are invalid")
+    }
+    Ok(references)
+}
+
+fn validate_container_environment(environment: &[ContainerEnvironment]) -> Result<()> {
+    if environment.len() > homekhelper_privileged::MAX_CONTAINER_ENVIRONMENT_VARIABLES {
+        bail!("too many container environment variables")
+    }
+    let mut names = BTreeSet::new();
+    let mut total = 0usize;
+    for variable in environment {
+        let mut bytes = variable.name.bytes();
+        if variable.name.len() > 128
+            || !matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !names.insert(variable.name.as_str())
+            || variable.value.contains('\0')
+        {
+            bail!("container environment variable is invalid")
+        }
+        total = total
+            .saturating_add(variable.name.len())
+            .saturating_add(variable.value.len());
+        if total > homekhelper_privileged::MAX_CONTAINER_ENVIRONMENT_BYTES {
+            bail!("container environment values exceed their size limit")
+        }
+    }
+    Ok(())
+}
+
 fn container_id(input: &serde_json::Value) -> Result<&str> {
     input
         .get("id")
@@ -172,6 +240,15 @@ fn container_id(input: &serde_json::Value) -> Result<&str> {
 }
 
 async fn run(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<serde_json::Value> {
+    run_with_environment(executable, home, arguments, &[]).await
+}
+
+async fn run_with_environment(
+    executable: &Path,
+    home: &OsString,
+    arguments: &[&str],
+    environment: &[ContainerEnvironment],
+) -> Result<serde_json::Value> {
     let (status, stdout) = tokio::time::timeout(COMMAND_TIMEOUT, async {
         let mut command = Command::new(executable);
         command
@@ -190,6 +267,9 @@ async fn run(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<s
             // status already identify the failed runtime action. Keeping stderr closed also
             // prevents an untrusted image/runtime from consuming daemon memory through it.
             .stderr(Stdio::null());
+        for variable in environment {
+            command.env(&variable.name, &variable.value);
+        }
         let mut child = spawn_container_command(&mut command).await?;
         let stdout = child
             .stdout
@@ -222,13 +302,14 @@ async fn run(executable: &Path, home: &OsString, arguments: &[&str]) -> Result<s
     }))
 }
 
-async fn run_owned(
+async fn run_owned_with_environment(
     executable: &Path,
     home: &OsString,
     arguments: Vec<String>,
+    environment: &[ContainerEnvironment],
 ) -> Result<serde_json::Value> {
     let references: Vec<_> = arguments.iter().map(String::as_str).collect();
-    run(executable, home, &references).await
+    run_with_environment(executable, home, &references, environment).await
 }
 
 /// `ensure_network` is idempotent. Network inspection needs only an exit status, never runtime
@@ -566,7 +647,10 @@ impl Plugin for AppleContainerPlugin {
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-        self.invoke_runtime(operation, input, &BTreeMap::new())
+        if !parse_secret_environment(&input)?.is_empty() {
+            bail!("container secret references require an authorized invocation context")
+        }
+        self.invoke_runtime(operation, input, &BTreeMap::new(), &[])
             .await
     }
 
@@ -576,12 +660,50 @@ impl Plugin for AppleContainerPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        let references = parse_secret_environment(&input)?;
+        if !references.is_empty() && operation != "create" {
+            bail!("container secret references are only valid when creating a workload")
+        }
+        let mut environment = Vec::with_capacity(references.len());
+        if !references.is_empty() {
+            let store = self
+                .secrets
+                .as_ref()
+                .ok_or_else(|| anyhow!("container SecretStore is unavailable"))?;
+            for reference in references {
+                if !context
+                    .can(
+                        &format!("secret:apps/{}", reference.secret_ref),
+                        "secret.use",
+                    )
+                    .await?
+                {
+                    bail!("not authorized to use a container secret")
+                }
+                let secret = store
+                    .get("apps", &reference.secret_ref)
+                    .await?
+                    .ok_or_else(|| anyhow!("container secret reference was not found"))?;
+                let value = String::from_utf8(secret)
+                    .map_err(|_| anyhow!("container secret is not valid UTF-8"))?;
+                if value.contains('\0') {
+                    bail!("container secret contains an invalid null byte")
+                }
+                environment.push(ContainerEnvironment {
+                    name: reference.environment,
+                    value,
+                });
+            }
+            validate_container_environment(&environment)?;
+        }
         if operation != "create" {
             return self.invoke(operation, input).await;
         }
         let volumes = parse_managed_volumes(&input, container_id(&input)?)?;
         if !volumes.iter().any(|(_, volume)| volume.apfs.is_some()) {
-            return self.invoke(operation, input).await;
+            return self
+                .invoke_runtime(operation, input, &BTreeMap::new(), &environment)
+                .await;
         }
         // Complete validation and ACL checks before allocating any disk capacity.
         if !input
@@ -634,7 +756,8 @@ impl Plugin for AppleContainerPlugin {
                     mounts.insert(name.clone(), mounted.mount_path);
                 }
             }
-            self.invoke_runtime(operation, input, &mounts).await
+            self.invoke_runtime(operation, input, &mounts, &environment)
+                .await
         }
         .await;
         if let Err(error) = outcome {
@@ -666,6 +789,7 @@ impl AppleContainerPlugin {
         operation: &str,
         input: serde_json::Value,
         apfs_mounts: &BTreeMap<String, PathBuf>,
+        environment: &[ContainerEnvironment],
     ) -> Result<serde_json::Value> {
         let home = validated_home_directory()?;
         match operation {
@@ -739,8 +863,11 @@ impl AppleContainerPlugin {
                     }
                     arguments.extend(["--mount".to_owned(), mount]);
                 }
+                for variable in environment {
+                    arguments.extend(["--env".to_owned(), variable.name.clone()]);
+                }
                 arguments.push(image.to_owned());
-                run_owned(&self.executable, &home, arguments).await
+                run_owned_with_environment(&self.executable, &home, arguments, environment).await
             }
             "list" => {
                 run(
@@ -818,6 +945,11 @@ impl AppleContainerPlugin {
             ..Self::default()
         }
     }
+
+    pub fn with_secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
+        self.secrets = Some(store);
+        self
+    }
     /// Do not advertise an opt-in runtime that has not been installed by the administrator.
     pub fn is_available() -> bool {
         Path::new(APPLE_CONTAINER).is_file()
@@ -835,6 +967,112 @@ mod tests {
     };
 
     static TEST_EXECUTABLE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn secret_environment_requires_an_authorized_invocation_context() {
+        let plugin = AppleContainerPlugin {
+            executable: PathBuf::from("/missing/container"),
+            network_supported: false,
+            apfs: None,
+            secrets: None,
+        };
+        let error = plugin
+            .invoke(
+                "create",
+                serde_json::json!({
+                    "id":"editor",
+                    "image":"registry.example/editor@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "secret_environment":[{"environment":"API_TOKEN","secret_ref":"editor-token"}]
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("authorized invocation context"));
+    }
+
+    struct SecretFixture {
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SecretStore for SecretFixture {
+        fn kind(&self) -> homekhelper_secrets::SecretBackendKind {
+            homekhelper_secrets::SecretBackendKind::EncryptedVault
+        }
+
+        async fn put(&self, _namespace: &str, _key: &str, _secret: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if namespace == "apps" && key == "editor-token" {
+                Ok(Some(b"sensitive-test-value".to_vec()))
+            } else {
+                Ok(None)
+            }
+        }
+
+        async fn delete(&self, _namespace: &str, _key: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct SecretAuthorizer(bool);
+
+    #[async_trait]
+    impl homekhelper_plugin_api::InvocationAuthorizer for SecretAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            assert_eq!(resource, "secret:apps/editor-token");
+            assert_eq!(action, "secret.use");
+            Ok(self.0)
+        }
+    }
+
+    fn secret_context(allow: bool) -> InvocationContext {
+        InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            Arc::new(SecretAuthorizer(allow)),
+        )
+    }
+
+    #[tokio::test]
+    async fn apple_container_resolves_authorized_secrets_without_putting_values_in_argv() {
+        let executable = test_executable(
+            "#!/bin/sh\nset -eu\ncase \" $* \" in *sensitive-test-value*) exit 12;; esac\ntest \"$API_TOKEN\" = sensitive-test-value\nprintf created\n",
+        );
+        let secrets = Arc::new(SecretFixture {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let plugin = AppleContainerPlugin {
+            executable: executable.clone(),
+            network_supported: false,
+            apfs: None,
+            secrets: Some(secrets.clone()),
+        };
+        let input = serde_json::json!({
+            "id":"editor",
+            "image":"registry.example/editor@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "secret_environment":[{"environment":"API_TOKEN","secret_ref":"editor-token"}]
+        });
+
+        assert!(
+            plugin
+                .invoke_with_context("create", input.clone(), secret_context(false))
+                .await
+                .is_err()
+        );
+        assert_eq!(secrets.reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let output = plugin
+            .invoke_with_context("create", input, secret_context(true))
+            .await
+            .unwrap();
+        assert_eq!(output, serde_json::json!({"output":"created"}));
+        assert_eq!(secrets.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        fs::remove_dir_all(executable.parent().unwrap()).unwrap();
+    }
 
     struct ApfsFixture {
         commands: std::sync::Mutex<Vec<ApfsVolumeCommand>>,
@@ -905,6 +1143,7 @@ mod tests {
             executable: executable.clone(),
             network_supported: true,
             apfs: Some(provider.clone()),
+            secrets: None,
         };
         assert!(plugin.invoke("create", apfs_input()).await.is_err());
         assert!(provider.commands.lock().unwrap().is_empty());
@@ -936,6 +1175,7 @@ mod tests {
             executable: PathBuf::from("/does-not-exist"),
             network_supported: true,
             apfs: Some(provider.clone()),
+            secrets: None,
         };
         assert!(
             plugin
@@ -985,6 +1225,7 @@ mod tests {
             executable: PathBuf::from("/does-not-exist"),
             network_supported: true,
             apfs: Some(provider.clone()),
+            secrets: None,
         };
         let mut input = apfs_input();
         let mut second = input["volumes"][0].clone();
@@ -1093,6 +1334,7 @@ mod tests {
             executable: PathBuf::from("/tmp/container"),
             network_supported: false,
             apfs: None,
+            secrets: None,
         };
         assert!(
             plugin.operations().iter().all(|operation| !matches!(
@@ -1129,6 +1371,7 @@ mod tests {
             executable: executable.clone(),
             network_supported: true,
             apfs: None,
+            secrets: None,
         };
         let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
         let result = plugin
@@ -1164,6 +1407,7 @@ mod tests {
             executable: executable.clone(),
             network_supported: true,
             apfs: None,
+            secrets: None,
         };
         let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
         let result = plugin
@@ -1196,6 +1440,7 @@ mod tests {
             executable: executable.clone(),
             network_supported: true,
             apfs: None,
+            secrets: None,
         };
         let result = plugin
             .invoke(
@@ -1222,6 +1467,7 @@ mod tests {
             executable: executable.clone(),
             network_supported: true,
             apfs: None,
+            secrets: None,
         };
         let result = plugin.invoke("logs", serde_json::json!({"id":"web"})).await;
         fs::remove_dir_all(executable.parent().unwrap()).unwrap();
@@ -1272,6 +1518,7 @@ mod tests {
             executable: executable.clone(),
             network_supported: true,
             apfs: None,
+            secrets: None,
         };
         assert_eq!(
             plugin
@@ -1305,6 +1552,7 @@ mod tests {
             executable: executable.clone(),
             network_supported: true,
             apfs: None,
+            secrets: None,
         };
         let result = plugin.invoke("list_networks", serde_json::json!({})).await;
         fs::remove_dir_all(executable.parent().unwrap()).unwrap();

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use homekhelper_module_vpn_dns::{VpnDnsAssignment, VpnDnsTransport, load_assignments};
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
@@ -135,6 +136,13 @@ pub trait OpenVpnApplier: Send + Sync {
     async fn remove(&self, id: String) -> Result<()>;
     async fn apply_client(&self, client: OpenVpnClientApply) -> Result<()>;
     async fn remove_client(&self, id: String) -> Result<()>;
+    async fn apply_client_dns(
+        &self,
+        id: String,
+        resolvers: Vec<std::net::IpAddr>,
+        domains: Vec<String>,
+    ) -> Result<()>;
+    async fn clear_client_dns(&self, id: String) -> Result<()>;
 }
 
 pub struct UnixSocketOpenVpnApplier {
@@ -195,6 +203,23 @@ impl OpenVpnApplier for UnixSocketOpenVpnApplier {
     }
     async fn remove_client(&self, id: String) -> Result<()> {
         self.request(PrivilegedRequest::RemoveOpenVpnClients { ids: vec![id] })
+            .await
+    }
+    async fn apply_client_dns(
+        &self,
+        id: String,
+        resolvers: Vec<std::net::IpAddr>,
+        domains: Vec<String>,
+    ) -> Result<()> {
+        self.request(PrivilegedRequest::ApplyOpenVpnClientDns {
+            id,
+            resolvers,
+            domains,
+        })
+        .await
+    }
+    async fn clear_client_dns(&self, id: String) -> Result<()> {
+        self.request(PrivilegedRequest::ClearOpenVpnClientDns { id })
             .await
     }
 }
@@ -286,6 +311,53 @@ impl OpenVpnPlugin {
             .as_ref()
             .ok_or_else(|| anyhow!("OpenVPN privileged apply is unavailable"))?
             .remove(id.into())
+            .await
+    }
+
+    async fn stop_client(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        self.applier
+            .as_ref()
+            .ok_or_else(|| anyhow!("OpenVPN privileged apply is unavailable"))?
+            .remove_client(id.into())
+            .await
+    }
+
+    async fn apply_client_dns(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        let assignments = load_assignments(&self.store()?)?;
+        let scoped: Vec<VpnDnsAssignment> = assignments
+            .into_iter()
+            .filter(|assignment| {
+                assignment.transport == VpnDnsTransport::Openvpn
+                    && assignment.interface_id.as_deref() == Some(id)
+            })
+            .collect();
+        if scoped.is_empty() {
+            return self
+                .applier
+                .as_ref()
+                .ok_or_else(|| anyhow!("OpenVPN privileged apply is unavailable"))?
+                .clear_client_dns(id.to_owned())
+                .await;
+        }
+        let mut resolvers = Vec::new();
+        let mut domains = Vec::new();
+        for assignment in scoped {
+            for resolver in assignment.resolvers {
+                if !resolvers.contains(&resolver) {
+                    resolvers.push(resolver);
+                }
+            }
+            let domain = format!("~{}", assignment.domain);
+            if !domains.contains(&domain) {
+                domains.push(domain);
+            }
+        }
+        self.applier
+            .as_ref()
+            .ok_or_else(|| anyhow!("OpenVPN privileged apply is unavailable"))?
+            .apply_client_dns(id.to_owned(), resolvers, domains)
             .await
     }
 
@@ -444,15 +516,72 @@ impl Plugin for OpenVpnPlugin {
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![PluginOperation {
-            id: "list_clients".into(),
-            title: "List OpenVPN clients".into(),
-            description:
-                "Read connected OpenVPN clients from the configured local management socket.".into(),
-            kind: OperationKind::Query,
-            capability: "vpn.openvpn.view".into(),
-            input_example: serde_json::json!({}),
-        }, PluginOperation { id: "upsert_server_plan".into(), title: "Create or update OpenVPN server plan".into(), description: "Persist a validated OpenVPN server plan with SecretStore references; this does not start OpenVPN.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"home","bind_address":"127.0.0.1","port":1194,"network":"10.8.0.0/24","ca_secret_key":"ca","certificate_secret_key":"cert","private_key_secret_key":"key"}) }, PluginOperation { id: "apply_server_plan".into(), title: "Apply OpenVPN server plan".into(), description: "Read credentials transiently from SecretStore and activate the typed OpenVPN server through the privileged helper.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"home"}) }, PluginOperation { id: "stop_server".into(), title: "Stop OpenVPN server".into(), description: "Stop only a helper-managed OpenVPN server and erase its volatile credentials.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"home"}) }, PluginOperation { id: "upsert_client_plan".into(), title: "Create or update OpenVPN client plan".into(), description: "Persist a validated client plan with opaque SecretStore references.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"laptop","remote_host":"vpn.example.test","remote_port":1194,"ca_secret_key":"ca","certificate_secret_key":"cert","private_key_secret_key":"key"}) }, PluginOperation { id: "apply_client_plan".into(), title: "Apply OpenVPN client plan".into(), description: "Activate a typed OpenVPN client with transient SecretStore credentials.".into(), kind: OperationKind::Command, capability: "vpn.openvpn.manage".into(), input_example: serde_json::json!({"id":"laptop"}) }]
+        vec![
+            PluginOperation {
+                id: "list_clients".into(),
+                title: "List OpenVPN clients".into(),
+                description: "Read connected OpenVPN clients from the configured local management socket.".into(),
+                kind: OperationKind::Query,
+                capability: "vpn.openvpn.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "upsert_server_plan".into(),
+                title: "Create or update OpenVPN server plan".into(),
+                description: "Persist a validated OpenVPN server plan with SecretStore references; this does not start OpenVPN.".into(),
+                kind: OperationKind::Command,
+                capability: "vpn.openvpn.manage".into(),
+                input_example: serde_json::json!({"id":"home","bind_address":"127.0.0.1","port":1194,"network":"10.8.0.0/24","ca_secret_key":"ca","certificate_secret_key":"cert","private_key_secret_key":"key"}),
+            },
+            PluginOperation {
+                id: "apply_server_plan".into(),
+                title: "Apply OpenVPN server plan".into(),
+                description: "Read credentials transiently from SecretStore and activate the typed OpenVPN server through the privileged helper.".into(),
+                kind: OperationKind::Command,
+                capability: "vpn.openvpn.manage".into(),
+                input_example: serde_json::json!({"id":"home"}),
+            },
+            PluginOperation {
+                id: "stop_server".into(),
+                title: "Stop OpenVPN server".into(),
+                description: "Stop only a helper-managed OpenVPN server and erase its volatile credentials.".into(),
+                kind: OperationKind::Command,
+                capability: "vpn.openvpn.manage".into(),
+                input_example: serde_json::json!({"id":"home"}),
+            },
+            PluginOperation {
+                id: "upsert_client_plan".into(),
+                title: "Create or update OpenVPN client plan".into(),
+                description: "Persist a validated client plan with opaque SecretStore references.".into(),
+                kind: OperationKind::Command,
+                capability: "vpn.openvpn.manage".into(),
+                input_example: serde_json::json!({"id":"laptop","remote_host":"vpn.example.test","remote_port":1194,"ca_secret_key":"ca","certificate_secret_key":"cert","private_key_secret_key":"key"}),
+            },
+            PluginOperation {
+                id: "apply_client_plan".into(),
+                title: "Apply OpenVPN client plan".into(),
+                description: "Activate a typed OpenVPN client with transient SecretStore credentials.".into(),
+                kind: OperationKind::Command,
+                capability: "vpn.openvpn.manage".into(),
+                input_example: serde_json::json!({"id":"laptop"}),
+            },
+            PluginOperation {
+                id: "stop_client".into(),
+                title: "Stop OpenVPN client".into(),
+                description: "Stop only the helper-managed OpenVPN client and erase its volatile credentials.".into(),
+                kind: OperationKind::Command,
+                capability: "vpn.openvpn.manage".into(),
+                input_example: serde_json::json!({"id":"laptop"}),
+            },
+            PluginOperation {
+                id: "apply_client_dns".into(),
+                title: "Apply OpenVPN split DNS".into(),
+                description: "Apply only vpn.dns assignments bound to this HomeKhelper OpenVPN client, using its dedicated tunnel link. No system-wide resolver settings are changed.".into(),
+                kind: OperationKind::Command,
+                capability: "vpn.openvpn.manage".into(),
+                input_example: serde_json::json!({"id":"laptop"}),
+            },
+        ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
@@ -468,18 +597,27 @@ impl Plugin for OpenVpnPlugin {
             Ok(format!("vpn:openvpn-client:{}", plan.id))
         } else if matches!(
             operation,
-            "apply_server_plan" | "stop_server" | "apply_client_plan"
+            "apply_server_plan"
+                | "stop_server"
+                | "apply_client_plan"
+                | "stop_client"
+                | "apply_client_dns"
         ) {
             let id = input
                 .get("id")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| anyhow!("OpenVPN server id is required"))?;
             validate_id(id)?;
-            Ok(if operation == "apply_client_plan" {
-                format!("vpn:openvpn-client:{id}")
-            } else {
-                format!("vpn:openvpn:{id}")
-            })
+            Ok(
+                if matches!(
+                    operation,
+                    "apply_client_plan" | "stop_client" | "apply_client_dns"
+                ) {
+                    format!("vpn:openvpn-client:{id}")
+                } else {
+                    format!("vpn:openvpn:{id}")
+                },
+            )
         } else {
             bail!("unknown OpenVPN operation or invalid input")
         }
@@ -528,6 +666,22 @@ impl Plugin for OpenVpnPlugin {
                 self.stop_server(id).await?;
                 Ok(serde_json::json!({"stopped": true}))
             }
+            "stop_client" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("validated OpenVPN client id");
+                self.stop_client(id).await?;
+                Ok(serde_json::json!({"stopped": true}))
+            }
+            "apply_client_dns" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("OpenVPN client id is required"))?;
+                self.apply_client_dns(id).await?;
+                Ok(serde_json::json!({"applied": true, "interface_id": id}))
+            }
             _ => bail!("unknown OpenVPN operation"),
         }
     }
@@ -572,10 +726,21 @@ mod tests {
         }
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct ClientDnsApply {
+        id: String,
+        resolvers: Vec<std::net::IpAddr>,
+        domains: Vec<String>,
+    }
+
     #[derive(Default)]
     struct TestApplier {
         servers: Mutex<Vec<OpenVpnServerApply>>,
         clients: Mutex<Vec<OpenVpnClientApply>>,
+        client_dns: Mutex<Vec<ClientDnsApply>>,
+        removed_servers: Mutex<Vec<String>>,
+        removed_clients: Mutex<Vec<String>>,
+        cleared_client_dns: Mutex<Vec<String>>,
     }
     #[async_trait]
     impl OpenVpnApplier for TestApplier {
@@ -583,14 +748,33 @@ mod tests {
             self.servers.lock().unwrap().push(server);
             Ok(())
         }
-        async fn remove(&self, _: String) -> Result<()> {
+        async fn remove(&self, id: String) -> Result<()> {
+            self.removed_servers.lock().unwrap().push(id);
             Ok(())
         }
         async fn apply_client(&self, client: OpenVpnClientApply) -> Result<()> {
             self.clients.lock().unwrap().push(client);
             Ok(())
         }
-        async fn remove_client(&self, _: String) -> Result<()> {
+        async fn remove_client(&self, id: String) -> Result<()> {
+            self.removed_clients.lock().unwrap().push(id);
+            Ok(())
+        }
+        async fn apply_client_dns(
+            &self,
+            id: String,
+            resolvers: Vec<std::net::IpAddr>,
+            domains: Vec<String>,
+        ) -> Result<()> {
+            self.client_dns.lock().unwrap().push(ClientDnsApply {
+                id,
+                resolvers,
+                domains,
+            });
+            Ok(())
+        }
+        async fn clear_client_dns(&self, id: String) -> Result<()> {
+            self.cleared_client_dns.lock().unwrap().push(id);
             Ok(())
         }
     }
@@ -720,6 +904,10 @@ mod tests {
             .invoke("apply_client_plan", serde_json::json!({"id":"laptop"}))
             .await
             .unwrap();
+        plugin
+            .invoke("stop_client", serde_json::json!({"id":"laptop"}))
+            .await
+            .unwrap();
         assert_eq!(
             applier.clients.lock().unwrap()[0].remote_host,
             "vpn.example.test"
@@ -731,5 +919,126 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!persisted.contains("private-pem"));
+        assert_eq!(
+            applier.removed_clients.lock().unwrap().as_slice(),
+            ["laptop"]
+        );
+    }
+
+    #[tokio::test]
+    async fn client_dns_consumes_only_assignments_bound_to_that_openvpn_client() {
+        let applier = Arc::new(TestApplier::default());
+        let plugin = OpenVpnPlugin::with_secret_store_and_applier(
+            "/run/openvpn.sock",
+            Arc::new(TestSecrets::default()),
+            applier.clone(),
+        )
+        .unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let assignment = VpnDnsAssignment {
+            id: "family-zone".into(),
+            domain: "family.example.test".into(),
+            resolvers: vec!["10.8.0.53".parse().unwrap()],
+            transport: VpnDnsTransport::Openvpn,
+            interface_id: Some("laptop".into()),
+        };
+        state
+            .put(
+                "vpn.dns.assignments",
+                &assignment.id,
+                &serde_json::to_string(&assignment).unwrap(),
+            )
+            .unwrap();
+
+        plugin
+            .invoke("apply_client_dns", serde_json::json!({"id":"laptop"}))
+            .await
+            .unwrap();
+        plugin
+            .invoke("apply_client_dns", serde_json::json!({"id":"phone"}))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            applier.client_dns.lock().unwrap().as_slice(),
+            &[ClientDnsApply {
+                id: "laptop".into(),
+                resolvers: vec!["10.8.0.53".parse().unwrap()],
+                domains: vec!["~family.example.test".into()],
+            }]
+        );
+        assert_eq!(
+            applier.cleared_client_dns.lock().unwrap().as_slice(),
+            ["phone"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_client_with_same_id_does_not_remove_server_plan_or_runtime() {
+        let secrets = Arc::new(TestSecrets::default());
+        let applier = Arc::new(TestApplier::default());
+        let plugin = OpenVpnPlugin::with_secret_store_and_applier(
+            "/run/openvpn.sock",
+            secrets.clone(),
+            applier.clone(),
+        )
+        .unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let server = plan();
+        let client = OpenVpnClientPlan {
+            id: server.id.clone(),
+            remote_host: "vpn.example.test".into(),
+            remote_port: 1194,
+            ca_secret_key: server.ca_secret_key.clone(),
+            certificate_secret_key: server.certificate_secret_key.clone(),
+            private_key_secret_key: server.private_key_secret_key.clone(),
+        };
+        plugin
+            .invoke("upsert_server_plan", serde_json::to_value(&server).unwrap())
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert_client_plan", serde_json::to_value(&client).unwrap())
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("ca", b"ca-pem".as_slice()),
+            ("certificate", b"certificate-pem"),
+            ("private-key", b"private-pem"),
+        ] {
+            secrets.put("vpn.openvpn", key, value).await.unwrap();
+        }
+        plugin
+            .invoke("apply_server_plan", serde_json::json!({"id":"home"}))
+            .await
+            .unwrap();
+        plugin
+            .invoke("apply_client_plan", serde_json::json!({"id":"home"}))
+            .await
+            .unwrap();
+
+        plugin
+            .invoke("stop_client", serde_json::json!({"id":"home"}))
+            .await
+            .unwrap();
+
+        assert_eq!(applier.servers.lock().unwrap().len(), 1);
+        assert_eq!(applier.clients.lock().unwrap().len(), 1);
+        assert!(applier.removed_servers.lock().unwrap().is_empty());
+        assert_eq!(applier.removed_clients.lock().unwrap().as_slice(), ["home"]);
+        assert_eq!(plugin.plan("home").unwrap().id, "home");
     }
 }

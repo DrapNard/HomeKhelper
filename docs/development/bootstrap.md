@@ -190,16 +190,36 @@ make install-vm-e2e
 
 ### SFTP destination transfer
 
-The SFTP test installs OpenSSH only inside that disposable VM, creates a short-lived SFTP-only
-account, stores its generated private key through SecretStore, and exercises the browser-session
-and CSRF API path. It verifies that the OpenSSH adapter pins the local host key and that the
-uploaded managed source reaches the actual SFTP destination. The temporary account, key, sshd
-restriction and managed source are removed afterwards.
+The SFTP test requires OpenSSH to already be present in that disposable VM; it does not install
+packages or use an external network. It creates a short-lived SFTP-only account and a separate
+loopback-only daemon with a unique temporary database, stores the generated private key through
+SecretStore, and exercises the browser-session and CSRF API path. It verifies host-key pinning and
+that each managed source is published under a distinct version path. It runs twice with different
+contents and verifies that the first version remains unchanged after the second is published. The
+adapter uploads into a unique hidden staging directory and publishes the completed source with a
+same-parent SFTP rename. The E2E then makes the third run's unique stage unwritable after creation
+and checks that the API reports failure, both earlier version contents remain unchanged, no third
+version is published, and the test trap removes the retained stage with the temporary account.
+Other interrupted uploads can leave hidden staging data because SFTP has no portable recursive
+cleanup operation; server-side rename atomicity and crash durability depend on the remote SFTP
+server and filesystem. The temporary daemon, database, SecretStore key, account, sshd restriction
+and source are removed afterwards.
 
 ```bash
 HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13 \
 HOMEKHELPER_SFTP_VM_E2E=1 \
-HOMEKHELPER_VM_ADMIN_PASSWORD='test-only-password' \
+make sftp-vm-e2e
+```
+
+To test the current checkout rather than the daemon installed in the VM, build one daemon binary
+and let the script copy it into the disposable guest for this run. The script removes that guest
+copy after the test:
+
+```bash
+nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build -p homekhelperd --locked
+HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13 \
+HOMEKHELPER_SFTP_VM_E2E=1 \
+HOMEKHELPER_SFTP_VM_DAEMON_BINARY=target/debug/homekhelperd \
 make sftp-vm-e2e
 ```
 

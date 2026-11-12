@@ -115,7 +115,11 @@ arbitrary host disk.
 the restricted privileged-helper socket. It can create Btrfs, ext4, or NTFS on
 one direct `/dev` block device only after all of these checks:
 
-- the browser session has a fresh administrator-elevation token;
+- the browser session has a fresh administrator-elevation token. The token is issued only after
+  fresh password verification; when WebAuthn is configured, a user-verified passkey assertion is
+  additionally required and bound to that exact browser session. Without WebAuthn configured,
+  password-only elevation remains available so local recovery is not stranded, and the UI explains
+  when passkey step-up is active;
 - the caller repeats the exact `ERASE /dev/device` confirmation;
 - the helper verifies the target is a block device; and
 - the helper's fixed `lsblk` preflight finds neither the device nor any child

@@ -30,6 +30,7 @@ readonly test_root=$(mktemp -d /tmp/homekhelper-kanidm-e2e.XXXXXX)
 readonly app_root=$(mktemp -d /var/lib/homekhelper-kanidm-e2e.XXXXXX)
 readonly container_name="homekhelper-kanidm-e2e-$$"
 readonly volume_name="homekhelper-kanidm-e2e-data-$$"
+readonly tools_container_name="homekhelper-kanidm-tools-$$"
 readonly issuer_port=$(( 20000 + ($$ % 10000) ))
 readonly daemon_port=$(( 30000 + ($$ % 10000) ))
 # Deliberately pinned after a successful integration run; never make this test depend on `latest`.
@@ -39,6 +40,7 @@ readonly kanidm_tools_image='docker.io/kanidm/tools@sha256:144783fc589ac9611f614
 cleanup() {
   [[ -f $app_root/daemon.pid ]] && kill "$(cat "$app_root/daemon.pid")" 2>/dev/null || true
   pkill -f "^$app_root/homekhelperd$" 2>/dev/null || true
+  docker rm -f "$tools_container_name" >/dev/null 2>&1 || true
   docker rm -f "$container_name" >/dev/null 2>&1 || true
   docker volume rm "$volume_name" >/dev/null 2>&1 || true
   rm -rf -- "$test_root" "$app_root"
@@ -59,6 +61,10 @@ command -v certutil >/dev/null || {
   apt-get update >/dev/null
   apt-get install --yes libnss3-tools >/dev/null
 }
+# Keep the pinned tools-image download and extraction outside the interactive login timeout.
+# Pulling this image on a one-core host can take several minutes and must not consume the time
+# reserved for the Kanidm server's first-login database/index initialization.
+docker pull "$kanidm_tools_image" >/dev/null
 
 cat > "$test_root/server.toml" <<EOF
 version = "2"
@@ -90,21 +96,25 @@ test -n "$admin_password"
 export HOMEKHELPER_KANIDM_TEST_ROOT="$test_root"
 export HOMEKHELPER_KANIDM_ADMIN_PASSWORD="$admin_password"
 export HOMEKHELPER_KANIDM_ISSUER_PORT="$issuer_port"
+export HOMEKHELPER_KANIDM_SERVER_CONTAINER="$container_name"
 export HOMEKHELPER_KANIDM_TOOLS_IMAGE="$kanidm_tools_image"
+export HOMEKHELPER_KANIDM_TOOLS_CONTAINER="$tools_container_name"
 python3 - <<'PY'
 import os
 import pty
+import re
 import select
+import subprocess
 import time
 
 root = os.environ["HOMEKHELPER_KANIDM_TEST_ROOT"]
 args = [
-    "docker", "run", "--rm", "-it", "--network", "host",
+    "docker", "run", "--rm", "-it", "--name", os.environ["HOMEKHELPER_KANIDM_TOOLS_CONTAINER"], "--network", "host",
     "-v", f"{root}/kanidm-config:/root/.config/kanidm",
     "-v", f"{root}/kanidm-cache:/root/.cache",
     os.environ["HOMEKHELPER_KANIDM_TOOLS_IMAGE"], "kanidm", "login",
     "-H", f"https://localhost:{os.environ['HOMEKHELPER_KANIDM_ISSUER_PORT']}",
-    "-D", "idm_admin", "--accept-invalid-certs",
+    "-D", "idm_admin", "--accept-invalid-certs", "--debug",
 ]
 os.makedirs(f"{root}/kanidm-cache", exist_ok=True)
 open(f"{root}/kanidm-config", "w", encoding="utf-8").close()
@@ -113,7 +123,13 @@ if pid == 0:
     os.execvp(args[0], args)
 buffer = b""
 sent = False
-deadline = time.monotonic() + 30
+# The acceptance laboratory pins the whole host to one logical CPU. Kanidm may also reindex a
+# fresh database before completing its first password authentication, so allow that migration to
+# finish while still bounding a wedged CLI. The pinned tools image is pulled before this timer.
+login_timeout = int(os.environ.get("HOMEKHELPER_KANIDM_LOGIN_TIMEOUT_SECONDS", "180"))
+if not 30 <= login_timeout <= 900:
+    raise SystemExit("Kanidm login timeout must be between 30 and 900 seconds")
+deadline = time.monotonic() + login_timeout
 while time.monotonic() < deadline:
     ready, _, _ = select.select([fd], [], [], 1)
     if not ready:
@@ -125,11 +141,29 @@ while time.monotonic() < deadline:
     if not data:
         break
     buffer = (buffer + data)[-8192:]
-    if not sent and b"enter password:" in buffer.lower():
+    prompt_text = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", buffer).lower()
+    if not sent and re.search(rb"(?:enter\s+)?password\s*:\s*$", prompt_text):
+        # The password prompt is forwarded through Docker's attach stream. Give the Docker
+        # client a moment to finish switching its local PTY into raw mode before writing; an
+        # immediate write can be echoed by the outer PTY and discarded during that transition.
+        time.sleep(0.25)
         os.write(fd, os.environ["HOMEKHELPER_KANIDM_ADMIN_PASSWORD"].encode() + b"\n")
         sent = True
 if time.monotonic() >= deadline:
     os.kill(pid, 15)
+    password = os.environ["HOMEKHELPER_KANIDM_ADMIN_PASSWORD"].encode()
+    diagnostic = buffer[-1024:].replace(password, b"<redacted>")
+    message = "after password entry" if sent else "before password prompt"
+    print(f"Kanidm login output {message}: " + repr(diagnostic), flush=True)
+    logs = subprocess.run(
+        ["docker", "logs", "--tail", "80", os.environ["HOMEKHELPER_KANIDM_SERVER_CONTAINER"]],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    safe_logs = logs.stdout + logs.stderr
+    print("Kanidm server logs at login timeout:\n" + safe_logs.replace(password.decode(), "<redacted>"), flush=True)
     raise SystemExit("Kanidm administrative login timed out")
 _, status = os.waitpid(pid, 0)
 if status or not sent:
@@ -138,6 +172,7 @@ PY
 unset HOMEKHELPER_KANIDM_ADMIN_PASSWORD
 unset HOMEKHELPER_KANIDM_ISSUER_PORT
 unset HOMEKHELPER_KANIDM_TOOLS_IMAGE
+unset HOMEKHELPER_KANIDM_TOOLS_CONTAINER
 
 cli=(docker run --rm --network host \
   -v "$test_root/kanidm-config:/root/.config/kanidm" \

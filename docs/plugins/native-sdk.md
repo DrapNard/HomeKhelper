@@ -1,0 +1,95 @@
+# Native plugin C ABI v1
+
+Native plugins are trusted code loaded into the daemon process. They are not sandboxed. Prefer a
+WASM plugin unless the feature requires native operating-system access.
+
+The public C header is
+[`homekhelper_plugin_v1.h`](../../crates/homekhelper-plugin-api/include/homekhelper_plugin_v1.h).
+It declares the versioned descriptor, lifecycle callbacks, and optional operation table. C and C++
+plugins can include it directly; Rust plugins should keep the `repr(C)` types in
+`homekhelper-plugin-api` at the dynamic-library boundary. Rust plugins can implement
+`RustNativePluginV1` and invoke `export_native_plugin_v1!(PluginType)` once at the library root;
+the macro exports both v1 symbols and adapts borrowed C buffers to `&str`, `&[u8]`, and `&mut [u8]`.
+The wrapper rejects malformed size/pointer pairs, enforces the ABI's 1 MiB bounds, and converts
+unwinding panics to callback errors. It cannot validate whether arbitrary pointers actually refer
+to readable allocations, so only the trusted HomeKhelper host may call those exports. Rust builds
+using `panic=abort` still abort on a panic. The [native echo example](../../crates/homekhelper-plugin-runtime/examples/native_echo.c)
+shows the C form; the Rust SDK example in the plugin API tests exercises the generated exports
+against the same descriptor and operation validators.
+
+A Rust plugin library can implement the wrapper like this:
+
+```rust
+use homekhelper_plugin_api::{NativePluginOutputV1, RustNativePluginV1};
+
+struct Echo;
+
+impl RustNativePluginV1 for Echo {
+    const ID: &'static str = "example.rust-echo";
+    const NAME: &'static str = "Rust echo";
+    const VERSION: &'static str = "1.0.0";
+
+    fn invoke(operation: &str, payload: &[u8], output: &mut [u8]) -> NativePluginOutputV1 {
+        if operation != "echo" || payload.len() > output.len() {
+            return NativePluginOutputV1 {
+                status: 1,
+                payload_len: 0,
+            };
+        }
+        output[..payload.len()].copy_from_slice(payload);
+        NativePluginOutputV1 {
+            status: 0,
+            payload_len: payload.len(),
+        }
+    }
+}
+
+homekhelper_plugin_api::export_native_plugin_v1!(Echo);
+```
+
+Build the plugin crate as a `cdylib`. The macro exports the same v1 symbols as the C header, so
+the host's existing signed-generation verification and native loader apply unchanged.
+
+## ABI contract
+
+- Export `homekhelper_plugin_descriptor_v1` and return a descriptor that remains valid until the
+  library is unloaded.
+- Set `abi_version` to `HOMEKHELPER_PLUGIN_ABI_V1` and `struct_size` to the exact descriptor size.
+- Keep descriptor string bytes valid for the full library lifetime. Strings are UTF-8, bounded by
+  the host, and never transferred as allocated objects.
+- Provide `init`, `start`, and `stop` callbacks. They return zero on success.
+- Optionally export `homekhelper_plugin_operations_v1`. The host passes borrowed request pointers
+  valid only during the callback and a host-owned output buffer. Never retain those pointers or
+  free the output buffer.
+- Set the response `struct_size`, status, and payload length. The host checks the output length
+  against its buffer and the 1 MiB ABI limit.
+- Never pass Rust `String`, `Vec`, trait objects, `Result`, Rust enums, allocator-owned pointers, or
+  panic/unwind state across the C boundary.
+
+The daemon checks the plugin descriptor against the signed generation manifest before lifecycle
+callbacks run. The plugin payload must be signed and its digest must match the manifest. A signed
+plugin is still trusted native code with the daemon's process privileges; signatures establish
+publisher identity and payload integrity, not isolation.
+
+The header is exercised by the native-loader integration test: the test compiles a C shared library
+against the checked-in header, verifies it through the trusted digest path, runs its lifecycle, and
+invokes a bounded request/response operation. The Linux and macOS test build commands select their
+native shared-library format.
+
+The header also supplies `static inline` constructors for borrowed strings/bytes, requests,
+responses, descriptors, and operation tables. These helpers add no exported symbols and do not
+change the frozen v1 layouts. `HOMEKHELPER_ABI_STRING_LITERAL_V1("...")` is for a literal or a
+library-lifetime character array. C code can use the constructors for transient request data, but
+must keep each referenced buffer alive through the callback. The corresponding Rust SDK constructors
+`NativeAbiString::from_str`, `NativeAbiBytes::from_slice`, `NativePluginRequestV1::new`, and
+`NativePluginResponseV1::new` have the same borrowed-pointer rule.
+
+The callback's return value reports whether the ABI call itself succeeded. A zero return means the
+host may validate and consume the response; a nonzero return makes the host discard it. The separate
+`response.status` is plugin-defined operation status data. The header and Rust SDK name the shared
+success, generic callback-error, and Rust-wrapper panic values. A C11/C++17 syntax-only check covers
+the helper constructors and echo example:
+
+```sh
+python3 crates/homekhelper-plugin-api/tests/native_abi_header_smoke.py
+```

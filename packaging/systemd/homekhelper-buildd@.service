@@ -33,5 +33,5 @@ SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/var/lib/homekhelper/build-inbox /var/lib/homekhelper-generations
+ReadWritePaths=/var/lib/homekhelper/build-inbox /var/lib/homekhelper-generations /var/lib/homekhelper-build-results
 SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap

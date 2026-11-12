@@ -1,0 +1,1424 @@
+//! Local-cache-backed implementation of the signed plugin-builder HTTP contract.
+//!
+//! TLS is deliberately terminated by an operator-managed HTTPS proxy. This process binds only to
+//! loopback and accepts a fixed registry, generation signer, and response signer from its service
+//! configuration; callers cannot provide URLs, keys, or commands.
+
+use super::*;
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, Response, StatusCode, header},
+    routing::post,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{net::SocketAddr, sync::Arc};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+
+const REQUEST_LIMIT: usize = 16 * 1024;
+const RESPONSE_LIMIT: usize = 90 * 1024 * 1024;
+const FILE_LIMIT: usize = 4096;
+const DECODED_LIMIT: usize = 64 * 1024 * 1024;
+const CACHE_ENTRY_LIMIT: i64 = 4096;
+const CACHE_BYTE_LIMIT: i64 = 2 * 1024 * 1024 * 1024;
+const REMOVE_PROTOCOL_VERSION: u32 = 2;
+const BUILDER_TOKEN_LENGTH: usize = 43;
+#[cfg(test)]
+const TEST_BUILDER_TOKEN: &str = "1234567890123456789012345678901234567890123";
+
+#[derive(Clone)]
+pub(super) struct BuilderConfig {
+    pub bind: SocketAddr,
+    pub base_cache: PathBuf,
+    pub state_directory: PathBuf,
+    pub auth_token_file: PathBuf,
+    pub bootstrap_base_generation_id: Option<Uuid>,
+    pub registry_url: String,
+    pub registry_public_keys: Vec<PathBuf>,
+    pub generation_signing_key: PathBuf,
+    pub response_signing_key: PathBuf,
+}
+
+#[derive(Clone)]
+struct BuilderState {
+    config: BuilderConfig,
+    gate: Arc<Semaphore>,
+    generation_key: Arc<SigningKey>,
+    response_key: Arc<SigningKey>,
+    auth_token: Arc<[u8]>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InstallRequest {
+    format_version: u32,
+    request_id: Uuid,
+    plugin_id: String,
+    version_requirement: String,
+    base_generation_id: Option<Uuid>,
+    target_os: String,
+    target_arch: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveRequest {
+    format_version: u32,
+    operation: String,
+    request_id: Uuid,
+    plugin_id: String,
+    base_generation_id: Uuid,
+    target_os: String,
+    target_arch: String,
+}
+
+#[derive(Serialize)]
+struct InstallResponse<'a> {
+    format_version: u32,
+    request_id: Uuid,
+    plugin_id: &'a str,
+    version_requirement: &'a str,
+    base_generation_id: Option<Uuid>,
+    target_os: &'a str,
+    target_arch: &'a str,
+    generation_id: Uuid,
+    artifact_sha256: &'a str,
+}
+
+#[derive(Serialize)]
+struct RemoveResponse<'a> {
+    format_version: u32,
+    operation: &'static str,
+    request_id: Uuid,
+    plugin_id: &'a str,
+    base_generation_id: Uuid,
+    target_os: &'a str,
+    target_arch: &'a str,
+    generation_id: Uuid,
+    artifact_sha256: &'a str,
+}
+
+#[derive(Serialize)]
+struct EncodedFile {
+    path: String,
+    data_base64: String,
+}
+
+struct GenerationFile {
+    path: String,
+    contents: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct InstallEnvelope {
+    format_version: u32,
+    request_id: Uuid,
+    plugin_id: String,
+    version_requirement: String,
+    base_generation_id: Option<Uuid>,
+    target_os: String,
+    target_arch: String,
+    generation_id: Uuid,
+    artifact_sha256: String,
+    files: Vec<EncodedFile>,
+    signature: String,
+}
+
+#[derive(Serialize)]
+struct RemoveEnvelope {
+    format_version: u32,
+    operation: String,
+    request_id: Uuid,
+    plugin_id: String,
+    base_generation_id: Uuid,
+    target_os: String,
+    target_arch: String,
+    generation_id: Uuid,
+    artifact_sha256: String,
+    files: Vec<EncodedFile>,
+    signature: String,
+}
+
+pub(super) fn import_base(
+    source: &Path,
+    cache: &Path,
+    id: Uuid,
+    trusted: &VerifyingKey,
+) -> Result<()> {
+    if !cache.is_absolute() {
+        bail!("builder base cache path must be absolute")
+    }
+    fs::create_dir_all(cache).context("create builder base cache")?;
+    let cache_meta = fs::symlink_metadata(cache)?;
+    if !cache_meta.is_dir() || cache_meta.file_type().is_symlink() {
+        bail!("builder base cache must be a real directory")
+    }
+    #[cfg(unix)]
+    fs::set_permissions(cache, fs::Permissions::from_mode(0o700))?;
+    let manifest = verify_generation(source, trusted)?;
+    if manifest.unsigned.id != id {
+        bail!("base generation ID changed while importing")
+    }
+    let destination = cache.join(id.to_string());
+    if fs::symlink_metadata(&destination).is_ok() {
+        bail!("base generation is already present in the cache")
+    }
+    let result = copy_directory_without_links(source, &destination)
+        .and_then(|()| harden_generation_payload(&destination));
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&destination);
+        return Err(error).context("harden imported builder base generation");
+    }
+    Ok(())
+}
+
+fn copy_directory_without_links(source: &Path, destination: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("base generation source must be a real directory")
+    }
+    fs::create_dir(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let input = entry.path();
+        let output = destination.join(entry.file_name());
+        let metadata = fs::symlink_metadata(&input)?;
+        if metadata.file_type().is_symlink() {
+            bail!("base generation contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            copy_directory_without_links(&input, &output)?;
+        } else if metadata.is_file() {
+            fs::copy(input, output)?;
+        } else {
+            bail!("base generation contains an unsupported filesystem object")
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn serve(config: BuilderConfig) -> Result<()> {
+    if !config.bind.ip().is_loopback() {
+        bail!("corec builder service may bind only to a loopback address")
+    }
+    if !config.base_cache.is_absolute()
+        || !config.state_directory.is_absolute()
+        || !config.auth_token_file.is_absolute()
+    {
+        bail!("builder cache, state, and authentication credential paths must be absolute")
+    }
+    if config.registry_public_keys.is_empty() {
+        bail!("at least one signed registry key is required")
+    }
+    validate_registry_url(&config.registry_url, false)?;
+    let state_metadata =
+        fs::symlink_metadata(&config.state_directory).context("inspect builder state directory")?;
+    if !state_metadata.is_dir() || state_metadata.file_type().is_symlink() {
+        bail!("builder state path must be a real directory")
+    }
+    validate_private_directory(&config.state_directory, &state_metadata)?;
+    let base_metadata =
+        fs::symlink_metadata(&config.base_cache).context("inspect builder base cache")?;
+    if !base_metadata.is_dir() || base_metadata.file_type().is_symlink() {
+        bail!("builder base cache must be a real directory")
+    }
+    validate_private_directory(&config.base_cache, &base_metadata)?;
+    let _service_lock = acquire_service_lock(&config.state_directory)?;
+    let response_key = Arc::new(secure_signing_key(&config.response_signing_key)?);
+    let generation_key = Arc::new(secure_signing_key(&config.generation_signing_key)?);
+    let auth_token = Arc::from(load_auth_token(&config.auth_token_file)?);
+    if response_key.verifying_key() == generation_key.verifying_key() {
+        bail!("builder response and generation signing keys must be distinct")
+    }
+    if let Some(base_id) = config.bootstrap_base_generation_id {
+        let bootstrap = config.base_cache.join(base_id.to_string());
+        let manifest = verify_generation(&bootstrap, &generation_key.verifying_key())?;
+        if manifest.unsigned.id != base_id
+            || manifest.unsigned.target_os != std::env::consts::OS
+            || manifest.unsigned.target_arch != std::env::consts::ARCH
+        {
+            bail!(
+                "configured bootstrap generation is not a cached signed generation for this target"
+            )
+        }
+    }
+    cleanup_interrupted_work(&config.state_directory)?;
+    let database = config.state_directory.join("requests.sqlite3");
+    prepare_private_database(&database)?;
+    let connection = rusqlite::Connection::open(&database)?;
+    connection.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         CREATE TABLE IF NOT EXISTS builder_responses (
+             operation TEXT NOT NULL,
+             request_id TEXT NOT NULL,
+             request_sha256 TEXT NOT NULL,
+             response_json BLOB NOT NULL,
+             PRIMARY KEY(operation, request_id)
+         );",
+    )?;
+    drop(connection);
+
+    let bind = config.bind;
+    let state = BuilderState {
+        config,
+        gate: Arc::new(Semaphore::new(1)),
+        generation_key,
+        response_key,
+        auth_token,
+    };
+    let app = Router::new()
+        .route("/api/v1/plugins/build", post(handle_request))
+        .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
+        .with_state(state);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        axum::serve(listener, app).await?;
+        Ok::<(), anyhow::Error>(())
+    })
+}
+
+#[cfg(unix)]
+fn acquire_service_lock(state_directory: &Path) -> Result<fs::File> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(state_directory.join("builder.lock"))?;
+    let metadata = lock.metadata()?;
+    // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        bail!("builder lock must be a private service-owned regular file")
+    }
+    // SAFETY: the live File owns the descriptor for the duration of the server; flock does not
+    // retain the descriptor after the file is closed.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("another builder service is active");
+    }
+    Ok(lock)
+}
+
+#[cfg(not(unix))]
+fn acquire_service_lock(_: &Path) -> Result<fs::File> {
+    bail!("remote builder requires Unix process locking")
+}
+
+fn cleanup_interrupted_work(state_directory: &Path) -> Result<()> {
+    for entry in fs::read_dir(state_directory)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with("work-") {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("builder work path must be a real directory")
+        }
+        fs::remove_dir_all(entry.path()).context("remove interrupted builder work directory")?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn prepare_private_database(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
+            let uid = unsafe { libc::geteuid() };
+            if !metadata.is_file()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != uid
+                || metadata.mode() & 0o077 != 0
+            {
+                bail!("builder idempotency database must be a private service-owned regular file")
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .context("create private builder idempotency database")?;
+        }
+        Err(error) => return Err(error).context("inspect builder idempotency database"),
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn prepare_private_database(_: &Path) -> Result<()> {
+    bail!("remote builder requires Unix database ownership checks")
+}
+
+#[cfg(unix)]
+fn validate_private_directory(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        bail!(
+            "builder directory {} must be owned by the service user and mode 0700",
+            path.display()
+        )
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_private_directory(_: &Path, _: &fs::Metadata) -> Result<()> {
+    bail!("remote builder requires Unix ownership and permission checks")
+}
+
+fn secure_signing_key(path: &Path) -> Result<SigningKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(path).context("inspect builder signing key")?;
+        // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != uid
+            || metadata.mode() & 0o077 != 0
+        {
+            bail!("builder signing key must be a service-owned private regular file")
+        }
+    }
+    signing_key(path)
+}
+
+async fn handle_request(
+    State(state): State<BuilderState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response<String> {
+    if !has_valid_bearer_token(&headers, &state.auth_token) {
+        return failure(StatusCode::UNAUTHORIZED, "builder authentication required");
+    }
+    let _guard = match Arc::clone(&state.gate).try_acquire_owned() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "builder is already processing a request",
+            );
+        }
+    };
+    match handle_request_inner(&state, &body).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|_| failure(StatusCode::INTERNAL_SERVER_ERROR, "response error")),
+        Err(error) => {
+            // Keep the wire error intentionally generic; detailed diagnostics stay in the service log.
+            eprintln!("corec builder request failed: {error:#}");
+            failure(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "builder could not produce a verified artifact",
+            )
+        }
+    }
+}
+
+fn has_valid_bearer_token(headers: &HeaderMap, expected: &[u8]) -> bool {
+    let Some(value) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let Some(candidate) = value.as_bytes().strip_prefix(b"Bearer ") else {
+        return false;
+    };
+    expected.len() == BUILDER_TOKEN_LENGTH && bool::from(expected.ct_eq(candidate))
+}
+
+fn load_auth_token(path: &Path) -> Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path).context("inspect builder authentication token")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != uid
+            || metadata.mode() & 0o077 != 0
+        {
+            bail!("builder authentication token must be a private service-owned regular file")
+        }
+    }
+    #[cfg(not(unix))]
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        bail!("builder authentication token must be a regular file")
+    }
+    if metadata.len() > 64 {
+        bail!("builder authentication token file exceeds its size limit")
+    }
+    let mut token = fs::read(path).context("read private builder authentication token")?;
+    if token.last() == Some(&b'\n') {
+        token.pop();
+    }
+    if token.len() != BUILDER_TOKEN_LENGTH
+        || !token
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        bail!("builder authentication token must be a 43-character base64url credential")
+    }
+    Ok(token)
+}
+
+fn failure(status: StatusCode, message: &str) -> Response<String> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(serde_json::json!({"error": message}).to_string())
+        .unwrap_or_else(|_| Response::new("{}".to_owned()))
+}
+
+async fn handle_request_inner(state: &BuilderState, body: &[u8]) -> Result<Vec<u8>> {
+    if body.len() > REQUEST_LIMIT {
+        bail!("builder request exceeds its size limit")
+    }
+    let value: serde_json::Value = serde_json::from_slice(body)?;
+    let format_version = value
+        .get("format_version")
+        .and_then(serde_json::Value::as_u64)
+        .context("builder request has no format version")?;
+    let (operation, request_id, request_hash, response) = match format_version {
+        1 => {
+            let request: InstallRequest = serde_json::from_value(value)?;
+            validate_install_request(&request)?;
+            let canonical = serde_json::to_vec(&request)?;
+            let hash = hex(&Sha256::digest(&canonical));
+            let response = cached_or_build_install(state, &request, &hash).await?;
+            ("install", request.request_id, hash, response)
+        }
+        2 => {
+            let request: RemoveRequest = serde_json::from_value(value)?;
+            validate_remove_request(&request)?;
+            let canonical = serde_json::to_vec(&request)?;
+            let hash = hex(&Sha256::digest(&canonical));
+            let response = cached_or_build_remove(state, &request, &hash).await?;
+            ("remove_plugin", request.request_id, hash, response)
+        }
+        _ => bail!("unsupported plugin builder protocol version"),
+    };
+    let response = persist_idempotent_response(
+        &state.config.state_directory,
+        operation,
+        request_id,
+        &request_hash,
+        response,
+    )?;
+    if response.len() > RESPONSE_LIMIT {
+        bail!("encoded builder response exceeds its size limit")
+    }
+    Ok(response)
+}
+
+fn validate_install_request(request: &InstallRequest) -> Result<()> {
+    if request.format_version != 1
+        || request.request_id.is_nil()
+        || request.base_generation_id.is_some_and(|id| id.is_nil())
+        || request.target_os != std::env::consts::OS
+        || request.target_arch != std::env::consts::ARCH
+    {
+        bail!("install request target, base generation, or identity is unsupported")
+    }
+    validate_plugin_id(&request.plugin_id)?;
+    semver::VersionReq::parse(&request.version_requirement)
+        .context("invalid plugin version requirement")?;
+    Ok(())
+}
+
+fn resolve_install_base_generation_id(
+    request: &InstallRequest,
+    bootstrap_base_generation_id: Option<Uuid>,
+) -> Result<Uuid> {
+    request
+        .base_generation_id
+        .or(bootstrap_base_generation_id)
+        .context("request has no base and no bootstrap generation is configured")
+}
+
+fn validate_remove_request(request: &RemoveRequest) -> Result<()> {
+    if request.format_version != REMOVE_PROTOCOL_VERSION
+        || request.operation != "remove_plugin"
+        || request.request_id.is_nil()
+        || request.base_generation_id.is_nil()
+        || request.target_os != std::env::consts::OS
+        || request.target_arch != std::env::consts::ARCH
+    {
+        bail!("removal request target, base generation, or identity is unsupported")
+    }
+    validate_plugin_id(&request.plugin_id)
+}
+
+async fn cached_or_build_install(
+    state: &BuilderState,
+    request: &InstallRequest,
+    request_hash: &str,
+) -> Result<Vec<u8>> {
+    if let Some(response) =
+        load_cached_response(state, "install", request.request_id, request_hash)?
+    {
+        return Ok(response);
+    }
+    let generation_id =
+        resolve_install_base_generation_id(request, state.config.bootstrap_base_generation_id)?;
+    let (generation, files) = build_from_base(
+        state,
+        generation_id,
+        &request.plugin_id,
+        Some(&request.version_requirement),
+    )
+    .await?;
+    let files = encode_files(files)?;
+    let digest = bundle_digest(&files)?;
+    let requirement = semver::VersionReq::parse(&request.version_requirement)?.to_string();
+    let unsigned = InstallResponse {
+        format_version: 1,
+        request_id: request.request_id,
+        plugin_id: &request.plugin_id,
+        version_requirement: &requirement,
+        base_generation_id: request.base_generation_id,
+        target_os: &request.target_os,
+        target_arch: &request.target_arch,
+        generation_id: generation,
+        artifact_sha256: &digest,
+    };
+    let signature = hex(&state
+        .response_key
+        .sign(&serde_json::to_vec(&unsigned)?)
+        .to_bytes());
+    Ok(serde_json::to_vec(&InstallEnvelope {
+        format_version: 1,
+        request_id: request.request_id,
+        plugin_id: request.plugin_id.clone(),
+        version_requirement: requirement,
+        base_generation_id: request.base_generation_id,
+        target_os: request.target_os.clone(),
+        target_arch: request.target_arch.clone(),
+        generation_id: generation,
+        artifact_sha256: digest,
+        files,
+        signature,
+    })?)
+}
+
+async fn cached_or_build_remove(
+    state: &BuilderState,
+    request: &RemoveRequest,
+    request_hash: &str,
+) -> Result<Vec<u8>> {
+    if let Some(response) =
+        load_cached_response(state, "remove_plugin", request.request_id, request_hash)?
+    {
+        return Ok(response);
+    }
+    let (generation, files) =
+        build_from_base(state, request.base_generation_id, &request.plugin_id, None).await?;
+    let files = encode_files(files)?;
+    let digest = bundle_digest(&files)?;
+    let unsigned = RemoveResponse {
+        format_version: REMOVE_PROTOCOL_VERSION,
+        operation: "remove_plugin",
+        request_id: request.request_id,
+        plugin_id: &request.plugin_id,
+        base_generation_id: request.base_generation_id,
+        target_os: &request.target_os,
+        target_arch: &request.target_arch,
+        generation_id: generation,
+        artifact_sha256: &digest,
+    };
+    let signature = hex(&state
+        .response_key
+        .sign(&serde_json::to_vec(&unsigned)?)
+        .to_bytes());
+    Ok(serde_json::to_vec(&RemoveEnvelope {
+        format_version: REMOVE_PROTOCOL_VERSION,
+        operation: "remove_plugin".into(),
+        request_id: request.request_id,
+        plugin_id: request.plugin_id.clone(),
+        base_generation_id: request.base_generation_id,
+        target_os: request.target_os.clone(),
+        target_arch: request.target_arch.clone(),
+        generation_id: generation,
+        artifact_sha256: digest,
+        files,
+        signature,
+    })?)
+}
+
+async fn build_from_base(
+    state: &BuilderState,
+    base_id: Uuid,
+    plugin_id: &str,
+    version: Option<&str>,
+) -> Result<(Uuid, Vec<GenerationFile>)> {
+    let base = state.config.base_cache.join(base_id.to_string());
+    let base_meta =
+        fs::symlink_metadata(&base).context("requested base generation is not cached")?;
+    if !base_meta.is_dir() || base_meta.file_type().is_symlink() {
+        bail!("cached base generation is not a real directory")
+    }
+    let base_manifest = verify_generation(&base, &state.generation_key.verifying_key())?;
+    if base_manifest.unsigned.id != base_id
+        || base_manifest.unsigned.target_os != std::env::consts::OS
+        || base_manifest.unsigned.target_arch != std::env::consts::ARCH
+    {
+        bail!("cached base generation identity or target does not match request")
+    }
+
+    let work = state
+        .config
+        .state_directory
+        .join(format!("work-{}-{}", base_id, Uuid::new_v4()));
+    fs::create_dir(&work).context("create private builder work directory")?;
+    #[cfg(unix)]
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
+    let result = async {
+        let closure = if let Some(version_requirement) = version {
+            let closure = work.join("registry-closure");
+            fetch_registry_closure(
+                &state.config.registry_url,
+                &state.config.registry_public_keys,
+                plugin_id,
+                version_requirement,
+                &closure,
+                false,
+            )
+            .await?;
+            Some(closure)
+        } else {
+            None
+        };
+        let replacement_ids = closure
+            .as_deref()
+            .map(closure_plugin_ids)
+            .transpose()?
+            .unwrap_or_default();
+        let mut plugin_sources =
+            copy_base_plugins(&base, &work, plugin_id, version.is_none(), &replacement_ids)?;
+        let migrations = copy_base_migrations(&base, &work)?;
+        if let Some(closure) = closure {
+            plugin_sources.extend(copy_closure_sources(&closure, &work)?);
+        }
+        let output = work.join("generation");
+        let daemon = base.join("bin/homekhelperd");
+        let web = base.join("web");
+        assemble_generation_from(&daemon, &web, &output, &plugin_sources, &migrations)?;
+        let mut changed_ids = replacement_ids.clone();
+        changed_ids.insert(plugin_id.to_owned());
+        restore_unchanged_base_payloads(&base, &output, &changed_ids, &replacement_ids)?;
+        let generation_id = build(&output, &state.generation_key, true)?;
+        let trusted = state.generation_key.verifying_key();
+        if verify_artifact(&output, &trusted)? != generation_id {
+            bail!("newly built generation did not verify")
+        }
+        let files = read_generation_bundle(&output)?;
+        Ok((generation_id, files))
+    }
+    .await;
+    let cleanup = fs::remove_dir_all(&work).context("remove builder work directory");
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => {
+            Err(error).context(format!("work cleanup also failed: {cleanup:#}"))
+        }
+    }
+}
+
+fn restore_unchanged_base_payloads(
+    base: &Path,
+    output: &Path,
+    changed_plugin_ids: &std::collections::BTreeSet<String>,
+    replacement_plugin_ids: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let mut excluded = std::collections::BTreeSet::new();
+    let mut retained_payloads = std::collections::BTreeSet::new();
+    let mut changed_payloads = std::collections::BTreeSet::new();
+    let plugin_dir = base.join("plugins");
+    if plugin_dir.exists() {
+        for entry in fs::read_dir(&plugin_dir)? {
+            let entry = entry?;
+            if entry
+                .path()
+                .extension()
+                .is_none_or(|extension| extension != "json")
+            {
+                continue;
+            }
+            let source: ExternalPluginSource = serde_json::from_slice(&fs::read(entry.path())?)?;
+            validate_plugin_id(&source.id)?;
+            safe_relative(&source.payload)?;
+            if !source.payload.starts_with("plugins/payloads/") {
+                bail!("base plugin payload is outside its managed payload directory")
+            }
+            let manifest_relative = entry
+                .path()
+                .strip_prefix(base)?
+                .to_string_lossy()
+                .into_owned();
+            if changed_plugin_ids.contains(&source.id) {
+                excluded.insert(manifest_relative);
+                changed_payloads.insert(source.payload.to_string_lossy().into_owned());
+            } else {
+                retained_payloads.insert(source.payload.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for payload in changed_payloads {
+        if !retained_payloads.contains(&payload) {
+            excluded.insert(payload);
+        }
+    }
+
+    let mut replacement_payloads = std::collections::BTreeSet::new();
+    let output_plugin_dir = output.join("plugins");
+    if output_plugin_dir.exists() {
+        for entry in fs::read_dir(&output_plugin_dir)? {
+            let entry = entry?;
+            if entry
+                .path()
+                .extension()
+                .is_none_or(|extension| extension != "json")
+            {
+                continue;
+            }
+            let source: ExternalPluginSource = serde_json::from_slice(&fs::read(entry.path())?)?;
+            if replacement_plugin_ids.contains(&source.id) {
+                safe_relative(&source.payload)?;
+                replacement_payloads.insert(source.payload.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    fn restore_tree(
+        base: &Path,
+        current: &Path,
+        output: &Path,
+        excluded: &std::collections::BTreeSet<String>,
+        retained_payloads: &std::collections::BTreeSet<String>,
+        replacement_payloads: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        for entry in fs::read_dir(current)? {
+            let entry = entry?;
+            let source_path = entry.path();
+            let relative = source_path
+                .strip_prefix(base)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let metadata = fs::symlink_metadata(&source_path)?;
+            if metadata.file_type().is_symlink() {
+                bail!("cached base generation contains a symbolic link")
+            }
+            if metadata.is_dir() {
+                restore_tree(
+                    base,
+                    &source_path,
+                    output,
+                    excluded,
+                    retained_payloads,
+                    replacement_payloads,
+                )?;
+                continue;
+            }
+            if !metadata.is_file() || relative == "generation.json" || excluded.contains(&relative)
+            {
+                continue;
+            }
+            let destination = output.join(&relative);
+            if replacement_payloads.contains(&relative) {
+                if fs::read(&source_path)? != fs::read(&destination)? {
+                    bail!("new plugin payload collides with an unchanged base payload")
+                }
+                continue;
+            }
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(source_path, destination)?;
+        }
+        Ok(())
+    }
+
+    restore_tree(
+        base,
+        base,
+        output,
+        &excluded,
+        &retained_payloads,
+        &replacement_payloads,
+    )
+}
+
+fn copy_base_plugins(
+    base: &Path,
+    work: &Path,
+    replace_id: &str,
+    removing: bool,
+    replacement_ids: &std::collections::BTreeSet<String>,
+) -> Result<Vec<PathBuf>> {
+    let destination_root = work.join("sources");
+    fs::create_dir(&destination_root)?;
+    let source_root = base.join("plugins");
+    if !source_root.exists() {
+        if removing {
+            bail!("requested plugin is not installed in the base generation")
+        }
+        return Ok(Vec::new());
+    }
+    let mut found_target = false;
+    let mut sources = Vec::new();
+    for entry in fs::read_dir(&source_root)? {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.is_dir()
+            && entry.file_name() == "payloads"
+            && !metadata.file_type().is_symlink()
+        {
+            continue;
+        }
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || entry.path().extension().is_none_or(|ext| ext != "json")
+        {
+            bail!("base plugin directory contains an unsupported object")
+        }
+        let source: ExternalPluginSource = serde_json::from_slice(&fs::read(entry.path())?)?;
+        validate_plugin_id(&source.id)?;
+        if source.id == replace_id {
+            found_target = true;
+            continue;
+        }
+        if replacement_ids.contains(&source.id) {
+            continue;
+        }
+        let payload_relative = source.payload.clone();
+        safe_relative(&payload_relative)?;
+        let payload = base.join(&payload_relative);
+        let payload_meta = fs::symlink_metadata(&payload)?;
+        if !payload_meta.is_file() || payload_meta.file_type().is_symlink() {
+            bail!("base plugin payload is missing or unsafe")
+        }
+        let directory = destination_root.join(&source.id);
+        fs::create_dir(&directory)?;
+        fs::copy(payload, directory.join("payload"))?;
+        let normalized = ExternalPluginSource {
+            payload: PathBuf::from("payload"),
+            ..source
+        };
+        let manifest_path = directory.join("plugin.json");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&normalized)?)?;
+        sources.push(manifest_path);
+    }
+    if !found_target && removing {
+        bail!("requested plugin is not installed in the base generation")
+    }
+    Ok(sources)
+}
+
+fn copy_closure_sources(closure: &Path, work: &Path) -> Result<Vec<PathBuf>> {
+    let destination_root = work.join("sources");
+    let mut sources = Vec::new();
+    for plugin in fs::read_dir(closure)? {
+        let plugin = plugin?;
+        if !plugin.file_type()?.is_dir() || plugin.file_type()?.is_symlink() {
+            bail!("registry closure contains an unsupported object")
+        }
+        for version in fs::read_dir(plugin.path())? {
+            let version = version?;
+            if !version.file_type()?.is_dir() || version.file_type()?.is_symlink() {
+                bail!("registry closure package is not a directory")
+            }
+            let manifest_path = version.path().join("plugin.json");
+            let source: ExternalPluginSource = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+            let payload = version.path().join(&source.payload);
+            let metadata = fs::symlink_metadata(&payload)?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                bail!("registry package payload is missing or unsafe")
+            }
+            let id_directory = destination_root.join(&source.id);
+            if id_directory.exists() {
+                bail!("registry closure duplicates a base plugin identity")
+            }
+            fs::create_dir(&id_directory)?;
+            fs::copy(payload, id_directory.join("payload"))?;
+            let normalized = ExternalPluginSource {
+                payload: PathBuf::from("payload"),
+                ..source
+            };
+            let output_manifest = id_directory.join("plugin.json");
+            fs::write(&output_manifest, serde_json::to_vec_pretty(&normalized)?)?;
+            sources.push(output_manifest);
+        }
+    }
+    Ok(sources)
+}
+
+fn closure_plugin_ids(closure: &Path) -> Result<std::collections::BTreeSet<String>> {
+    let mut ids = std::collections::BTreeSet::new();
+    for plugin in fs::read_dir(closure)? {
+        let plugin = plugin?;
+        for version in fs::read_dir(plugin.path())? {
+            let version = version?;
+            let source: ExternalPluginSource =
+                serde_json::from_slice(&fs::read(version.path().join("plugin.json"))?)?;
+            validate_plugin_id(&source.id)?;
+            if !ids.insert(source.id) {
+                bail!("registry closure contains duplicate plugin identities")
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn copy_base_migrations(base: &Path, work: &Path) -> Result<Vec<PathBuf>> {
+    let source = base.join("migrations");
+    if !source.exists() {
+        return Ok(Vec::new());
+    }
+    let destination = work.join("migrations");
+    fs::create_dir(&destination)?;
+    let mut migrations = Vec::new();
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            bail!("base generation contains an unsupported migration object")
+        }
+        safe_migration_source(&entry.path())?;
+        let output = destination.join(entry.file_name());
+        fs::copy(entry.path(), &output)?;
+        migrations.push(output);
+    }
+    Ok(migrations)
+}
+
+fn read_generation_bundle(root: &Path) -> Result<Vec<GenerationFile>> {
+    fn walk(root: &Path, current: &Path, output: &mut Vec<GenerationFile>) -> Result<()> {
+        for entry in fs::read_dir(current)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                bail!("builder output contains a symbolic link")
+            }
+            if metadata.is_dir() {
+                walk(root, &path, output)?;
+            } else if metadata.is_file() {
+                output.push(GenerationFile {
+                    path: relative,
+                    contents: fs::read(path)?,
+                });
+                if output.len() > FILE_LIMIT {
+                    bail!("builder output exceeds the file count limit")
+                }
+            } else {
+                bail!("builder output contains a non-regular payload")
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(root, root, &mut files)?;
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let bytes = files.iter().try_fold(0usize, |total, file| {
+        total
+            .checked_add(file.contents.len())
+            .context("builder output size overflow")
+    })?;
+    if files.is_empty() || bytes > DECODED_LIMIT {
+        bail!("builder output exceeds the decoded artifact size limit")
+    }
+    Ok(files)
+}
+
+fn encode_files(files: Vec<GenerationFile>) -> Result<Vec<EncodedFile>> {
+    if files.len() > FILE_LIMIT {
+        bail!("builder output exceeds the file count limit")
+    }
+    Ok(files
+        .into_iter()
+        .map(|file| EncodedFile {
+            path: file.path,
+            data_base64: BASE64.encode(file.contents),
+        })
+        .collect())
+}
+
+fn bundle_digest(files: &[EncodedFile]) -> Result<String> {
+    let mut ordered = files.iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut hasher = Sha256::new();
+    let mut previous: Option<&str> = None;
+    for file in ordered {
+        let decoded = BASE64.decode(&file.data_base64)?;
+        if file.path.is_empty()
+            || file.path.len() > 512
+            || file
+                .path
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            || previous == Some(file.path.as_str())
+        {
+            bail!("builder output contains duplicate or unsafe paths")
+        }
+        previous = Some(&file.path);
+        hasher.update((file.path.len() as u64).to_be_bytes());
+        hasher.update(file.path.as_bytes());
+        hasher.update((decoded.len() as u64).to_be_bytes());
+        hasher.update(decoded);
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+fn load_cached_response(
+    state: &BuilderState,
+    operation: &str,
+    request_id: Uuid,
+    request_hash: &str,
+) -> Result<Option<Vec<u8>>> {
+    let database = state.config.state_directory.join("requests.sqlite3");
+    let connection = rusqlite::Connection::open(database)?;
+    let record: Option<(String, Vec<u8>)> = connection.query_row(
+        "SELECT request_sha256, response_json FROM builder_responses WHERE operation = ?1 AND request_id = ?2",
+        rusqlite::params![operation, request_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    match record {
+        Some((stored_hash, response)) if stored_hash == request_hash => Ok(Some(response)),
+        Some(_) => bail!("request ID was already used with different fields"),
+        None => Ok(None),
+    }
+}
+
+fn persist_idempotent_response(
+    state_dir: &Path,
+    operation: &str,
+    request_id: Uuid,
+    request_hash: &str,
+    response: Vec<u8>,
+) -> Result<Vec<u8>> {
+    if response.len() > RESPONSE_LIMIT {
+        bail!("encoded builder response exceeds its size limit")
+    }
+    let connection = rusqlite::Connection::open(state_dir.join("requests.sqlite3"))?;
+    let transaction = connection.unchecked_transaction()?;
+    let existing: Option<(String, Vec<u8>)> = transaction.query_row(
+        "SELECT request_sha256, response_json FROM builder_responses WHERE operation = ?1 AND request_id = ?2",
+        rusqlite::params![operation, request_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((stored_hash, existing_response)) = existing {
+        if stored_hash != request_hash {
+            bail!("request ID was already used with different fields")
+        }
+        return Ok(existing_response);
+    }
+    let (entry_count, cached_bytes): (i64, i64) = transaction.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(length(response_json)), 0) FROM builder_responses",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if entry_count >= CACHE_ENTRY_LIMIT
+        || cached_bytes.saturating_add(response.len() as i64) > CACHE_BYTE_LIMIT
+    {
+        bail!("builder idempotency cache reached its configured storage limit")
+    }
+    transaction.execute(
+        "INSERT INTO builder_responses(operation, request_id, request_sha256, response_json) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![operation, request_id.to_string(), request_hash, response],
+    )?;
+    transaction.commit()?;
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_request_bootstrap_base_is_resolved_and_targets_are_valid() {
+        let id = Uuid::new_v4();
+        let valid = InstallRequest {
+            format_version: 1,
+            request_id: id,
+            plugin_id: "example.notify".into(),
+            version_requirement: "^1.0".into(),
+            base_generation_id: Some(Uuid::new_v4()),
+            target_os: std::env::consts::OS.into(),
+            target_arch: std::env::consts::ARCH.into(),
+        };
+        validate_install_request(&valid).unwrap();
+        let mut no_base = valid.clone();
+        no_base.base_generation_id = None;
+        validate_install_request(&no_base).unwrap();
+        assert!(resolve_install_base_generation_id(&no_base, None).is_err());
+        let bootstrap = Uuid::new_v4();
+        assert_eq!(
+            resolve_install_base_generation_id(&no_base, Some(bootstrap)).unwrap(),
+            bootstrap
+        );
+        let mut wrong_target = valid.clone();
+        wrong_target.target_arch = "foreign-target".into();
+        assert!(validate_install_request(&wrong_target).is_err());
+        assert!(serde_json::from_str::<InstallRequest>(
+            r#"{"format_version":1,"request_id":"00000000-0000-0000-0000-000000000001","plugin_id":"example.notify","version_requirement":"*","base_generation_id":null,"target_os":"linux","target_arch":"x86_64","command":"bad"}"#
+        ).is_err());
+    }
+
+    #[test]
+    fn removal_requires_the_exact_v2_contract() {
+        let request = RemoveRequest {
+            format_version: REMOVE_PROTOCOL_VERSION,
+            operation: "remove_plugin".into(),
+            request_id: Uuid::new_v4(),
+            plugin_id: "example.notify".into(),
+            base_generation_id: Uuid::new_v4(),
+            target_os: std::env::consts::OS.into(),
+            target_arch: std::env::consts::ARCH.into(),
+        };
+        validate_remove_request(&request).unwrap();
+        let mut wrong_version = request.clone();
+        wrong_version.format_version = 1;
+        assert!(validate_remove_request(&wrong_version).is_err());
+        let mut wrong_operation = request;
+        wrong_operation.operation = "install_plugin".into();
+        assert!(validate_remove_request(&wrong_operation).is_err());
+    }
+
+    #[tokio::test]
+    async fn request_authentication_is_required_before_work_permit() {
+        let state_dir = std::env::temp_dir().join(format!("corec-builder-auth-{}", Uuid::new_v4()));
+        fs::create_dir(&state_dir).unwrap();
+        let state = BuilderState {
+            config: BuilderConfig {
+                bind: SocketAddr::from(([127, 0, 0, 1], 9444)),
+                base_cache: state_dir.clone(),
+                state_directory: state_dir.clone(),
+                auth_token_file: state_dir.join("auth.token"),
+                bootstrap_base_generation_id: None,
+                registry_url: "https://registry.invalid/index.json".into(),
+                registry_public_keys: Vec::new(),
+                generation_signing_key: state_dir.join("generation.key"),
+                response_signing_key: state_dir.join("response.key"),
+            },
+            gate: Arc::new(Semaphore::new(1)),
+            generation_key: Arc::new(SigningKey::from_bytes(&[1; 32])),
+            response_key: Arc::new(SigningKey::from_bytes(&[2; 32])),
+            auth_token: Arc::from(TEST_BUILDER_TOKEN.as_bytes()),
+        };
+        let occupied = Arc::clone(&state.gate).try_acquire_owned().unwrap();
+        let unauthorized =
+            handle_request(State(state.clone()), HeaderMap::new(), Bytes::new()).await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let mut valid = HeaderMap::new();
+        valid.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {TEST_BUILDER_TOKEN}").parse().unwrap(),
+        );
+        let busy = handle_request(State(state.clone()), valid, Bytes::new()).await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(occupied);
+        let mut valid = HeaderMap::new();
+        valid.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {TEST_BUILDER_TOKEN}").parse().unwrap(),
+        );
+        let accepted = handle_request(State(state), valid, Bytes::from_static(b"{}")).await;
+        assert_eq!(accepted.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        fs::remove_dir_all(state_dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_digest_matches_the_daemon_field_length_framing() {
+        let files = vec![
+            EncodedFile {
+                path: "z.txt".into(),
+                data_base64: BASE64.encode(b"z"),
+            },
+            EncodedFile {
+                path: "a.txt".into(),
+                data_base64: BASE64.encode(b"ab"),
+            },
+        ];
+        let actual = bundle_digest(&files).unwrap();
+        let mut hasher = Sha256::new();
+        for (path, data) in [("a.txt", b"ab".as_slice()), ("z.txt", b"z".as_slice())] {
+            hasher.update((path.len() as u64).to_be_bytes());
+            hasher.update(path.as_bytes());
+            hasher.update((data.len() as u64).to_be_bytes());
+            hasher.update(data);
+        }
+        assert_eq!(actual, hex(&hasher.finalize()));
+    }
+
+    #[test]
+    fn durable_request_cache_replays_exact_bytes_and_rejects_id_reuse() {
+        let state = std::env::temp_dir().join(format!("corec-builder-cache-{}", Uuid::new_v4()));
+        fs::create_dir(&state).unwrap();
+        let database = rusqlite::Connection::open(state.join("requests.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE builder_responses (
+                     operation TEXT NOT NULL,
+                     request_id TEXT NOT NULL,
+                     request_sha256 TEXT NOT NULL,
+                     response_json BLOB NOT NULL,
+                     PRIMARY KEY(operation, request_id)
+                 );",
+            )
+            .unwrap();
+        drop(database);
+
+        let request_id = Uuid::new_v4();
+        let response = b"{\"signed\":true}".to_vec();
+        assert_eq!(
+            persist_idempotent_response(&state, "install", request_id, "same", response.clone())
+                .unwrap(),
+            response
+        );
+        assert_eq!(
+            load_cached_response(
+                &BuilderState {
+                    config: BuilderConfig {
+                        bind: SocketAddr::from(([127, 0, 0, 1], 9444)),
+                        base_cache: state.clone(),
+                        state_directory: state.clone(),
+                        auth_token_file: state.join("auth.token"),
+                        bootstrap_base_generation_id: None,
+                        registry_url: "https://registry.invalid/index.json".into(),
+                        registry_public_keys: Vec::new(),
+                        generation_signing_key: state.join("generation.key"),
+                        response_signing_key: state.join("response.key"),
+                    },
+                    gate: Arc::new(Semaphore::new(1)),
+                    generation_key: Arc::new(SigningKey::from_bytes(&[1; 32])),
+                    response_key: Arc::new(SigningKey::from_bytes(&[2; 32])),
+                    auth_token: Arc::from(TEST_BUILDER_TOKEN.as_bytes()),
+                },
+                "install",
+                request_id,
+                "same"
+            )
+            .unwrap(),
+            Some(response.clone())
+        );
+        assert!(
+            persist_idempotent_response(
+                &state,
+                "install",
+                request_id,
+                "different",
+                b"other".to_vec()
+            )
+            .is_err()
+        );
+        assert!(
+            persist_idempotent_response(
+                &state,
+                "remove_plugin",
+                request_id,
+                "different",
+                b"other".to_vec()
+            )
+            .is_ok()
+        );
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn base_generation_payloads_are_restored_byte_for_byte_before_resigning() {
+        let root = std::env::temp_dir().join(format!("corec-builder-preserve-{}", Uuid::new_v4()));
+        let base = root.join("base");
+        let output = root.join("output");
+        fs::create_dir_all(base.join("bin")).unwrap();
+        fs::create_dir_all(base.join("web")).unwrap();
+        fs::create_dir_all(base.join("plugins/payloads")).unwrap();
+        fs::write(base.join("generation.json"), b"old manifest").unwrap();
+        fs::write(base.join("bin/homekhelperd"), b"daemon bytes").unwrap();
+        fs::write(base.join("web/index.html"), b"web bytes").unwrap();
+        fs::write(base.join("plugins/payloads/keep.wasm"), b"plugin bytes").unwrap();
+        let source = ExternalPluginSource {
+            format_version: 1,
+            plugin_api_version: EXTERNAL_PLUGIN_API_VERSION,
+            id: "example.keep".into(),
+            name: "Keep".into(),
+            version: "1.0.0".into(),
+            kind: ExternalPluginKind::Wasm,
+            payload: PathBuf::from("plugins/payloads/keep.wasm"),
+            export: Some("run".into()),
+            invocation_abi_version: None,
+            input_schema: None,
+            capabilities: Vec::new(),
+            fuel: None,
+            max_memory_bytes: None,
+            dependencies: BTreeMap::new(),
+        };
+        let original_manifest = serde_json::to_vec(&source).unwrap();
+        fs::write(base.join("plugins/example.keep.json"), &original_manifest).unwrap();
+        copy_directory_without_links(&base, &output).unwrap();
+        fs::write(output.join("generation.json"), b"new manifest").unwrap();
+        fs::write(output.join("bin/homekhelperd"), b"wrong daemon bytes").unwrap();
+        fs::write(output.join("web/index.html"), b"wrong web bytes").unwrap();
+        fs::write(
+            output.join("plugins/example.keep.json"),
+            serde_json::to_vec_pretty(&source).unwrap(),
+        )
+        .unwrap();
+
+        restore_unchanged_base_payloads(
+            &base,
+            &output,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(output.join("generation.json")).unwrap(),
+            b"new manifest"
+        );
+        assert_eq!(
+            fs::read(output.join("bin/homekhelperd")).unwrap(),
+            b"daemon bytes"
+        );
+        assert_eq!(
+            fs::read(output.join("web/index.html")).unwrap(),
+            b"web bytes"
+        );
+        assert_eq!(
+            fs::read(output.join("plugins/example.keep.json")).unwrap(),
+            original_manifest
+        );
+        assert_eq!(
+            fs::read(output.join("plugins/payloads/keep.wasm")).unwrap(),
+            b"plugin bytes"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

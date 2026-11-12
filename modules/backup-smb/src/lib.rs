@@ -7,20 +7,34 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupSource};
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
+    InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
+    PluginTier,
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
 const PLANS_NAMESPACE: &str = "backup.smb.plans";
+const SMB_BACKUP_MANIFEST: &str = ".homekhelper-smb-manifest.json";
+const SMB_BACKUP_MANIFEST_SCHEMA: u32 = 1;
+const SMB_BACKUP_MANIFEST_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const SMB_BACKUP_MAX_FILES: usize = 100_000;
+static LAST_VERSION_NANOS: AtomicU64 = AtomicU64::new(0);
 
 /// A versioned backup stored below an already mounted CIFS share.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -39,6 +53,19 @@ pub struct SmbBackupPlan {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SmbBackupVersion {
     pub version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct SmbBackupManifest {
+    schema_version: u32,
+    files: Vec<SmbBackupManifestFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct SmbBackupManifestFile {
+    path: String,
+    size: u64,
+    sha256: String,
 }
 
 /// Host-specific proof that a resolved directory is a CIFS/SMB mount point.
@@ -116,9 +143,11 @@ fn unescape_mountinfo_path(value: &str) -> PathBuf {
 
 pub struct BackupSmbPlugin {
     source_root: PathBuf,
+    files_root: Option<PathBuf>,
     mount_root: PathBuf,
     inspector: Arc<dyn SmbMountInspector>,
     state: RwLock<Option<StateStore>>,
+    snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>>,
 }
 
 impl BackupSmbPlugin {
@@ -133,10 +162,24 @@ impl BackupSmbPlugin {
     ) -> Self {
         Self {
             source_root: source_root.into(),
+            files_root: None,
             mount_root: mount_root.into(),
             inspector,
             state: RwLock::new(None),
+            snapshot_manager: None,
         }
+    }
+
+    /// Expose the managed file-explorer root through the explicit `files/<path>` prefix.
+    /// Unprefixed plan sources keep their existing managed-data meaning.
+    pub fn with_files_root(mut self, files_root: impl Into<PathBuf>) -> Self {
+        self.files_root = Some(files_root.into());
+        self
+    }
+
+    pub fn with_snapshot_manager(mut self, manager: Arc<dyn AppVolumeSnapshotManager>) -> Self {
+        self.snapshot_manager = Some(manager);
+        self
     }
 
     fn store(&self) -> Result<StateStore> {
@@ -173,14 +216,26 @@ impl BackupSmbPlugin {
         if !plan.enabled {
             bail!("SMB backup plan is disabled")
         }
+        let prepared = BackupSource::prepare(
+            &plan.source,
+            &self.source_root,
+            self.files_root.as_deref(),
+            self.snapshot_manager.clone(),
+        )
+        .await?;
+        let app_volume = matches!(prepared.source(), BackupSource::AppVolume(_));
+        let source = app_volume.then(|| prepared.path().to_path_buf());
         let source_root = self.source_root.clone();
+        let files_root = self.files_root.clone();
         let mount_root = self.mount_root.clone();
         let inspector = self.inspector.clone();
-        tokio::task::spawn_blocking(move || {
-            run_smb_backup(source_root, mount_root, inspector, plan)
+        let operation = tokio::task::spawn_blocking(move || {
+            run_smb_backup_from_source(source, source_root, files_root, mount_root, inspector, plan)
         })
         .await
-        .map_err(|_| anyhow!("SMB backup worker terminated unexpectedly"))?
+        .map_err(|_| anyhow!("SMB backup worker terminated unexpectedly"))
+        .and_then(|result| result);
+        prepared.finish(operation).await
     }
 }
 
@@ -227,8 +282,30 @@ pub fn validate_plan(plan: &SmbBackupPlan) -> Result<()> {
     Ok(())
 }
 
-fn existing_directory(root: &Path, relative: &str, label: &str) -> Result<PathBuf> {
+fn existing_directory_with_files(
+    data_root: &Path,
+    files_root: Option<&Path>,
+    relative: &str,
+    label: &str,
+) -> Result<PathBuf> {
     validate_relative_path(relative, label)?;
+    if relative == "files" || relative == "files/" {
+        bail!("{label} must name a folder below files/")
+    }
+    let (root, relative) = if let Some(relative) = relative.strip_prefix("files/") {
+        if !Path::new(relative)
+            .components()
+            .any(|component| matches!(component, Component::Normal(_)))
+        {
+            bail!("{label} must name a folder below files/")
+        }
+        (
+            files_root.context("managed file-explorer source root is unavailable")?,
+            relative,
+        )
+    } else {
+        (data_root, relative)
+    };
     let root = fs::canonicalize(root).with_context(|| format!("resolve {label} root"))?;
     let path = root.join(relative);
     let metadata = fs::symlink_metadata(&path).with_context(|| format!("inspect {label}"))?;
@@ -309,7 +386,31 @@ fn existing_destination_directory(mount: &Path, relative: &str) -> Result<Option
     Ok(Some(destination))
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> Result<(u64, u64)> {
+fn manifest_relative_path(path: &Path) -> Result<String> {
+    path.components()
+        .map(|component| match component {
+            Component::Normal(value) => {
+                let value = value
+                    .to_str()
+                    .context("SMB backup path is not valid UTF-8")?;
+                if value.contains('\\') {
+                    bail!("SMB backup path contains a non-portable backslash")
+                }
+                Ok(value.to_owned())
+            }
+            _ => bail!("SMB backup manifest path contains an invalid component"),
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|components| components.join("/"))
+}
+
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    relative: &Path,
+    manifest: &mut Vec<SmbBackupManifestFile>,
+    exclude_manifest: bool,
+) -> Result<(u64, u64)> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         bail!("SMB backup source must be a non-symlink directory")
@@ -321,18 +422,45 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(u64, u64)> {
         let entry = entry?;
         let source = entry.path();
         let target = destination.join(entry.file_name());
+        let child_relative = relative.join(entry.file_name());
+        if exclude_manifest
+            && relative.as_os_str().is_empty()
+            && entry.file_name() == SMB_BACKUP_MANIFEST
+        {
+            continue;
+        }
+        if !exclude_manifest
+            && relative.as_os_str().is_empty()
+            && entry.file_name() == SMB_BACKUP_MANIFEST
+        {
+            bail!("SMB backup source contains the reserved HomeKhelper manifest filename")
+        }
         let metadata = fs::symlink_metadata(&source)?;
         if metadata.file_type().is_symlink() {
             bail!("SMB backup refuses symbolic links")
         }
         if metadata.is_dir() {
-            let (child_files, child_bytes) = copy_tree(&source, &target)?;
+            let (child_files, child_bytes) = copy_tree(
+                &source,
+                &target,
+                &child_relative,
+                manifest,
+                exclude_manifest,
+            )?;
             files += child_files;
             bytes += child_bytes;
         } else if metadata.is_file() {
-            fs::copy(&source, &target)?;
+            let copied = copy_regular_file(&source, &target)?;
+            bytes += copied.size;
+            manifest.push(SmbBackupManifestFile {
+                path: manifest_relative_path(&child_relative)?,
+                size: copied.size,
+                sha256: copied.sha256,
+            });
             files += 1;
-            bytes += metadata.len();
+            if manifest.len() > SMB_BACKUP_MAX_FILES {
+                bail!("SMB backup exceeds the file-count limit")
+            }
         } else {
             bail!("SMB backup source contains unsupported filesystem entry")
         }
@@ -340,11 +468,440 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(u64, u64)> {
     Ok((files, bytes))
 }
 
+/// Copy one file through an opened source handle. `O_NOFOLLOW` closes the race between the
+/// directory walk's `symlink_metadata` check and opening the file; the before/after metadata
+/// comparison rejects ordinary concurrent modifications instead of publishing a mixed copy.
+struct CopiedFile {
+    size: u64,
+    sha256: String,
+}
+
+fn copy_regular_file(source: &Path, destination: &Path) -> Result<CopiedFile> {
+    let mut source_options = fs::OpenOptions::new();
+    source_options.read(true);
+    #[cfg(unix)]
+    source_options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut source_file = source_options
+        .open(source)
+        .with_context(|| format!("open SMB backup source file {}", source.display()))?;
+    let before = source_file
+        .metadata()
+        .context("inspect opened SMB backup source")?;
+    if !before.is_file() {
+        bail!("SMB backup source changed to a non-regular file")
+    }
+
+    let mut destination_options = fs::OpenOptions::new();
+    destination_options.write(true).create_new(true);
+    #[cfg(unix)]
+    destination_options.mode(0o600);
+    let mut destination_file = destination_options
+        .open(destination)
+        .with_context(|| format!("create SMB backup file {}", destination.display()))?;
+    let mut bytes = 0_u64;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = source_file
+            .read(&mut buffer)
+            .context("read SMB backup source file")?;
+        if read == 0 {
+            break;
+        }
+        destination_file
+            .write_all(&buffer[..read])
+            .context("write SMB backup destination file")?;
+        hasher.update(&buffer[..read]);
+        bytes = bytes
+            .checked_add(read as u64)
+            .context("SMB backup file size overflow")?;
+    }
+
+    let after = source_file
+        .metadata()
+        .context("recheck opened SMB backup source")?;
+    if !source_metadata_stable(&before, &after)? {
+        bail!("SMB backup source file changed while it was being copied")
+    }
+    destination_file
+        .sync_all()
+        .context("synchronize SMB backup destination file")?;
+    Ok(CopiedFile {
+        size: bytes,
+        sha256: format!("{:x}", hasher.finalize()),
+    })
+}
+
+fn source_metadata_stable(before: &fs::Metadata, after: &fs::Metadata) -> Result<bool> {
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.mode() == after.mode()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(true)
+    }
+}
+
+fn collect_payload(
+    current: &Path,
+    relative: &Path,
+    output: &mut Vec<SmbBackupManifestFile>,
+) -> Result<()> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        let child_relative = relative.join(entry.file_name());
+        if relative.as_os_str().is_empty() && entry.file_name() == SMB_BACKUP_MANIFEST {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            bail!("SMB backup version contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            collect_payload(&path, &child_relative, output)?;
+        } else if metadata.is_file() {
+            let copied = hash_regular_file(&path)?;
+            output.push(SmbBackupManifestFile {
+                path: manifest_relative_path(&child_relative)?,
+                size: copied.size,
+                sha256: copied.sha256,
+            });
+            if output.len() > SMB_BACKUP_MAX_FILES {
+                bail!("SMB backup version exceeds the file-count limit")
+            }
+        } else {
+            bail!("SMB backup version contains an unsupported filesystem entry")
+        }
+    }
+    Ok(())
+}
+
+fn hash_regular_file(path: &Path) -> Result<CopiedFile> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("open SMB backup version file {}", path.display()))?;
+    let before = file.metadata().context("inspect SMB backup version file")?;
+    if !before.is_file() {
+        bail!("SMB backup version contains a non-regular file")
+    }
+    let mut hasher = Sha256::new();
+    let mut size = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .context("read SMB backup version file")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size = size
+            .checked_add(read as u64)
+            .context("SMB backup version file size overflow")?;
+    }
+    let after = file.metadata().context("recheck SMB backup version file")?;
+    if !source_metadata_stable(&before, &after)? {
+        bail!("SMB backup version file changed while it was being read")
+    }
+    Ok(CopiedFile {
+        size,
+        sha256: format!("{:x}", hasher.finalize()),
+    })
+}
+
+fn verify_smb_backup_version(version_root: &Path) -> Result<SmbBackupManifest> {
+    let root_metadata = fs::symlink_metadata(version_root).context("inspect SMB backup version")?;
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        bail!("SMB backup version is not a real directory")
+    }
+    let root = fs::canonicalize(version_root).context("resolve SMB backup version")?;
+    let manifest_path = root.join(SMB_BACKUP_MANIFEST);
+    let manifest_metadata =
+        fs::symlink_metadata(&manifest_path).context("inspect SMB backup integrity manifest")?;
+    if manifest_metadata.file_type().is_symlink()
+        || !manifest_metadata.is_file()
+        || manifest_metadata.len() > SMB_BACKUP_MANIFEST_MAX_BYTES
+    {
+        bail!("SMB backup integrity manifest is missing or invalid")
+    }
+    let manifest: SmbBackupManifest = serde_json::from_slice(
+        &fs::read(&manifest_path).context("read SMB backup integrity manifest")?,
+    )
+    .context("parse SMB backup integrity manifest")?;
+    if manifest.schema_version != SMB_BACKUP_MANIFEST_SCHEMA
+        || manifest.files.len() > SMB_BACKUP_MAX_FILES
+    {
+        bail!("SMB backup integrity manifest version or size is unsupported")
+    }
+    let mut expected = manifest.files.clone();
+    for file in &expected {
+        let path = Path::new(&file.path);
+        if file.path.is_empty()
+            || file.path.contains('\\')
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+            || file.sha256.len() != 64
+            || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("SMB backup integrity manifest contains an invalid file entry")
+        }
+    }
+    expected.sort();
+    if expected.windows(2).any(|pair| pair[0].path == pair[1].path) {
+        bail!("SMB backup integrity manifest contains duplicate paths")
+    }
+    let mut actual = Vec::new();
+    collect_payload(&root, Path::new(""), &mut actual)?;
+    actual.sort();
+    if actual != expected {
+        bail!("SMB backup integrity verification failed")
+    }
+    Ok(manifest)
+}
+
+fn write_smb_backup_manifest(root: &Path, manifest: &SmbBackupManifest) -> Result<()> {
+    let bytes = serde_json::to_vec(manifest).context("serialize SMB backup integrity manifest")?;
+    if bytes.len() as u64 > SMB_BACKUP_MANIFEST_MAX_BYTES {
+        bail!("SMB backup integrity manifest exceeds its size limit")
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(root.join(SMB_BACKUP_MANIFEST))
+        .context("create SMB backup integrity manifest")?;
+    file.write_all(&bytes)
+        .context("write SMB backup integrity manifest")?;
+    file.sync_all()
+        .context("synchronize SMB backup integrity manifest")?;
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)
+        .context("open SMB directory for synchronization")?
+        .sync_all()
+        .context("synchronize SMB directory")?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn publish_no_replace(source: &Path, destination: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let source = CString::new(source.as_os_str().as_bytes())
+            .context("SMB staging path contains a NUL byte")?;
+        let destination = CString::new(destination.as_os_str().as_bytes())
+            .context("SMB publication path contains a NUL byte")?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: the paths are valid NUL-terminated strings kept alive through the call; the
+        // kernel resolves the absolute paths and refuses to replace an existing destination.
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: the paths are valid NUL-terminated strings kept alive through the call;
+        // RENAME_EXCL refuses to replace an existing destination.
+        let result =
+            unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let result = {
+            let _ = (source, destination);
+            bail!("atomic SMB publication is unsupported on this platform")
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("publish SMB data atomically without replacement");
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (source, destination);
+        bail!("atomic SMB publication is unsupported on this platform")
+    }
+}
+
+fn cleanup_restore_staging(parent: &Path, staging: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(staging) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect failed SMB restore staging"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("failed SMB restore staging path is not a real directory")
+    }
+    let parent = fs::canonicalize(parent).context("resolve SMB restore parent")?;
+    let staging = fs::canonicalize(staging).context("resolve failed SMB restore staging")?;
+    if staging.parent() != Some(parent.as_path()) {
+        bail!("failed SMB restore staging escaped its managed parent")
+    }
+    fs::remove_dir_all(staging).context("remove failed SMB restore staging")
+}
+
+fn resolve_restore_target(files_root: &Path, relative: &str) -> Result<PathBuf> {
+    validate_relative_path(relative, "SMB restore destination")?;
+    let root = fs::canonicalize(files_root).context("resolve managed Files root")?;
+    let target = root.join(relative);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => bail!("SMB restore destination exists; overwrite is not supported"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect SMB restore destination"),
+    }
+    let parent = target
+        .parent()
+        .context("SMB restore destination has no parent")?;
+    let parent = fs::canonicalize(parent).context("resolve SMB restore parent")?;
+    if !parent.starts_with(&root) {
+        bail!("SMB restore destination escapes the managed Files root")
+    }
+    Ok(target)
+}
+
+fn version_directory(
+    mount_root: &Path,
+    inspector: &dyn SmbMountInspector,
+    plan: &SmbBackupPlan,
+    version: &str,
+) -> Result<PathBuf> {
+    if !is_version(version) {
+        bail!("SMB backup version id is invalid")
+    }
+    let mount = cifs_mount(mount_root, &plan.mount_id, inspector)?;
+    let Some(destination) = existing_destination_directory(&mount, &plan.destination)? else {
+        bail!("SMB backup destination does not exist")
+    };
+    let path = destination.join(version);
+    let metadata = fs::symlink_metadata(&path).context("inspect SMB backup version")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("SMB backup version is not a real directory")
+    }
+    let path = fs::canonicalize(path).context("resolve SMB backup version")?;
+    if !path.starts_with(&destination) {
+        bail!("SMB backup version escapes its destination")
+    }
+    Ok(path)
+}
+
+fn restore_smb_backup(
+    mount_root: &Path,
+    inspector: &dyn SmbMountInspector,
+    plan: &SmbBackupPlan,
+    version: &str,
+    files_root: &Path,
+    destination: &str,
+) -> Result<serde_json::Value> {
+    let relative = destination
+        .strip_prefix("files/")
+        .context("SMB restore destination must be below files/")?;
+    validate_relative_path(relative, "SMB restore destination")?;
+    let version_root = version_directory(mount_root, inspector, plan, version)?;
+    let manifest =
+        verify_smb_backup_version(&version_root).context("verify SMB backup before restore")?;
+    let target = resolve_restore_target(files_root, relative)?;
+    let parent = target
+        .parent()
+        .context("SMB restore destination has no parent")?;
+    let name = target
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("SMB restore destination name is invalid")?;
+    let staging = parent.join(format!(
+        ".{name}.homekhelper-smb-restore-{}.staging",
+        Uuid::new_v4()
+    ));
+    match fs::symlink_metadata(&staging) {
+        Ok(_) => bail!("SMB restore staging collision"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect SMB restore staging"),
+    }
+    let staged = (|| {
+        let (files, bytes) = copy_tree(
+            &version_root,
+            &staging,
+            Path::new(""),
+            &mut Vec::new(),
+            true,
+        )?;
+        let mut staged_manifest = Vec::new();
+        collect_payload(&staging, Path::new(""), &mut staged_manifest)?;
+        staged_manifest.sort();
+        let mut expected = manifest.files.clone();
+        expected.sort();
+        if staged_manifest != expected {
+            bail!("SMB backup changed while it was being restored")
+        }
+        sync_directory(&staging).context("synchronize restored SMB data")?;
+        publish_no_replace(&staging, &target)
+            .context("publish SMB restore atomically without replacement")?;
+        sync_directory(parent).context("synchronize SMB restore publication")?;
+        Ok(serde_json::json!({
+            "id": plan.id,
+            "version": version,
+            "destination": destination,
+            "files_restored": files,
+            "bytes_restored": bytes,
+            "overwrite_policy": "never",
+        }))
+    })();
+    match staged {
+        Ok(report) => Ok(report),
+        Err(error) => match cleanup_restore_staging(parent, &staging) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!(
+                "SMB restore failed; staging cleanup also failed at {}: {cleanup:#}",
+                staging.display()
+            ))),
+        },
+    }
+}
+
 fn version_name() -> Result<String> {
-    Ok(format!(
-        "{:020}",
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
-    ))
+    let timestamp: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .try_into()
+        .context("SMB backup version clock is out of range")?;
+    let version = loop {
+        let previous = LAST_VERSION_NANOS.load(Ordering::Relaxed);
+        let Some(next) = previous.checked_add(1) else {
+            bail!("SMB backup version counter is exhausted")
+        };
+        let candidate = timestamp.max(next);
+        if LAST_VERSION_NANOS
+            .compare_exchange_weak(previous, candidate, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break candidate;
+        }
+    };
+    Ok(format!("{version:020}"))
 }
 
 fn is_version(value: &str) -> bool {
@@ -373,14 +930,59 @@ fn apply_retention(destination: &Path, keep: u32) -> Result<u32> {
     Ok(remove_count as u32)
 }
 
+#[cfg(test)]
 fn run_smb_backup(
     source_root: PathBuf,
     mount_root: PathBuf,
     inspector: Arc<dyn SmbMountInspector>,
     plan: SmbBackupPlan,
 ) -> Result<serde_json::Value> {
+    run_smb_backup_with_files(source_root, None, mount_root, inspector, plan)
+}
+
+#[cfg(test)]
+fn run_smb_backup_with_files(
+    source_root: PathBuf,
+    files_root: Option<PathBuf>,
+    mount_root: PathBuf,
+    inspector: Arc<dyn SmbMountInspector>,
+    plan: SmbBackupPlan,
+) -> Result<serde_json::Value> {
     validate_plan(&plan)?;
-    let source = existing_directory(&source_root, &plan.source, "SMB backup source")?;
+    let source = existing_directory_with_files(
+        &source_root,
+        files_root.as_deref(),
+        &plan.source,
+        "SMB backup source",
+    )?;
+    run_smb_backup_from_source(
+        Some(source),
+        source_root,
+        files_root,
+        mount_root,
+        inspector,
+        plan,
+    )
+}
+
+fn run_smb_backup_from_source(
+    source: Option<PathBuf>,
+    source_root: PathBuf,
+    files_root: Option<PathBuf>,
+    mount_root: PathBuf,
+    inspector: Arc<dyn SmbMountInspector>,
+    plan: SmbBackupPlan,
+) -> Result<serde_json::Value> {
+    validate_plan(&plan)?;
+    let source = match source {
+        Some(source) => source,
+        None => existing_directory_with_files(
+            &source_root,
+            files_root.as_deref(),
+            &plan.source,
+            "SMB backup source",
+        )?,
+    };
     let mount = cifs_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
     let destination = destination_directory(&mount, &plan.destination)?;
     let destination = fs::canonicalize(destination)?;
@@ -393,16 +995,26 @@ fn run_smb_backup(
     if staging.exists() || final_path.exists() {
         bail!("SMB backup version collision")
     }
-    let (files, bytes) = match copy_tree(&source, &staging) {
-        Ok(report) => report,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error).context("stage SMB backup");
-        }
+    let mut manifest_files = Vec::new();
+    let (files, bytes) =
+        match copy_tree(&source, &staging, Path::new(""), &mut manifest_files, false) {
+            Ok(report) => report,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(error).context("stage SMB backup");
+            }
+        };
+    manifest_files.sort();
+    let manifest = SmbBackupManifest {
+        schema_version: SMB_BACKUP_MANIFEST_SCHEMA,
+        files: manifest_files,
     };
-    if let Err(error) = fs::rename(&staging, &final_path) {
+    let staged = write_smb_backup_manifest(&staging, &manifest)
+        .and_then(|()| verify_smb_backup_version(&staging).map(|_| ()))
+        .and_then(|()| publish_no_replace(&staging, &final_path));
+    if let Err(error) = staged {
         let _ = fs::remove_dir_all(&staging);
-        return Err(error).context("publish SMB backup version");
+        return Err(error).context("verify and publish SMB backup version");
     }
     let removed_versions = match plan.keep_versions {
         Some(keep) => apply_retention(&destination, keep)?,
@@ -443,19 +1055,90 @@ impl Plugin for BackupSmbPlugin {
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
+        let (source_description, source_example) = if self.snapshot_manager.is_some() {
+            (
+                "Persist a plan. Prefix the source with files/ to select the file-explorer root; use volumes/<root-id>/<container-id>/<volume-id> for a crash-consistent Btrfs snapshot, or volumes-graceful-docker/… and volumes-graceful-podman/… to stop the selected container gracefully during the snapshot. The destination mount must be provisioned separately beneath the configured SMB mount root.",
+                serde_json::json!({"id":"nas-documents","name":"NAS Documents","mount_id":"nas","source":"volumes/default/media-server/config","destination":"homekhelper/documents","enabled":true,"keep_versions":7}),
+            )
+        } else {
+            (
+                "Persist a plan. Prefix the source with files/ to select the file-explorer root. The destination mount must be provisioned separately beneath the configured SMB mount root.",
+                serde_json::json!({"id":"nas-documents","name":"NAS Documents","mount_id":"nas","source":"files/documents","destination":"homekhelper/documents","enabled":true,"keep_versions":7}),
+            )
+        };
         vec![
-            PluginOperation { id: "list".into(), title: "List SMB backup plans".into(), description: "List plans targeting pre-mounted CIFS shares.".into(), kind: OperationKind::Query, capability: "backup.smb.view".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "upsert".into(), title: "Create or update SMB backup plan".into(), description: "Persist a plan. The mount must be provisioned separately beneath the configured SMB mount root.".into(), kind: OperationKind::Command, capability: "backup.smb.manage".into(), input_example: serde_json::json!({"id":"nas-documents","name":"NAS Documents","mount_id":"nas","source":"documents","destination":"homekhelper/documents","enabled":true,"keep_versions":7}) },
-            PluginOperation { id: "remove".into(), title: "Remove SMB backup plan".into(), description: "Remove a plan without deleting its remote versions.".into(), kind: OperationKind::Command, capability: "backup.smb.manage".into(), input_example: serde_json::json!({"id":"nas-documents"}) },
-            PluginOperation { id: "run".into(), title: "Run SMB backup".into(), description: "Create a version on an active pre-mounted CIFS share.".into(), kind: OperationKind::Command, capability: "backup.smb.run".into(), input_example: serde_json::json!({"id":"nas-documents"}) },
-            PluginOperation { id: "list_versions".into(), title: "List SMB backup versions".into(), description: "List provider-created remote versions without exposing host paths.".into(), kind: OperationKind::Query, capability: "backup.smb.view".into(), input_example: serde_json::json!({"id":"nas-documents"}) },
+            PluginOperation {
+                id: "list".into(),
+                title: "List SMB backup plans".into(),
+                description: "List plans targeting pre-mounted CIFS shares.".into(),
+                kind: OperationKind::Query,
+                capability: "backup.smb.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "upsert".into(),
+                title: "Create or update SMB backup plan".into(),
+                description: source_description.into(),
+                kind: OperationKind::Command,
+                capability: "backup.smb.manage".into(),
+                input_example: source_example,
+            },
+            PluginOperation {
+                id: "remove".into(),
+                title: "Remove SMB backup plan".into(),
+                description: "Remove a plan without deleting its remote versions.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.smb.manage".into(),
+                input_example: serde_json::json!({"id":"nas-documents"}),
+            },
+            PluginOperation {
+                id: "run".into(),
+                title: "Run SMB backup".into(),
+                description: "Create a version on an active pre-mounted CIFS share.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.smb.run".into(),
+                input_example: serde_json::json!({"id":"nas-documents"}),
+            },
+            PluginOperation {
+                id: "list_versions".into(),
+                title: "List SMB backup versions".into(),
+                description: "List provider-created remote versions without exposing host paths."
+                    .into(),
+                kind: OperationKind::Query,
+                capability: "backup.smb.view".into(),
+                input_example: serde_json::json!({"id":"nas-documents"}),
+            },
+            PluginOperation {
+                id: "verify".into(),
+                title: "Verify SMB backup version".into(),
+                description: "Check the stored file inventory and SHA-256 hashes before restore."
+                    .into(),
+                kind: OperationKind::Query,
+                capability: "backup.smb.view".into(),
+                input_example: serde_json::json!({
+                    "id":"nas-documents",
+                    "version":"00000000000000000001"
+                }),
+            },
+            PluginOperation {
+                id: "restore".into(),
+                title: "Restore SMB backup into Files".into(),
+                description: "Verify a stored version and restore it below the managed Files root. Existing data is never overwritten; file.write permission is checked for the destination and every restored file.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({
+                    "id":"nas-documents",
+                    "version":"00000000000000000001",
+                    "destination":"files/restored-documents"
+                }),
+            },
         ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:backup.smb".into()),
-            "upsert" | "remove" | "run" | "list_versions" => {
+            "upsert" | "remove" | "run" | "list_versions" | "verify" | "restore" => {
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -519,8 +1202,114 @@ impl Plugin for BackupSmbPlugin {
                 versions.sort_by(|left, right| right.version.cmp(&left.version));
                 Ok(serde_json::to_value(versions)?)
             }
+            "verify" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("SMB backup plan id is required")?;
+                let version = input
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .context("SMB backup version is required")?
+                    .to_owned();
+                let plan = self.plan(id)?;
+                let mount_root = self.mount_root.clone();
+                let inspector = self.inspector.clone();
+                tokio::task::spawn_blocking(move || {
+                    let path = version_directory(&mount_root, inspector.as_ref(), &plan, &version)?;
+                    let manifest = verify_smb_backup_version(&path)?;
+                    Ok(serde_json::json!({
+                        "id": plan.id,
+                        "version": version,
+                        "verified": true,
+                        "files": manifest.files.len(),
+                    }))
+                })
+                .await
+                .map_err(|_| anyhow!("SMB backup verification worker terminated unexpectedly"))?
+            }
+            "restore" => bail!("SMB backup restore requires an invocation authorization context"),
             _ => bail!("unknown SMB backup operation {operation}"),
         }
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if operation != "restore" {
+            return self.invoke(operation, input).await;
+        }
+        let id = input
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .context("SMB backup plan id is required")?;
+        let version = input
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .context("SMB backup version is required")?
+            .to_owned();
+        let destination = input
+            .get("destination")
+            .and_then(serde_json::Value::as_str)
+            .context("SMB restore destination is required")?
+            .to_owned();
+        let relative = destination
+            .strip_prefix("files/")
+            .context("SMB restore destination must be below files/")?;
+        validate_relative_path(relative, "SMB restore destination")?;
+        let files_root = self
+            .files_root
+            .as_ref()
+            .context("managed file-explorer restore root is unavailable")?
+            .clone();
+        let target = resolve_restore_target(&files_root, relative)?;
+        let target_relative = manifest_relative_path(Path::new(relative))?;
+        let directory_resource = format!("file:/{target_relative}");
+        if !context.can(&directory_resource, "file.write").await? {
+            bail!("SMB restore is not authorized for its destination directory")
+        }
+        let plan = self.plan(id)?;
+        let mount_root = self.mount_root.clone();
+        let inspector = self.inspector.clone();
+        let version_for_check = version.clone();
+        let plan_for_check = plan.clone();
+        let manifest = tokio::task::spawn_blocking(move || {
+            let path = version_directory(
+                &mount_root,
+                inspector.as_ref(),
+                &plan_for_check,
+                &version_for_check,
+            )?;
+            verify_smb_backup_version(&path)
+        })
+        .await
+        .map_err(|_| anyhow!("SMB backup verification worker terminated unexpectedly"))??;
+        for file in &manifest.files {
+            let resource = format!("file:/{target_relative}/{}", file.path);
+            if !context.can(&resource, "file.write").await? {
+                bail!("SMB restore is not authorized for every file in the manifest")
+            }
+        }
+        let mount_root = self.mount_root.clone();
+        let files_root = files_root.clone();
+        let inspector = self.inspector.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            restore_smb_backup(
+                &mount_root,
+                inspector.as_ref(),
+                &plan,
+                &version,
+                &files_root,
+                &destination,
+            )
+        })
+        .await
+        .map_err(|_| anyhow!("SMB backup restore worker terminated unexpectedly"))??;
+        let _ = target;
+        Ok(result)
     }
 }
 
@@ -528,6 +1317,7 @@ impl Plugin for BackupSmbPlugin {
 mod tests {
     use super::*;
     use homekhelper_events::EventBus;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct Mounted;
     impl SmbMountInspector for Mounted {
@@ -539,6 +1329,47 @@ mod tests {
     impl SmbMountInspector for Unmounted {
         fn is_cifs_mount(&self, _: &Path) -> Result<bool> {
             Ok(false)
+        }
+    }
+
+    struct AppVolumeSnapshotFixture {
+        path: PathBuf,
+        publication_root: PathBuf,
+        releases: AtomicUsize,
+        published_at_release: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AppVolumeSnapshotManager for AppVolumeSnapshotFixture {
+        async fn create(
+            &self,
+            _: &homekhelper_backup_source::AppVolumeSource,
+        ) -> Result<homekhelper_backup_source::BackupSnapshotLease> {
+            Ok(homekhelper_backup_source::BackupSnapshotLease {
+                lease_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+                read_only_path: self.path.clone(),
+            })
+        }
+
+        async fn release(&self, lease_id: &str) -> Result<()> {
+            anyhow::ensure!(
+                lease_id == "123e4567-e89b-42d3-a456-426614174000",
+                "unexpected lease id"
+            );
+            let published = fs::read_dir(&self.publication_root)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(std::result::Result::ok)
+                .any(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    is_version(&name) && entry.path().join("config.db").is_file()
+                });
+            self.published_at_release
+                .store(published, Ordering::Release);
+            self.releases.fetch_add(1, Ordering::AcqRel);
+            fs::remove_dir_all(&self.path).context("delete test snapshot lease")?;
+            Ok(())
         }
     }
 
@@ -580,16 +1411,46 @@ mod tests {
     }
 
     #[test]
+    fn version_names_are_unique_and_ordered_for_concurrent_runs() {
+        let workers = 32;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let versions = std::thread::scope(|scope| {
+            let handles = (0..workers)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        version_name().unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        let unique = versions.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), workers);
+        assert!(versions.iter().all(|version| is_version(version)));
+    }
+
+    #[test]
     fn backup_requires_a_cifs_mount_and_publishes_only_after_copy() {
         let root = root("copy");
-        fs::create_dir_all(root.join("source/documents/nested")).unwrap();
-        fs::write(root.join("source/documents/nested/a.txt"), b"safe").unwrap();
+        let data_root = root.join("data");
+        let files_root = root.join("files");
+        fs::create_dir_all(files_root.join("documents/nested")).unwrap();
+        fs::write(files_root.join("documents/nested/a.txt"), b"safe").unwrap();
         fs::create_dir_all(root.join("mounts/nas")).unwrap();
-        let report = run_smb_backup(
-            root.join("source"),
+        let mut file_plan = plan();
+        file_plan.source = "files/documents".into();
+        let report = run_smb_backup_with_files(
+            data_root.clone(),
+            Some(files_root.clone()),
             root.join("mounts"),
             Arc::new(Mounted),
-            plan(),
+            file_plan.clone(),
         )
         .unwrap();
         let version = report["version"].as_str().unwrap();
@@ -603,15 +1464,66 @@ mod tests {
             b"safe"
         );
         assert_eq!(report["files"], 1);
+        let mut empty_prefix_plan = file_plan.clone();
+        empty_prefix_plan.source = "files/".into();
         assert!(
-            run_smb_backup(
-                root.join("source"),
+            run_smb_backup_with_files(
+                data_root.clone(),
+                Some(files_root.clone()),
                 root.join("mounts"),
-                Arc::new(Unmounted),
-                plan()
+                Arc::new(Mounted),
+                empty_prefix_plan,
             )
             .is_err()
         );
+        assert!(
+            run_smb_backup_with_files(
+                data_root.clone(),
+                Some(files_root.clone()),
+                root.join("mounts"),
+                Arc::new(Unmounted),
+                file_plan.clone()
+            )
+            .is_err()
+        );
+        let mut root_prefix_plan = file_plan.clone();
+        root_prefix_plan.source = "files/.".into();
+        assert!(
+            run_smb_backup_with_files(
+                data_root.clone(),
+                Some(files_root.clone()),
+                root.join("mounts"),
+                Arc::new(Mounted),
+                root_prefix_plan,
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_file_copy_opens_without_following_links_and_syncs_output() {
+        use std::os::unix::{fs::PermissionsExt, fs::symlink};
+
+        let root = root("file-copy");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.txt");
+        let destination = root.join("staged.txt");
+        fs::write(&source, b"consistent payload").unwrap();
+        let copied = copy_regular_file(&source, &destination).unwrap();
+        assert_eq!(copied.size, 18);
+        assert_eq!(copied.sha256.len(), 64);
+        assert_eq!(fs::read(&destination).unwrap(), b"consistent payload");
+        assert_eq!(
+            fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let link = root.join("source-link.txt");
+        symlink(&source, &link).unwrap();
+        assert!(copy_regular_file(&link, &root.join("linked-copy.txt")).is_err());
+        assert!(!root.join("linked-copy.txt").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -663,6 +1575,54 @@ mod tests {
         let listed = plugin.invoke("list", serde_json::json!({})).await.unwrap();
         assert_eq!(listed[0]["mount_id"], "nas");
         assert!(listed[0].get("mount_path").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_volume_lease_is_released_only_after_smb_version_publish() {
+        let root = root("volume-source");
+        let snapshot = root
+            .join("backup-snapshots")
+            .join("123e4567-e89b-42d3-a456-426614174000");
+        let publication_root = root.join("mounts/nas/homekhelper/documents");
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::write(snapshot.join("config.db"), b"snapshot config").unwrap();
+        fs::create_dir_all(root.join("mounts/nas")).unwrap();
+        let manager = Arc::new(AppVolumeSnapshotFixture {
+            path: snapshot.clone(),
+            publication_root,
+            releases: AtomicUsize::new(0),
+            published_at_release: AtomicBool::new(false),
+        });
+        let plugin = BackupSmbPlugin::with_mount_inspector(
+            root.join("source"),
+            root.join("mounts"),
+            Arc::new(Mounted),
+        )
+        .with_snapshot_manager(manager.clone());
+        plugin
+            .init(PluginContext {
+                events: homekhelper_events::EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let mut app_volume_plan = plan();
+        app_volume_plan.source = "volumes/default/media/config".into();
+        plugin
+            .invoke("upsert", serde_json::to_value(app_volume_plan).unwrap())
+            .await
+            .unwrap();
+
+        let result = plugin
+            .invoke("run", serde_json::json!({"id":"nas-documents"}))
+            .await
+            .unwrap();
+
+        assert!(result["version"].as_str().is_some());
+        assert_eq!(manager.releases.load(Ordering::Acquire), 1);
+        assert!(manager.published_at_release.load(Ordering::Acquire));
+        assert!(!snapshot.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

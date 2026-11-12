@@ -2,16 +2,17 @@
 Description=HomeKhelper managed OpenVPN client %i
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=/run/homekhelper/openvpn/%i/server.conf
+ConditionPathExists=/run/homekhelper/openvpn/clients/%i/server.conf
 
 [Service]
 Type=simple
 User=root
 Group=root
 UMask=0077
-ExecStart=/usr/sbin/openvpn --config /run/homekhelper/openvpn/%i/server.conf
+ExecStart=/usr/sbin/openvpn --config /run/homekhelper/openvpn/clients/%i/server.conf
 Restart=on-failure
 RestartSec=2s
+TimeoutStopSec=10s
 NoNewPrivileges=no
 PrivateTmp=yes
 PrivateDevices=no

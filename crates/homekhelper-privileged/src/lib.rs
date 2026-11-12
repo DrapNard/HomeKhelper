@@ -2,10 +2,11 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs,
+    fmt, fs,
     io::{Read, Write},
     net::IpAddr,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -18,10 +19,19 @@ pub mod hostfs;
 pub const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 4 * 1024;
 pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_CONTAINER_ENVIRONMENT_VARIABLES: usize = 32;
+pub const MAX_CONTAINER_ENVIRONMENT_BYTES: usize = 256 * 1024;
+/// Bounded runtime for explicit recursive Btrfs recompression of one managed app volume.
+pub const MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS: u64 = 6 * 60 * 60;
 /// Host directory listings are deliberately bounded so a privileged request cannot turn into an
 /// unbounded memory transfer through the daemon.
 pub const MAX_HOST_DIRECTORY_ENTRIES: usize = 512;
 pub const MAX_HOST_TEXT_WRITE_BYTES: usize = 512 * 1024;
+/// Maximum time the privileged helper waits for one reviewed OpenVSCode runtime command.
+pub const OPENVSCODE_HELPER_ACTION_TIMEOUT: Duration = Duration::from_secs(120);
+/// The daemon's typed socket deadline exceeds the helper command deadline so it can receive a
+/// bounded failure response and perform workspace cleanup after a slow runtime operation.
+pub const OPENVSCODE_HELPER_RPC_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Managed APFS mutations identify workload volumes by opaque UUID, never by a caller-selected
 /// disk path. Containers must be enrolled in a root-owned registry before creation is allowed.
@@ -142,6 +152,8 @@ pub enum ContainerAction {
     Stop,
     Restart,
     Remove,
+    /// Rename one container between transaction IDs without recreating its writable layer.
+    Rename,
     /// Permanently delete helper-managed data after the workload has been removed. This is
     /// deliberately separate from `remove`: deleting a runtime workload must not silently
     /// delete its data volumes.
@@ -150,6 +162,154 @@ pub enum ContainerAction {
     /// This is separate from container creation so an administrator can tune data before a
     /// workload is recreated. The helper refuses it while the named workload still exists.
     SetManagedVolumeCompression,
+    /// Change the Btrfs policy and recompress existing extents of one retained managed volume.
+    /// This can break reflink sharing, so it requires its own exact administrator confirmation.
+    RecompressManagedVolume,
+}
+
+/// Editor lifecycle operations are separate from generic workload creation so they can carry a
+/// fixed, helper-enforced isolation profile instead of caller-selected container options.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OpenVsCodeAction {
+    Create { id: Uuid, image: String },
+    Stop { id: Uuid },
+    Remove { id: Uuid },
+}
+
+/// The only upstream address the unprivileged daemon may use for one editor session. The helper
+/// resolves this from the exact helper-owned container and its exact private bridge network.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OpenVsCodeEndpoint {
+    pub container_id: String,
+    pub address: std::net::SocketAddr,
+}
+
+/// Reject endpoints that could turn the editor gateway into a general network proxy. The
+/// container is addressed only inside a private IPv4 bridge, on its fixed editor port.
+pub fn validate_openvscode_endpoint(endpoint: &OpenVsCodeEndpoint, id: Uuid) -> Result<()> {
+    let expected_container = format!("hk-openvscode-{id}");
+    if endpoint.container_id != expected_container || endpoint.address.port() != 3000 {
+        bail!("OpenVSCode endpoint does not match the requested session")
+    }
+    let std::net::IpAddr::V4(address) = endpoint.address.ip() else {
+        bail!("OpenVSCode endpoint must use a private IPv4 address")
+    };
+    let octets = address.octets();
+    let private = octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168);
+    if !private || address.is_unspecified() || address.is_loopback() || address.is_multicast() {
+        bail!("OpenVSCode endpoint is outside the private container network")
+    }
+    Ok(())
+}
+
+impl OpenVsCodeAction {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Create { id, .. } | Self::Stop { id } | Self::Remove { id } => *id,
+        }
+    }
+}
+
+/// Requests an integrity-checked Btrfs copy of one stopped workload volume. The source stays
+/// intact; callers can switch the workload to `target_root` and verify it before separately
+/// retiring the old copy.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedVolumeCopy {
+    pub runtime: ContainerRuntime,
+    pub container: String,
+    pub volume: String,
+    pub source_root: String,
+    pub target_root: String,
+    #[serde(default)]
+    pub compression: Option<ContainerVolumeBtrfsCompression>,
+    pub confirmation: String,
+}
+
+/// Remove only the destination produced by one successful managed-volume copy. The Btrfs
+/// subvolume UUID is the receipt, so a later/pre-existing destination cannot be mistaken for the
+/// transaction's target.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedVolumeCopyRollback {
+    pub runtime: ContainerRuntime,
+    pub container: String,
+    pub volume: String,
+    pub source_root: String,
+    pub target_root: String,
+    pub target_subvolume_uuid: String,
+    pub confirmation: String,
+}
+
+/// Retire the original managed Btrfs volume after a copied destination has been selected and
+/// verified. The helper requires both roots and the exact volume identity; it never accepts a
+/// host path or deletes the destination.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedVolumeRetirement {
+    pub runtime: ContainerRuntime,
+    pub container: String,
+    pub volume: String,
+    pub source_root: String,
+    pub target_root: String,
+    pub confirmation: String,
+}
+
+/// One exact registered app volume whose data is read through a temporary Btrfs snapshot.
+/// The request has no filesystem path; the helper derives it from the root registry.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBackupVolumeSource {
+    pub storage_root_id: String,
+    pub app_id: String,
+    pub volume_id: String,
+    /// When present, gracefully stop this exact runtime workload during snapshot creation and
+    /// restore its previous running state before returning. `None` keeps legacy crash-consistent
+    /// snapshot behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiesce_runtime: Option<ContainerRuntime>,
+}
+
+/// Root-owned lease handle for one helper-created read-only app-volume snapshot.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBackupSnapshotLease {
+    pub lease_id: String,
+    pub snapshot_path: std::path::PathBuf,
+}
+
+/// Administrative, path-free view of a helper-owned backup snapshot lease.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBackupSnapshotLeaseSummary {
+    pub lease_id: String,
+    pub source: ManagedBackupVolumeSource,
+    pub created_at_unix_seconds: u64,
+}
+
+/// Explicit cleanup request for a stale snapshot lease. Normal backup completion uses the
+/// idempotent release request; this separate request is reserved for operator recovery.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBackupSnapshotCleanup {
+    pub lease_id: String,
+    pub confirmation: String,
+}
+
+/// Removes only UUID-named, helper-owned Btrfs receive/snapshot staging left by an interrupted
+/// volume copy. Final app volumes and source data are never targets of this recovery request.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedVolumeCopyRecovery {
+    pub runtime: ContainerRuntime,
+    pub container: String,
+    pub source_root: String,
+    pub target_root: String,
+    pub confirmation: String,
 }
 
 /// Explicitly selects one reviewed container runtime. The default preserves compatibility with
@@ -161,6 +321,25 @@ pub enum ContainerRuntime {
     #[default]
     Docker,
     Podman,
+}
+
+/// One transient environment variable supplied from SecretStore for a single container create.
+/// Debug output deliberately redacts the value because this type crosses a privileged boundary.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerEnvironment {
+    pub name: String,
+    pub value: String,
+}
+
+impl fmt::Debug for ContainerEnvironment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContainerEnvironment")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// The helper recognizes only these two host-power transitions. It intentionally has no generic
@@ -188,6 +367,36 @@ pub struct ContainerPort {
     pub host_port: u16,
     pub container_port: u16,
     pub protocol: ContainerPortProtocol,
+    /// Defaults to all interfaces for existing app manifests. Optional sidecars can bind only
+    /// loopback while waiting for an authenticated reverse-proxy boundary.
+    #[serde(default)]
+    pub bind_address: ContainerPortBindAddress,
+}
+
+impl ContainerPort {
+    /// Build the exact runtime port argument from typed, non-argv fields.
+    pub fn publish_argument(&self) -> String {
+        let bind_address = match self.bind_address {
+            ContainerPortBindAddress::AllInterfaces => "0.0.0.0",
+            ContainerPortBindAddress::Loopback => "127.0.0.1",
+        };
+        let protocol = match &self.protocol {
+            ContainerPortProtocol::Tcp => "",
+            ContainerPortProtocol::Udp => "/udp",
+        };
+        format!(
+            "{bind_address}:{}:{}{protocol}",
+            self.host_port, self.container_port
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerPortBindAddress {
+    #[default]
+    AllInterfaces,
+    Loopback,
 }
 
 /// A named data directory whose host path is derived exclusively by the privileged helper.
@@ -207,6 +416,15 @@ pub struct ContainerVolume {
     /// Applied only to managed Btrfs subvolumes. A request on another filesystem is rejected.
     #[serde(default)]
     pub btrfs_compression: Option<ContainerVolumeBtrfsCompression>,
+}
+
+/// A managed workload root registered by an administrator. `mount_path` identifies a live,
+/// exact Btrfs mountpoint; `directory` is the fixed HomeKhelper directory derived by the helper.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ManagedVolumeRoot {
+    pub id: String,
+    pub mount_path: PathBuf,
+    pub directory: PathBuf,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -244,6 +462,201 @@ pub struct StorageFormatCommand {
     pub filesystem: StorageFilesystemFormat,
     #[serde(default)]
     pub label: Option<String>,
+    pub confirmation: String,
+}
+
+/// Filesystem types that the optional Linux storage-mount provider can attach by stable UUID.
+/// There is deliberately no arbitrary `mount` option or target path in this protocol.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedStorageFilesystem {
+    Btrfs,
+    Ext4,
+    Ntfs3,
+}
+
+/// Request to mount one filesystem below HomeKhelper's fixed mount root. Both the stable volume
+/// identifier and filesystem UUID are independently checked by the privileged helper.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StorageMountCommand {
+    pub id: String,
+    pub filesystem_uuid: String,
+    pub filesystem: ManagedStorageFilesystem,
+}
+
+/// Request to unmount one previously mounted HomeKhelper volume by its opaque registered id.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StorageUnmountCommand {
+    pub id: String,
+}
+
+/// Explicitly re-establish one previously registered mount after a daemon/systemd restart.
+/// The helper takes every other field from its root-owned record and accepts no source path,
+/// filesystem, mountpoint, option, credential, or unlock request from the caller. If an encrypted
+/// device is closed, its filesystem UUID is unavailable and recovery fails closed until an
+/// administrator opens it through the separate LUKS operation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StorageMountRecoveryCommand {
+    pub id: String,
+}
+
+impl StorageMountCommand {
+    pub fn validate(&self) -> Result<()> {
+        validate_storage_mount_id(&self.id)?;
+        let uuid = &self.filesystem_uuid;
+        if !(8..=64).contains(&uuid.len())
+            || !uuid
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || uuid.starts_with('-')
+            || uuid.ends_with('-')
+        {
+            bail!("storage filesystem UUID is invalid")
+        }
+        Ok(())
+    }
+}
+
+impl StorageUnmountCommand {
+    pub fn validate(&self) -> Result<()> {
+        validate_storage_mount_id(&self.id)
+    }
+}
+
+impl StorageMountRecoveryCommand {
+    pub fn validate(&self) -> Result<()> {
+        validate_storage_mount_id(&self.id)
+    }
+}
+
+pub fn validate_storage_mount_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 48
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        bail!("storage mount id is invalid")
+    }
+    Ok(())
+}
+
+impl ManagedStorageFilesystem {
+    pub fn systemd_type(&self) -> &'static str {
+        match self {
+            Self::Btrfs => "btrfs",
+            Self::Ext4 => "ext4",
+            Self::Ntfs3 => "ntfs3",
+        }
+    }
+}
+
+/// One persisted HomeKhelper volume-mount intent, with its current host mount state verified by
+/// the privileged helper rather than inferred from SQLite or plugin configuration.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedStorageMount {
+    pub id: String,
+    pub filesystem_uuid: String,
+    pub filesystem: ManagedStorageFilesystem,
+    pub mount_path: PathBuf,
+    pub mounted: bool,
+}
+
+/// Secret material supplied transiently by the daemon from SecretStore. The helper serializes
+/// this only over its local typed request channel and passes it to cryptsetup via stdin.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LuksKeyMaterial(pub Vec<u8>);
+
+impl std::fmt::Debug for LuksKeyMaterial {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LuksKeyMaterial([REDACTED])")
+    }
+}
+
+impl Drop for LuksKeyMaterial {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LuksFormatCommand {
+    pub device: PathBuf,
+    /// Expected Linux block major:minor captured from the live storage inventory.
+    pub device_identity: String,
+    pub key: LuksKeyMaterial,
+    pub confirmation: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LuksOpenCommand {
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub mapper: String,
+    pub key: LuksKeyMaterial,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LuksCloseCommand {
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub mapper: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LuksStatusCommand {
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub mapper: String,
+}
+
+/// Replace one LUKS passphrase only after the replacement key has been added and verified.
+/// Both secrets are transient SecretStore values; the helper never writes key material to disk.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LuksRotateKeyCommand {
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub old_key: LuksKeyMaterial,
+    pub new_key: LuksKeyMaterial,
+    pub confirmation: String,
+}
+
+/// Add a separately managed recovery credential without replacing the active passphrase.
+/// The helper verifies both credentials and treats a lost-response retry as success.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LuksEnrollRecoveryKeyCommand {
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub current_key: LuksKeyMaterial,
+    pub recovery_key: LuksKeyMaterial,
+    pub confirmation: String,
+}
+
+/// Remove only keyslots accepted by the recovery credential, after confirming that a distinct
+/// current credential still opens the same LUKS2 device.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LuksRemoveRecoveryKeyCommand {
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub current_key: LuksKeyMaterial,
+    pub recovery_key: LuksKeyMaterial,
+    pub confirmation: String,
+}
+
+/// Replace a recovery credential without risking the current or replacement credential. The
+/// helper adds and verifies the replacement before removing any keyslot accepted by the old one.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LuksRotateRecoveryKeyCommand {
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub current_key: LuksKeyMaterial,
+    pub old_recovery_key: LuksKeyMaterial,
+    pub new_recovery_key: LuksKeyMaterial,
     pub confirmation: String,
 }
 
@@ -290,6 +703,17 @@ pub struct CaddyPublication {
     pub bind_address: IpAddr,
     pub upstream_port: u16,
     pub external_tls: bool,
+}
+
+/// One narrowly scoped host-firewall exception for an externally published HTTPS proxy.
+/// The helper accepts only private interface addresses and TCP 443, never arbitrary ports or
+/// command fragments. IPv4 and IPv6 are applied through their respective iptables frontends.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalFirewallBinding {
+    pub exposure_id: String,
+    pub address: IpAddr,
+    pub port: u16,
 }
 
 /// A single DNS answer rendered by the dnsmasq provider. This deliberately models records,
@@ -344,8 +768,8 @@ pub struct UnboundFilterRule {
 }
 
 /// Split-DNS forwarding that applies only to the provider-neutral `any` VPN DNS scope. A local
-/// resolver cannot safely infer the client transport, so Tailnet/WireGuard/OpenVPN-scoped intent
-/// remains for those respective transport providers.
+/// resolver cannot safely infer the client transport; WireGuard-scoped assignments are sent to
+/// the selected tunnel's link resolver, while unsupported transports remain pending.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UnboundForwardZone {
     pub domain: String,
@@ -361,6 +785,10 @@ pub struct WireGuardInterfaceApply {
     pub listen_port: u16,
     pub private_key: String,
     pub peers: Vec<WireGuardPeerApply>,
+    #[serde(default)]
+    pub dns_resolvers: Vec<IpAddr>,
+    #[serde(default)]
+    pub dns_domains: Vec<String>,
 }
 
 impl std::fmt::Debug for WireGuardInterfaceApply {
@@ -372,6 +800,8 @@ impl std::fmt::Debug for WireGuardInterfaceApply {
             .field("listen_port", &self.listen_port)
             .field("private_key", &"[REDACTED]")
             .field("peers", &self.peers)
+            .field("dns_resolvers", &self.dns_resolvers)
+            .field("dns_domains", &self.dns_domains)
             .finish()
     }
 }
@@ -425,6 +855,15 @@ pub struct OpenVpnClientApply {
     pub private_key: String,
 }
 
+/// Split-DNS settings for one helper-managed OpenVPN client tunnel. The id is resolved to the
+/// dedicated interface declared in that client's root-owned generated configuration.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OpenVpnClientDnsApply {
+    pub id: String,
+    pub resolvers: Vec<IpAddr>,
+    pub domains: Vec<String>,
+}
+
 impl std::fmt::Debug for OpenVpnClientApply {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -450,10 +889,20 @@ pub enum PrivilegedRequest {
     ApplySambaAccounts {
         accounts: Vec<SambaAccountApply>,
     },
+    /// Remove Samba passdb entries only. This never deletes or disables the matching local Unix
+    /// identities, and the helper accepts only validated names rather than arbitrary arguments.
+    RemoveSambaAccounts {
+        usernames: Vec<String>,
+    },
     /// Atomically render, validate, and reload the helper-owned Caddy include. Caddy must be
     /// explicitly configured by its administrator to import that include.
     ApplyCaddy {
         publications: Vec<CaddyPublication>,
+    },
+    /// Replace only HomeKhelper-owned inbound HTTPS accept rules. The helper uses fixed
+    /// iptables arguments and restores the prior managed set if an update fails.
+    ApplyExternalFirewall {
+        bindings: Vec<ExternalFirewallBinding>,
     },
     /// Atomically render, validate and reload an administrator-enabled Traefik dynamic file.
     /// The static Traefik configuration, entrypoints and certificate resolvers remain
@@ -501,6 +950,16 @@ pub enum PrivilegedRequest {
     RemoveOpenVpnClients {
         ids: Vec<String>,
     },
+    /// Apply split DNS only to a client link derived from an active, helper-owned OpenVPN plan.
+    ApplyOpenVpnClientDns {
+        id: String,
+        resolvers: Vec<IpAddr>,
+        domains: Vec<String>,
+    },
+    /// Revert only the DNS settings assigned to a helper-managed OpenVPN client link.
+    ClearOpenVpnClientDns {
+        id: String,
+    },
     /// Container management is opt-in and restricted to a portable container identifier.
     Container {
         #[serde(default)]
@@ -508,6 +967,9 @@ pub enum PrivilegedRequest {
         action: ContainerAction,
         #[serde(default)]
         id: Option<String>,
+        /// New identifier required only for the typed `rename` action.
+        #[serde(default)]
+        new_id: Option<String>,
         /// Required for `pull_image` and `create`; it must be an immutable `@sha256:` image
         /// reference.
         #[serde(default)]
@@ -522,6 +984,11 @@ pub enum PrivilegedRequest {
         ports: Vec<ContainerPort>,
         #[serde(default)]
         volumes: Vec<ContainerVolume>,
+        /// Short-lived values resolved by the daemon from SecretStore for this create request.
+        /// The helper validates their bounds and passes them through the child environment, never
+        /// through runtime command-line arguments or persistent configuration.
+        #[serde(default)]
+        environment: Vec<ContainerEnvironment>,
         /// An existing isolated runtime network, used only for workload creation.
         #[serde(default)]
         network: Option<String>,
@@ -529,6 +996,63 @@ pub enum PrivilegedRequest {
         /// It is verified by the privileged helper rather than trusted from the daemon.
         #[serde(default)]
         confirmation: Option<String>,
+    },
+    /// OpenVSCode uses a dedicated allowlisted profile and fixed workspace root. This protocol
+    /// cannot express devices, arbitrary mounts, env, networking, capabilities or extra flags.
+    OpenVsCode {
+        #[serde(default)]
+        runtime: ContainerRuntime,
+        command: OpenVsCodeAction,
+    },
+    /// Discover root-owned managed workload roots. This is metadata only and does not infer
+    /// whether a disk is attached from daemon state.
+    ListManagedVolumeRoots,
+    /// Register the fixed `.homekhelper/containers` directory on one exact live Btrfs mount.
+    /// The caller can select a mountpoint but cannot choose the host directory or device.
+    RegisterManagedVolumeRoot {
+        id: String,
+        mount_path: PathBuf,
+    },
+    /// Remove one registration only when its managed directory is empty. The helper never
+    /// recursively deletes workload data as part of unregistering a storage root.
+    UnregisterManagedVolumeRoot {
+        id: String,
+    },
+    /// Return persisted managed mount intents with live state checked against PID 1 mountinfo.
+    ListStorageMounts,
+    /// Copy a stopped workload's Btrfs subvolume to another registered Btrfs root. The source is
+    /// retained, and the helper independently validates the exact confirmation phrase.
+    CopyManagedVolume {
+        copy: ManagedVolumeCopy,
+    },
+    /// Clean up only temporary Btrfs snapshots/receive subvolumes from an interrupted copy.
+    RecoverManagedVolumeCopies {
+        recovery: ManagedVolumeCopyRecovery,
+    },
+    /// Roll back one copied destination only when its Btrfs subvolume UUID matches the receipt.
+    RollbackManagedVolumeCopy {
+        rollback: ManagedVolumeCopyRollback,
+    },
+    /// Delete one old source only after an identical named volume exists at a different Btrfs
+    /// root. The workload must be stopped and a separate exact confirmation is required.
+    RetireManagedVolume {
+        retirement: ManagedVolumeRetirement,
+    },
+    /// Create a temporary, read-only Btrfs snapshot for backup. The helper resolves the exact
+    /// app volume beneath a registered storage root and records an opaque release lease.
+    CreateManagedBackupSnapshot {
+        lease_id: String,
+        source: ManagedBackupVolumeSource,
+    },
+    /// Release only the helper-owned snapshot selected by its opaque lease identifier.
+    ReleaseManagedBackupSnapshot {
+        lease_id: String,
+    },
+    /// List helper-owned snapshot leases without exposing host paths.
+    ListManagedBackupSnapshots,
+    /// Explicitly remove a stale backup snapshot lease after operator confirmation.
+    CleanupManagedBackupSnapshot {
+        cleanup: ManagedBackupSnapshotCleanup,
     },
     /// Read-only directory discovery for the explicit host-files provider. This is intentionally
     /// not an arbitrary filesystem API: mutations and file contents use separate reviewed
@@ -545,6 +1069,41 @@ pub enum PrivilegedRequest {
     /// preflight checks. It is intentionally separate from inventory and mount management.
     FormatStorage {
         command: StorageFormatCommand,
+    },
+    /// Mount/unmount requests are routed through systemd's host manager by the isolated storage
+    /// provider. They cannot contain a source path, mountpoint, executable, or mount options.
+    MountStorage {
+        command: StorageMountCommand,
+    },
+    UnmountStorage {
+        command: StorageUnmountCommand,
+    },
+    RecoverStorageMount {
+        command: StorageMountRecoveryCommand,
+    },
+    LuksFormat {
+        command: LuksFormatCommand,
+    },
+    LuksOpen {
+        command: LuksOpenCommand,
+    },
+    LuksClose {
+        command: LuksCloseCommand,
+    },
+    LuksStatus {
+        command: LuksStatusCommand,
+    },
+    LuksRotateKey {
+        command: LuksRotateKeyCommand,
+    },
+    LuksEnrollRecoveryKey {
+        command: LuksEnrollRecoveryKeyCommand,
+    },
+    LuksRemoveRecoveryKey {
+        command: LuksRemoveRecoveryKeyCommand,
+    },
+    LuksRotateRecoveryKey {
+        command: LuksRotateRecoveryKeyCommand,
     },
     ManageApfsVolume {
         command: ApfsVolumeCommand,
@@ -571,6 +1130,49 @@ pub enum PrivilegedResponse {
     Containers {
         output: String,
     },
+    ManagedVolumeRoots {
+        roots: Vec<ManagedVolumeRoot>,
+    },
+    ManagedVolumeCopied {
+        container: String,
+        volume: String,
+        source_root: String,
+        target_root: String,
+        target_subvolume_uuid: String,
+    },
+    ManagedVolumeCopiesRecovered {
+        container: String,
+        source_root: String,
+        target_root: String,
+        removed_subvolumes: usize,
+    },
+    ManagedVolumeCopyRolledBack {
+        container: String,
+        volume: String,
+        source_root: String,
+        target_root: String,
+        already_rolled_back: bool,
+    },
+    ManagedVolumeRetired {
+        container: String,
+        volume: String,
+        source_root: String,
+        target_root: String,
+    },
+    ManagedBackupSnapshotCreated {
+        lease: ManagedBackupSnapshotLease,
+    },
+    ManagedBackupSnapshotReleased {
+        lease_id: String,
+        already_released: bool,
+    },
+    ManagedBackupSnapshots {
+        leases: Vec<ManagedBackupSnapshotLeaseSummary>,
+    },
+    ManagedBackupSnapshotCleaned {
+        lease_id: String,
+        already_released: bool,
+    },
     HostFilesystemEntries {
         entries: Vec<HostFilesystemEntry>,
     },
@@ -580,6 +1182,54 @@ pub enum PrivilegedResponse {
     StorageFormatted {
         device: PathBuf,
         filesystem: StorageFilesystemFormat,
+    },
+    StorageMounted {
+        id: String,
+        mount_path: PathBuf,
+        filesystem: ManagedStorageFilesystem,
+    },
+    StorageUnmounted {
+        id: String,
+        already_unmounted: bool,
+    },
+    StorageMountRecovered {
+        id: String,
+        mount_path: PathBuf,
+        already_mounted: bool,
+    },
+    StorageMounts {
+        mounts: Vec<ManagedStorageMount>,
+    },
+    LuksFormatted {
+        device: PathBuf,
+        mapper: String,
+    },
+    LuksOpened {
+        device: PathBuf,
+        mapper: String,
+        already_open: bool,
+    },
+    LuksClosed {
+        device: PathBuf,
+        mapper: String,
+        already_closed: bool,
+    },
+    LuksStatus {
+        device: PathBuf,
+        mapper: String,
+        open: bool,
+    },
+    LuksKeyRotated {
+        device: PathBuf,
+    },
+    LuksRecoveryKeyEnrolled {
+        device: PathBuf,
+    },
+    LuksRecoveryKeyRemoved {
+        device: PathBuf,
+    },
+    LuksRecoveryKeyRotated {
+        device: PathBuf,
     },
     ApfsVolumeManaged {
         volume: ManagedApfsVolume,
@@ -639,6 +1289,12 @@ pub struct HelperPaths {
     /// by the administrator before it can consume this tree.
     pub openvpn_runtime_directory: PathBuf,
     pub backup_directory: PathBuf,
+    /// Dedicated managed directory for ACL-approved, per-session OpenVSCode workspace copies.
+    pub openvscode_workspace_root: PathBuf,
+    /// Numeric identity of the unprivileged daemon. The helper fills these from the configured
+    /// daemon account before dispatching OpenVSCode requests; the request cannot choose them.
+    pub openvscode_uid: u32,
+    pub openvscode_gid: u32,
 }
 
 impl Default for HelperPaths {
@@ -659,6 +1315,9 @@ impl Default for HelperPaths {
             unbound_main: PathBuf::from("/etc/unbound/unbound.conf"),
             openvpn_runtime_directory: PathBuf::from("/run/homekhelper/openvpn"),
             backup_directory: PathBuf::from("/var/lib/homekhelper/privileged-backups"),
+            openvscode_workspace_root: PathBuf::from("/var/lib/homekhelper/files/openvscode"),
+            openvscode_uid: 1000,
+            openvscode_gid: 1000,
         }
     }
 }
@@ -669,12 +1328,38 @@ pub struct ContainerCommand<'a> {
     pub runtime: &'a ContainerRuntime,
     pub action: &'a ContainerAction,
     pub id: Option<&'a str>,
+    pub new_id: Option<&'a str>,
     pub image: Option<&'a str>,
     pub devices: &'a [ContainerDevice],
     pub ports: &'a [ContainerPort],
     pub volumes: &'a [ContainerVolume],
+    pub environment: &'a [ContainerEnvironment],
     pub network: Option<&'a str>,
     pub confirmation: Option<&'a str>,
+}
+
+pub struct OpenVsCodeCommand<'a> {
+    pub runtime: &'a ContainerRuntime,
+    pub action: &'a OpenVsCodeAction,
+    pub workspace_root: &'a Path,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub fn validate_openvscode_action(action: &OpenVsCodeAction) -> Result<()> {
+    match action {
+        OpenVsCodeAction::Create { id, image } => {
+            if id.is_nil() {
+                bail!("OpenVSCode session id is invalid")
+            }
+            validate_container_image(image)?;
+        }
+        OpenVsCodeAction::Stop { id } | OpenVsCodeAction::Remove { id } if id.is_nil() => {
+            bail!("OpenVSCode session id is invalid")
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// The helper's narrow system boundary. Production implementations may only perform
@@ -687,6 +1372,10 @@ pub trait SystemActions {
     fn apply_samba_accounts(&self, _: &[SambaAccountApply]) -> Result<()> {
         bail!("Samba account provisioning is unavailable")
     }
+    /// Remove Samba passdb entries without changing local Unix accounts or share data.
+    fn remove_samba_accounts(&self, _: &[String]) -> Result<()> {
+        bail!("Samba account removal is unavailable")
+    }
     /// Check that an SMB identity exists in Samba's passdb. A default error is safer than
     /// silently accepting an account restriction when a platform cannot verify it.
     fn samba_account_exists(&self, _: &str) -> Result<bool> {
@@ -696,6 +1385,9 @@ pub trait SystemActions {
     fn manage_webdav(&self, configuration: &Path) -> Result<()>;
     fn validate_caddy(&self, configuration: &Path) -> Result<()>;
     fn reload_caddy(&self) -> Result<()>;
+    fn apply_external_firewall(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
+        bail!("Linux external firewall provider is unavailable")
+    }
     fn validate_traefik(&self, _: &Path) -> Result<()> {
         bail!("Traefik support is unavailable")
     }
@@ -717,10 +1409,92 @@ pub trait SystemActions {
         runtime_directory: &Path,
     ) -> Result<()>;
     fn remove_openvpn_clients(&self, ids: &[String], runtime_directory: &Path) -> Result<()>;
+    fn apply_openvpn_client_dns(
+        &self,
+        request: &OpenVpnClientDnsApply,
+        runtime_directory: &Path,
+    ) -> Result<()>;
+    fn clear_openvpn_client_dns(&self, id: &str, runtime_directory: &Path) -> Result<()>;
     fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
+    fn manage_openvscode(&self, _: OpenVsCodeCommand<'_>) -> Result<String> {
+        bail!("OpenVSCode runtime is unavailable")
+    }
+    fn list_managed_volume_roots(&self) -> Result<Vec<ManagedVolumeRoot>> {
+        bail!("managed workload storage roots are unavailable")
+    }
+    fn register_managed_volume_root(&self, _: &str, _: &Path) -> Result<ManagedVolumeRoot> {
+        bail!("managed workload storage roots are unavailable")
+    }
+    fn unregister_managed_volume_root(&self, _: &str) -> Result<()> {
+        bail!("managed workload storage roots are unavailable")
+    }
+    fn copy_managed_volume(&self, _: &ManagedVolumeCopy) -> Result<String> {
+        bail!("managed workload volume migration is unavailable")
+    }
+    fn recover_managed_volume_copies(&self, _: &ManagedVolumeCopyRecovery) -> Result<usize> {
+        bail!("managed workload volume recovery is unavailable")
+    }
+    fn rollback_managed_volume_copy(&self, _: &ManagedVolumeCopyRollback) -> Result<bool> {
+        bail!("managed workload volume rollback is unavailable")
+    }
+    fn retire_managed_volume(&self, _: &ManagedVolumeRetirement) -> Result<()> {
+        bail!("managed workload volume retirement is unavailable")
+    }
+    fn create_managed_backup_snapshot(
+        &self,
+        _: &ManagedBackupVolumeSource,
+        _: &str,
+    ) -> Result<ManagedBackupSnapshotLease> {
+        bail!("managed app-volume backup snapshots are unavailable")
+    }
+    fn release_managed_backup_snapshot(&self, _: &str) -> Result<bool> {
+        bail!("managed app-volume backup snapshot release is unavailable")
+    }
+    fn list_managed_backup_snapshots(&self) -> Result<Vec<ManagedBackupSnapshotLeaseSummary>> {
+        bail!("managed app-volume backup snapshot inventory is unavailable")
+    }
+    fn cleanup_managed_backup_snapshot(&self, _: &ManagedBackupSnapshotCleanup) -> Result<bool> {
+        bail!("managed app-volume backup snapshot recovery is unavailable")
+    }
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
     fn format_storage(&self, command: &StorageFormatCommand) -> Result<()>;
+    fn mount_storage(&self, _: &StorageMountCommand) -> Result<PathBuf> {
+        bail!("storage mounting is unavailable")
+    }
+    fn unmount_storage(&self, _: &StorageUnmountCommand) -> Result<bool> {
+        bail!("storage unmounting is unavailable")
+    }
+    fn recover_storage_mount(&self, _: &StorageMountRecoveryCommand) -> Result<(PathBuf, bool)> {
+        bail!("storage mount recovery is unavailable")
+    }
+    fn list_storage_mounts(&self) -> Result<Vec<ManagedStorageMount>> {
+        bail!("managed storage mount inventory is unavailable")
+    }
+    fn format_luks(&self, _: &LuksFormatCommand) -> Result<()> {
+        bail!("LUKS storage is unavailable")
+    }
+    fn open_luks(&self, _: &LuksOpenCommand) -> Result<bool> {
+        bail!("LUKS storage is unavailable")
+    }
+    fn close_luks(&self, _: &LuksCloseCommand) -> Result<bool> {
+        bail!("LUKS storage is unavailable")
+    }
+    fn luks_status(&self, _: &LuksStatusCommand) -> Result<bool> {
+        bail!("LUKS storage is unavailable")
+    }
+    fn rotate_luks_key(&self, _: &LuksRotateKeyCommand) -> Result<()> {
+        bail!("LUKS key rotation is unavailable")
+    }
+    fn enroll_luks_recovery_key(&self, _: &LuksEnrollRecoveryKeyCommand) -> Result<()> {
+        bail!("LUKS recovery key enrollment is unavailable")
+    }
+    fn remove_luks_recovery_key(&self, _: &LuksRemoveRecoveryKeyCommand) -> Result<()> {
+        bail!("LUKS recovery key removal is unavailable")
+    }
+    fn rotate_luks_recovery_key(&self, _: &LuksRotateRecoveryKeyCommand) -> Result<()> {
+        bail!("LUKS recovery key rotation is unavailable")
+    }
     fn manage_apfs_volume(&self, _: &ApfsVolumeCommand) -> Result<ManagedApfsVolume> {
         bail!("managed APFS volumes are unavailable on this platform")
     }
@@ -735,14 +1509,17 @@ pub trait SystemActions {
 /// Decode exactly one bounded JSON request. Both stdin mode and the Unix-socket service use this
 /// function so their input limits cannot drift apart.
 pub fn request_from_reader(reader: &mut impl Read) -> Result<PrivilegedRequest> {
-    let mut input = String::new();
-    reader
-        .take(MAX_REQUEST_BYTES + 1)
-        .read_to_string(&mut input)?;
+    use zeroize::Zeroize;
+
+    let mut input = Vec::new();
+    reader.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut input)?;
     if input.len() as u64 > MAX_REQUEST_BYTES {
+        input.zeroize();
         bail!("privileged helper request exceeds 1 MiB")
     }
-    serde_json::from_str(&input).context("invalid privileged helper request")
+    let request = serde_json::from_slice(&input);
+    input.zeroize();
+    request.context("invalid privileged helper request")
 }
 
 /// Apply a request and produce the deliberately small transport response.
@@ -771,8 +1548,29 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::RemoveSambaAccounts { usernames } => {
+            match validate_samba_account_removals(usernames) {
+                Ok(()) => match actions.remove_samba_accounts(usernames) {
+                    Ok(()) => PrivilegedResponse::Applied,
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::ApplyCaddy { publications } => {
             match apply_caddy(publications, paths, actions) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ApplyExternalFirewall { bindings } => {
+            match apply_external_firewall(bindings, actions) {
                 Ok(()) => PrivilegedResponse::Applied,
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
@@ -878,35 +1676,84 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::ApplyOpenVpnClientDns {
+            id,
+            resolvers,
+            domains,
+        } => {
+            let request = OpenVpnClientDnsApply {
+                id: id.clone(),
+                resolvers: resolvers.clone(),
+                domains: domains.clone(),
+            };
+            match validate_openvpn_client_dns(&request) {
+                Ok(()) => match actions
+                    .apply_openvpn_client_dns(&request, &paths.openvpn_runtime_directory)
+                {
+                    Ok(()) => PrivilegedResponse::Applied,
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ClearOpenVpnClientDns { id } => {
+            match validate_openvpn_remove(std::slice::from_ref(id)) {
+                Ok(()) => {
+                    match actions.clear_openvpn_client_dns(id, &paths.openvpn_runtime_directory) {
+                        Ok(()) => PrivilegedResponse::Applied,
+                        Err(error) => PrivilegedResponse::Rejected {
+                            message: bounded_response_message(error.to_string()),
+                        },
+                    }
+                }
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::Container {
             runtime,
             action,
             id,
+            new_id,
             image,
             devices,
             ports,
             volumes,
+            environment,
             network,
             confirmation,
-        } => match validate_container_request_with_confirmation(
-            action,
-            id.as_deref(),
-            image.as_deref(),
-            devices,
-            ports,
-            volumes,
-            network.as_deref(),
-            confirmation.as_deref(),
-        ) {
+        } => match validate_container_environment(environment).and_then(|()| {
+            if !matches!(action, ContainerAction::Create) && !environment.is_empty() {
+                bail!("container environment is only valid during create")
+            }
+            validate_container_request_with_new_id_and_confirmation(
+                action,
+                id.as_deref(),
+                new_id.as_deref(),
+                image.as_deref(),
+                devices,
+                ports,
+                volumes,
+                network.as_deref(),
+                confirmation.as_deref(),
+            )
+        }) {
             Ok(()) => {
                 match actions.manage_container(ContainerCommand {
                     runtime,
                     action,
                     id: id.as_deref(),
+                    new_id: new_id.as_deref(),
                     image: image.as_deref(),
                     devices,
                     ports,
                     volumes,
+                    environment,
                     network: network.as_deref(),
                     confirmation: confirmation.as_deref(),
                 }) {
@@ -925,6 +1772,219 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::OpenVsCode { runtime, command } => {
+            match validate_openvscode_action(command) {
+                Ok(()) => match actions.manage_openvscode(OpenVsCodeCommand {
+                    runtime,
+                    action: command,
+                    workspace_root: &paths.openvscode_workspace_root,
+                    uid: paths.openvscode_uid,
+                    gid: paths.openvscode_gid,
+                }) {
+                    Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
+                        PrivilegedResponse::Containers { output }
+                    }
+                    Ok(_) => PrivilegedResponse::Rejected {
+                        message: "OpenVSCode runtime response exceeds its limit".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        // Preserve the bounded cause chain so runtime diagnostics survive the
+                        // privileged protocol boundary without returning unbounded output.
+                        message: bounded_response_message(format!("{error:#}")),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ListManagedVolumeRoots => match actions.list_managed_volume_roots() {
+            Ok(roots) if roots.len() <= 64 => PrivilegedResponse::ManagedVolumeRoots { roots },
+            Ok(_) => PrivilegedResponse::Rejected {
+                message: "managed workload storage root list exceeds its limit".into(),
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::RegisterManagedVolumeRoot { id, mount_path } => {
+            match validate_managed_volume_root_id(id)
+                .and_then(|()| validate_managed_volume_mount_path(mount_path))
+            {
+                Ok(()) => match actions.register_managed_volume_root(id, mount_path) {
+                    Ok(root) => PrivilegedResponse::ManagedVolumeRoots { roots: vec![root] },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::UnregisterManagedVolumeRoot { id } => {
+            match validate_managed_volume_root_id(id) {
+                Ok(()) => match actions.unregister_managed_volume_root(id) {
+                    Ok(()) => PrivilegedResponse::Applied,
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::CopyManagedVolume { copy } => match validate_managed_volume_copy(copy) {
+            Ok(()) => match actions.copy_managed_volume(copy) {
+                Ok(target_subvolume_uuid)
+                    if uuid::Uuid::parse_str(&target_subvolume_uuid).is_ok_and(|uuid| {
+                        !uuid.is_nil() && uuid.to_string() == target_subvolume_uuid
+                    }) =>
+                {
+                    PrivilegedResponse::ManagedVolumeCopied {
+                        container: copy.container.clone(),
+                        volume: copy.volume.clone(),
+                        source_root: copy.source_root.clone(),
+                        target_root: copy.target_root.clone(),
+                        target_subvolume_uuid,
+                    }
+                }
+                Ok(_) => PrivilegedResponse::Rejected {
+                    message: "helper returned an invalid managed volume copy receipt".into(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::RecoverManagedVolumeCopies { recovery } => {
+            match validate_managed_volume_copy_recovery(recovery) {
+                Ok(()) => match actions.recover_managed_volume_copies(recovery) {
+                    Ok(removed_subvolumes) => PrivilegedResponse::ManagedVolumeCopiesRecovered {
+                        container: recovery.container.clone(),
+                        source_root: recovery.source_root.clone(),
+                        target_root: recovery.target_root.clone(),
+                        removed_subvolumes,
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::RollbackManagedVolumeCopy { rollback } => {
+            match validate_managed_volume_copy_rollback(rollback) {
+                Ok(()) => match actions.rollback_managed_volume_copy(rollback) {
+                    Ok(already_rolled_back) => PrivilegedResponse::ManagedVolumeCopyRolledBack {
+                        container: rollback.container.clone(),
+                        volume: rollback.volume.clone(),
+                        source_root: rollback.source_root.clone(),
+                        target_root: rollback.target_root.clone(),
+                        already_rolled_back,
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::RetireManagedVolume { retirement } => {
+            match validate_managed_volume_retirement(retirement) {
+                Ok(()) => match actions.retire_managed_volume(retirement) {
+                    Ok(()) => PrivilegedResponse::ManagedVolumeRetired {
+                        container: retirement.container.clone(),
+                        volume: retirement.volume.clone(),
+                        source_root: retirement.source_root.clone(),
+                        target_root: retirement.target_root.clone(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::CreateManagedBackupSnapshot { lease_id, source } => {
+            match validate_managed_backup_snapshot_lease_id(lease_id)
+                .and_then(|()| validate_managed_backup_volume_source(source))
+            {
+                Ok(()) => match actions.create_managed_backup_snapshot(source, lease_id) {
+                    Ok(lease)
+                        if lease.lease_id.len() <= 64
+                            && lease.snapshot_path.is_absolute()
+                            && lease.snapshot_path.to_str().is_some() =>
+                    {
+                        PrivilegedResponse::ManagedBackupSnapshotCreated { lease }
+                    }
+                    Ok(_) => PrivilegedResponse::Rejected {
+                        message: "helper returned an invalid managed backup snapshot lease".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ReleaseManagedBackupSnapshot { lease_id } => {
+            match validate_managed_backup_snapshot_lease_id(lease_id) {
+                Ok(()) => match actions.release_managed_backup_snapshot(lease_id) {
+                    Ok(already_released) => PrivilegedResponse::ManagedBackupSnapshotReleased {
+                        lease_id: lease_id.clone(),
+                        already_released,
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ListManagedBackupSnapshots => {
+            match actions.list_managed_backup_snapshots() {
+                Ok(leases) if leases.len() <= 4096 => {
+                    PrivilegedResponse::ManagedBackupSnapshots { leases }
+                }
+                Ok(_) => PrivilegedResponse::Rejected {
+                    message: "managed backup snapshot inventory exceeds its limit".into(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::CleanupManagedBackupSnapshot { cleanup } => {
+            match validate_managed_backup_snapshot_cleanup(cleanup) {
+                Ok(()) => match actions.cleanup_managed_backup_snapshot(cleanup) {
+                    Ok(already_released) => PrivilegedResponse::ManagedBackupSnapshotCleaned {
+                        lease_id: cleanup.lease_id.clone(),
+                        already_released,
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::HostFilesystemList { path } => {
             match validate_host_directory_path(path) {
                 Ok(path) => match actions.list_host_directory(&path) {
@@ -995,6 +2055,167 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::MountStorage { command } => match command
+            .validate()
+            .and_then(|()| actions.mount_storage(command))
+        {
+            Ok(mount_path) => PrivilegedResponse::StorageMounted {
+                id: command.id.clone(),
+                mount_path,
+                filesystem: command.filesystem.clone(),
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::UnmountStorage { command } => match command
+            .validate()
+            .and_then(|()| actions.unmount_storage(command))
+        {
+            Ok(already_unmounted) => PrivilegedResponse::StorageUnmounted {
+                id: command.id.clone(),
+                already_unmounted,
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::RecoverStorageMount { command } => match command
+            .validate()
+            .and_then(|()| actions.recover_storage_mount(command))
+        {
+            Ok((mount_path, already_mounted)) => PrivilegedResponse::StorageMountRecovered {
+                id: command.id.clone(),
+                mount_path,
+                already_mounted,
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::ListStorageMounts => match actions.list_storage_mounts() {
+            Ok(mounts) => PrivilegedResponse::StorageMounts { mounts },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::LuksFormat { command } => match validate_luks_format(command) {
+            Ok(()) => match actions.format_luks(command) {
+                Ok(()) => PrivilegedResponse::LuksFormatted {
+                    device: command.device.clone(),
+                    mapper: command.mapper_name(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::LuksOpen { command } => match validate_luks_open(command) {
+            Ok(()) => match actions.open_luks(command) {
+                Ok(already_open) => PrivilegedResponse::LuksOpened {
+                    device: command.device.clone(),
+                    mapper: command.mapper.clone(),
+                    already_open,
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::LuksClose { command } => match validate_luks_close(command) {
+            Ok(()) => match actions.close_luks(command) {
+                Ok(already_closed) => PrivilegedResponse::LuksClosed {
+                    device: command.device.clone(),
+                    mapper: command.mapper.clone(),
+                    already_closed,
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::LuksStatus { command } => match validate_luks_status(command) {
+            Ok(()) => match actions.luks_status(command) {
+                Ok(open) => PrivilegedResponse::LuksStatus {
+                    device: command.device.clone(),
+                    mapper: command.mapper.clone(),
+                    open,
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::LuksRotateKey { command } => match validate_luks_rotate_key(command) {
+            Ok(()) => match actions.rotate_luks_key(command) {
+                Ok(()) => PrivilegedResponse::LuksKeyRotated {
+                    device: command.device.clone(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::LuksEnrollRecoveryKey { command } => {
+            match validate_luks_recovery_enrollment(command) {
+                Ok(()) => match actions.enroll_luks_recovery_key(command) {
+                    Ok(()) => PrivilegedResponse::LuksRecoveryKeyEnrolled {
+                        device: command.device.clone(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::LuksRemoveRecoveryKey { command } => {
+            match validate_luks_recovery_removal(command) {
+                Ok(()) => match actions.remove_luks_recovery_key(command) {
+                    Ok(()) => PrivilegedResponse::LuksRecoveryKeyRemoved {
+                        device: command.device.clone(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::LuksRotateRecoveryKey { command } => {
+            match validate_luks_recovery_rotation(command) {
+                Ok(()) => match actions.rotate_luks_recovery_key(command) {
+                    Ok(()) => PrivilegedResponse::LuksRecoveryKeyRotated {
+                        device: command.device.clone(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::Power {
             action,
             confirmation,
@@ -1050,6 +2271,197 @@ fn validate_storage_format(command: &StorageFormatCommand) -> Result<()> {
     Ok(())
 }
 
+impl LuksFormatCommand {
+    pub fn mapper_name(&self) -> String {
+        format!(
+            "hkh-{}",
+            self.device
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        )
+    }
+}
+
+fn validate_luks_device(device: &Path, identity: &str, mapper: &str) -> Result<()> {
+    let name = device.file_name().and_then(|part| part.to_str());
+    if !device.is_absolute()
+        || device.parent() != Some(Path::new("/dev"))
+        || !name.is_some_and(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+    {
+        bail!("LUKS target must be one direct portable /dev device path")
+    }
+    let mut identity_parts = identity.split(':');
+    let valid_identity = identity_parts
+        .next()
+        .is_some_and(|part| !part.is_empty() && part.parse::<u32>().is_ok())
+        && identity_parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.parse::<u32>().is_ok())
+        && identity_parts.next().is_none();
+    if !valid_identity {
+        bail!("LUKS device identity must be a major:minor pair")
+    }
+    if !mapper.starts_with("hkh-")
+        || mapper.len() > 52
+        || !mapper
+            .as_bytes()
+            .get(4)
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !mapper[4..].bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+        || mapper.len() == 4
+    {
+        bail!("LUKS mapper name is outside the HomeKhelper namespace")
+    }
+    Ok(())
+}
+
+fn validate_luks_key(key: &LuksKeyMaterial) -> Result<()> {
+    if !(8..=4096).contains(&key.0.len()) || key.0.contains(&0) {
+        bail!("LUKS key material must contain 8 to 4096 non-NUL bytes")
+    }
+    Ok(())
+}
+
+fn validate_luks_format(command: &LuksFormatCommand) -> Result<()> {
+    validate_luks_device(
+        &command.device,
+        &command.device_identity,
+        &command.mapper_name(),
+    )?;
+    validate_luks_key(&command.key)?;
+    if command.confirmation != format!("FORMAT LUKS {}", command.device.display()) {
+        bail!("LUKS format confirmation does not match the selected device")
+    }
+    Ok(())
+}
+
+fn validate_luks_open(command: &LuksOpenCommand) -> Result<()> {
+    validate_luks_device(&command.device, &command.device_identity, &command.mapper)?;
+    validate_luks_key(&command.key)
+}
+
+fn validate_luks_close(command: &LuksCloseCommand) -> Result<()> {
+    validate_luks_device(&command.device, &command.device_identity, &command.mapper)
+}
+
+fn validate_luks_status(command: &LuksStatusCommand) -> Result<()> {
+    validate_luks_device(&command.device, &command.device_identity, &command.mapper)
+}
+
+fn validate_luks_rotate_key(command: &LuksRotateKeyCommand) -> Result<()> {
+    validate_luks_device(
+        &command.device,
+        &command.device_identity,
+        &format!(
+            "hkh-{}",
+            command
+                .device
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        ),
+    )?;
+    validate_luks_key(&command.old_key)?;
+    validate_luks_key(&command.new_key)?;
+    if command.old_key.0 == command.new_key.0 {
+        bail!("replacement LUKS key must differ from the current key")
+    }
+    if command.confirmation != format!("ROTATE LUKS KEY {}", command.device.display()) {
+        bail!("LUKS key rotation confirmation does not match the selected device")
+    }
+    Ok(())
+}
+
+fn validate_luks_recovery_enrollment(command: &LuksEnrollRecoveryKeyCommand) -> Result<()> {
+    validate_luks_device(
+        &command.device,
+        &command.device_identity,
+        &format!(
+            "hkh-{}",
+            command
+                .device
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        ),
+    )?;
+    validate_luks_key(&command.current_key)?;
+    validate_luks_key(&command.recovery_key)?;
+    if command.current_key.0 == command.recovery_key.0 {
+        bail!("recovery LUKS key must differ from the current key")
+    }
+    if command.confirmation != format!("ENROLL LUKS RECOVERY KEY {}", command.device.display()) {
+        bail!("LUKS recovery enrollment confirmation does not match the selected device")
+    }
+    Ok(())
+}
+
+fn validate_luks_recovery_removal(command: &LuksRemoveRecoveryKeyCommand) -> Result<()> {
+    validate_luks_device(
+        &command.device,
+        &command.device_identity,
+        &format!(
+            "hkh-{}",
+            command
+                .device
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        ),
+    )?;
+    validate_luks_key(&command.current_key)?;
+    validate_luks_key(&command.recovery_key)?;
+    if command.current_key.0 == command.recovery_key.0 {
+        bail!("recovery LUKS key must differ from the current key")
+    }
+    if command.confirmation != format!("REMOVE LUKS RECOVERY KEY {}", command.device.display()) {
+        bail!("LUKS recovery removal confirmation does not match the selected device")
+    }
+    Ok(())
+}
+
+fn validate_luks_recovery_rotation(command: &LuksRotateRecoveryKeyCommand) -> Result<()> {
+    validate_luks_device(
+        &command.device,
+        &command.device_identity,
+        &format!(
+            "hkh-{}",
+            command
+                .device
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        ),
+    )?;
+    validate_luks_key(&command.current_key)?;
+    validate_luks_key(&command.old_recovery_key)?;
+    validate_luks_key(&command.new_recovery_key)?;
+    if command.current_key.0 == command.old_recovery_key.0
+        || command.current_key.0 == command.new_recovery_key.0
+        || command.old_recovery_key.0 == command.new_recovery_key.0
+    {
+        bail!("current and old/new recovery LUKS keys must all differ")
+    }
+    if command.confirmation != format!("ROTATE LUKS RECOVERY KEY {}", command.device.display()) {
+        bail!("LUKS recovery rotation confirmation does not match the selected device")
+    }
+    Ok(())
+}
+
 fn validate_power_confirmation(action: &PowerAction, confirmation: &str) -> Result<()> {
     let expected = match action {
         PowerAction::Poweroff => "POWER OFF THIS HOST",
@@ -1057,6 +2469,167 @@ fn validate_power_confirmation(action: &PowerAction, confirmation: &str) -> Resu
     };
     if confirmation != expected {
         bail!("host power confirmation does not match the requested action")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_volume_root_id(id: &str) -> Result<()> {
+    if id == "default" || !valid_container_identifier(id) {
+        bail!("managed workload storage root identifier is invalid or reserved")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_volume_copy(copy: &ManagedVolumeCopy) -> Result<()> {
+    if !valid_container_identifier(&copy.container)
+        || !valid_container_identifier(&copy.volume)
+        || !(copy.source_root == "default"
+            || validate_managed_volume_root_id(&copy.source_root).is_ok())
+        || !(copy.target_root == "default"
+            || validate_managed_volume_root_id(&copy.target_root).is_ok())
+        || copy.source_root == copy.target_root
+    {
+        bail!("managed workload volume copy identity is invalid")
+    }
+    let expected = format!(
+        "COPY MANAGED VOLUME {}/{} FROM {} TO {}",
+        copy.container, copy.volume, copy.source_root, copy.target_root
+    );
+    if copy.confirmation != expected {
+        bail!("managed workload volume copy confirmation does not match the request")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_volume_copy_rollback(rollback: &ManagedVolumeCopyRollback) -> Result<()> {
+    if !valid_container_identifier(&rollback.container)
+        || !valid_container_identifier(&rollback.volume)
+        || !(rollback.source_root == "default"
+            || validate_managed_volume_root_id(&rollback.source_root).is_ok())
+        || !(rollback.target_root == "default"
+            || validate_managed_volume_root_id(&rollback.target_root).is_ok())
+        || rollback.source_root == rollback.target_root
+    {
+        bail!("managed workload volume rollback identity is invalid")
+    }
+    let target_uuid = uuid::Uuid::parse_str(&rollback.target_subvolume_uuid)
+        .context("managed volume rollback receipt is not a Btrfs subvolume UUID")?;
+    if target_uuid.is_nil() || target_uuid.to_string() != rollback.target_subvolume_uuid {
+        bail!("managed volume rollback receipt is not a canonical Btrfs subvolume UUID")
+    }
+    let expected = format!(
+        "ROLL BACK MANAGED VOLUME COPY {}/{} FROM {} TO {} UUID {}",
+        rollback.container,
+        rollback.volume,
+        rollback.source_root,
+        rollback.target_root,
+        rollback.target_subvolume_uuid
+    );
+    if rollback.confirmation != expected {
+        bail!("managed volume rollback confirmation does not match the copy receipt")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_volume_retirement(retirement: &ManagedVolumeRetirement) -> Result<()> {
+    if !valid_container_identifier(&retirement.container)
+        || !valid_container_identifier(&retirement.volume)
+        || !(retirement.source_root == "default"
+            || validate_managed_volume_root_id(&retirement.source_root).is_ok())
+        || !(retirement.target_root == "default"
+            || validate_managed_volume_root_id(&retirement.target_root).is_ok())
+        || retirement.source_root == retirement.target_root
+    {
+        bail!("managed workload volume retirement identity is invalid")
+    }
+    let expected = format!(
+        "RETIRE OLD MANAGED VOLUME {}/{} FROM {} AFTER COPY TO {}",
+        retirement.container, retirement.volume, retirement.source_root, retirement.target_root
+    );
+    if retirement.confirmation != expected {
+        bail!("managed workload volume retirement confirmation does not match the request")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_backup_volume_source(source: &ManagedBackupVolumeSource) -> Result<()> {
+    if !(source.storage_root_id == "default"
+        || (source.storage_root_id != "."
+            && source.storage_root_id != ".."
+            && validate_managed_volume_root_id(&source.storage_root_id).is_ok()))
+        || source.app_id == "."
+        || source.app_id == ".."
+        || !valid_container_identifier(&source.app_id)
+        || source.volume_id == "."
+        || source.volume_id == ".."
+        || !valid_container_identifier(&source.volume_id)
+    {
+        bail!("managed app-volume backup source identity is invalid")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_backup_snapshot_lease_id(lease_id: &str) -> Result<()> {
+    let parsed = uuid::Uuid::parse_str(lease_id)
+        .context("managed backup snapshot lease id is not a UUID")?;
+    if parsed.to_string() != lease_id {
+        bail!("managed backup snapshot lease id is not canonical")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_backup_snapshot_cleanup(
+    cleanup: &ManagedBackupSnapshotCleanup,
+) -> Result<()> {
+    validate_managed_backup_snapshot_lease_id(&cleanup.lease_id)?;
+    let expected = format!("CLEAN UP STALE BACKUP SNAPSHOT {}", cleanup.lease_id);
+    if cleanup.confirmation != expected {
+        bail!("managed backup snapshot cleanup confirmation does not match the lease")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_volume_copy_recovery(recovery: &ManagedVolumeCopyRecovery) -> Result<()> {
+    if !valid_container_identifier(&recovery.container)
+        || !(recovery.source_root == "default"
+            || validate_managed_volume_root_id(&recovery.source_root).is_ok())
+        || !(recovery.target_root == "default"
+            || validate_managed_volume_root_id(&recovery.target_root).is_ok())
+        || recovery.source_root == recovery.target_root
+    {
+        bail!("managed workload volume recovery identity is invalid")
+    }
+    let expected = format!(
+        "RECOVER MANAGED VOLUME COPIES {} FROM {} TO {}",
+        recovery.container, recovery.source_root, recovery.target_root
+    );
+    if recovery.confirmation != expected {
+        bail!("managed workload volume recovery confirmation does not match the request")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_volume_mount_path(path: &Path) -> Result<()> {
+    let raw_path = path
+        .to_str()
+        .context("managed workload storage mountpoint must be UTF-8")?;
+    if !path.is_absolute()
+        || path == Path::new("/")
+        || path.as_os_str().is_empty()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+        || raw_path.ends_with('/')
+        || raw_path.contains("//")
+        || raw_path
+            .split('/')
+            .any(|component| matches!(component, "." | ".."))
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::CurDir | Component::Prefix(_)
+            )
+        })
+    {
+        bail!("managed workload storage mount must be a normalized, non-root absolute path")
     }
     Ok(())
 }
@@ -1139,7 +2712,37 @@ fn validate_container_request(
     )
 }
 
+fn validate_container_environment(environment: &[ContainerEnvironment]) -> Result<()> {
+    if environment.len() > MAX_CONTAINER_ENVIRONMENT_VARIABLES {
+        bail!("too many container environment variables")
+    }
+    let mut names = BTreeSet::new();
+    let mut total_bytes = 0usize;
+    for variable in environment {
+        let mut bytes = variable.name.bytes();
+        let valid_name = bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !valid_name || variable.name.len() > 128 || !names.insert(&variable.name) {
+            bail!("container environment variable name is invalid or duplicated")
+        }
+        if variable.value.as_bytes().contains(&0) {
+            bail!("container environment value contains a null byte")
+        }
+        total_bytes = total_bytes
+            .checked_add(variable.name.len())
+            .and_then(|size| size.checked_add(variable.value.len()))
+            .context("container environment size overflows")?;
+        if total_bytes > MAX_CONTAINER_ENVIRONMENT_BYTES {
+            bail!("container environment exceeds its size limit")
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn validate_container_request_with_confirmation(
     action: &ContainerAction,
     id: Option<&str>,
@@ -1150,8 +2753,34 @@ fn validate_container_request_with_confirmation(
     network: Option<&str>,
     confirmation: Option<&str>,
 ) -> Result<()> {
+    validate_container_request_with_new_id_and_confirmation(
+        action,
+        id,
+        None,
+        image,
+        devices,
+        ports,
+        volumes,
+        network,
+        confirmation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_container_request_with_new_id_and_confirmation(
+    action: &ContainerAction,
+    id: Option<&str>,
+    new_id: Option<&str>,
+    image: Option<&str>,
+    devices: &[ContainerDevice],
+    ports: &[ContainerPort],
+    volumes: &[ContainerVolume],
+    network: Option<&str>,
+    confirmation: Option<&str>,
+) -> Result<()> {
     if matches!(action, ContainerAction::List | ContainerAction::NetworkList)
         && id.is_none()
+        && new_id.is_none()
         && image.is_none()
         && devices.is_empty()
         && ports.is_empty()
@@ -1163,6 +2792,7 @@ fn validate_container_request_with_confirmation(
     }
     if matches!(action, ContainerAction::PullImage)
         && id.is_none()
+        && new_id.is_none()
         && image.is_some_and(|image| validate_container_image(image).is_ok())
         && devices.is_empty()
         && ports.is_empty()
@@ -1186,7 +2816,8 @@ fn validate_container_request_with_confirmation(
             validate_container_devices(devices)?;
             validate_container_ports(ports)?;
             validate_container_volumes(volumes)?;
-            if confirmation.is_some()
+            if new_id.is_some()
+                || confirmation.is_some()
                 || network.is_some_and(|network| !valid_container_identifier(network))
             {
                 bail!("container network is invalid")
@@ -1199,6 +2830,7 @@ fn validate_container_request_with_confirmation(
                 && ports.is_empty()
                 && volumes.is_empty()
                 && network.is_none()
+                && new_id.is_none()
                 && confirmation.is_none() =>
         {
             Ok(())
@@ -1208,7 +2840,20 @@ fn validate_container_request_with_confirmation(
                 && devices.is_empty()
                 && ports.is_empty()
                 && volumes.is_empty()
+                && new_id.is_none()
                 && network.is_some_and(valid_container_identifier)
+                && confirmation.is_none() =>
+        {
+            Ok(())
+        }
+        ContainerAction::Rename
+            if image.is_none()
+                && new_id.is_some_and(valid_container_identifier)
+                && new_id != Some(id)
+                && devices.is_empty()
+                && ports.is_empty()
+                && volumes.is_empty()
+                && network.is_none()
                 && confirmation.is_none() =>
         {
             Ok(())
@@ -1223,6 +2868,7 @@ fn validate_container_request_with_confirmation(
                 && ports.is_empty()
                 && volumes.is_empty()
                 && network.is_none()
+                && new_id.is_none()
                 && confirmation.is_none() =>
         {
             Ok(())
@@ -1231,8 +2877,10 @@ fn validate_container_request_with_confirmation(
             if image.is_none()
                 && devices.is_empty()
                 && ports.is_empty()
+                && !volumes.is_empty()
                 && validate_container_volumes(volumes).is_ok()
                 && network.is_none()
+                && new_id.is_none()
                 && confirmation
                     .is_some_and(|value| value == format!("PURGE MANAGED VOLUMES {id}")) =>
         {
@@ -1243,6 +2891,7 @@ fn validate_container_request_with_confirmation(
                 && devices.is_empty()
                 && ports.is_empty()
                 && network.is_none()
+                && new_id.is_none()
                 && volumes.len() == 1
                 && validate_container_volumes(volumes).is_ok()
                 && volumes[0].btrfs_compression.is_some()
@@ -1250,6 +2899,28 @@ fn validate_container_request_with_confirmation(
                     value
                         == format!(
                             "SET MANAGED VOLUME COMPRESSION {id}/{} {}",
+                            volumes[0].name,
+                            compression_name(
+                                volumes[0].btrfs_compression.as_ref().expect("checked")
+                            )
+                        )
+                }) =>
+        {
+            Ok(())
+        }
+        ContainerAction::RecompressManagedVolume
+            if image.is_none()
+                && devices.is_empty()
+                && ports.is_empty()
+                && network.is_none()
+                && new_id.is_none()
+                && volumes.len() == 1
+                && validate_container_volumes(volumes).is_ok()
+                && volumes[0].btrfs_compression.is_some()
+                && confirmation.is_some_and(|value| {
+                    value
+                        == format!(
+                            "RECOMPRESS MANAGED VOLUME {id}/{} {}",
                             volumes[0].name,
                             compression_name(
                                 volumes[0].btrfs_compression.as_ref().expect("checked")
@@ -1328,6 +2999,7 @@ fn validate_container_volumes(volumes: &[ContainerVolume]) -> Result<()> {
     let mut names = std::collections::BTreeSet::new();
     for volume in volumes {
         if !valid_container_identifier(&volume.name)
+            || volume.name.starts_with("homekhelper-copy-")
             || !names.insert(&volume.name)
             || volume
                 .storage_root
@@ -1374,6 +3046,72 @@ fn bounded_response_message(value: String) -> String {
         end -= 1;
     }
     format!("{}…", &value[..end])
+}
+
+/// Redact common credential fields and cap an OpenVSCode diagnostic before it is written to a
+/// service journal. Runtime stderr can contain user-controlled text, so diagnostics are never
+/// copied unbounded or with obvious credentials intact.
+pub fn redact_openvscode_diagnostic(input: &str) -> String {
+    const REDACTED: &str = "<redacted>";
+    const MAX_LOG_CHARS: usize = 1024;
+    let mut output = String::with_capacity(input.len().min(MAX_LOG_CHARS));
+    let mut redact_next = false;
+
+    for (index, word) in input.split_whitespace().enumerate() {
+        if index > 0 {
+            output.push(' ');
+        }
+        let normalized = word.trim_matches(|character: char| {
+            matches!(
+                character,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ','
+            )
+        });
+        let lower = normalized.to_ascii_lowercase();
+        let key = lower
+            .split_once('=')
+            .or_else(|| lower.split_once(':'))
+            .map(|(key, _)| key)
+            .unwrap_or(lower.as_str());
+        let sensitive = matches!(
+            key,
+            "password" | "passwd" | "token" | "secret" | "authorization" | "api_key" | "apikey"
+        );
+        if redact_next {
+            if lower == "bearer" {
+                output.push_str("Bearer");
+            } else {
+                output.push_str(REDACTED);
+                redact_next = false;
+            }
+        } else if lower == "bearer" {
+            output.push_str("Bearer");
+            redact_next = true;
+        } else if sensitive {
+            if let Some(separator) = word
+                .find('=')
+                .filter(|separator| *separator + 1 < word.len())
+                .or_else(|| {
+                    word.find(':')
+                        .filter(|separator| *separator + 1 < word.len())
+                })
+            {
+                output.push_str(&word[..=separator]);
+                output.push_str(REDACTED);
+            } else {
+                output.push_str(word);
+                redact_next = true;
+            }
+        } else {
+            output.push_str(word);
+        }
+        if output.chars().count() > MAX_LOG_CHARS {
+            let mut safe_prefix: String = output.chars().take(MAX_LOG_CHARS - 1).collect();
+            safe_prefix.push('…');
+            return safe_prefix;
+        }
+    }
+    output
 }
 
 pub fn plan(request: &PrivilegedRequest, paths: &HelperPaths) -> Result<ApplyPlan> {
@@ -1442,6 +3180,19 @@ fn validate_samba_accounts(accounts: &[SambaAccountApply]) -> Result<()> {
             || account.password.contains(['\0', '\n', '\r'])
         {
             bail!("Samba account password is invalid")
+        }
+    }
+    Ok(())
+}
+
+fn validate_samba_account_removals(usernames: &[String]) -> Result<()> {
+    if usernames.is_empty() || usernames.len() > 64 {
+        bail!("Samba account removal must contain between one and 64 usernames")
+    }
+    let mut unique = BTreeSet::new();
+    for username in usernames {
+        if !samba_username(username) || !unique.insert(username) {
+            bail!("Samba account removal contains an invalid or duplicate username")
         }
     }
     Ok(())
@@ -1553,10 +3304,25 @@ pub fn apply(
         Ok(())
     })();
     if let Err(error) = result {
-        restore_backups(&backups).context("restore share configuration after failed apply")?;
-        restore_live_provider_state(actions, paths, samba_changed, nfs_changed, webdav_managed)
-            .context("restore live share providers after failed apply")?;
-        return Err(error);
+        // Attempt both recovery steps even if restoring one file fails. The daemon must receive
+        // the original apply error and every rollback error so it can distinguish a clean
+        // rollback from a provider that may still need administrator recovery.
+        let mut rollback_errors = Vec::new();
+        if let Err(restore_error) = restore_backups(&backups) {
+            rollback_errors.push(format!("restore share configuration: {restore_error:#}"));
+        }
+        if let Err(restore_error) =
+            restore_live_provider_state(actions, paths, samba_changed, nfs_changed, webdav_managed)
+        {
+            rollback_errors.push(format!("restore live share providers: {restore_error:#}"));
+        }
+        if rollback_errors.is_empty() {
+            return Err(error);
+        }
+        return Err(error.context(format!(
+            "share apply failed and rollback also failed: {}",
+            rollback_errors.join("; ")
+        )));
     }
     Ok(())
 }
@@ -1564,6 +3330,37 @@ pub fn apply(
 /// Apply the generated Caddy include with the same atomic replacement and rollback discipline as
 /// shares. It is deliberately separate from `ApplyShares`: enabling a reverse proxy must never
 /// make Samba, NFS, or WebDAV configuration mutable as a side effect.
+pub fn validate_external_firewall_bindings(bindings: &[ExternalFirewallBinding]) -> Result<()> {
+    if bindings.len() > 128 {
+        bail!("external firewall binding limit exceeded")
+    }
+    let mut keys = BTreeSet::new();
+    for binding in bindings {
+        if !portable_identifier(&binding.exposure_id) || binding.port != 443 {
+            bail!("external firewall binding identity or port is invalid")
+        }
+        let private_address = match binding.address {
+            IpAddr::V4(address) => address.is_private(),
+            IpAddr::V6(address) => address.is_unique_local(),
+        };
+        if !private_address || binding.address.is_loopback() || binding.address.is_unspecified() {
+            bail!("external firewall binding address must be a private unicast interface address")
+        }
+        if !keys.insert((binding.exposure_id.as_str(), binding.address)) {
+            bail!("external firewall bindings must be unique")
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_external_firewall(
+    bindings: &[ExternalFirewallBinding],
+    actions: &dyn SystemActions,
+) -> Result<()> {
+    validate_external_firewall_bindings(bindings)?;
+    actions.apply_external_firewall(bindings)
+}
+
 pub fn apply_caddy(
     publications: &[CaddyPublication],
     paths: &HelperPaths,
@@ -2130,6 +3927,34 @@ fn validate_wireguard_apply(interfaces: &[WireGuardInterfaceApply]) -> Result<()
         if unique_addresses.len() != interface.addresses.len() {
             bail!("WireGuard interface addresses must be unique")
         }
+        if interface.dns_resolvers.len() > 8
+            || interface.dns_domains.len() > 32
+            || interface.dns_resolvers.is_empty() != interface.dns_domains.is_empty()
+            || interface.dns_resolvers.iter().any(|resolver| {
+                resolver.is_unspecified() || resolver.is_loopback() || resolver.is_multicast()
+            })
+            || interface
+                .dns_domains
+                .iter()
+                .any(|domain| !valid_dnsmasq_domain(domain))
+        {
+            bail!("WireGuard per-link DNS configuration is invalid")
+        }
+        if interface
+            .dns_resolvers
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != interface.dns_resolvers.len()
+            || interface
+                .dns_domains
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != interface.dns_domains.len()
+        {
+            bail!("WireGuard per-link DNS entries must be unique")
+        }
         let mut peer_keys = std::collections::BTreeSet::new();
         for peer in &interface.peers {
             if !valid_wireguard_key(&peer.public_key)
@@ -2240,6 +4065,31 @@ fn validate_openvpn_clients(clients: &[OpenVpnClientApply]) -> Result<()> {
             || !ids.insert(&client.id)
         {
             bail!("OpenVPN client configuration is invalid")
+        }
+    }
+    Ok(())
+}
+
+fn validate_openvpn_client_dns(request: &OpenVpnClientDnsApply) -> Result<()> {
+    if !portable_identifier(&request.id)
+        || request.resolvers.is_empty()
+        || request.resolvers.len() > 32
+        || request.domains.is_empty()
+        || request.domains.len() > 128
+    {
+        bail!("OpenVPN split-DNS request is invalid")
+    }
+    let mut resolvers = BTreeSet::new();
+    if request.resolvers.iter().any(|resolver| {
+        resolver.is_unspecified() || resolver.is_multicast() || !resolvers.insert(*resolver)
+    }) {
+        bail!("OpenVPN split-DNS resolver list is invalid")
+    }
+    let mut domains = BTreeSet::new();
+    for domain in &request.domains {
+        let domain = domain.strip_prefix('~').unwrap_or(domain);
+        if !valid_unbound_domain(domain) || !domains.insert(domain) {
+            bail!("OpenVPN split-DNS domains are invalid")
         }
     }
     Ok(())
@@ -2449,6 +4299,11 @@ fn portable_identifier(value: &str) -> bool {
 fn samba_username(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
+        && value != "root"
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -2463,13 +4318,46 @@ fn validate_client(provider: &ShareProvider, value: &str) -> Result<()> {
     {
         bail!("share client is not a safe hostname or CIDR")
     }
-    if matches!(provider, ShareProvider::Nfs) && matches!(value, "*" | "0.0.0.0/0" | "::/0") {
-        bail!("broad NFS exports are refused by default")
+    if matches!(provider, ShareProvider::Nfs) {
+        if matches!(value, "*" | "0.0.0.0/0" | "::/0") {
+            bail!("broad NFS exports are refused by default")
+        }
+        if !nfs_client(value) {
+            bail!("NFS clients must be a valid IP address, CIDR, or hostname")
+        }
     }
     if matches!(provider, ShareProvider::Webdav) && !ip_or_cidr(value) {
         bail!("WebDAV clients must be IP addresses or CIDRs")
     }
     Ok(())
+}
+
+fn nfs_client(value: &str) -> bool {
+    // NFS exports accepts either a host address/CIDR or a DNS hostname. The previous character
+    // allowlist admitted syntactically broken networks such as `192.0.2.0/999`; exportfs then
+    // failed only after the helper had replaced the generated exports file. Parse anything that
+    // looks numeric or IPv6 as an IP/CIDR, and validate DNS labels separately.
+    let looks_like_ip = value.contains(':')
+        || value.contains('/')
+        || value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.');
+    if looks_like_ip {
+        return ip_or_cidr(value);
+    }
+
+    let hostname = value.strip_suffix('.').unwrap_or(value);
+    !hostname.is_empty()
+        && hostname.len() <= 253
+        && hostname.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 fn ip_or_cidr(value: &str) -> bool {
@@ -2655,6 +4543,52 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+    #[test]
+    fn storage_mount_protocol_accepts_only_typed_identifiers() {
+        let command = StorageMountCommand {
+            id: "media-disk_1".into(),
+            filesystem_uuid: "12345678-abcd-90ef-1234-567890abcdef".into(),
+            filesystem: ManagedStorageFilesystem::Btrfs,
+        };
+        assert!(command.validate().is_ok());
+        assert_eq!(command.filesystem.systemd_type(), "btrfs");
+
+        for id in [
+            "",
+            "../disk",
+            "disk/name",
+            "disk name",
+            "x".repeat(49).as_str(),
+        ] {
+            let invalid = StorageMountCommand {
+                id: id.into(),
+                ..command.clone()
+            };
+            assert!(invalid.validate().is_err(), "accepted id {id:?}");
+        }
+        for uuid in ["", "../../etc", "1234", "abcd-", "bad uuid"] {
+            let invalid = StorageMountCommand {
+                filesystem_uuid: uuid.into(),
+                ..command.clone()
+            };
+            assert!(invalid.validate().is_err(), "accepted UUID {uuid:?}");
+        }
+        assert!(
+            StorageUnmountCommand {
+                id: "../disk".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            StorageUnmountCommand {
+                id: "media-disk_1".into()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
     fn paths(label: &str) -> HelperPaths {
         let root = std::env::temp_dir().join(format!(
             "homekhelper-privileged-{label}-{}",
@@ -2712,7 +4646,187 @@ mod tests {
             unbound_main,
             openvpn_runtime_directory: root.join("openvpn"),
             backup_directory: root.join("backups"),
+            openvscode_workspace_root: root.join("openvscode"),
+            openvscode_uid: 1000,
+            openvscode_gid: 1000,
         }
+    }
+
+    #[test]
+    fn managed_volume_root_requests_reject_reserved_ids_and_mount_aliases() {
+        assert!(validate_managed_volume_root_id("ssd").is_ok());
+        assert!(validate_managed_volume_root_id("default").is_err());
+        assert!(validate_managed_volume_root_id("../ssd").is_err());
+        assert!(validate_managed_volume_root_id("ssd;erase").is_err());
+
+        assert!(validate_managed_volume_mount_path(Path::new("/mnt/data")).is_ok());
+        for path in [
+            "/",
+            "relative",
+            "/mnt/../etc",
+            "/mnt//data",
+            "/mnt/./data",
+            "/mnt/data/",
+        ] {
+            assert!(
+                validate_managed_volume_mount_path(Path::new(path)).is_err(),
+                "accepted unsafe mount path {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_volume_copy_requires_distinct_roots_and_exact_confirmation() {
+        let mut copy = ManagedVolumeCopy {
+            runtime: ContainerRuntime::Docker,
+            container: "media-server".into(),
+            volume: "config".into(),
+            source_root: "default".into(),
+            target_root: "fast-storage".into(),
+            compression: Some(ContainerVolumeBtrfsCompression::Zstd),
+            confirmation: "COPY MANAGED VOLUME media-server/config FROM default TO fast-storage"
+                .into(),
+        };
+        assert!(validate_managed_volume_copy(&copy).is_ok());
+
+        copy.confirmation.push('!');
+        assert!(validate_managed_volume_copy(&copy).is_err());
+        copy.confirmation =
+            "COPY MANAGED VOLUME media-server/config FROM default TO fast-storage".into();
+        copy.target_root = "default".into();
+        assert!(validate_managed_volume_copy(&copy).is_err());
+        copy.target_root = "fast-storage".into();
+        copy.container = "../etc".into();
+        assert!(validate_managed_volume_copy(&copy).is_err());
+    }
+
+    #[test]
+    fn managed_volume_copy_rollback_requires_exact_btrfs_receipt_and_confirmation() {
+        let receipt = "123e4567-e89b-42d3-a456-426614174000";
+        let mut rollback = ManagedVolumeCopyRollback {
+            runtime: ContainerRuntime::Docker,
+            container: "media-server".into(),
+            volume: "config".into(),
+            source_root: "default".into(),
+            target_root: "fast-storage".into(),
+            target_subvolume_uuid: receipt.into(),
+            confirmation: format!(
+                "ROLL BACK MANAGED VOLUME COPY media-server/config FROM default TO fast-storage UUID {receipt}"
+            ),
+        };
+        assert!(validate_managed_volume_copy_rollback(&rollback).is_ok());
+        rollback.target_subvolume_uuid = "../outside".into();
+        assert!(validate_managed_volume_copy_rollback(&rollback).is_err());
+        rollback.target_subvolume_uuid = receipt.into();
+        rollback.confirmation = "ROLL BACK MANAGED VOLUME COPY".into();
+        assert!(validate_managed_volume_copy_rollback(&rollback).is_err());
+    }
+
+    #[test]
+    fn managed_volume_retirement_requires_distinct_roots_and_exact_confirmation() {
+        let mut retirement = ManagedVolumeRetirement {
+            runtime: ContainerRuntime::Docker,
+            container: "media-server".into(),
+            volume: "config".into(),
+            source_root: "default".into(),
+            target_root: "fast-storage".into(),
+            confirmation: "RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage".into(),
+        };
+        assert!(validate_managed_volume_retirement(&retirement).is_ok());
+
+        retirement.target_root = "default".into();
+        assert!(validate_managed_volume_retirement(&retirement).is_err());
+        retirement.target_root = "fast-storage".into();
+        retirement.confirmation = "RETIRE MANAGED VOLUME".into();
+        assert!(validate_managed_volume_retirement(&retirement).is_err());
+        retirement.confirmation =
+            "RETIRE OLD MANAGED VOLUME ../escape/config FROM default AFTER COPY TO fast-storage"
+                .into();
+        retirement.container = "../escape".into();
+        assert!(validate_managed_volume_retirement(&retirement).is_err());
+    }
+
+    #[test]
+    fn managed_backup_snapshot_requires_an_exact_registered_volume_and_opaque_lease() {
+        let source = ManagedBackupVolumeSource {
+            storage_root_id: "fast-btrfs".into(),
+            app_id: "media-server".into(),
+            volume_id: "config".into(),
+            quiesce_runtime: None,
+        };
+        assert!(validate_managed_backup_volume_source(&source).is_ok());
+        let legacy_source: ManagedBackupVolumeSource = serde_json::from_value(serde_json::json!({
+            "storage_root_id":"fast-btrfs",
+            "app_id":"media-server",
+            "volume_id":"config"
+        }))
+        .unwrap();
+        assert_eq!(legacy_source.quiesce_runtime, None);
+        for invalid in [
+            ManagedBackupVolumeSource {
+                storage_root_id: "../outside".into(),
+                ..source.clone()
+            },
+            ManagedBackupVolumeSource {
+                app_id: "../outside".into(),
+                ..source.clone()
+            },
+            ManagedBackupVolumeSource {
+                volume_id: "..".into(),
+                ..source.clone()
+            },
+        ] {
+            assert!(validate_managed_backup_volume_source(&invalid).is_err());
+        }
+
+        assert!(
+            validate_managed_backup_snapshot_lease_id("123e4567-e89b-42d3-a456-426614174000")
+                .is_ok()
+        );
+        for invalid in [
+            "../etc/passwd",
+            "123e4567-e89b-42d3-a456-426614174000/child",
+            "123E4567-E89B-42D3-A456-426614174000",
+            "123e4567-e89b-42d3-a456-42661417400g",
+        ] {
+            assert!(validate_managed_backup_snapshot_lease_id(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn managed_backup_snapshot_cleanup_requires_the_exact_stale_lease_confirmation() {
+        let mut cleanup = ManagedBackupSnapshotCleanup {
+            lease_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+            confirmation: "CLEAN UP STALE BACKUP SNAPSHOT 123e4567-e89b-42d3-a456-426614174000"
+                .into(),
+        };
+        assert!(validate_managed_backup_snapshot_cleanup(&cleanup).is_ok());
+        cleanup.confirmation.push('!');
+        assert!(validate_managed_backup_snapshot_cleanup(&cleanup).is_err());
+        cleanup.lease_id = "../outside".into();
+        cleanup.confirmation = "CLEAN UP STALE BACKUP SNAPSHOT ../outside".into();
+        assert!(validate_managed_backup_snapshot_cleanup(&cleanup).is_err());
+    }
+
+    #[test]
+    fn managed_volume_recovery_requires_exact_confirmation_and_distinct_roots() {
+        let mut recovery = ManagedVolumeCopyRecovery {
+            runtime: ContainerRuntime::Podman,
+            container: "media-server".into(),
+            source_root: "fast-storage".into(),
+            target_root: "archive-storage".into(),
+            confirmation:
+                "RECOVER MANAGED VOLUME COPIES media-server FROM fast-storage TO archive-storage"
+                    .into(),
+        };
+        assert!(validate_managed_volume_copy_recovery(&recovery).is_ok());
+        recovery.confirmation.push('!');
+        assert!(validate_managed_volume_copy_recovery(&recovery).is_err());
+        recovery.confirmation =
+            "RECOVER MANAGED VOLUME COPIES media-server FROM fast-storage TO archive-storage"
+                .into();
+        recovery.target_root = recovery.source_root.clone();
+        assert!(validate_managed_volume_copy_recovery(&recovery).is_err());
     }
 
     fn share(provider: ShareProvider) -> ShareDefinition {
@@ -2887,6 +5001,16 @@ mod tests {
             fn remove_openvpn_clients(&self, v: &[String], p: &Path) -> Result<()> {
                 self.0.remove_openvpn_clients(v, p)
             }
+            fn apply_openvpn_client_dns(
+                &self,
+                request: &OpenVpnClientDnsApply,
+                runtime: &Path,
+            ) -> Result<()> {
+                self.0.apply_openvpn_client_dns(request, runtime)
+            }
+            fn clear_openvpn_client_dns(&self, id: &str, runtime: &Path) -> Result<()> {
+                self.0.clear_openvpn_client_dns(id, runtime)
+            }
             fn manage_container(&self, v: ContainerCommand<'_>) -> Result<String> {
                 self.0.manage_container(v)
             }
@@ -2910,6 +5034,34 @@ mod tests {
         fs::remove_dir_all(paths.dnsmasq_main.parent().unwrap()).unwrap();
     }
 
+    #[test]
+    fn unbound_apply_rolls_back_after_reload_failure() {
+        let paths = paths("unbound-rollback");
+        fs::create_dir_all(paths.unbound_include.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.unbound_include,
+            "local-data: \"old.example.test. IN A 127.0.0.1\"\n",
+        )
+        .unwrap();
+        let actions = TestActions {
+            fail_first_unbound_reload: Cell::new(true),
+            ..TestActions::stable()
+        };
+        let records = [UnboundRecord {
+            name: "home.example.test".into(),
+            record_type: UnboundRecordType::A,
+            value: "192.0.2.56".into(),
+        }];
+
+        assert!(apply_unbound(&records, &[], &[], &paths, &actions).is_err());
+        assert_eq!(
+            fs::read_to_string(&paths.unbound_include).unwrap(),
+            "local-data: \"old.example.test. IN A 127.0.0.1\"\n"
+        );
+        assert_eq!(actions.unbound_reloads.get(), 2);
+        fs::remove_dir_all(paths.unbound_include.parent().unwrap()).unwrap();
+    }
+
     fn wireguard_interface() -> WireGuardInterfaceApply {
         WireGuardInterfaceApply {
             name: "wg-home".into(),
@@ -2921,15 +5073,25 @@ mod tests {
                 allowed_ips: vec!["10.7.0.2/32".into()],
                 endpoint: Some("peer.example.test:51820".into()),
             }],
+            dns_resolvers: vec![],
+            dns_domains: vec![],
         }
     }
 
     struct TestActions {
         samba_reloads: Cell<u8>,
+        samba_removals: Cell<u8>,
         nfs_reloads: Cell<u8>,
         webdav_updates: Cell<u8>,
         caddy_reloads: Cell<u8>,
+        external_firewall_applies: Cell<u8>,
+        fail_first_external_firewall_apply: Cell<bool>,
         dnsmasq_reloads: Cell<u8>,
+        unbound_reloads: Cell<u8>,
+        fail_first_unbound_reload: Cell<bool>,
+        samba_validation_failures: Cell<u8>,
+        samba_validations: Cell<u8>,
+        samba_reload_failures: Cell<u8>,
         fail_first_nfs_reload: Cell<bool>,
         fail_first_caddy_reload: Cell<bool>,
         power_requests: Cell<u8>,
@@ -2940,10 +5102,18 @@ mod tests {
         fn stable() -> Self {
             Self {
                 samba_reloads: Cell::new(0),
+                samba_removals: Cell::new(0),
                 nfs_reloads: Cell::new(0),
                 webdav_updates: Cell::new(0),
                 caddy_reloads: Cell::new(0),
+                external_firewall_applies: Cell::new(0),
+                fail_first_external_firewall_apply: Cell::new(false),
                 dnsmasq_reloads: Cell::new(0),
+                unbound_reloads: Cell::new(0),
+                fail_first_unbound_reload: Cell::new(false),
+                samba_validation_failures: Cell::new(0),
+                samba_validations: Cell::new(0),
+                samba_reload_failures: Cell::new(0),
                 fail_first_nfs_reload: Cell::new(false),
                 fail_first_caddy_reload: Cell::new(false),
                 power_requests: Cell::new(0),
@@ -2954,11 +5124,27 @@ mod tests {
 
     impl SystemActions for TestActions {
         fn validate_samba(&self, _: &Path) -> Result<()> {
+            self.samba_validations.set(self.samba_validations.get() + 1);
+            if self.samba_validation_failures.get() > 0 {
+                self.samba_validation_failures
+                    .set(self.samba_validation_failures.get() - 1);
+                bail!("intentional Samba configuration validation failure")
+            }
             Ok(())
         }
 
         fn reload_samba(&self) -> Result<()> {
             self.samba_reloads.set(self.samba_reloads.get() + 1);
+            if self.samba_reload_failures.get() > 0 {
+                self.samba_reload_failures
+                    .set(self.samba_reload_failures.get() - 1);
+                bail!("intentional Samba reload failure")
+            }
+            Ok(())
+        }
+
+        fn remove_samba_accounts(&self, _: &[String]) -> Result<()> {
+            self.samba_removals.set(self.samba_removals.get() + 1);
             Ok(())
         }
 
@@ -2987,6 +5173,15 @@ mod tests {
             Ok(())
         }
 
+        fn apply_external_firewall(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
+            self.external_firewall_applies
+                .set(self.external_firewall_applies.get() + 1);
+            if self.fail_first_external_firewall_apply.replace(false) {
+                bail!("intentional external firewall apply failure")
+            }
+            Ok(())
+        }
+
         fn validate_traefik(&self, _: &Path) -> Result<()> {
             Ok(())
         }
@@ -3009,6 +5204,10 @@ mod tests {
         }
 
         fn reload_unbound(&self) -> Result<()> {
+            self.unbound_reloads.set(self.unbound_reloads.get() + 1);
+            if self.fail_first_unbound_reload.replace(false) {
+                bail!("intentional Unbound reload failure")
+            }
             Ok(())
         }
 
@@ -3036,8 +5235,19 @@ mod tests {
             Ok(())
         }
 
+        fn apply_openvpn_client_dns(&self, _: &OpenVpnClientDnsApply, _: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn clear_openvpn_client_dns(&self, _: &str, _: &Path) -> Result<()> {
+            Ok(())
+        }
+
         fn manage_container(&self, _: ContainerCommand<'_>) -> Result<String> {
             bail!("container runtime is unavailable")
+        }
+        fn manage_openvscode(&self, _: OpenVsCodeCommand<'_>) -> Result<String> {
+            bail!("OpenVSCode runtime is unavailable")
         }
 
         fn list_host_directory(&self, _: &Path) -> Result<Vec<HostFilesystemEntry>> {
@@ -3065,13 +5275,24 @@ mod tests {
 
     #[test]
     fn wireguard_apply_protocol_validates_and_redacts_private_keys() {
-        let interface = wireguard_interface();
+        let mut interface = wireguard_interface();
         validate_wireguard_apply(std::slice::from_ref(&interface)).unwrap();
         let debug = format!("{interface:?}");
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
 
-        let mut invalid = interface;
+        interface.dns_resolvers = vec!["100.64.0.53".parse().unwrap()];
+        interface.dns_domains = vec!["home.example.test".into()];
+        validate_wireguard_apply(std::slice::from_ref(&interface)).unwrap();
+        interface.dns_domains.clear();
+        assert!(validate_wireguard_apply(std::slice::from_ref(&interface)).is_err());
+        interface.dns_domains = vec![".".into()];
+        assert!(validate_wireguard_apply(std::slice::from_ref(&interface)).is_err());
+        interface.dns_resolvers = vec!["127.0.0.1".parse().unwrap()];
+        interface.dns_domains = vec!["home.example.test".into()];
+        assert!(validate_wireguard_apply(std::slice::from_ref(&interface)).is_err());
+
+        let mut invalid = wireguard_interface();
         invalid.addresses = vec!["10.7.0.1/99".into()];
         assert!(validate_wireguard_apply(&[invalid]).is_err());
         let mut invalid = wireguard_interface();
@@ -3148,6 +5369,32 @@ mod tests {
     }
 
     #[test]
+    fn samba_account_removal_is_typed_bounded_and_validated_before_system_action() {
+        let actions = TestActions::stable();
+        let valid = PrivilegedRequest::RemoveSambaAccounts {
+            usernames: vec!["family-user".into()],
+        };
+        let response = handle_request(&valid, &HelperPaths::default(), &actions);
+        assert_eq!(response, PrivilegedResponse::Applied);
+        assert_eq!(actions.samba_removals.get(), 1);
+
+        for usernames in [
+            vec![],
+            vec!["family".into(), "family".into()],
+            vec!["-x".into()],
+            vec!["family\ninclude=/etc/shadow".into()],
+        ] {
+            let response = handle_request(
+                &PrivilegedRequest::RemoveSambaAccounts { usernames },
+                &HelperPaths::default(),
+                &actions,
+            );
+            assert!(matches!(response, PrivilegedResponse::Rejected { .. }));
+        }
+        assert_eq!(actions.samba_removals.get(), 1);
+    }
+
+    #[test]
     fn wireguard_removal_protocol_rejects_empty_duplicate_and_invalid_names() {
         validate_wireguard_remove(&["wg-home".into()]).unwrap();
         assert!(validate_wireguard_remove(&[]).is_err());
@@ -3199,6 +5446,32 @@ mod tests {
     }
 
     #[test]
+    fn openvpn_client_split_dns_requires_bounded_concrete_scoped_inputs() {
+        let request = OpenVpnClientDnsApply {
+            id: "laptop".into(),
+            resolvers: vec!["10.8.0.53".parse().unwrap()],
+            domains: vec!["~family.example.test".into()],
+        };
+        validate_openvpn_client_dns(&request).unwrap();
+
+        let mut invalid = request.clone();
+        invalid.resolvers = vec!["0.0.0.0".parse().unwrap()];
+        assert!(validate_openvpn_client_dns(&invalid).is_err());
+
+        let mut invalid = request.clone();
+        invalid.domains = vec!["~bad..example.test".into()];
+        assert!(validate_openvpn_client_dns(&invalid).is_err());
+
+        let mut invalid = request.clone();
+        invalid.domains.push("family.example.test".into());
+        assert!(validate_openvpn_client_dns(&invalid).is_err());
+
+        let mut invalid = request;
+        invalid.id = "../../eth0".into();
+        assert!(validate_openvpn_client_dns(&invalid).is_err());
+    }
+
+    #[test]
     fn caddy_apply_requires_explicit_import_and_renders_internal_vpn_tls() {
         let paths = paths("caddy-apply");
         let actions = TestActions::stable();
@@ -3222,6 +5495,73 @@ mod tests {
         fs::write(&paths.caddy_main, "# no import\n").unwrap();
         assert!(apply_caddy(&[caddy_publication(true)], &paths, &actions).is_err());
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn external_firewall_accepts_only_private_https_bindings() {
+        let binding = ExternalFirewallBinding {
+            exposure_id: "photos-public".into(),
+            address: "192.168.1.10".parse().unwrap(),
+            port: 443,
+        };
+        assert!(validate_external_firewall_bindings(std::slice::from_ref(&binding)).is_ok());
+        let actions = TestActions::stable();
+        assert!(apply_external_firewall(std::slice::from_ref(&binding), &actions).is_ok());
+        assert_eq!(actions.external_firewall_applies.get(), 1);
+
+        let request = PrivilegedRequest::ApplyExternalFirewall {
+            bindings: vec![binding.clone()],
+        };
+        assert_eq!(
+            handle_request(&request, &HelperPaths::default(), &actions),
+            PrivilegedResponse::Applied
+        );
+        assert_eq!(actions.external_firewall_applies.get(), 2);
+
+        let mut unsafe_binding = binding.clone();
+        unsafe_binding.address = "8.8.8.8".parse().unwrap();
+        assert!(validate_external_firewall_bindings(&[unsafe_binding.clone()]).is_err());
+        assert!(matches!(
+            handle_request(
+                &PrivilegedRequest::ApplyExternalFirewall {
+                    bindings: vec![unsafe_binding],
+                },
+                &HelperPaths::default(),
+                &actions,
+            ),
+            PrivilegedResponse::Rejected { .. }
+        ));
+        let mut unsafe_binding = binding;
+        unsafe_binding.port = 22;
+        assert!(validate_external_firewall_bindings(&[unsafe_binding.clone()]).is_err());
+        assert!(matches!(
+            handle_request(
+                &PrivilegedRequest::ApplyExternalFirewall {
+                    bindings: vec![unsafe_binding],
+                },
+                &HelperPaths::default(),
+                &actions,
+            ),
+            PrivilegedResponse::Rejected { .. }
+        ));
+        assert_eq!(actions.external_firewall_applies.get(), 2);
+
+        let forged = serde_json::json!({
+            "apply_external_firewall": {
+                "bindings": [{
+                    "exposure_id": "photos-public",
+                    "address": "192.168.1.10",
+                    "port": 443,
+                    "command": "/bin/sh"
+                }]
+            }
+        });
+        assert!(serde_json::from_value::<PrivilegedRequest>(forged).is_err());
+        assert_eq!(actions.external_firewall_applies.get(), 2);
+
+        // An empty complete desired set is the typed rollback operation.
+        assert!(apply_external_firewall(&[], &actions).is_ok());
+        assert_eq!(actions.external_firewall_applies.get(), 3);
     }
 
     #[test]
@@ -3291,10 +5631,12 @@ mod tests {
                 runtime: ContainerRuntime::Docker,
                 action: ContainerAction::List,
                 id: None,
+                new_id: None,
                 image: None,
                 devices: _,
                 ports: _,
                 volumes: _,
+                environment: _,
                 network: _,
                 confirmation: _,
             }
@@ -3303,10 +5645,12 @@ mod tests {
             runtime: ContainerRuntime::Podman,
             action: ContainerAction::List,
             id: None,
+            new_id: None,
             image: None,
             devices: Vec::new(),
             ports: Vec::new(),
             volumes: Vec::new(),
+            environment: Vec::new(),
             network: None,
             confirmation: None,
         };
@@ -3335,6 +5679,203 @@ mod tests {
         let mut unsafe_label = command;
         unsafe_label.label = Some("label\nargument".into());
         assert!(validate_storage_format(&unsafe_label).is_err());
+    }
+
+    #[test]
+    fn luks_requests_require_live_identity_reserved_mapper_and_exact_confirmation() {
+        let command = LuksFormatCommand {
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            key: LuksKeyMaterial(b"correct horse".to_vec()),
+            confirmation: "FORMAT LUKS /dev/vdb".into(),
+        };
+        assert!(validate_luks_format(&command).is_ok());
+        let request_debug = format!(
+            "{:?}",
+            PrivilegedRequest::LuksFormat {
+                command: command.clone()
+            }
+        );
+        assert!(request_debug.contains("[REDACTED]"));
+        assert!(!request_debug.contains("correct horse"));
+        let serialized = serde_json::to_string(&PrivilegedRequest::LuksFormat {
+            command: command.clone(),
+        })
+        .unwrap();
+        let decoded: PrivilegedRequest = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            decoded,
+            PrivilegedRequest::LuksFormat {
+                command: command.clone()
+            }
+        );
+
+        let mut invalid = command.clone();
+        invalid.device = PathBuf::from("/dev/disk/by-id/disk");
+        assert!(validate_luks_format(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.device_identity = "252:16:2".into();
+        assert!(validate_luks_format(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.confirmation = "FORMAT LUKS /dev/vda".into();
+        assert!(validate_luks_format(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.key = LuksKeyMaterial(b"short".to_vec());
+        assert!(validate_luks_format(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.key = LuksKeyMaterial(b"nul\0bytepassphrase".to_vec());
+        assert!(validate_luks_format(&invalid).is_err());
+
+        let open = LuksOpenCommand {
+            device: command.device.clone(),
+            device_identity: command.device_identity.clone(),
+            mapper: "hkh-vdb".into(),
+            key: command.key.clone(),
+        };
+        assert!(validate_luks_open(&open).is_ok());
+        let mut invalid = open;
+        invalid.mapper = "root".into();
+        assert!(validate_luks_open(&invalid).is_err());
+    }
+
+    #[test]
+    fn luks_key_rotation_requires_distinct_secrets_and_exact_confirmation() {
+        let command = LuksRotateKeyCommand {
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            old_key: LuksKeyMaterial(b"old passphrase".to_vec()),
+            new_key: LuksKeyMaterial(b"new passphrase".to_vec()),
+            confirmation: "ROTATE LUKS KEY /dev/vdb".into(),
+        };
+        assert!(validate_luks_rotate_key(&command).is_ok());
+        let request = PrivilegedRequest::LuksRotateKey {
+            command: command.clone(),
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("old passphrase"));
+        assert!(!debug.contains("new passphrase"));
+        assert_eq!(
+            serde_json::from_str::<PrivilegedRequest>(&serde_json::to_string(&request).unwrap())
+                .unwrap(),
+            request
+        );
+
+        let mut invalid = command.clone();
+        invalid.new_key = invalid.old_key.clone();
+        assert!(validate_luks_rotate_key(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.confirmation = "ROTATE LUKS KEY /dev/vda".into();
+        assert!(validate_luks_rotate_key(&invalid).is_err());
+        let mut invalid = command;
+        invalid.device_identity = "252:16:9".into();
+        assert!(validate_luks_rotate_key(&invalid).is_err());
+    }
+
+    #[test]
+    fn luks_recovery_enrollment_requires_distinct_secrets_and_exact_confirmation() {
+        let command = LuksEnrollRecoveryKeyCommand {
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            current_key: LuksKeyMaterial(b"current passphrase".to_vec()),
+            recovery_key: LuksKeyMaterial(b"recovery passphrase".to_vec()),
+            confirmation: "ENROLL LUKS RECOVERY KEY /dev/vdb".into(),
+        };
+        assert!(validate_luks_recovery_enrollment(&command).is_ok());
+        let request = PrivilegedRequest::LuksEnrollRecoveryKey {
+            command: command.clone(),
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("current passphrase"));
+        assert!(!debug.contains("recovery passphrase"));
+        assert_eq!(
+            serde_json::from_str::<PrivilegedRequest>(&serde_json::to_string(&request).unwrap())
+                .unwrap(),
+            request
+        );
+
+        let mut invalid = command.clone();
+        invalid.recovery_key = invalid.current_key.clone();
+        assert!(validate_luks_recovery_enrollment(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.confirmation = "ENROLL LUKS RECOVERY KEY /dev/vda".into();
+        assert!(validate_luks_recovery_enrollment(&invalid).is_err());
+        let mut invalid = command;
+        invalid.device_identity = "252:16:9".into();
+        assert!(validate_luks_recovery_enrollment(&invalid).is_err());
+    }
+
+    #[test]
+    fn luks_recovery_removal_requires_distinct_secrets_and_exact_confirmation() {
+        let command = LuksRemoveRecoveryKeyCommand {
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            current_key: LuksKeyMaterial(b"current passphrase".to_vec()),
+            recovery_key: LuksKeyMaterial(b"recovery passphrase".to_vec()),
+            confirmation: "REMOVE LUKS RECOVERY KEY /dev/vdb".into(),
+        };
+        assert!(validate_luks_recovery_removal(&command).is_ok());
+        let request = PrivilegedRequest::LuksRemoveRecoveryKey {
+            command: command.clone(),
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("current passphrase"));
+        assert!(!debug.contains("recovery passphrase"));
+        assert_eq!(
+            serde_json::from_str::<PrivilegedRequest>(&serde_json::to_string(&request).unwrap())
+                .unwrap(),
+            request
+        );
+
+        let mut invalid = command.clone();
+        invalid.recovery_key = invalid.current_key.clone();
+        assert!(validate_luks_recovery_removal(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.confirmation = "REMOVE LUKS RECOVERY KEY /dev/vda".into();
+        assert!(validate_luks_recovery_removal(&invalid).is_err());
+        let mut invalid = command;
+        invalid.device_identity = "252:16:9".into();
+        assert!(validate_luks_recovery_removal(&invalid).is_err());
+    }
+
+    #[test]
+    fn luks_recovery_rotation_requires_three_distinct_keys_and_exact_confirmation() {
+        let command = LuksRotateRecoveryKeyCommand {
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            current_key: LuksKeyMaterial(b"current passphrase".to_vec()),
+            old_recovery_key: LuksKeyMaterial(b"old recovery phrase".to_vec()),
+            new_recovery_key: LuksKeyMaterial(b"new recovery phrase".to_vec()),
+            confirmation: "ROTATE LUKS RECOVERY KEY /dev/vdb".into(),
+        };
+        assert!(validate_luks_recovery_rotation(&command).is_ok());
+        let request = PrivilegedRequest::LuksRotateRecoveryKey {
+            command: command.clone(),
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("current passphrase"));
+        assert!(!debug.contains("old recovery phrase"));
+        assert!(!debug.contains("new recovery phrase"));
+        assert_eq!(
+            serde_json::from_str::<PrivilegedRequest>(&serde_json::to_string(&request).unwrap())
+                .unwrap(),
+            request
+        );
+
+        let mut invalid = command.clone();
+        invalid.old_recovery_key = invalid.current_key.clone();
+        assert!(validate_luks_recovery_rotation(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.new_recovery_key = invalid.old_recovery_key.clone();
+        assert!(validate_luks_recovery_rotation(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.new_recovery_key = invalid.current_key.clone();
+        assert!(validate_luks_recovery_rotation(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.confirmation = "ROTATE LUKS RECOVERY KEY /dev/vda".into();
+        assert!(validate_luks_recovery_rotation(&invalid).is_err());
+        let mut invalid = command;
+        invalid.device_identity = "252:16:9".into();
+        assert!(validate_luks_recovery_rotation(&invalid).is_err());
     }
 
     #[test]
@@ -3471,7 +6012,74 @@ mod tests {
     }
 
     #[test]
-    fn managed_volume_purge_requires_an_exact_repeated_confirmation() {
+    fn container_rename_requires_two_distinct_safe_identifiers() {
+        let empty = (&[][..], &[][..], &[][..]);
+        assert!(
+            validate_container_request_with_new_id_and_confirmation(
+                &ContainerAction::Rename,
+                Some("app"),
+                Some("hk-rollback-123"),
+                None,
+                empty.0,
+                empty.1,
+                empty.2,
+                None,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_container_request_with_new_id_and_confirmation(
+                &ContainerAction::Rename,
+                Some("app"),
+                Some("app"),
+                None,
+                empty.0,
+                empty.1,
+                empty.2,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_container_request_with_new_id_and_confirmation(
+                &ContainerAction::Rename,
+                Some("app"),
+                Some("../backup"),
+                None,
+                empty.0,
+                empty.1,
+                empty.2,
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn managed_volume_purge_requires_declared_targets_and_exact_confirmation() {
+        let volume = ContainerVolume {
+            name: "config".into(),
+            mount_path: "/config".into(),
+            read_only: false,
+            storage_root: None,
+            btrfs_compression: None,
+        };
+        assert!(
+            validate_container_request_with_confirmation(
+                &ContainerAction::PurgeManagedVolumes,
+                Some("jellyfin"),
+                None,
+                &[],
+                &[],
+                std::slice::from_ref(&volume),
+                None,
+                Some("PURGE MANAGED VOLUMES jellyfin"),
+            )
+            .is_ok()
+        );
         assert!(
             validate_container_request_with_confirmation(
                 &ContainerAction::PurgeManagedVolumes,
@@ -3483,7 +6091,8 @@ mod tests {
                 None,
                 Some("PURGE MANAGED VOLUMES jellyfin"),
             )
-            .is_ok()
+            .is_err(),
+            "an empty purge must not recursively delete the workload volume root"
         );
         for confirmation in [None, Some("PURGE MANAGED VOLUMES other"), Some("purge")] {
             assert!(
@@ -3668,19 +6277,108 @@ mod tests {
     }
 
     #[test]
+    fn managed_volume_recompression_requires_distinct_exact_confirmation() {
+        let volume = ContainerVolume {
+            name: "library".into(),
+            mount_path: "/library".into(),
+            read_only: false,
+            storage_root: Some("archive-ssd".into()),
+            btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
+        };
+        assert!(
+            validate_container_request_with_confirmation(
+                &ContainerAction::RecompressManagedVolume,
+                Some("jellyfin"),
+                None,
+                &[],
+                &[],
+                std::slice::from_ref(&volume),
+                None,
+                Some("RECOMPRESS MANAGED VOLUME jellyfin/library zstd"),
+            )
+            .is_ok()
+        );
+        for confirmation in [
+            Some("SET MANAGED VOLUME COMPRESSION jellyfin/library zstd"),
+            Some("RECOMPRESS MANAGED VOLUME jellyfin/library lzo"),
+            Some("RECOMPRESS MANAGED VOLUME another/library zstd"),
+            None,
+        ] {
+            assert!(
+                validate_container_request_with_confirmation(
+                    &ContainerAction::RecompressManagedVolume,
+                    Some("jellyfin"),
+                    None,
+                    &[],
+                    &[],
+                    std::slice::from_ref(&volume),
+                    None,
+                    confirmation,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn published_ports_are_bounded_and_unique_per_protocol() {
         let tcp = ContainerPort {
             host_port: 8080,
             container_port: 80,
             protocol: ContainerPortProtocol::Tcp,
+            bind_address: ContainerPortBindAddress::AllInterfaces,
         };
         assert!(validate_container_ports(std::slice::from_ref(&tcp)).is_ok());
+        assert_eq!(tcp.publish_argument(), "0.0.0.0:8080:80");
+        let loopback = ContainerPort {
+            bind_address: ContainerPortBindAddress::Loopback,
+            ..tcp.clone()
+        };
+        assert_eq!(loopback.publish_argument(), "127.0.0.1:8080:80");
+        let loopback_udp = ContainerPort {
+            protocol: ContainerPortProtocol::Udp,
+            ..loopback
+        };
+        assert_eq!(loopback_udp.publish_argument(), "127.0.0.1:8080:80/udp");
         assert!(validate_container_ports(&[tcp.clone(), tcp]).is_err());
         assert!(
             validate_container_ports(&[ContainerPort {
                 host_port: 0,
                 container_port: 80,
                 protocol: ContainerPortProtocol::Tcp,
+                bind_address: ContainerPortBindAddress::AllInterfaces,
+            }])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn container_secret_environment_is_bounded_and_redacted() {
+        let secret = ContainerEnvironment {
+            name: "DATABASE_PASSWORD".into(),
+            value: "do-not-log-this".into(),
+        };
+        assert!(validate_container_environment(std::slice::from_ref(&secret)).is_ok());
+        assert!(!format!("{secret:?}").contains("do-not-log-this"));
+        assert!(validate_container_environment(&[secret.clone(), secret]).is_err());
+        assert!(
+            validate_container_environment(&[ContainerEnvironment {
+                name: "BAD=NAME".into(),
+                value: "secret".into(),
+            }])
+            .is_err()
+        );
+        assert!(
+            validate_container_environment(&[ContainerEnvironment {
+                name: "BAD_VALUE".into(),
+                value: "nul\0byte".into(),
+            }])
+            .is_err()
+        );
+        assert!(
+            validate_container_environment(&[ContainerEnvironment {
+                name: "LARGE".into(),
+                value: "x".repeat(MAX_CONTAINER_ENVIRONMENT_BYTES),
             }])
             .is_err()
         );
@@ -3711,6 +6409,16 @@ mod tests {
         };
         assert!(validate_container_volumes(std::slice::from_ref(&safe)).is_ok());
         assert!(validate_container_volumes(&[safe.clone(), safe]).is_err());
+        assert!(
+            validate_container_volumes(&[ContainerVolume {
+                name: "homekhelper-copy-00000000-0000-0000-0000-000000000001".into(),
+                mount_path: "/var/lib/app".into(),
+                read_only: false,
+                storage_root: None,
+                btrfs_compression: None,
+            }])
+            .is_err()
+        );
         assert!(
             validate_container_volumes(&[ContainerVolume {
                 name: "app-data".into(),
@@ -3760,6 +6468,72 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn openvscode_helper_protocol_is_typed_digest_pinned_and_bounded() {
+        let id = Uuid::new_v4();
+        let image = format!("registry.example/openvscode@sha256:{}", "d".repeat(64));
+        let create = OpenVsCodeAction::Create {
+            id,
+            image: image.clone(),
+        };
+        assert!(validate_openvscode_action(&create).is_ok());
+        assert!(validate_openvscode_action(&OpenVsCodeAction::Stop { id }).is_ok());
+        assert!(validate_openvscode_action(&OpenVsCodeAction::Remove { id }).is_ok());
+        assert!(
+            validate_openvscode_action(&OpenVsCodeAction::Create {
+                id,
+                image: "registry.example/openvscode:latest".into(),
+            })
+            .is_err()
+        );
+        let request = PrivilegedRequest::OpenVsCode {
+            runtime: ContainerRuntime::Podman,
+            command: create,
+        };
+        let serialized = serde_json::to_string(&request).unwrap();
+        assert!(serialized.contains("open_vs_code"));
+        assert!(serialized.contains("podman"));
+        let parsed: PrivilegedRequest = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(parsed, request);
+        assert!(
+            serde_json::from_str::<PrivilegedRequest>(
+                &serialized.replace("\"image\":", "\"devices\":[],\"image\":")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn openvscode_endpoint_is_bound_to_the_validated_container_and_private_bridge() {
+        let id = Uuid::new_v4();
+        let valid = OpenVsCodeEndpoint {
+            container_id: format!("hk-openvscode-{id}"),
+            address: "172.22.0.2:3000".parse().unwrap(),
+        };
+        assert!(validate_openvscode_endpoint(&valid, id).is_ok());
+
+        for (container_id, address) in [
+            (
+                format!("hk-openvscode-{}", Uuid::new_v4()),
+                "172.22.0.2:3000",
+            ),
+            (format!("hk-openvscode-{id}"), "8.8.8.8:3000"),
+            (format!("hk-openvscode-{id}"), "127.0.0.1:3000"),
+            (format!("hk-openvscode-{id}"), "172.22.0.2:80"),
+        ] {
+            let endpoint = OpenVsCodeEndpoint {
+                container_id,
+                address: address.parse().unwrap(),
+            };
+            assert!(validate_openvscode_endpoint(&endpoint, id).is_err());
+        }
+
+        let userinfo_payload = format!(
+            r#"{{"container_id":"hk-openvscode-{id}","address":"172.22.0.2:3000","target":"http://169.254.169.254"}}"#
+        );
+        assert!(serde_json::from_str::<OpenVsCodeEndpoint>(&userinfo_payload).is_err());
     }
 
     #[test]
@@ -3860,6 +6634,33 @@ mod tests {
             )
             .is_err()
         );
+        for client in [
+            "192.0.2.0/999",
+            "256.256.256.256",
+            "bad..host",
+            "-bad-host.example",
+            "bad-host-.example",
+            "bad_name.example",
+        ] {
+            assert!(
+                validate_client(&ShareProvider::Nfs, client).is_err(),
+                "invalid NFS client {client:?} should be rejected before export rendering"
+            );
+        }
+        for client in [
+            "127.0.0.1",
+            "192.0.2.0/24",
+            "2001:db8::1",
+            "2001:db8::/64",
+            "nas",
+            "nas.example.test",
+            "nas.example.test.",
+        ] {
+            assert!(
+                validate_client(&ShareProvider::Nfs, client).is_ok(),
+                "valid NFS client {client:?} should be accepted"
+            );
+        }
         let mut webdav = share(ShareProvider::Webdav);
         webdav.allowed_clients = vec!["files.example.test".into()];
         assert!(
@@ -3962,6 +6763,109 @@ mod tests {
     }
 
     #[test]
+    fn samba_reload_failure_restores_previous_configuration_and_reloads_it() {
+        let paths = paths("samba-reload-rollback");
+        fs::write(&paths.samba_include, "old samba configuration\n").unwrap();
+        let actions = TestActions {
+            samba_reload_failures: Cell::new(1),
+            ..TestActions::stable()
+        };
+        let request = PrivilegedRequest::ApplyShares {
+            shares: vec![share(ShareProvider::Smb)],
+        };
+
+        let error = apply(&request, &paths, &actions).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("intentional Samba reload failure")
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.samba_include).unwrap(),
+            "old samba configuration\n"
+        );
+        assert_eq!(actions.samba_reloads.get(), 2);
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn samba_validation_failure_keeps_all_provider_files_and_services_untouched() {
+        let paths = paths("samba-validation-failure");
+        fs::create_dir_all(paths.nfs_exports.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.webdav_config.parent().unwrap()).unwrap();
+        fs::write(&paths.samba_include, "old samba configuration\n").unwrap();
+        fs::write(&paths.nfs_exports, "old nfs configuration\n").unwrap();
+        fs::write(&paths.webdav_config, "old webdav configuration\n").unwrap();
+        let actions = TestActions {
+            samba_validation_failures: Cell::new(1),
+            ..TestActions::stable()
+        };
+        let request = PrivilegedRequest::ApplyShares {
+            shares: vec![share(ShareProvider::Smb), share(ShareProvider::Nfs)],
+        };
+
+        let error = apply(&request, &paths, &actions).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("intentional Samba configuration validation failure")
+        );
+        assert_eq!(actions.samba_validations.get(), 1);
+        assert_eq!(actions.samba_reloads.get(), 0);
+        assert_eq!(actions.nfs_reloads.get(), 0);
+        assert_eq!(actions.webdav_updates.get(), 0);
+        assert_eq!(
+            fs::read_to_string(&paths.samba_include).unwrap(),
+            "old samba configuration\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.nfs_exports).unwrap(),
+            "old nfs configuration\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.webdav_config).unwrap(),
+            "old webdav configuration\n"
+        );
+        assert!(
+            fs::read_dir(paths.samba_include.parent().unwrap())
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".validate"))
+        );
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn samba_rollback_reload_failure_is_reported_with_the_original_failure() {
+        let paths = paths("samba-rollback-reload-failure");
+        fs::write(&paths.samba_include, "old samba configuration\n").unwrap();
+        let actions = TestActions {
+            samba_reload_failures: Cell::new(2),
+            ..TestActions::stable()
+        };
+        let request = PrivilegedRequest::ApplyShares {
+            shares: vec![share(ShareProvider::Smb)],
+        };
+
+        let error = apply(&request, &paths, &actions).unwrap_err();
+        let message = format!("{error:#}");
+
+        assert!(message.contains("share apply failed and rollback also failed"));
+        assert!(message.matches("intentional Samba reload failure").count() >= 2);
+        assert_eq!(
+            fs::read_to_string(&paths.samba_include).unwrap(),
+            "old samba configuration\n"
+        );
+        assert_eq!(actions.samba_reloads.get(), 2);
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn apply_skips_service_actions_when_rendered_configuration_is_unchanged() {
         let paths = paths("unchanged");
         let actions = TestActions::stable();
@@ -4041,6 +6945,16 @@ mod tests {
             }
             fn remove_openvpn_clients(&self, ids: &[String], runtime: &Path) -> Result<()> {
                 self.0.remove_openvpn_clients(ids, runtime)
+            }
+            fn apply_openvpn_client_dns(
+                &self,
+                request: &OpenVpnClientDnsApply,
+                runtime: &Path,
+            ) -> Result<()> {
+                self.0.apply_openvpn_client_dns(request, runtime)
+            }
+            fn clear_openvpn_client_dns(&self, id: &str, runtime: &Path) -> Result<()> {
+                self.0.clear_openvpn_client_dns(id, runtime)
             }
             fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String> {
                 self.0.manage_container(command)
