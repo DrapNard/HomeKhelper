@@ -36,6 +36,20 @@ must verify the account holder out of band and run the separately confirmed
 `homectl recovery reset-passkeys <username>` procedure; the user then signs in and enrolls a
 replacement. This recovery path does not turn off passkey requirements for protected elevation.
 
+### Host filesystem elevation policy
+
+Protected host filesystem writes require a fresh password. If the WebAuthn backend is configured,
+the server always requires a registered passkey and fails closed when it cannot inspect or verify
+that credential. The typed server policy can further require a second factor even when no verifier
+is currently configured; in that case elevation is refused until WebAuthn is available. The
+elevation token lifetime defaults to 300 seconds and can be set from 30 to 900 seconds. The
+administrator-only **Server settings → Security** page persists the duration and “require passkey”
+setting in SQLite and records changes in the audit log. On startup, these saved values override the
+daemon environment baseline (`HOMEKHELPER_HOST_ACCESS_TTL_SECONDS` and
+`HOMEKHELPER_HOST_ACCESS_REQUIRE_2FA`). Invalid environment or stored values stop startup rather
+than silently relaxing the policy. The browser only submits policy settings; elevation credentials
+are issued by the existing server-side password and passkey ceremony.
+
 ## External SSO
 
 HomeKhelper should support standards-based identity providers, with OIDC

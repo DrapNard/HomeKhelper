@@ -17,6 +17,8 @@ function fixture({ passkeyAvailable = true } = {}) {
   const submit = { disabled: false };
   const error = { hidden: true, textContent: '' };
   const dialog = { open: true, close() { this.open = false; } };
+  const deviceDialog = { open: false, close() { this.open = false; } };
+  const deviceForm = { reset() {}, querySelector: () => submit };
   const form = {
     elements: { password: { value: 'fresh administrator password' } },
     querySelector: (selector) => {
@@ -25,10 +27,15 @@ function fixture({ passkeyAvailable = true } = {}) {
     },
   };
   const document = {
+    querySelectorAll: () => [],
     querySelector: (selector) => {
       if (selector === '#host-access-form') return form;
       if (selector === '#host-access-error') return error;
       if (selector === '#host-access-dialog') return dialog;
+      if (selector === '#container-device-access-form') return deviceForm;
+      if (selector === '#container-device-access-error') return error;
+      if (selector === '#container-device-access-dialog') return deviceDialog;
+      if (selector === '#container-device-access-scope') return { textContent: '' };
       throw new Error(`unexpected selector ${selector}`);
     },
   };

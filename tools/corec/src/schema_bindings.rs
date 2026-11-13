@@ -67,12 +67,16 @@ pub fn generate_rust_value(schema: &Value) -> Result<String> {
 
     let mut names = BTreeSet::new();
     let mut fields = Vec::with_capacity(properties.len());
+    let mut definitions = Vec::new();
+    let mut generated_types = BTreeSet::from([type_name.clone()]);
     for (property, schema) in properties {
         let field = rust_field_name(property)?;
         if !names.insert(field.clone()) {
             bail!("property names collide after Rust identifier normalization")
         }
-        let field_type = schema_rust_type(schema)?;
+        let enum_name = rust_type_name(property)?;
+        let field_type =
+            schema_rust_type(schema, &enum_name, &mut definitions, &mut generated_types)?;
         let optional_type = if required.contains(property) {
             field_type
         } else {
@@ -95,6 +99,9 @@ pub fn generate_rust_value(schema: &Value) -> Result<String> {
         (true, false) => output.push_str("use alloc::string::String;\n"),
         (false, true) => output.push_str("use alloc::vec::Vec;\n"),
         (false, false) => {}
+    }
+    for definition in definitions {
+        output.push_str(&definition);
     }
     output.push_str(
         "#[derive(Clone, Debug, PartialEq, homekhelper_wasm_sdk::serde::Serialize, homekhelper_wasm_sdk::serde::Deserialize)]\n\
@@ -140,14 +147,57 @@ fn reject_unknown_keys(
     Ok(())
 }
 
-fn schema_rust_type(schema: &Value) -> Result<String> {
+fn schema_rust_type(
+    schema: &Value,
+    enum_name: &str,
+    definitions: &mut Vec<String>,
+    generated_types: &mut BTreeSet<String>,
+) -> Result<String> {
     let object = schema
         .as_object()
         .context("each property schema must be an object")?;
-    const ALLOWED: &[&str] = &["description", "items", "type"];
+    const ALLOWED: &[&str] = &["description", "enum", "items", "type"];
     reject_unknown_keys(object, ALLOWED, "property schema")?;
     match object.get("type").and_then(Value::as_str) {
-        Some("string") => Ok("String".into()),
+        Some("string") => match object.get("enum") {
+            Some(values) => {
+                let variants = values
+                    .as_array()
+                    .context("string enum must be an array")?
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .context("string enum values must be strings")
+                            .map(str::to_owned)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if variants.is_empty() || variants.len() > 32 {
+                    bail!("string enum must contain between 1 and 32 values")
+                }
+                if !generated_types.insert(enum_name.to_owned()) {
+                    bail!("generated Rust enum type name collides with another type")
+                }
+                let mut names = BTreeSet::new();
+                let mut output = format!(
+                    "#[derive(Clone, Debug, PartialEq, homekhelper_wasm_sdk::serde::Serialize, homekhelper_wasm_sdk::serde::Deserialize)]\npub enum {enum_name} {{\n"
+                );
+                for value in variants {
+                    let variant = rust_type_name(&value)?;
+                    if !names.insert(variant.clone()) {
+                        bail!("string enum values collide after Rust variant normalization")
+                    }
+                    output.push_str(&format!(
+                        "    #[serde(rename = {})]\n    {variant},\n",
+                        serde_json::to_string(&value)?
+                    ));
+                }
+                output.push_str("}\n");
+                definitions.push(output);
+                Ok(enum_name.into())
+            }
+            None => Ok("String".into()),
+        },
         Some("boolean") => Ok("bool".into()),
         Some("integer") => Ok("i64".into()),
         Some("number") => Ok("f64".into()),
@@ -155,7 +205,15 @@ fn schema_rust_type(schema: &Value) -> Result<String> {
             let item = object
                 .get("items")
                 .context("array property must declare items")?;
-            Ok(format!("Vec<{}>", schema_rust_type(item)?))
+            Ok(format!(
+                "Vec<{}>",
+                schema_rust_type(
+                    item,
+                    &format!("{enum_name}Item"),
+                    definitions,
+                    generated_types
+                )?
+            ))
         }
         Some(other) => bail!("unsupported plugin input property type {other:?}"),
         None => bail!("plugin input property schema must declare a type"),
@@ -254,6 +312,29 @@ mod tests {
         assert!(generated.contains("#[serde(rename = \"volume-id\")]"));
         assert!(generated.contains("homekhelper_wasm_sdk::serde::Serialize"));
         assert!(generated.contains("extern crate alloc;"));
+    }
+
+    #[test]
+    fn generates_closed_no_std_string_enums_and_rejects_variant_collisions() {
+        let schema = br#"{
+          "title":"Mount request",
+          "type":"object",
+          "additionalProperties":false,
+          "required":["mode"],
+          "properties":{"mode":{"type":"string","enum":["read-only","read-write"]}}
+        }"#;
+        let generated = generate_rust(schema).unwrap();
+        assert!(generated.contains("pub enum Mode {"));
+        assert!(generated.contains("#[serde(rename = \"read-only\")]\n    ReadOnly,"));
+        assert!(generated.contains("pub mode: Mode"));
+        assert!(generate_rust(
+            br#"{"type":"object","properties":{"mode":{"type":"string","enum":["read-only","read_only"]}},"additionalProperties":false}"#
+        )
+        .is_err());
+        assert!(generate_rust(
+            br#"{"title":"Mode","type":"object","properties":{"mode":{"type":"string","enum":["read-only"]}},"additionalProperties":false}"#
+        )
+        .is_err());
     }
 
     #[test]

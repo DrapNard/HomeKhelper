@@ -165,6 +165,108 @@ pub struct HostAccessToken {
     pub expires_at_unix: u64,
 }
 
+/// Server-owned policy for the sensitive host-filesystem elevation flow.
+///
+/// `WhenAvailable` always uses a registered passkey when the WebAuthn backend is configured;
+/// `Required` additionally refuses password-only elevation when that backend is unavailable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostAccessPolicy {
+    lifetime_seconds: u64,
+    second_factor: SecondFactorRequirement,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SecondFactorRequirement {
+    WhenAvailable,
+    Required,
+}
+
+impl HostAccessPolicy {
+    pub const MIN_LIFETIME_SECONDS: u64 = 30;
+    pub const MAX_LIFETIME_SECONDS: u64 = 15 * 60;
+
+    pub fn new(lifetime_seconds: u64, second_factor: SecondFactorRequirement) -> Result<Self> {
+        let policy = Self {
+            lifetime_seconds,
+            second_factor,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(self) -> Result<()> {
+        if !(Self::MIN_LIFETIME_SECONDS..=Self::MAX_LIFETIME_SECONDS)
+            .contains(&self.lifetime_seconds)
+        {
+            bail!(
+                "host access lifetime must be between {} and {} seconds",
+                Self::MIN_LIFETIME_SECONDS,
+                Self::MAX_LIFETIME_SECONDS
+            )
+        }
+        Ok(())
+    }
+
+    pub fn lifetime_seconds(self) -> u64 {
+        self.lifetime_seconds
+    }
+
+    pub fn second_factor(self) -> SecondFactorRequirement {
+        self.second_factor
+    }
+
+    /// Read the typed server policy from explicit environment settings. An absent setting keeps
+    /// the compatibility default; malformed or out-of-range values fail daemon startup.
+    pub fn from_environment() -> Result<Self> {
+        let lifetime_seconds = match std::env::var("HOMEKHELPER_HOST_ACCESS_TTL_SECONDS") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let require_second_factor = match std::env::var("HOMEKHELPER_HOST_ACCESS_REQUIRE_2FA") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error.into()),
+        };
+        Self::from_values(
+            lifetime_seconds.as_deref(),
+            require_second_factor.as_deref(),
+        )
+    }
+
+    fn from_values(
+        lifetime_seconds: Option<&str>,
+        require_second_factor: Option<&str>,
+    ) -> Result<Self> {
+        let lifetime_seconds = match lifetime_seconds {
+            Some(value) => value.parse().context(
+                "HOMEKHELPER_HOST_ACCESS_TTL_SECONDS must be an integer number of seconds",
+            )?,
+            None => HOST_ACCESS_TOKEN_LIFETIME.as_secs(),
+        };
+        let second_factor = match require_second_factor {
+            Some(value) if value.eq_ignore_ascii_case("true") || value == "1" => {
+                SecondFactorRequirement::Required
+            }
+            Some(value) if value.eq_ignore_ascii_case("false") || value == "0" => {
+                SecondFactorRequirement::WhenAvailable
+            }
+            Some(_) => bail!("HOMEKHELPER_HOST_ACCESS_REQUIRE_2FA must be true, false, 1, or 0"),
+            None => SecondFactorRequirement::WhenAvailable,
+        };
+        Self::new(lifetime_seconds, second_factor)
+    }
+}
+
+impl Default for HostAccessPolicy {
+    fn default() -> Self {
+        Self {
+            lifetime_seconds: HOST_ACCESS_TOKEN_LIFETIME.as_secs(),
+            second_factor: SecondFactorRequirement::WhenAvailable,
+        }
+    }
+}
+
 /// Browser-safe session data. The opaque session token remains in its HttpOnly cookie and is
 /// deliberately not returned to application JavaScript.
 #[derive(Clone, Debug)]
@@ -491,7 +593,7 @@ impl AuthService {
         let code_key = token_hash(code)?;
         let now = now_unix()?;
 
-        self.state.transaction(|transaction| {
+        let recovered = self.state.transaction(|transaction| {
             let code_value = transaction
                 .query_row(
                     "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
@@ -509,7 +611,9 @@ impl AuthService {
                     "DELETE FROM kv WHERE namespace=?1 AND key=?2",
                     (BROWSER_RECOVERY_CODES_NAMESPACE, &code_key),
                 )?;
-                bail!("invalid or expired browser recovery code")
+                // Commit removal of expired credentials. Returning an error from the transaction
+                // closure would roll this deletion back and leave stale recovery records behind.
+                return Ok(None);
             }
 
             let user_value = transaction
@@ -573,8 +677,9 @@ impl AuthService {
                 "DELETE FROM kv WHERE namespace=?1 AND key=?2",
                 (BROWSER_RECOVERY_CODES_NAMESPACE, &code_key),
             )?;
-            Ok(stored.user)
-        })
+            Ok(Some(stored.user))
+        })?;
+        recovered.ok_or_else(|| anyhow::anyhow!("invalid or expired browser recovery code"))
     }
 
     pub fn delete_user(&self, username: &str) -> Result<()> {
@@ -730,6 +835,20 @@ impl AuthService {
         user_id: Uuid,
         browser_session_token: &str,
     ) -> Result<HostAccessToken> {
+        self.issue_host_access_token_with_lifetime(
+            user_id,
+            browser_session_token,
+            HOST_ACCESS_TOKEN_LIFETIME.as_secs(),
+        )
+    }
+
+    pub fn issue_host_access_token_with_lifetime(
+        &self,
+        user_id: Uuid,
+        browser_session_token: &str,
+        lifetime_seconds: u64,
+    ) -> Result<HostAccessToken> {
+        let _ = HostAccessPolicy::new(lifetime_seconds, SecondFactorRequirement::WhenAvailable)?;
         let subject = self.authenticate_session(browser_session_token)?;
         if subject.id != user_id {
             bail!("browser session does not belong to the requested user")
@@ -742,7 +861,9 @@ impl AuthService {
             bail!("too many active host filesystem elevation tokens")
         }
         let token = random_token()?;
-        let expires_at_unix = now_unix()? + HOST_ACCESS_TOKEN_LIFETIME.as_secs();
+        let expires_at_unix = now_unix()?
+            .checked_add(lifetime_seconds)
+            .context("host access token expiry overflow")?;
         let stored = StoredHostAccessToken {
             user_id,
             session_token_hash: token_hash(browser_session_token)?,
@@ -1362,6 +1483,43 @@ mod tests {
     }
 
     #[test]
+    fn expired_browser_recovery_code_is_rejected_and_removed() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let (code, _) = auth.issue_browser_recovery_code("admin").unwrap();
+        let code_hash = token_hash(&code).unwrap();
+        let value = serde_json::to_string(&StoredBrowserRecoveryCode {
+            user_id: auth.load_user_by_username("admin").unwrap().user.id,
+            expires_at_unix: 0,
+        })
+        .unwrap();
+        auth.state
+            .put(BROWSER_RECOVERY_CODES_NAMESPACE, &code_hash, &value)
+            .unwrap();
+
+        assert!(
+            auth.recover_password_with_browser_code("admin", &code, "a new recovery password")
+                .is_err()
+        );
+        assert!(
+            auth.state
+                .get(BROWSER_RECOVERY_CODES_NAMESPACE, &code_hash)
+                .unwrap()
+                .is_none(),
+            "expired recovery credentials should be deleted, not retained by a rolled-back transaction"
+        );
+        assert!(
+            auth.authenticate_password("admin", "correct horse battery staple")
+                .is_ok()
+        );
+        assert!(
+            auth.authenticate_password("admin", "a new recovery password")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn issuing_a_session_purges_expired_records_and_bounds_active_sessions() {
         let state = StateStore::open(":memory:").unwrap();
         let auth = AuthService::new(state.clone());
@@ -1552,6 +1710,40 @@ mod tests {
             auth.authenticate_host_access_token(&first.token, &elevation.token)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn host_access_policy_bounds_lifetime_and_parses_required_second_factor() {
+        let policy = HostAccessPolicy::from_values(Some("120"), Some("true")).unwrap();
+        assert_eq!(policy.lifetime_seconds(), 120);
+        assert_eq!(policy.second_factor(), SecondFactorRequirement::Required);
+        assert!(HostAccessPolicy::from_values(Some("29"), None).is_err());
+        assert!(HostAccessPolicy::from_values(Some("901"), None).is_err());
+        assert!(HostAccessPolicy::from_values(Some("invalid"), None).is_err());
+        assert!(HostAccessPolicy::from_values(None, Some("maybe")).is_err());
+        assert_eq!(
+            HostAccessPolicy::from_values(None, Some("false"))
+                .unwrap()
+                .second_factor(),
+            SecondFactorRequirement::WhenAvailable
+        );
+    }
+
+    #[test]
+    fn configured_host_access_lifetime_is_used_for_token_expiry() {
+        let auth = service();
+        let administrator = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let issued_at = now_unix().unwrap();
+        let token = auth
+            .issue_host_access_token_with_lifetime(administrator.id, &session.token, 90)
+            .unwrap();
+        let completed_at = now_unix().unwrap();
+        assert!((issued_at + 90..=completed_at + 90).contains(&token.expires_at_unix));
     }
 
     #[test]

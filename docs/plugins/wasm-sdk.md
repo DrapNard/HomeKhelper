@@ -111,20 +111,24 @@ drift. The result record wraps the operation's JSON text; the host still applies
 parsing and UI component-tree validation to the decoded operation result.
 
 The generator accepts a deliberately small JSON Schema subset: a closed root object with
-`additionalProperties: false`, primitive string/boolean/integer/number properties, and arrays of
-those types. Required properties become required Rust fields; other properties become `Option<T>`.
+`additionalProperties: false`, primitive string/boolean/integer/number properties, finite string
+enums, and arrays of primitive values. String enums contain 1–32 unique values of at most 128 bytes;
+the host rejects values outside that set and the generated Rust type is a serde enum with explicit
+wire names. Required properties become required Rust fields; other properties become `Option<T>`.
 It emits types deriving serde through the SDK's no-std serde re-export and uses `alloc::String` and
 `alloc::Vec`. Guest crates can depend on `homekhelper-wasm-sdk` and include the generated module
-without separately configuring serde. Unsupported schema keywords, open
-objects, and normalized field-name collisions are errors rather than silently weakened types.
-Input schemas validate structure and primitive types; they do not replace plugin-specific semantic
-validation, capability checks, or authorization.
+without separately configuring serde. Unsupported schema keywords, open objects, and normalized
+field/variant collisions are errors rather than silently weakened types. Input schemas validate
+structure and bounded values; they do not replace plugin-specific semantic validation, capability
+checks, or authorization.
 
-The WIT generator accepts record fields composed of `string`, `bool`, `s64`, `f64`, and lists of
-those primitives. `option<T>` fields become optional Rust `Option<T>` fields and are omitted from
-the JSON Schema `required` list; an absent field is accepted, while a JSON `null` is still rejected
-by the host schema validator. Nested options, nested lists, narrower integer, named, or otherwise
-unsupported types are rejected instead of guessing at JSON range semantics. This generator is for
+The WIT generator accepts record fields composed of `string`, `bool`, `s64`, `f64`, simple named
+`enum` types, and lists of the primitive types. An enum has 1–32 unique identifier values and maps to
+a closed string enum in JSON Schema and a serde enum in Rust. `option<T>` fields become optional
+Rust `Option<T>` fields and are omitted from the JSON Schema `required` list; an absent field is
+accepted, while a JSON `null` is still rejected by the host schema validator. Nested options,
+nested lists, enum lists, narrower integer, named record, or otherwise unsupported types are rejected
+instead of guessing at JSON range semantics. This generator is for
 the bounded core-Wasm byte ABI. Component plugins use the separate fixed WIT world above; arbitrary
 WIT worlds, WASI, and plugin-specific host interfaces are unsupported. Capability checks are
 discovery hints only. The component host provides no plugin-state storage, notifications, or other

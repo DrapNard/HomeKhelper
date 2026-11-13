@@ -1,0 +1,24 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "fallback": {
+      "enum": [
+        "read-only",
+        "read-write"
+      ],
+      "type": "string"
+    },
+    "mode": {
+      "enum": [
+        "read-only",
+        "read-write"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "mode"
+  ],
+  "title": "access-request",
+  "type": "object"
+}

@@ -194,6 +194,15 @@ pub struct ReadOnlyNatProvider;
 
 #[async_trait]
 impl NatProvider for ReadOnlyNatProvider {
+    fn prepare(&self, forwards: &[PortForward]) -> Result<()> {
+        if !forwards.is_empty() {
+            bail!(
+                "no router NAT provider is configured; review the plan and configure the router manually"
+            )
+        }
+        Ok(())
+    }
+
     async fn apply(&self, _: Vec<PortForward>) -> Result<()> {
         bail!(
             "no router NAT provider is configured; review the plan and configure the router manually"
@@ -1450,5 +1459,23 @@ mod tests {
                 .is_err()
         );
         core.plugins.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn unconfigured_nat_preflight_allows_empty_plan_and_rejects_mapping() {
+        let provider = ReadOnlyNatProvider;
+        assert!(provider.prepare(&[]).is_ok());
+
+        let item = exposure();
+        let forward = PortForward {
+            exposure_id: item.id,
+            protocol: item.protocol,
+            public_address: item.public_address,
+            external_port: item.external_port,
+            internal_address: item.proxy_address,
+            internal_port: item.proxy_port,
+        };
+        let error = provider.prepare(&[forward]).unwrap_err().to_string();
+        assert!(error.contains("no router NAT provider is configured"));
     }
 }

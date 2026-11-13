@@ -32,6 +32,8 @@ CONTAINER_BROWSER_GATE = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_t
 PROVISION_VM_GATE = (Path(__file__).parent / "provision_debian13_vm.sh").read_text()
 OPENVSCODE_FULL_GATE = (Path(__file__).parent / "openvscode_full_vm_e2e.sh").read_text()
 OPENVSCODE_VM_DRIVER = (Path(__file__).parent / "container_caddy_route_vm_e2e.sh").read_text()
+OPENVSCODE_BROWSER = (Path(__file__).parent / "openvscode_browser_vm_e2e.py").read_text()
+UI_BROWSER = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_text()
 INSTALL_VM_GATE = (Path(__file__).parent / "install_vm_e2e.sh").read_text()
 PASSKEY_VM_GATE = (Path(__file__).parent / "passkey_vm_e2e.sh").read_text()
 PASSKEY_BROWSER_GATE = (Path(__file__).parent / "passkey_browser_vm_e2e.py").read_text()
@@ -104,6 +106,65 @@ class AcceptanceHarnessTests(unittest.TestCase):
             "python3 /tmp/homekhelper-openvscode-browser-vm-e2e.py",
             OPENVSCODE_FULL_GATE,
         )
+
+    def test_openvscode_full_browser_gate_restores_caddy_after_ui_cleanup(self) -> None:
+        install_caddy = OPENVSCODE_VM_DRIVER.index(
+            "apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet caddy"
+        )
+        full_browser_gate = OPENVSCODE_VM_DRIVER.index(
+            "Starting guest OpenVSCode test"
+        )
+        self.assertLess(install_caddy, full_browser_gate)
+        self.assertIn("test -f /etc/caddy/Caddyfile", OPENVSCODE_VM_DRIVER)
+        self.assertIn("test ! -L /etc/caddy/Caddyfile", OPENVSCODE_VM_DRIVER)
+
+    def test_openvscode_runtime_gate_stages_its_inspection_dependency(self) -> None:
+        stage_runtime_inspector = OPENVSCODE_VM_DRIVER.index(
+            "tools/openvscode_runtime_inspect.py"
+        )
+        run_runtime_gate = OPENVSCODE_VM_DRIVER.index(
+            "HOMEKHELPER_OPENVSCODE_E2E_RUNTIME=docker bash /tmp/homekhelper-openvscode-runtime-vm-e2e.sh"
+        )
+        self.assertLess(stage_runtime_inspector, run_runtime_gate)
+        self.assertIn(
+            "/tmp/homekhelper-openvscode-fixture/openvscode_runtime_inspect.py",
+            OPENVSCODE_VM_DRIVER,
+        )
+
+    def test_openvscode_browser_failure_reports_sanitized_transport_trace(self) -> None:
+        self.assertLess(
+            OPENVSCODE_BROWSER.index('devtools.command("Network.enable")'),
+            OPENVSCODE_BROWSER.index("fetch('/api/v1/openvscode/sessions'"),
+        )
+        self.assertIn("sanitized browser request trace=", OPENVSCODE_BROWSER)
+        self.assertIn("Never log headers", UI_BROWSER)
+        self.assertIn('"corsErrorStatus"', UI_BROWSER)
+
+    def test_openvscode_failure_diagnostics_include_api_and_dashboard_http_logs(self) -> None:
+        self.assertIn("journalctl --no-pager --unit=homekhelperd.service", OPENVSCODE_FULL_GATE)
+        self.assertIn("homekhelper-openvscode-e2e-access.json", OPENVSCODE_FULL_GATE)
+
+    def test_openvscode_full_e2e_uses_guest_ready_done_and_filtered_access_logs(self) -> None:
+        self.assertIn("openvscode-host-client.ready", OPENVSCODE_FULL_GATE)
+        self.assertIn("openvscode-host-client.done", OPENVSCODE_FULL_GATE)
+        self.assertIn("request>uri delete", OPENVSCODE_FULL_GATE)
+        self.assertIn("request>headers delete", OPENVSCODE_FULL_GATE)
+        self.assertIn("resp_headers delete", OPENVSCODE_FULL_GATE)
+        self.assertNotIn("log_append", OPENVSCODE_FULL_GATE)
+        self.assertIn('caddy validate --config "$caddyfile" --adapter caddyfile', OPENVSCODE_FULL_GATE)
+        self.assertIn("journalctl --no-pager --unit=caddy.service", OPENVSCODE_FULL_GATE)
+
+    def test_openvscode_browser_runs_from_host_via_guest_ssh_for_runtime_inspection(self) -> None:
+        self.assertIn("HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_PORT", OPENVSCODE_BROWSER)
+        self.assertIn("def guest_command(", OPENVSCODE_BROWSER)
+        self.assertIn("return guest_command([RUNTIME, *args], check=check)", OPENVSCODE_BROWSER)
+        self.assertIn("dashboard_port = urlparse(DASHBOARD_ORIGIN).port or 443", OPENVSCODE_BROWSER)
+
+    def test_openvscode_host_runner_uses_only_loopback_ssh_forward_and_host_chromium(self) -> None:
+        self.assertIn("run_openvscode_host_client()", OPENVSCODE_VM_DRIVER)
+        self.assertIn('"127.0.0.1:$host_https_port:127.0.0.1:8443"', OPENVSCODE_VM_DRIVER)
+        self.assertIn("HOMEKHELPER_CHROMIUM=/usr/bin/chromium", OPENVSCODE_VM_DRIVER)
+        self.assertIn("HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_KEY", OPENVSCODE_VM_DRIVER)
 
     def test_openvscode_guest_cleanup_builds_valid_privileged_remove_json(self) -> None:
         self.assertIn(

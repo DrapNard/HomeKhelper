@@ -2152,6 +2152,7 @@ dependencies = [
  "homekhelper-plugin-api",
  "libloading",
  "sha2",
+ "tracing",
 ]
 
 [[package]]
@@ -2355,6 +2356,7 @@ dependencies = [
  "homekhelper-state",
  "homekhelper-wasm-runtime",
  "homekhelper-webauthn",
+ "http-body",
  "libc",
  "reqwest",
  "rustls",

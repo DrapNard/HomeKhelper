@@ -110,6 +110,14 @@ bootstrap_result=$(printf '%s\0' "$admin_password" | ssh -F /dev/null -o BatchMo
   exit 1
 }
 
+nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
+  -p "$vm_ssh_port" root@127.0.0.1 \
+  'install -d -m 0755 /tmp/homekhelper-openvscode-fixture'
+nice -n 19 taskset -c 2 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
+  -P "$vm_ssh_port" tools/openvscode_runtime_inspect.py \
+  "root@127.0.0.1:/tmp/homekhelper-openvscode-fixture/openvscode_runtime_inspect.py"
 for runtime in docker podman; do
   printf 'Running live Caddy app-port edit E2E on disposable guest (%s).\n' "$runtime"
   (
@@ -132,19 +140,137 @@ nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecki
   -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
   -p "$vm_ssh_port" root@127.0.0.1 \
   'HOMEKHELPER_OPENVSCODE_E2E_RUNTIME=podman bash /tmp/homekhelper-openvscode-runtime-vm-e2e.sh'
+# Each container UI scenario restores the guest's original packages. Caddy was not installed in
+# the fresh image, so those scenarios purge it on exit; the browser E2E below needs Caddy again to
+# terminate HTTPS for the dashboard and wildcard editor origin.
+nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
+  -p "$vm_ssh_port" root@127.0.0.1 \
+  'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet caddy; test -f /etc/caddy/Caddyfile; test ! -L /etc/caddy/Caddyfile'
 nice -n 19 taskset -c 2 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
   -P "$vm_ssh_port" tools/openvscode_browser_vm_e2e.py tools/ui_browser_vm_e2e.py \
   "root@127.0.0.1:/tmp/"
-for runtime in docker podman; do
-  printf 'Running full OpenVSCode API/browser/idle E2E on disposable guest (%s).\n' "$runtime"
+
+guest_ssh() {
+  nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 \
+    -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$vm_root/known_hosts" \
+    -i "$vm_root/id_ed25519" -p "$vm_ssh_port" root@127.0.0.1 "$@"
+}
+
+run_openvscode_host_client() {
+  local runtime=$1 host_https_port dashboard_origin guest_pid tunnel_pid status=0
+  host_https_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+  dashboard_origin="https://dashboard.homekhelper.test:$host_https_port"
+  local guest_output="$vm_root/openvscode-$runtime-guest.log"
+  local tunnel_log="$vm_root/openvscode-$runtime-tunnel.log"
+
+  printf 'Starting guest OpenVSCode test (%s); host dashboard tunnel is loopback port %s.\n' \
+    "$runtime" "$host_https_port"
   {
     printf '%s\0' "$admin_password"
     cat tools/openvscode_full_vm_e2e.sh
   } | nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
     -p "$vm_ssh_port" root@127.0.0.1 \
-    "HOMEKHELPER_OPENVSCODE_E2E_RUNTIME='$runtime' bash -c 'IFS= read -r -d \"\" HOMEKHELPER_OPENVSCODE_E2E_PASSWORD; export HOMEKHELPER_OPENVSCODE_E2E_PASSWORD; exec bash -s'"
+    "HOMEKHELPER_OPENVSCODE_E2E_RUNTIME='$runtime' HOMEKHELPER_OPENVSCODE_E2E_HOST_CLIENT=1 HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN='$dashboard_origin' HOMEKHELPER_OPENVSCODE_E2E_PUBLIC_PORT='$host_https_port' bash -c 'IFS= read -r -d \"\" HOMEKHELPER_OPENVSCODE_E2E_PASSWORD; export HOMEKHELPER_OPENVSCODE_E2E_PASSWORD; exec bash -s'" \
+    >"$guest_output" 2>&1 &
+  guest_pid=$!
+
+  tunnel_pid=''
+  cleanup_openvscode_host_client() {
+    if [[ -n $tunnel_pid ]]; then
+      kill "$tunnel_pid" 2>/dev/null || true
+      wait "$tunnel_pid" 2>/dev/null || true
+      tunnel_pid=''
+    fi
+  }
+  trap cleanup_openvscode_host_client RETURN
+
+  local ready=false
+  for _ in $(seq 1 900); do
+    if guest_ssh 'test -f /run/homekhelper/openvscode-host-client.ready' \
+      >/dev/null 2>&1; then
+      ready=true
+      break
+    fi
+    if ! kill -0 "$guest_pid" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ $ready != true ]]; then
+    printf 'Guest OpenVSCode test did not reach browser-ready state (%s).\n' "$runtime" >&2
+    status=1
+  else
+    nice -n 19 taskset -c 2 ssh -F /dev/null -N -o BatchMode=yes \
+      -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+      -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$vm_root/known_hosts" \
+      -i "$vm_root/id_ed25519" -p "$vm_ssh_port" \
+      -L "127.0.0.1:$host_https_port:127.0.0.1:8443" root@127.0.0.1 \
+      >"$tunnel_log" 2>&1 &
+    tunnel_pid=$!
+
+    local tunnel_ready=false
+    for _ in $(seq 1 60); do
+      if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+        break
+      fi
+      if curl --fail --silent --show-error --insecure \
+        --resolve "dashboard.homekhelper.test:$host_https_port:127.0.0.1" \
+        "$dashboard_origin/api/v1/health" --output /dev/null 2>/dev/null; then
+        tunnel_ready=true
+        break
+      fi
+      sleep 1
+    done
+    if [[ $tunnel_ready != true ]]; then
+      printf 'Loopback SSH tunnel did not serve guest Caddy HTTPS (%s).\n' "$runtime" >&2
+      status=1
+    else
+      if nice -n 19 taskset -c 2 env \
+        HOMEKHELPER_CHROMIUM=/usr/bin/chromium \
+        HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN="$dashboard_origin" \
+        HOMEKHELPER_OPENVSCODE_E2E_RUNTIME="$runtime" \
+        HOMEKHELPER_OPENVSCODE_E2E_PASSWORD="$admin_password" \
+        HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_PORT="$vm_ssh_port" \
+        HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_KEY="$vm_root/id_ed25519" \
+        HOMEKHELPER_OPENVSCODE_E2E_GUEST_KNOWN_HOSTS="$vm_root/known_hosts" \
+        python3 tools/openvscode_browser_vm_e2e.py; then
+        status=0
+      else
+        status=$?
+      fi
+    fi
+  fi
+
+  if [[ $status == 0 ]]; then
+    guest_ssh "printf passed > /run/homekhelper/openvscode-host-client.done"
+  else
+    guest_ssh "printf failed > /run/homekhelper/openvscode-host-client.done" \
+      >/dev/null 2>&1 || true
+    cat "$guest_output" >&2 || true
+    if [[ -f $tunnel_log ]]; then
+      cat "$tunnel_log" >&2 || true
+    fi
+  fi
+  cleanup_openvscode_host_client
+  if wait "$guest_pid"; then
+    guest_status=0
+  else
+    guest_status=$?
+  fi
+  trap - RETURN
+  if (( status != 0 || guest_status != 0 )); then
+    printf 'OpenVSCode host/guest E2E failed (runtime=%s host=%s guest=%s).\n' \
+      "$runtime" "$status" "$guest_status" >&2
+    return 1
+  fi
+  printf 'OpenVSCode separate-host Chromium/CDP E2E passed (%s).\n' "$runtime"
+}
+
+for runtime in docker podman; do
+  run_openvscode_host_client "$runtime"
 done
 unset admin_password
 

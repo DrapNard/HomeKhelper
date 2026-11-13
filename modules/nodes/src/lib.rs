@@ -24,6 +24,8 @@ const PEERS_NAMESPACE: &str = "nodes.peers";
 const ENDPOINTS_NAMESPACE: &str = "nodes.endpoints";
 const ENDPOINT_SEQUENCE_NAMESPACE: &str = "nodes.endpoint-sequences";
 const ENDPOINT_OBSERVATIONS_NAMESPACE: &str = "nodes.endpoint-observations";
+const ENDPOINT_PROBE_SEQUENCE_NAMESPACE: &str = "nodes.endpoint-probe-sequences";
+const ENDPOINT_PROBE_SEQUENCE_KEY: &str = "global";
 const ENDPOINT_AFFINITY_NAMESPACE: &str = "nodes.endpoint-affinity";
 const ENDPOINT_CONFLICTS_NAMESPACE: &str = "nodes.endpoint-conflicts";
 const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
@@ -56,6 +58,7 @@ const MAX_ENDPOINT_CAPACITY_WEIGHT: u16 = 100;
 const MAX_ENDPOINT_LATENCY_RATIO: u32 = 2;
 const MAX_ENDPOINT_LATENCY_SKEW_MILLIS: u32 = 25;
 const MAX_ENDPOINT_PROBES: usize = 64;
+const MAX_ENDPOINT_SELECTION_EXCLUSIONS: usize = 16;
 const MAX_CONCURRENT_ENDPOINT_PROBES: usize = 8;
 const MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE: usize = 256;
 const MAX_ENDPOINT_ADVERTISEMENTS_PER_DISCOVERY: usize = 4_096;
@@ -361,10 +364,20 @@ struct ValidateAppProxyTicketRequest {
 #[serde(deny_unknown_fields)]
 struct SelectAuthorizedAppEndpointRequest {
     resource: String,
+    #[serde(default)]
+    excluded_node_ids: Vec<String>,
+    #[serde(default = "default_true")]
+    issue_handoff: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct EndpointLatencyObservation {
+    #[serde(default)]
+    probe_sequence: u64,
     measured_at_unix_seconds: u64,
     latency_millis: u32,
     reachable: bool,
@@ -951,14 +964,33 @@ impl NodesPlugin {
     /// route remains sticky while its signed advertisement and reachability observation remain
     /// valid. Expiry, withdrawal, revocation, identity conflict or a failed probe causes immediate
     /// reselection from the current eligible endpoints.
+    #[cfg(test)]
     fn select_sticky_endpoint(
         &self,
         resource: &str,
         subject_id: uuid::Uuid,
         now: u64,
     ) -> Result<Option<serde_json::Value>> {
+        self.select_sticky_endpoint_excluding(resource, subject_id, now, &BTreeSet::new())
+    }
+
+    fn select_sticky_endpoint_excluding(
+        &self,
+        resource: &str,
+        subject_id: uuid::Uuid,
+        now: u64,
+        excluded_node_ids: &BTreeSet<String>,
+    ) -> Result<Option<serde_json::Value>> {
         validate_app_resource(resource)?;
-        let valid_candidates = self.endpoint_candidates(resource, now)?;
+        let valid_candidates = self
+            .endpoint_candidates(resource, now)?
+            .into_iter()
+            .filter(|candidate| {
+                candidate["node_id"]
+                    .as_str()
+                    .is_some_and(|node_id| !excluded_node_ids.contains(node_id))
+            })
+            .collect::<Vec<_>>();
         let candidates = latency_eligible_endpoint_candidates(valid_candidates.clone());
         let Some(fallback) = candidates.first().cloned() else {
             let key = endpoint_affinity_key(subject_id, resource);
@@ -1092,6 +1124,10 @@ impl NodesPlugin {
     async fn measure_endpoint_latencies(&self, resource: &str) -> Result<serde_json::Value> {
         validate_resource(resource)?;
         let now = now_unix_seconds()?;
+        // Reserve a durable generation before launching probes. Concurrent batches can complete
+        // out of order; persisting their results by completion time alone lets a slow, older
+        // failure overwrite a newer successful observation and incorrectly eject a live route.
+        let probe_sequence = next_endpoint_probe_sequence(&self.store()?)?;
         let mut eligible = Vec::new();
         for peer in self.peers()? {
             if peer.revoked {
@@ -1135,6 +1171,7 @@ impl NodesPlugin {
             match result {
                 Ok(latency_millis) => {
                     let observation = EndpointLatencyObservation {
+                        probe_sequence,
                         measured_at_unix_seconds: now,
                         latency_millis,
                         reachable: true,
@@ -1148,6 +1185,7 @@ impl NodesPlugin {
                 }
                 Err(_) => {
                     let observation = EndpointLatencyObservation {
+                        probe_sequence,
                         measured_at_unix_seconds: now,
                         latency_millis: 0,
                         reachable: false,
@@ -2253,46 +2291,90 @@ fn persist_endpoint_observation(
     key: &str,
     observation: &EndpointLatencyObservation,
     now: u64,
-) -> Result<()> {
-    let entries = store.list(ENDPOINT_OBSERVATIONS_NAMESPACE)?;
-    let mut oldest: Option<(String, u64)> = None;
-    let mut count = 0;
-    let mut contains_key = false;
-    for (existing_key, value) in entries {
-        let parsed = serde_json::from_str::<EndpointLatencyObservation>(&value);
-        let Ok(existing) = parsed else {
-            store.delete(ENDPOINT_OBSERVATIONS_NAMESPACE, &existing_key)?;
-            continue;
+) -> Result<bool> {
+    let serialized = serde_json::to_string(observation)?;
+    store.transaction(|transaction| {
+        let entries = {
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+            let rows = statement.query_map([ENDPOINT_OBSERVATIONS_NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
-        if existing.measured_at_unix_seconds > now
-            || now.saturating_sub(existing.measured_at_unix_seconds)
-                > MAX_ENDPOINT_OBSERVATION_AGE_SECONDS
-        {
-            store.delete(ENDPOINT_OBSERVATIONS_NAMESPACE, &existing_key)?;
-            continue;
+        let mut oldest: Option<(String, u64)> = None;
+        let mut count = 0;
+        let mut contains_key = false;
+        for (existing_key, value) in entries {
+            let Ok(existing) = serde_json::from_str::<EndpointLatencyObservation>(&value) else {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (ENDPOINT_OBSERVATIONS_NAMESPACE, &existing_key),
+                )?;
+                continue;
+            };
+            if existing.measured_at_unix_seconds > now
+                || now.saturating_sub(existing.measured_at_unix_seconds)
+                    > MAX_ENDPOINT_OBSERVATION_AGE_SECONDS
+            {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (ENDPOINT_OBSERVATIONS_NAMESPACE, &existing_key),
+                )?;
+                continue;
+            }
+            count += 1;
+            if existing_key == key {
+                contains_key = true;
+                // Compare and replace under one SQLite transaction so simultaneous probe batches
+                // cannot interleave the stale check and write and let an older result win.
+                if existing.probe_sequence > observation.probe_sequence {
+                    return Ok(false);
+                }
+            } else if oldest
+                .as_ref()
+                .is_none_or(|(_, timestamp)| existing.measured_at_unix_seconds < *timestamp)
+            {
+                oldest = Some((existing_key, existing.measured_at_unix_seconds));
+            }
         }
-        count += 1;
-        if existing_key == key {
-            contains_key = true;
-        } else if oldest
-            .as_ref()
-            .is_none_or(|(_, timestamp)| existing.measured_at_unix_seconds < *timestamp)
-        {
-            oldest = Some((existing_key, existing.measured_at_unix_seconds));
+        if count >= MAX_ENDPOINT_OBSERVATIONS && !contains_key {
+            if let Some((oldest_key, _)) = oldest {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (ENDPOINT_OBSERVATIONS_NAMESPACE, oldest_key),
+                )?;
+            } else {
+                bail!("endpoint observation cache is at capacity")
+            }
         }
-    }
-    if count >= MAX_ENDPOINT_OBSERVATIONS && !contains_key {
-        if let Some((oldest_key, _)) = oldest {
-            store.delete(ENDPOINT_OBSERVATIONS_NAMESPACE, &oldest_key)?;
-        } else if store.get(ENDPOINT_OBSERVATIONS_NAMESPACE, key)?.is_none() {
-            bail!("endpoint observation cache is at capacity")
-        }
-    }
-    store.put(
-        ENDPOINT_OBSERVATIONS_NAMESPACE,
-        key,
-        &serde_json::to_string(observation)?,
-    )
+        transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+            (ENDPOINT_OBSERVATIONS_NAMESPACE, key, serialized),
+        )?;
+        Ok(true)
+    })
+}
+
+fn next_endpoint_probe_sequence(store: &StateStore) -> Result<u64> {
+    store.transaction(|transaction| {
+        let previous = transaction
+            .query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                (ENDPOINT_PROBE_SEQUENCE_NAMESPACE, ENDPOINT_PROBE_SEQUENCE_KEY),
+                |row| row.get::<_, String>(0),
+            )?
+            .parse::<u64>()
+            .context("stored endpoint probe sequence is invalid")?;
+        let next = previous
+            .checked_add(1)
+            .context("endpoint probe sequence is exhausted")?;
+        transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+            (ENDPOINT_PROBE_SEQUENCE_NAMESPACE, ENDPOINT_PROBE_SEQUENCE_KEY, next.to_string()),
+        )?;
+        Ok(next)
+    })
 }
 
 /// Merge one revision into an inventory and return whether it changed the stored state.
@@ -3139,10 +3221,10 @@ impl Plugin for NodesPlugin {
             PluginOperation {
                 id: "select_authorized_app_endpoint".into(),
                 title: "Select an authorized app node".into(),
-                description: "Select the nearest valid signed endpoint and issue its short-lived app.open handoff. The destination still requires a local authenticated session and its own ACL allow.".into(),
+                description: "Select a nearest valid signed endpoint authorized by app.open. Bounded transport failover may exclude previously failed candidates; callers can omit the handoff when issuing a request ticket instead. The destination still requires a local authenticated session and its own ACL allow.".into(),
                 kind: OperationKind::Command,
                 capability: "app.open".into(),
-                input_example: serde_json::json!({"resource":"app:jellyfin"}),
+                input_example: serde_json::json!({"resource":"app:jellyfin","excluded_node_ids":[],"issue_handoff":true}),
             },
             PluginOperation {
                 id: "validate_app_open_handoff".into(),
@@ -3364,15 +3446,29 @@ impl Plugin for NodesPlugin {
             "select_authorized_app_endpoint" => {
                 let request: SelectAuthorizedAppEndpointRequest = serde_json::from_value(input)?;
                 validate_app_resource(&request.resource)?;
+                if !context.can(&request.resource, "app.open").await? {
+                    bail!("app endpoint selection was denied")
+                }
+                if request.excluded_node_ids.len() > MAX_ENDPOINT_SELECTION_EXCLUSIONS {
+                    bail!("too many excluded app endpoint nodes")
+                }
+                let mut excluded_node_ids = BTreeSet::new();
+                for node_id in request.excluded_node_ids {
+                    validate_node_id(&node_id)?;
+                    if !excluded_node_ids.insert(node_id) {
+                        bail!("excluded app endpoint node IDs must be unique")
+                    }
+                }
                 // Refresh only on demand when route hints or probe results need updating. This
                 // also retries a recovered peer after its bounded failure cooldown.
                 self.refresh_endpoint_routes_if_needed(&request.resource)
                     .await?;
                 let selection = self
-                    .select_sticky_endpoint(
+                    .select_sticky_endpoint_excluding(
                         &request.resource,
                         context.subject.id,
                         now_unix_seconds()?,
+                        &excluded_node_ids,
                     )?
                     .context("no valid remote endpoint is available for this application")?;
                 let audience_node_id = selection
@@ -3386,22 +3482,30 @@ impl Plugin for NodesPlugin {
                     .context("selected endpoint has no URL")?
                     .to_owned();
                 let node_api_origin = self.transport_endpoint(&audience_node_id)?;
-                let handoff = self
-                    .create_app_open_authorization_handoff(
-                        CreateAppOpenHandoffRequest {
-                            audience_node_id,
-                            resource: request.resource,
-                            endpoint: endpoint.clone(),
-                        },
-                        &context,
+                let handoff = if request.issue_handoff {
+                    Some(
+                        self.create_app_open_authorization_handoff(
+                            CreateAppOpenHandoffRequest {
+                                audience_node_id,
+                                resource: request.resource,
+                                endpoint: endpoint.clone(),
+                            },
+                            &context,
+                        )
+                        .await?,
                     )
-                    .await?;
-                Ok(serde_json::json!({
+                } else {
+                    None
+                };
+                let mut result = serde_json::json!({
                     "endpoint": selection.get("endpoint"),
                     "node_id": selection.get("node_id"),
                     "node_api_origin": node_api_origin,
-                    "handoff": handoff,
-                }))
+                });
+                if let Some(handoff) = handoff {
+                    result["handoff"] = serde_json::to_value(handoff)?;
+                }
+                Ok(result)
             }
             "create_app_open_handoff" => {
                 let request: CreateAppOpenHandoffRequest = serde_json::from_value(input)?;
@@ -4458,6 +4562,7 @@ mod tests {
                     ENDPOINT_OBSERVATIONS_NAMESPACE,
                     &key,
                     &serde_json::to_string(&EndpointLatencyObservation {
+                        probe_sequence: 0,
                         measured_at_unix_seconds: now,
                         latency_millis: latency,
                         reachable: true,
@@ -4493,6 +4598,7 @@ mod tests {
                     ENDPOINT_OBSERVATIONS_NAMESPACE,
                     &key,
                     &serde_json::to_string(&EndpointLatencyObservation {
+                        probe_sequence: 0,
                         measured_at_unix_seconds: now + 1,
                         latency_millis: latency,
                         reachable: true,
@@ -4506,6 +4612,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(slow_but_valid_sticky["node_id"], "node-a");
+
+        // A request-local transport failure can bypass the sticky endpoint without reporting a
+        // global node outage. The alternate remains subject to the same eligible endpoint set.
+        let excluded = BTreeSet::from(["node-a".to_owned()]);
+        let after_transport_failure = restarted_plugin
+            .select_sticky_endpoint_excluding("app:jellyfin", subject_id, now + 2, &excluded)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_transport_failure["node_id"], "node-b");
+
         let new_subject = uuid::Uuid::new_v4();
         let new_subject_route = restarted_plugin
             .select_sticky_endpoint("app:jellyfin", new_subject, now + 2)
@@ -6300,6 +6416,38 @@ mod tests {
             plugin.endpoint_advertisements("node-z").unwrap(),
             vec![existing]
         );
+    }
+
+    #[test]
+    fn late_failure_from_older_probe_cannot_replace_newer_reachable_observation() {
+        let state = StateStore::open(":memory:").unwrap();
+        let key = endpoint_observation_key("node-a", "public-key", "app:photos");
+        let now = 1_800_000_000;
+        let newer = EndpointLatencyObservation {
+            probe_sequence: 2,
+            measured_at_unix_seconds: now,
+            latency_millis: 12,
+            reachable: true,
+        };
+        let delayed_failure = EndpointLatencyObservation {
+            probe_sequence: 1,
+            measured_at_unix_seconds: now,
+            latency_millis: 0,
+            reachable: false,
+        };
+
+        assert!(persist_endpoint_observation(&state, &key, &newer, now).unwrap());
+        assert!(!persist_endpoint_observation(&state, &key, &delayed_failure, now).unwrap());
+        let stored = state
+            .get(ENDPOINT_OBSERVATIONS_NAMESPACE, &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<EndpointLatencyObservation>(&stored).unwrap(),
+            newer
+        );
+        assert_eq!(next_endpoint_probe_sequence(&state).unwrap(), 1);
+        assert_eq!(next_endpoint_probe_sequence(&state).unwrap(), 2);
     }
 
     #[tokio::test]

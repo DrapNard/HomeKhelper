@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import shutil
+import socket
 import subprocess
 import time
 import urllib.error
@@ -30,6 +32,35 @@ USERNAME = os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_USERNAME", "integration-ad
 PASSWORD = os.environ["HOMEKHELPER_OPENVSCODE_E2E_PASSWORD"]
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
 IDLE_SECONDS = 5 * 60
+GUEST_SSH_PORT = int(os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_PORT", "0"))
+GUEST_SSH_KEY = os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_KEY")
+GUEST_SSH_KNOWN_HOSTS = os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_GUEST_KNOWN_HOSTS")
+
+
+def guest_command(argv: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    if not GUEST_SSH_PORT:
+        return subprocess.run(argv, check=check, capture_output=True, text=True)
+    if not GUEST_SSH_KEY or not GUEST_SSH_KNOWN_HOSTS:
+        raise RuntimeError("host browser mode requires the guest SSH key and known-hosts file")
+    remote_command = shlex.join(argv)
+    ssh = [
+        "ssh",
+        "-F",
+        "/dev/null",
+        "-oBatchMode=yes",
+        "-oStrictHostKeyChecking=yes",
+        f"-oUserKnownHostsFile={GUEST_SSH_KNOWN_HOSTS}",
+        f"-i{GUEST_SSH_KEY}",
+        "-p",
+        str(GUEST_SSH_PORT),
+        "root@127.0.0.1",
+        remote_command,
+    ]
+    return subprocess.run(ssh, check=check, capture_output=True, text=True)
+
+
+def runtime_command(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return guest_command([RUNTIME, *args], check=check)
 
 
 def main() -> None:
@@ -41,8 +72,6 @@ def main() -> None:
     profile = Path(f"/tmp/homekhelper-openvscode-browser-{secrets.token_hex(12)}")
     profile.mkdir(mode=0o700)
     debug_port = 0
-    import socket
-
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         debug_port = reservation.getsockname()[1]
@@ -78,6 +107,7 @@ def main() -> None:
         if devtools is None:
             raise RuntimeError("Chromium DevTools endpoint did not start")
         devtools.command("Page.enable")
+        devtools.command("Network.enable")
         devtools.command("Page.navigate", url=DASHBOARD_ORIGIN)
         time.sleep(0.5)
 
@@ -128,20 +158,27 @@ def main() -> None:
         if write_result["status"] != 200:
             raise RuntimeError(f"could not create ACL-managed editor fixture: {write_result}")
 
-        started = json.loads(
-            evaluate(
-                devtools,
-                f"""(async () => {{
-                    const response = await fetch('/api/v1/openvscode/sessions', {{
-                      method: 'POST', credentials: 'same-origin',
-                      headers: {{'content-type': 'application/json',
-                        'x-csrf-token': sessionStorage.getItem('homekhelper.csrf')}},
-                      body: JSON.stringify({{selected_file: {json.dumps(fixture_path)}}})
-                    }});
-                    return JSON.stringify({{status: response.status, body: await response.json()}});
-                }})()""",
+        try:
+            started = json.loads(
+                evaluate(
+                    devtools,
+                    f"""(async () => {{
+                        const response = await fetch('/api/v1/openvscode/sessions', {{
+                          method: 'POST', credentials: 'same-origin',
+                          headers: {{'content-type': 'application/json',
+                            'x-csrf-token': sessionStorage.getItem('homekhelper.csrf')}},
+                          body: JSON.stringify({{selected_file: {json.dumps(fixture_path)}}})
+                        }});
+                        return JSON.stringify({{status: response.status, body: await response.json()}});
+                    }})()""",
+                )
             )
-        )
+        except RuntimeError as error:
+            trace = json.dumps(devtools.network_events, sort_keys=True)
+            raise RuntimeError(
+                f"OpenVSCode session request failed before an API response: {error}; "
+                f"sanitized browser request trace={trace}"
+            ) from error
         if started["status"] != 200:
             raise RuntimeError(f"API failed to start the pinned editor image: {started}")
         session = started["body"]
@@ -151,18 +188,18 @@ def main() -> None:
         expected_host = f"{session_id}.editor.homekhelper.test"
         parsed_launch = urlparse(launch_url)
         parsed_origin = urlparse(session["origin"])
+        dashboard_port = urlparse(DASHBOARD_ORIGIN).port or 443
         if (
             parsed_launch.scheme != "https"
             or parsed_origin.scheme != "https"
             or parsed_origin.hostname != expected_host
-            or parsed_origin.port != 8443
+            or parsed_origin.port != dashboard_port
             or parsed_launch.netloc != parsed_origin.netloc
             or parsed_launch.path != "/"
             or "__hk_ticket=" not in parsed_launch.query
         ):
             raise RuntimeError("API returned a malformed isolated-origin launch URL")
 
-        devtools.command("Network.enable")
         devtools.command(
             "Page.addScriptToEvaluateOnNewDocument",
             source="""(() => {
@@ -217,18 +254,23 @@ def main() -> None:
             or editor_cookie.get("httpOnly") is not True
             or editor_cookie.get("sameSite") != "Strict"
         ):
-            raise RuntimeError(f"isolated editor cookie attributes are incorrect: {editor_cookie}")
+            safe_cookie = {
+                key: editor_cookie.get(key) if editor_cookie else None
+                for key in ("name", "domain", "path", "secure", "httpOnly", "sameSite")
+            }
+            raise RuntimeError(f"isolated editor cookie attributes are incorrect: {safe_cookie}")
 
         container_name = f"hk-openvscode-{session_id}"
         time.sleep(IDLE_SECONDS + 30)
         active_websockets = int(evaluate(devtools, "window.__hkOpenWebSockets || 0"))
         if active_websockets <= 0:
             raise RuntimeError("editor WebSocket did not remain active through the idle interval")
-        running = subprocess.run(
-            [RUNTIME, "inspect", "--format", "{{.State.Running}}", container_name],
+        running = runtime_command(
+            "inspect",
+            "--format",
+            "{{.State.Running}}",
+            container_name,
             check=True,
-            capture_output=True,
-            text=True,
         ).stdout.strip()
         if running != "true":
             raise RuntimeError("OpenVSCode stopped while its browser WebSocket lease was open")
@@ -239,18 +281,14 @@ def main() -> None:
         devtools = None
         deadline = time.monotonic() + IDLE_SECONDS + 60
         while time.monotonic() < deadline:
-            result = subprocess.run(
-                [RUNTIME, "inspect", container_name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+            result = runtime_command("inspect", container_name, check=False)
             if result.returncode != 0:
-                remaining = subprocess.run(
-                    [RUNTIME, "ps", "--all", "--format", "{{.Names}}"],
+                remaining = runtime_command(
+                    "ps",
+                    "--all",
+                    "--format",
+                    "{{.Names}}",
                     check=True,
-                    capture_output=True,
-                    text=True,
                 ).stdout.splitlines()
                 if container_name not in remaining:
                     session_expired = True
@@ -258,14 +296,24 @@ def main() -> None:
             time.sleep(10)
         if not session_expired:
             raise RuntimeError("inactive editor container survived its idle timeout")
-        workspace = Path("/var/lib/homekhelper/files/openvscode") / session_id
-        if workspace.exists() or workspace.is_symlink():
+        workspace_exists = False
+        if GUEST_SSH_PORT:
+            workspace_result = guest_command(
+                [
+                    "python3",
+                    "-c",
+                    "import pathlib,sys; root=pathlib.Path('/var/lib/homekhelper/files/openvscode').resolve(strict=False); p=root/sys.argv[1]; print('yes' if p.exists() or p.is_symlink() else 'no')",
+                    session_id,
+                ]
+            )
+            workspace_exists = workspace_result.stdout.strip() == "yes"
+        else:
+            workspace = Path("/var/lib/homekhelper/files/openvscode") / session_id
+            workspace_exists = workspace.exists() or workspace.is_symlink()
+        if workspace_exists:
             raise RuntimeError("idle reaper removed the container but left staged workspace data")
-        network = subprocess.run(
-            [RUNTIME, "network", "inspect", f"hk-openvscode-net-{session_id}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
+        network = runtime_command(
+            "network", "inspect", f"hk-openvscode-net-{session_id}", check=False
         )
         if network.returncode == 0:
             raise RuntimeError("idle reaper removed the container but left its isolated network")
@@ -298,12 +346,23 @@ def main() -> None:
                 process.wait()
         shutil.rmtree(profile, ignore_errors=True)
         if fixture_path is not None:
-            files_root = Path("/var/lib/homekhelper/files")
-            if files_root.is_dir():
-                files_root = files_root.resolve(strict=True)
-                source_file = files_root / fixture_path
-                if source_file.parent == files_root and source_file.is_file() and not source_file.is_symlink():
-                    source_file.unlink(missing_ok=True)
+            if GUEST_SSH_PORT:
+                guest_command(
+                    [
+                        "python3",
+                        "-c",
+                        "import pathlib,sys; root=pathlib.Path('/var/lib/homekhelper/files').resolve(strict=True); p=root/sys.argv[1]; p.unlink(missing_ok=True) if p.parent == root and p.is_file() and not p.is_symlink() else None",
+                        fixture_path,
+                    ],
+                    check=False,
+                )
+            else:
+                files_root = Path("/var/lib/homekhelper/files")
+                if files_root.is_dir():
+                    files_root = files_root.resolve(strict=True)
+                    source_file = files_root / fixture_path
+                    if source_file.parent == files_root and source_file.is_file() and not source_file.is_symlink():
+                        source_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

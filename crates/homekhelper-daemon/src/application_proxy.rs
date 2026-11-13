@@ -11,9 +11,10 @@ use homekhelper_api::{ApplicationProxyService, PreparedApplicationWebSocket};
 use homekhelper_auth::Subject;
 use homekhelper_core::{Core, PolicyRequest};
 use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, TrustedPolicyContext};
+use http_body::Body as HttpBody;
 use rustls::pki_types::pem::PemObject;
 use serde_json::Value;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::{Message as UpstreamMessage, client::IntoClientRequest};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
@@ -27,6 +28,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACTIVE_APP_WEBSOCKETS: usize = 32;
+const MAX_REMOTE_NODE_ATTEMPTS: usize = 3;
 
 /// The daemon owns the streaming data plane while the nodes plugin owns identities and tickets.
 /// Keeping this adapter here avoids teaching the API or individual app-runtime plugins about
@@ -123,12 +125,19 @@ impl NodeApplicationProxy {
         let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         config.max_message_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
         config.max_frame_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
-        let (socket, response) = tokio::time::timeout(
+        let (socket, response) = match tokio::time::timeout(
             CONNECT_TIMEOUT,
             connect_async_tls_with_config(request, Some(config), false, connector),
         )
         .await
-        .context("upstream WebSocket connection timed out")??;
+        {
+            Err(_) => return Err(RetryableProxyTransportFailure.into()),
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Io(_))) => {
+                return Err(RetryableProxyTransportFailure.into());
+            }
+            Ok(Err(error)) => return Err(error).context("connect upstream WebSocket"),
+            Ok(Ok(connection)) => connection,
+        };
         let selected_protocol = response
             .headers()
             .get(header::SEC_WEBSOCKET_PROTOCOL)
@@ -140,6 +149,31 @@ impl NodeApplicationProxy {
             selected_protocol,
             _slot: slot,
         })
+    }
+
+    async fn select_authorized_remote_endpoint(
+        &self,
+        resource: &str,
+        excluded_node_ids: &BTreeSet<String>,
+        subject: Subject,
+        trusted_context: TrustedPolicyContext,
+    ) -> Result<Value> {
+        let nodes = self
+            .core
+            .plugins
+            .get("nodes.core")
+            .context("node routing is unavailable")?;
+        nodes
+            .invoke_with_context(
+                "select_authorized_app_endpoint",
+                serde_json::json!({
+                    "resource": resource,
+                    "excluded_node_ids": excluded_node_ids,
+                    "issue_handoff": false,
+                }),
+                invocation_context_with_context(&self.core, subject, trusted_context),
+            )
+            .await
     }
 
     async fn prepare_browser_websocket(
@@ -161,49 +195,89 @@ impl NodeApplicationProxy {
         let mut headers = request.headers().clone();
         headers.remove(header::ORIGIN);
 
-        if let Some(nodes) = self.core.plugins.get("nodes.core")
-            && let Ok(selection) = nodes
-                .invoke_with_context(
-                    "select_authorized_app_endpoint",
-                    serde_json::json!({"resource":resource}),
-                    invocation_context_with_context(
-                        &self.core,
+        if self.core.plugins.get("nodes.core").is_some() {
+            let mut excluded_node_ids = BTreeSet::new();
+            let mut last_transport_error: Option<anyhow::Error> = None;
+            for attempt in 0..MAX_REMOTE_NODE_ATTEMPTS {
+                let selection = match self
+                    .select_authorized_remote_endpoint(
+                        &resource,
+                        &excluded_node_ids,
                         subject.clone(),
                         trusted_context.clone(),
-                    ),
-                )
-                .await
-            && let Some(node_id) = selection.get("node_id").and_then(Value::as_str)
-        {
-            let node_origin = selection
-                .get("node_api_origin")
-                .and_then(Value::as_str)
-                .context("selected node has no API origin")?;
-            let upstream = selection
-                .get("endpoint")
-                .and_then(Value::as_str)
-                .context("selected node has no application endpoint")?;
-            let upstream =
-                Url::parse(upstream).context("selected application endpoint is invalid")?;
-            validate_app_upstream(&upstream)?;
-            let ticket = nodes
-                .invoke_with_context(
-                    "create_app_proxy_ticket",
-                    serde_json::json!({
-                        "audience_node_id": node_id,
-                        "resource": resource,
-                        "method": "GET",
-                        "path_and_query": target,
-                    }),
-                    invocation_context_with_context(&self.core, subject, trusted_context),
-                )
-                .await?;
-            let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(serde_json::to_vec(&ticket)?);
-            let node_url = websocket_url(node_proxy_url(node_origin, app_id, &target)?)?;
-            return self
-                .connect_websocket(node_url, headers, Some(ticket), &protocols, None)
-                .await;
+                    )
+                    .await
+                {
+                    Ok(selection) => selection,
+                    Err(_) if attempt == 0 => break,
+                    Err(error) => {
+                        return Err(last_transport_error
+                            .unwrap_or(error)
+                            .context("no additional authorized app node is available after a transport failure"));
+                    }
+                };
+                let Some(node_id) = selection.get("node_id").and_then(Value::as_str) else {
+                    if let Some(error) = last_transport_error {
+                        return Err(error.context("selected node response has no node identity"));
+                    }
+                    break;
+                };
+                let node_id = node_id.to_owned();
+                let node_origin = selection
+                    .get("node_api_origin")
+                    .and_then(Value::as_str)
+                    .context("selected node has no API origin")?;
+                let upstream = selection
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .context("selected node has no application endpoint")?;
+                let upstream =
+                    Url::parse(upstream).context("selected application endpoint is invalid")?;
+                validate_app_upstream(&upstream)?;
+                let nodes = self
+                    .core
+                    .plugins
+                    .get("nodes.core")
+                    .context("node routing became unavailable")?;
+                let ticket = nodes
+                    .invoke_with_context(
+                        "create_app_proxy_ticket",
+                        serde_json::json!({
+                            "audience_node_id": node_id,
+                            "resource": resource,
+                            "method": "GET",
+                            "path_and_query": target,
+                        }),
+                        invocation_context_with_context(
+                            &self.core,
+                            subject.clone(),
+                            trusted_context.clone(),
+                        ),
+                    )
+                    .await?;
+                let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(serde_json::to_vec(&ticket)?);
+                let node_url = websocket_url(node_proxy_url(node_origin, app_id, &target)?)?;
+                match self
+                    .connect_websocket(node_url, headers.clone(), Some(ticket), &protocols, None)
+                    .await
+                {
+                    Ok(prepared) => return Ok(prepared),
+                    Err(error)
+                        if is_retryable_proxy_transport_failure(&error)
+                            && attempt + 1 < MAX_REMOTE_NODE_ATTEMPTS =>
+                    {
+                        if !excluded_node_ids.insert(node_id) {
+                            return Err(error.context("node selector repeated a failed app node"));
+                        }
+                        last_transport_error = Some(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(error) = last_transport_error {
+                return Err(error.context("all bounded app node transport attempts failed"));
+            }
         }
 
         let upstream = self.app_url(app_id, subject, false).await?;
@@ -390,10 +464,13 @@ impl NodeApplicationProxy {
         // Keep request bodies streaming. The API boundary enforces a strict body limit before
         // this provider receives the request.
         outgoing = outgoing.body(reqwest::Body::wrap_stream(body.into_data_stream()));
-        let upstream_response = outgoing
-            .send()
-            .await
-            .context("send application proxy request")?;
+        let upstream_response = match outgoing.send().await {
+            Ok(response) => response,
+            Err(error) if error.is_connect() || error.is_timeout() => {
+                return Err(RetryableProxyTransportFailure.into());
+            }
+            Err(error) => return Err(error).context("send application proxy request"),
+        };
         let status = upstream_response.status();
         let response_headers = filter_response_headers(upstream_response.headers());
         let mut response = Response::builder().status(status);
@@ -428,68 +505,119 @@ impl ApplicationProxyService for NodeApplicationProxy {
             .unwrap_or_else(|| "/".to_owned());
         validate_target(&target)?;
         let resource = format!("app:{app_id}");
+        let request_method = request.method().as_str().to_owned();
 
-        let nodes = self.core.plugins.get("nodes.core");
-        if let Some(nodes) = nodes
-            && let Ok(selection) = nodes
-                .invoke_with_context(
-                    "select_authorized_app_endpoint",
-                    serde_json::json!({"resource":resource}),
-                    invocation_context_with_context(
-                        &self.core,
+        let mut pending_request = Some(request);
+        let retry_template = pending_request
+            .as_ref()
+            .and_then(empty_safe_method_request_template);
+        if self.core.plugins.get("nodes.core").is_some() {
+            let mut excluded_node_ids = BTreeSet::new();
+            let mut last_transport_error: Option<anyhow::Error> = None;
+            for attempt in 0..MAX_REMOTE_NODE_ATTEMPTS {
+                let selection = match self
+                    .select_authorized_remote_endpoint(
+                        &resource,
+                        &excluded_node_ids,
                         subject.clone(),
                         trusted_context.clone(),
-                    ),
-                )
-                .await
-            && let Some(node_id) = selection.get("node_id").and_then(Value::as_str)
-        {
-            let node_origin = selection
-                .get("node_api_origin")
-                .and_then(Value::as_str)
-                .context("selected node has no API origin")?;
-            let upstream = selection
-                .get("endpoint")
-                .and_then(Value::as_str)
-                .context("selected node has no application endpoint")?;
-            let upstream =
-                Url::parse(upstream).context("selected application endpoint is invalid")?;
-            validate_app_upstream(&upstream)?;
-            let ticket = nodes
-                .invoke_with_context(
-                    "create_app_proxy_ticket",
-                    serde_json::json!({
-                        "audience_node_id": node_id,
-                        "resource": resource,
-                        "method": request.method().as_str(),
-                        "path_and_query": target,
-                    }),
-                    invocation_context_with_context(
-                        &self.core,
-                        subject.clone(),
-                        trusted_context.clone(),
-                    ),
-                )
-                .await?;
-            let target_url = node_proxy_url(node_origin, app_id, &target)?;
-            let encoded_ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(serde_json::to_vec(&ticket)?);
-            return self
-                .forward_request(
-                    target_url,
-                    Some((&upstream, app_id)),
-                    request,
-                    Some(encoded_ticket),
-                )
-                .await;
+                    )
+                    .await
+                {
+                    Ok(selection) => selection,
+                    Err(_) if attempt == 0 => break,
+                    Err(error) => return Err(error),
+                };
+                let Some(node_id) = selection.get("node_id").and_then(Value::as_str) else {
+                    if let Some(error) = last_transport_error {
+                        return Err(error.context("selected node response has no node identity"));
+                    }
+                    break;
+                };
+                let node_id = node_id.to_owned();
+                let node_origin = selection
+                    .get("node_api_origin")
+                    .and_then(Value::as_str)
+                    .context("selected node has no API origin")?;
+                let upstream = selection
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .context("selected node has no application endpoint")?;
+                let upstream =
+                    Url::parse(upstream).context("selected application endpoint is invalid")?;
+                validate_app_upstream(&upstream)?;
+                let nodes = self
+                    .core
+                    .plugins
+                    .get("nodes.core")
+                    .context("node routing became unavailable")?;
+                let ticket = nodes
+                    .invoke_with_context(
+                        "create_app_proxy_ticket",
+                        serde_json::json!({
+                            "audience_node_id": node_id,
+                            "resource": resource,
+                            "method": request_method,
+                            "path_and_query": target,
+                        }),
+                        invocation_context_with_context(
+                            &self.core,
+                            subject.clone(),
+                            trusted_context.clone(),
+                        ),
+                    )
+                    .await?;
+                let target_url = node_proxy_url(node_origin, app_id, &target)?;
+                let encoded_ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(serde_json::to_vec(&ticket)?);
+                let request = if let Some(request) = pending_request.take() {
+                    request
+                } else if let Some(template) = retry_template.as_ref() {
+                    template.build_request()
+                } else {
+                    return Err(last_transport_error
+                        .unwrap_or_else(|| anyhow!("failed app request cannot be replayed safely"))
+                        .context("failed app request cannot be replayed safely"));
+                };
+                match self
+                    .forward_request(
+                        target_url,
+                        Some((&upstream, app_id)),
+                        request,
+                        Some(encoded_ticket),
+                    )
+                    .await
+                {
+                    Ok(response) => return Ok(response),
+                    Err(error)
+                        if retry_template.is_some()
+                            && is_retryable_proxy_transport_failure(&error)
+                            && attempt + 1 < MAX_REMOTE_NODE_ATTEMPTS =>
+                    {
+                        if !excluded_node_ids.insert(node_id) {
+                            return Err(error.context("node selector repeated a failed app node"));
+                        }
+                        last_transport_error = Some(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(error) = last_transport_error {
+                return Err(error.context("all bounded app node transport attempts failed"));
+            }
         }
 
         // A node without a routable remote replica still serves its local app through the same
         // cookie/CSRF/ACL boundary. The app catalog remains the only source of upstream URLs.
         let upstream = self.app_url(app_id, subject, false).await?;
         let target_url = app_request_url(&upstream, &target)?;
-        self.forward_request(target_url, Some((&upstream, app_id)), request, None)
-            .await
+        self.forward_request(
+            target_url,
+            Some((&upstream, app_id)),
+            pending_request.context("local app request was consumed during remote routing")?,
+            None,
+        )
+        .await
     }
 
     async fn proxy_node_request(
@@ -651,6 +779,60 @@ fn denied_proxy_response() -> Response<Body> {
         .status(StatusCode::FORBIDDEN)
         .body(Body::from("node application proxy authorization denied"))
         .expect("static proxy denial response is valid")
+}
+
+#[derive(Debug)]
+struct RetryableProxyTransportFailure;
+
+impl std::fmt::Display for RetryableProxyTransportFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("upstream node transport connection failed")
+    }
+}
+
+impl std::error::Error for RetryableProxyTransportFailure {}
+
+fn is_retryable_proxy_transport_failure(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RetryableProxyTransportFailure>()
+        .is_some()
+}
+
+#[derive(Clone)]
+struct EmptySafeRequestTemplate {
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    version: axum::http::Version,
+    headers: HeaderMap,
+}
+
+impl EmptySafeRequestTemplate {
+    fn build_request(&self) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(self.method.clone())
+            .uri(self.uri.clone())
+            .version(self.version)
+            .body(Body::empty())
+            .expect("validated request template remains valid");
+        *request.headers_mut() = self.headers.clone();
+        request
+    }
+}
+
+fn empty_safe_method_request_template(request: &Request<Body>) -> Option<EmptySafeRequestTemplate> {
+    if !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) || request.body().size_hint().exact() != Some(0)
+    {
+        return None;
+    }
+    Some(EmptySafeRequestTemplate {
+        method: request.method().clone(),
+        uri: request.uri().clone(),
+        version: request.version(),
+        headers: request.headers().clone(),
+    })
 }
 
 #[derive(Clone)]
@@ -1201,6 +1383,86 @@ mod tests {
         assert!(validate_target("/../etc/passwd").is_err());
         assert!(validate_target("//evil.example/path").is_err());
         assert!(validate_target("/path#fragment").is_err());
+    }
+
+    #[test]
+    fn remote_retry_is_transport_only_and_replays_only_empty_get_or_head() {
+        let get = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/health?detail=1")
+            .header(header::COOKIE, "app_session=kept")
+            .body(Body::empty())
+            .unwrap();
+        let template = empty_safe_method_request_template(&get).unwrap();
+        let replay = template.build_request();
+        assert_eq!(replay.method(), axum::http::Method::GET);
+        assert_eq!(replay.uri(), "/health?detail=1");
+        assert_eq!(replay.headers()[header::COOKIE], "app_session=kept");
+
+        let head = Request::builder()
+            .method(axum::http::Method::HEAD)
+            .uri("/metadata")
+            .body(Body::empty())
+            .unwrap();
+        assert!(empty_safe_method_request_template(&head).is_some());
+
+        let post = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/submit")
+            .body(Body::empty())
+            .unwrap();
+        assert!(empty_safe_method_request_template(&post).is_none());
+        let body = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/health")
+            .body(Body::from("payload"))
+            .unwrap();
+        assert!(empty_safe_method_request_template(&body).is_none());
+
+        assert!(is_retryable_proxy_transport_failure(
+            &RetryableProxyTransportFailure.into()
+        ));
+        assert!(!is_retryable_proxy_transport_failure(&anyhow!("HTTP 403")));
+    }
+
+    #[tokio::test]
+    async fn http_and_websocket_connection_failures_are_retryable_transport_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let proxy = NodeApplicationProxy::new(core, None).unwrap();
+        let request = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let http_error = proxy
+            .forward_request(
+                Url::parse(&format!("http://{unused_address}/")).unwrap(),
+                None,
+                request,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_retryable_proxy_transport_failure(&http_error));
+
+        let websocket_result = proxy
+            .connect_websocket(
+                Url::parse(&format!("ws://{unused_address}/socket")).unwrap(),
+                HeaderMap::new(),
+                None,
+                &[],
+                None,
+            )
+            .await;
+        let websocket_error = match websocket_result {
+            Ok(_) => panic!("connection to the closed test port unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(is_retryable_proxy_transport_failure(&websocket_error));
     }
 
     #[test]

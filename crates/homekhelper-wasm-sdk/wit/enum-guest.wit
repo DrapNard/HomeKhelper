@@ -1,0 +1,13 @@
+package homekhelper:guest-enum;
+
+interface guest {
+  enum access-mode {
+    read-only,
+    read-write,
+  }
+
+  record access-request {
+    mode: access-mode,
+    fallback: option<access-mode>,
+  }
+}

@@ -174,6 +174,7 @@ const hostAccessExpiryKey = 'homekhelper.host-access-expiry';
 let preferencesLoaded = false;
 let preferenceSaveTimer;
 let passkeysConfigured = false;
+let activeContainerDeviceGrantRequest = null;
 prefs.nav ??= Object.fromEntries(navDefaults.map(([id]) => [id, true]));
 prefs.navOrder ??= navDefaults.map(([id]) => id);
 prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesystem'];
@@ -1227,6 +1228,9 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const appsRoot = document.querySelector('#server-apps');
   const networkRoot = document.querySelector('#server-network');
   const oidcProviderRoot = document.querySelector('#server-oidc-provider');
+  const securityRoot = document.querySelector('#server-security');
+  const isAdministrator = currentSubject?.roles?.includes('administrator') === true;
+  document.querySelector('[data-settings-tab="security"]').hidden = !isAdministrator;
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
   groupsRoot.replaceChildren();
@@ -1238,6 +1242,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   appsRoot.replaceChildren();
   networkRoot.replaceChildren();
   oidcProviderRoot.replaceChildren();
+  securityRoot.replaceChildren();
   const globalThemeNotice = document.createElement('p');
   globalThemeNotice.className = 'ui-alert';
   globalThemeNotice.textContent =
@@ -1319,7 +1324,103 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   } catch {
     // A regular user may inspect server status, but account management remains admin-only.
   }
+  if (isAdministrator) await renderHostAccessPolicy(securityRoot);
 };
+
+async function renderHostAccessPolicy(root) {
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Sensitive file access';
+  const description = document.createElement('p');
+  description.className = 'access-intro';
+  description.textContent =
+    'Set how long a verified elevation lasts and whether a passkey is required for protected system files.';
+  heading.append(title, description);
+  root.append(heading);
+
+  const form = document.createElement('form');
+  form.className = 'settings-create-form';
+  const ttl = ui.textField('Elevation duration (seconds)', 'elevation_ttl_seconds', {
+    type: 'number',
+    value: '300',
+    required: true,
+  });
+  const ttlInput = ttl.querySelector('input');
+  ttlInput.min = '30';
+  ttlInput.max = '900';
+  ttlInput.step = '1';
+
+  const factorRow = document.createElement('label');
+  factorRow.className = 'setting-row setting-row--control';
+  const factorLabel = document.createElement('span');
+  factorLabel.textContent = 'Require passkey verification';
+  const factor = document.createElement('input');
+  factor.type = 'checkbox';
+  factor.name = 'require_second_factor';
+  factorRow.append(factorLabel, factor);
+
+  const verifierStatus = document.createElement('p');
+  verifierStatus.className = 'hint';
+  verifierStatus.setAttribute('role', 'status');
+  const warning = ui.alert(
+    'When required, elevation stays unavailable until a passkey is registered and the server can verify it.',
+    { variant: 'warning', icon: 'info' },
+  );
+  const feedback = document.createElement('p');
+  feedback.className = 'hint';
+  feedback.setAttribute('role', 'status');
+  feedback.hidden = true;
+  const submit = ui.button('Save security policy', { type: 'submit', variant: 'primary' });
+  form.append(ttl, factorRow, warning, verifierStatus, feedback, submit);
+  root.append(form);
+
+  const load = async () => {
+    const policy = await json('/api/v1/server/settings/host-access');
+    ttlInput.value = String(policy.elevation_ttl_seconds);
+    factor.checked = policy.require_second_factor === true;
+    verifierStatus.textContent = policy.passkey_verifier_configured
+      ? 'A passkey verifier is configured on this server.'
+      : 'No passkey verifier is configured on this server.';
+    return policy;
+  };
+  try {
+    await load();
+  } catch (error) {
+    form.querySelectorAll('input, button').forEach((control) => (control.disabled = true));
+    feedback.textContent = errorMessage(error, 'Could not load the security policy.');
+    feedback.hidden = false;
+    return;
+  }
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    feedback.hidden = true;
+    submit.disabled = true;
+    try {
+      const policy = await json('/api/v1/server/settings/host-access', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          elevation_ttl_seconds: Number(ttlInput.value),
+          require_second_factor: factor.checked,
+        }),
+      });
+      ttlInput.value = String(policy.elevation_ttl_seconds);
+      factor.checked = policy.require_second_factor === true;
+      verifierStatus.textContent = policy.passkey_verifier_configured
+        ? 'A passkey verifier is configured on this server.'
+        : 'No passkey verifier is configured on this server.';
+      feedback.textContent = 'Security policy saved.';
+      feedback.hidden = false;
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Security policy could not be saved.');
+      feedback.hidden = false;
+    } finally {
+      submit.disabled = false;
+    }
+  };
+}
 
 async function renderOidcProvider(root) {
   root.replaceChildren();
@@ -2414,6 +2515,112 @@ document.querySelector('#host-access-form').onsubmit = async (event) => {
     submit.disabled = false;
   }
 };
+
+document.querySelectorAll('[data-action="close-container-device-access"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#container-device-access-dialog').close();
+});
+document.querySelector('#container-device-access-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const request = activeContainerDeviceGrantRequest;
+  if (!request) return;
+  const form = new FormData(event.currentTarget);
+  const error = document.querySelector('#container-device-access-error');
+  const submit = event.currentTarget.querySelector('[type="submit"]');
+  error.hidden = true;
+  submit.disabled = true;
+  try {
+    const challenge = await json('/api/v1/auth/container-device-grant/challenge', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        password: form.get('password'),
+        app_id: request.appId,
+        devices: request.devices,
+      }),
+    });
+    let result = challenge;
+    if (challenge.requires_passkey) {
+      if (!challenge.ceremony_id || !challenge.public_key || !navigator.credentials?.get) {
+        throw new Error('A supported passkey is required to approve container device access.');
+      }
+      const credential = await navigator.credentials.get({
+        publicKey: publicKeyOptionsFromJson(challenge.public_key),
+      });
+      if (!credential) throw new Error('No passkey was selected.');
+      result = await json('/api/v1/auth/container-device-grant', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ceremony_id: challenge.ceremony_id,
+          app_id: request.appId,
+          devices: request.devices,
+          credential: credentialToJson(credential),
+        }),
+      });
+    }
+    if (!result.token || !Number.isFinite(result.expires_at_unix)) {
+      throw new Error('The server did not return a valid scoped device grant.');
+    }
+    request.settled = true;
+    request.resolve(result.token);
+    activeContainerDeviceGrantRequest = null;
+    document.querySelector('#container-device-access-dialog').close();
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'Device access could not be confirmed.');
+    error.hidden = false;
+  } finally {
+    submit.disabled = false;
+  }
+};
+
+function requestContainerDeviceGrant(appId, devices) {
+  if (!currentSubject?.roles?.includes('administrator')) {
+    return Promise.reject(
+      new Error('Container device access requires administrator confirmation.'),
+    );
+  }
+  if (!Array.isArray(devices) || !devices.length || devices.length > 16) {
+    return Promise.reject(new Error('Choose between one and sixteen exact device paths.'));
+  }
+  const dialog = document.querySelector('#container-device-access-dialog');
+  const form = document.querySelector('#container-device-access-form');
+  const requestDevices = devices.map((device) => ({
+    host_path: String(device.host_path || ''),
+    read_only: device.read_only !== false,
+  }));
+  if (
+    requestDevices.some(
+      (device) =>
+        !/^\/dev\/[A-Za-z0-9._/-]+$/.test(device.host_path) || device.host_path.includes('..'),
+    )
+  ) {
+    return Promise.reject(new Error('Only exact device paths below /dev are supported.'));
+  }
+  if (activeContainerDeviceGrantRequest) {
+    return Promise.reject(new Error('Another device confirmation is already open.'));
+  }
+  form.reset();
+  document.querySelector('#container-device-access-error').hidden = true;
+  document.querySelector('#container-device-access-scope').textContent =
+    `Application: ${appId}. Devices: ${requestDevices.map((device) => `${device.host_path} (${device.read_only ? 'read-only' : 'read/write'})`).join(', ')}.`;
+  return new Promise((resolve, reject) => {
+    const request = { appId, devices: requestDevices, resolve, reject, settled: false };
+    activeContainerDeviceGrantRequest = request;
+    dialog.addEventListener(
+      'close',
+      () => {
+        if (!request.settled) {
+          request.settled = true;
+          if (activeContainerDeviceGrantRequest === request)
+            activeContainerDeviceGrantRequest = null;
+          reject(new Error('Container device access confirmation was cancelled.'));
+        }
+      },
+      { once: true },
+    );
+    dialog.showModal();
+  });
+}
 
 function focusAdminRowAction(root, index, preferredLabel) {
   const rows = [...root.querySelectorAll('.setting-row')];
@@ -6184,6 +6391,18 @@ async function renderAppsManager(root) {
       manage.className = 'ui-button ui-button--primary';
       manage.textContent = 'Manage workloads';
       manage.onclick = () => renderStackManagementEditor(root, stack, catalog, runtimeOperations);
+      const composeEdit = document.createElement('button');
+      composeEdit.type = 'button';
+      composeEdit.className = 'ui-button ui-button--ghost';
+      composeEdit.textContent = 'Edit Compose';
+      composeEdit.disabled =
+        !['docker', 'podman'].includes(stack.runtime) ||
+        !runtimeSupports(runtimeOperations, stack.runtime, 'list', 'list_networks');
+      composeEdit.title = composeEdit.disabled
+        ? 'Compose stack editing requires an installed Docker or Podman provider with inventory access.'
+        : 'Load the installed stack definition, review changes, and apply them safely.';
+      composeEdit.onclick = () =>
+        renderInstalledStackComposeEditor(root, stack, catalog, runtimeOperations);
       const edit = document.createElement('button');
       edit.type = 'button';
       edit.className = 'ui-button ui-button--ghost';
@@ -6214,7 +6433,7 @@ async function renderAppsManager(root) {
           remove.disabled = false;
         }
       };
-      controls.append(manage, edit, remove);
+      controls.append(manage, composeEdit, edit, remove);
       card.append(name, metadata, controls);
       stackGrid.append(card);
     }
@@ -6278,6 +6497,104 @@ async function runStackLifecycle(root, stack, action, trigger) {
   } finally {
     trigger.disabled = false;
   }
+}
+
+function buildInstalledStackComposeDocument(stack, catalog) {
+  if (!['docker', 'podman'].includes(stack.runtime)) {
+    throw new Error('Compose definition editing currently supports Docker and Podman stacks.');
+  }
+  const prefix = `${stack.id}-`;
+  const entries = new Map(catalog.map((entry) => [entry.id, entry]));
+  const services = {};
+  const networks = {};
+  const volumes = {};
+  const volumeOwners = new Map();
+  for (const id of stack.app_ids) {
+    if (!id.startsWith(prefix)) {
+      throw new Error(
+        `Stack member ${id} does not follow the ${stack.id}-service naming scheme, so it cannot be round-tripped safely as Compose.`,
+      );
+    }
+    const serviceName = id.slice(prefix.length);
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(serviceName) || services[serviceName]) {
+      throw new Error(`Stack member ${id} has an invalid or duplicate Compose service name.`);
+    }
+    const entry = entries.get(id);
+    const image = entry?.package?.image;
+    if (
+      !entry ||
+      entry.runtime !== stack.runtime ||
+      typeof image !== 'string' ||
+      !/^.+@sha256:[a-fA-F0-9]{64}$/.test(image)
+    ) {
+      throw new Error(`Stack member ${id} has no safe, digest-pinned catalog definition.`);
+    }
+    const deployment = entry.package.deployment || {};
+    const service = { image };
+    const serviceNetworks = new Set([stack.network]);
+    for (const network of deployment.networks || []) {
+      if (typeof network?.name !== 'string') {
+        throw new Error(`Network metadata for ${id} is invalid.`);
+      }
+      serviceNetworks.add(network.name);
+    }
+    const composeNetworks = [];
+    for (const network of serviceNetworks) {
+      if (!network.startsWith(prefix)) {
+        throw new Error(
+          `Network ${network} is outside the ${stack.id}- namespace; edit its membership in the stack settings before using the Compose editor.`,
+        );
+      }
+      const composeName = network.slice(prefix.length);
+      if (!/^[A-Za-z0-9._-]{1,128}$/.test(composeName)) {
+        throw new Error(`Network ${network} has no safe Compose name.`);
+      }
+      composeNetworks.push(composeName);
+      networks[composeName] = {};
+    }
+    service.networks = composeNetworks;
+    service.ports = [];
+    for (const port of deployment.ports || []) {
+      if (!Number.isInteger(port.host_port) || port.protocol !== 'tcp') {
+        throw new Error(
+          `Published port metadata for ${id} cannot be represented by the safe Compose subset.`,
+        );
+      }
+      service.ports.push(`${port.host_port}:${port.container_port}`);
+    }
+    service.volumes = [];
+    for (const volume of deployment.volumes || []) {
+      if (!volumeOwners.has(volume.name)) volumeOwners.set(volume.name, id);
+      else if (volumeOwners.get(volume.name) !== id) {
+        throw new Error(
+          `Volume ${volume.name} is shared by multiple workloads and cannot be edited through the isolated-volume Compose contract.`,
+        );
+      }
+      service.volumes.push(`${volume.name}:${volume.mount_path}${volume.read_only ? ':ro' : ''}`);
+      const options = {};
+      if (volume.storage_root) options.storage_root = volume.storage_root;
+      if (volume.btrfs_compression) options.btrfs_compression = volume.btrfs_compression;
+      if (volume.apfs) options.apfs = volume.apfs;
+      volumes[volume.name] = Object.keys(options).length ? { 'x-homekhelper': options } : {};
+    }
+    const secrets = {};
+    for (const secret of deployment.secret_environment || []) {
+      secrets[secret.environment] = secret.secret_ref;
+    }
+    if (Object.keys(secrets).length) service['x-homekhelper'] = { secret_environment: secrets };
+    services[serviceName] = service;
+  }
+  if (!Object.keys(services).length)
+    throw new Error('This stack has no installed Compose workloads.');
+  return JSON.stringify(
+    {
+      services,
+      ...(Object.keys(networks).length ? { networks } : {}),
+      ...(Object.keys(volumes).length ? { volumes } : {}),
+    },
+    null,
+    2,
+  );
 }
 
 // Stack metadata is intentionally separate from runtime state. This page makes that boundary
@@ -6367,8 +6684,7 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   summary.textContent = 'Decommission stack';
   const warning = document.createElement('p');
   warning.className = 'ui-alert ui-alert--danger';
-  warning.textContent =
-    'This stops and removes the containers, isolated network, stack metadata, and launchers. Managed data is retained unless you separately enable its permanent purge below.';
+  warning.textContent = `This stops and removes the containers, network “${stack.network}”, stack metadata, and launchers. Managed data is retained unless you separately enable its permanent purge below.`;
   const acknowledge = document.createElement('label');
   acknowledge.className = 'field-label checkbox-field';
   const acknowledgement = document.createElement('input');
@@ -6381,6 +6697,11 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   const confirmation = managerTextField('Confirmation', 'confirmation', '', {
     required: true,
     placeholder: `REMOVE STACK ${stack.id}`,
+    autocomplete: 'off',
+  });
+  const networkConfirmation = managerTextField('Network confirmation', 'network-confirmation', '', {
+    required: true,
+    placeholder: `REMOVE NETWORK ${stack.network}`,
     autocomplete: 'off',
   });
   let purgePlan = [];
@@ -6414,6 +6735,13 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     purgeManagedDataMessage = ' No declared managed volumes are available to purge.';
   }
   purgeManagedData.append(purgeManagedDataInput, document.createTextNode(purgeManagedDataMessage));
+  const volumeReview = document.createElement('p');
+  volumeReview.className = 'hint';
+  volumeReview.textContent = purgePlanError
+    ? 'Declared volume targets could not be verified.'
+    : purgePlan.length
+      ? `Declared data targets: ${purgePlan.map((workload) => `${workload.id}: ${workload.volumes.map((volume) => volume.name).join(', ')}`).join(' · ')}. Leave the purge option unchecked to retain this data.`
+      : 'This stack has no declared managed volumes.';
   const purgeConfirmation = managerTextField('Data purge confirmation', 'purge-confirmation', '', {
     required: false,
     placeholder: `PURGE STACK DATA ${stack.id}`,
@@ -6441,24 +6769,27 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     stack.runtime,
     'list',
     'list_networks',
+    'preflight_create',
+    'preflight_network',
     'stop',
     'remove',
     'remove_network',
   );
   remove.title = remove.disabled
-    ? 'The runtime must expose inventory, lifecycle, and network operations before decommission is available.'
+    ? 'The runtime must support inventory, authorization preflight, lifecycle, and network operations before decommission is available.'
     : '';
   remove.onclick = async () => {
     feedback.hidden = true;
     if (
       !acknowledgement.checked ||
       confirmation.querySelector('input')?.value !== `REMOVE STACK ${stack.id}` ||
+      networkConfirmation.querySelector('input')?.value !== `REMOVE NETWORK ${stack.network}` ||
       (purgeManagedDataInput.checked &&
         purgeConfirmation.querySelector('input')?.value !== `PURGE STACK DATA ${stack.id}`)
     ) {
       feedback.textContent = purgeManagedDataInput.checked
-        ? `Confirm with REMOVE STACK ${stack.id} and PURGE STACK DATA ${stack.id}.`
-        : `Confirm with REMOVE STACK ${stack.id} and acknowledge the removal.`;
+        ? `Confirm with REMOVE STACK ${stack.id}, REMOVE NETWORK ${stack.network}, and PURGE STACK DATA ${stack.id}.`
+        : `Confirm with REMOVE STACK ${stack.id} and REMOVE NETWORK ${stack.network}, then acknowledge the removal.`;
       feedback.hidden = false;
       return;
     }
@@ -6482,6 +6813,40 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
         containerInventory,
         networkInventory,
       );
+      await preflightStackDecommission(stack, catalog, plan, purgePlan);
+
+      // Preflights may span several API calls. Confirm the targets have not changed before the
+      // first stop/remove request so the typed confirmation still describes the live stack.
+      const [freshContainers, freshNetworks, freshStacks, freshCatalog] = await Promise.all([
+        pluginOperation(runtimePlugin, 'list', {}),
+        pluginOperation(runtimePlugin, 'list_networks', {}),
+        pluginOperation('apps.core', 'list_stacks', {}),
+        pluginOperation('apps.core', 'list_catalog', {}),
+      ]);
+      const freshPlan = planStackDecommission(
+        stack.app_ids,
+        stack.network,
+        new Set(parseRuntimeContainerNames(freshContainers)),
+        new Set(parseRuntimeNetworkNamesStrict(freshNetworks)),
+      );
+      const freshStack = Array.isArray(freshStacks)
+        ? freshStacks.find((candidate) => candidate?.id === stack.id)
+        : null;
+      const catalogEntriesForStack = (entries) =>
+        stack.app_ids
+          .map((id) => entries.find((entry) => entry?.id === id) || null)
+          .map((entry) => JSON.stringify(entry));
+      if (
+        JSON.stringify(freshPlan) !== JSON.stringify(plan) ||
+        JSON.stringify(freshStack) !== JSON.stringify(stack) ||
+        !Array.isArray(freshCatalog) ||
+        JSON.stringify(catalogEntriesForStack(freshCatalog)) !==
+          JSON.stringify(catalogEntriesForStack(catalog))
+      ) {
+        throw new Error(
+          'Stack, workload, or runtime state changed during preflight. Review it again before removing anything.',
+        );
+      }
       completed.push(...plan.containersAlreadyAbsent);
       for (const id of plan.containersToRemove) {
         await pluginOperation(runtimePlugin, 'stop', { id });
@@ -6523,7 +6888,9 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     warning,
     acknowledge,
     confirmation,
+    networkConfirmation,
     purgeManagedData,
+    volumeReview,
     purgeConfirmation,
     feedback,
     remove,
@@ -6674,10 +7041,7 @@ function renderStackWorkloadRemovalEditor(root, stack, workloadId, catalog, runt
         await removeAppProxyRoutePlan(proxyRemovalPlan);
         proxyRoutesRemoved = true;
       }
-      const runtimeRemoval = await removeRuntimeWorkloadWithCompensation(
-        runtimePlugin,
-        workloadId,
-      );
+      const runtimeRemoval = await removeRuntimeWorkloadWithCompensation(runtimePlugin, workloadId);
       workloadStopped = runtimeRemoval.wasRunning && !runtimeRemoval.removed;
       workloadRemoved = true;
       if (purge.checked) {
@@ -6903,8 +7267,15 @@ function renderCatalogDeploymentEditor(root, entry) {
   const unsupportedExposures = networks
     .filter((network) => network.exposure && network.exposure !== 'internal')
     .map((network) => `${network.name} (${network.exposure})`);
+  const deviceAccessOnly = (deployment.privileged_access || []).every(
+    (access) => access === 'managed_device_access',
+  );
+  const devices = deployment.devices || [];
   const unsupported = [
-    ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
+    ...(deployment.privileged_access?.length &&
+    (!deviceAccessOnly || !devices.length || !['docker', 'podman'].includes(runtime))
+      ? ['unsupported privileged access']
+      : []),
     ...(unsupportedExposures.length
       ? [`network exposure not yet materialized: ${unsupportedExposures.join(', ')}`]
       : []),
@@ -6922,7 +7293,7 @@ function renderCatalogDeploymentEditor(root, entry) {
   if (unsupported.length) {
     const warning = document.createElement('p');
     warning.className = 'ui-alert ui-alert--danger';
-    warning.textContent = `This definition requests ${unsupported.join(', ')}. Deployment is blocked until that typed runtime support is available; no fields will be ignored.`;
+    warning.textContent = `This definition requests ${unsupported.join(', ')}. Deployment is blocked until the corresponding typed, scoped runtime support is available; no fields will be ignored.`;
     const back = document.createElement('button');
     back.type = 'button';
     back.className = 'ui-button ui-button--ghost';
@@ -6937,6 +7308,12 @@ function renderCatalogDeploymentEditor(root, entry) {
   const image = document.createElement('p');
   image.className = 'hint';
   image.textContent = `Image: ${entry.package.image}`;
+  if (devices.length) {
+    const deviceWarning = document.createElement('p');
+    deviceWarning.className = 'ui-alert ui-alert--warning';
+    deviceWarning.textContent = `This app requests ${devices.length} device node(s): ${devices.map((device) => `${device.host_path} (${device.read_only === false ? 'read/write' : 'read-only'})`).join(', ')}. A fresh password and, when configured, passkey confirmation will be required. The grant is bound to this app and exact device list, lasts 60 seconds, and can be used once.`;
+    form.append(deviceWarning);
+  }
   const primaryNetwork = networks[0]?.name || '';
   const publishedPorts = (deployment.ports || []).filter((port) => port.host_port);
   const publishedTcpPorts = publishedPorts.filter((port) => port.protocol === 'tcp');
@@ -7105,13 +7482,17 @@ function renderCatalogDeploymentEditor(root, entry) {
         ports,
         volumes: deployment.volumes || [],
         secret_environment: deployment.secret_environment || [],
+        devices: createDevices,
       };
       if (runtime === 'apple_container') {
         createInput.networks = networks.map((network) => network.name);
       } else {
         createInput.network = primaryNetwork || undefined;
       }
-      await pluginOperation(runtimePlugin, 'create', createInput);
+      const deviceGrant = createInput.devices.length
+        ? await requestContainerDeviceGrant(entry.id, createInput.devices)
+        : null;
+      await pluginOperation(runtimePlugin, 'create', createInput, { deviceGrant });
       try {
         if (runtime !== 'apple_container') {
           for (const network of networks.slice(1)) {
@@ -7331,6 +7712,35 @@ function deploymentEditor(rootDeploymentInput) {
         };
       },
     },
+    {
+      key: 'devices',
+      limit: 16,
+      title: 'Container devices',
+      addLabel: 'Add device',
+      emptyLabel: 'No host devices are exposed to this app.',
+      create: () => ({ host_path: '/dev/dri/renderD128', read_only: true }),
+      controls: (item) => [
+        deploymentEditorControl('Exact /dev path', item.host_path || '', {
+          field: 'host_path',
+          placeholder: '/dev/dri/renderD128',
+        }),
+        deploymentEditorControl('Read-only (recommended)', item.read_only !== false, {
+          field: 'read_only',
+          type: 'checkbox',
+        }),
+      ],
+      read: (row, original) => {
+        const hostPath = row.querySelector('[data-deployment-field="host_path"]').value.trim();
+        if (!/^\/dev\/[A-Za-z0-9._/-]+$/.test(hostPath) || hostPath.includes('..')) {
+          throw new Error('Use one exact device path under /dev; traversal is not allowed.');
+        }
+        return {
+          ...original,
+          host_path: hostPath,
+          read_only: row.querySelector('[data-deployment-field="read_only"]').checked,
+        };
+      },
+    },
   ];
 
   const listByKey = new Map();
@@ -7371,6 +7781,11 @@ function deploymentEditor(rootDeploymentInput) {
           collection.read(row, JSON.parse(row.dataset.original || '{}')),
         );
       }
+      const devices = Array.isArray(source.devices) ? source.devices : [];
+      const access = Array.isArray(source.privileged_access) ? source.privileged_access : [];
+      source.privileged_access = devices.length
+        ? [...new Set([...access, 'managed_device_access'])]
+        : access.filter((item) => item !== 'managed_device_access');
       rootDeploymentInput.value = JSON.stringify(source, null, 2);
     } catch (error) {
       rootDeploymentInput.setCustomValidity(error.message);
@@ -7584,7 +7999,7 @@ function renderCatalogPackageEditor(root, entry, installed) {
       ) {
         const nextDeployment = nextEntry.package.deployment || {};
         const unsupported = [
-          ...(nextDeployment.privileged_access?.length ? ['privileged host access'] : []),
+          ...unsupportedContainerDeviceRequest(nextDeployment, entry.runtime),
           ...(nextDeployment.requested_capabilities?.length ? ['extra runtime capabilities'] : []),
           ...(nextDeployment.networks || [])
             .filter((network) => network.exposure && network.exposure !== 'internal')
@@ -7635,7 +8050,7 @@ function renderCatalogImageUpdateEditor(root, entry) {
   const runtime = entry.runtime;
   const runtimePlugin = runtimePluginId(runtime);
   const unsupported = [
-    ...(deployment.privileged_access?.length ? ['privileged host access'] : []),
+    ...unsupportedContainerDeviceRequest(deployment, runtime),
     ...(deployment.requested_capabilities?.length ? ['extra runtime capabilities'] : []),
     ...networks
       .filter((network) => network.exposure && network.exposure !== 'internal')
@@ -7838,20 +8253,27 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
       previousRenamed = true;
     }
     for (const copy of volumeCopies) {
+      const copyInput = previousRenamed
+        ? {
+            ...copy,
+            stopped_container: backupContainerId,
+            confirmation: `${copy.confirmation} WITH STOPPED CONTAINER ${backupContainerId}`,
+          }
+        : copy;
       let result;
       // Even an error response can follow a completed copy, so staging recovery must run after
       // the old workload is removed from its public runtime ID.
       volumeCopyAttempted = true;
       try {
-        result = await pluginOperation('storage.core', 'copy_managed_volume', copy);
+        result = await pluginOperation('storage.core', 'copy_managed_volume', copyInput);
       } catch (copyError) {
-        migrationReceiptWarning = `copy result for ${copy.container}/${copy.volume} is ambiguous; any destination without a receipt was retained`;
+        migrationReceiptWarning = `copy result for ${copyInput.container}/${copyInput.volume} is ambiguous; any destination without a receipt was retained`;
         throw copyError;
       }
       try {
-        migrationReceipts.push(managedVolumeCopyRollbackInput(copy, result));
+        migrationReceipts.push(managedVolumeCopyRollbackInput(copyInput, result));
       } catch (receiptError) {
-        migrationReceiptWarning = `copy receipt for ${copy.container}/${copy.volume} was invalid; any destination without a matching receipt was retained`;
+        migrationReceiptWarning = `copy receipt for ${copyInput.container}/${copyInput.volume} was invalid; any destination without a matching receipt was retained`;
         throw receiptError;
       }
     }
@@ -8254,6 +8676,10 @@ function catalogWorkloadCreateInput(entry, image) {
         protocol: port.protocol,
       })),
     volumes: deployment.volumes || [],
+    devices: (deployment.devices || []).map((device) => ({
+      host_path: device.host_path,
+      read_only: device.read_only !== false,
+    })),
   };
   createInput.secret_environment = deployment.secret_environment || [];
   if (entry.runtime === 'apple_container') {
@@ -8526,6 +8952,7 @@ function renderComposeProxyFields(item) {
   fieldset.append(legend, hint, enabledLabel, ...fields);
   return {
     fieldset,
+    enabled,
     read: () => ({
       enabled: enabled.checked,
       providerId: provider.value,
@@ -8779,7 +9206,6 @@ async function preflightComposeReconciliation(
     }
   }
   const newProxyConfigurations = plan.actions
-    .filter((item) => item.action === 'create' && !item.app)
     .map((item) => ({ item, configuration: proxyConfigurations.get(item.id) }))
     .filter(({ configuration }) => configuration?.enabled);
   if (newProxyConfigurations.length) {
@@ -8795,6 +9221,11 @@ async function preflightComposeReconciliation(
       publications.map((publication) => publication?.id).filter(Boolean),
     );
     for (const { item, configuration } of newProxyConfigurations) {
+      if (publications.some((publication) => publication?.app_id === item.id)) {
+        throw new Error(
+          `${item.id} already has reverse-proxy routes. Edit or remove those routes before adding a new Compose publication.`,
+        );
+      }
       item.proxyCreatePlan = composeProxyPublicationInputs(item, configuration);
       for (const publication of item.proxyCreatePlan) {
         if (publicationIds.has(publication.id)) {
@@ -8926,7 +9357,139 @@ async function preflightComposeReconciliation(
   ) {
     await pluginOperation('apps.core', 'preflight_stack', { id: plan.nextStack.id });
   }
+
+  // Preflight operations can take long enough for another administrator or an external runtime
+  // client to change the plan's inputs. Re-read the authoritative inventories after all checks,
+  // immediately before reconcileComposeWorkloads starts mutating anything.
+  const [verifiedCatalog, verifiedApps, verifiedStacks, verifiedInventory, verifiedNetworks] =
+    await Promise.all([
+      pluginOperation('apps.core', 'list_catalog', {}),
+      pluginOperation('apps.core', 'list', {}),
+      pluginOperation('apps.core', 'list_stacks', {}),
+      pluginOperation(runtimePlugin, 'list', {}),
+      pluginOperation(runtimePlugin, 'list_networks', {}),
+    ]);
+  if (
+    JSON.stringify(verifiedCatalog) !== JSON.stringify(plan.catalogSnapshot) ||
+    JSON.stringify(verifiedApps) !== JSON.stringify(plan.appsSnapshot) ||
+    JSON.stringify(verifiedStacks) !== JSON.stringify(plan.stacksSnapshot)
+  ) {
+    throw new Error(
+      'Catalog, launcher, or stack state changed during preflight. Plan it again before applying.',
+    );
+  }
+  const verifiedNames = parseRuntimeContainerNames(verifiedInventory);
+  for (const item of plan.actions) {
+    const present = verifiedNames.includes(item.id);
+    if (present !== item.runtimePresent) {
+      throw new Error(
+        `Runtime state for ${item.id} changed during preflight. Plan again before applying.`,
+      );
+    }
+    if (
+      present &&
+      item.runtimeState &&
+      parseRuntimeContainerState(verifiedInventory, item.id) !== item.runtimeState
+    ) {
+      throw new Error(
+        `Running state for ${item.id} changed during preflight. Plan again before applying.`,
+      );
+    }
+  }
+  for (const candidate of plan.removalCandidates) {
+    const present = verifiedNames.includes(candidate.id);
+    if (present !== candidate.runtimePresent) {
+      throw new Error(
+        `Runtime state for removal candidate ${candidate.id} changed during preflight. Plan again before applying.`,
+      );
+    }
+    if (
+      present &&
+      parseRuntimeContainerState(verifiedInventory, candidate.id) !== candidate.state
+    ) {
+      throw new Error(
+        `Running state for removal candidate ${candidate.id} changed during preflight. Plan again before applying.`,
+      );
+    }
+  }
+  if (
+    JSON.stringify(parseRuntimeNetworkNamesStrict(verifiedNetworks)) !==
+    JSON.stringify(plan.networkSnapshot)
+  ) {
+    throw new Error('Runtime network state changed during preflight. Plan again before applying.');
+  }
   return { existingNetworks, missingNetworks };
+}
+
+async function verifyComposeReconciliationApplied(plan, invoke = pluginOperation) {
+  const runtimePlugin = runtimePluginId(plan.runtime);
+  const [catalog, apps, stacks, inventory, networkInventory] = await Promise.all([
+    invoke('apps.core', 'list_catalog', {}),
+    invoke('apps.core', 'list', {}),
+    invoke('apps.core', 'list_stacks', {}),
+    invoke(runtimePlugin, 'list', {}),
+    invoke(runtimePlugin, 'list_networks', {}),
+  ]);
+  if (!Array.isArray(catalog) || !Array.isArray(apps) || !Array.isArray(stacks)) {
+    throw new Error(
+      'Compose post-check returned an invalid catalog, launcher, or stack inventory.',
+    );
+  }
+  const containerNames = new Set(parseRuntimeContainerNames(inventory));
+  const networkNames = new Set(parseRuntimeNetworkNamesStrict(networkInventory));
+  for (const item of plan.actions) {
+    const currentCatalog = catalog.find((entry) => entry?.id === item.id);
+    if (JSON.stringify(currentCatalog) !== JSON.stringify(item.next)) {
+      throw new Error(`Compose post-check found an unexpected catalog definition for ${item.id}.`);
+    }
+    if (!apps.some((app) => app?.id === item.id)) {
+      throw new Error(`Compose post-check could not find the launcher for ${item.id}.`);
+    }
+    if (!containerNames.has(item.id)) {
+      throw new Error(`Compose post-check could not find runtime workload ${item.id}.`);
+    }
+    const expectedState = item.action === 'create' ? 'running' : item.runtimeState;
+    if (expectedState && parseRuntimeContainerState(inventory, item.id) !== expectedState) {
+      throw new Error(`Compose post-check found ${item.id} in an unexpected lifecycle state.`);
+    }
+    for (const network of item.next.package?.deployment?.networks || []) {
+      if (!networkNames.has(network.name)) {
+        throw new Error(`Compose post-check could not find runtime network ${network.name}.`);
+      }
+    }
+  }
+  if (plan.nextStack && !stacks.some((stack) => stackMatches(stack, plan.nextStack))) {
+    throw new Error(`Compose post-check could not verify stack ${plan.nextStack.id}.`);
+  }
+  const routePlans = plan.actions.flatMap((item) => [
+    ...(item.proxyPlan || []).map((route) => ({
+      id: route.next?.id || route.previous?.id,
+      next: route.next,
+    })),
+    ...(item.proxyCreatePlan || []).map((publication) => ({
+      id: publication.id,
+      next: item.proxyExposurePlan?.some((exposure) => exposure.publication_id === publication.id)
+        ? { ...publication, mode: 'external_tls' }
+        : publication,
+    })),
+  ]);
+  if (routePlans.length) {
+    const routes = await invoke('vpn.reverse-proxy', 'list', {});
+    if (!Array.isArray(routes))
+      throw new Error('Compose post-check found an invalid proxy inventory.');
+    for (const route of routePlans) {
+      const current = routes.find((candidate) => candidate?.id === route.id);
+      if (route.next && JSON.stringify(current) !== JSON.stringify(route.next)) {
+        throw new Error(`Compose post-check found an unexpected proxy route for ${route.id}.`);
+      }
+      if (!route.next && current) {
+        throw new Error(
+          `Compose post-check found removed proxy route ${route.id} still installed.`,
+        );
+      }
+    }
+  }
+  return { catalog, apps, stacks, inventory, networkNames: [...networkNames] };
 }
 
 async function reconcileComposeWorkloads(
@@ -8977,15 +9540,30 @@ async function reconcileComposeWorkloads(
       }
     }
     for (const item of plan.actions) {
-      if (item.action === 'unchanged') continue;
+      if (item.action === 'unchanged') {
+        if (proxyConfigurations.get(item.id)?.enabled) {
+          await applyComposeProxyPlan(item.proxyCreatePlan, item.proxyExposurePlan);
+          item.proxyCreateApplied = true;
+          applied.push(item);
+        }
+        continue;
+      }
       if (item.action === 'update') {
         await updateCatalogWorkloadWithRollback(item.previous, item.next, runtimePlugin);
         applied.push(item);
+        if (proxyConfigurations.get(item.id)?.enabled) {
+          await applyComposeProxyPlan(item.proxyCreatePlan, item.proxyExposurePlan);
+          item.proxyCreateApplied = true;
+        }
         continue;
       }
       if (item.action === 'catalog') {
         await pluginOperation('apps.core', 'upsert_catalog', item.next);
         applied.push(item);
+        if (proxyConfigurations.get(item.id)?.enabled) {
+          await applyComposeProxyPlan(item.proxyCreatePlan, item.proxyExposurePlan);
+          item.proxyCreateApplied = true;
+        }
         continue;
       }
       await createComposeWorkload(
@@ -9035,6 +9613,13 @@ async function reconcileComposeWorkloads(
     const rollbackErrors = [];
     for (const item of [...applied].reverse()) {
       try {
+        if (item.proxyCreateApplied) {
+          await removeComposeProxyPublications(
+            item.proxyCreatePlan || [],
+            item.proxyExposurePlan || [],
+          );
+          item.proxyCreateApplied = false;
+        }
         if (item.action === 'update') {
           await updateCatalogWorkloadWithRollback(item.next, item.previous, runtimePlugin);
         } else if (item.action === 'catalog') {
@@ -9124,6 +9709,44 @@ async function removeComposeProxyPublications(publications, exposures = []) {
   if (errors.length) throw new Error(errors.join('; '));
 }
 
+async function applyComposeProxyPlan(publications = [], exposures = []) {
+  if (!publications.length && !exposures.length) return;
+  const attemptedPublications = [];
+  const attemptedExposures = [];
+  try {
+    for (const publication of publications) {
+      attemptedPublications.push(publication);
+      await pluginOperation('vpn.reverse-proxy', 'upsert', publication);
+    }
+    for (const exposure of exposures) {
+      attemptedExposures.push(exposure);
+      await pluginOperation('network.external-exposure', 'upsert', exposure);
+      await pluginOperation('network.external-exposure', 'apply', { id: exposure.id });
+    }
+    const exposureProviderIds = new Set(
+      exposures
+        .map(
+          (exposure) =>
+            publications.find((publication) => publication.id === exposure.publication_id)
+              ?.provider_id,
+        )
+        .filter(Boolean),
+    );
+    for (const providerId of new Set(publications.map((item) => item.provider_id))) {
+      if (!exposureProviderIds.has(providerId)) await pluginOperation(providerId, 'apply', {});
+    }
+  } catch (error) {
+    try {
+      await removeComposeProxyPublications(attemptedPublications, attemptedExposures);
+    } catch (rollbackError) {
+      throw new Error(
+        `${errorMessage(error, 'Could not apply Compose proxy routes.')} Route rollback was incomplete: ${errorMessage(rollbackError, 'inspect proxy publications before retrying')}.`,
+      );
+    }
+    throw error;
+  }
+}
+
 async function createComposeWorkload(
   item,
   runtimePlugin,
@@ -9146,42 +9769,7 @@ async function createComposeWorkload(
     await pluginOperation('apps.core', 'upsert', appEntry);
     await pluginOperation('apps.core', 'upsert_catalog', item.next);
     await pluginOperation(runtimePlugin, 'start', { id: item.id });
-    const attemptedPublications = [];
-    const attemptedExposures = [];
-    try {
-      for (const publication of proxyPublications) {
-        attemptedPublications.push(publication);
-        await pluginOperation('vpn.reverse-proxy', 'upsert', publication);
-      }
-      for (const exposure of proxyExposureIntents) {
-        attemptedExposures.push(exposure);
-        await pluginOperation('network.external-exposure', 'upsert', exposure);
-        await pluginOperation('network.external-exposure', 'apply', { id: exposure.id });
-      }
-      const exposureProviderIds = new Set(
-        proxyExposureIntents
-          .map(
-            (exposure) =>
-              proxyPublications.find((publication) => publication.id === exposure.publication_id)
-                ?.provider_id,
-          )
-          .filter(Boolean),
-      );
-      for (const providerId of new Set(
-        proxyPublications.map((publication) => publication.provider_id),
-      )) {
-        if (!exposureProviderIds.has(providerId)) await pluginOperation(providerId, 'apply', {});
-      }
-    } catch (error) {
-      try {
-        await removeComposeProxyPublications(attemptedPublications, attemptedExposures);
-      } catch (rollbackError) {
-        throw new Error(
-          `${errorMessage(error, 'Could not apply Compose proxy routes.')} Route rollback was incomplete: ${errorMessage(rollbackError, 'inspect proxy publications before retrying')}.`,
-        );
-      }
-      throw error;
-    }
+    await applyComposeProxyPlan(proxyPublications, proxyExposureIntents);
   } catch (error) {
     const rollbackErrors = [];
     try {
@@ -9420,6 +10008,394 @@ async function removeComposeWorkload(item, runtimePlugin) {
     if (item.previous) await pluginOperation('apps.core', 'upsert_catalog', item.previous);
     else await pluginOperation('apps.core', 'remove_catalog', { id: item.id });
   }
+}
+
+function installedStackComposeChangeSummary(item) {
+  const previous = item.previous?.package?.deployment || {};
+  const next = item.next?.package?.deployment || {};
+  const changes = [];
+  if (item.previous?.package?.image !== item.next?.package?.image) {
+    changes.push(
+      `Image: ${item.previous?.package?.image || 'none'} → ${item.next?.package?.image || 'none'}`,
+    );
+  }
+  const previousNetworks = [
+    ...new Set((previous.networks || []).map((network) => network.name)),
+  ].sort();
+  const nextNetworks = [...new Set((next.networks || []).map((network) => network.name))].sort();
+  if (JSON.stringify(previousNetworks) !== JSON.stringify(nextNetworks)) {
+    changes.push(
+      `Networks: ${previousNetworks.join(', ') || 'none'} → ${nextNetworks.join(', ') || 'none'}`,
+    );
+  }
+  const previousPorts = previous.ports || [];
+  const nextPorts = next.ports || [];
+  if (JSON.stringify(previousPorts) !== JSON.stringify(nextPorts)) {
+    changes.push(`Ports: ${JSON.stringify(previousPorts)} → ${JSON.stringify(nextPorts)}`);
+  }
+  const previousVolumes = previous.volumes || [];
+  const nextVolumes = next.volumes || [];
+  if (JSON.stringify(previousVolumes) !== JSON.stringify(nextVolumes)) {
+    const oldByName = new Map(previousVolumes.map((volume) => [volume.name, volume]));
+    for (const volume of nextVolumes) {
+      const oldVolume = oldByName.get(volume.name);
+      if (!oldVolume) {
+        changes.push(`New managed volume: ${volume.name} at ${volume.mount_path}`);
+        continue;
+      }
+      if ((oldVolume.storage_root || 'default') !== (volume.storage_root || 'default')) {
+        changes.push(
+          `Copy ${volume.name}: ${oldVolume.storage_root || 'default'} → ${volume.storage_root || 'default'}`,
+        );
+      }
+      if (JSON.stringify(oldVolume) !== JSON.stringify(volume)) {
+        changes.push(`Managed volume settings: ${volume.name}`);
+      }
+      oldByName.delete(volume.name);
+    }
+    if (oldByName.size) {
+      changes.push(`Retained omitted volumes: ${[...oldByName.keys()].join(', ')}`);
+    }
+  }
+  if (
+    JSON.stringify(previous.secret_environment || []) !==
+    JSON.stringify(next.secret_environment || [])
+  ) {
+    changes.push('SecretStore environment references changed');
+  }
+  if (item.proxyPlan?.length) {
+    for (const route of item.proxyPlan) {
+      if (JSON.stringify(route.previous) !== JSON.stringify(route.next)) {
+        changes.push(
+          `Proxy route ${route.id}: ${route.previous?.upstream_port ?? 'removed'} → ${route.next?.upstream_port ?? 'removed'}`,
+        );
+      }
+    }
+  }
+  return changes.length ? changes : ['No workload changes.'];
+}
+
+async function renderInstalledStackComposeEditor(root, stack, initialCatalog, runtimeOperations) {
+  root.replaceChildren();
+  let initialDocument;
+  try {
+    initialDocument = buildInstalledStackComposeDocument(stack, initialCatalog);
+  } catch (error) {
+    renderPluginError(root, error);
+    return;
+  }
+  const editor = document.createElement('section');
+  editor.className = 'ui-card ui-animate-in manager-editor';
+  const title = document.createElement('h2');
+  title.textContent = `Edit Compose · ${stack.name}`;
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent =
+    'Edit the installed Docker or Podman service definitions, preview the changes, then confirm them. This editor keeps the current service set; use Import Compose to add or remove services. Omitted managed volumes are retained and are never purged here.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const documentField = managerTextField(
+    'Installed Compose definition',
+    'compose-document',
+    initialDocument,
+    {
+      multiline: true,
+      required: true,
+    },
+  );
+  const composeInput = documentField.querySelector('textarea');
+  composeInput.rows = 22;
+  composeInput.spellcheck = false;
+  const feedback = document.createElement('p');
+  feedback.className = 'ui-alert ui-alert--danger';
+  feedback.hidden = true;
+  const previewButton = document.createElement('button');
+  previewButton.type = 'button';
+  previewButton.className = 'ui-button ui-button--secondary';
+  previewButton.textContent = 'Preview changes';
+  const preview = document.createElement('section');
+  preview.className = 'manager-form';
+  preview.hidden = true;
+  let reconciliationPlan = null;
+  let pendingProxyConfigurations = new Map();
+  let pendingDefinitionChanges = 0;
+  let requiresNetworkConfirmation = false;
+  let requiresVolumeConfirmation = false;
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'ui-button ui-button--ghost';
+  cancel.textContent = 'Cancel';
+  cancel.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+  const apply = document.createElement('button');
+  apply.type = 'button';
+  apply.className = 'ui-button ui-button--primary';
+  apply.textContent = 'Apply stack changes';
+  apply.disabled = true;
+
+  previewButton.onclick = async () => {
+    if (!form.reportValidity()) return;
+    previewButton.disabled = true;
+    feedback.hidden = true;
+    apply.disabled = true;
+    try {
+      const source = composeInput.value;
+      if (new TextEncoder().encode(source).byteLength > 256 * 1024) {
+        throw new Error('Compose files are limited to 256 KiB.');
+      }
+      const entries = await pluginOperation('apps.core', 'plan_compose', {
+        runtime: stack.runtime,
+        prefix: stack.id,
+        document: source,
+      });
+      const desiredIds = entries.map((entry) => entry.id).sort();
+      if (JSON.stringify(desiredIds) !== JSON.stringify([...stack.app_ids].sort())) {
+        throw new Error(
+          'This editor only updates the installed service set. Use Import Compose to add or remove a service.',
+        );
+      }
+      const runtimePlugin = runtimePluginId(stack.runtime);
+      const [catalog, apps, stacks, inventory, networks, proxyRoutes] = await Promise.all([
+        pluginOperation('apps.core', 'list_catalog', {}),
+        pluginOperation('apps.core', 'list', {}),
+        pluginOperation('apps.core', 'list_stacks', {}),
+        pluginOperation(runtimePlugin, 'list', {}),
+        pluginOperation(runtimePlugin, 'list_networks', {}),
+        visiblePluginIds?.has('vpn.reverse-proxy')
+          ? pluginOperation('vpn.reverse-proxy', 'list', {})
+          : Promise.resolve([]),
+      ]);
+      if (visiblePluginIds?.has('vpn.reverse-proxy') && !Array.isArray(proxyRoutes)) {
+        throw new Error('Reverse proxy returned an invalid publication list.');
+      }
+      const currentStack = Array.isArray(stacks)
+        ? stacks.find((candidate) => candidate?.id === stack.id)
+        : null;
+      if (!currentStack || !stackMatches(currentStack, stack)) {
+        throw new Error('The stack changed while this editor was open. Reload it before editing.');
+      }
+      const catalogById = new Map(catalog.map((entry) => [entry.id, entry]));
+      const missingApp = stack.app_ids.find(
+        (id) => !catalogById.has(id) || !apps.some((app) => app?.id === id),
+      );
+      if (missingApp) {
+        throw new Error(
+          `The installed member ${missingApp} is not fully visible in the catalog and launcher inventory.`,
+        );
+      }
+      for (const entry of entries) {
+        const previous = catalogById.get(entry.id);
+        // Friendly launcher labels are not a Compose service property. Preserve the installed
+        // label while the editor changes only runtime definition fields.
+        if (previous) entry.name = previous.name;
+      }
+      reconciliationPlan = planComposeWorkloadChanges(
+        entries,
+        stack.runtime,
+        catalog,
+        apps,
+        inventory,
+        stacks,
+        stack.id,
+        networks,
+      );
+      if (!reconciliationPlan.nextStack || !stackMatches(reconciliationPlan.nextStack, stack)) {
+        throw new Error('The Compose definition no longer matches the installed stack membership.');
+      }
+      // Provider, ACL, image, network, managed-volume, and proxy checks are read-only here.
+      // Reconciliation repeats them immediately before the actual mutation after confirmation.
+      await preflightComposeReconciliation(reconciliationPlan, new Set());
+      const changed = reconciliationPlan.actions.filter((item) => item.action !== 'unchanged');
+      pendingDefinitionChanges = changed.length;
+      preview.replaceChildren();
+      const summary = document.createElement('p');
+      summary.className = 'workspace-intro';
+      summary.textContent = changed.length
+        ? `${changed.length} workload definition(s) will change. Review networks, volume copies, and proxy routes below.`
+        : 'No workload changes were found. Nothing will be applied.';
+      preview.append(summary);
+      requiresNetworkConfirmation = false;
+      requiresVolumeConfirmation = false;
+      pendingProxyConfigurations = new Map();
+      const proxyEditors = new Map();
+      for (const item of reconciliationPlan.actions) {
+        const row = document.createElement('article');
+        row.className = 'ui-card';
+        const heading = document.createElement('strong');
+        heading.textContent = `${item.id} · ${item.action}`;
+        const detail = document.createElement('ul');
+        for (const change of installedStackComposeChangeSummary(item)) {
+          const line = document.createElement('li');
+          line.textContent = change;
+          detail.append(line);
+        }
+        const beforeNetworks = (item.previous?.package?.deployment?.networks || [])
+          .map((network) => network.name)
+          .sort();
+        const afterNetworks = (item.next?.package?.deployment?.networks || [])
+          .map((network) => network.name)
+          .sort();
+        if (JSON.stringify(beforeNetworks) !== JSON.stringify(afterNetworks)) {
+          requiresNetworkConfirmation = true;
+        }
+        const beforeVolumes = item.previous?.package?.deployment?.volumes || [];
+        const afterVolumes = item.next?.package?.deployment?.volumes || [];
+        if (JSON.stringify(beforeVolumes) !== JSON.stringify(afterVolumes)) {
+          requiresVolumeConfirmation = true;
+        }
+        row.append(heading, detail);
+        const currentRoutes = (proxyRoutes || []).filter((route) => route?.app_id === item.id);
+        if (currentRoutes.length) {
+          const routeNote = document.createElement('p');
+          routeNote.className = 'hint';
+          routeNote.textContent =
+            'This service already has reverse-proxy routes. Compose updates keep those routes in sync with published ports; edit their hostname or exposure in the reverse-proxy manager.';
+          row.append(routeNote);
+        } else {
+          const proxyEditor = renderComposeProxyFields(item);
+          if (proxyEditor) {
+            row.append(proxyEditor.fieldset);
+            proxyEditors.set(item.id, proxyEditor);
+            proxyEditor.enabled.addEventListener('change', () => {
+              apply.disabled =
+                pendingDefinitionChanges === 0 &&
+                ![...proxyEditors.values()].some((candidate) => candidate.enabled.checked);
+            });
+          }
+        }
+        preview.append(row);
+      }
+      summary.textContent = changed.length
+        ? `${changed.length} workload definition(s) will change. Review networks, volume copies, and proxy routes below.`
+        : proxyEditors.size
+          ? 'No workload definitions changed. Select a reverse-proxy publication below to add one.'
+          : 'No workload changes were found. Nothing will be applied.';
+      const migrations = reconciliationPlan.actions.flatMap((item) => {
+        const nextVolumes = new Map(
+          (item.next?.package?.deployment?.volumes || []).map((volume) => [volume.name, volume]),
+        );
+        return (item.previous?.package?.deployment?.volumes || [])
+          .filter((volume) => {
+            const next = nextVolumes.get(volume.name);
+            return next && (volume.storage_root || 'default') !== (next.storage_root || 'default');
+          })
+          .map((volume) => `${item.id}/${volume.name}`);
+      });
+      if (migrations.length) {
+        const migration = document.createElement('p');
+        migration.className = 'ui-alert ui-alert--warning';
+        migration.textContent = `Managed data will be copied for ${migrations.join(', ')}. The source data is retained; no volume is purged.`;
+        preview.append(migration);
+      }
+      const confirmLabel = document.createElement('label');
+      confirmLabel.className = 'field-label checkbox-field';
+      const confirmed = document.createElement('input');
+      confirmed.type = 'checkbox';
+      confirmed.name = 'confirm-compose-update';
+      confirmLabel.append(
+        confirmed,
+        document.createTextNode(` I reviewed the definition changes for stack ${stack.id}.`),
+      );
+      preview.append(confirmLabel);
+      const confirmation = managerTextField('Confirmation', 'apply-confirmation', '', {
+        required: true,
+        placeholder: `APPLY COMPOSE STACK ${stack.id}`,
+        autocomplete: 'off',
+      });
+      preview.append(confirmation);
+      if (requiresNetworkConfirmation) {
+        preview.append(
+          managerTextField('Network change confirmation', 'network-confirmation', '', {
+            required: true,
+            placeholder: `CHANGE STACK NETWORKS ${stack.id}`,
+            autocomplete: 'off',
+          }),
+        );
+      }
+      if (requiresVolumeConfirmation) {
+        preview.append(
+          managerTextField('Volume change confirmation', 'volume-confirmation', '', {
+            required: true,
+            placeholder: `APPLY STACK VOLUMES ${stack.id}`,
+            autocomplete: 'off',
+          }),
+        );
+      }
+      const retention = document.createElement('p');
+      retention.className = 'hint';
+      retention.textContent =
+        'This editor never purges volume data. Omitted managed volumes are retained; moving a volume copies it and keeps the previous source until the workload update succeeds.';
+      preview.append(retention);
+      apply.disabled =
+        changed.length === 0 &&
+        ![...proxyEditors.values()].some((candidate) => candidate.enabled.checked);
+      pendingProxyConfigurations = proxyEditors;
+      preview.hidden = false;
+    } catch (error) {
+      reconciliationPlan = null;
+      preview.replaceChildren();
+      preview.hidden = true;
+      feedback.textContent = errorMessage(error, 'Could not preview this Compose stack.');
+      feedback.hidden = false;
+    } finally {
+      previewButton.disabled = false;
+    }
+  };
+
+  apply.onclick = async () => {
+    if (!reconciliationPlan) return;
+    const confirmed = preview.querySelector('[name="confirm-compose-update"]');
+    const confirmation = preview.querySelector('[name="apply-confirmation"]');
+    const networkConfirmation = preview.querySelector('[name="network-confirmation"]');
+    const volumeConfirmation = preview.querySelector('[name="volume-confirmation"]');
+    if (
+      !confirmed?.checked ||
+      confirmation?.value.trim() !== `APPLY COMPOSE STACK ${stack.id}` ||
+      (requiresNetworkConfirmation &&
+        networkConfirmation?.value.trim() !== `CHANGE STACK NETWORKS ${stack.id}`) ||
+      (requiresVolumeConfirmation &&
+        volumeConfirmation?.value.trim() !== `APPLY STACK VOLUMES ${stack.id}`)
+    ) {
+      feedback.textContent =
+        'Review the changes and enter every required stack confirmation before applying.';
+      feedback.hidden = false;
+      return;
+    }
+    apply.disabled = true;
+    previewButton.disabled = true;
+    feedback.hidden = true;
+    try {
+      const proxyConfigurations = new Map(
+        [...pendingProxyConfigurations].map(([id, proxyEditor]) => [id, proxyEditor.read()]),
+      );
+      await reconcileComposeWorkloads(
+        reconciliationPlan,
+        new Map(),
+        new Set(),
+        '',
+        proxyConfigurations,
+      );
+      await verifyComposeReconciliationApplied(reconciliationPlan);
+      toast(`Compose stack ${stack.name} updated and verified.`);
+      await renderAppsManager(root);
+      await refresh();
+    } catch (error) {
+      feedback.textContent = errorMessage(
+        error,
+        'Compose update failed or its final state could not be verified. Inspect the stack before retrying.',
+      );
+      feedback.hidden = false;
+      apply.disabled = false;
+      previewButton.disabled = false;
+    }
+  };
+
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  actions.append(cancel, previewButton, apply);
+  form.append(documentField, feedback, actions, preview);
+  applyAppsFormPrimitives(form);
+  editor.append(title, help, form);
+  root.append(editor);
 }
 
 function renderComposeImportEditor(root) {
@@ -9746,8 +10722,13 @@ function renderCatalogImportEditor(root) {
   root.append(editor);
 }
 
-async function pluginOperation(pluginId, operation, input) {
+async function pluginOperation(pluginId, operation, input, options = {}) {
   const headers = { 'content-type': 'application/json' };
+  const requiresDeviceGrant =
+    ['containers.docker', 'containers.podman'].includes(pluginId) &&
+    operation === 'create' &&
+    Array.isArray(input?.devices) &&
+    input.devices.length > 0;
   const requiresElevation =
     ['files.host', 'storage.format'].includes(pluginId) ||
     (pluginId === 'storage.luks' && operation !== 'status') ||
@@ -9755,9 +10736,6 @@ async function pluginOperation(pluginId, operation, input) {
     (pluginId === 'containers.apple' &&
       Array.isArray(input?.volumes) &&
       input.volumes.some((volume) => volume.apfs != null)) ||
-    (['containers.docker', 'containers.podman'].includes(pluginId) &&
-      Array.isArray(input?.devices) &&
-      input.devices.length > 0) ||
     (pluginId === 'network.external-exposure' &&
       [
         'apply_nat',
@@ -9770,6 +10748,10 @@ async function pluginOperation(pluginId, operation, input) {
   if (requiresElevation) {
     await confirmAdministratorElevation();
     headers['x-homekhelper-host-access-token'] = sessionStorage.getItem(hostAccessTokenKey);
+  }
+  if (requiresDeviceGrant) {
+    headers['x-homekhelper-container-device-grant'] =
+      options.deviceGrant || (await requestContainerDeviceGrant(input.id, input.devices));
   }
   return json(
     `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(operation)}`,
@@ -9806,6 +10788,20 @@ async function confirmAdministratorElevation() {
 
 function runtimePluginId(runtime) {
   return runtime === 'apple_container' ? 'containers.apple' : `containers.${runtime}`;
+}
+
+function unsupportedContainerDeviceRequest(deployment, runtime) {
+  const devices = deployment?.devices || [];
+  const access = deployment?.privileged_access || [];
+  if (!devices.length && !access.includes('managed_device_access')) return [];
+  if (
+    !['docker', 'podman'].includes(runtime) ||
+    !devices.length ||
+    access.some((item) => item !== 'managed_device_access')
+  ) {
+    return ['container device access is not representable by this runtime definition'];
+  }
+  return [];
 }
 
 // Docker and Podman emit one JSON object per line with Go-template JSON formatting, while Apple
@@ -9989,6 +10985,39 @@ function planStackDecommission(appIds, network, containerInventory, networkInven
     containersAlreadyAbsent: appIds.filter((id) => !containerInventory.has(id)),
     removeNetwork: networkInventory.has(network),
   };
+}
+
+async function preflightStackDecommission(
+  stack,
+  catalog,
+  plan,
+  purgePlan,
+  invoke = pluginOperation,
+) {
+  const runtimePlugin = runtimePluginId(stack.runtime);
+  const workloadIds = new Set([
+    ...plan.containersToRemove,
+    ...purgePlan.map((workload) => workload.id),
+  ]);
+
+  // These are read-only authorization and schema checks. Complete every one before the caller
+  // stops a container, removes a network, purges data, or edits persistent metadata.
+  await invoke(runtimePlugin, 'preflight_network', { id: stack.network });
+  for (const id of workloadIds) {
+    const entry = catalog.find((candidate) => candidate?.id === id);
+    const image = entry?.package?.image;
+    if (typeof image !== 'string' || !image) {
+      throw new Error(`Cannot safely preflight ${id}: its immutable catalog image is unavailable.`);
+    }
+    // preflight_create uses the same containers.manage capability and container resource as
+    // stop/remove/purge, without contacting the container runtime or changing the workload.
+    await invoke(runtimePlugin, 'preflight_create', { id, image });
+  }
+  for (const id of stack.app_ids) {
+    await invoke('apps.core', 'preflight_workload', { id });
+    await invoke('apps.core', 'preflight_catalog', { id });
+  }
+  await invoke('apps.core', 'preflight_stack', { id: stack.id });
 }
 
 function planStackManagedVolumePurge(appIds, runtime, catalog) {
@@ -12393,10 +13422,27 @@ function pluginOperationSchemaFields(schema) {
     }
     let type = property.type;
     let itemType = null;
+    let options = null;
     if (type === 'array') {
       itemType = property.items?.type;
       if (!['string', 'boolean', 'integer', 'number'].includes(itemType)) {
         throw new Error('This plugin declares an unsupported array field.');
+      }
+      if (Object.hasOwn(property, 'enum')) {
+        throw new Error('This plugin declares unsupported array enum values.');
+      }
+    } else if (type === 'string' && Object.hasOwn(property, 'enum')) {
+      options = property.enum;
+      if (
+        !Array.isArray(options) ||
+        options.length < 1 ||
+        options.length > 32 ||
+        options.some(
+          (value) => typeof value !== 'string' || value.length < 1 || value.length > 128,
+        ) ||
+        new Set(options).size !== options.length
+      ) {
+        throw new Error('This plugin declares invalid string enum options.');
       }
     } else if (!['string', 'boolean', 'integer', 'number'].includes(type)) {
       throw new Error('This plugin declares an unsupported input field type.');
@@ -12405,6 +13451,7 @@ function pluginOperationSchemaFields(schema) {
       name,
       type,
       itemType,
+      options,
       required: required.has(name),
       description: typeof property.description === 'string' ? property.description : '',
     };
@@ -12428,8 +13475,9 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
   const fields = [];
   for (const field of schemaFields) {
     const example = examples[field.name];
-    const validExample =
-      field.type === 'string'
+    const validExample = field.options
+      ? typeof example === 'string' && field.options.includes(example)
+      : field.type === 'string'
         ? typeof example === 'string'
         : field.type === 'boolean'
           ? typeof example === 'boolean'
@@ -12449,7 +13497,22 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
                 );
     const initial = Object.hasOwn(examples, field.name) && validExample ? example : undefined;
     let input;
-    if (field.type === 'boolean' && field.required) {
+    if (field.options) {
+      input = document.createElement('select');
+      if (!field.required) {
+        const option = document.createElement('option');
+        option.value = '';
+        option.textContent = 'Not set';
+        input.append(option);
+      }
+      for (const value of field.options) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = value;
+        input.append(option);
+      }
+      input.value = typeof initial === 'string' ? initial : '';
+    } else if (field.type === 'boolean' && field.required) {
       input = document.createElement('input');
       input.type = 'checkbox';
       input.checked = typeof initial === 'boolean' ? initial : false;
@@ -12505,6 +13568,14 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
     try {
       for (const field of fields) {
         const raw = field.input.value;
+        if (field.options) {
+          if (raw === '' && !field.required) continue;
+          if (!field.options.includes(raw)) {
+            throw new Error(`${humanizeField(field.name)} must use one of its listed options.`);
+          }
+          input[field.name] = raw;
+          continue;
+        }
         if (field.type === 'boolean') {
           if (field.required) input[field.name] = field.input.checked;
           else if (raw !== '') input[field.name] = raw === 'true';

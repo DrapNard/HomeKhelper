@@ -168,6 +168,11 @@ mod generated_optional_input {
 }
 
 #[cfg(test)]
+mod generated_enum_input {
+    include!("generated_enum_input.rs");
+}
+
+#[cfg(test)]
 mod tests {
     extern crate alloc;
 
@@ -232,6 +237,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn generated_wit_enum_input_compiles_and_round_trips_json() {
+        let input = super::generated_enum_input::AccessRequest {
+            fallback: Some(super::generated_enum_input::Fallback::ReadOnly),
+            mode: super::generated_enum_input::Mode::ReadWrite,
+        };
+        let json = serde_json::to_string(&input).unwrap();
+        assert_eq!(json, r#"{"fallback":"read-only","mode":"read-write"}"#);
+        let decoded: super::generated_enum_input::AccessRequest =
+            serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, input);
+        assert!(serde_json::from_str::<super::generated_enum_input::AccessRequest>(
+            r#"{"fallback":"admin","mode":"read-write"}"#
+        )
+        .is_err());
     }
 
     #[test]

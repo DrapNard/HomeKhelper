@@ -5,10 +5,10 @@ WASM plugin unless the feature requires native operating-system access.
 
 The public C header is
 [`homekhelper_plugin_v1.h`](../../crates/homekhelper-plugin-api/include/homekhelper_plugin_v1.h).
-It declares the versioned descriptor, lifecycle callbacks, and optional operation table. C and C++
-plugins can include it directly; Rust plugins should keep the `repr(C)` types in
-`homekhelper-plugin-api` at the dynamic-library boundary. Rust plugins can implement
-`RustNativePluginV1` and invoke `export_native_plugin_v1!(PluginType)` once at the library root;
+It declares the versioned descriptor, lifecycle callbacks, V1 operation table, and the V2
+operation/host-function tables. C and C++ plugins can include it directly; Rust plugins should
+keep the `repr(C)` types in `homekhelper-plugin-api` at the dynamic-library boundary. Rust plugins
+can implement `RustNativePluginV1` and invoke `export_native_plugin_v1!(PluginType)` once at the library root;
 the macro exports both v1 symbols and adapts borrowed C buffers to `&str`, `&[u8]`, and `&mut [u8]`.
 The wrapper rejects malformed size/pointer pairs, enforces the ABI's 1 MiB bounds, and converts
 unwinding panics to callback errors. It cannot validate whether arbitrary pointers actually refer
@@ -81,7 +81,7 @@ responses, descriptors, and operation tables. These helpers add no exported symb
 change the frozen v1 layouts. `HOMEKHELPER_ABI_STRING_LITERAL_V1("...")` is for a literal or a
 library-lifetime character array. C code can use the constructors for transient request data, but
 must keep each referenced buffer alive through the callback. The corresponding Rust SDK constructors
-`NativeAbiString::from_str`, `NativeAbiBytes::from_slice`, `NativePluginRequestV1::new`, and
+`NativeAbiString::borrowed_utf8`, `NativeAbiBytes::from_slice`, `NativePluginRequestV1::new`, and
 `NativePluginResponseV1::new` have the same borrowed-pointer rule.
 
 The callback's return value reports whether the ABI call itself succeeded. A zero return means the
@@ -93,3 +93,61 @@ the helper constructors and echo example:
 ```sh
 python3 crates/homekhelper-plugin-api/tests/native_abi_header_smoke.py
 ```
+
+## V2 host function table
+
+V1 descriptor and operation layouts are frozen. A plugin that needs host services exports
+`homekhelper_plugin_operations_v2`; HomeKhelper prefers that table and falls back to the V1
+operation table only when the V2 symbol is absent. A present but invalid V2 table is rejected; the
+loader never silently falls back after a version or size mismatch. The V2 operation callback gets
+a pointer to `homekhelper_plugin_host_functions_v1_t`, whose current `log` capability writes a
+bounded UTF-8 message to HomeKhelper tracing. Log levels are the `HOMEKHELPER_PLUGIN_LOG_*_V1`
+constants. Invalid levels, malformed UTF-8, null non-empty buffers, or messages over 4096 bytes
+are rejected.
+
+Both tables have independent ABI versions and exact `struct_size` checks. The host-function table
+is valid only for the duration of the callback; plugins must not retain the pointer or function
+pointers. A plugin must check the table's version and size before calling its functions. A future
+host API with incompatible layout or semantics must use a new versioned table and callback ABI; do
+not append fields to the V1 table. All cross-boundary fields remain fixed-width integers, `size_t`,
+pointers, and C function pointers. No Rust strings, vectors, trait objects, enums, `Result`, or
+allocator-owned values cross this boundary. Host logging does not grant filesystem, network,
+process, authorization, or secret access; those require separate capability APIs and policy checks.
+
+Rust plugin authors can use the ergonomic adapter re-exported by `homekhelper-sdk`; only the
+generated callback uses the raw C table. The callback-scoped host wrapper provides typed log levels
+and does not expose a retainable raw pointer:
+
+```rust
+use homekhelper_sdk::{
+    NativePluginHostApi, NativePluginLogLevel, NativePluginOutputV1, RustNativePluginV2,
+};
+
+struct Example;
+
+impl RustNativePluginV2 for Example {
+    const ID: &'static str = "example.native-v2";
+    const NAME: &'static str = "Native V2 example";
+    const VERSION: &'static str = "1.0.0";
+
+    fn invoke(
+        host: &NativePluginHostApi<'_>,
+        operation: &str,
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> NativePluginOutputV1 {
+        if operation != "echo" || payload.len() > output.len() {
+            return NativePluginOutputV1 { status: 1, payload_len: 0 };
+        }
+        let _ = host.log(NativePluginLogLevel::Info, "echo called");
+        output[..payload.len()].copy_from_slice(payload);
+        NativePluginOutputV1 { status: 0, payload_len: payload.len() }
+    }
+}
+
+homekhelper_sdk::export_native_plugin_v2!(Example);
+```
+
+`homekhelper-sdk`'s native V2 adapter test compiles and exercises this path, including the host log
+callback. The trait, slices, and log-level enum are Rust-side conveniences only: the macro exports
+the fixed C descriptor/table and converts borrowed C buffers for the duration of each callback.

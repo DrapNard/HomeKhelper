@@ -16,6 +16,7 @@ use homekhelper_api::{
     OpenVsCodeCommitOutcome as ApiOpenVsCodeCommitOutcome, PasskeyApiConfiguration,
     PluginBuilderTrustKeyStatus, router,
 };
+use homekhelper_auth::HostAccessPolicy;
 use homekhelper_backup_source::AppVolumeSnapshotManager;
 #[cfg(target_os = "linux")]
 use homekhelper_backup_source::unix_helper::UnixSocketAppVolumeSnapshotManager;
@@ -1860,6 +1861,7 @@ async fn main() -> Result<()> {
         .with_max_level(tracing::Level::INFO)
         .init();
     let config = Config::from_environment()?;
+    let host_access_policy = HostAccessPolicy::from_environment()?;
     let managed_files_root = managed_files_root(&config.state_path);
     let generation = verified_current_generation(
         &std::env::var_os("HOMEKHELPER_GENERATION_ROOT")
@@ -2476,7 +2478,9 @@ async fn main() -> Result<()> {
         config.dev_bootstrap_auth,
         config.external_tls,
     )
-    .with_trusted_proxy_ips(config.trusted_proxy_ips.clone());
+    .with_trusted_proxy_ips(config.trusted_proxy_ips.clone())
+    .with_host_access_policy(host_access_policy)
+    .with_persisted_host_access_policy()?;
     if let Some(sessions) = openvscode_sessions.as_ref() {
         api_state = api_state.with_openvscode(Arc::new(OpenVsCodeApiAdapter {
             sessions: Arc::clone(sessions),

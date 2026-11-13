@@ -9,6 +9,10 @@ use std::sync::Arc;
 
 /// The version of the stable C ABI used by trusted native plugins.
 pub const NATIVE_PLUGIN_ABI_V1: u32 = 1;
+/// Version of the optional C host-function table passed to V2 operation callbacks.
+pub const NATIVE_PLUGIN_HOST_ABI_V1: u32 = 1;
+/// Version of the operation callback contract that receives a host-function table.
+pub const NATIVE_PLUGIN_OPERATIONS_ABI_V2: u32 = 2;
 /// Callback success. `response.status` is separate and carries the operation's plugin-defined
 /// result code when this callback status is zero.
 pub const NATIVE_PLUGIN_CALLBACK_OK_V1: i32 = 0;
@@ -26,6 +30,8 @@ pub const NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL: &str = "homekhelper_plugin_descrip
 /// It is separate from the descriptor symbol so existing lifecycle-only V1 plugins remain
 /// compatible. A host must validate this table before calling it.
 pub const NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL: &str = "homekhelper_plugin_operations_v1";
+/// Optional V2 request/response table. It is preferred over the legacy V1 table when present.
+pub const NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL: &str = "homekhelper_plugin_operations_v2";
 const MAX_NATIVE_ABI_STRING_BYTES: usize = 1024;
 /// Input and output buffers are deliberately bounded by the host. A native plugin is trusted,
 /// but this still prevents a malformed ABI table from asking the daemon to handle unbounded data.
@@ -53,7 +59,7 @@ impl NativeAbiString {
     ///
     /// Keep `value` alive and unchanged until the native callback returns. The ABI struct stores
     /// only a pointer and length; it does not extend the borrow or transfer ownership.
-    pub fn from_str(value: &str) -> Self {
+    pub fn borrowed_utf8(value: &str) -> Self {
         Self {
             ptr: value.as_ptr(),
             len: value.len(),
@@ -137,7 +143,7 @@ impl NativePluginRequestV1 {
     pub fn new(operation: &str, payload: &[u8]) -> Self {
         Self {
             struct_size: std::mem::size_of::<Self>() as u32,
-            operation: NativeAbiString::from_str(operation),
+            operation: NativeAbiString::borrowed_utf8(operation),
             payload: NativeAbiBytes::from_slice(payload),
         }
     }
@@ -191,6 +197,279 @@ pub struct NativePluginOperationsV1 {
 }
 
 pub type NativePluginOperationsV1Fn = unsafe extern "C" fn() -> *const NativePluginOperationsV1;
+
+/// Host logging callback. `message` is borrowed for this call only, must be UTF-8, and is limited
+/// by the host. The callback returns zero on acceptance and nonzero on invalid input.
+pub type NativePluginHostLogV1Fn =
+    unsafe extern "C" fn(level: u32, message: *const u8, message_len: usize) -> i32;
+
+/// Versioned C function table supplied by HomeKhelper to V2 native operation callbacks.
+///
+/// This table intentionally contains only a narrow logging capability. New host capabilities
+/// require a new table version or a separately versioned extension table; fields must not be
+/// appended to this frozen layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginHostFunctionsV1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub log: Option<NativePluginHostLogV1Fn>,
+}
+
+/// Invoke one V2 operation. `host` points to a host-owned function table and all other pointer
+/// lifetimes follow the V1 request/response contract.
+pub type NativePluginOperationV2Fn = unsafe extern "C" fn(
+    host: *const NativePluginHostFunctionsV1,
+    request: *const NativePluginRequestV1,
+    response: *mut NativePluginResponseV1,
+    output: *mut u8,
+    output_capacity: usize,
+) -> i32;
+
+/// Optional V2 operation table for plugins that consume the versioned host-function table.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginOperationsV2 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub invoke: Option<NativePluginOperationV2Fn>,
+}
+
+pub type NativePluginOperationsV2Fn = unsafe extern "C" fn() -> *const NativePluginOperationsV2;
+
+/// Host log levels available to Rust V2 native plugins. This Rust enum is never part of the C ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativePluginLogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl NativePluginLogLevel {
+    const fn abi_value(self) -> u32 {
+        match self {
+            Self::Error => 1,
+            Self::Warn => 2,
+            Self::Info => 3,
+            Self::Debug => 4,
+        }
+    }
+}
+
+/// Ergonomic, callback-scoped view of the C host-function table.
+///
+/// The lifetime is tied to the operation callback. Keep this value inside the callback and never
+/// use unsafe code to extend that lifetime; retaining the raw function pointer after the callback
+/// returns is outside the ABI contract.
+#[derive(Clone, Copy)]
+pub struct NativePluginHostApi<'a> {
+    log: NativePluginHostLogV1Fn,
+    _callback: std::marker::PhantomData<&'a NativePluginHostFunctionsV1>,
+}
+
+impl<'a> NativePluginHostApi<'a> {
+    /// Validate and wrap the host table for one callback.
+    ///
+    /// # Safety
+    ///
+    /// `host` must point to a readable table that remains valid until this callback returns. Its
+    /// `log` callback must obey the C contract and must not unwind across the ABI boundary.
+    pub unsafe fn from_abi(host: &'a NativePluginHostFunctionsV1) -> Result<Self> {
+        // SAFETY: the caller guarantees that `host` is readable and callback-scoped.
+        let validated = unsafe { validate_native_plugin_host_functions_v1(host) }?;
+        let log = validated
+            .log
+            .ok_or_else(|| anyhow!("HomeKhelper host function table has no log callback"))?;
+        Ok(Self {
+            log,
+            _callback: std::marker::PhantomData,
+        })
+    }
+
+    /// Write a bounded UTF-8 message through HomeKhelper's host logging callback.
+    pub fn log(&self, level: NativePluginLogLevel, message: &str) -> Result<()> {
+        if message.len() > 4096 {
+            return Err(anyhow!("native plugin log message exceeds 4096 bytes"));
+        }
+        // SAFETY: `message` remains borrowed until the synchronous callback returns. The host
+        // table was validated when this wrapper was constructed.
+        let status = unsafe { (self.log)(level.abi_value(), message.as_ptr(), message.len()) };
+        if status != 0 {
+            return Err(anyhow!(
+                "HomeKhelper rejected the native plugin log message"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Safe Rust implementation surface for a native plugin using the V2 host-function table.
+pub trait RustNativePluginV2: 'static {
+    const ID: &'static str;
+    const NAME: &'static str;
+    const VERSION: &'static str;
+
+    fn init() -> i32 {
+        0
+    }
+
+    fn start() -> i32 {
+        0
+    }
+
+    fn stop() -> i32 {
+        0
+    }
+
+    fn invoke(
+        host: &NativePluginHostApi<'_>,
+        operation: &str,
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> NativePluginOutputV1;
+}
+
+/// Export a native V2 plugin with a safe Rust implementation and C-compatible tables.
+///
+/// Invoke this macro once at the library root. The type must implement [`RustNativePluginV2`].
+/// The generated adapter validates sizes, pointers, host-table version, and buffer limits before
+/// entering the implementation. It also catches unwinding panics. As with every native plugin,
+/// pointer readability and plugin trust remain the host's responsibility; this is not a sandbox.
+#[macro_export]
+macro_rules! export_native_plugin_v2 {
+    ($plugin:ty) => {
+        struct __HomekhelperNativeDescriptorV2Sync($crate::NativePluginDescriptorV1);
+
+        // SAFETY: the descriptor is immutable and points only to static plugin metadata and
+        // function pointers; the export does not expose mutable access.
+        unsafe impl ::std::marker::Sync for __HomekhelperNativeDescriptorV2Sync {}
+
+        static HOMEKHELPER_NATIVE_DESCRIPTOR_V2: __HomekhelperNativeDescriptorV2Sync =
+            __HomekhelperNativeDescriptorV2Sync($crate::NativePluginDescriptorV1 {
+                abi_version: $crate::NATIVE_PLUGIN_ABI_V1,
+                struct_size: ::std::mem::size_of::<$crate::NativePluginDescriptorV1>() as u32,
+                id: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV2>::ID,
+                ),
+                name: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV2>::NAME,
+                ),
+                version: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV2>::VERSION,
+                ),
+                lifecycle: $crate::NativePluginLifecycleV1 {
+                    init: Some(__homekhelper_native_init_v2),
+                    start: Some(__homekhelper_native_start_v2),
+                    stop: Some(__homekhelper_native_stop_v2),
+                },
+            });
+
+        static HOMEKHELPER_NATIVE_OPERATIONS_V2: $crate::NativePluginOperationsV2 =
+            $crate::NativePluginOperationsV2 {
+                abi_version: $crate::NATIVE_PLUGIN_OPERATIONS_ABI_V2,
+                struct_size: ::std::mem::size_of::<$crate::NativePluginOperationsV2>() as u32,
+                invoke: Some(__homekhelper_native_invoke_v2),
+            };
+
+        unsafe extern "C" fn __homekhelper_native_init_v2() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV2>::init())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+
+        unsafe extern "C" fn __homekhelper_native_start_v2() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV2>::start())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+
+        unsafe extern "C" fn __homekhelper_native_stop_v2() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV2>::stop())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+
+        unsafe extern "C" fn __homekhelper_native_invoke_v2(
+            host: *const $crate::NativePluginHostFunctionsV1,
+            request: *const $crate::NativePluginRequestV1,
+            response: *mut $crate::NativePluginResponseV1,
+            output: *mut u8,
+            output_capacity: usize,
+        ) -> i32 {
+            if host.is_null()
+                || request.is_null()
+                || response.is_null()
+                || output_capacity > $crate::MAX_NATIVE_PLUGIN_OPERATION_BYTES
+            {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            // SAFETY: the V2 host contract guarantees that all non-null tables and buffers remain
+            // valid during this callback. Each structure size and pointer/length pair is checked
+            // before dereferencing payloads or entering user code.
+            let host_table = unsafe { &*host };
+            let Ok(host_api) = (unsafe { $crate::NativePluginHostApi::from_abi(host_table) })
+            else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            };
+            let request = unsafe { &*request };
+            let response = unsafe { &mut *response };
+            if request.struct_size != ::std::mem::size_of::<$crate::NativePluginRequestV1>() as u32
+                || response.struct_size
+                    != ::std::mem::size_of::<$crate::NativePluginResponseV1>() as u32
+                || request.operation.ptr.is_null()
+                || request.operation.len == 0
+                || request.operation.len > 1024
+                || request.payload.len > $crate::MAX_NATIVE_PLUGIN_OPERATION_BYTES
+                || (request.payload.len != 0 && request.payload.ptr.is_null())
+                || (output_capacity != 0 && output.is_null())
+            {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            let operation_bytes = unsafe {
+                ::std::slice::from_raw_parts(request.operation.ptr, request.operation.len)
+            };
+            let Ok(operation) = ::std::str::from_utf8(operation_bytes) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            };
+            if !operation.is_ascii() {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            let payload: &[u8] = if request.payload.len == 0 {
+                &[]
+            } else {
+                unsafe { ::std::slice::from_raw_parts(request.payload.ptr, request.payload.len) }
+            };
+            let output: &mut [u8] = if output_capacity == 0 {
+                &mut []
+            } else {
+                unsafe { ::std::slice::from_raw_parts_mut(output, output_capacity) }
+            };
+            let Ok(result) = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                <$plugin as $crate::RustNativePluginV2>::invoke(
+                    &host_api, operation, payload, output,
+                )
+            })) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1;
+            };
+            if result.payload_len > output_capacity {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            response.status = result.status;
+            response.payload_len = result.payload_len;
+            0
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn homekhelper_plugin_descriptor_v1()
+        -> *const $crate::NativePluginDescriptorV1 {
+            &HOMEKHELPER_NATIVE_DESCRIPTOR_V2.0
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn homekhelper_plugin_operations_v2()
+        -> *const $crate::NativePluginOperationsV2 {
+            &HOMEKHELPER_NATIVE_OPERATIONS_V2
+        }
+    };
+}
 
 /// Safe Rust implementation surface for a native ABI v1 plugin.
 ///
@@ -372,6 +651,77 @@ macro_rules! export_native_plugin_v1 {
 #[derive(Clone, Copy, Debug)]
 pub struct ValidatedNativePluginOperationsV1 {
     pub invoke: NativePluginOperationV1Fn,
+}
+
+#[derive(Clone, Copy)]
+pub struct ValidatedNativePluginOperationsV2 {
+    pub invoke: NativePluginOperationV2Fn,
+}
+
+/// Validate a V2 operation table before invoking any plugin operation callback.
+///
+/// # Safety
+///
+/// `operations` must point to a readable table owned by a loaded, trusted plugin library and
+/// remain valid for this call.
+pub unsafe fn validate_native_plugin_operations_v2(
+    operations: *const NativePluginOperationsV2,
+) -> Result<ValidatedNativePluginOperationsV2> {
+    if operations.is_null() {
+        return Err(anyhow!("native plugin returned a null V2 operation table"));
+    }
+    // SAFETY: required from the caller; the pointer is checked for null above.
+    let operations = unsafe { &*operations };
+    if operations.abi_version != NATIVE_PLUGIN_OPERATIONS_ABI_V2 {
+        return Err(anyhow!(
+            "native plugin operations ABI {} is incompatible with host ABI {}",
+            operations.abi_version,
+            NATIVE_PLUGIN_OPERATIONS_ABI_V2
+        ));
+    }
+    if operations.struct_size != std::mem::size_of::<NativePluginOperationsV2>() as u32 {
+        return Err(anyhow!(
+            "native plugin V2 operation table has an incompatible size"
+        ));
+    }
+    let invoke = operations
+        .invoke
+        .ok_or_else(|| anyhow!("native plugin V2 operation table has no invoke callback"))?;
+    Ok(ValidatedNativePluginOperationsV2 { invoke })
+}
+
+/// Validate a host function table supplied to a V2 operation callback.
+///
+/// # Safety
+///
+/// `host` must point to a readable table for this call. A plugin must validate the table version
+/// and exact size before calling any function pointer it contains.
+pub unsafe fn validate_native_plugin_host_functions_v1(
+    host: *const NativePluginHostFunctionsV1,
+) -> Result<NativePluginHostFunctionsV1> {
+    if host.is_null() {
+        return Err(anyhow!("HomeKhelper supplied a null host function table"));
+    }
+    // SAFETY: required from the caller; the pointer is checked for null above.
+    let host = unsafe { *host };
+    if host.abi_version != NATIVE_PLUGIN_HOST_ABI_V1 {
+        return Err(anyhow!(
+            "HomeKhelper host ABI {} is incompatible with plugin ABI {}",
+            host.abi_version,
+            NATIVE_PLUGIN_HOST_ABI_V1
+        ));
+    }
+    if host.struct_size != std::mem::size_of::<NativePluginHostFunctionsV1>() as u32 {
+        return Err(anyhow!(
+            "HomeKhelper host function table has an incompatible size"
+        ));
+    }
+    if host.log.is_none() {
+        return Err(anyhow!(
+            "HomeKhelper host function table has no log callback"
+        ));
+    }
+    Ok(host)
 }
 
 /// Validate the optional native operation table without loading any Rust-native type from the
@@ -743,14 +1093,25 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
     let object = schema
         .as_object()
         .context("plugin input property schema must be an object")?;
-    ensure_schema_keys(object, &["description", "items", "type"])?;
+    ensure_schema_keys(object, &["description", "enum", "items", "type"])?;
     match object.get("type").and_then(serde_json::Value::as_str) {
         Some("string" | "boolean" | "integer" | "number") => {
             if object.contains_key("items") {
                 return Err(anyhow!("scalar plugin input schema cannot declare items"));
             }
+            if object.contains_key("enum") {
+                if object.get("type").and_then(serde_json::Value::as_str) != Some("string") {
+                    return Err(anyhow!("plugin input enums must contain strings"));
+                }
+                validate_string_enum(object.get("enum"))?;
+            }
         }
         Some("array") => {
+            if object.contains_key("enum") {
+                return Err(anyhow!(
+                    "plugin input array schema cannot declare enum values"
+                ));
+            }
             let item = object
                 .get("items")
                 .context("plugin input array schema must declare items")?;
@@ -764,6 +1125,29 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
             validate_input_property_schema(item, depth + 1)?;
         }
         _ => return Err(anyhow!("plugin input schema declares an unsupported type")),
+    }
+    Ok(())
+}
+
+fn validate_string_enum(values: Option<&serde_json::Value>) -> Result<()> {
+    let values = values
+        .and_then(serde_json::Value::as_array)
+        .context("plugin input enum must be an array")?;
+    if values.is_empty() || values.len() > 32 {
+        return Err(anyhow!(
+            "plugin input enum must contain between 1 and 32 values"
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for value in values {
+        let value = value
+            .as_str()
+            .context("plugin input enum values must be strings")?;
+        if value.is_empty() || value.len() > 128 || !seen.insert(value) {
+            return Err(anyhow!(
+                "plugin input enum values must be unique bounded strings"
+            ));
+        }
     }
     Ok(())
 }
@@ -812,6 +1196,18 @@ fn validate_input_value(
             validate_input_value(property_schema, value, depth + 1, budget)?;
         }
         return Ok(());
+    }
+    if let Some(values) = object.get("enum").and_then(serde_json::Value::as_array) {
+        if input.as_str().is_some_and(|input| {
+            values
+                .iter()
+                .any(|value| value.as_str().is_some_and(|value| value == input))
+        }) {
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "plugin operation input is not an allowed enum value"
+        ));
     }
     match object.get("type").and_then(serde_json::Value::as_str) {
         Some("string") if input.as_str().is_some_and(|value| value.len() <= 65_536) => Ok(()),
@@ -1073,6 +1469,9 @@ pub trait Plugin: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static V2_INVOKE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     struct RustSdkEcho;
 
@@ -1114,6 +1513,17 @@ mod tests {
             (*response).status = 0;
             (*response).payload_len = 2;
         }
+        0
+    }
+
+    unsafe extern "C" fn operation_v2_counted(
+        _: *const NativePluginHostFunctionsV1,
+        _: *const NativePluginRequestV1,
+        _: *mut NativePluginResponseV1,
+        _: *mut u8,
+        _: usize,
+    ) -> i32 {
+        V2_INVOKE_CALLS.fetch_add(1, Ordering::SeqCst);
         0
     }
 
@@ -1351,6 +1761,61 @@ mod tests {
     }
 
     #[test]
+    fn native_v2_abi_mismatch_is_rejected_before_invoke() {
+        V2_INVOKE_CALLS.store(0, Ordering::SeqCst);
+        let table = NativePluginOperationsV2 {
+            abi_version: NATIVE_PLUGIN_OPERATIONS_ABI_V2 + 1,
+            struct_size: std::mem::size_of::<NativePluginOperationsV2>() as u32,
+            invoke: Some(operation_v2_counted),
+        };
+        // SAFETY: the local table is readable for the validator call.
+        assert!(unsafe { validate_native_plugin_operations_v2(&table) }.is_err());
+        assert_eq!(V2_INVOKE_CALLS.load(Ordering::SeqCst), 0);
+
+        let valid = NativePluginOperationsV2 {
+            abi_version: NATIVE_PLUGIN_OPERATIONS_ABI_V2,
+            ..table
+        };
+        // SAFETY: the local table is readable for the validator call.
+        let validated = unsafe { validate_native_plugin_operations_v2(&valid) }.unwrap();
+        // SAFETY: callback is a test function and the arguments match its contract.
+        unsafe {
+            (validated.invoke)(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        assert_eq!(V2_INVOKE_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn host_function_table_requires_matching_version_size_and_callbacks() {
+        let valid = NativePluginHostFunctionsV1 {
+            abi_version: NATIVE_PLUGIN_HOST_ABI_V1,
+            struct_size: std::mem::size_of::<NativePluginHostFunctionsV1>() as u32,
+            log: Some(native_test_host_log),
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_host_functions_v1(&valid) }.is_ok());
+        let wrong_version = NativePluginHostFunctionsV1 {
+            abi_version: NATIVE_PLUGIN_HOST_ABI_V1 + 1,
+            ..valid
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_host_functions_v1(&wrong_version) }.is_err());
+        let missing_callback = NativePluginHostFunctionsV1 { log: None, ..valid };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_host_functions_v1(&missing_callback) }.is_err());
+    }
+
+    unsafe extern "C" fn native_test_host_log(_: u32, _: *const u8, _: usize) -> i32 {
+        0
+    }
+
+    #[test]
     fn native_operation_response_stays_within_host_buffer() {
         let valid = NativePluginResponseV1 {
             struct_size: std::mem::size_of::<NativePluginResponseV1>() as u32,
@@ -1474,6 +1939,42 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn declared_operation_string_enum_is_bounded_and_rejects_unknown_values() {
+        let schema = serde_json::json!({
+            "type":"object",
+            "additionalProperties":false,
+            "required":["mode"],
+            "properties":{"mode":{"type":"string","enum":["read-only","read-write"]}}
+        });
+        validate_operation_input_schema(&schema).unwrap();
+        validate_operation_input(&schema, &serde_json::json!({"mode":"read-only"})).unwrap();
+        assert!(validate_operation_input(&schema, &serde_json::json!({"mode":"root"})).is_err());
+        for values in [
+            serde_json::json!([]),
+            serde_json::json!(["same", "same"]),
+            serde_json::json!(["x".repeat(129)]),
+            serde_json::json!((0..33).map(|i| format!("v{i}")).collect::<Vec<_>>()),
+            serde_json::json!(["string", 1]),
+        ] {
+            let schema = serde_json::json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{"mode":{"type":"string","enum":values}}
+            });
+            assert!(
+                validate_operation_input_schema(&schema).is_err(),
+                "{schema}"
+            );
+        }
+        let invalid = serde_json::json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{"mode":{"type":"integer","enum":["one"]}}
+        });
+        assert!(validate_operation_input_schema(&invalid).is_err());
     }
 
     #[test]

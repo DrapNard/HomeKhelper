@@ -14,7 +14,8 @@ const between = (startNeedle, endNeedle) => {
   assert.ok(start >= 0 && end > start, `app.js contains ${startNeedle}`);
   return source.slice(start, end);
 };
-const chromium = process.env.HOMEKHELPER_CHROMIUM ||
+const chromium =
+  process.env.HOMEKHELPER_CHROMIUM ||
   ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'].find(existsSync);
 if (!chromium) {
   console.log('Plugin component-tree Chromium test skipped: Chromium is not installed.');
@@ -74,16 +75,17 @@ try {
        };
        const schemaOperation = {
          id: 'run_typed',
-         input_example: { path: 'documents', limit: 4, tags: ['daily'] },
+         input_example: { path: 'documents', limit: 4, tags: ['daily'], mode: 'read-only' },
          input_schema: {
            type: 'object',
            additionalProperties: false,
-           required: ['path', 'limit', 'enabled', 'tags'],
+           required: ['path', 'limit', 'enabled', 'tags', 'mode'],
            properties: {
              path: { type: 'string', description: 'Managed relative path.' },
              limit: { type: 'integer' },
              enabled: { type: 'boolean' },
              tags: { type: 'array', items: { type: 'string' } },
+             mode: { type: 'string', enum: ['read-only', 'read-write'] },
              optional: { type: 'boolean' },
            },
          },
@@ -98,16 +100,22 @@ try {
        schemaEditor.querySelector('[name="limit"]').value = '7';
        schemaEditor.querySelector('[name="enabled"]').checked = true;
        schemaEditor.querySelector('[name="tags"]').value = '["family", "shared"]';
+       schemaEditor.querySelector('[name="mode"]').value = 'read-write';
        await schemaForm.onsubmit({ preventDefault() {} });
        const typedInput = window.calls[1]?.[2];
        checks.schemaInputsAreTyped =
          typedInput?.path === 'photos' &&
          typedInput?.limit === 7 &&
          typedInput?.enabled === true &&
+         typedInput?.mode === 'read-write' &&
          JSON.stringify(typedInput?.tags) === JSON.stringify(['family', 'shared']) &&
          !Object.hasOwn(typedInput || {}, 'optional');
        checks.schemaDescriptionRendered = [...schemaEditor.querySelectorAll('.hint')].some((node) => node.textContent === 'Managed relative path.');
        checks.schemaResultRendered = schemaFeedback.querySelector('.plugin-component-badge')?.textContent === 'Action complete';
+       checks.enumRenderedAsSelect = schemaEditor.querySelector('[name="mode"]')?.tagName === 'SELECT' && schemaEditor.querySelector('[name="mode"]')?.options.length === 2;
+       schemaEditor.querySelector('[name="mode"]').value = 'invalid';
+       await schemaForm.onsubmit({ preventDefault() {} });
+       checks.invalidEnumRefused = window.calls.length === 2 && schemaFeedback.textContent.includes('listed options');
        document.body.dataset.result = Object.values(checks).every(Boolean) ? 'passed' : JSON.stringify(checks);
        document.body.dataset.checks = JSON.stringify(checks);
      };

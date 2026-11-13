@@ -2,12 +2,14 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
     MAX_NATIVE_PLUGIN_OPERATION_BYTES, NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL,
-    NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL, NativeAbiBytes, NativeAbiString,
-    NativePluginDescriptorV1Fn, NativePluginLifecycleV1Fn, NativePluginOperationsV1Fn,
-    NativePluginRequestV1, NativePluginResponseV1, Plugin, PluginMetadata, PluginTier,
-    ValidatedNativePluginDescriptor, ValidatedNativePluginOperationsV1,
+    NATIVE_PLUGIN_HOST_ABI_V1, NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL,
+    NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL, NativeAbiBytes, NativeAbiString,
+    NativePluginDescriptorV1Fn, NativePluginHostFunctionsV1, NativePluginLifecycleV1Fn,
+    NativePluginOperationsV1Fn, NativePluginOperationsV2Fn, NativePluginRequestV1,
+    NativePluginResponseV1, Plugin, PluginMetadata, PluginTier, ValidatedNativePluginDescriptor,
+    ValidatedNativePluginOperationsV1, ValidatedNativePluginOperationsV2,
     validate_native_plugin_descriptor_v1, validate_native_plugin_operations_v1,
-    validate_native_plugin_response_v1,
+    validate_native_plugin_operations_v2, validate_native_plugin_response_v1,
 };
 use libloading::Library;
 use sha2::{Digest, Sha256};
@@ -17,6 +19,43 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+
+const MAX_NATIVE_PLUGIN_LOG_BYTES: usize = 4096;
+
+unsafe extern "C" fn native_plugin_log_v1(level: u32, message: *const u8, len: usize) -> i32 {
+    if len > MAX_NATIVE_PLUGIN_LOG_BYTES || (message.is_null() && len != 0) {
+        return -1;
+    }
+    let bytes = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: caller contract requires a readable borrowed message for `len` bytes.
+        unsafe { std::slice::from_raw_parts(message, len) }
+    };
+    let Ok(message) = std::str::from_utf8(bytes) else {
+        return -1;
+    };
+    match level {
+        1 => tracing::error!(target: "homekhelper_native_plugin", "{message}"),
+        2 => tracing::warn!(target: "homekhelper_native_plugin", "{message}"),
+        3 => tracing::info!(target: "homekhelper_native_plugin", "{message}"),
+        4 => tracing::debug!(target: "homekhelper_native_plugin", "{message}"),
+        _ => return -1,
+    }
+    0
+}
+
+static NATIVE_PLUGIN_HOST_FUNCTIONS_V1: NativePluginHostFunctionsV1 = NativePluginHostFunctionsV1 {
+    abi_version: NATIVE_PLUGIN_HOST_ABI_V1,
+    struct_size: std::mem::size_of::<NativePluginHostFunctionsV1>() as u32,
+    log: Some(native_plugin_log_v1),
+};
+
+#[derive(Clone, Copy)]
+enum NativeOperationTable {
+    V1(ValidatedNativePluginOperationsV1),
+    V2(ValidatedNativePluginOperationsV2),
+}
 
 /// Verifies a native plugin before it is loaded. The core supplies a verifier backed by
 /// a trusted signed generation manifest; this crate never enables unsigned code by default.
@@ -62,7 +101,7 @@ impl NativePluginVerifier for TrustedDigestVerifier {
 
 pub struct LoadedNativePlugin {
     pub descriptor: ValidatedNativePluginDescriptor,
-    operations: Option<ValidatedNativePluginOperationsV1>,
+    operations: Option<NativeOperationTable>,
     path: PathBuf,
     started: AtomicBool,
     // The library must remain alive for every function pointer or ABI string obtained from it.
@@ -112,7 +151,18 @@ impl LoadedNativePlugin {
         // Safety: callback came from a validated table in a loaded library. Request and response
         // point to stack values retained for this call; output is a mutable host-owned buffer.
         let callback_status = unsafe {
-            (operations.invoke)(&request, &mut response, output.as_mut_ptr(), output.len())
+            match operations {
+                NativeOperationTable::V1(operations) => {
+                    (operations.invoke)(&request, &mut response, output.as_mut_ptr(), output.len())
+                }
+                NativeOperationTable::V2(operations) => (operations.invoke)(
+                    &NATIVE_PLUGIN_HOST_FUNCTIONS_V1,
+                    &request,
+                    &mut response,
+                    output.as_mut_ptr(),
+                    output.len(),
+                ),
+            }
         };
         if callback_status != 0 {
             bail!("native plugin operation callback returned status {callback_status}")
@@ -224,6 +274,35 @@ fn call_lifecycle_callback(phase: &str, callback: Option<NativePluginLifecycleV1
 
 pub struct NativePluginLoader;
 
+fn load_operation_table(library: &Library) -> Result<Option<NativeOperationTable>> {
+    let v2_symbol = format!("{NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL}\0");
+    // Prefer V2 when exported. An invalid V2 contract is a hard failure; silently falling back
+    // could hide an ABI mismatch and run a different callback than the plugin intended.
+    // SAFETY: lookup occurs while `library` remains alive, and the symbol type matches the header.
+    if let Ok(entry) = unsafe { library.get::<NativePluginOperationsV2Fn>(v2_symbol.as_bytes()) } {
+        // SAFETY: trusted plugin promises the V2 table-entry contract.
+        let raw = unsafe { entry() };
+        // SAFETY: the table stays owned by the loaded library for this validation call.
+        return Ok(Some(NativeOperationTable::V2(unsafe {
+            validate_native_plugin_operations_v2(raw)
+        }?)));
+    }
+
+    let v1_symbol = format!("{NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL}\0");
+    // SAFETY: lookup occurs while `library` remains alive, and the symbol type matches the header.
+    match unsafe { library.get::<NativePluginOperationsV1Fn>(v1_symbol.as_bytes()) } {
+        Ok(entry) => {
+            // SAFETY: trusted plugin promises the V1 table-entry contract.
+            let raw = unsafe { entry() };
+            // SAFETY: the table stays owned by the loaded library for this validation call.
+            Ok(Some(NativeOperationTable::V1(unsafe {
+                validate_native_plugin_operations_v1(raw)
+            }?)))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 impl NativePluginLoader {
     pub fn load(
         path: impl AsRef<Path>,
@@ -249,20 +328,7 @@ impl NativePluginLoader {
             // the descriptor and its strings are readable for this validation call.
             unsafe { validate_native_plugin_descriptor_v1(raw) }?
         };
-        let operations = {
-            let symbol = format!("{NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL}\0");
-            // Safety: optional symbols are looked up only while the library is retained. A
-            // missing table means a lifecycle-only V1 plugin, which remains supported.
-            match unsafe { library.get::<NativePluginOperationsV1Fn>(symbol.as_bytes()) } {
-                Ok(entry) => {
-                    // Safety: trusted plugin promises its operation-table entry-point contract.
-                    let raw = unsafe { entry() };
-                    // Safety: loaded library remains alive for the validation call.
-                    Some(unsafe { validate_native_plugin_operations_v1(raw) }?)
-                }
-                Err(_) => None,
-            }
-        };
+        let operations = load_operation_table(&library)?;
         Ok(LoadedNativePlugin {
             descriptor,
             operations,
@@ -360,6 +426,110 @@ mod tests {
         assert_eq!(&output[..response.payload_len], b"pong");
         plugin.stop().unwrap();
         drop(plugin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn invokes_v2_operations_with_the_versioned_host_table() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("homekhelper-native-v2-{nonce}"));
+        fs::create_dir_all(&directory).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/native_echo_v2.c");
+        #[cfg(target_os = "macos")]
+        let library_path = directory.join("plugin.dylib");
+        #[cfg(not(target_os = "macos"))]
+        let library_path = directory.join("plugin.so");
+        let include_directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../homekhelper-plugin-api/include");
+        let mut compiler = Command::new("cc");
+        compiler.arg("-I").arg(include_directory);
+        #[cfg(target_os = "macos")]
+        compiler.args(["-dynamiclib", "-o"]);
+        #[cfg(not(target_os = "macos"))]
+        compiler.args(["-shared", "-fPIC", "-o"]);
+        let output = compiler.arg(&library_path).arg(&source).output().unwrap();
+        assert!(
+            output.status.success(),
+            "compile V2 native plugin fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let library_path = fs::canonicalize(library_path).unwrap();
+        let mut trusted = BTreeMap::new();
+        trusted.insert(
+            library_path.clone(),
+            format!("{:x}", Sha256::digest(fs::read(&library_path).unwrap())),
+        );
+        let plugin = NativePluginLoader::load(&library_path, &TrustedDigestVerifier::new(trusted))
+            .expect("load a digest-verified V2 C ABI plugin");
+        assert_eq!(plugin.metadata().id, "example.native-v2-echo");
+        let mut output = [0_u8; 8];
+        let response = plugin
+            .invoke_operation("echo", b"pong", &mut output)
+            .unwrap();
+        assert_eq!(response.status, 0);
+        assert_eq!(&output[..response.payload_len], b"pong");
+        drop(plugin);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rejects_v2_abi_mismatch_without_invoking_plugin_callback() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("homekhelper-native-bad-v2-{nonce}"));
+        fs::create_dir_all(&directory).unwrap();
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/native_bad_operations_v2.c");
+        #[cfg(target_os = "macos")]
+        let library_path = directory.join("plugin.dylib");
+        #[cfg(not(target_os = "macos"))]
+        let library_path = directory.join("plugin.so");
+        let include_directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../homekhelper-plugin-api/include");
+        let mut compiler = Command::new("cc");
+        compiler.arg("-I").arg(include_directory);
+        #[cfg(target_os = "macos")]
+        compiler.args(["-dynamiclib", "-o"]);
+        #[cfg(not(target_os = "macos"))]
+        compiler.args(["-shared", "-fPIC", "-o"]);
+        let output = compiler.arg(&library_path).arg(&source).output().unwrap();
+        assert!(
+            output.status.success(),
+            "compile incompatible V2 plugin fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let library_path = fs::canonicalize(library_path).unwrap();
+        let mut trusted = BTreeMap::new();
+        trusted.insert(
+            library_path.clone(),
+            format!("{:x}", Sha256::digest(fs::read(&library_path).unwrap())),
+        );
+        // Keep a second handle open so the fixture's counter remains readable after the loader
+        // rejects its incompatible table and drops its own handle.
+        // SAFETY: the test compiled this fixture and calls only its documented counter export.
+        let probe_library = unsafe { Library::new(&library_path) }.unwrap();
+        assert!(
+            NativePluginLoader::load(&library_path, &TrustedDigestVerifier::new(trusted)).is_err()
+        );
+        // SAFETY: this known test symbol has the declared no-argument C signature and the library
+        // handle remains alive for the duration of the call.
+        let invocation_count = unsafe {
+            let probe = probe_library
+                .get::<unsafe extern "C" fn() -> i32>(b"homekhelper_plugin_test_invocation_count\0")
+                .unwrap();
+            probe()
+        };
+        assert_eq!(invocation_count, 0);
+        drop(probe_library);
         fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -62,12 +62,14 @@ class ElementStub {
   }
   querySelector(selector) {
     if (selector === '.section-title button') {
-      return this.querySelectorAll('button').find((node) => {
-        for (let parent = node.parentElement; parent; parent = parent.parentElement) {
-          if (parent.className?.split(/\s+/).includes('section-title')) return true;
-        }
-        return false;
-      }) || null;
+      return (
+        this.querySelectorAll('button').find((node) => {
+          for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+            if (parent.className?.split(/\s+/).includes('section-title')) return true;
+          }
+          return false;
+        }) || null
+      );
     }
     if (selector === 'button') return this.querySelectorAll('button')[0] || null;
     return this.querySelectorAll(selector)[0] || null;
@@ -242,7 +244,11 @@ async function userEditDeleteFlow() {
   assert.ok(
     requests.some(([url, options]) => url === '/api/v1/users/casey' && options.method === 'DELETE'),
   );
-  assert.equal(root.children[0].children[1].focused, true, 'focus returns to Create user after deletion');
+  assert.equal(
+    root.children[0].children[1].focused,
+    true,
+    'focus returns to Create user after deletion',
+  );
 }
 
 async function groupMembershipFlow() {
@@ -368,7 +374,11 @@ async function groupCreateDeleteFlow() {
       ([url, options]) => url === '/api/v1/groups/family' && options.method === 'DELETE',
     ),
   );
-  assert.equal(root.children[0].children[1].focused, true, 'focus returns to Create group after deletion');
+  assert.equal(
+    root.children[0].children[1].focused,
+    true,
+    'focus returns to Create group after deletion',
+  );
 }
 
 async function aclRuleRemovalFlow() {
@@ -411,7 +421,10 @@ async function aclRuleRemovalFlow() {
       requests.push([url, options]);
       if (options.method === 'DELETE') {
         const id = decodeURIComponent(url.split('/').at(-1));
-        rules.splice(rules.findIndex((rule) => rule.id === id), 1);
+        rules.splice(
+          rules.findIndex((rule) => rule.id === id),
+          1,
+        );
         return {};
       }
       return rules;
@@ -428,7 +441,10 @@ async function aclRuleRemovalFlow() {
   assert.match(initialRows[0].attributes['aria-label'], /Access rule family-files/);
   const remove = initialRows[0].querySelectorAll('.setting-row-actions button')[1];
   await remove.onclick();
-  assert.equal(requests.some(([, options]) => options.method === 'DELETE'), false);
+  assert.equal(
+    requests.some(([, options]) => options.method === 'DELETE'),
+    false,
+  );
   assert.match(confirmations[0], /takes effect immediately/);
 
   await remove.onclick();
@@ -812,4 +828,21 @@ const browserDenyEnd = browserFlow.indexOf('return JSON.stringify({', browserDen
 const browserDenyUi = browserFlow.slice(browserDenyStart, browserDenyEnd);
 assert.ok(browserDenyUi.includes('denyForm.requestSubmit()'));
 assert.ok(!browserDenyUi.includes("request('/api/v1/policy/rules', {"));
+const stackDecommissionStart = browserFlow.indexOf(
+  'const acknowledgeRemoval = decommission?.querySelector(\'input[name="acknowledge"]\')',
+);
+const stackDecommissionClick = browserFlow.indexOf(
+  'removeWorkloads.click();',
+  stackDecommissionStart,
+);
+assert.ok(stackDecommissionStart >= 0 && stackDecommissionClick > stackDecommissionStart);
+const stackDecommissionUi = browserFlow.slice(stackDecommissionStart, stackDecommissionClick);
+assert.ok(stackDecommissionUi.includes('input[name="network-confirmation"]'));
+assert.ok(stackDecommissionUi.includes('networkConfirmation?.required'));
+assert.ok(stackDecommissionUi.includes('`REMOVE NETWORK ${{editedNetwork}}`'));
+const networkConfirmationSet = stackDecommissionUi.indexOf('networkConfirmation.value =');
+assert.ok(
+  networkConfirmationSet >= 0,
+  'browser decommission flow supplies its required network confirmation before mutation',
+);
 console.log('Admin user/group/ACL interaction and mobile checks passed');

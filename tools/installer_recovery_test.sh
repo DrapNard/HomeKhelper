@@ -31,7 +31,12 @@ if (( ${TEST_CURL_FAILURES:-0} > 0 )); then
 fi
 printf '%s\n' "${TEST_HEALTH:-{\"status\":\"ok\"}}"
 STUB
-chmod 0755 "$stubs/systemctl" "$stubs/curl"
+cat > "$stubs/sync" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_SYNC_LOG"
+exec "$TEST_REAL_SYNC" "$@"
+STUB
+chmod 0755 "$stubs/systemctl" "$stubs/curl" "$stubs/sync"
 
 sha() { sha256sum -- "$1" | cut -d' ' -f1; }
 make_fixture() {
@@ -91,9 +96,12 @@ make_fixture() {
     chmod 0600 "$directory/manifest"
 }
 
-export PATH="$stubs:$PATH"
 export TEST_SYSTEMCTL_LOG="$temporary_root/systemctl.log"
+export TEST_SYNC_LOG="$temporary_root/sync.log"
+export TEST_REAL_SYNC=$(command -v sync)
+export PATH="$stubs:$PATH"
 : > "$TEST_SYSTEMCTL_LOG"
+: > "$TEST_SYNC_LOG"
 readonly success_root="$temporary_root/success-root"
 readonly success_transaction='homekhelper-installer-rollback.fixture'
 mkdir -p -- "$success_root"
@@ -111,6 +119,9 @@ grep -Fxq 'daemon-reload' "$TEST_SYSTEMCTL_LOG"
 grep -Fxq 'restart homekhelperd.service' "$TEST_SYSTEMCTL_LOG"
 grep -Fxq 'enable homekhelperd.service' "$TEST_SYSTEMCTL_LOG"
 grep -Fxq 'stop homekhelper-privileged.service' "$TEST_SYSTEMCTL_LOG"
+grep -Fxq -- "-f -- $success_root/usr/bin/homekhelperd" "$TEST_SYNC_LOG"
+grep -Fxq -- "-f -- $success_root/etc/systemd/system" "$TEST_SYNC_LOG"
+grep -Fxq -- "-f -- $success_root/var/tmp" "$TEST_SYNC_LOG"
 
 # A daemon can take several seconds to bind its health endpoint after systemd reports it started.
 readonly delayed_root="$temporary_root/delayed-root"
@@ -173,6 +184,26 @@ grep -Fq 'recovery snapshot digest mismatch: usr/bin/homekhelperd' "$temporary_r
 [[ $(wc -l < "$TEST_SYSTEMCTL_LOG") == "$commands_before_corruption" ]]
 grep -Fxq 'new daemon' "$corrupt_root/usr/bin/homekhelperd"
 [[ -d $corrupt_root/var/tmp/$corrupt_transaction ]]
+
+# An invalid container-root migration marker must be refused before stopping restored services.
+readonly invalid_migration_root="$temporary_root/invalid-migration-root"
+readonly invalid_migration_transaction='homekhelper-installer-rollback.invalid-migration'
+mkdir -p -- "$invalid_migration_root"
+make_fixture "$invalid_migration_root" "$invalid_migration_transaction"
+readonly invalid_migration_marker="$invalid_migration_root/var/lib/homekhelper-privileged/container-root-migration-v1.pending"
+mkdir -p -- "$(dirname -- "$invalid_migration_marker")"
+printf '%s\n' 'invalid marker' > "$invalid_migration_marker"
+chmod 0600 "$invalid_migration_marker"
+commands_before_invalid_migration=$(wc -l < "$TEST_SYSTEMCTL_LOG")
+if "$recovery_helper" --recover --root "$invalid_migration_root" \
+    > "$temporary_root/invalid-migration.out" 2>&1; then
+    printf '%s\n' 'recovery accepted an invalid container-root migration marker' >&2
+    exit 1
+fi
+grep -Fq 'container-root migration marker is invalid' "$temporary_root/invalid-migration.out"
+[[ $(wc -l < "$TEST_SYSTEMCTL_LOG") == "$commands_before_invalid_migration" ]]
+grep -Fxq 'new daemon' "$invalid_migration_root/usr/bin/homekhelperd"
+[[ -d $invalid_migration_root/var/tmp/$invalid_migration_transaction ]]
 
 # A journal-less snapshot is ambiguous; recovery preserves it for manual inspection.
 readonly ambiguous_root="$temporary_root/ambiguous-root"

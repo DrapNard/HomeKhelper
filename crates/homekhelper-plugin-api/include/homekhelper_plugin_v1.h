@@ -18,11 +18,18 @@ extern "C" {
 #endif
 
 #define HOMEKHELPER_PLUGIN_ABI_V1 UINT32_C(1)
+#define HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V2 UINT32_C(2)
+#define HOMEKHELPER_PLUGIN_HOST_ABI_V1 UINT32_C(1)
 #define HOMEKHELPER_PLUGIN_CALLBACK_OK_V1 INT32_C(0)
 #define HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1 (-INT32_C(1))
 #define HOMEKHELPER_PLUGIN_CALLBACK_PANIC_V1 (-INT32_C(127))
 #define HOMEKHELPER_PLUGIN_DESCRIPTOR_V1_SYMBOL "homekhelper_plugin_descriptor_v1"
 #define HOMEKHELPER_PLUGIN_OPERATIONS_V1_SYMBOL "homekhelper_plugin_operations_v1"
+#define HOMEKHELPER_PLUGIN_OPERATIONS_V2_SYMBOL "homekhelper_plugin_operations_v2"
+#define HOMEKHELPER_PLUGIN_LOG_ERROR_V1 UINT32_C(1)
+#define HOMEKHELPER_PLUGIN_LOG_WARN_V1 UINT32_C(2)
+#define HOMEKHELPER_PLUGIN_LOG_INFO_V1 UINT32_C(3)
+#define HOMEKHELPER_PLUGIN_LOG_DEBUG_V1 UINT32_C(4)
 
 #if defined(_WIN32)
 #define HOMEKHELPER_PLUGIN_EXPORT __declspec(dllexport)
@@ -135,6 +142,48 @@ typedef struct homekhelper_plugin_operations_v1 {
     homekhelper_plugin_operation_v1_fn invoke;
 } homekhelper_plugin_operations_v1_t;
 
+/* Frozen host capability table passed to V2 operation callbacks. */
+typedef int32_t (*homekhelper_plugin_host_log_v1_fn)(uint32_t level,
+                                                     const uint8_t *message,
+                                                     size_t message_len);
+
+typedef struct homekhelper_plugin_host_functions_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    homekhelper_plugin_host_log_v1_fn log;
+} homekhelper_plugin_host_functions_v1_t;
+
+static inline homekhelper_plugin_host_functions_v1_t
+homekhelper_plugin_host_functions_v1_make(homekhelper_plugin_host_log_v1_fn log) {
+    homekhelper_plugin_host_functions_v1_t host;
+    host.abi_version = HOMEKHELPER_PLUGIN_HOST_ABI_V1;
+    host.struct_size = (uint32_t)sizeof(host);
+    host.log = log;
+    return host;
+}
+
+typedef int32_t (*homekhelper_plugin_operation_v2_fn)(
+    const homekhelper_plugin_host_functions_v1_t *host,
+    const homekhelper_plugin_request_v1 *request,
+    homekhelper_plugin_response_v1 *response,
+    uint8_t *output,
+    size_t output_capacity);
+
+typedef struct homekhelper_plugin_operations_v2 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    homekhelper_plugin_operation_v2_fn invoke;
+} homekhelper_plugin_operations_v2_t;
+
+static inline homekhelper_plugin_operations_v2_t
+homekhelper_plugin_operations_v2_make(homekhelper_plugin_operation_v2_fn invoke) {
+    homekhelper_plugin_operations_v2_t operations;
+    operations.abi_version = HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V2;
+    operations.struct_size = (uint32_t)sizeof(operations);
+    operations.invoke = invoke;
+    return operations;
+}
+
 static inline homekhelper_plugin_operations_v1_t
 homekhelper_plugin_operations_v1_make(homekhelper_plugin_operation_v1_fn invoke) {
     homekhelper_plugin_operations_v1_t operations;
@@ -149,6 +198,9 @@ homekhelper_plugin_descriptor_v1(void);
 
 HOMEKHELPER_PLUGIN_EXPORT const homekhelper_plugin_operations_v1_t *
 homekhelper_plugin_operations_v1(void);
+
+HOMEKHELPER_PLUGIN_EXPORT const homekhelper_plugin_operations_v2_t *
+homekhelper_plugin_operations_v2(void);
 
 #ifdef __cplusplus
 }

@@ -106,6 +106,7 @@ pub struct AppPackage {
 /// Declarative workload details accepted by the HomeKhelper app CLI and catalog. The format is
 /// deliberately narrow so it cannot become an arbitrary runtime-command escape hatch.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ContainerDeployment {
     #[serde(default)]
     pub ports: Vec<PublishedPort>,
@@ -122,8 +123,24 @@ pub struct ContainerDeployment {
     /// implicit property of an OCI image.
     #[serde(default)]
     pub privileged_access: Vec<PrivilegedContainerAccess>,
+    /// Explicit device nodes requested by this workload. Read-only is the default; the runtime
+    /// never receives a broad `/dev` bind mount from this declaration.
+    #[serde(default)]
+    pub devices: Vec<ManagedContainerDevice>,
     #[serde(default)]
     pub launcher: Option<AppLauncher>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedContainerDevice {
+    pub host_path: String,
+    #[serde(default = "default_device_read_only")]
+    pub read_only: bool,
+}
+
+fn default_device_read_only() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -601,6 +618,7 @@ fn compose_catalog_entries(
                         secret_environment: service.secret_environment,
                         requested_capabilities: Vec::new(),
                         privileged_access: Vec::new(),
+                        devices: Vec::new(),
                         launcher: None,
                     }),
                 }),
@@ -995,6 +1013,7 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         || deployment.secret_environment.len() > MAX_DEPLOYMENT_SECRETS
         || deployment.requested_capabilities.len() > MAX_REQUESTED_CAPABILITIES
         || deployment.privileged_access.len() > MAX_PRIVILEGED_ACCESS_REQUESTS
+        || deployment.devices.len() > 16
     {
         return Err(anyhow!("container deployment exceeds a manifest limit"));
     }
@@ -1083,6 +1102,34 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
     {
         return Err(anyhow!(
             "privileged container access requests must be unique"
+        ));
+    }
+
+    let mut device_paths = BTreeSet::new();
+    for device in &deployment.devices {
+        let path = device.host_path.as_str();
+        let relative = path.strip_prefix("/dev/");
+        if relative.is_none()
+            || path.len() > 256
+            || relative
+                .unwrap()
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            || !path.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
+            })
+            || !device_paths.insert(path)
+        {
+            return Err(anyhow!("container device declaration is invalid"));
+        }
+    }
+    if !deployment.devices.is_empty()
+        && !deployment
+            .privileged_access
+            .contains(&PrivilegedContainerAccess::ManagedDeviceAccess)
+    {
+        return Err(anyhow!(
+            "container devices require the managed_device_access declaration"
         ));
     }
 
@@ -1686,6 +1733,10 @@ mod tests {
                 }],
                 requested_capabilities: vec!["files.read".into()],
                 privileged_access: vec![PrivilegedContainerAccess::ManagedDeviceAccess],
+                devices: vec![ManagedContainerDevice {
+                    host_path: "/dev/dri/renderD128".into(),
+                    read_only: true,
+                }],
                 launcher: Some(AppLauncher {
                     container_port: 8080,
                     path: "/".into(),
@@ -1694,6 +1745,12 @@ mod tests {
         };
         assert!(validate_app_package(&package).is_ok());
         assert!(package_requires_administrator_elevation(&package));
+        let persisted =
+            serde_json::from_str::<AppPackage>(&serde_json::to_string(&package).unwrap()).unwrap();
+        assert_eq!(
+            persisted, package,
+            "device declarations must survive workload recipe updates/recreates"
+        );
 
         let mut unsafe_package = package.clone();
         unsafe_package.deployment.as_mut().unwrap().volumes[0].mount_path = "/proc".into();
@@ -1721,11 +1778,36 @@ mod tests {
                 secret_environment: Vec::new(),
                 requested_capabilities: Vec::new(),
                 privileged_access: Vec::new(),
+                devices: Vec::new(),
                 launcher: None,
             }),
         };
         assert!(validate_app_package(&package).is_ok());
         assert!(!package_requires_administrator_elevation(&package));
+    }
+
+    #[test]
+    fn device_declarations_default_to_read_only_and_require_explicit_access_marker() {
+        let device: ManagedContainerDevice =
+            serde_json::from_str(r#"{"host_path":"/dev/dri/renderD128"}"#).unwrap();
+        assert!(device.read_only);
+        let mut deployment = ContainerDeployment {
+            ports: Vec::new(),
+            volumes: Vec::new(),
+            networks: Vec::new(),
+            secret_environment: Vec::new(),
+            requested_capabilities: Vec::new(),
+            privileged_access: Vec::new(),
+            devices: vec![device],
+            launcher: None,
+        };
+        assert!(validate_container_deployment(&deployment).is_err());
+        deployment
+            .privileged_access
+            .push(PrivilegedContainerAccess::ManagedDeviceAccess);
+        assert!(validate_container_deployment(&deployment).is_ok());
+        deployment.devices[0].host_path = "/dev/../etc/passwd".into();
+        assert!(validate_container_deployment(&deployment).is_err());
     }
 
     #[test]
@@ -1780,6 +1862,7 @@ mod tests {
                     secret_environment: Vec::new(),
                     requested_capabilities: Vec::new(),
                     privileged_access: Vec::new(),
+                    devices: Vec::new(),
                     launcher: None,
                 }),
             }),
@@ -2130,6 +2213,7 @@ mod tests {
                     secret_environment: Vec::new(),
                     requested_capabilities: Vec::new(),
                     privileged_access: Vec::new(),
+                    devices: Vec::new(),
                     launcher: None,
                 }),
             }),

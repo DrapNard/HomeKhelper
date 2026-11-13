@@ -153,6 +153,19 @@ def check_optional_builder_deployment() -> None:
     server = (ROOT / "tools/corec/src/builder_server.rs").read_text()
     if "if !config.bind.ip().is_loopback()" not in server or "has_valid_bearer_token" not in server:
         raise RuntimeError("builder must enforce loopback binding and bearer authentication")
+    for required in (
+        '.route("/healthz", get(builder_health))',
+        "fn builder_health_snapshot(",
+        "cache_entries",
+        "cache_entry_limit",
+        "cached_response_bytes",
+        "largest_response_headroom_bytes",
+        "builder_cache_stats",
+    ):
+        if required not in server:
+            raise RuntimeError(f"builder readiness and capacity diagnostics are missing {required}")
+    if "location / {\n        return 404;" not in proxy:
+        raise RuntimeError("builder health diagnostics must remain local-only in the HTTPS example")
     corec = (ROOT / "tools/corec/src/main.rs").read_text()
     if 'default_value = "127.0.0.1:9444"' not in corec:
         raise RuntimeError("remote builder default bind must remain loopback-only")

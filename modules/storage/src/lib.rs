@@ -722,11 +722,12 @@ impl Plugin for StoragePlugin {
                     input_example: serde_json::json!({
                         "runtime":"docker",
                         "container":"media-server",
+                        "stopped_container":"rollback-media-app",
                         "volume":"config",
                         "source_root":"default",
                         "target_root":"fast-storage",
                         "compression":"zstd",
-                        "confirmation":"COPY MANAGED VOLUME media-server/config FROM default TO fast-storage"
+                        "confirmation":"COPY MANAGED VOLUME media-server/config FROM default TO fast-storage WITH STOPPED CONTAINER rollback-media-app"
                     }),
                 },
                 PluginOperation {
@@ -1304,6 +1305,24 @@ mod tests {
                 .unwrap(),
             "storage:workload-volume:media-server/config"
         );
+        assert_eq!(
+            enabled
+                .operation_resource(
+                    "copy_managed_volume",
+                    &serde_json::json!({
+                        "runtime":"docker",
+                        "container":"media-server",
+                        "stopped_container":"rollback-media-app",
+                        "volume":"config",
+                        "source_root":"default",
+                        "target_root":"fast-storage",
+                        "compression":"zstd",
+                        "confirmation":"COPY MANAGED VOLUME media-server/config FROM default TO fast-storage WITH STOPPED CONTAINER rollback-media-app"
+                    }),
+                )
+                .unwrap(),
+            "storage:workload-volume:media-server/config"
+        );
         let rollback = serde_json::json!({
             "runtime":"podman",
             "container":"media-server",
@@ -1433,6 +1452,10 @@ mod tests {
                 PrivilegedRequest::CopyManagedVolume { copy } => {
                     assert_eq!(copy.runtime, ContainerRuntime::Podman);
                     assert_eq!(copy.container, "media-app");
+                    assert_eq!(
+                        copy.stopped_container.as_deref(),
+                        Some("rollback-media-app")
+                    );
                     assert_eq!(copy.volume, "config");
                     assert_eq!(copy.source_root, "default");
                     assert_eq!(copy.target_root, "fast-btrfs");
@@ -1442,7 +1465,7 @@ mod tests {
                     );
                     assert_eq!(
                         copy.confirmation,
-                        "COPY MANAGED VOLUME media-app/config FROM default TO fast-btrfs"
+                        "COPY MANAGED VOLUME media-app/config FROM default TO fast-btrfs WITH STOPPED CONTAINER rollback-media-app"
                     );
                 }
                 other => panic!("unexpected privileged request: {other:?}"),
@@ -1469,11 +1492,12 @@ mod tests {
                 serde_json::json!({
                     "runtime":"podman",
                     "container":"media-app",
+                    "stopped_container":"rollback-media-app",
                     "volume":"config",
                     "source_root":"default",
                     "target_root":"fast-btrfs",
                     "compression":"zstd",
-                    "confirmation":"COPY MANAGED VOLUME media-app/config FROM default TO fast-btrfs"
+                    "confirmation":"COPY MANAGED VOLUME media-app/config FROM default TO fast-btrfs WITH STOPPED CONTAINER rollback-media-app"
                 }),
             )
             .await

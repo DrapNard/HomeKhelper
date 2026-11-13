@@ -9,8 +9,9 @@
 # same-origin browser WebSocket forwarding with a source-signed grant and authorized echo,
 # multi-client endpoint distribution/stickiness/restart/failover, authenticated RTT measurement,
 # private DNS desired state + resolver, internal and
-# externally-labelled (but private-LAN-only) reverse proxy publications, and Btrfs volume
-# isolation.  Proxy routing is intentionally *not* an authorization boundary: the final user
+# externally-labelled (but private-LAN-only) reverse proxy publications, Btrfs volume isolation,
+# guest-only netem RTT preference, and real proxy transport failover/recovery. Proxy routing is
+# intentionally *not* an authorization boundary: the final user
 # checks hit each node's HomeKhelper API, where the central ACL remains enforced.
 set -euo pipefail
 
@@ -43,6 +44,7 @@ readonly port_a="${HOMEKHELPER_NODES_THREE_VM_A_SSH_PORT:-2251}"
 readonly port_b="${HOMEKHELPER_NODES_THREE_VM_B_SSH_PORT:-2252}"
 readonly port_c="${HOMEKHELPER_NODES_THREE_VM_C_SSH_PORT:-2253}"
 readonly offline_preflight_port="${HOMEKHELPER_NODES_THREE_VM_PREFLIGHT_SSH_PORT:-2250}"
+latency_netem_active=0
 password=$(openssl rand -base64 24 | tr -d '\n')
 certificates=''
 candidate_artifact_directory=''
@@ -108,6 +110,9 @@ shutdown_vm() {
 }
 cleanup() {
     local status=$?
+    if [[ ${latency_netem_active:-0} == 1 ]]; then
+        clear_guest_latency_netem "$vm_a" "$port_a" || true
+    fi
     if [[ $offline_mode == 1 ]]; then
         shutdown_vm "$offline_preflight_root" "$offline_preflight_port"
     fi
@@ -188,8 +193,8 @@ verify_offline_guest_dependencies() {
     local root=$1 port=$2
     ssh_vm "$root" "$port" 'bash -s' <<'REMOTE'
 set -euo pipefail
-packages=(acl nginx dnsmasq dnsutils btrfs-progs python3-websockets curl openssl)
-commands=(setfacl nginx dnsmasq dig mkfs.btrfs btrfs python3 curl openssl systemctl journalctl ip)
+packages=(acl iproute2 nginx dnsmasq dnsutils btrfs-progs python3-websockets curl openssl)
+commands=(setfacl nginx dnsmasq dig mkfs.btrfs btrfs python3 curl openssl systemctl journalctl ip tc)
 for package in "${packages[@]}"; do
     status=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)
     [[ $status == installed ]] || { printf 'offline guest missing required package: %s\n' "$package" >&2; exit 2; }
@@ -310,7 +315,7 @@ if [[ $OFFLINE_MODE == 1 ]]; then
     done
 else
     apt-get -o DPkg::Lock::Timeout=300 update --quiet
-    apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet nginx dnsmasq dnsutils btrfs-progs python3-websockets
+    apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet iproute2 nginx dnsmasq dnsutils btrfs-progs python3-websockets
 fi
 # Generic cloud images occasionally defer an additional socket NIC's static cloud-init address
 # until a later boot. The topology cannot depend on that timing. Bind the explicitly supplied
@@ -480,7 +485,7 @@ case "$FIXTURE" in
     # Node A grants the group one app and one file, then adds same-priority explicit denies.
     # The deny rules must win and must not leak into Node B's independent policy state.
     create_user_and_group mesh-user mesh-family
-    for username in mesh-user-2 mesh-user-3 mesh-user-4 mesh-user-5; do
+    for username in mesh-user-2 mesh-user-3 mesh-user-4 mesh-user-5 mesh-user-6 mesh-user-7; do
       admin_post /api/v1/users "$(python3 - "$username" <<'PY'
 import json,sys
 print(json.dumps({'username':sys.argv[1], 'display_name':'Three node balancing user', 'password':'three-node-user-password', 'administrator':False}))
@@ -514,7 +519,7 @@ PY
     # The same local identity on Node B receives no ACL.  Mesh endpoint discovery must not
     # replicate ordinary policy: a user cannot inherit A's grants merely by sharing a username.
     create_user_and_group mesh-user mesh-family
-    for username in mesh-user-2 mesh-user-3 mesh-user-4 mesh-user-5; do
+    for username in mesh-user-2 mesh-user-3 mesh-user-4 mesh-user-5 mesh-user-6 mesh-user-7; do
       admin_post /api/v1/users "$(python3 - "$username" <<'PY'
 import json,sys
 print(json.dumps({'username':sys.argv[1], 'display_name':'Three node balancing user', 'password':'three-node-user-password', 'administrator':False}))
@@ -770,25 +775,85 @@ REMOTE
         '{"id":"mesh-open","name":"Cross-node app","url":"http://127.0.0.1:18901/","embed_url":null,"icon":null,"enabled":true}' >/dev/null
 }
 
+# Apply and remove shaping only inside node A, on its two point-to-point guest NICs. The QEMU
+# host side remains a loopback-bound socket; no host interface or route is changed.
+apply_guest_latency_netem() {
+    local root=$1 port=$2 delay_b=$3 delay_c=$4
+    # Set before the remote mutation so the EXIT trap attempts cleanup even if the second qdisc
+    # command fails after the first interface has already been shaped.
+    latency_netem_active=1
+    ssh_vm "$root" "$port" "B_DELAY=$(printf %q "$delay_b") C_DELAY=$(printf %q "$delay_c") bash -s" <<'REMOTE'
+set -euo pipefail
+interface_for_mac() {
+    ip -o link show | awk -v mac="$1" 'tolower($0) ~ tolower(mac) { name=$2; sub(/:$/, "", name); print name; exit }'
+}
+to_b=$(interface_for_mac 52:54:00:25:01:01)
+to_c=$(interface_for_mac 52:54:00:25:02:01)
+test -n "$to_b" && test -n "$to_c" && test "$to_b" != "$to_c"
+tc qdisc replace dev "$to_b" root netem delay "$B_DELAY"
+tc qdisc replace dev "$to_c" root netem delay "$C_DELAY"
+tc qdisc show dev "$to_b"
+tc qdisc show dev "$to_c"
+REMOTE
+}
+
+clear_guest_latency_netem() {
+    local root=$1 port=$2
+    ssh_vm "$root" "$port" 'bash -s' <<'REMOTE'
+set -euo pipefail
+interface_for_mac() {
+    ip -o link show | awk -v mac="$1" 'tolower($0) ~ tolower(mac) { name=$2; sub(/:$/, "", name); print name; exit }'
+}
+for mac in 52:54:00:25:01:01 52:54:00:25:02:01; do
+    interface=$(interface_for_mac "$mac")
+    if [[ -n $interface ]]; then tc qdisc del dev "$interface" root 2>/dev/null || true; fi
+done
+REMOTE
+    latency_netem_active=0
+}
+
+assert_measured_minimum_route() {
+    local root=$1 port=$2 expected_node=$3
+    local observations selection
+    observations=$(post "$root" "$port" measure_endpoint_latencies '{"resource":"app:mesh-open"}')
+    selection=$(post "$root" "$port" select_endpoint '{"resource":"app:mesh-open"}')
+    printf '%s\n%s\n' "$observations" "$selection" | python3 -c '
+import json,sys
+observations=json.loads(sys.stdin.readline())["observations"]
+selection=json.loads(sys.stdin.readline())
+assert len(observations)==2 and all(row["reachable"] for row in observations), observations
+latencies={row["node_id"]:row["latency_millis"] for row in observations}
+assert set(latencies)=={"node-b","node-c"}, latencies
+fastest=min(latencies, key=latencies.get)
+assert fastest==sys.argv[1], (latencies,sys.argv[1])
+slowest=max(latencies, key=latencies.get)
+assert latencies[slowest]-latencies[fastest]>=50, latencies
+assert selection["latency_source"]=="measured", selection
+assert selection["node_id"]==fastest, (selection,latencies)
+print(f"Measured RTTs {latencies}; selected minimum-RTT node {fastest}")
+' "$expected_node"
+}
+
 run_cross_node_app_proxy() {
-    local source_root=$1 source_port=$2 expected_status=$3
-    ssh_vm_with_password "$source_root" "$source_port" EXPECTED_STATUS "$expected_status" <<'REMOTE'
+    local source_root=$1 source_port=$2 expected_status=$3 expected_node=${4:-node-b} username=${5:-mesh-user}
+    ssh_vm_with_password "$source_root" "$source_port" EXPECTED_STATUS "$expected_status" EXPECTED_NODE "$expected_node" USERNAME "$username" <<'REMOTE'
 set -euo pipefail
 jar=$(mktemp); headers=$(mktemp); body=$(mktemp)
 trap 'rm -f -- "$jar" "$headers" "$body"' EXIT
 login=$(curl --fail --silent --show-error --cacert /etc/homekhelper-three-ca.pem -c "$jar" \
-    -H content-type:application/json --data "$(python3 - <<'PY'
+    -H content-type:application/json --data "$(python3 - "$USERNAME" <<'PY'
 import json
-print(json.dumps({'username':'mesh-user','password':'three-node-user-password'}))
+import sys
+print(json.dumps({'username':sys.argv[1],'password':'three-node-user-password'}))
 PY
 )" https://192.168.251.1:9443/api/v1/auth/login)
 printf '192.168.251.1\tFALSE\t/\tTRUE\t0\tapp_session\tvisible-to-app\n' >> "$jar"
-status=$(curl --silent --show-error --cacert /etc/homekhelper-three-ca.pem \
+status=$(curl --silent --show-error --connect-timeout 3 --max-time 20 --cacert /etc/homekhelper-three-ca.pem \
     -D "$headers" -o "$body" -w '%{http_code}' -b "$jar" \
     "https://192.168.251.1:9443/api/v1/apps/mesh-open/proxy/health?source=mesh")
 [[ $status == "$EXPECTED_STATUS" ]] || { echo "cross-node proxy returned HTTP $status, expected $EXPECTED_STATUS: $(cat "$body")" >&2; exit 1; }
 if [[ $EXPECTED_STATUS == 200 ]]; then
-    grep -Fq 'node-b|/health?source=mesh|app_session=visible-to-app' "$body" || { cat "$body" >&2; exit 1; }
+    grep -Fq "$EXPECTED_NODE|/health?source=mesh|app_session=visible-to-app" "$body" || { cat "$body" >&2; exit 1; }
     tr -d '\r' < "$headers" | grep -qi '^set-cookie: proxy_app=isolated; HttpOnly; Path=/api/v1/apps/mesh-open/proxy$' || { cat "$headers" >&2; exit 1; }
     ! grep -qi 'homekhelper_session=' "$body" || { echo 'HomeKhelper session cookie reached the app' >&2; exit 1; }
 fi
@@ -894,6 +959,26 @@ run_cross_node_app_websocket "$vm_a" "$port_a" 101
 # latency reorder and daemon restart. With one existing session on B, least-assigned selection
 # chooses C, then equal assignments use deterministic latency-aware tie breaking.
 post "$vm_c" "$port_c" publish_endpoint_to_peer '{"node_id":"node-a","resource":"app:mesh-open","endpoint":"https://192.168.251.6:9443/","latency_millis":2}' >/dev/null
+# The minimum RTT assertion uses controlled netem on node A's guest NICs only. The large spread
+# is deliberate: B is the nearest candidate while C remains available as an alternate.
+apply_guest_latency_netem "$vm_a" "$port_a" 5ms 150ms
+assert_measured_minimum_route "$vm_a" "$port_a" node-b
+run_cross_node_app_proxy "$vm_a" "$port_a" 200 node-b mesh-user-6
+
+# Stop only B's guest HTTPS ingress. The source still has a fresh successful probe observation,
+# so this request first selects B, sees a real connection refusal, then retries the other
+# authorized node. No node-wide failure report or ACL change is used to trigger the reroute.
+ssh_vm "$vm_b" "$port_b" 'systemctl stop nginx'
+run_cross_node_app_proxy "$vm_a" "$port_a" 200 node-c mesh-user-6
+
+# Restore B and explicitly measure it again. A new subject has no sticky affinity, so its next
+# request proves a recovered, lower-RTT node is eligible for failback while the failed-over
+# subject remains safely sticky on C.
+ssh_vm "$vm_b" "$port_b" 'systemctl start nginx; for attempt in {1..20}; do if curl -fsS --connect-timeout 1 --max-time 2 --cacert /etc/homekhelper-three-ca.pem https://192.168.251.2:9443/api/v1/health >/dev/null; then exit 0; fi; sleep 0.25; done; journalctl --no-pager -u nginx -n 40 >&2; exit 1'
+assert_measured_minimum_route "$vm_a" "$port_a" node-b
+run_cross_node_app_proxy "$vm_a" "$port_a" 200 node-b mesh-user-7
+clear_guest_latency_netem "$vm_a" "$port_a"
+
 run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-2 node-c
 run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-3 node-b
 run_balanced_proxy_request "$vm_a" "$port_a" mesh-user-4 node-c
@@ -1036,4 +1121,4 @@ ssh_vm "$vm_a" "$port_a" 'test -f /var/lib/homekhelper-three-volumes/app-data/no
 ssh_vm "$vm_b" "$port_b" 'test "$(cat /var/lib/homekhelper-three-volumes/app-data/node-marker)" = nodes-three-b'
 ssh_vm "$vm_c" "$port_c" 'test "$(cat /var/lib/homekhelper-three-volumes/app-data/node-marker)" = nodes-three-c'
 
-printf '%s\n' 'Three-node isolated mesh/primary-secondary, HTTP+WebSocket ACLs, balanced sticky app sessions, latency failover, private DNS/proxy intent, and Btrfs-volume isolation gate passed.'
+printf '%s\n' 'Three-node isolated mesh/primary-secondary, HTTP+WebSocket ACLs, guest-netem minimum-RTT selection, real app-proxy transport failover/recovery, private DNS/proxy intent, and Btrfs-volume isolation gate passed.'

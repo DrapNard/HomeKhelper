@@ -51,8 +51,10 @@ readonly helper="$stage/helper"
 readonly work="$stage/data"
 readonly registry=/etc/homekhelper/container-volume-roots.json
 readonly lock=/etc/homekhelper/.container-volume-roots.lock
+readonly operation_lock="/etc/homekhelper/.container-volume-operation-copy-e2e-${token}.lock"
 readonly registry_backup="$stage/registry.backup"
 readonly lock_backup="$stage/lock.backup"
+readonly operation_lock_backup="$stage/operation-lock.backup"
 readonly source_image="$work/source.img"
 readonly target_image="$work/target.img"
 readonly source_mount="$work/source-mount"
@@ -70,6 +72,7 @@ readonly target_failure_data="$target_mount/.homekhelper/containers/$container_i
 readonly backup_snapshot_source="$source_mount/.homekhelper/containers/$container_id/backup-test"
 registry_saved=false
 lock_saved=false
+operation_lock_saved=false
 registry_written=false
 mounted_source=false
 mounted_target=false
@@ -95,6 +98,11 @@ cleanup() {
     mv -fT -- "$lock_backup" "$lock"
   elif [[ -e $lock && -f $lock ]]; then
     rm -f -- "$lock"
+  fi
+  if [[ $operation_lock_saved == true ]]; then
+    mv -fT -- "$operation_lock_backup" "$operation_lock"
+  elif [[ -e $operation_lock && -f $operation_lock ]]; then
+    rm -f -- "$operation_lock"
   fi
   if [[ -d $stage && ! -L $stage && $stage == "/var/tmp/homekhelper-storage-copy-$token" ]]; then
     rm -rf -- "$stage"
@@ -122,6 +130,11 @@ if [[ -e $lock ]]; then
   [[ -f $lock && ! -L $lock ]]
   cp -a -- "$lock" "$lock_backup"
   lock_saved=true
+fi
+if [[ -e $operation_lock ]]; then
+  [[ -f $operation_lock && ! -L $operation_lock ]]
+  cp -a -- "$operation_lock" "$operation_lock_backup"
+  operation_lock_saved=true
 fi
 
 # Both files live inside this uniquely named guest-only stage. Their loop devices are checked

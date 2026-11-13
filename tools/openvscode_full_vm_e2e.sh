@@ -8,13 +8,18 @@ set -euo pipefail
 }
 
 readonly runtime="${HOMEKHELPER_OPENVSCODE_E2E_RUNTIME:-docker}"
-readonly dashboard_origin='https://dashboard.homekhelper.test:8443'
+readonly guest_dashboard_origin='https://dashboard.homekhelper.test:8443'
+readonly dashboard_origin="${HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN:-$guest_dashboard_origin}"
+readonly public_port="${HOMEKHELPER_OPENVSCODE_E2E_PUBLIC_PORT:-8443}"
+readonly host_client="${HOMEKHELPER_OPENVSCODE_E2E_HOST_CLIENT:-0}"
 readonly image='gitpod/openvscode-server@sha256:5e7b8750749f282940a799ed59ccd02fac698ef6744f9113ac01c0ef8e76485e'
 readonly caddyfile='/etc/caddy/Caddyfile'
 readonly override='/etc/systemd/system/homekhelperd.service.d/openvscode-e2e.conf'
 readonly diagnostic_log='/var/log/homekhelper-openvscode-e2e.log'
 readonly backup_root="$(mktemp -d /tmp/homekhelper-openvscode-config.XXXXXX)"
 readonly caddy_backup="$backup_root/Caddyfile"
+readonly host_client_ready='/run/homekhelper/openvscode-host-client.ready'
+readonly host_client_done='/run/homekhelper/openvscode-host-client.done'
 caddy_existed=false
 
 umask 077
@@ -26,6 +31,19 @@ cleanup() {
   local status=$?
   if ((status != 0)); then
     printf '%s\n' 'OpenVSCode failure diagnostics (bounded, redacted):' >&2
+    journalctl --no-pager --unit=caddy.service --lines=80 --output=cat 2>/dev/null \
+      | grep -Ei 'error|failed|invalid|unknown directive|adapt|parsing' \
+      | sed -E \
+        -e 's#([?&](token|ticket|secret|password)=)[^&[:space:]]*#\1[REDACTED]#Ig' \
+        -e 's/(token|ticket|secret|password)[=:][^[:space:]]*/[REDACTED]/Ig' \
+      | tail -n 20 >&2 || true
+    journalctl --no-pager --unit=homekhelperd.service --lines=120 --output=short-iso-precise \
+      | grep -E 'OpenVSCode|homekhelperd daemon started' \
+      | tail -n 60 >&2 || true
+    if [[ -f /var/log/caddy/homekhelper-openvscode-e2e-access.json \
+      && ! -L /var/log/caddy/homekhelper-openvscode-e2e-access.json ]]; then
+      tail -n 40 /var/log/caddy/homekhelper-openvscode-e2e-access.json >&2 || true
+    fi
     journalctl --no-pager --unit=docker.service --lines=80 --output=cat 2>/dev/null \
       | sed -E \
         -e 's/hk-openvscode-[A-Za-z0-9-]+/[CONTAINER]/g' \
@@ -151,6 +169,18 @@ case "$runtime" in
   docker|podman) ;;
   *) printf '%s\n' 'HOMEKHELPER_OPENVSCODE_E2E_RUNTIME must be docker or podman.' >&2; exit 2 ;;
 esac
+[[ $host_client == 0 || $host_client == 1 ]] || {
+  printf '%s\n' 'HOMEKHELPER_OPENVSCODE_E2E_HOST_CLIENT must be 0 or 1.' >&2
+  exit 2
+}
+[[ $public_port =~ ^[0-9]{1,5}$ ]] && ((public_port > 0 && public_port <= 65535)) || {
+  printf '%s\n' 'HOMEKHELPER_OPENVSCODE_E2E_PUBLIC_PORT is invalid.' >&2
+  exit 2
+}
+if [[ $dashboard_origin != "https://dashboard.homekhelper.test:$public_port" ]]; then
+  printf '%s\n' 'Dashboard origin and advertised public port must match.' >&2
+  exit 2
+fi
 if [[ -e $override || -L $override ]]; then
   printf '%s\n' 'Refusing to overwrite an existing OpenVSCode E2E systemd override.' >&2
   exit 1
@@ -184,7 +214,7 @@ Environment=HOMEKHELPER_OPENVSCODE_ORIGIN_SUFFIX=editor.homekhelper.test
 Environment=HOMEKHELPER_DASHBOARD_ORIGIN=$dashboard_origin
 Environment=HOMEKHELPER_OPENVSCODE_IMAGE=$image
 Environment=HOMEKHELPER_OPENVSCODE_WILDCARD_TLS_ROUTE_READY=true
-Environment=HOMEKHELPER_OPENVSCODE_PUBLIC_PORT=8443
+Environment=HOMEKHELPER_OPENVSCODE_PUBLIC_PORT=$public_port
 Environment=HOMEKHELPER_OPENVSCODE_GATEWAY_LISTEN=127.0.0.1:39002
 ENVIRONMENT
 if [[ $runtime == docker ]]; then
@@ -194,8 +224,20 @@ else
 fi
 
 cat > "$caddyfile" <<'CADDY'
+# Keep this fixture compatible with Debian 13's packaged Caddy 2.6.x.
 https://dashboard.homekhelper.test:8443 {
   tls internal
+  log {
+    output file /var/log/caddy/homekhelper-openvscode-e2e-access.json
+    format filter {
+      wrap json
+      fields {
+        request>uri delete
+        request>headers delete
+        resp_headers delete
+      }
+    }
+  }
   reverse_proxy 127.0.0.1:9080
 }
 
@@ -205,6 +247,7 @@ https://*.editor.homekhelper.test:8443 {
 }
 CADDY
 
+caddy validate --config "$caddyfile" --adapter caddyfile
 systemctl daemon-reload
 systemctl restart caddy.service
 systemctl restart homekhelperd.service
@@ -213,18 +256,41 @@ systemctl is-active --quiet homekhelperd.service
 
 for _ in $(seq 1 60); do
   curl --fail --silent --insecure --resolve dashboard.homekhelper.test:8443:127.0.0.1 \
-    "$dashboard_origin/api/v1/health" >/dev/null && break
+    "$guest_dashboard_origin/api/v1/health" >/dev/null && break
   sleep 1
 done
 curl --fail --silent --insecure --resolve dashboard.homekhelper.test:8443:127.0.0.1 \
-  "$dashboard_origin/api/v1/health" >/dev/null
+  "$guest_dashboard_origin/api/v1/health" >/dev/null
 curl --fail --silent --insecure --resolve dashboard.homekhelper.test:8443:127.0.0.1 \
-  "$dashboard_origin/" >/dev/null
+  "$guest_dashboard_origin/" >/dev/null
 
 export HOMEKHELPER_OPENVSCODE_E2E_RUNTIME="$runtime"
 export HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN="$dashboard_origin"
+export HOMEKHELPER_OPENVSCODE_E2E_PUBLIC_PORT="$public_port"
 export HOMEKHELPER_OPENVSCODE_E2E_PASSWORD="${HOMEKHELPER_OPENVSCODE_E2E_PASSWORD:?supply the disposable guest administrator password}"
 test -s /tmp/openvscode_browser_vm_e2e.py
-python3 /tmp/openvscode_browser_vm_e2e.py
+if [[ $host_client == 1 ]]; then
+  rm -f -- "$host_client_ready" "$host_client_done"
+  install --directory --mode 0755 /run/homekhelper
+  touch "$host_client_ready"
+  printf 'OpenVSCode guest ready: caddy_port=8443 public_origin=%s\n' "$dashboard_origin"
+  for _ in $(seq 1 900); do
+    [[ -f $host_client_done ]] && break
+    sleep 1
+  done
+  if [[ ! -f $host_client_done ]]; then
+    printf '%s\n' 'Host browser did not report completion before the E2E deadline.'
+    exit 1
+  fi
+  result=$(<"$host_client_done")
+  rm -f -- "$host_client_ready" "$host_client_done"
+  [[ $result == passed ]] || {
+    printf '%s\n' 'Host Chromium/CDP E2E reported failure.'
+    exit 1
+  }
+  printf 'OpenVSCode external host browser phase completed (%s).\n' "$runtime"
+else
+  python3 /tmp/openvscode_browser_vm_e2e.py
+fi
 
 printf 'OpenVSCode full guest E2E passed (%s, %s).\n' "$runtime" "$image"

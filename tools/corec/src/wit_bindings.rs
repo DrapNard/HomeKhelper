@@ -1,17 +1,22 @@
 //! Fail-closed WIT record binding and operation-schema generator for the flat core-Wasm JSON ABI.
 //!
 //! This is deliberately a parser for a small source subset, not a WebAssembly component parser.
-//! It extracts named WIT records composed of primitive fields, optional fields, and lists of
-//! primitives.
+//! It extracts named WIT records composed of primitive fields, optional fields, lists of
+//! primitives or simple WIT enums, and references to simple WIT enums.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 pub fn generate_record(wit: &str, requested: &str) -> Result<(String, Vec<u8>)> {
     let tokens = tokenize(wit)?;
     let requested = normalize_type_name(requested)?;
-    let records = parse_records(&tokens)?;
+    let enums = parse_enums(&tokens)?;
+    let records = parse_records(&tokens, &enums)?;
     let mut selected = None;
     for record in records {
         if normalize_type_name(&record.name)? == requested {
@@ -71,7 +76,57 @@ struct WitRecord {
     fields: Vec<(String, ValueType)>,
 }
 
-fn parse_records(tokens: &[String]) -> Result<Vec<WitRecord>> {
+fn parse_enums(tokens: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut enums = BTreeMap::new();
+    let mut cursor = 0;
+    while cursor < tokens.len() {
+        if tokens[cursor] != "enum" {
+            cursor += 1;
+            continue;
+        }
+        let name = tokens
+            .get(cursor + 1)
+            .context("WIT enum is missing its name")?
+            .clone();
+        validate_wit_identifier(&name)?;
+        if tokens.get(cursor + 2).map(String::as_str) != Some("{") {
+            bail!("WIT enum {name:?} must use a value block")
+        }
+        cursor += 3;
+        let mut values = Vec::new();
+        let mut seen = BTreeSet::new();
+        while tokens.get(cursor).map(String::as_str) != Some("}") {
+            let value = tokens
+                .get(cursor)
+                .context("unterminated WIT enum value block")?
+                .clone();
+            validate_wit_identifier(&value)?;
+            if !seen.insert(value.clone()) {
+                bail!("duplicate value {value:?} in WIT enum {name:?}")
+            }
+            values.push(value);
+            cursor += 1;
+            if tokens.get(cursor).map(String::as_str) == Some(",") {
+                cursor += 1;
+            } else if tokens.get(cursor).map(String::as_str) != Some("}") {
+                bail!("WIT enum values must be comma-separated")
+            }
+        }
+        if values.is_empty() || values.len() > 32 {
+            bail!("WIT enum {name:?} must declare between 1 and 32 values")
+        }
+        if enums.insert(name.clone(), values).is_some() {
+            bail!("duplicate WIT enum {name:?}")
+        }
+        cursor += 1;
+    }
+    Ok(enums)
+}
+
+fn parse_records(
+    tokens: &[String],
+    enums: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<WitRecord>> {
     let mut records = Vec::new();
     let mut seen_records = BTreeSet::new();
     let mut cursor = 0;
@@ -106,7 +161,7 @@ fn parse_records(tokens: &[String]) -> Result<Vec<WitRecord>> {
             if tokens.get(cursor + 1).map(String::as_str) != Some(":") {
                 bail!("WIT field {field:?} in {name:?} is missing its type")
             }
-            let (field_type, next) = parse_field_type(tokens, cursor + 2)?;
+            let (field_type, next) = parse_field_type(tokens, cursor + 2, enums)?;
             fields.push((field, field_type));
             cursor = next;
             if tokens.get(cursor).map(String::as_str) == Some(",") {
@@ -130,6 +185,7 @@ enum ValueType {
     Boolean,
     Integer,
     Number,
+    Enum(Vec<String>),
     Array(Box<ValueType>),
     Optional(Box<ValueType>),
 }
@@ -141,6 +197,7 @@ impl ValueType {
             Self::Boolean => "boolean",
             Self::Integer => "integer",
             Self::Number => "number",
+            Self::Enum(_) => "string",
             Self::Array(_) => "array",
             Self::Optional(_) => unreachable!("optional fields are represented by omission"),
         }
@@ -154,11 +211,16 @@ fn value_type_schema(ty: &ValueType) -> Value {
             "items": value_type_schema(item),
         }),
         ValueType::Optional(_) => unreachable!("optional fields are represented by omission"),
+        ValueType::Enum(values) => json!({"type": "string", "enum": values}),
         primitive => json!({"type": primitive.json_schema_name()}),
     }
 }
 
-fn parse_field_type(tokens: &[String], cursor: usize) -> Result<(ValueType, usize)> {
+fn parse_field_type(
+    tokens: &[String],
+    cursor: usize,
+    enums: &BTreeMap<String, Vec<String>>,
+) -> Result<(ValueType, usize)> {
     let token = tokens.get(cursor).context("WIT field type is missing")?;
     let primitive = match token.as_str() {
         "string" => Some(ValueType::String),
@@ -172,11 +234,14 @@ fn parse_field_type(tokens: &[String], cursor: usize) -> Result<(ValueType, usiz
     if let Some(ty) = primitive {
         return Ok((ty, cursor + 1));
     }
+    if let Some(values) = enums.get(token) {
+        return Ok((ValueType::Enum(values.clone()), cursor + 1));
+    }
     if token == "list" {
         if tokens.get(cursor + 1).map(String::as_str) != Some("<") {
-            bail!("WIT list field must use list<primitive>")
+            bail!("WIT list field must use list<primitive-or-enum>")
         }
-        let (item, next) = parse_field_type(tokens, cursor + 2)?;
+        let (item, next) = parse_field_type(tokens, cursor + 2, enums)?;
         if matches!(item, ValueType::Array(_) | ValueType::Optional(_)) {
             bail!("nested WIT lists are not supported in generated operation schemas")
         }
@@ -189,7 +254,7 @@ fn parse_field_type(tokens: &[String], cursor: usize) -> Result<(ValueType, usiz
         if tokens.get(cursor + 1).map(String::as_str) != Some("<") {
             bail!("WIT option field must use option<primitive-or-list>")
         }
-        let (inner, next) = parse_field_type(tokens, cursor + 2)?;
+        let (inner, next) = parse_field_type(tokens, cursor + 2, enums)?;
         if matches!(inner, ValueType::Optional(_)) {
             bail!("nested WIT options are not supported in generated operation schemas")
         }
@@ -357,6 +422,36 @@ mod tests {
     }
 
     #[test]
+    fn generates_bounded_wit_enum_fields_and_optional_enum_bindings() {
+        let wit = include_str!("../../../crates/homekhelper-wasm-sdk/wit/enum-guest.wit");
+        let (rust, schema) = generate_record(wit, "access-request").unwrap();
+        assert_eq!(
+            rust,
+            include_str!("../../../crates/homekhelper-wasm-sdk/src/generated_enum_input.rs")
+        );
+        assert_eq!(
+            schema.as_slice(),
+            &include_bytes!("../../../crates/homekhelper-wasm-sdk/src/enum-input.schema.json")[..]
+        );
+        assert!(rust.contains("pub enum Mode {"));
+        assert!(rust.contains("pub mode: Mode"));
+        assert!(rust.contains("pub fallback: Option<Fallback>"));
+        assert!(rust.contains("#[serde(rename = \"read-only\")]\n    ReadOnly,"));
+        let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+        assert_eq!(schema["required"], serde_json::json!(["mode"]));
+        assert_eq!(
+            schema["properties"]["mode"]["enum"],
+            serde_json::json!(["read-only", "read-write"])
+        );
+        assert_eq!(schema["properties"]["fallback"]["type"], "string");
+        assert!(generate_record(
+            "package x:y; interface i { enum mode { read, read, } record input { value: mode, } }",
+            "input"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn generates_primitive_array_schema_and_guest_collection_type() {
         let wit = "package x:y; interface i { record input { tags: list<string>, retries: s64, } }";
         let (rust, schema) = generate_record(wit, "Input").unwrap();
@@ -365,6 +460,44 @@ mod tests {
         let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
         assert_eq!(schema["properties"]["tags"]["items"]["type"], "string");
         assert_eq!(schema["properties"]["retries"]["type"], "integer");
+    }
+
+    #[test]
+    fn generates_enum_array_schema_guest_type_and_host_validation() {
+        let wit = "package x:y; interface i { enum permission { view, edit, } record input { permissions: list<permission>, } }";
+        let (rust, schema) = generate_record(wit, "input").unwrap();
+        assert!(rust.contains("pub enum PermissionsItem {"));
+        assert!(rust.contains("pub permissions: Vec<PermissionsItem>"));
+        assert!(rust.contains("#[serde(rename = \"view\")]\n    View,"));
+        let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+        assert_eq!(
+            schema,
+            serde_json::json!({
+                "title": "input",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["permissions"],
+                "properties": {
+                    "permissions": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["view", "edit"]}
+                    }
+                }
+            })
+        );
+        homekhelper_plugin_api::validate_operation_input_schema(&schema).unwrap();
+        homekhelper_plugin_api::validate_operation_input(
+            &schema,
+            &serde_json::json!({"permissions":["view", "edit"]}),
+        )
+        .unwrap();
+        assert!(
+            homekhelper_plugin_api::validate_operation_input(
+                &schema,
+                &serde_json::json!({"permissions":["admin"]}),
+            )
+            .is_err()
+        );
     }
 
     #[test]

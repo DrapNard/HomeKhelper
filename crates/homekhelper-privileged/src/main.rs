@@ -27,7 +27,7 @@ use std::os::fd::AsRawFd;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -58,6 +58,11 @@ const BACKUP_SNAPSHOT_LEASES_FILE: &str = "/etc/homekhelper/backup-snapshot-leas
 /// Durable desired state for explicitly enabled, HomeKhelper-owned inbound HTTPS rules. The
 /// privileged service reapplies this exact set at startup after distro firewall restoration.
 const EXTERNAL_FIREWALL_STATE_FILE: &str = "/var/lib/homekhelper-privileged/external-firewall.json";
+// The unprivileged share client waits five seconds for a helper reply. Keep Samba identity
+// commands below that transport deadline so a stuck local passdb tool is killed and reaped
+// before the caller gives up and retries.
+const SAMBA_ACCOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const SAMBA_ACCOUNT_LIST_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const LEGACY_EXTERNAL_FIREWALL_STATE_FILE: &str =
     "/var/lib/homekhelper/privileged-external-firewall.json";
 
@@ -1855,6 +1860,24 @@ fn apply_external_firewall_rules(bindings: &[ExternalFirewallBinding]) -> Result
     )
 }
 
+fn samba_account_exists_in_listing(
+    command_succeeded: bool,
+    output: &BoundedCapture,
+    username: &str,
+) -> Result<bool> {
+    if !command_succeeded {
+        bail!("Samba passdb listing failed")
+    }
+    if output.exceeded {
+        bail!("Samba passdb listing exceeds its output limit")
+    }
+    Ok(output.bytes.split(|byte| *byte == b'\n').any(|line| {
+        line.iter()
+            .position(|byte| *byte == b':')
+            .is_some_and(|separator| &line[..separator] == username.as_bytes())
+    }))
+}
+
 impl SystemActions for LinuxActions {
     fn apply_external_firewall(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
         apply_external_firewall_rules(bindings)
@@ -1887,10 +1910,17 @@ impl SystemActions for LinuxActions {
         for account in accounts {
             // `smbpasswd -a` requires a pre-existing Unix account. Check it explicitly so this
             // narrow API cannot become an unexpected host-account provisioning mechanism.
-            let exists = system_command("/usr/bin/getent")
+            let mut lookup = system_command("/usr/bin/getent")
                 .args(["passwd", &account.username])
-                .status()
-                .context("check local Samba account identity")?;
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("start local account lookup for Samba provisioning")?;
+            let exists = wait_for_child_with_timeout(
+                &mut lookup,
+                SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+                "local account lookup for Samba provisioning",
+            )?;
             if !exists.success() {
                 bail!("local account {} does not exist", account.username)
             }
@@ -1902,19 +1932,35 @@ impl SystemActions for LinuxActions {
                 .stderr(Stdio::null())
                 .spawn()
                 .context("start Samba account provisioning")?;
-            let mut stdin = child.stdin.take().context("open Samba password input")?;
+            let Some(mut stdin) = child.stdin.take() else {
+                let _ = wait_for_child_with_timeout(
+                    &mut child,
+                    Duration::ZERO,
+                    "clean up Samba provisioning without password input",
+                );
+                bail!("open Samba password input")
+            };
             // smbpasswd reads the password twice. It is never passed through argv, a file, or a
             // log, and the child is waited on before this transient buffer is dropped.
-            stdin
+            let password_write = stdin
                 .write_all(account.password.as_bytes())
                 .and_then(|()| stdin.write_all(b"\n"))
                 .and_then(|()| stdin.write_all(account.password.as_bytes()))
-                .and_then(|()| stdin.write_all(b"\n"))
-                .context("write Samba password input")?;
+                .and_then(|()| stdin.write_all(b"\n"));
             drop(stdin);
-            let status = child
-                .wait()
-                .context("wait for Samba account provisioning")?;
+            if let Err(error) = password_write {
+                let _ = wait_for_child_with_timeout(
+                    &mut child,
+                    Duration::ZERO,
+                    "clean up Samba provisioning after password input failed",
+                );
+                return Err(error).context("write Samba password input");
+            }
+            let status = wait_for_child_with_timeout(
+                &mut child,
+                SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+                "Samba account provisioning",
+            )?;
             if !status.success() {
                 bail!("Samba account provisioning failed")
             }
@@ -1930,10 +1976,17 @@ impl SystemActions for LinuxActions {
             if !self.samba_account_exists(username)? {
                 continue;
             }
-            let status = system_command("/usr/bin/pdbedit")
+            let mut child = system_command("/usr/bin/pdbedit")
                 .args(["-x", username])
-                .status()
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
                 .context("remove Samba passdb account")?;
+            let status = wait_for_child_with_timeout(
+                &mut child,
+                SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+                "Samba passdb removal",
+            )?;
             if !status.success() {
                 bail!("Samba passdb removal failed for {username}")
             }
@@ -1942,13 +1995,29 @@ impl SystemActions for LinuxActions {
     }
 
     fn samba_account_exists(&self, username: &str) -> Result<bool> {
-        let status = system_command("/usr/bin/pdbedit")
-            .args(["-L", "-u", username])
-            .stdout(Stdio::null())
+        let mut child = system_command("/usr/bin/pdbedit")
+            .args(["-L"])
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .context("inspect Samba account")?;
-        Ok(status.success())
+        let stdout = child
+            .stdout
+            .take()
+            .context("capture Samba account listing")?;
+        let stdout_capture =
+            std::thread::spawn(move || drain_bounded(stdout, SAMBA_ACCOUNT_LIST_OUTPUT_LIMIT));
+        let status_result = wait_for_child_with_timeout(
+            &mut child,
+            SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+            "Samba passdb listing",
+        );
+        // The child is killed and reaped by the timeout path before its pipe reader is joined.
+        // Always join so the bounded reader cannot outlive this request.
+        let output_result = join_capture(stdout_capture, "Samba account listing");
+        let status = status_result?;
+        let output = output_result?;
+        samba_account_exists_in_listing(status.success(), &output, username)
     }
 
     fn reload_nfs(&self) -> Result<()> {
@@ -2180,6 +2249,34 @@ impl SystemActions for LinuxActions {
     }
 
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
+        let operation_locks = if matches!(
+            &request.action,
+            ContainerAction::Create
+                | ContainerAction::Start
+                | ContainerAction::Stop
+                | ContainerAction::Restart
+                | ContainerAction::Remove
+                | ContainerAction::Rename
+                | ContainerAction::PurgeManagedVolumes
+                | ContainerAction::SetManagedVolumeCompression
+                | ContainerAction::RecompressManagedVolume
+        ) {
+            let id = request
+                .id
+                .context("container operation lock requires a container id")?;
+            let mut ids = vec![id];
+            if matches!(&request.action, ContainerAction::Rename) {
+                ids.push(
+                    request
+                        .new_id
+                        .context("container rename operation lock requires a destination id")?,
+                );
+            }
+            Some(managed_container_operation_locks(&ids)?)
+        } else {
+            None
+        };
+        let _operation_locks = operation_locks;
         let ContainerCommand {
             runtime,
             action,
@@ -4984,6 +5081,76 @@ fn container_runtime_has_id(binary: &str, id: &str) -> Result<bool> {
     Ok(output.lines().any(|name| name == id))
 }
 
+#[derive(Deserialize)]
+struct ContainerRuntimeMount {
+    #[serde(rename = "Source")]
+    source: String,
+}
+
+fn container_runtime_inspect(binary: &str, format: &str, id: &str) -> Result<String> {
+    let mut child = system_command(binary)
+        .args(["inspect", "--format", format, id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("inspect managed-volume source workload")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("managed-volume workload inspect stdout was not captured")?;
+    let captured = std::thread::spawn(move || drain_bounded(stdout, 64 * 1024));
+    let status_result = wait_for_child_with_timeout(
+        &mut child,
+        Duration::from_secs(30),
+        "inspect managed-volume source workload",
+    );
+    let captured_result = join_capture(captured, "managed-volume workload inspect");
+    let status = status_result?;
+    let captured = captured_result?;
+    if captured.exceeded {
+        bail!("managed-volume workload inspection exceeded its response limit")
+    }
+    if !status.success() {
+        bail!("container runtime could not inspect the managed-volume source workload")
+    }
+    String::from_utf8(captured.bytes).context("managed-volume workload inspection is not UTF-8")
+}
+
+fn container_runtime_is_running(binary: &str, id: &str) -> Result<bool> {
+    parse_container_runtime_running_state(&container_runtime_inspect(
+        binary,
+        "{{.State.Running}}",
+        id,
+    )?)
+}
+
+fn parse_container_runtime_running_state(output: &str) -> Result<bool> {
+    match output.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => bail!("container runtime returned an invalid workload running state"),
+    }
+}
+
+fn container_runtime_has_managed_source_mount(
+    binary: &str,
+    id: &str,
+    expected_source: &Path,
+) -> Result<bool> {
+    let output = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
+    container_runtime_mounts_include_source(&output, expected_source)
+}
+
+fn container_runtime_mounts_include_source(output: &str, expected_source: &Path) -> Result<bool> {
+    let mounts: Option<Vec<ContainerRuntimeMount>> =
+        serde_json::from_str(output).context("parse managed-volume workload mount inventory")?;
+    let expected_source = fs::canonicalize(expected_source)
+        .context("canonicalize managed-volume source subvolume")?;
+    Ok(mounts.unwrap_or_default().into_iter().any(|mount| {
+        fs::canonicalize(mount.source).is_ok_and(|actual_source| actual_source == expected_source)
+    }))
+}
+
 /// Inspect only the runtime's compact network map before connecting or disconnecting a workload.
 /// This makes the typed attachment operations retry-safe without exposing full container inspect
 /// data or accepting caller-provided runtime arguments.
@@ -5653,6 +5820,77 @@ fn with_container_volume_registry_lock<T>(operation: impl FnOnce() -> Result<T>)
     result
 }
 
+/// Serialize runtime lifecycle changes against operations on the matching managed data volume.
+/// Without this lock a container could start after a migration's "stopped" check and keep
+/// writing while Btrfs snapshots/copies or receipt-bound rollback are in progress. The lock is
+/// keyed only by the validated container id so Docker and Podman cannot race over the same path.
+fn managed_container_operation_lock(container: &str) -> Result<File> {
+    let mut locks = managed_container_operation_locks(&[container])?;
+    locks
+        .pop()
+        .context("managed container operation lock was not acquired")
+}
+
+fn managed_container_operation_locks(containers: &[&str]) -> Result<Vec<File>> {
+    let parent = Path::new(CONTAINER_VOLUME_ROOTS_FILE)
+        .parent()
+        .context("managed volume registry has no parent directory")?;
+    validate_root_owned_registry_parent(parent)?;
+    managed_container_operation_locks_at(parent, containers)
+}
+
+fn managed_container_operation_locks_at(parent: &Path, containers: &[&str]) -> Result<Vec<File>> {
+    let mut containers = containers.to_vec();
+    containers.sort_unstable();
+    containers.dedup();
+    containers
+        .into_iter()
+        .map(|container| managed_container_operation_lock_at(parent, container))
+        .collect()
+}
+
+fn managed_container_operation_lock_at(parent: &Path, container: &str) -> Result<File> {
+    if container.is_empty()
+        || container.len() > 128
+        || !container
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("managed container operation lock id is invalid")
+    }
+    let parent_metadata = fs::symlink_metadata(parent)
+        .context("inspect managed container operation lock directory")?;
+    if parent_metadata.file_type().is_symlink()
+        || !parent_metadata.is_dir()
+        || parent_metadata.mode() & 0o022 != 0
+    {
+        bail!("managed container operation lock directory is not secure")
+    }
+    let lock_path = parent.join(format!(".container-volume-operation-{container}.lock"));
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .context("open managed container operation lock")?;
+    let metadata = fs::symlink_metadata(&lock_path)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != parent_metadata.uid()
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("managed container operation lock is not securely owned")
+    }
+    // SAFETY: the returned File owns this descriptor and retains the exclusive flock until it is
+    // dropped, including across the runtime/storage operation protected by the caller.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("lock managed container volume operation");
+    }
+    Ok(lock)
+}
+
 fn validate_root_owned_registry_parent(parent: &Path) -> Result<()> {
     let metadata =
         fs::symlink_metadata(parent).context("inspect managed volume registry parent")?;
@@ -5967,15 +6205,31 @@ fn set_btrfs_compression(path: &str, algorithm: &str) -> Result<()> {
 /// and the kernel-checked send/receive stream. The source is deliberately retained until an
 /// administrator verifies the destination and separately chooses to retire the old copy.
 fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
+    let mut operation_ids = vec![copy.container.as_str()];
+    if let Some(stopped_container) = &copy.stopped_container {
+        operation_ids.push(stopped_container);
+    }
+    // The replacement's rollback container and its public app ID are locked together in a
+    // stable order. A typed Start/Restart for either name cannot run while this copy checks
+    // runtime state, snapshots the source, or publishes the received subvolume.
+    let _operation_locks = managed_container_operation_locks(&operation_ids)?;
     let binary = match copy.runtime {
         ContainerRuntime::Docker => "/usr/bin/docker",
         ContainerRuntime::Podman => "/usr/bin/podman",
     };
-    if container_runtime_has_id(binary, &copy.container)? {
-        bail!("remove the workload before copying its managed volume")
-    }
 
     with_container_volume_registry_lock(|| {
+        if container_runtime_has_id(binary, &copy.container)? {
+            bail!("remove the workload before copying its managed volume")
+        }
+        if let Some(stopped_container) = &copy.stopped_container {
+            if !container_runtime_has_id(binary, stopped_container)? {
+                bail!("stopped rollback workload is unavailable for managed-volume copy")
+            }
+            if container_runtime_is_running(binary, stopped_container)? {
+                bail!("stop the rollback workload before copying its managed volume")
+            }
+        }
         let source_root = managed_volume_root(Some(&copy.source_root))?;
         let target_root = managed_volume_root(Some(&copy.target_root))?;
         validate_distinct_managed_volume_roots(&source_root, &target_root)?;
@@ -5986,6 +6240,11 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
         let source_container = managed_container_root(&source_root, &copy.container, false)?;
         let source = source_container.join(&copy.volume);
         validate_existing_managed_subvolume(&source, &source_container)?;
+        if let Some(stopped_container) = &copy.stopped_container {
+            if !container_runtime_has_managed_source_mount(binary, stopped_container, &source)? {
+                bail!("stopped rollback workload does not mount the selected source volume")
+            }
+        }
 
         let target_container_path = target_root.join(&copy.container);
         let target_container_preexisting = match fs::symlink_metadata(&target_container_path) {
@@ -6119,6 +6378,7 @@ fn parse_btrfs_subvolume_uuid(output: &str) -> Result<String> {
 
 fn rollback_managed_volume_copy(rollback: &ManagedVolumeCopyRollback) -> Result<bool> {
     homekhelper_privileged::validate_managed_volume_copy_rollback(rollback)?;
+    let _operation_lock = managed_container_operation_lock(&rollback.container)?;
     let binary = match rollback.runtime {
         ContainerRuntime::Docker => "/usr/bin/docker",
         ContainerRuntime::Podman => "/usr/bin/podman",
@@ -6193,6 +6453,7 @@ fn remove_copy_destination_after_receipt(
 /// workload may exist while the old path is removed.
 fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
     homekhelper_privileged::validate_managed_volume_retirement(retirement)?;
+    let _operation_lock = managed_container_operation_lock(&retirement.container)?;
     let binary = match retirement.runtime {
         ContainerRuntime::Docker => "/usr/bin/docker",
         ContainerRuntime::Podman => "/usr/bin/podman",
@@ -6246,6 +6507,7 @@ fn retire_verified_managed_volume_source(
 }
 
 fn recover_managed_volume_copies(recovery: &ManagedVolumeCopyRecovery) -> Result<usize> {
+    let _operation_lock = managed_container_operation_lock(&recovery.container)?;
     let binary = match recovery.runtime {
         ContainerRuntime::Docker => "/usr/bin/docker",
         ContainerRuntime::Podman => "/usr/bin/podman",
@@ -6283,6 +6545,7 @@ fn create_managed_backup_snapshot(
 ) -> Result<ManagedBackupSnapshotLease> {
     homekhelper_privileged::validate_managed_backup_volume_source(source)?;
     homekhelper_privileged::validate_managed_backup_snapshot_lease_id(lease_id)?;
+    let _operation_lock = managed_container_operation_lock(&source.app_id)?;
     // A repeated request may be a retry after the first response was lost. Its snapshot is
     // already immutable, so do not stop the workload a second time.
     let existing = with_container_volume_registry_lock(|| {
@@ -7588,6 +7851,25 @@ mod tests {
     }
 
     #[test]
+    fn samba_removal_lookup_fails_closed_on_passdb_errors_and_truncation() {
+        let listing = BoundedCapture {
+            bytes: b"family:1000:Family\nfamily-friend:1001:Friend\n".to_vec(),
+            exceeded: false,
+        };
+
+        assert!(samba_account_exists_in_listing(true, &listing, "family").unwrap());
+        assert!(!samba_account_exists_in_listing(true, &listing, "famil").unwrap());
+        assert!(!samba_account_exists_in_listing(true, &listing, "missing").unwrap());
+        assert!(samba_account_exists_in_listing(false, &listing, "family").is_err());
+
+        let truncated = BoundedCapture {
+            bytes: listing.bytes.clone(),
+            exceeded: true,
+        };
+        assert!(samba_account_exists_in_listing(true, &truncated, "family").is_err());
+    }
+
+    #[test]
     fn container_runtime_child_is_killed_and_reaped_after_timeout() {
         let mut child = Command::new("/bin/sleep")
             .arg("30")
@@ -7613,6 +7895,31 @@ mod tests {
     }
 
     #[test]
+    fn stalled_samba_account_command_is_killed_before_the_client_deadline() {
+        let mut child = system_command("/bin/sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+
+        let error = wait_for_child_with_timeout(
+            &mut child,
+            SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+            "Samba account command",
+        )
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("Samba account command timed out"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "timed-out Samba command was not reaped"
+        );
+    }
+
+    #[test]
     fn container_action_timeouts_allow_image_pulls_longer_than_local_queries() {
         assert!(
             container_action_timeout(&ContainerAction::PullImage)
@@ -7622,6 +7929,133 @@ mod tests {
             container_action_timeout(&ContainerAction::List),
             Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    fn managed_container_operation_lock_serializes_same_id_without_blocking_other_ids() {
+        let parent = std::env::temp_dir().join(format!(
+            "homekhelper-volume-lock-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&parent).unwrap();
+
+        let held = managed_container_operation_lock_at(&parent, "media-app").unwrap();
+        let unrelated = managed_container_operation_lock_at(&parent, "other-app").unwrap();
+        drop(unrelated);
+
+        let worker_parent = parent.clone();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            let lock = managed_container_operation_lock_at(&worker_parent, "media-app").unwrap();
+            acquired_tx.send(()).unwrap();
+            drop(lock);
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(acquired_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(held);
+        acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+
+        assert!(managed_container_operation_lock_at(&parent, "../outside").is_err());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn stopped_rollback_container_start_cannot_mutate_source_during_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-volume-copy-lock-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lock_root = root.join("locks");
+        fs::create_dir_all(&lock_root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        fs::write(&source, "stable source snapshot").unwrap();
+
+        let copy_locks = managed_container_operation_locks_at(
+            &lock_root,
+            &["media-app", "hk-rb-0123456789abcdef01234567"],
+        )
+        .unwrap();
+        let worker_lock_root = lock_root.clone();
+        let worker_source = source.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let start_worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _start_lock = managed_container_operation_locks_at(
+                &worker_lock_root,
+                &["hk-rb-0123456789abcdef01234567"],
+            )
+            .unwrap();
+            fs::write(worker_source, "late concurrent write").unwrap();
+            started_tx.send(()).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(started_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        fs::write(&destination, fs::read(&source).unwrap()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "stable source snapshot"
+        );
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "stable source snapshot"
+        );
+        drop(copy_locks);
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        start_worker.join().unwrap();
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "late concurrent write"
+        );
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "stable source snapshot",
+            "the simulated concurrent start cannot alter the copied source snapshot"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_source_mount_and_runtime_state_are_parsed_exactly() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-volume-mount-check-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let expected = root.join("app").join("config");
+        fs::create_dir_all(&expected).unwrap();
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+
+        let matching_mount = serde_json::json!([{"Source": expected.to_string_lossy()}]);
+        let other_mount = serde_json::json!([{"Source": other.to_string_lossy()}]);
+        assert!(
+            container_runtime_mounts_include_source(&matching_mount.to_string(), &expected)
+                .unwrap()
+        );
+        assert!(
+            !container_runtime_mounts_include_source(&other_mount.to_string(), &expected).unwrap()
+        );
+        assert!(!container_runtime_mounts_include_source("null", &expected).unwrap());
+        assert!(container_runtime_mounts_include_source("not-json", &expected).is_err());
+
+        assert!(parse_container_runtime_running_state("true\n").unwrap());
+        assert!(!parse_container_runtime_running_state("false\n").unwrap());
+        assert!(parse_container_runtime_running_state("unknown").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     struct FakeSnapshotContainer {

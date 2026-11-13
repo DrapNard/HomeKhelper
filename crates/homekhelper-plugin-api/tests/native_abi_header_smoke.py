@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[3]
 INCLUDE = ROOT / "crates/homekhelper-plugin-api/include"
 TESTS = ROOT / "crates/homekhelper-plugin-api/tests"
 EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo.c"
+V2_EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo_v2.c"
+MISMATCH_EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_bad_operations_v2.c"
 
 
 def compiler(variable: str, fallback: str) -> list[str]:
@@ -37,6 +39,14 @@ def main() -> None:
         compiler("CC", "cc")
         + ["-std=c11", *common, str(TESTS / "native_abi_header_smoke.c"), str(EXAMPLE)],
         "C11 ABI header and echo example",
+    )
+    check(
+        compiler("CC", "cc") + ["-std=c11", *common, str(V2_EXAMPLE)],
+        "C11 V2 host-function example",
+    )
+    check(
+        compiler("CC", "cc") + ["-std=c11", *common, str(MISMATCH_EXAMPLE)],
+        "C11 ABI-mismatch fixture",
     )
     check(
         compiler("CXX", "c++")

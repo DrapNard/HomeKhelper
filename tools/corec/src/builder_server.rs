@@ -10,7 +10,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Response, StatusCode, header},
-    routing::post,
+    routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 #[cfg(unix)]
@@ -50,6 +50,17 @@ struct BuilderState {
     generation_key: Arc<SigningKey>,
     response_key: Arc<SigningKey>,
     auth_token: Arc<[u8]>,
+}
+
+#[derive(Serialize)]
+struct BuilderHealthSnapshot {
+    status: &'static str,
+    build_busy: bool,
+    cache_entries: i64,
+    cache_entry_limit: i64,
+    cached_response_bytes: i64,
+    cache_byte_limit: i64,
+    largest_response_headroom_bytes: i64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -259,7 +270,17 @@ pub(super) fn serve(config: BuilderConfig) -> Result<()> {
              request_sha256 TEXT NOT NULL,
              response_json BLOB NOT NULL,
              PRIMARY KEY(operation, request_id)
+         );
+         CREATE TABLE IF NOT EXISTS builder_cache_stats (
+             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+             response_count INTEGER NOT NULL CHECK(response_count >= 0),
+             response_bytes INTEGER NOT NULL CHECK(response_bytes >= 0)
          );",
+    )?;
+    connection.execute(
+        "INSERT OR IGNORE INTO builder_cache_stats(singleton, response_count, response_bytes)
+         SELECT 1, COUNT(*), COALESCE(SUM(length(response_json)), 0) FROM builder_responses",
+        [],
     )?;
     drop(connection);
 
@@ -272,6 +293,7 @@ pub(super) fn serve(config: BuilderConfig) -> Result<()> {
         auth_token,
     };
     let app = Router::new()
+        .route("/healthz", get(builder_health))
         .route("/api/v1/plugins/build", post(handle_request))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(state);
@@ -282,6 +304,70 @@ pub(super) fn serve(config: BuilderConfig) -> Result<()> {
         let listener = tokio::net::TcpListener::bind(bind).await?;
         axum::serve(listener, app).await?;
         Ok::<(), anyhow::Error>(())
+    })
+}
+
+async fn builder_health(State(state): State<BuilderState>) -> Response<String> {
+    match builder_health_snapshot(&state) {
+        Ok(snapshot) => {
+            let status = if snapshot.status == "full" {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            };
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_string(&snapshot).unwrap_or_else(|_| {
+                    r#"{"status":"unhealthy","reason":"response_serialization_failed"}"#.into()
+                }))
+                .unwrap_or_else(|_| {
+                    failure(StatusCode::INTERNAL_SERVER_ERROR, "health response error")
+                })
+        }
+        Err(_) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "builder state is unavailable or failed its integrity check",
+        ),
+    }
+}
+
+fn builder_health_snapshot(state: &BuilderState) -> Result<BuilderHealthSnapshot> {
+    for directory in [&state.config.state_directory, &state.config.base_cache] {
+        let metadata = fs::symlink_metadata(directory)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("builder health found an unsafe service directory")
+        }
+        validate_private_directory(directory, &metadata)?;
+    }
+    let database_path = state.config.state_directory.join("requests.sqlite3");
+    let database = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let (cache_entries, cached_response_bytes): (i64, i64) = database.query_row(
+        "SELECT response_count, response_bytes FROM builder_cache_stats WHERE singleton = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let largest_response_headroom_bytes = CACHE_BYTE_LIMIT.saturating_sub(cached_response_bytes);
+    let full = cache_entries >= CACHE_ENTRY_LIMIT || largest_response_headroom_bytes == 0;
+    let near_limit = cache_entries >= CACHE_ENTRY_LIMIT - 8
+        || largest_response_headroom_bytes < RESPONSE_LIMIT as i64;
+    Ok(BuilderHealthSnapshot {
+        status: if full {
+            "full"
+        } else if near_limit {
+            "near_limit"
+        } else {
+            "ready"
+        },
+        build_busy: state.gate.available_permits() == 0,
+        cache_entries,
+        cache_entry_limit: CACHE_ENTRY_LIMIT,
+        cached_response_bytes,
+        cache_byte_limit: CACHE_BYTE_LIMIT,
+        largest_response_headroom_bytes,
     })
 }
 
@@ -816,7 +902,6 @@ fn restore_unchanged_base_payloads(
         current: &Path,
         output: &Path,
         excluded: &std::collections::BTreeSet<String>,
-        retained_payloads: &std::collections::BTreeSet<String>,
         replacement_payloads: &std::collections::BTreeSet<String>,
     ) -> Result<()> {
         for entry in fs::read_dir(current)? {
@@ -836,7 +921,6 @@ fn restore_unchanged_base_payloads(
                     &source_path,
                     output,
                     excluded,
-                    retained_payloads,
                     replacement_payloads,
                 )?;
                 continue;
@@ -865,7 +949,6 @@ fn restore_unchanged_base_payloads(
         base,
         output,
         &excluded,
-        &retained_payloads,
         &replacement_payloads,
     )
 }
@@ -1139,7 +1222,7 @@ fn persist_idempotent_response(
         return Ok(existing_response);
     }
     let (entry_count, cached_bytes): (i64, i64) = transaction.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(length(response_json)), 0) FROM builder_responses",
+        "SELECT response_count, response_bytes FROM builder_cache_stats WHERE singleton = 1",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -1150,7 +1233,13 @@ fn persist_idempotent_response(
     }
     transaction.execute(
         "INSERT INTO builder_responses(operation, request_id, request_sha256, response_json) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![operation, request_id.to_string(), request_hash, response],
+        rusqlite::params![operation, request_id.to_string(), request_hash, &response],
+    )?;
+    transaction.execute(
+        "UPDATE builder_cache_stats
+         SET response_count = response_count + 1, response_bytes = response_bytes + ?1
+         WHERE singleton = 1",
+        [response.len() as i64],
     )?;
     transaction.commit()?;
     Ok(response)
@@ -1254,6 +1343,87 @@ mod tests {
         fs::remove_dir_all(state_dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn health_endpoint_reports_cache_headroom_without_private_values() {
+        let state_dir =
+            std::env::temp_dir().join(format!("corec-builder-health-{}", Uuid::new_v4()));
+        fs::create_dir(&state_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let database = rusqlite::Connection::open(state_dir.join("requests.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE builder_cache_stats (
+                     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                     response_count INTEGER NOT NULL CHECK(response_count >= 0),
+                     response_bytes INTEGER NOT NULL CHECK(response_bytes >= 0)
+                 );
+                 INSERT INTO builder_cache_stats VALUES (1, 0, 0);",
+            )
+            .unwrap();
+        drop(database);
+        let state = BuilderState {
+            config: BuilderConfig {
+                bind: SocketAddr::from(([127, 0, 0, 1], 9444)),
+                base_cache: state_dir.clone(),
+                state_directory: state_dir.clone(),
+                auth_token_file: state_dir.join("private.token"),
+                bootstrap_base_generation_id: None,
+                registry_url: "https://registry.invalid/index.json".into(),
+                registry_public_keys: Vec::new(),
+                generation_signing_key: state_dir.join("private-generation.key"),
+                response_signing_key: state_dir.join("private-response.key"),
+            },
+            gate: Arc::new(Semaphore::new(1)),
+            generation_key: Arc::new(SigningKey::from_bytes(&[1; 32])),
+            response_key: Arc::new(SigningKey::from_bytes(&[2; 32])),
+            auth_token: Arc::from(TEST_BUILDER_TOKEN.as_bytes()),
+        };
+
+        let ready = builder_health(State(state.clone())).await;
+        assert_eq!(ready.status(), StatusCode::OK);
+        let body = ready.into_body();
+        let ready: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["cache_entries"], 0);
+        assert!(!body.contains(state_dir.to_string_lossy().as_ref()));
+        assert!(!body.contains(TEST_BUILDER_TOKEN));
+
+        let database = rusqlite::Connection::open(state_dir.join("requests.sqlite3")).unwrap();
+        database
+            .execute(
+                "UPDATE builder_cache_stats SET response_count = ?1 WHERE singleton = 1",
+                [CACHE_ENTRY_LIMIT - 8],
+            )
+            .unwrap();
+        drop(database);
+        let near_limit = builder_health(State(state.clone())).await;
+        assert_eq!(near_limit.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(near_limit.body()).unwrap()["status"],
+            "near_limit"
+        );
+
+        let database = rusqlite::Connection::open(state_dir.join("requests.sqlite3")).unwrap();
+        database
+            .execute(
+                "UPDATE builder_cache_stats SET response_count = ?1 WHERE singleton = 1",
+                [CACHE_ENTRY_LIMIT],
+            )
+            .unwrap();
+        drop(database);
+        let full = builder_health(State(state)).await;
+        assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(full.body()).unwrap()["status"],
+            "full"
+        );
+        fs::remove_dir_all(state_dir).unwrap();
+    }
+
     #[test]
     fn bundle_digest_matches_the_daemon_field_length_framing() {
         let files = vec![
@@ -1290,7 +1460,13 @@ mod tests {
                      request_sha256 TEXT NOT NULL,
                      response_json BLOB NOT NULL,
                      PRIMARY KEY(operation, request_id)
-                 );",
+                 );
+                 CREATE TABLE builder_cache_stats (
+                     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                     response_count INTEGER NOT NULL CHECK(response_count >= 0),
+                     response_bytes INTEGER NOT NULL CHECK(response_bytes >= 0)
+                 );
+                 INSERT INTO builder_cache_stats VALUES (1, 0, 0);",
             )
             .unwrap();
         drop(database);
@@ -1302,6 +1478,16 @@ mod tests {
                 .unwrap(),
             response
         );
+        let database = rusqlite::Connection::open(state.join("requests.sqlite3")).unwrap();
+        let counters: (i64, i64) = database
+            .query_row(
+                "SELECT response_count, response_bytes FROM builder_cache_stats WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counters, (1, response.len() as i64));
+        drop(database);
         assert_eq!(
             load_cached_response(
                 &BuilderState {

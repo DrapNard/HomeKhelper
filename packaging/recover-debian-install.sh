@@ -259,6 +259,33 @@ for index in "${!target_paths[@]}"; do
     fi
 done
 
+# Validate the separate container-root migration journal before stopping any service. A malformed
+# journal must not leave a healthy installation stopped when recovery refuses to proceed.
+migration_marker="$root_directory/var/lib/homekhelper-privileged/container-root-migration-v1.pending"
+if [[ -e $migration_marker || -L $migration_marker ]]; then
+    [[ -f $migration_marker && ! -L $migration_marker ]] \
+        || fail 'container-root migration marker is unsafe; preserve both state paths for manual recovery'
+    marker_owner=$(stat -c '%u' "$migration_marker" 2>/dev/null || stat -f '%u' "$migration_marker")
+    marker_mode=$(stat -c '%a' "$migration_marker" 2>/dev/null || stat -f '%Lp' "$migration_marker")
+    [[ $marker_owner == "$EUID" && $marker_mode == 600 \
+        && $(cat -- "$migration_marker") == homekhelper-container-root-migration-v1 ]] \
+        || fail 'container-root migration marker is invalid; preserve both state paths for manual recovery'
+    legacy_container="$root_directory/var/lib/homekhelper/privileged-containers"
+    new_container="$root_directory/var/lib/homekhelper-privileged/containers"
+    if [[ -e $legacy_container || -L $legacy_container ]]; then
+        [[ ! -L $legacy_container && -d $legacy_container \
+            && ! -e $new_container && ! -L $new_container ]] \
+            || fail 'container-root migration paths are ambiguous; preserve both for manual recovery'
+    else
+        [[ -d $new_container && ! -L $new_container ]] \
+            || fail 'migrated container root is missing; preserve state for manual recovery'
+        new_owner=$(stat -c '%u' "$new_container" 2>/dev/null || stat -f '%u' "$new_container")
+        new_mode=$(stat -c '%a' "$new_container" 2>/dev/null || stat -f '%Lp' "$new_container")
+        [[ $new_owner == 0 && $new_mode == 700 ]] \
+            || fail 'migrated container root is not root:root mode 0700; preserve state for manual recovery'
+    fi
+fi
+
 command -v systemctl >/dev/null 2>&1 || fail 'systemctl is required to restore captured service state'
 for ((index = ${#service_names[@]} - 1; index >= 0; index--)); do
     systemctl stop "${service_names[$index]}" >/dev/null 2>&1 || true
@@ -319,6 +346,18 @@ for index in "${!target_paths[@]}"; do
     fi
 done
 
+# Make the restored file bytes and directory entries durable before restarting services. If a
+# power loss occurs before the recovery snapshot is removed, the next recovery can safely replay
+# it; if the snapshot is removed, the restored install state has already reached stable storage.
+for relative_path in "${target_paths[@]}"; do
+    path="$root_directory/$relative_path"
+    if [[ -e $path ]]; then
+        sync -f -- "$path" || fail "cannot flush restored file: $relative_path"
+    fi
+    sync -f -- "$(dirname -- "$path")" \
+        || fail "cannot flush restored directory: $(dirname -- "$relative_path")"
+done
+
 systemctl daemon-reload >/dev/null 2>&1 || fail 'systemd could not reload restored unit files'
 for index in "${!service_names[@]}"; do
     unit=${service_names[$index]}
@@ -370,4 +409,5 @@ raise SystemExit(0 if isinstance(value, dict) and value.get("status") == "ok" el
 done
 
 rm -rf -- "$pending" || fail 'restored state but could not remove the recovery snapshot'
+sync -f -- "$rollback_parent" || fail 'restored state but could not flush the recovery journal removal'
 printf '%s\n' 'HomeKhelper interrupted installer transaction was restored.'

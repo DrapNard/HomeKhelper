@@ -691,31 +691,29 @@ impl RecoverableTpmVaultStore {
         old_key: &[u8; 32],
         new_key: &[u8; 32],
     ) -> Result<()> {
-        Self::rotate_recovery_key_with(root, old_key, new_key, |root, key| {
-            Self::verify_recovery_wrapper(root, key)
-        })
-    }
-
-    fn rotate_recovery_key_with<F>(
-        root: impl AsRef<Path>,
-        old_key: &[u8; 32],
-        new_key: &[u8; 32],
-        verify_wrappers: F,
-    ) -> Result<()>
-    where
-        F: Fn(&Path, &[u8; 32]) -> Result<()>,
-    {
         if old_key == new_key {
             bail!("new recovery key must differ from the old recovery key")
         }
         let root = root.as_ref();
-        verify_wrappers(root, old_key)?;
+        // Rotation must remain possible after the source TPM is lost. The authenticated recovery
+        // wrapper is sufficient to prove the old key and preserve the DEK; requiring the host
+        // wrapper here would make the recovery path depend on the failed TPM.
+        Self::verify_recovery_format(root)?;
         let wrapper = Self::read_recovery_wrapper(root)?;
         let master_key = Self::unwrap_recovery_key(&wrapper, old_key)?;
         let replacement = recovery_envelope_with_aad(&master_key, new_key, Self::RECOVERY_AAD)?;
+        let verified_replacement = Self::unwrap_recovery_key(&replacement, new_key)?;
+        if verified_replacement[..] != master_key[..] {
+            bail!("replacement recovery wrapper does not preserve the vault key")
+        }
         let path = root.join(Self::DIRECTORY).join(Self::RECOVERY_FILE);
         atomic_private_write(&path, &replacement)?;
-        verify_wrappers(root, new_key)
+        let published = Self::read_recovery_wrapper(root)?;
+        let published_key = Self::unwrap_recovery_key(&published, new_key)?;
+        if published_key[..] != master_key[..] {
+            bail!("published recovery wrapper does not preserve the vault key")
+        }
+        Ok(())
     }
 
     pub fn verify_recovery_wrapper(root: impl AsRef<Path>, recovery_key: &[u8; 32]) -> Result<()> {
@@ -3009,13 +3007,8 @@ mod tests {
             .unwrap();
         let live_root = root.join("live");
         let new_recovery_key = [0x43; 32];
-        RecoverableTpmVaultStore::rotate_recovery_key_with(
-            &live_root,
-            &recovery_key,
-            &new_recovery_key,
-            fake_verify_wrappers,
-        )
-        .unwrap();
+        RecoverableTpmVaultStore::rotate_recovery_key(&live_root, &recovery_key, &new_recovery_key)
+            .unwrap();
         assert!(
             RecoverableTpmVaultStore::open_with_recovery_key(&live_root, &recovery_key).is_err()
         );
@@ -3051,8 +3044,19 @@ mod tests {
         // and authenticated wrapper alone, without reading the host wrapper.
         let old_host_wrapper = root.join("host-wrapper.unavailable");
         std::fs::rename(&wrapper_path, &old_host_wrapper).unwrap();
-        let recovered =
+        let post_loss_recovery_key = [0x44; 32];
+        RecoverableTpmVaultStore::rotate_recovery_key(
+            &live_root,
+            &new_recovery_key,
+            &post_loss_recovery_key,
+        )
+        .unwrap();
+        assert!(
             RecoverableTpmVaultStore::open_with_recovery_key(&live_root, &new_recovery_key)
+                .is_err()
+        );
+        let recovered =
+            RecoverableTpmVaultStore::open_with_recovery_key(&live_root, &post_loss_recovery_key)
                 .unwrap();
         assert_eq!(
             recovered
@@ -3065,7 +3069,7 @@ mod tests {
         let post_loss_package = root.join("portable-after-tpm-loss");
         assert_eq!(
             recovered
-                .export_recovery_package(&post_loss_package, &new_recovery_key)
+                .export_recovery_package(&post_loss_package, &post_loss_recovery_key)
                 .unwrap(),
             1
         );
@@ -3076,7 +3080,7 @@ mod tests {
             RecoverableTpmVaultStore::restore_from_package_with(
                 &post_loss_package,
                 &occupied,
-                &new_recovery_key,
+                &post_loss_recovery_key,
                 fake_host_wrapper,
                 fake_verify_wrappers,
             )
@@ -3091,16 +3095,18 @@ mod tests {
             RecoverableTpmVaultStore::restore_from_package_with(
                 &post_loss_package,
                 &restored_root,
-                &new_recovery_key,
+                &post_loss_recovery_key,
                 fake_host_wrapper,
                 fake_verify_wrappers,
             )
             .unwrap(),
             1
         );
-        let restored =
-            RecoverableTpmVaultStore::open_with_recovery_key(&restored_root, &new_recovery_key)
-                .unwrap();
+        let restored = RecoverableTpmVaultStore::open_with_recovery_key(
+            &restored_root,
+            &post_loss_recovery_key,
+        )
+        .unwrap();
         assert_eq!(
             restored.get("backup", "credential").await.unwrap().unwrap(),
             b"never-plaintext-on-disk"
@@ -3110,6 +3116,78 @@ mod tests {
                 .unwrap()
                 .windows(b"never-plaintext-on-disk".len())
                 .any(|window| window == b"never-plaintext-on-disk")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recoverable_tpm_vault_rejects_a_corrupt_recovery_wrapper_without_publishing_export() {
+        const TEST_HOST_KEY: [u8; 32] = [0x51; 32];
+        fn fake_host_wrapper(root: &Path, key: &[u8; 32]) -> Result<()> {
+            let directory = root.join(RecoverableTpmVaultStore::HOST_NAMESPACE);
+            create_private_directory(&directory)?;
+            let wrapper = seal_recovery_data(&TEST_HOST_KEY, b"test-host-wrapper-v1", key)?;
+            private_create_new(
+                &directory.join(format!("{}.cred", RecoverableTpmVaultStore::HOST_KEY)),
+                &wrapper,
+            )?;
+            Ok(())
+        }
+
+        let root = temporary_vault_root();
+        create_private_directory(&root).unwrap();
+        let live_root = root.join("live");
+        let recovery_key = [0x61; 32];
+        let store = RecoverableTpmVaultStore::initialize_with_host_wrapper(
+            &live_root,
+            &recovery_key,
+            fake_host_wrapper,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        store
+            .put("backup", "credential", b"secret-remains-encrypted")
+            .await
+            .unwrap();
+
+        let vault_root = live_root.join(RecoverableTpmVaultStore::DIRECTORY);
+        let recovery_wrapper_path = vault_root.join(RecoverableTpmVaultStore::RECOVERY_FILE);
+        let original_wrapper = std::fs::read(&recovery_wrapper_path).unwrap();
+        let mut corrupt_wrapper = original_wrapper.clone();
+        corrupt_wrapper[0] ^= 0x80;
+        std::fs::write(&recovery_wrapper_path, &corrupt_wrapper).unwrap();
+
+        assert!(
+            RecoverableTpmVaultStore::open_with_recovery_key(&live_root, &recovery_key).is_err(),
+            "the recovery path must authenticate its independent wrapper before using it"
+        );
+        let package = root.join("must-not-be-published");
+        assert!(
+            store
+                .export_recovery_package(&package, &recovery_key)
+                .is_err()
+        );
+        assert!(!package.exists());
+        assert_eq!(
+            std::fs::read(&recovery_wrapper_path).unwrap(),
+            corrupt_wrapper
+        );
+        let secret_record = std::fs::read(live_root.join("backup/credential.secret")).unwrap();
+        assert!(
+            !secret_record
+                .windows(b"secret-remains-encrypted".len())
+                .any(|window| window == b"secret-remains-encrypted")
+        );
+
+        std::fs::write(&recovery_wrapper_path, original_wrapper).unwrap();
+        assert_eq!(
+            RecoverableTpmVaultStore::open_with_recovery_key(&live_root, &recovery_key)
+                .unwrap()
+                .get("backup", "credential")
+                .await
+                .unwrap()
+                .unwrap(),
+            b"secret-remains-encrypted"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

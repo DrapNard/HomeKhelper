@@ -222,6 +222,11 @@ impl OpenVsCodeAction {
 pub struct ManagedVolumeCopy {
     pub runtime: ContainerRuntime,
     pub container: String,
+    /// Optional stopped runtime name that currently holds the source bind mount. During an app
+    /// replacement this is the renamed rollback container; it must remain stopped for the full
+    /// copy operation and is serialized with starts through the privileged helper.
+    #[serde(default)]
+    pub stopped_container: Option<String>,
     pub volume: String,
     pub source_root: String,
     pub target_root: String,
@@ -2483,6 +2488,9 @@ pub fn validate_managed_volume_root_id(id: &str) -> Result<()> {
 pub fn validate_managed_volume_copy(copy: &ManagedVolumeCopy) -> Result<()> {
     if !valid_container_identifier(&copy.container)
         || !valid_container_identifier(&copy.volume)
+        || copy.stopped_container.as_ref().is_some_and(|stopped| {
+            !valid_container_identifier(stopped) || stopped == &copy.container
+        })
         || !(copy.source_root == "default"
             || validate_managed_volume_root_id(&copy.source_root).is_ok())
         || !(copy.target_root == "default"
@@ -2491,10 +2499,13 @@ pub fn validate_managed_volume_copy(copy: &ManagedVolumeCopy) -> Result<()> {
     {
         bail!("managed workload volume copy identity is invalid")
     }
-    let expected = format!(
+    let mut expected = format!(
         "COPY MANAGED VOLUME {}/{} FROM {} TO {}",
         copy.container, copy.volume, copy.source_root, copy.target_root
     );
+    if let Some(stopped_container) = &copy.stopped_container {
+        expected.push_str(&format!(" WITH STOPPED CONTAINER {stopped_container}"));
+    }
     if copy.confirmation != expected {
         bail!("managed workload volume copy confirmation does not match the request")
     }
@@ -4680,6 +4691,7 @@ mod tests {
         let mut copy = ManagedVolumeCopy {
             runtime: ContainerRuntime::Docker,
             container: "media-server".into(),
+            stopped_container: None,
             volume: "config".into(),
             source_root: "default".into(),
             target_root: "fast-storage".into(),
@@ -4697,6 +4709,19 @@ mod tests {
         assert!(validate_managed_volume_copy(&copy).is_err());
         copy.target_root = "fast-storage".into();
         copy.container = "../etc".into();
+        assert!(validate_managed_volume_copy(&copy).is_err());
+
+        copy.container = "media-server".into();
+        copy.stopped_container = Some("rollback-container".into());
+        copy.confirmation
+            .push_str(" WITH STOPPED CONTAINER rollback-container");
+        assert!(validate_managed_volume_copy(&copy).is_ok());
+        copy.confirmation.push('!');
+        assert!(validate_managed_volume_copy(&copy).is_err());
+        copy.confirmation.pop();
+        copy.stopped_container = Some("media-server".into());
+        assert!(validate_managed_volume_copy(&copy).is_err());
+        copy.stopped_container = Some("../outside".into());
         assert!(validate_managed_volume_copy(&copy).is_err());
     }
 

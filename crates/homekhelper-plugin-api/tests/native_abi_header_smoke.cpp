@@ -12,6 +12,21 @@ static int32_t invoke(const homekhelper_plugin_request_v1 *request,
     return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1;
 }
 
+static int32_t invoke_v2(const homekhelper_plugin_host_functions_v1_t *host,
+                         const homekhelper_plugin_request_v1 *request,
+                         homekhelper_plugin_response_v1 *response, uint8_t *output,
+                         size_t output_capacity) {
+    (void)host;
+    return invoke(request, response, output, output_capacity);
+}
+
+static int32_t host_log(uint32_t level, const uint8_t *message, size_t message_len) {
+    (void)level;
+    (void)message;
+    (void)message_len;
+    return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1;
+}
+
 int main() {
     const uint8_t payload[] = {1, 2, 3};
     const homekhelper_abi_string_v1 id = HOMEKHELPER_ABI_STRING_LITERAL_V1("sample.native");
@@ -25,11 +40,19 @@ int main() {
         homekhelper_plugin_descriptor_v1_make(id, name, version, lifecycle_table);
     const homekhelper_plugin_operations_v1_t operations =
         homekhelper_plugin_operations_v1_make(invoke);
+    const homekhelper_plugin_host_functions_v1_t host =
+        homekhelper_plugin_host_functions_v1_make(host_log);
+    const homekhelper_plugin_operations_v2_t operations_v2 =
+        homekhelper_plugin_operations_v2_make(invoke_v2);
     const homekhelper_plugin_response_v1 response = homekhelper_plugin_response_v1_make();
     return request.struct_size == sizeof(request) &&
                    descriptor.abi_version == HOMEKHELPER_PLUGIN_ABI_V1 &&
                    descriptor.struct_size == sizeof(descriptor) &&
                    operations.struct_size == sizeof(operations) &&
+                   host.abi_version == HOMEKHELPER_PLUGIN_HOST_ABI_V1 &&
+                   host.struct_size == sizeof(host) &&
+                   operations_v2.abi_version == HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V2 &&
+                   operations_v2.struct_size == sizeof(operations_v2) &&
                    response.struct_size == sizeof(response)
                ? 0
                : 1;

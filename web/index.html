@@ -468,6 +468,52 @@
         </div>
       </form>
     </dialog>
+    <dialog id="container-device-access-dialog">
+      <form id="container-device-access-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Container device access</div>
+            <h2>Confirm device access</h2>
+          </div>
+          <button
+            class="icon-button"
+            type="button"
+            data-action="close-container-device-access"
+            aria-label="Close device confirmation"
+          >
+            ×
+          </button>
+        </div>
+        <p class="ui-alert ui-alert--warning">
+          Exposing a host device can give this app access to hardware and data outside its normal
+          container boundary. Review every path and access mode.
+        </p>
+        <p id="container-device-access-scope"></p>
+        <p>
+          The grant is limited to this app and exact device list, expires after 60 seconds, and
+          works once. A passkey is also required when configured.
+        </p>
+        <p id="container-device-access-error" class="login-error" hidden></p>
+        <label class="field-label"
+          >Confirm your password<input
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            maxlength="1024"
+            required
+        /></label>
+        <label class="checkbox-label"
+          ><input name="acknowledged" type="checkbox" required /> I understand this grants the
+          listed app access to these devices.</label
+        >
+        <div class="dialog-actions">
+          <button class="link-button" type="button" data-action="close-container-device-access">
+            Cancel
+          </button>
+          <button class="soft-button" type="submit">Confirm for 60 seconds</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="create-user-dialog">
       <form id="create-user-form">
         <div class="dialog-head">
@@ -767,6 +813,19 @@
           <button
             type="button"
             role="tab"
+            id="settings-security-tab"
+            aria-controls="settings-security"
+            aria-selected="false"
+            tabindex="-1"
+            data-settings-tab="security"
+            data-admin-only
+            hidden
+          >
+            Security
+          </button>
+          <button
+            type="button"
+            role="tab"
             id="settings-apps-tab"
             aria-controls="settings-apps"
             aria-selected="false"
@@ -885,6 +944,17 @@
           hidden
         >
           <div id="server-acl" class="settings-list"></div>
+        </section>
+        <section
+          id="settings-security"
+          class="settings-section"
+          role="tabpanel"
+          aria-labelledby="settings-security-tab"
+          tabindex="0"
+          data-settings-section="security"
+          hidden
+        >
+          <div id="server-security" class="settings-list"></div>
         </section>
         <section
           id="settings-apps"

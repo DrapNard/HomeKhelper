@@ -1,3 +1,4 @@
+use anyhow::Context;
 use async_trait::async_trait;
 use axum::{
     Form, Json, Router,
@@ -13,7 +14,10 @@ use axum::{
     routing::{any, delete, get, patch, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use homekhelper_auth::{AuthService, BrowserSession, Session, Subject, UserUpdate};
+use homekhelper_auth::{
+    AuthService, BrowserSession, HostAccessPolicy, SecondFactorRequirement, Session, Subject,
+    UserUpdate,
+};
 use homekhelper_core::{AclRule, Core, PolicyRequest};
 use homekhelper_oidc::{OidcHttpClient, OidcProviderConfig, OidcService};
 use homekhelper_oidc_provider::{
@@ -247,9 +251,11 @@ pub struct ApiState {
     pub secure_cookies: bool,
     trusted_proxy_ips: Arc<Vec<IpAddr>>,
     login_throttle: Arc<LoginThrottle>,
+    host_access_policy: Arc<Mutex<HostAccessPolicy>>,
     oidc: Option<Arc<OidcApiConfiguration>>,
     oidc_provider: Option<Arc<OidcProviderApiConfiguration>>,
     passkeys: Option<Arc<PasskeyApiConfiguration>>,
+    container_device_access: Arc<Mutex<ContainerDeviceAccessState>>,
     external_plugins: Option<Arc<dyn ExternalPluginController>>,
     generation_jobs: Option<Arc<dyn GenerationJobController>>,
     application_proxy: Option<Arc<dyn ApplicationProxyService>>,
@@ -284,9 +290,11 @@ impl ApiState {
             secure_cookies,
             trusted_proxy_ips: Arc::new(Vec::new()),
             login_throttle: Arc::new(LoginThrottle::default()),
+            host_access_policy: Arc::new(Mutex::new(HostAccessPolicy::default())),
             oidc: None,
             oidc_provider: None,
             passkeys: None,
+            container_device_access: Arc::new(Mutex::new(ContainerDeviceAccessState::default())),
             external_plugins: None,
             generation_jobs: None,
             application_proxy: None,
@@ -312,6 +320,40 @@ impl ApiState {
     pub fn with_passkeys(mut self, passkeys: PasskeyApiConfiguration) -> Self {
         self.passkeys = Some(Arc::new(passkeys));
         self
+    }
+
+    pub fn with_host_access_policy(mut self, policy: HostAccessPolicy) -> Self {
+        self.host_access_policy = Arc::new(Mutex::new(policy));
+        self
+    }
+
+    /// Apply the last administrator-saved host elevation policy on top of the startup baseline.
+    /// Corrupt persisted settings fail startup rather than silently weakening the baseline.
+    pub fn with_persisted_host_access_policy(self) -> anyhow::Result<Self> {
+        if let Some(value) = self
+            .core
+            .state
+            .get(HOST_ACCESS_POLICY_NAMESPACE, HOST_ACCESS_POLICY_KEY)?
+        {
+            let stored: StoredHostAccessPolicy =
+                serde_json::from_str(&value).context("stored host access policy is invalid")?;
+            if stored.version != HOST_ACCESS_POLICY_VERSION {
+                anyhow::bail!("stored host access policy version is unsupported")
+            }
+            let policy = stored.policy()?;
+            *self
+                .host_access_policy
+                .lock()
+                .map_err(|_| anyhow::anyhow!("host access policy lock is poisoned"))? = policy;
+        }
+        Ok(self)
+    }
+
+    fn current_host_access_policy(&self) -> anyhow::Result<HostAccessPolicy> {
+        self.host_access_policy
+            .lock()
+            .map(|policy| *policy)
+            .map_err(|_| anyhow::anyhow!("host access policy lock is poisoned"))
     }
 
     pub fn with_external_plugins(
@@ -353,6 +395,9 @@ const MAX_REQUEST_BODY_BYTES: usize = 17 * 1024 * 1024;
 const MAX_GENERATION_REQUEST_BODY_BYTES: usize = 90 * 1024 * 1024;
 const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
 const GLOBAL_THEMES_NAMESPACE: &str = "ui.global-themes";
+const HOST_ACCESS_POLICY_NAMESPACE: &str = "server.security";
+const HOST_ACCESS_POLICY_KEY: &str = "host_access_policy";
+const HOST_ACCESS_POLICY_VERSION: u8 = 1;
 const MAX_GLOBAL_THEME_BYTES: usize = 1024 * 1024;
 const MAX_GENERATION_ARTIFACT_FILES: usize = 4096;
 const MAX_GENERATION_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
@@ -490,6 +535,60 @@ struct HostAccessChallengeRequest {
     password: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerDeviceGrantChallengeRequest {
+    password: String,
+    app_id: String,
+    devices: Vec<ScopedContainerDevice>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerDeviceGrantFinishRequest {
+    ceremony_id: String,
+    app_id: String,
+    devices: Vec<ScopedContainerDevice>,
+    credential: webauthn_rs::prelude::PublicKeyCredential,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+struct ScopedContainerDevice {
+    host_path: String,
+    #[serde(default = "device_read_only_default")]
+    read_only: bool,
+}
+
+fn device_read_only_default() -> bool {
+    true
+}
+
+#[derive(Clone)]
+struct PendingContainerDeviceChallenge {
+    user_id: uuid::Uuid,
+    session_hash: String,
+    app_id: String,
+    device_plan_hash: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+struct ContainerDeviceGrant {
+    user_id: uuid::Uuid,
+    session_hash: String,
+    app_id: String,
+    device_plan_hash: String,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct ContainerDeviceAccessState {
+    challenges: HashMap<String, PendingContainerDeviceChallenge>,
+    grants: HashMap<String, ContainerDeviceGrant>,
+    scoped_ceremonies: HashMap<String, Instant>,
+}
+
 #[derive(Serialize)]
 struct HostAccessChallengeResponse {
     requires_passkey: bool,
@@ -608,6 +707,59 @@ struct UiPreferences {
     /// remains the stronger restriction.
     #[serde(default = "default_motion")]
     motion: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredHostAccessPolicy {
+    version: u8,
+    elevation_ttl_seconds: u64,
+    require_second_factor: bool,
+}
+
+impl StoredHostAccessPolicy {
+    fn new(policy: HostAccessPolicy) -> Self {
+        Self {
+            version: HOST_ACCESS_POLICY_VERSION,
+            elevation_ttl_seconds: policy.lifetime_seconds(),
+            require_second_factor: policy.second_factor() == SecondFactorRequirement::Required,
+        }
+    }
+
+    fn policy(&self) -> anyhow::Result<HostAccessPolicy> {
+        HostAccessPolicy::new(
+            self.elevation_ttl_seconds,
+            if self.require_second_factor {
+                SecondFactorRequirement::Required
+            } else {
+                SecondFactorRequirement::WhenAvailable
+            },
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostAccessPolicyUpdateRequest {
+    elevation_ttl_seconds: u64,
+    require_second_factor: bool,
+}
+
+#[derive(Serialize)]
+struct HostAccessPolicyResponse {
+    elevation_ttl_seconds: u64,
+    require_second_factor: bool,
+    passkey_verifier_configured: bool,
+}
+
+impl HostAccessPolicyResponse {
+    fn new(policy: HostAccessPolicy, passkey_verifier_configured: bool) -> Self {
+        Self {
+            elevation_ttl_seconds: policy.lifetime_seconds(),
+            require_second_factor: policy.second_factor() == SecondFactorRequirement::Required,
+            passkey_verifier_configured,
+        }
+    }
 }
 
 /// Deliberately data-only global theme package. CSS, JavaScript and remote URLs are never
@@ -1288,6 +1440,210 @@ fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static s
         return Err("motion preference is invalid");
     }
     Ok(())
+}
+
+fn host_access_policy_response(
+    state: &ApiState,
+    policy: HostAccessPolicy,
+) -> HostAccessPolicyResponse {
+    HostAccessPolicyResponse::new(policy, state.passkeys.is_some())
+}
+
+async fn get_host_access_policy(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let subject = match authorize(
+        &state,
+        &headers,
+        "server:security:host-access",
+        "server.security.host_access_policy.view",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    if !subject.roles.contains("administrator") {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "server:security:host-access",
+            "server.security.host_access_policy.view",
+            false,
+        );
+        return ApiErrorResponse::new(StatusCode::FORBIDDEN, "administrator role required")
+            .into_response();
+    }
+    match state.current_host_access_policy() {
+        Ok(policy) => Json(host_access_policy_response(&state, policy)).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not load host access policy",
+        )
+        .into_response(),
+    }
+}
+
+async fn put_host_access_policy(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<HostAccessPolicyUpdateRequest>,
+) -> Response {
+    let subject = match authorize_mutating(
+        &state,
+        &headers,
+        "server:security:host-access",
+        "server.security.host_access_policy.manage",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    if !subject.roles.contains("administrator") {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "server:security:host-access",
+            "server.security.host_access_policy.manage",
+            false,
+        );
+        return ApiErrorResponse::new(StatusCode::FORBIDDEN, "administrator role required")
+            .into_response();
+    }
+    let policy = match HostAccessPolicy::new(
+        request.elevation_ttl_seconds,
+        if request.require_second_factor {
+            SecondFactorRequirement::Required
+        } else {
+            SecondFactorRequirement::WhenAvailable
+        },
+    ) {
+        Ok(policy) => policy,
+        Err(_) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "server:security:host-access",
+                "server.security.host_access_policy.manage",
+                false,
+            );
+            return ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "elevation duration must be between 30 and 900 seconds",
+            )
+            .into_response();
+        }
+    };
+    let mut current = match state.host_access_policy.lock() {
+        Ok(current) => current,
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host access policy lock is unavailable",
+            )
+            .into_response();
+        }
+    };
+    let previous = *current;
+    let prior_persisted = match state
+        .core
+        .state
+        .get(HOST_ACCESS_POLICY_NAMESPACE, HOST_ACCESS_POLICY_KEY)
+    {
+        Ok(value) => value,
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not read stored host access policy",
+            )
+            .into_response();
+        }
+    };
+    let serialized = match serde_json::to_string(&StoredHostAccessPolicy::new(policy)) {
+        Ok(serialized) => serialized,
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not encode host access policy",
+            )
+            .into_response();
+        }
+    };
+    if state
+        .core
+        .state
+        .put(
+            HOST_ACCESS_POLICY_NAMESPACE,
+            HOST_ACCESS_POLICY_KEY,
+            &serialized,
+        )
+        .is_err()
+    {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "server:security:host-access",
+            "server.security.host_access_policy.manage",
+            false,
+        );
+        return ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not save host access policy",
+        )
+        .into_response();
+    }
+    *current = policy;
+    let previous_2fa = previous.second_factor() == SecondFactorRequirement::Required;
+    let current_2fa = policy.second_factor() == SecondFactorRequirement::Required;
+    let reason = format!(
+        "host elevation policy changed: TTL {}s to {}s; second factor {} to {}",
+        previous.lifetime_seconds(),
+        policy.lifetime_seconds(),
+        if previous_2fa {
+            "required"
+        } else {
+            "when available"
+        },
+        if current_2fa {
+            "required"
+        } else {
+            "when available"
+        },
+    );
+    if state
+        .core
+        .audit
+        .record(
+            &subject.username,
+            "server:security:host-access",
+            "server.security.host_access_policy.manage",
+            true,
+            reason,
+        )
+        .is_err()
+    {
+        *current = previous;
+        match prior_persisted {
+            Some(previous) => {
+                let _ = state.core.state.put(
+                    HOST_ACCESS_POLICY_NAMESPACE,
+                    HOST_ACCESS_POLICY_KEY,
+                    &previous,
+                );
+            }
+            None => {
+                let _ = state
+                    .core
+                    .state
+                    .delete(HOST_ACCESS_POLICY_NAMESPACE, HOST_ACCESS_POLICY_KEY);
+            }
+        }
+        return ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not audit host access policy change",
+        )
+        .into_response();
+    }
+    Json(host_access_policy_response(&state, policy)).into_response()
 }
 
 async fn get_ui_preferences(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -2510,6 +2866,32 @@ async fn create_host_access_challenge(
         return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "password verification failed")
             .into_response();
     }
+    let host_access_policy = match state.current_host_access_policy() {
+        Ok(policy) => policy,
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host access policy is unavailable",
+            )
+            .into_response();
+        }
+    };
+    if host_access_policy.second_factor() == SecondFactorRequirement::Required
+        && state.passkeys.is_none()
+    {
+        let _ = state.core.audit.record(
+            &subject.username,
+            "filesystem:host",
+            "filesystem.host.elevate",
+            false,
+            "host elevation requires a second factor but no verifier is configured",
+        );
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "host elevation requires a configured second-factor verifier",
+        )
+        .into_response();
+    }
     if let Some(passkeys) = &state.passkeys {
         match passkeys.service.list_passkeys(subject.id) {
             Ok(credentials) if credentials.is_empty() => {
@@ -2565,7 +2947,11 @@ async fn create_host_access_challenge(
             }
         }
     }
-    match state.core.auth.issue_host_access_token(subject.id, cookie) {
+    match state.core.auth.issue_host_access_token_with_lifetime(
+        subject.id,
+        cookie,
+        host_access_policy.lifetime_seconds(),
+    ) {
         Ok(token) => {
             state.login_throttle.clear(&subject.username);
             let _ = state.core.audit.record(
@@ -2573,7 +2959,7 @@ async fn create_host_access_challenge(
                 "filesystem:host",
                 "filesystem.host.elevate",
                 true,
-                "five-minute host filesystem elevation issued",
+                "host filesystem elevation issued under server policy",
             );
             Json(HostAccessChallengeResponse {
                 requires_passkey: false,
@@ -2634,6 +3020,13 @@ async fn create_host_access_token(
         )
         .into_response();
     }
+    if is_scoped_container_ceremony(&state, &request.ceremony_id) {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "this passkey ceremony is bound to container device access and cannot issue a general host-access token",
+        )
+        .into_response();
+    }
     if passkeys
         .service
         .finish_elevation_authentication(
@@ -2655,7 +3048,21 @@ async fn create_host_access_token(
         return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "passkey verification failed")
             .into_response();
     }
-    match state.core.auth.issue_host_access_token(subject.id, cookie) {
+    let host_access_policy = match state.current_host_access_policy() {
+        Ok(policy) => policy,
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host access policy is unavailable",
+            )
+            .into_response();
+        }
+    };
+    match state.core.auth.issue_host_access_token_with_lifetime(
+        subject.id,
+        cookie,
+        host_access_policy.lifetime_seconds(),
+    ) {
         Ok(token) => {
             state.login_throttle.clear(&subject.username);
             let _ = state.core.audit.record(
@@ -2663,7 +3070,7 @@ async fn create_host_access_token(
                 "filesystem:host",
                 "filesystem.host.elevate",
                 true,
-                "five-minute password and WebAuthn host elevation issued",
+                "password and WebAuthn host elevation issued under server policy",
             );
             Json(HostAccessTokenResponse {
                 token: token.token,
@@ -2677,6 +3084,455 @@ async fn create_host_access_token(
         )
         .into_response(),
     }
+}
+
+const CONTAINER_DEVICE_CHALLENGE_TTL: Duration = Duration::from_secs(120);
+const CONTAINER_DEVICE_GRANT_TTL: Duration = Duration::from_secs(60);
+const CONTAINER_DEVICE_ACCESS_LIMIT: usize = 128;
+
+async fn create_container_device_grant_challenge(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<ContainerDeviceGrantChallengeRequest>,
+) -> Response {
+    let cookie = match browser_session_cookie(&headers) {
+        Ok(cookie) => cookie,
+        Err(error) => return error.into_response(),
+    };
+    let csrf = match csrf_header(&headers) {
+        Some(csrf) => csrf,
+        None => {
+            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required")
+                .into_response();
+        }
+    };
+    let subject = match state.core.auth.authenticate_browser_session(cookie, csrf) {
+        Ok(subject) if subject.roles.contains("administrator") => subject,
+        Ok(_) => {
+            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "administrator role required")
+                .into_response();
+        }
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+                .into_response();
+        }
+    };
+    let (app_id, device_plan_hash) =
+        match container_device_plan_hash(&request.app_id, &request.devices) {
+            Ok(scope) => scope,
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid app or device scope",
+                )
+                .into_response();
+            }
+        };
+    if !state.login_throttle.allows(&subject.username) {
+        return ApiErrorResponse::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed elevation attempts; retry later",
+        )
+        .into_response();
+    }
+    if state
+        .core
+        .auth
+        .verify_password(&subject.username, &request.password)
+        .is_err()
+    {
+        state.login_throttle.record_failure(&subject.username);
+        let _ = state.core.audit.record(
+            &subject.username,
+            format!("app:{app_id}"),
+            "container.device_access.elevate",
+            false,
+            "fresh password check failed",
+        );
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "password verification failed")
+            .into_response();
+    }
+    let policy = match state.current_host_access_policy() {
+        Ok(policy) => policy,
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host access policy is unavailable",
+            )
+            .into_response();
+        }
+    };
+    if policy.second_factor() == SecondFactorRequirement::Required && state.passkeys.is_none() {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "container device access requires a configured passkey verifier",
+        )
+        .into_response();
+    }
+    let session_hash = secret_digest(cookie.as_bytes());
+    if let Some(passkeys) = &state.passkeys {
+        match passkeys.service.list_passkeys(subject.id) {
+            Ok(credentials) if credentials.is_empty() => {
+                return ApiErrorResponse::new(
+                    StatusCode::PRECONDITION_REQUIRED,
+                    "register a passkey before granting container device access",
+                )
+                .into_response();
+            }
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not inspect passkeys",
+                )
+                .into_response();
+            }
+            _ => {}
+        }
+        let (ceremony_id, public_key) = match passkeys
+            .service
+            .begin_elevation_authentication(subject.id, cookie)
+        {
+            Ok(challenge) => challenge,
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not start passkey challenge",
+                )
+                .into_response();
+            }
+        };
+        let mut access = match state.container_device_access.lock() {
+            Ok(access) => access,
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "device grant state unavailable",
+                )
+                .into_response();
+            }
+        };
+        prune_container_device_state(&mut access);
+        if access.challenges.len() >= CONTAINER_DEVICE_ACCESS_LIMIT
+            || access.scoped_ceremonies.len() >= CONTAINER_DEVICE_ACCESS_LIMIT
+        {
+            return ApiErrorResponse::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many pending device grant challenges",
+            )
+            .into_response();
+        }
+        access.challenges.insert(
+            ceremony_id.clone(),
+            PendingContainerDeviceChallenge {
+                user_id: subject.id,
+                session_hash,
+                app_id: app_id.clone(),
+                device_plan_hash,
+                expires_at: Instant::now() + CONTAINER_DEVICE_CHALLENGE_TTL,
+            },
+        );
+        access.scoped_ceremonies.insert(
+            ceremony_id.clone(),
+            Instant::now() + CONTAINER_DEVICE_CHALLENGE_TTL + Duration::from_secs(600),
+        );
+        state.login_throttle.clear(&subject.username);
+        return Json(HostAccessChallengeResponse {
+            requires_passkey: true,
+            ceremony_id: Some(ceremony_id),
+            public_key: Some(public_key),
+            token: None,
+            expires_at_unix: None,
+        })
+        .into_response();
+    }
+    match issue_container_device_grant(&state, &subject, &session_hash, &app_id, &device_plan_hash)
+    {
+        Ok((token, expires_at_unix)) => {
+            state.login_throttle.clear(&subject.username);
+            let _ = state.core.audit.record(
+                &subject.username,
+                format!("app:{app_id}"),
+                "container.device_access.elevate",
+                true,
+                "short-lived device grant issued after fresh password",
+            );
+            Json(HostAccessChallengeResponse {
+                requires_passkey: false,
+                ceremony_id: None,
+                public_key: None,
+                token: Some(token),
+                expires_at_unix: Some(expires_at_unix),
+            })
+            .into_response()
+        }
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device grant storage is full or unavailable",
+        )
+        .into_response(),
+    }
+}
+
+async fn finish_container_device_grant(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<ContainerDeviceGrantFinishRequest>,
+) -> Response {
+    let Some(passkeys) = &state.passkeys else {
+        return ApiErrorResponse::new(
+            StatusCode::PRECONDITION_FAILED,
+            "passkey verification is not configured",
+        )
+        .into_response();
+    };
+    let cookie = match browser_session_cookie(&headers) {
+        Ok(cookie) => cookie,
+        Err(error) => return error.into_response(),
+    };
+    let csrf = match csrf_header(&headers) {
+        Some(csrf) => csrf,
+        None => {
+            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required")
+                .into_response();
+        }
+    };
+    let subject = match state.core.auth.authenticate_browser_session(cookie, csrf) {
+        Ok(subject) if subject.roles.contains("administrator") => subject,
+        Ok(_) => {
+            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "administrator role required")
+                .into_response();
+        }
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+                .into_response();
+        }
+    };
+    let (app_id, device_plan_hash) =
+        match container_device_plan_hash(&request.app_id, &request.devices) {
+            Ok(scope) => scope,
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid app or device scope",
+                )
+                .into_response();
+            }
+        };
+    let session_hash = secret_digest(cookie.as_bytes());
+    let challenge = {
+        let mut access = match state.container_device_access.lock() {
+            Ok(access) => access,
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "device grant state unavailable",
+                )
+                .into_response();
+            }
+        };
+        prune_container_device_state(&mut access);
+        access.challenges.get(&request.ceremony_id).cloned()
+    };
+    let Some(challenge) = challenge else {
+        return ApiErrorResponse::new(
+            StatusCode::UNAUTHORIZED,
+            "device grant challenge expired or already used",
+        )
+        .into_response();
+    };
+    if !container_device_challenge_matches(
+        &challenge,
+        subject.id,
+        &session_hash,
+        &app_id,
+        &device_plan_hash,
+    ) {
+        if let Ok(mut access) = state.container_device_access.lock() {
+            access.challenges.remove(&request.ceremony_id);
+        }
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "device grant scope changed; request a new confirmation",
+        )
+        .into_response();
+    }
+    let passkey_result = passkeys.service.finish_elevation_authentication(
+        &request.ceremony_id,
+        subject.id,
+        cookie,
+        &request.credential,
+    );
+    if let Ok(mut access) = state.container_device_access.lock() {
+        access.challenges.remove(&request.ceremony_id);
+    }
+    if passkey_result.is_err() {
+        state.login_throttle.record_failure(&subject.username);
+        let _ = state.core.audit.record(
+            &subject.username,
+            format!("app:{app_id}"),
+            "container.device_access.passkey",
+            false,
+            "passkey assertion rejected",
+        );
+        return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "passkey verification failed")
+            .into_response();
+    }
+    match issue_container_device_grant(&state, &subject, &session_hash, &app_id, &device_plan_hash)
+    {
+        Ok((token, expires_at_unix)) => Json(HostAccessTokenResponse {
+            token,
+            expires_at_unix,
+        })
+        .into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "device grant storage is full or unavailable",
+        )
+        .into_response(),
+    }
+}
+
+fn issue_container_device_grant(
+    state: &ApiState,
+    subject: &Subject,
+    session_hash: &str,
+    app_id: &str,
+    device_plan_hash: &str,
+) -> anyhow::Result<(String, u64)> {
+    let token = uuid::Uuid::new_v4().to_string();
+    let expires_at_unix = current_unix().saturating_add(CONTAINER_DEVICE_GRANT_TTL.as_secs());
+    let mut access = state
+        .container_device_access
+        .lock()
+        .map_err(|_| anyhow::anyhow!("device grant state lock poisoned"))?;
+    prune_container_device_state(&mut access);
+    if access.grants.len() >= CONTAINER_DEVICE_ACCESS_LIMIT {
+        anyhow::bail!("device grant capacity reached")
+    }
+    access.grants.insert(
+        secret_digest(token.as_bytes()),
+        ContainerDeviceGrant {
+            user_id: subject.id,
+            session_hash: session_hash.to_owned(),
+            app_id: app_id.to_owned(),
+            device_plan_hash: device_plan_hash.to_owned(),
+            expires_at: Instant::now() + CONTAINER_DEVICE_GRANT_TTL,
+        },
+    );
+    Ok((token, expires_at_unix))
+}
+
+fn prune_container_device_state(access: &mut ContainerDeviceAccessState) {
+    let now = Instant::now();
+    access
+        .challenges
+        .retain(|_, challenge| challenge.expires_at > now);
+    access.grants.retain(|_, grant| grant.expires_at > now);
+    access
+        .scoped_ceremonies
+        .retain(|_, expires_at| *expires_at > now);
+}
+
+fn container_device_challenge_matches(
+    challenge: &PendingContainerDeviceChallenge,
+    user_id: uuid::Uuid,
+    session_hash: &str,
+    app_id: &str,
+    device_plan_hash: &str,
+) -> bool {
+    challenge.expires_at > Instant::now()
+        && challenge.user_id == user_id
+        && challenge.session_hash == session_hash
+        && challenge.app_id == app_id
+        && challenge.device_plan_hash == device_plan_hash
+}
+
+fn is_scoped_container_ceremony(state: &ApiState, ceremony_id: &str) -> bool {
+    let Ok(mut access) = state.container_device_access.lock() else {
+        return true;
+    };
+    prune_container_device_state(&mut access);
+    access.scoped_ceremonies.contains_key(ceremony_id)
+}
+
+fn container_device_plan_hash(
+    app_id: &str,
+    devices: &[ScopedContainerDevice],
+) -> anyhow::Result<(String, String)> {
+    if app_id.is_empty()
+        || app_id.len() > 128
+        || !app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || devices.is_empty()
+        || devices.len() > 16
+    {
+        anyhow::bail!("invalid app or device scope")
+    }
+    let mut canonical = devices.to_vec();
+    for device in &canonical {
+        let path = device.host_path.as_str();
+        let relative = path.strip_prefix("/dev/");
+        if relative.is_none()
+            || path.len() > 256
+            || relative
+                .unwrap()
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            || !path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        {
+            anyhow::bail!("invalid device path")
+        }
+    }
+    canonical.sort();
+    if canonical
+        .windows(2)
+        .any(|pair| pair[0].host_path == pair[1].host_path)
+    {
+        anyhow::bail!("duplicate device path")
+    }
+    let bytes = serde_json::to_vec(&(app_id, canonical))?;
+    Ok((app_id.to_owned(), secret_digest(&bytes)))
+}
+
+fn secret_digest(value: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(value))
+}
+
+fn csrf_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+}
+
+fn consume_container_device_grant(
+    state: &ApiState,
+    token: &str,
+    subject: &Subject,
+    cookie: &str,
+    app_id: &str,
+    devices: &[ScopedContainerDevice],
+) -> anyhow::Result<()> {
+    let (app_id, device_plan_hash) = container_device_plan_hash(app_id, devices)?;
+    let mut access = state
+        .container_device_access
+        .lock()
+        .map_err(|_| anyhow::anyhow!("device grant state lock poisoned"))?;
+    prune_container_device_state(&mut access);
+    let grant = access
+        .grants
+        .remove(&secret_digest(token.as_bytes()))
+        .ok_or_else(|| anyhow::anyhow!("device grant expired, unknown, or already consumed"))?;
+    if grant.user_id != subject.id
+        || grant.session_hash != secret_digest(cookie.as_bytes())
+        || grant.app_id != app_id
+        || grant.device_plan_hash != device_plan_hash
+    {
+        anyhow::bail!("device grant scope does not match this invocation")
+    }
+    Ok(())
 }
 
 /// Revoke the bearer credential currently presented by a CLI or automation client. This route
@@ -4013,21 +4869,63 @@ async fn plugin_invoke(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    // Device access uses a one-shot grant bound to this app and the canonical exact device plan.
+    // The generic host-access token is intentionally never accepted as a substitute.
+    if operation_requires_scoped_device_grant(&plugin_id, &operation_id, &input) {
+        let Some(token) = headers
+            .get("x-homekhelper-container-device-grant")
+            .and_then(|value| value.to_str().ok())
+        else {
+            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "fresh app- and device-scoped confirmation required; general host-access tokens cannot authorize devices").into_response();
+        };
+        let Some(app_id) = input.get("id").and_then(serde_json::Value::as_str) else {
+            return ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "device request must identify its app",
+            )
+            .into_response();
+        };
+        let devices: Vec<ScopedContainerDevice> = match input
+            .get("devices")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+        {
+            Some(devices) => devices,
+            None => {
+                return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid device request")
+                    .into_response();
+            }
+        };
+        let cookie = match browser_session_cookie(&headers) {
+            Ok(cookie) => cookie,
+            Err(error) => return error.into_response(),
+        };
+        if consume_container_device_grant(&state, token, &subject, cookie, app_id, &devices)
+            .is_err()
+        {
+            let _ = state.core.audit.record(
+                &subject.username,
+                &resource,
+                &operation.capability,
+                false,
+                "container device grant rejected: scope mismatch, expiry, or replay",
+            );
+            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "device confirmation expired, was already used, or does not match this app and exact device plan").into_response();
+        }
+    }
     if matches!(
         plugin_id.as_str(),
         "containers.docker" | "containers.podman"
     ) && operation_id == "purge_managed_volumes"
-    {
-        if let Err(error) =
+        && let Err(error) =
             validate_declared_managed_volume_purge(&state.core, &plugin_id, &input).await
-        {
-            tracing::debug!(plugin = %plugin_id, error = %error, "managed-volume purge did not match the installed app declaration");
-            return ApiErrorResponse::new(
-                StatusCode::BAD_REQUEST,
-                "managed-volume purge must name volumes declared by the installed workload",
-            )
-            .into_response();
-        }
+    {
+        tracing::debug!(plugin = %plugin_id, error = %error, "managed-volume purge did not match the installed app declaration");
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "managed-volume purge must name volumes declared by the installed workload",
+        )
+        .into_response();
     }
     let file_opener_access = match managed_file_opener_resource(&plugin.ui(), &operation_id, &input)
     {
@@ -4744,11 +5642,18 @@ fn operation_requires_administrator_elevation(
                         .iter()
                         .any(|volume| volume.get("apfs").is_some_and(|value| !value.is_null()))
                 }))
-        || (matches!(plugin_id, "containers.docker" | "containers.podman")
-            && input
-                .get("devices")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|devices| !devices.is_empty()))
+}
+
+fn operation_requires_scoped_device_grant(
+    plugin_id: &str,
+    _operation_id: &str,
+    input: &serde_json::Value,
+) -> bool {
+    matches!(plugin_id, "containers.docker" | "containers.podman")
+        && input
+            .get("devices")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|devices| !devices.is_empty())
 }
 
 async fn policy_check(
@@ -5447,12 +6352,24 @@ pub fn router(state: ApiState) -> Router {
             post(create_host_access_challenge),
         )
         .route(
+            "/api/v1/auth/container-device-grant/challenge",
+            post(create_container_device_grant_challenge),
+        )
+        .route(
+            "/api/v1/auth/container-device-grant",
+            post(finish_container_device_grant),
+        )
+        .route(
             "/api/v1/auth/tokens/current",
             delete(revoke_current_api_token),
         )
         .route(
             "/api/v1/ui/preferences",
             get(get_ui_preferences).put(put_ui_preferences),
+        )
+        .route(
+            "/api/v1/server/settings/host-access",
+            get(get_host_access_policy).put(put_host_access_policy),
         )
         .route(
             "/api/v1/themes/global",
@@ -7891,6 +8808,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_recovery_rejects_expired_code_and_commits_its_removal() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
+        let recovery_records = core.state.list("auth.browser-recovery-codes").unwrap();
+        let (code_hash, value) = recovery_records.first().unwrap();
+        let mut expired: serde_json::Value = serde_json::from_str(value).unwrap();
+        expired["expires_at_unix"] = serde_json::json!(0);
+        core.state
+            .put(
+                "auth.browser-recovery-codes",
+                code_hash,
+                &serde_json::to_string(&expired).unwrap(),
+            )
+            .unwrap();
+
+        let response = recover_password(
+            State(ApiState::new(core.clone(), false, true)),
+            browser_recovery_headers(),
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code,
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "correct horse battery staple")
+                .is_ok()
+        );
+        assert!(
+            core.auth
+                .authenticate_password("admin", "a replacement password long enough")
+                .is_err()
+        );
+        assert!(
+            core.state
+                .list("auth.browser-recovery-codes")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn browser_recovery_refuses_http_before_consuming_the_local_code() {
         let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
         core.auth
@@ -8679,6 +9644,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn required_host_access_second_factor_fails_closed_without_a_verifier() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let state = ApiState::new(core, false, true).with_host_access_policy(
+            HostAccessPolicy::new(120, SecondFactorRequirement::Required).unwrap(),
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+
+        let response = create_host_access_challenge(
+            State(state),
+            headers,
+            Json(HostAccessChallengeRequest {
+                password: "correct horse battery staple".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("second-factor verifier")
+        );
+    }
+
+    #[tokio::test]
+    async fn host_access_policy_is_admin_managed_persistent_and_audited() {
+        let state_store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(state_store));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            format!("homekhelper_session={}", session.token)
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("x-csrf-token", session.csrf_token.parse().unwrap());
+
+        let state = ApiState::new(Arc::clone(&core), false, true);
+        let response = put_host_access_policy(
+            State(state.clone()),
+            headers.clone(),
+            Json(HostAccessPolicyUpdateRequest {
+                elevation_ttl_seconds: 480,
+                require_second_factor: true,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = get_host_access_policy(State(state), headers.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let policy: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(policy["elevation_ttl_seconds"], 480);
+        assert_eq!(policy["require_second_factor"], true);
+        assert_eq!(policy["passkey_verifier_configured"], false);
+
+        // A daemon restart gets the persisted policy from SQLite, even when the environment
+        // baseline differs. Required 2FA remains a fail-closed policy without a verifier.
+        let restarted = ApiState::new(Arc::clone(&core), false, true)
+            .with_host_access_policy(HostAccessPolicy::default())
+            .with_persisted_host_access_policy()
+            .unwrap();
+        let restored = restarted.current_host_access_policy().unwrap();
+        assert_eq!(restored.lifetime_seconds(), 480);
+        assert_eq!(restored.second_factor(), SecondFactorRequirement::Required);
+
+        let audit = core.audit.list(100).unwrap();
+        assert!(audit.iter().any(|record| {
+            record.action == "server.security.host_access_policy.manage" && record.allowed
+        }));
+    }
+
+    #[tokio::test]
+    async fn host_access_policy_rejects_non_admin_even_if_acl_allows_action() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        core.auth
+            .create_user("member", "Member", "member-password-long-enough", false)
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("member", "member-password-long-enough")
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "member-host-access-policy".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("member".into()),
+                resource: "server:security:host-access".into(),
+                action: "server.security.host_access_policy.manage".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            format!("homekhelper_session={}", session.token)
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("x-csrf-token", session.csrf_token.parse().unwrap());
+
+        let response = put_host_access_policy(
+            State(ApiState::new(Arc::clone(&core), false, true)),
+            headers,
+            Json(HostAccessPolicyUpdateRequest {
+                elevation_ttl_seconds: 600,
+                require_second_factor: false,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            ApiState::new(Arc::clone(&core), false, true)
+                .current_host_access_policy()
+                .unwrap()
+                .lifetime_seconds(),
+            HostAccessPolicy::default().lifetime_seconds()
+        );
+        let audit = core.audit.list(100).unwrap();
+        assert!(audit.iter().any(|record| {
+            record.action == "server.security.host_access_policy.manage" && !record.allowed
+        }));
+    }
+
+    #[tokio::test]
     async fn host_access_password_fallback_is_session_and_csrf_protected_without_webauthn() {
         let store = StateStore::open(":memory:").unwrap();
         let core = Arc::new(Core::new(store));
@@ -8689,7 +9811,9 @@ mod tests {
             .auth
             .authenticate_password("admin", "correct horse battery staple")
             .unwrap();
-        let state = ApiState::new(core, false, true);
+        let state = ApiState::new(core, false, true).with_host_access_policy(
+            HostAccessPolicy::new(120, SecondFactorRequirement::WhenAvailable).unwrap(),
+        );
         let mut headers = HeaderMap::new();
         headers.insert(
             "cookie",
@@ -8717,6 +9841,15 @@ mod tests {
             body["token"]
                 .as_str()
                 .is_some_and(|token| !token.is_empty())
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            body["expires_at_unix"]
+                .as_u64()
+                .is_some_and(|expires| { expires > now && expires <= now + 120 })
         );
 
         headers.insert("x-csrf-token", HeaderValue::from_static("wrong"));
@@ -9062,21 +10195,36 @@ mod tests {
     }
 
     #[test]
-    fn device_grants_require_fresh_administrator_elevation() {
-        assert!(operation_requires_administrator_elevation(
-            "containers.docker",
-            "create",
-            &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128"}]})
-        ));
-        assert!(operation_requires_administrator_elevation(
-            "containers.podman",
-            "create",
-            &serde_json::json!({"devices":[{"host_path":"/dev/ttyUSB0"}]})
-        ));
-        assert!(!operation_requires_administrator_elevation(
+    fn device_requests_require_an_app_and_device_scoped_step_up() {
+        for plugin in ["containers.docker", "containers.podman"] {
+            assert!(operation_requires_scoped_device_grant(
+                plugin,
+                "create",
+                &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128","read_only":true}]})
+            ));
+            assert!(
+                !operation_requires_administrator_elevation(
+                    plugin,
+                    "create",
+                    &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128","read_only":true}]})
+                ),
+                "a general host token must never count as device authorization"
+            );
+        }
+        assert!(!operation_requires_scoped_device_grant(
             "containers.docker",
             "create",
             &serde_json::json!({"devices":[]})
+        ));
+        assert!(operation_requires_scoped_device_grant(
+            "containers.docker",
+            "start",
+            &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128"}]})
+        ));
+        assert!(!operation_requires_scoped_device_grant(
+            "containers.apple",
+            "create",
+            &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128"}]})
         ));
         assert!(operation_requires_administrator_elevation(
             "storage.format",
@@ -9100,6 +10248,262 @@ mod tests {
                 &serde_json::json!({"device":"/dev/vdb"})
             ));
         }
+    }
+
+    #[test]
+    fn scoped_device_grant_binds_session_app_exact_plan_and_is_one_shot() {
+        let core = Arc::new(Core::new(
+            homekhelper_state::StateStore::open(":memory:").unwrap(),
+        ));
+        let state = ApiState::new(core, false, true);
+        let subject = Subject::bootstrap_admin();
+        let devices = vec![ScopedContainerDevice {
+            host_path: "/dev/dri/renderD128".into(),
+            read_only: true,
+        }];
+        let reordered = vec![
+            ScopedContainerDevice {
+                host_path: "/dev/ttyUSB0".into(),
+                read_only: true,
+            },
+            devices[0].clone(),
+        ];
+        let canonical = vec![
+            devices[0].clone(),
+            ScopedContainerDevice {
+                host_path: "/dev/ttyUSB0".into(),
+                read_only: true,
+            },
+        ];
+        assert_eq!(
+            container_device_plan_hash("jellyfin", &reordered)
+                .unwrap()
+                .1,
+            container_device_plan_hash("jellyfin", &canonical)
+                .unwrap()
+                .1,
+            "device list order must not change the canonical grant scope"
+        );
+        let cookie = "session-cookie";
+
+        let (token, _) = issue_container_device_grant(
+            &state,
+            &subject,
+            &secret_digest(cookie.as_bytes()),
+            "jellyfin",
+            &container_device_plan_hash("jellyfin", &devices).unwrap().1,
+        )
+        .unwrap();
+        assert!(
+            consume_container_device_grant(&state, &token, &subject, cookie, "jellyfin", &devices)
+                .is_ok()
+        );
+        assert!(
+            consume_container_device_grant(&state, &token, &subject, cookie, "jellyfin", &devices)
+                .is_err(),
+            "a successful grant must not be replayable"
+        );
+
+        let issue = |app_id: &str, plan: &[ScopedContainerDevice]| {
+            issue_container_device_grant(
+                &state,
+                &subject,
+                &secret_digest(cookie.as_bytes()),
+                app_id,
+                &container_device_plan_hash(app_id, plan).unwrap().1,
+            )
+            .unwrap()
+            .0
+        };
+        let wrong_app = issue("immich", &devices);
+        assert!(
+            consume_container_device_grant(
+                &state, &wrong_app, &subject, cookie, "jellyfin", &devices
+            )
+            .is_err()
+        );
+        let writable = vec![ScopedContainerDevice {
+            host_path: "/dev/dri/renderD128".into(),
+            read_only: false,
+        }];
+        let wrong_mode = issue("jellyfin", &writable);
+        assert!(
+            consume_container_device_grant(
+                &state,
+                &wrong_mode,
+                &subject,
+                cookie,
+                "jellyfin",
+                &devices
+            )
+            .is_err()
+        );
+        let wrong_session = issue("jellyfin", &devices);
+        assert!(
+            consume_container_device_grant(
+                &state,
+                &wrong_session,
+                &subject,
+                "different-session",
+                "jellyfin",
+                &devices
+            )
+            .is_err()
+        );
+        let wrong_user = issue("jellyfin", &devices);
+        let mut another_subject = subject.clone();
+        another_subject.id = uuid::Uuid::new_v4();
+        assert!(
+            consume_container_device_grant(
+                &state,
+                &wrong_user,
+                &another_subject,
+                cookie,
+                "jellyfin",
+                &devices
+            )
+            .is_err()
+        );
+
+        let expired = issue("jellyfin", &devices);
+        state
+            .container_device_access
+            .lock()
+            .unwrap()
+            .grants
+            .get_mut(&secret_digest(expired.as_bytes()))
+            .unwrap()
+            .expires_at = Instant::now() - Duration::from_secs(1);
+        assert!(
+            consume_container_device_grant(
+                &state, &expired, &subject, cookie, "jellyfin", &devices
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn device_grant_challenge_checks_password_csrf_and_issues_only_scoped_token() {
+        let core = Arc::new(Core::new(
+            homekhelper_state::StateStore::open(":memory:").unwrap(),
+        ));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "fresh-admin-password")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "fresh-admin-password")
+            .unwrap();
+        let state = ApiState::new(core.clone(), false, true);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let devices = vec![ScopedContainerDevice {
+            host_path: "/dev/dri/renderD128".into(),
+            read_only: true,
+        }];
+        let response = create_container_device_grant_challenge(
+            State(state.clone()),
+            headers.clone(),
+            Json(ContainerDeviceGrantChallengeRequest {
+                password: "fresh-admin-password".into(),
+                app_id: "jellyfin".into(),
+                devices: devices.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["requires_passkey"], false);
+        let token = body["token"].as_str().unwrap();
+        assert!(
+            core.auth
+                .authenticate_host_access_token(&session.token, token)
+                .is_err(),
+            "a device token must not authenticate as a global host token"
+        );
+        assert!(
+            consume_container_device_grant(
+                &state,
+                token,
+                &session.subject,
+                &session.token,
+                "jellyfin",
+                &devices,
+            )
+            .is_ok()
+        );
+
+        headers.remove("x-csrf-token");
+        let missing_csrf = create_container_device_grant_challenge(
+            State(state),
+            headers,
+            Json(ContainerDeviceGrantChallengeRequest {
+                password: "fresh-admin-password".into(),
+                app_id: "jellyfin".into(),
+                devices,
+            }),
+        )
+        .await;
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn scoped_passkey_ceremony_cannot_be_finished_as_global_host_elevation() {
+        let core = Arc::new(Core::new(
+            homekhelper_state::StateStore::open(":memory:").unwrap(),
+        ));
+        let state = ApiState::new(core, false, true);
+        state
+            .container_device_access
+            .lock()
+            .unwrap()
+            .scoped_ceremonies
+            .insert(
+                "scoped-ceremony".into(),
+                Instant::now() + CONTAINER_DEVICE_CHALLENGE_TTL,
+            );
+        assert!(is_scoped_container_ceremony(&state, "scoped-ceremony"));
+        assert!(!is_scoped_container_ceremony(
+            &state,
+            "ordinary-host-ceremony"
+        ));
+        let pending = PendingContainerDeviceChallenge {
+            user_id: uuid::Uuid::new_v4(),
+            session_hash: "session-a".into(),
+            app_id: "jellyfin".into(),
+            device_plan_hash: "plan-a".into(),
+            expires_at: Instant::now() + Duration::from_secs(30),
+        };
+        assert!(container_device_challenge_matches(
+            &pending,
+            pending.user_id,
+            "session-a",
+            "jellyfin",
+            "plan-a"
+        ));
+        assert!(!container_device_challenge_matches(
+            &pending,
+            pending.user_id,
+            "session-a",
+            "immich",
+            "plan-a"
+        ));
+        assert!(!container_device_challenge_matches(
+            &pending,
+            pending.user_id,
+            "session-b",
+            "jellyfin",
+            "plan-a"
+        ));
     }
 
     #[test]

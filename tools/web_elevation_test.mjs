@@ -873,7 +873,6 @@ for (const [plugin, operation, input] of [
   ['storage.apfs', 'delete', { id: 'workload' }],
   ['containers.apple', 'create', { volumes: [{ apfs: { id: 'workload' } }] }],
   ['storage.format', 'format', { device: 'test-only' }],
-  ['containers.podman', 'create', { devices: [{ host_path: 'test-only' }] }],
 ]) {
   const protectedOperation = fixture();
   await protectedOperation.context.pluginOperation(plugin, operation, input);
@@ -883,6 +882,24 @@ for (const [plugin, operation, input] of [
     'opaque-test-token',
   );
 }
+
+const deviceStepUp = fixture();
+await deviceStepUp.context.pluginOperation(
+  'containers.podman',
+  'create',
+  { id: 'camera-app', devices: [{ host_path: '/dev/video0', read_only: true }] },
+  { deviceGrant: 'opaque-device-scoped-token' },
+);
+assert.equal(deviceStepUp.confirmations(), 0, 'device access uses its separate scoped modal');
+assert.equal(
+  deviceStepUp.calls[0].options.headers['x-homekhelper-container-device-grant'],
+  'opaque-device-scoped-token',
+);
+assert.equal(
+  deviceStepUp.calls[0].options.headers['x-homekhelper-host-access-token'],
+  undefined,
+  'global host elevation must never authorize device access',
+);
 
 for (const operation of [
   'apply_nat',
@@ -1212,6 +1229,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(appleInput)), {
   image: imageSuccess.digest('c'),
   ports: [{ host_port: 8443, container_port: 443, protocol: 'tcp' }],
   volumes: imageSuccess.entry.package.deployment.volumes,
+  devices: [],
   secret_environment: [{ environment: 'API_TOKEN', secret_ref: 'editor-token' }],
   networks: ['frontend-private', 'backend-private'],
 });
@@ -1258,6 +1276,22 @@ const copyEvent = storageRootEdit.events.find((event) => event.operation === 'co
 assert.equal(copyEvent.plugin, 'storage.core');
 assert.equal(copyEvent.input.source_root, 'fast-btrfs');
 assert.equal(copyEvent.input.target_root, 'archive-btrfs');
+const backupRenameEvent = storageRootEdit.events.find((event) => event.operation === 'rename');
+assert.ok(backupRenameEvent, 'the old workload is renamed before its source volume is copied');
+assert.equal(
+  copyEvent.input.stopped_container,
+  backupRenameEvent.input.new_id,
+  'the volume copy is bound to the stopped rollback container holding the source mount',
+);
+assert.equal(
+  copyEvent.input.confirmation,
+  `COPY MANAGED VOLUME media-app/config FROM fast-btrfs TO archive-btrfs WITH STOPPED CONTAINER ${backupRenameEvent.input.new_id}`,
+  'the explicit copy confirmation includes the rollback container protected by the helper lock',
+);
+assert.ok(
+  storageRootEdit.events.indexOf(backupRenameEvent) < storageRootEdit.events.indexOf(copyEvent),
+  'the rollback container must be renamed before the copy request names it',
+);
 assert.equal(
   storageRootEdit.events.some((event) => event.operation === 'rollback_managed_volume_copy'),
   false,
@@ -2745,6 +2779,7 @@ const repairState = {
   networks: [],
   failStart: false,
   failStackWriteOnce: false,
+  mutateCatalogDuringPreflight: false,
 };
 composePlanContext.runtimePluginId = (runtime) => `containers.${runtime}`;
 composePlanContext.errorMessage = (error, fallback) => error?.message || fallback;
@@ -2797,7 +2832,16 @@ composePlanContext.pluginOperation = async (plugin, operation, input) => {
     if (operation === 'list_networks') {
       return { output: JSON.stringify(repairState.networks.map((Name) => ({ Name }))) };
     }
-    if (operation.startsWith('preflight_')) return { authorized: true };
+    if (operation.startsWith('preflight_')) {
+      if (operation === 'preflight_create' && repairState.mutateCatalogDuringPreflight) {
+        repairState.mutateCatalogDuringPreflight = false;
+        repairState.catalog = {
+          ...structuredClone(composePrevious),
+          description: 'changed by a concurrent administrator',
+        };
+      }
+      return { authorized: true };
+    }
     if (operation === 'pull_image') return {};
     if (operation === 'create') {
       repairState.container = { running: false };
@@ -2852,6 +2896,23 @@ assert.equal(
   'a stale workload state is rejected before mutation preflights or runtime actions',
 );
 repairState.container = null;
+repairState.catalog = structuredClone(composePrevious);
+repairState.app = {
+  id: 'media-web',
+  name: 'Custom Web',
+  url: 'https://custom.example',
+  enabled: true,
+};
+repairState.networks = [];
+repairState.mutateCatalogDuringPreflight = true;
+await assert.rejects(
+  composePlanContext.reconcileComposeWorkloads(missingRuntimePlan, new Map()),
+  /changed during preflight/,
+  'a catalog edit made while runtime preflights are in flight invalidates the reconciliation before side effects',
+);
+assert.equal(repairState.container, null);
+assert.deepEqual(repairState.networks, []);
+repairState.catalog = structuredClone(composePrevious);
 await composePlanContext.reconcileComposeWorkloads(missingRuntimePlan, new Map());
 assert.equal(repairState.container?.running, true);
 assert.equal(repairState.app.url, 'https://custom.example');

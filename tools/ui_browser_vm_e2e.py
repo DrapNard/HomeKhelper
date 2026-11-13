@@ -75,6 +75,8 @@ class DevTools:
         if b" 101 " not in response or f"Sec-WebSocket-Accept: {expected}".encode() not in response:
             raise RuntimeError("DevTools WebSocket handshake failed")
         self.sequence = 0
+        self.network_events: list[dict[str, object]] = []
+        self.tracked_network_requests: set[str] = set()
 
     def _receive(self) -> dict:
         header = self.socket.recv(2)
@@ -131,6 +133,44 @@ class DevTools:
                 )
                 if marker:
                     print(marker, file=sys.stderr, flush=True)
+            elif response.get("method") in {
+                "Network.requestWillBeSent",
+                "Network.responseReceived",
+                "Network.loadingFailed",
+            }:
+                # Retain only the request path and transport outcome. Never log headers,
+                # cookies, request bodies, or query strings from browser traffic.
+                parameters = response.get("params", {})
+                if isinstance(parameters, dict):
+                    request = parameters.get("request", {})
+                    url = request.get("url", "") if isinstance(request, dict) else ""
+                    parsed = urlsplit(url) if isinstance(url, str) else None
+                    path = parsed.path if parsed else ""
+                    request_id = parameters.get("requestId")
+                    event_method = response["method"]
+                    if (
+                        event_method == "Network.requestWillBeSent"
+                        and path == "/api/v1/openvscode/sessions"
+                        and isinstance(request_id, str)
+                    ):
+                        self.tracked_network_requests.add(request_id)
+                    if isinstance(request_id, str) and request_id in self.tracked_network_requests:
+                        event: dict[str, object] = {
+                            "event": event_method,
+                            "request_id": request_id,
+                            "path": "/api/v1/openvscode/sessions",
+                        }
+                        if event_method == "Network.requestWillBeSent" and isinstance(request, dict):
+                            event["http_method"] = request.get("method")
+                        response_data = parameters.get("response", {})
+                        if isinstance(response_data, dict):
+                            event["status"] = response_data.get("status")
+                        for name in ("errorText", "blockedReason", "corsErrorStatus"):
+                            if name in parameters:
+                                event[name] = parameters[name]
+                        self.network_events.append(event)
+                        if event_method == "Network.loadingFailed":
+                            self.tracked_network_requests.discard(request_id)
 
     def close(self) -> None:
         self.socket.close()
@@ -2833,15 +2873,20 @@ def main() -> None:
                         decommission?.querySelector('summary')?.click();
                         const acknowledgeRemoval = decommission?.querySelector('input[name="acknowledge"]');
                         const removeConfirmation = decommission?.querySelector('input[name="confirmation"]');
+                        const networkConfirmation = decommission?.querySelector('input[name="network-confirmation"]');
                         const purgeManagedData = decommission?.querySelector('input[name="purge-managed-data"]');
                         const purgePromptAvailable = Boolean(purgeManagedData && !purgeManagedData.disabled);
-                        if (!acknowledgeRemoval || !removeConfirmation || !purgePromptAvailable) {{
-                          throw new Error('Explicit managed-volume purge workflow did not render for the declared test volume');
+                        const networkConfirmationRequired = Boolean(networkConfirmation?.required
+                          && networkConfirmation.placeholder === `REMOVE NETWORK ${{editedNetwork}}`);
+                        if (!acknowledgeRemoval || !removeConfirmation || !networkConfirmationRequired || !purgePromptAvailable) {{
+                          throw new Error('Stack decommission did not render its explicit network and managed-volume confirmations');
                         }}
                         acknowledgeRemoval.checked = true;
                         acknowledgeRemoval.dispatchEvent(new Event('change', {{bubbles: true}}));
                         removeConfirmation.value = 'REMOVE STACK browser-ui-container-stack-e2e';
                         removeConfirmation.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        networkConfirmation.value = `REMOVE NETWORK ${{editedNetwork}}`;
+                        networkConfirmation.dispatchEvent(new Event('input', {{bubbles: true}}));
                         purgeManagedData.checked = true;
                         purgeManagedData.dispatchEvent(new Event('change', {{bubbles: true}}));
                         const purgeConfirmation = decommission.querySelector('input[name="purge-confirmation"]');
@@ -2924,7 +2969,7 @@ def main() -> None:
                           method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: exposureId}})
                         }});
                         window.confirm = previousConfirm;
-                        return JSON.stringify({{deployed, deploymentConfirmationShown, rejectedBeforeMutation: Boolean(nextImage) ? rejectedBeforeMutation : false, imageUpdated, deploymentEditApplied, rollbackVerified, stackCreated, stackEdited, stoppedViaUi, startedViaUi, restartedViaUi, purgePromptAvailable, purgeConfirmationRequired, decommissionedViaUi, decommissionNetworkRemoved, cleanup, exposureBlocked, exposureRemoved: exposureRemoved.status}});
+                        return JSON.stringify({{deployed, deploymentConfirmationShown, rejectedBeforeMutation: Boolean(nextImage) ? rejectedBeforeMutation : false, imageUpdated, deploymentEditApplied, rollbackVerified, stackCreated, stackEdited, stoppedViaUi, startedViaUi, restartedViaUi, networkConfirmationRequired, purgePromptAvailable, purgeConfirmationRequired, decommissionedViaUi, decommissionNetworkRemoved, cleanup, exposureBlocked, exposureRemoved: exposureRemoved.status}});
                     }})()""",
                 )
             )
@@ -2940,6 +2985,7 @@ def main() -> None:
                 "stoppedViaUi": True,
                 "startedViaUi": True,
                 "restartedViaUi": True,
+                "networkConfirmationRequired": True,
                 "purgePromptAvailable": CONTAINER_RUNTIME != "apple_container",
                 "purgeConfirmationRequired": CONTAINER_RUNTIME != "apple_container",
                 "decommissionedViaUi": CONTAINER_RUNTIME != "apple_container",

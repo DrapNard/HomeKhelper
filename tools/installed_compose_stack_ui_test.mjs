@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+// Cover the installed Compose edit round-trip, confirmation ordering, and final-state check.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const context = vm.createContext({});
+const documentStart = source.indexOf('function buildInstalledStackComposeDocument(');
+const documentEnd = source.indexOf('\n// Stack metadata is intentionally separate', documentStart);
+assert.ok(documentStart >= 0 && documentEnd > documentStart, 'installed Compose serializer exists');
+vm.runInContext(source.slice(documentStart, documentEnd), context);
+
+const stack = {
+  id: 'media',
+  name: 'Media',
+  runtime: 'docker',
+  network: 'media-private',
+  app_ids: ['media-web'],
+};
+const catalog = [
+  {
+    id: 'media-web',
+    runtime: 'docker',
+    package: {
+      image: `example.invalid/web@sha256:${'a'.repeat(64)}`,
+      deployment: {
+        networks: [{ name: 'media-private' }],
+        ports: [{ host_port: 8080, container_port: 80, protocol: 'tcp' }],
+        volumes: [
+          {
+            name: 'web-data',
+            mount_path: '/data',
+            storage_root: '/srv/apps/media',
+            btrfs_compression: 'zstd',
+          },
+        ],
+        secret_environment: [{ environment: 'API_KEY', secret_ref: 'secret:media-api' }],
+      },
+    },
+  },
+];
+const generated = JSON.parse(context.buildInstalledStackComposeDocument(stack, catalog));
+assert.equal(generated.services.web.image, catalog[0].package.image);
+assert.deepEqual(Array.from(generated.services.web.ports), ['8080:80']);
+assert.deepEqual(Array.from(generated.services.web.networks), ['private']);
+assert.equal(generated.volumes['web-data']['x-homekhelper'].btrfs_compression, 'zstd');
+assert.equal(
+  generated.services.web['x-homekhelper'].secret_environment.API_KEY,
+  'secret:media-api',
+);
+assert.throws(
+  () =>
+    context.buildInstalledStackComposeDocument(stack, [
+      { ...catalog[0], package: { image: 'example.invalid/web:latest' } },
+    ]),
+  /digest-pinned/,
+  'unsafe mutable image references are refused',
+);
+assert.throws(
+  () => context.buildInstalledStackComposeDocument({ ...stack, runtime: 'native' }, catalog),
+  /Docker and Podman/,
+  'unsupported runtimes are refused',
+);
+
+const recordsStart = source.indexOf('function parseRuntimeJsonRecords(');
+const recordsEnd = source.indexOf(
+  '\nasync function removeRuntimeWorkloadWithCompensation(',
+  recordsStart,
+);
+const networkStart = source.indexOf('function parseRuntimeNetworkNamesStrict(');
+const networkEnd = source.indexOf('\nfunction planStackDecommission(', networkStart);
+const matchesStart = source.indexOf('function stackMatches(');
+const matchesEnd = source.indexOf('\nfunction ', matchesStart + 1);
+assert.ok(recordsStart >= 0 && recordsEnd > recordsStart);
+assert.ok(networkStart >= 0 && networkEnd > networkStart);
+assert.ok(matchesStart >= 0 && matchesEnd > matchesStart);
+const postCheckStart = source.indexOf('async function verifyComposeReconciliationApplied(');
+const postCheckEnd = source.indexOf(
+  '\nasync function renderInstalledStackComposeEditor(',
+  postCheckStart,
+);
+assert.ok(postCheckStart >= 0 && postCheckEnd > postCheckStart);
+const runtimeContext = vm.createContext({
+  runtimePluginId: (runtime) => `containers.${runtime}`,
+});
+vm.runInContext(
+  source.slice(recordsStart, recordsEnd) +
+    '\n' +
+    source.slice(networkStart, networkEnd) +
+    '\n' +
+    source.slice(matchesStart, matchesEnd) +
+    '\n' +
+    source.slice(postCheckStart, postCheckEnd),
+  runtimeContext,
+);
+
+const item = {
+  id: 'media-web',
+  action: 'update',
+  runtimeState: 'running',
+  next: catalog[0],
+};
+const routePublication = {
+  id: 'media-web-vpn',
+  app_id: 'media-web',
+  provider_id: 'vpn.reverse-proxy.caddy',
+  hostname: 'media.example.test',
+  bind_address: '100.64.0.2',
+  upstream_port: 8080,
+  mode: 'vpn_only',
+};
+item.proxyCreatePlan = [routePublication];
+const nextStack = { ...stack, manifest_version: 1, enabled: true, app_ids: ['media-web'] };
+const plan = { runtime: 'docker', actions: [item], nextStack };
+const inventories = {
+  'apps.core/list_catalog': catalog,
+  'apps.core/list': [{ id: 'media-web' }],
+  'apps.core/list_stacks': [nextStack],
+  'containers.docker/list': {
+    output: JSON.stringify([{ Names: ['media-web'], State: 'running' }]),
+  },
+  'containers.docker/list_networks': { output: JSON.stringify([{ Name: 'media-private' }]) },
+  'vpn.reverse-proxy/list': [routePublication],
+};
+const invoke = async (plugin, operation) => inventories[`${plugin}/${operation}`];
+await runtimeContext.verifyComposeReconciliationApplied(plan, invoke);
+await assert.rejects(
+  runtimeContext.verifyComposeReconciliationApplied(plan, async (plugin, operation) => {
+    if (plugin === 'apps.core' && operation === 'list') return [];
+    return invoke(plugin, operation);
+  }),
+  /could not find the launcher/,
+  'post-check reports a missing launcher instead of silently accepting an incomplete apply',
+);
+
+const editorStart = source.indexOf('async function renderInstalledStackComposeEditor(');
+const editorEnd = source.indexOf('\nfunction renderComposeImportEditor(', editorStart);
+const editor = source.slice(editorStart, editorEnd);
+assert.ok(editor.includes('await preflightComposeReconciliation(reconciliationPlan, new Set())'));
+assert.ok(
+  editor.indexOf('confirmed?.checked') < editor.indexOf('await reconcileComposeWorkloads('),
+  'the explicit confirmation gates all workload mutation',
+);
+assert.ok(
+  editor.indexOf('await reconcileComposeWorkloads(') <
+    editor.indexOf('await verifyComposeReconciliationApplied('),
+  'runtime and provider state is verified after apply',
+);
+assert.ok(editor.includes('This editor never purges volume data'));
+assert.ok(editor.includes('Omitted managed volumes are retained'));
+assert.ok(editor.includes('renderComposeProxyFields(item)'));
+assert.ok(editor.includes('currentRoutes.length'));
+assert.ok(editor.includes('pendingDefinitionChanges === 0'));
+const preflightStart = source.indexOf('async function preflightComposeReconciliation(');
+const preflightEnd = source.indexOf(
+  '\nasync function verifyComposeReconciliationApplied(',
+  preflightStart,
+);
+const preflight = source.slice(preflightStart, preflightEnd);
+assert.ok(preflight.includes('proxyConfigurations.get(item.id)'));
+assert.ok(preflight.includes('publication?.app_id === item.id'));
+assert.ok(preflight.includes("'preflight_upsert', publication"));
+assert.ok(preflight.includes("'preflight_apply', {}"));
+
+const applyProxyStart = source.indexOf('async function applyComposeProxyPlan(');
+const applyProxyEnd = source.indexOf('\nasync function createComposeWorkload(', applyProxyStart);
+assert.ok(applyProxyStart >= 0 && applyProxyEnd > applyProxyStart);
+const proxyEvents = [];
+const proxyContext = vm.createContext({
+  pluginOperation: async (plugin, operation, input) => {
+    proxyEvents.push(`${plugin}/${operation}:${input?.id || ''}`);
+    return {};
+  },
+  removeComposeProxyPublications: async () => proxyEvents.push('rollback'),
+  errorMessage: (error) => error.message,
+});
+vm.runInContext(source.slice(applyProxyStart, applyProxyEnd), proxyContext);
+await proxyContext.applyComposeProxyPlan([routePublication], []);
+assert.deepEqual(proxyEvents, [
+  'vpn.reverse-proxy/upsert:media-web-vpn',
+  'vpn.reverse-proxy.caddy/apply:',
+]);
+proxyEvents.length = 0;
+proxyContext.pluginOperation = async (plugin, operation, input) => {
+  proxyEvents.push(`${plugin}/${operation}:${input?.id || ''}`);
+  if (operation === 'apply') throw new Error('provider unavailable');
+  return {};
+};
+await assert.rejects(
+  proxyContext.applyComposeProxyPlan([routePublication], []),
+  /provider unavailable/,
+);
+assert.deepEqual(proxyEvents, [
+  'vpn.reverse-proxy/upsert:media-web-vpn',
+  'vpn.reverse-proxy.caddy/apply:',
+  'rollback',
+]);
+
+console.log('Installed Compose edit, confirmation, preflight, and post-check tests passed.');

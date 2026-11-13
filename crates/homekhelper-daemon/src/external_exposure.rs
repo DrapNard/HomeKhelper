@@ -558,6 +558,9 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         let mut firewall_attempted = false;
         let mut dns_touched = false;
         let result = async {
+            // A provider may complete the mutation and then lose its response. Mark the
+            // operation touched before calling it so compensation covers that ambiguous case.
+            proxy_touched = true;
             self.invoke(
                 PROXY_PLUGIN,
                 "upsert",
@@ -565,7 +568,6 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                 &context,
             )
             .await?;
-            proxy_touched = true;
             self.invoke(proxy_provider, "apply", json!({}), &context)
                 .await?;
             if self.nat_enabled {
@@ -573,9 +575,11 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                 self.nat.disable(desired_forwards.clone()).await?;
             }
             if current_dns.is_some() {
+                // `remove` may commit its state and lose the acknowledgement. Restore the
+                // previous record even when the invocation returns an error.
+                dns_touched = true;
                 self.invoke(DNS_PLUGIN, "remove", json!({"id":dns_id}), &context)
                     .await?;
-                dns_touched = true;
             }
             self.invoke(public_dns_provider, "apply", json!({}), &context)
                 .await?;
@@ -639,6 +643,8 @@ mod tests {
         events: Mutex<Vec<&'static str>>,
         fail_proxy_once: AtomicBool,
         fail_proxy_rollback_once: AtomicBool,
+        lose_proxy_upsert_response_once: AtomicBool,
+        lose_dns_remove_response_once: AtomicBool,
         dns_applies: Mutex<usize>,
         nat_mappings: Mutex<Vec<PortForward>>,
         nat_calls: Mutex<Vec<&'static str>>,
@@ -795,6 +801,13 @@ mod tests {
                     self.fixture.events.lock().unwrap().push("proxy-upsert");
                     *self.fixture.publication.lock().unwrap() =
                         Some(serde_json::from_value(input)?);
+                    if self
+                        .fixture
+                        .lose_proxy_upsert_response_once
+                        .swap(false, Ordering::SeqCst)
+                    {
+                        bail!("loopback proxy applied publication but its acknowledgement was lost")
+                    }
                     Ok(json!({"applied":true}))
                 }
                 (CADDY_PLUGIN | TRAEFIK_PLUGIN, "apply") => {
@@ -829,6 +842,13 @@ mod tests {
                         .lock()
                         .unwrap()
                         .retain(|item| item.id != id);
+                    if self
+                        .fixture
+                        .lose_dns_remove_response_once
+                        .swap(false, Ordering::SeqCst)
+                    {
+                        bail!("loopback DNS removed the record but its acknowledgement was lost")
+                    }
                     Ok(json!({"removed":id}))
                 }
                 (FIXTURE_PUBLIC_DNS_PLUGIN, "apply") => {
@@ -958,6 +978,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_nat_provider_rejects_external_preflight_before_provider_mutations() {
+        let (configured, fixture, context) = setup(true, false).await;
+        let integration = CoreExternalExposureIntegration::with_public_dns_provider(
+            configured.core.clone(),
+            Arc::new(homekhelper_module_external_exposure::ReadOnlyNatProvider),
+            configured.firewall.clone(),
+            true,
+            Some(FIXTURE_PUBLIC_DNS_PLUGIN.into()),
+        );
+
+        let error = ExternalExposureIntegration::preflight(
+            &integration,
+            &fixture_exposure("203.0.113.10"),
+            &fixture_publication(),
+            vec![fixture_forward()],
+            vec![fixture_firewall_binding()],
+            context,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("no router NAT provider is configured"));
+        assert!(fixture.events.lock().unwrap().is_empty());
+        assert!(fixture.dns.lock().unwrap().is_empty());
+        assert_eq!(*fixture.dns_applies.lock().unwrap(), 0);
+        assert_eq!(*fixture.proxy_applies.lock().unwrap(), 0);
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::VpnOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_firewall_provider_rejects_external_preflight_before_provider_mutations() {
+        let (configured, fixture, context) = setup(true, false).await;
+        let integration = CoreExternalExposureIntegration::with_public_dns_provider(
+            configured.core.clone(),
+            configured.nat.clone(),
+            Arc::new(homekhelper_module_external_exposure::ReadOnlyFirewallProvider),
+            false,
+            Some(FIXTURE_PUBLIC_DNS_PLUGIN.into()),
+        );
+
+        let error = ExternalExposureIntegration::preflight(
+            &integration,
+            &fixture_exposure("203.0.113.10"),
+            &fixture_publication(),
+            Vec::new(),
+            vec![fixture_firewall_binding()],
+            context,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("configured host firewall provider"));
+        assert!(fixture.events.lock().unwrap().is_empty());
+        assert!(fixture.dns.lock().unwrap().is_empty());
+        assert_eq!(*fixture.dns_applies.lock().unwrap(), 0);
+        assert_eq!(*fixture.proxy_applies.lock().unwrap(), 0);
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::VpnOnly
+        );
+    }
+
+    #[tokio::test]
     async fn apply_disable_and_provider_failure_compensate_through_plugins() {
         let (integration, fixture, context) = setup(true, false).await;
         let exposure = fixture_exposure("203.0.113.10");
@@ -1020,6 +1108,63 @@ mod tests {
         );
         assert!(fixture.dns.lock().unwrap().is_empty());
         assert!(fixture.nat_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn disable_restores_state_when_proxy_or_dns_ack_is_lost_after_mutation() {
+        let (integration, fixture, context) = setup(true, false).await;
+        let exposure = fixture_exposure("203.0.113.10");
+        integration
+            .apply(
+                &exposure,
+                Vec::new(),
+                vec![fixture_forward()],
+                Vec::new(),
+                vec![fixture_firewall_binding()],
+                context.clone(),
+            )
+            .await
+            .unwrap();
+
+        fixture
+            .lose_proxy_upsert_response_once
+            .store(true, Ordering::SeqCst);
+        integration
+            .disable(
+                &exposure,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                context.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::ExternalTls
+        );
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+
+        fixture
+            .lose_dns_remove_response_once
+            .store(true, Ordering::SeqCst);
+        integration
+            .disable(
+                &exposure,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                context,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::ExternalTls
+        );
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
     }
 
     #[tokio::test]

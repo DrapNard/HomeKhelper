@@ -158,6 +158,19 @@ the API returns no key bytes. Private keys are never imported or shown by this i
 plugin install and removal response signatures are checked against the currently active keys, so
 revocation takes effect immediately for new requests.
 
+The optional builder exposes `GET http://127.0.0.1:9444/healthz` on its loopback listener for local
+monitoring. The response contains only service status, whether a build is busy, and bounded
+idempotency-cache usage/headroom; it never includes paths, tokens, keys, plugin IDs, or artifacts.
+`ready` means normal capacity, `near_limit` warns when fewer than eight request slots or less than
+one maximum response remain, and `full` returns HTTP 503 because new request IDs are refused. A
+state-directory, base-cache, or SQLite read failure also returns HTTP 503. The sample Nginx
+configuration intentionally does not proxy this endpoint, so it remains host-local.
+
+The cache keeps exact signed response bytes so retries with the same `(operation, request_id)` remain
+idempotent across builder restarts. It is bounded to 4,096 entries and 2 GiB; the service refuses
+new requests rather than evicting a response and silently changing retry behavior. Monitor
+`/healthz` and plan cache maintenance before the service reaches `full`.
+
 After central authorization and CSRF validation, the UI creates a UUID for the install job and
 sends that ID with only a plugin ID and SemVer requirement to
 `POST /api/v1/generations/plugins/install`. The daemon durably records the ID and selector before

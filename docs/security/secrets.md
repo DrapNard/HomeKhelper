@@ -262,10 +262,10 @@ until a restore has been verified; neither the live vault nor HomeKhelper automa
 backup off-host. If TPM loss happens before a package was created and before the store used the
 dual-wrapped format, existing TPM-sealed `.cred` values remain unrecoverable.
 
-Rotate the live vault's recovery wrapper while the daemon is stopped and the current TPM is
-available. The command verifies that the old recovery key unwraps the same DEK as the TPM wrapper,
-then atomically replaces only the recovery wrapper; secret records and the TPM wrapper do not
-change:
+Rotate the live vault's recovery wrapper while the daemon is stopped. The old recovery key
+authenticates the current wrapper and the command verifies the replacement still unwraps the same
+DEK before and after atomic publication. It does not need the source TPM, so it remains available
+after TPM loss; secret records and any remaining TPM wrapper do not change:
 
 ```sh
 cat /secure/offline/old-recovery.key /secure/offline/new-recovery.key \
@@ -274,6 +274,8 @@ cat /secure/offline/old-recovery.key /secure/offline/new-recovery.key \
 ```
 
 The package key and live vault key are separate rotations: `recovery-rotate` creates and verifies a
-replacement portable package, while `recovery-key-rotate` changes the live dual wrapper. Both retain
-the prior recoverable copy until the replacement has been verified. A copy of a package or live
-vault plus its external recovery key grants access to its secrets; keep them protected separately.
+replacement portable package, while `recovery-key-rotate` changes the live dual wrapper in place.
+Keep the previously verified portable package until the new live recovery key has been used to
+export and verify a replacement package. The old live recovery key stops working after rotation.
+A copy of a package or live vault plus its external recovery key grants access to its secrets; keep
+them protected separately.
