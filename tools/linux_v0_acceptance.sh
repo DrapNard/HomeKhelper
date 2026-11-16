@@ -44,9 +44,13 @@ if [[ -n $supplied_candidate_directory ]]; then
         printf '%s\n' 'supplied signed candidate directory must be a real directory' >&2
         exit 2
     }
-    readonly record_directory=$(cd -- "$supplied_candidate_directory" && pwd -P)
+    readonly candidate_directory=$(cd -- "$supplied_candidate_directory" && pwd -P)
+    readonly record_directory=$(mktemp -d \
+        "$record_root_directory/homekhelper-acceptance-record.XXXXXXXX")
 else
-    readonly record_directory=$(mktemp -d "$record_root_directory/homekhelper-acceptance-record.XXXXXXXX")
+    readonly record_directory=$(mktemp -d \
+        "$record_root_directory/homekhelper-acceptance-record.XXXXXXXX")
+    readonly candidate_directory=$record_directory
 fi
 readonly requested_temporary_parent="${HOMEKHELPER_ACCEPTANCE_TMPDIR_PARENT:-/tmp}"
 [[ -d $requested_temporary_parent && ! -L $requested_temporary_parent ]] || {
@@ -70,13 +74,12 @@ cleanup_temporary_directory() {
 }
 trap cleanup_temporary_directory EXIT
 readonly results_file="$record_directory/results.tsv"
-if [[ -z $supplied_candidate_directory ]]; then
-    git rev-parse HEAD > "$record_directory/commit.txt"
-    git status --porcelain > "$record_directory/worktree.txt"
-fi
+git rev-parse HEAD > "$record_directory/commit.txt"
+git status --porcelain > "$record_directory/worktree.txt"
 printf 'step\tstatus\texit_code\telapsed_seconds\tcommand\n' > "$results_file"
 printf 'Acceptance records: %s\n' "$record_directory"
 step_number=0
+candidate_artifact_ready=0
 run() {
     local started exit_code status log_file command_label
     step_number=$((step_number + 1))
@@ -88,8 +91,8 @@ run() {
         # Every integration gate verifies the signed candidate manifest and archive digest,
         # then rechecks every runtime binary against that signed inventory. This catches both
         # tampering and any later Cargo invocation that silently replaces the tested candidate.
-        if [[ -f $record_directory/candidate-artifact.manifest ]] && \
-            ! tools/candidate_artifact.sh verify "$record_directory" \
+        if [[ ${candidate_artifact_ready:-0} == 1 ]] && \
+            ! tools/candidate_artifact.sh verify "$candidate_directory" \
                 >>"$log_file" 2>&1; then
             exit_code=1
             status=failed
@@ -108,6 +111,32 @@ run() {
             "$step_number" "$record_directory" >&2
         exit "$exit_code"
     fi
+}
+
+record_candidate_evidence() {
+    local candidate_commit source_commit archive_digest manifest_digest signature_digest
+    candidate_commit=$(sed -n 's/^commit //p' \
+        "$candidate_directory/candidate-artifact.manifest")
+    source_commit=$(git rev-parse HEAD)
+    [[ $candidate_commit == "$source_commit" ]] || {
+        printf 'signed candidate commit %s does not match source checkout %s\n' \
+            "$candidate_commit" "$source_commit" >&2
+        return 1
+    }
+    archive_digest=$(sha256sum -- "$candidate_directory/candidate-artifact.tar" \
+        | cut -d ' ' -f 1)
+    manifest_digest=$(sha256sum -- "$candidate_directory/candidate-artifact.manifest" \
+        | cut -d ' ' -f 1)
+    signature_digest=$(sha256sum -- "$candidate_directory/candidate-artifact.sig" \
+        | cut -d ' ' -f 1)
+    {
+        printf 'format homekhelper-acceptance-candidate-v1\n'
+        printf 'candidate-commit %s\n' "$candidate_commit"
+        printf 'candidate-archive-sha256 %s\n' "$archive_digest"
+        printf 'candidate-manifest-sha256 %s\n' "$manifest_digest"
+        printf 'candidate-signature-sha256 %s\n' "$signature_digest"
+    } > "$record_directory/candidate-evidence.txt"
+    candidate_artifact_ready=1
 }
 
 # The installer deliberately leaves a new appliance without an account.  All following VM
@@ -176,19 +205,20 @@ fi
 # those exact bytes in the disposable guest. Focused gates may rebuild `corec` to create signed
 # test fixtures, but every executable and packaging input in the installed candidate is frozen.
 if [[ -n $supplied_candidate_directory ]]; then
-    run tools/candidate_artifact.sh verify "$record_directory"
+    run tools/candidate_artifact.sh verify "$candidate_directory"
 else
-    run tools/candidate_artifact.sh create "$record_directory"
+    run tools/candidate_artifact.sh create "$candidate_directory"
 fi
-export HOMEKHELPER_SIGNED_CANDIDATE_DIR="$record_directory"
+record_candidate_evidence
+export HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"
 run make install-vm-e2e
 run env HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E=1 \
     HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT" \
     HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
-    HOMEKHELPER_SIGNED_CANDIDATE_DIR="$record_directory" \
+    HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
     make verified-install-vm-e2e
 printf '%s\n' 'Verified signed candidate artifact and runtime binary digests:'
-cat "$record_directory/artifacts.sha256"
+cat "$candidate_directory/artifacts.sha256"
 if [[ -f "$HOMEKHELPER_VM_ROOT/debian-13-genericcloud-amd64.qcow2" ]]; then
     sha512sum "$HOMEKHELPER_VM_ROOT/debian-13-genericcloud-amd64.qcow2" > "$record_directory/debian-image.sha512"
 fi

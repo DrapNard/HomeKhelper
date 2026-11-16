@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise release-runner failure reporting without a VM or network access."""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -438,7 +439,120 @@ class AcceptanceHarnessTests(unittest.TestCase):
     def test_acceptance_can_reuse_a_preflighted_signed_candidate(self) -> None:
         self.assertIn('HOMEKHELPER_SKIP_RELEASE_PREFLIGHT:-0', SOURCE)
         self.assertIn('skipping the preflight requires an existing signed candidate directory', SOURCE)
-        self.assertIn('run tools/candidate_artifact.sh verify "$record_directory"', SOURCE)
+        self.assertIn('run tools/candidate_artifact.sh verify "$candidate_directory"', SOURCE)
+        self.assertIn('readonly record_directory=$(mktemp -d', SOURCE)
+        self.assertIn('HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"', SOURCE)
+
+    def test_every_gate_requires_candidate_verification_after_candidate_setup(self) -> None:
+        runner = shell_function("run", "\n# The installer deliberately")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "tools").mkdir()
+            verifier_log = root / "verifier.log"
+            verifier = root / "tools/candidate_artifact.sh"
+            verifier.write_text(
+                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(verifier_log))}\nexit 1\n"
+            )
+            verifier.chmod(0o755)
+            script = (
+                "set -euo pipefail\n"
+                f"record_directory={shlex.quote(str(root))}\n"
+                f"candidate_directory={shlex.quote(str(root / 'candidate'))}\n"
+                'results_file="$record_directory/results.tsv"\n'
+                'candidate_artifact_ready=1\n'
+                "step_number=0\n"
+                f"{runner}\n"
+                "run bash -c 'echo fixture-gate-passed'\n"
+                'touch "$record_directory/continued"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, cwd=root
+            )
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(verifier_log.read_text().strip(), f"verify {root / 'candidate'}")
+            self.assertIn("failed", (root / "results.tsv").read_text())
+            self.assertFalse((root / "continued").exists())
+
+    def test_candidate_evidence_binds_commit_archive_and_signature_digests(self) -> None:
+        recorder = shell_function(
+            "record_candidate_evidence", "\n# The non-mutating candidate checks"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            candidate = root / "candidate"
+            record = root / "record"
+            candidate.mkdir()
+            record.mkdir()
+            source_commit = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).parents[1]
+            ).strip()
+            manifest = candidate / "candidate-artifact.manifest"
+            archive = candidate / "candidate-artifact.tar"
+            signature = candidate / "candidate-artifact.sig"
+            manifest.write_text(f"commit {source_commit}\n")
+            archive.write_bytes(b"signed candidate archive")
+            signature.write_bytes(b"candidate signature")
+            script = (
+                "set -euo pipefail\n"
+                f"candidate_directory={shlex.quote(str(candidate))}\n"
+                f"record_directory={shlex.quote(str(record))}\n"
+                "candidate_artifact_ready=0\n"
+                f"{recorder}\n"
+                "record_candidate_evidence\n"
+                "printf '%s\\n' \"$candidate_artifact_ready\"\n"
+            )
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True,
+                cwd=Path(__file__).parents[1],
+            )
+
+            evidence = (record / "candidate-evidence.txt").read_text()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "1")
+            self.assertIn(f"candidate-commit {source_commit}", evidence)
+            self.assertIn(
+                "candidate-archive-sha256 "
+                + hashlib.sha256(archive.read_bytes()).hexdigest(),
+                evidence,
+            )
+            self.assertIn(
+                "candidate-signature-sha256 "
+                + hashlib.sha256(signature.read_bytes()).hexdigest(),
+                evidence,
+            )
+
+    def test_candidate_evidence_rejects_a_different_source_commit(self) -> None:
+        recorder = shell_function(
+            "record_candidate_evidence", "\n# The non-mutating candidate checks"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            candidate = root / "candidate"
+            record = root / "record"
+            candidate.mkdir()
+            record.mkdir()
+            (candidate / "candidate-artifact.manifest").write_text(
+                "commit " + ("0" * 40) + "\n"
+            )
+            (candidate / "candidate-artifact.tar").write_bytes(b"archive")
+            (candidate / "candidate-artifact.sig").write_bytes(b"signature")
+            script = (
+                "set -euo pipefail\n"
+                f"candidate_directory={shlex.quote(str(candidate))}\n"
+                f"record_directory={shlex.quote(str(record))}\n"
+                "candidate_artifact_ready=0\n"
+                f"{recorder}\n"
+                "record_candidate_evidence\n"
+            )
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True,
+                cwd=Path(__file__).parents[1],
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match source checkout", result.stderr)
+            self.assertFalse((record / "candidate-evidence.txt").exists())
 
     def test_vm_ssh_port_uses_the_provisioner_default_when_not_explicit(self) -> None:
         self.assertIn(
@@ -449,9 +563,14 @@ class AcceptanceHarnessTests(unittest.TestCase):
 
     def test_signed_candidate_is_the_release_installer_input(self) -> None:
         self.assertIn(
-            'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$record_directory"',
+            'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"',
             SOURCE,
         )
+        self.assertIn(
+            'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \\',
+            SOURCE,
+        )
+        self.assertIn("make verified-install-vm-e2e", SOURCE)
         self.assertIn('"$candidate_packaging/install-debian.sh"', VERIFIED_INSTALL_VM)
         self.assertIn('candidate="$artifact_directory/$binary"', VERIFIED_INSTALL_VM)
         self.assertIn('"$release_attester" sign', VERIFIED_INSTALL_VM)
