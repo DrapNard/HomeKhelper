@@ -13,10 +13,10 @@ set -euo pipefail
 
 readonly root_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 readonly suffix="$(date +%s)-$$-$RANDOM"
-readonly default_vm_root="${TMPDIR:-/tmp}/homekhelper-container-caddy-$suffix"
+readonly default_vm_root="${TMPDIR:-/var/tmp}/homekhelper-container-caddy-$suffix"
 readonly vm_root="${HOMEKHELPER_CONTAINER_CADDY_VM_ROOT:-$default_vm_root}"
 readonly vm_name="homekhelper-caddy-$suffix"
-readonly provision_log="${TMPDIR:-/tmp}/homekhelper-container-caddy-provision-$suffix.log"
+readonly provision_log="${TMPDIR:-/var/tmp}/homekhelper-container-caddy-provision-$suffix.log"
 vm_ssh_port=''
 keep_failed_vm="${HOMEKHELPER_KEEP_FAILED_VM:-0}"
 [[ $keep_failed_vm == 0 || $keep_failed_vm == 1 ]] || {
@@ -25,6 +25,20 @@ keep_failed_vm="${HOMEKHELPER_KEEP_FAILED_VM:-0}"
 }
 if [[ -e $vm_root ]]; then
   printf '%s\n' 'Refusing to overwrite a preexisting disposable guest path.' >&2
+  exit 1
+fi
+vm_storage_probe=$(dirname -- "$vm_root")
+while [[ ! -e $vm_storage_probe ]]; do
+  vm_storage_probe=$(dirname -- "$vm_storage_probe")
+done
+if [[ $(stat -f -c %T -- "$vm_storage_probe") == tmpfs ]]; then
+  printf '%s\n' \
+    'Refusing to place the disposable VM on tmpfs; set TMPDIR=/var/tmp or choose a disk-backed HOMEKHELPER_CONTAINER_CADDY_VM_ROOT.' >&2
+  exit 1
+fi
+vm_storage_available_bytes=$(df -B1 --output=avail "$vm_storage_probe" | tail -n 1 | tr -d '[:space:]')
+if [[ ! $vm_storage_available_bytes =~ ^[0-9]+$ ]] || (( vm_storage_available_bytes < 17179869184 )); then
+  printf '%s\n' 'Refusing to provision the disposable VM with less than 16 GiB free on its backing filesystem.' >&2
   exit 1
 fi
 

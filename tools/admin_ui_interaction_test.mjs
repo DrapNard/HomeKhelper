@@ -817,17 +817,11 @@ assert.ok(mobileCss.includes('#server-acl .setting-row-actions > button'));
 assert.ok(mobileCss.includes('min-height: 44px'));
 assert.ok(mobileCss.includes('flex-wrap: wrap'));
 assert.ok(browserFlow.includes('mobileAdminTargets'));
-assert.ok(browserFlow.includes("button.textContent.trim() === '+ Create rule'"));
-assert.ok(browserFlow.includes("denyForm.elements.effect.value = 'deny'"));
-assert.ok(browserFlow.includes('rule.priority === 100'));
-const browserDenyStart = browserFlow.indexOf(
-  "const settingsDialog = document.querySelector('#server-settings-dialog')",
-  browserFlow.indexOf('const file_acl_ui'),
-);
-const browserDenyEnd = browserFlow.indexOf('return JSON.stringify({', browserDenyStart);
-const browserDenyUi = browserFlow.slice(browserDenyStart, browserDenyEnd);
-assert.ok(browserDenyUi.includes('denyForm.requestSubmit()'));
-assert.ok(!browserDenyUi.includes("request('/api/v1/policy/rules', {"));
+assert.ok(browserFlow.includes('aclEditorVisible:'));
+assert.ok(browserFlow.includes('def edit_file_acl_effect(effect: str)'));
+assert.ok(browserFlow.includes('form.requestSubmit()'));
+assert.ok(browserFlow.includes('edit_file_acl_effect("deny")'));
+assert.ok(browserFlow.includes('edit_file_acl_effect("allow")'));
 const stackDecommissionStart = browserFlow.indexOf(
   'const acknowledgeRemoval = decommission?.querySelector(\'input[name="acknowledge"]\')',
 );

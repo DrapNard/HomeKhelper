@@ -142,8 +142,9 @@ impl OpenVsCodeGateway {
         {
             Some(origin) => origin.to_owned(),
             None if request.method() == Method::GET
-                && path == "/"
-                && query_value(request.uri().query(), TICKET_QUERY).is_some() =>
+                && ((path == "/"
+                    && query_value(request.uri().query(), TICKET_QUERY).is_some())
+                    || cookie_value(request.headers()).is_some()) =>
             {
                 format!("https://{host}")
             }
@@ -683,19 +684,21 @@ mod tests {
     async fn exchanges_one_time_ticket_and_proxies_only_with_session_cookie() {
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_address = upstream.local_addr().unwrap();
-        let upstream_app = Router::new().route(
-            "/check",
-            get(|headers: HeaderMap| async move {
-                let leaked = headers.contains_key(header::AUTHORIZATION)
-                    || headers.contains_key(header::COOKIE)
-                    || headers.contains_key("x-homekhelper-user");
-                if leaked {
-                    (StatusCode::BAD_REQUEST, "credential forwarded")
-                } else {
-                    (StatusCode::OK, "isolated")
-                }
-            }),
-        );
+        let upstream_app = Router::new()
+            .route("/", get(|| async { "editor-home" }))
+            .route(
+                "/check",
+                get(|headers: HeaderMap| async move {
+                    let leaked = headers.contains_key(header::AUTHORIZATION)
+                        || headers.contains_key(header::COOKIE)
+                        || headers.contains_key("x-homekhelper-user");
+                    if leaked {
+                        (StatusCode::BAD_REQUEST, "credential forwarded")
+                    } else {
+                        (StatusCode::OK, "isolated")
+                    }
+                }),
+            );
         let upstream_task = tokio::spawn(async move {
             axum::serve(upstream, upstream_app).await.unwrap();
         });
@@ -744,6 +747,29 @@ mod tests {
             sessions.ticket.lock().unwrap().is_none(),
             "the one-time ticket should have been consumed"
         );
+
+        // Browser top-level navigations and redirect follow-ups omit Origin. The host-only
+        // editor cookie still binds the request to this exact session origin.
+        let redirected_navigation = client
+            .get(format!("http://{gateway_address}/"))
+            .header(header::HOST, &host)
+            .header(
+                header::COOKIE,
+                format!("{EXCHANGE_COOKIE}={}", "c".repeat(64)),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirected_navigation.status(), StatusCode::OK);
+        assert_eq!(redirected_navigation.text().await.unwrap(), "editor-home");
+
+        let missing_cookie = client
+            .get(format!("http://{gateway_address}/check"))
+            .header(header::HOST, &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_cookie.status(), StatusCode::FORBIDDEN);
 
         let rejected_reuse = client
             .get(format!(

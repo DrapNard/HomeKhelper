@@ -48,6 +48,8 @@ assert.ok(!discovery.includes('.innerHTML'));
 assert.ok(deployment.includes("pluginOperation('apps.core', 'preflight_workload'"));
 assert.ok(deployment.indexOf('preflight_workload') < deployment.indexOf("'pull_image'"));
 assert.ok(deployment.indexOf('window.confirm(') < deployment.indexOf("'pull_image'"));
+assert.ok(deployment.includes('const devices = deployment.devices || [];'));
+assert.ok(deployment.includes('        devices,'));
 assert.ok(provider.includes('https://hub.docker.com/v2/search/repositories/'));
 assert.ok(provider.includes('https://registry-1.docker.io'));
 assert.ok(provider.includes('redirect(reqwest::redirect::Policy::none())'));

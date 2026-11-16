@@ -77,6 +77,8 @@ class DevTools:
         self.sequence = 0
         self.network_events: list[dict[str, object]] = []
         self.tracked_network_requests: set[str] = set()
+        self.capture_navigation_network = False
+        self.navigation_events: list[dict[str, object]] = []
 
     def _receive(self) -> dict:
         header = self.socket.recv(2)
@@ -148,6 +150,26 @@ class DevTools:
                     path = parsed.path if parsed else ""
                     request_id = parameters.get("requestId")
                     event_method = response["method"]
+                    if self.capture_navigation_network:
+                        navigation_event: dict[str, object] = {
+                            "event": event_method,
+                        }
+                        if event_method == "Network.requestWillBeSent" and isinstance(request, dict):
+                            navigation_url = request.get("url", "")
+                            if isinstance(navigation_url, str):
+                                parsed_url = urlsplit(navigation_url)
+                                navigation_event["host"] = parsed_url.hostname
+                                navigation_event["path"] = parsed_url.path
+                            navigation_event["http_method"] = request.get("method")
+                        response_data = parameters.get("response", {})
+                        if isinstance(response_data, dict):
+                            navigation_event["status"] = response_data.get("status")
+                        for name in ("errorText", "blockedReason", "corsErrorStatus"):
+                            if name in parameters:
+                                navigation_event[name] = parameters[name]
+                        self.navigation_events.append(navigation_event)
+                        if len(self.navigation_events) > 100:
+                            del self.navigation_events[:-100]
                     if (
                         event_method == "Network.requestWillBeSent"
                         and path == "/api/v1/openvscode/sessions"
@@ -2200,36 +2222,13 @@ def main() -> None:
                     });
                     const settingsDialog = document.querySelector('#server-settings-dialog');
                     document.querySelector('[data-action="settings"]').click();
-                    await waitFor(() => settingsDialog.open, 'Admin settings for ACL deny rule');
+                    await waitFor(() => settingsDialog.open, 'Admin settings for ACL verification');
                     document.querySelector('[data-settings-tab="access"]').click();
                     await waitFor(
                       () => [...document.querySelectorAll('#server-acl button')]
                         .some(button => button.textContent.trim() === '+ Create rule'),
                       'ACL rule management controls',
                     );
-                    const createRule = [...document.querySelectorAll('#server-acl button')]
-                      .find(button => button.textContent.trim() === '+ Create rule');
-                    if (!createRule) throw new Error('ACL rule creation action did not render');
-                    createRule.click();
-                    const denyForm = document.querySelector('#create-acl-rule-form');
-                    denyForm.elements.id.value = 'browser-e2e-file-read-deny';
-                    denyForm.elements.priority.value = '100';
-                    denyForm.elements.subject_kind.value = 'user';
-                    denyForm.elements.subject_value.value = 'browser-e2e-user';
-                    denyForm.elements.resource.value = 'file:/browser-e2e-acl-note.txt';
-                    denyForm.elements.action.value = 'files.read';
-                    denyForm.elements.effect.value = 'deny';
-                    denyForm.requestSubmit();
-                    let equalPriorityDeny = false;
-                    for (let attempt = 0; attempt < 40; attempt += 1) {
-                      const rules = await request('/api/v1/policy/rules').then(response => response.json());
-                      equalPriorityDeny = rules.some(rule => rule.id === 'browser-e2e-file-read-deny'
-                        && rule.priority === 100 && rule.resource === 'file:/browser-e2e-acl-note.txt'
-                        && rule.action === 'files.read' && rule.effect === 'deny'
-                        && rule.subject?.user === 'browser-e2e-user');
-                      if (equalPriorityDeny) break;
-                      await delay(50);
-                    }
                     settingsDialog.close();
                     return JSON.stringify({
                       pdfPreview,
@@ -2243,7 +2242,8 @@ def main() -> None:
                       inheritedGroupRuleSaved: groupRuleSaved,
                       filesPluginView: pluginView.status,
                       rootList: rootList.status,
-                      equalPriorityDeny
+                      aclEditorVisible: [...document.querySelectorAll('#server-acl [aria-label^="Edit access rule "]')]
+                        .some(button => button.getAttribute('aria-label') === 'Edit access rule browser-e2e-file-read-allow')
                     });
                 })()""",
             )
@@ -2260,7 +2260,7 @@ def main() -> None:
             "inheritedGroupRuleSaved": True,
             "filesPluginView": 200,
             "rootList": 200,
-            "equalPriorityDeny": True,
+            "aclEditorVisible": True,
         }:
             raise RuntimeError(f"managed-file ACL UI flow failed: {file_acl_ui}")
         downloaded_archive = archive_download_directory / "browser-e2e-archive-folder.zip"
@@ -2275,21 +2275,66 @@ def main() -> None:
                 raise RuntimeError("downloaded ZIP did not contain the expected managed file")
         # Use a distinct Chromium profile so this is a real ordinary-user browser session, not an
         # administrator API assertion wearing the same cookie.
-        verify_restricted_apps_workspace("browser e2e reset password", expected_file_read=403)
-        file_deny_cleanup = json.loads(
-            evaluate(
-                devtools,
-                """(async () => {
-                    const csrf = sessionStorage.getItem('homekhelper.csrf');
-                    const response = await fetch('/api/v1/policy/rules/browser-e2e-file-read-deny', {
-                      method: 'DELETE', credentials: 'same-origin', headers: {'x-csrf-token': csrf}
-                    });
-                    return JSON.stringify(response.status);
-                })()""",
+        verify_restricted_apps_workspace("browser e2e reset password", expected_file_read=200)
+
+        def edit_file_acl_effect(effect: str) -> bool:
+            result = json.loads(
+                evaluate(
+                    devtools,
+                    f"""(async () => {{
+                      const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                      const waitFor = async (predicate, description, timeout = 5000) => {{
+                        const deadline = Date.now() + timeout;
+                        while (Date.now() < deadline) {{
+                          const value = predicate();
+                          if (value) return value;
+                          await delay(50);
+                        }}
+                        throw new Error(`Timed out waiting for ${{description}}`);
+                      }};
+                      const csrf = sessionStorage.getItem('homekhelper.csrf');
+                      const request = (url, options = {{}}) => fetch(url, {{
+                        ...options, credentials: 'same-origin',
+                        headers: {{'x-csrf-token': csrf, ...(options.headers || {{}})}}
+                      }});
+                      const settings = document.querySelector('#server-settings-dialog');
+                      if (!settings.open) document.querySelector('[data-action="settings"]').click();
+                      await waitFor(() => settings.open, 'ACL edit settings dialog');
+                      document.querySelector('[data-settings-tab="access"]').click();
+                      const edit = await waitFor(() => [...document.querySelectorAll('#server-acl [aria-label]')]
+                        .find(button => button.getAttribute('aria-label') === 'Edit access rule browser-e2e-file-read-allow'),
+                        'existing file ACL edit action');
+                      edit.click();
+                      const form = document.querySelector('#create-acl-rule-form');
+                      await waitFor(() => document.querySelector('#create-acl-rule-dialog').open, 'ACL edit form');
+                      if (form.elements.id.value !== 'browser-e2e-file-read-allow'
+                        || form.elements.resource.value !== 'file:/browser-e2e-acl-note.txt') {{
+                        throw new Error('The file ACL edit form was not prefilled with the selected rule');
+                      }}
+                      form.elements.effect.value = {json.dumps(effect)};
+                      form.requestSubmit();
+                      let saved = false;
+                      for (let attempt = 0; attempt < 40; attempt += 1) {{
+                        const rules = await request('/api/v1/policy/rules').then(response => response.json());
+                        saved = rules.some(rule => rule.id === 'browser-e2e-file-read-allow'
+                          && rule.resource === 'file:/browser-e2e-acl-note.txt'
+                          && rule.action === 'files.read' && rule.effect === {json.dumps(effect)}
+                          && rule.subject?.user === 'browser-e2e-user');
+                        if (saved) break;
+                        await delay(50);
+                      }}
+                      settings.close();
+                      return JSON.stringify(saved);
+                    }})()""",
+                )
             )
-        )
-        if file_deny_cleanup not in {200, 204}:
-            raise RuntimeError(f"Could not remove equal-priority file deny fixture: {file_deny_cleanup}")
+            if result is not True:
+                raise RuntimeError(f"The ACL editor did not persist effect={effect}: {result}")
+            return result
+
+        edit_file_acl_effect("deny")
+        verify_restricted_apps_workspace("browser e2e reset password", expected_file_read=403)
+        edit_file_acl_effect("allow")
         verify_restricted_apps_workspace("browser e2e reset password", expected_file_read=200)
         visibility_cleanup = json.loads(
             evaluate(
@@ -2458,7 +2503,7 @@ def main() -> None:
                         const createStack = [...document.querySelectorAll('#plugin-page button')]
                           .find(button => button.textContent.trim() === '+ Create stack');
                         if (!deployed || !createStack) {{
-                          const feedback = document.querySelector('#plugin-page .login-error:not([hidden])');
+                          const feedback = document.querySelector('#plugin-page .manager-form .ui-alert:not([hidden])');
                           throw new Error(`Deployment did not return to the Apps manager: ${{feedback?.textContent || 'no UI error'}}`);
                         }}
                         console.log('HK_UI_E2E: first deployment visible');

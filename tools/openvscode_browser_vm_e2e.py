@@ -200,6 +200,114 @@ def main() -> None:
         ):
             raise RuntimeError("API returned a malformed isolated-origin launch URL")
 
+        safe_launch_url = parsed_launch._replace(query="", fragment="").geturl()
+        print(
+            "OpenVSCode editor route target: "
+            f"origin=https://{expected_host}:{dashboard_port}; launch_url={safe_launch_url}"
+        )
+        ticket_probe_config = (
+            f"url = {json.dumps(launch_url)}\n"
+            f'resolve = "{expected_host}:{dashboard_port}:127.0.0.1"\n'
+            "insecure\n"
+            "silent\n"
+            "show-error\n"
+            'output = "/dev/null"\n'
+            'write-out = "%{http_code} %{content_type}"\n'
+            "max-time = 15\n"
+        )
+        ticket_probe = subprocess.run(
+            ["curl", "--config", "-"],
+            check=False,
+            capture_output=True,
+            input=ticket_probe_config,
+            text=True,
+        )
+        print(
+            "OpenVSCode one-time ticket route probe: "
+            f"status_and_content_type={ticket_probe.stdout.strip() or 'none'} "
+            f"exit_code={ticket_probe.returncode}"
+        )
+        if ticket_probe.returncode != 0 or not ticket_probe.stdout.startswith("303 "):
+            raise RuntimeError("Caddy editor route did not accept the one-time launch ticket")
+
+        delete_probe = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                    const response = await fetch('/api/v1/openvscode/sessions/{session_id}', {{
+                      method: 'DELETE', credentials: 'same-origin',
+                      headers: {{'x-csrf-token': sessionStorage.getItem('homekhelper.csrf')}}
+                    }});
+                    return JSON.stringify({{status: response.status}});
+                }})()""",
+            )
+        )
+        if delete_probe["status"] != 200:
+            raise RuntimeError(f"could not remove one-time ticket probe session: {delete_probe}")
+        session_id = None
+        started = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                    const response = await fetch('/api/v1/openvscode/sessions', {{
+                      method: 'POST', credentials: 'same-origin',
+                      headers: {{'content-type': 'application/json',
+                        'x-csrf-token': sessionStorage.getItem('homekhelper.csrf')}},
+                      body: JSON.stringify({{selected_file: {json.dumps(fixture_path)}}})
+                    }});
+                    return JSON.stringify({{status: response.status, body: await response.json()}});
+                }})()""",
+            )
+        )
+        if started["status"] != 200:
+            raise RuntimeError(f"API could not create a browser session after the ticket probe: {started}")
+        session = started["body"]
+        session_id = session["id"]
+        expected_host = f"{session_id}.editor.homekhelper.test"
+        launch_url = session["launch_url"]
+        parsed_launch = urlparse(launch_url)
+        parsed_origin = urlparse(session["origin"])
+        if (
+            parsed_launch.scheme != "https"
+            or parsed_origin.scheme != "https"
+            or parsed_origin.hostname != expected_host
+            or parsed_origin.port != dashboard_port
+            or parsed_launch.netloc != parsed_origin.netloc
+            or parsed_launch.path != "/"
+            or "__hk_ticket=" not in parsed_launch.query
+        ):
+            raise RuntimeError("API returned a malformed browser-session launch URL")
+        print(
+            "OpenVSCode browser session target: "
+            f"origin=https://{expected_host}:{dashboard_port}; "
+            f"launch_url={parsed_launch._replace(query='', fragment='').geturl()}"
+        )
+        route_probe = subprocess.run(
+            [
+                "curl",
+                "--silent",
+                "--show-error",
+                "--insecure",
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_code}",
+                "--max-time",
+                "10",
+                "--resolve",
+                f"{expected_host}:{dashboard_port}:127.0.0.1",
+                f"https://{expected_host}:{dashboard_port}/",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        print(
+            "OpenVSCode unauthenticated editor route probe: "
+            f"http_status={route_probe.stdout.strip() or 'none'} "
+            f"exit_code={route_probe.returncode}"
+        )
+
         devtools.command(
             "Page.addScriptToEvaluateOnNewDocument",
             source="""(() => {
@@ -214,14 +322,17 @@ def main() -> None:
               };
             })();""",
         )
-        devtools.command("Page.navigate", url=launch_url)
+        devtools.capture_navigation_network = True
+        navigation = devtools.command("Page.navigate", url=launch_url)
         editor = None
         for _ in range(120):
             try:
                 editor = json.loads(
                     evaluate(
                         devtools,
-                        """JSON.stringify({origin: location.origin, title: document.title,
+                        """JSON.stringify({origin: location.origin, path: location.pathname,
+                          readyState: document.readyState, body: document.body?.innerText?.slice(0, 400),
+                          title: document.title,
                           search: location.search,
                           workbench: Boolean(document.querySelector('.monaco-workbench')),
                           openWebSockets: window.__hkOpenWebSockets || 0})""",
@@ -240,7 +351,11 @@ def main() -> None:
             or not editor["workbench"]
             or editor["openWebSockets"] <= 0
         ):
-            raise RuntimeError(f"isolated editor browser round trip failed: {editor}")
+            raise RuntimeError(
+                "isolated editor browser round trip failed: "
+                f"state={editor}; navigate_error={navigation.get('errorText')}; "
+                f"sanitized_network_events={json.dumps(devtools.navigation_events, sort_keys=True)}"
+            )
         cookies = devtools.command("Network.getAllCookies").get("cookies", [])
         editor_cookie = next(
             (cookie for cookie in cookies if cookie.get("name") == "__Host-hk_editor_session"),
