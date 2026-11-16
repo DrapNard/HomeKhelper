@@ -362,6 +362,13 @@ struct ValidateAppProxyTicketRequest {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReportAppProxyTransportFailureRequest {
+    node_id: String,
+    resource: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SelectAuthorizedAppEndpointRequest {
     resource: String,
     #[serde(default)]
@@ -1360,6 +1367,29 @@ impl NodesPlugin {
         Ok(true)
     }
 
+    fn report_app_proxy_transport_failure(&self, node_id: &str, resource: &str) -> Result<bool> {
+        validate_node_id(node_id)?;
+        validate_app_resource(resource)?;
+        let peer = self.peer(node_id)?;
+        if peer.revoked {
+            return Ok(false);
+        }
+        let now = now_unix_seconds()?;
+        let has_current_advertisement =
+            self.endpoint_advertisements(node_id)?
+                .iter()
+                .any(|advertisement| {
+                    advertisement.resource == resource
+                        && validate_advertisement(advertisement, &peer, now).is_ok()
+                });
+        if !has_current_advertisement {
+            return Ok(false);
+        }
+        let observation_key =
+            endpoint_observation_key(node_id, &peer.identity_public_key, resource);
+        persist_endpoint_transport_failure_observation(&self.store()?, &observation_key, now)
+    }
+
     fn validate_enrollment_target(&self, request: &NodeEnrollmentRequest) -> Result<()> {
         let configuration = self
             .configuration()?
@@ -2292,8 +2322,54 @@ fn persist_endpoint_observation(
     observation: &EndpointLatencyObservation,
     now: u64,
 ) -> Result<bool> {
-    let serialized = serde_json::to_string(observation)?;
+    persist_endpoint_observation_update(store, key, Some(observation.clone()), now)
+}
+
+fn persist_endpoint_transport_failure_observation(
+    store: &StateStore,
+    key: &str,
+    now: u64,
+) -> Result<bool> {
+    // Allocate the observation generation and insert the bounded failure marker in one
+    // transaction. An overlapping successful probe therefore either precedes or supersedes
+    // this marker according to its durable sequence, never by an interleaved check/write.
+    persist_endpoint_observation_update(store, key, None, now)
+}
+
+fn persist_endpoint_observation_update(
+    store: &StateStore,
+    key: &str,
+    observation: Option<EndpointLatencyObservation>,
+    now: u64,
+) -> Result<bool> {
     store.transaction(|transaction| {
+        let observation = match observation {
+            Some(observation) => observation,
+            None => {
+                let previous = transaction
+                    .query_row(
+                        "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                        (ENDPOINT_PROBE_SEQUENCE_NAMESPACE, ENDPOINT_PROBE_SEQUENCE_KEY),
+                        |row| row.get::<_, String>(0),
+                    )?
+                    .parse::<u64>()
+                    .context("stored endpoint probe sequence is invalid")?;
+                let next = previous
+                    .checked_add(1)
+                    .context("endpoint probe sequence is exhausted")?;
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (ENDPOINT_PROBE_SEQUENCE_NAMESPACE, ENDPOINT_PROBE_SEQUENCE_KEY, next.to_string()),
+                )?;
+                EndpointLatencyObservation {
+                    probe_sequence: next,
+                    measured_at_unix_seconds: now,
+                    latency_millis: 0,
+                    reachable: false,
+                }
+            }
+        };
+        let serialized = serde_json::to_string(&observation)?;
         let entries = {
             let mut statement =
                 transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
@@ -3443,6 +3519,24 @@ impl Plugin for NodesPlugin {
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
         match operation {
+            // Internal host signal: deliberately omitted from `operations()` so users and
+            // untrusted plugin callers cannot quarantine a peer by directly invoking an API
+            // endpoint. The daemon calls this only after classifying a node transport error.
+            "record_app_proxy_transport_failure" => {
+                let request: ReportAppProxyTransportFailureRequest = serde_json::from_value(input)?;
+                validate_app_resource(&request.resource)?;
+                if !context.can(&request.resource, "app.open").await? {
+                    bail!("transport failure report was denied")
+                }
+                let recorded =
+                    self.report_app_proxy_transport_failure(&request.node_id, &request.resource)?;
+                Ok(serde_json::json!({
+                    "node_id": request.node_id,
+                    "resource": request.resource,
+                    "recorded": recorded,
+                    "retry_after_seconds": MAX_FAILED_ENDPOINT_RETRY_SECONDS,
+                }))
+            }
             "select_authorized_app_endpoint" => {
                 let request: SelectAuthorizedAppEndpointRequest = serde_json::from_value(input)?;
                 validate_app_resource(&request.resource)?;
@@ -6448,6 +6542,90 @@ mod tests {
         );
         assert_eq!(next_endpoint_probe_sequence(&state).unwrap(), 1);
         assert_eq!(next_endpoint_probe_sequence(&state).unwrap(), 2);
+    }
+
+    #[test]
+    fn app_proxy_transport_failure_persists_an_unreachable_node_observation() {
+        let state = StateStore::open(":memory:").unwrap();
+        let key = endpoint_observation_key("node-a", "public-key", "app:photos");
+        let now = 1_800_000_000;
+
+        assert!(persist_endpoint_transport_failure_observation(&state, &key, now).unwrap());
+        let stored = state
+            .get(ENDPOINT_OBSERVATIONS_NAMESPACE, &key)
+            .unwrap()
+            .unwrap();
+        let observation = serde_json::from_str::<EndpointLatencyObservation>(&stored).unwrap();
+        assert_eq!(observation.probe_sequence, 1);
+        assert_eq!(observation.measured_at_unix_seconds, now);
+        assert!(!observation.reachable);
+        assert_eq!(next_endpoint_probe_sequence(&state).unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn app_proxy_transport_failure_suppresses_only_the_failed_resource_route() {
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let key = SigningKey::from_bytes(&[93; 32]);
+        let now = now_unix_seconds().unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"node-a",
+                    "identity_public_key":hex_encode(&key.verifying_key().to_bytes()),
+                    "revoked":false,
+                }),
+            )
+            .await
+            .unwrap();
+        for resource in ["app:photos", "app:music"] {
+            plugin
+                .invoke(
+                    "publish_endpoint",
+                    serde_json::to_value(advertisement(
+                        &key,
+                        "node-a",
+                        resource,
+                        "https://node-a.example.test/app/",
+                        20,
+                        now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            plugin.endpoint_candidates("app:photos", now).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            plugin.endpoint_candidates("app:music", now).unwrap().len(),
+            1
+        );
+
+        assert!(
+            plugin
+                .report_app_proxy_transport_failure("node-a", "app:photos")
+                .unwrap()
+        );
+        assert!(
+            plugin
+                .endpoint_candidates("app:photos", now)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            plugin.endpoint_candidates("app:music", now).unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

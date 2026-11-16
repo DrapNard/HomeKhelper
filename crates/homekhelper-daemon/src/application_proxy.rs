@@ -131,9 +131,17 @@ impl NodeApplicationProxy {
         )
         .await
         {
-            Err(_) => return Err(RetryableProxyTransportFailure.into()),
+            Err(_) => {
+                return Err(RetryableProxyTransportFailure {
+                    node_unavailable: true,
+                }
+                .into());
+            }
             Ok(Err(tokio_tungstenite::tungstenite::Error::Io(_))) => {
-                return Err(RetryableProxyTransportFailure.into());
+                return Err(RetryableProxyTransportFailure {
+                    node_unavailable: true,
+                }
+                .into());
             }
             Ok(Err(error)) => return Err(error).context("connect upstream WebSocket"),
             Ok(Ok(connection)) => connection,
@@ -174,6 +182,27 @@ impl NodeApplicationProxy {
                 invocation_context_with_context(&self.core, subject, trusted_context),
             )
             .await
+    }
+
+    async fn report_remote_node_transport_failure(
+        &self,
+        node_id: &str,
+        resource: &str,
+        subject: Subject,
+        trusted_context: TrustedPolicyContext,
+    ) {
+        let Some(nodes) = self.core.plugins.get("nodes.core") else {
+            return;
+        };
+        // The update is a routing hint, not a reason to replace the original proxy error.
+        // The hidden plugin operation rechecks `app.open` against the current request subject.
+        let _ = nodes
+            .invoke_with_context(
+                "record_app_proxy_transport_failure",
+                serde_json::json!({"node_id": node_id, "resource": resource}),
+                invocation_context_with_context(&self.core, subject, trusted_context),
+            )
+            .await;
     }
 
     async fn prepare_browser_websocket(
@@ -263,14 +292,26 @@ impl NodeApplicationProxy {
                     .await
                 {
                     Ok(prepared) => return Ok(prepared),
-                    Err(error)
-                        if is_retryable_proxy_transport_failure(&error)
-                            && attempt + 1 < MAX_REMOTE_NODE_ATTEMPTS =>
-                    {
-                        if !excluded_node_ids.insert(node_id) {
-                            return Err(error.context("node selector repeated a failed app node"));
+                    Err(error) if is_retryable_proxy_transport_failure(&error) => {
+                        if is_node_unavailable_proxy_transport_failure(&error) {
+                            self.report_remote_node_transport_failure(
+                                &node_id,
+                                &resource,
+                                subject.clone(),
+                                trusted_context.clone(),
+                            )
+                            .await;
                         }
-                        last_transport_error = Some(error);
+                        if attempt + 1 < MAX_REMOTE_NODE_ATTEMPTS {
+                            if !excluded_node_ids.insert(node_id) {
+                                return Err(
+                                    error.context("node selector repeated a failed app node")
+                                );
+                            }
+                            last_transport_error = Some(error);
+                        } else {
+                            return Err(error);
+                        }
                     }
                     Err(error) => return Err(error),
                 }
@@ -466,8 +507,19 @@ impl NodeApplicationProxy {
         outgoing = outgoing.body(reqwest::Body::wrap_stream(body.into_data_stream()));
         let upstream_response = match outgoing.send().await {
             Ok(response) => response,
-            Err(error) if error.is_connect() || error.is_timeout() => {
-                return Err(RetryableProxyTransportFailure.into());
+            Err(error) if error.is_connect() => {
+                return Err(RetryableProxyTransportFailure {
+                    node_unavailable: true,
+                }
+                .into());
+            }
+            Err(error) if error.is_timeout() => {
+                // The node may be reachable while its app is slow to answer. Keep the current
+                // bounded retry behavior, but do not feed this app-level timeout into node health.
+                return Err(RetryableProxyTransportFailure {
+                    node_unavailable: false,
+                }
+                .into());
             }
             Err(error) => return Err(error).context("send application proxy request"),
         };
@@ -589,15 +641,26 @@ impl ApplicationProxyService for NodeApplicationProxy {
                     .await
                 {
                     Ok(response) => return Ok(response),
-                    Err(error)
-                        if retry_template.is_some()
-                            && is_retryable_proxy_transport_failure(&error)
-                            && attempt + 1 < MAX_REMOTE_NODE_ATTEMPTS =>
-                    {
-                        if !excluded_node_ids.insert(node_id) {
-                            return Err(error.context("node selector repeated a failed app node"));
+                    Err(error) if is_retryable_proxy_transport_failure(&error) => {
+                        if is_node_unavailable_proxy_transport_failure(&error) {
+                            self.report_remote_node_transport_failure(
+                                &node_id,
+                                &resource,
+                                subject.clone(),
+                                trusted_context.clone(),
+                            )
+                            .await;
                         }
-                        last_transport_error = Some(error);
+                        if retry_template.is_some() && attempt + 1 < MAX_REMOTE_NODE_ATTEMPTS {
+                            if !excluded_node_ids.insert(node_id) {
+                                return Err(
+                                    error.context("node selector repeated a failed app node")
+                                );
+                            }
+                            last_transport_error = Some(error);
+                        } else {
+                            return Err(error);
+                        }
                     }
                     Err(error) => return Err(error),
                 }
@@ -782,7 +845,9 @@ fn denied_proxy_response() -> Response<Body> {
 }
 
 #[derive(Debug)]
-struct RetryableProxyTransportFailure;
+struct RetryableProxyTransportFailure {
+    node_unavailable: bool,
+}
 
 impl std::fmt::Display for RetryableProxyTransportFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -796,6 +861,12 @@ fn is_retryable_proxy_transport_failure(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<RetryableProxyTransportFailure>()
         .is_some()
+}
+
+fn is_node_unavailable_proxy_transport_failure(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RetryableProxyTransportFailure>()
+        .is_some_and(|failure| failure.node_unavailable)
 }
 
 #[derive(Clone)]
@@ -1186,9 +1257,68 @@ mod tests {
         OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier,
     };
     use homekhelper_state::StateStore;
+    use std::sync::Mutex;
 
     struct TicketValidationFixture {
         source_ticket_authority: bool,
+    }
+
+    struct TransportReportingNodesFixture {
+        node_origin: String,
+        reports: Arc<Mutex<Vec<String>>>,
+        selections: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl Plugin for TransportReportingNodesFixture {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "nodes.core".into(),
+                name: "Transport reporting fixture".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec!["linux".into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![PluginOperation {
+                id: "select_authorized_app_endpoint".into(),
+                title: "Select endpoint".into(),
+                description: "Test fixture".into(),
+                kind: OperationKind::Query,
+                capability: "app.open".into(),
+                input_example: serde_json::json!({}),
+            }]
+        }
+
+        async fn invoke(&self, operation: &str, input: Value) -> Result<Value> {
+            match operation {
+                "select_authorized_app_endpoint" => {
+                    *self.selections.lock().unwrap() += 1;
+                    if self.reports.lock().unwrap().contains(&"node-a".to_owned()) {
+                        return Ok(serde_json::json!({}));
+                    }
+                    Ok(serde_json::json!({
+                        "node_id":"node-a",
+                        "node_api_origin":self.node_origin,
+                        "endpoint":"http://127.0.0.1:8096/app/",
+                    }))
+                }
+                "create_app_proxy_ticket" => Ok(serde_json::json!({"ticket":"test"})),
+                "record_app_proxy_transport_failure" => {
+                    self.reports.lock().unwrap().push(
+                        input["node_id"]
+                            .as_str()
+                            .context("fixture report has no node id")?
+                            .to_owned(),
+                    );
+                    Ok(serde_json::json!({"recorded":true}))
+                }
+                _ => bail!("unknown fixture operation {operation}"),
+            }
+        }
     }
 
     #[async_trait]
@@ -1420,8 +1550,22 @@ mod tests {
         assert!(empty_safe_method_request_template(&body).is_none());
 
         assert!(is_retryable_proxy_transport_failure(
-            &RetryableProxyTransportFailure.into()
+            &RetryableProxyTransportFailure {
+                node_unavailable: true,
+            }
+            .into()
         ));
+        assert!(is_node_unavailable_proxy_transport_failure(
+            &RetryableProxyTransportFailure {
+                node_unavailable: true,
+            }
+            .into()
+        ));
+        let app_timeout = anyhow::Error::from(RetryableProxyTransportFailure {
+            node_unavailable: false,
+        });
+        assert!(is_retryable_proxy_transport_failure(&app_timeout));
+        assert!(!is_node_unavailable_proxy_transport_failure(&app_timeout));
         assert!(!is_retryable_proxy_transport_failure(&anyhow!("HTTP 403")));
     }
 
@@ -1448,6 +1592,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(is_retryable_proxy_transport_failure(&http_error));
+        assert!(is_node_unavailable_proxy_transport_failure(&http_error));
 
         let websocket_result = proxy
             .connect_websocket(
@@ -1463,6 +1608,67 @@ mod tests {
             Err(error) => error,
         };
         assert!(is_retryable_proxy_transport_failure(&websocket_error));
+        assert!(is_node_unavailable_proxy_transport_failure(
+            &websocket_error
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_remote_node_is_reported_and_skipped_for_subsequent_sessions() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "allow-proxy-failure-report".into(),
+                priority: 100,
+                subject: AclSubject::Everyone,
+                resource: "app:photos".into(),
+                action: "app.open".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let selections = Arc::new(Mutex::new(0));
+        let fixture = Arc::new(TransportReportingNodesFixture {
+            node_origin: format!("https://{unused_address}"),
+            reports: Arc::clone(&reports),
+            selections: Arc::clone(&selections),
+        });
+        assert!(
+            fixture
+                .operations()
+                .iter()
+                .all(|operation| operation.id != "record_app_proxy_transport_failure")
+        );
+        core.plugins.register(fixture).await.unwrap();
+        let proxy = NodeApplicationProxy::new(core, None).unwrap();
+
+        for _ in 0..2 {
+            let request = Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/dashboard")
+                .body(Body::empty())
+                .unwrap();
+            assert!(
+                proxy
+                    .proxy_browser_request(
+                        "photos",
+                        Subject::bootstrap_admin(),
+                        TrustedPolicyContext::default(),
+                        request,
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+
+        assert_eq!(*reports.lock().unwrap(), ["node-a"]);
+        // The first session performs one selection and one post-failure retry; the second
+        // session asks Nodes again but receives no route for the now-suppressed peer.
+        assert_eq!(*selections.lock().unwrap(), 3);
     }
 
     #[test]

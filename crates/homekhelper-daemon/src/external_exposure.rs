@@ -610,8 +610,35 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                 .await;
             return Err(Self::rollback_error(error, failures));
         }
-        if snapshot.is_some() {
-            self.delete_snapshot(&exposure.id)?;
+        if let Some(snapshot) = snapshot.as_ref()
+            && let Err(error) = self.delete_snapshot(&exposure.id)
+        {
+            let failures = self
+                .restore(
+                    RestoreState {
+                        publication: &publication,
+                        proxy_provider,
+                        dns_id: &dns_id,
+                        dns: current_dns.as_ref(),
+                        dns_provider: public_dns_provider,
+                        nat_previous: &previous_forwards,
+                        firewall_previous: &previous_firewall,
+                        proxy_touched,
+                        nat_enabled: self.nat_enabled,
+                        nat_attempted,
+                        firewall_attempted,
+                        dns_touched,
+                    },
+                    &context,
+                )
+                .await;
+            let mut failures = failures;
+            if let Err(snapshot_error) = self.put_snapshot(&exposure.id, snapshot) {
+                failures.push(format!(
+                    "restore external exposure ownership snapshot: {snapshot_error:#}"
+                ));
+            }
+            return Err(Self::rollback_error(error, failures));
         }
         Ok(())
     }
@@ -1165,6 +1192,70 @@ mod tests {
             ExposureMode::ExternalTls
         );
         assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+    }
+
+    #[tokio::test]
+    async fn disable_restores_providers_when_ownership_snapshot_delete_fails() {
+        let (integration, fixture, context) = setup(true, true).await;
+        let exposure = fixture_exposure("203.0.113.10");
+        integration
+            .apply(
+                &exposure,
+                Vec::new(),
+                vec![fixture_forward()],
+                Vec::new(),
+                vec![fixture_firewall_binding()],
+                context.clone(),
+            )
+            .await
+            .unwrap();
+        let owned_snapshot = integration.snapshot(&exposure.id).unwrap().unwrap();
+
+        integration
+            .core
+            .state
+            .transaction(|transaction| {
+                transaction.execute_batch(
+                    "CREATE TRIGGER reject_exposure_snapshot_delete \
+                     BEFORE DELETE ON kv \
+                     WHEN OLD.namespace = 'network.external-exposures.dns-snapshots' \
+                       AND OLD.key = 'photos' \
+                     BEGIN SELECT RAISE(ABORT, 'fixture snapshot deletion failure'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let error = integration
+            .disable(
+                &exposure,
+                vec![fixture_forward()],
+                Vec::new(),
+                vec![fixture_firewall_binding()],
+                Vec::new(),
+                context,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("fixture snapshot deletion failure"),
+            "failure did not originate from the injected snapshot-delete fault: {error:#}"
+        );
+
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::ExternalTls
+        );
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(
+            *fixture.firewall_bindings.lock().unwrap(),
+            [fixture_firewall_binding()]
+        );
+        assert_eq!(*fixture.nat_mappings.lock().unwrap(), [fixture_forward()]);
+        assert_eq!(
+            serde_json::to_value(integration.snapshot(&exposure.id).unwrap().unwrap()).unwrap(),
+            serde_json::to_value(owned_snapshot).unwrap(),
+        );
     }
 
     #[tokio::test]
