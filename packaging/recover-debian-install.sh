@@ -252,6 +252,14 @@ for index in "${!target_paths[@]}"; do
         actual_hash=$(sha256sum -- "$snapshot" | cut -d' ' -f1)
         [[ $actual_hash == "${target_backup_hashes[$index]}" ]] \
             || fail "recovery snapshot digest mismatch: $relative_path"
+        if [[ -e $path ]]; then
+            [[ -f $path && ! -L $path ]] \
+                || fail "leaving non-regular install target untouched after interrupted install: $relative_path"
+            current_hash=$(sha256sum -- "$path" | cut -d' ' -f1)
+            [[ $current_hash == "${target_source_hashes[$index]}" \
+                || $current_hash == "${target_backup_hashes[$index]}" ]] \
+                || fail "leaving changed file untouched after interrupted install: $relative_path"
+        fi
     elif [[ -e $path ]]; then
         current_hash=$(sha256sum -- "$path" | cut -d' ' -f1)
         [[ $current_hash == "${target_source_hashes[$index]}" ]] \

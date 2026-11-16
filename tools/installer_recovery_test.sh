@@ -185,6 +185,38 @@ grep -Fq 'recovery snapshot digest mismatch: usr/bin/homekhelperd' "$temporary_r
 grep -Fxq 'new daemon' "$corrupt_root/usr/bin/homekhelperd"
 [[ -d $corrupt_root/var/tmp/$corrupt_transaction ]]
 
+# Do not overwrite a binary that an operator changed after an interrupted update. Validate every
+# live destination before stopping services or restoring any member of the transaction.
+readonly modified_target_root="$temporary_root/modified-target-root"
+readonly modified_target_transaction='homekhelper-installer-rollback.modified-target'
+mkdir -p -- "$modified_target_root"
+make_fixture "$modified_target_root" "$modified_target_transaction"
+printf '%s\n' 'operator hotfix' > "$modified_target_root/usr/bin/homekhelperd"
+commands_before_modified_target=$(wc -l < "$TEST_SYSTEMCTL_LOG")
+if "$recovery_helper" --recover --root "$modified_target_root" \
+    > "$temporary_root/modified-target.out" 2>&1; then
+    printf '%s\n' 'recovery overwrote a changed installed binary' >&2
+    exit 1
+fi
+grep -Fq 'leaving changed file untouched after interrupted install: usr/bin/homekhelperd' \
+    "$temporary_root/modified-target.out"
+[[ $(wc -l < "$TEST_SYSTEMCTL_LOG") == "$commands_before_modified_target" ]]
+grep -Fxq 'operator hotfix' "$modified_target_root/usr/bin/homekhelperd"
+[[ -d $modified_target_root/var/tmp/$modified_target_transaction ]]
+
+# A previous recovery may have restored one member before being interrupted. Accept the saved
+# digest at that path so the journal can be replayed idempotently.
+readonly partially_restored_root="$temporary_root/partially-restored-root"
+readonly partially_restored_transaction='homekhelper-installer-rollback.partially-restored'
+mkdir -p -- "$partially_restored_root"
+make_fixture "$partially_restored_root" "$partially_restored_transaction"
+cp -a -- "$partially_restored_root/var/tmp/$partially_restored_transaction/_usr_bin_homekhelperd" \
+    "$partially_restored_root/usr/bin/homekhelperd"
+"$recovery_helper" --recover --root "$partially_restored_root" \
+    > "$temporary_root/partially-restored.out"
+grep -Fxq 'previous daemon' "$partially_restored_root/usr/bin/homekhelperd"
+[[ ! -e $partially_restored_root/var/tmp/$partially_restored_transaction ]]
+
 # An invalid container-root migration marker must be refused before stopping restored services.
 readonly invalid_migration_root="$temporary_root/invalid-migration-root"
 readonly invalid_migration_transaction='homekhelper-installer-rollback.invalid-migration'
