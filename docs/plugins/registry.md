@@ -124,8 +124,10 @@ source paths, and individual files over 64 MiB are rejected. `corec` watches the
 directories at build time so Cargo rebuilds the tool when the recorded input snapshot changes.
 
 This value identifies the builder's source snapshot; it does not prove that a remote build was
-reproducible or independently reproduced. Toolchain identity, hermetic dependency fetching,
-independent build comparison, and signed builder attestations remain separate work.
+reproducible or independently reproduced. The versioned remote-builder response now includes a
+signed attestation for the source digest, pinned Rust toolchain identity, target, generation ID, and
+SHA-256 digest of every output file. This records what the trusted builder claims it used and
+produced; it is not an independent build comparison or proof of hermetic dependency fetching.
 
 Trust-key rotation and revocation are supported by explicitly overlapping or removing local CLI
 trust arguments. Do not treat a valid registry signature as proof that plugin code is benign:
@@ -185,7 +187,7 @@ configured builder a separate typed request:
 
 ```json
 {
-  "format_version": 1,
+  "format_version": 2,
   "request_id": "<uuid>",
   "plugin_id": "example.notify",
   "version_requirement": "^1.2.0",
@@ -198,16 +200,23 @@ configured builder a separate typed request:
 The same flow updates an installed plugin: the server-settings UI can select an installed plugin
 and submit a new SemVer requirement (default `*`, resolved by the trusted builder). The builder
 preserves the other desired plugins from the base generation while replacing the selected plugin
-with the matching signed package. This install/update request remains protocol version 1. Plugin
-removal uses the separately versioned protocol described below; a v1 builder cannot service it.
+with the matching signed package. Install/update protocol v2 binds the request and attestation.
+Older v1 builders and clients are rejected. Plugin removal uses the separately versioned protocol
+described below; older builders fail closed.
 
 The builder resolves the signed registry, preserves the base generation's desired plugins,
 assembles a target-compatible generation, signs it with the generation key already trusted by the
 server, and returns that generation as bounded base64-encoded regular files. Its response also
 contains the request selector and ID, generation ID, a SHA-256 digest over the sorted decoded
-file set, and an Ed25519 signature over the compact JSON serialization of those response fields
-(format version, request ID, plugin ID, version requirement, base generation ID, target OS, target
-architecture, generation ID and artifact digest, in that order). The locally pinned builder key
+file set, a builder attestation, its Ed25519 signature, and an envelope signature. The attestation
+binds the exact source digest copied from `generation.json`, the configured `rust-toolchain.toml`
+identity, the builder's Rust and Cargo version strings, target OS/architecture, generation ID, and
+a sorted path-to-SHA-256 map for every output file. Its Ed25519 signature is checked against the
+locally pinned builder key. The envelope signature also binds the attestation digest and the
+request fields. The client compares every attested digest to the downloaded bytes and checks the
+toolchain configuration against HomeKhelper's pinned `rust-toolchain.toml` before returning the
+bundle for staging. This is a signed builder claim, not independent reproduction. The locally
+pinned builder key
 must authenticate this envelope, and its request ID, selector, target and base generation must
 match. The API checks safe relative paths, duplicate names, the generation ID and artifact digest,
 and bounds the response to 4096 files, 64 MiB decoded, and 90 MiB encoded.
@@ -228,18 +237,18 @@ the persisted job ID to observe the final health-gated result. The protocol does
 arbitrary commands, registry URLs, trust keys, signing material, or unsigned bundles from the
 browser.
 
-## Trusted builder plugin-removal protocol v2
+## Trusted builder plugin-removal protocol v3
 
 The builder client has a distinct removal operation. It does not encode removal as an empty or
-special SemVer request, and it never retries the request as install/update protocol v1. A builder
-that does not implement protocol v2 must reject the request or return an incompatible response;
+special SemVer request, and it never retries the request as install/update protocol v2. A builder
+that does not implement protocol v3 must reject the request or return an incompatible response;
 the client fails closed.
 
 Removal requires the exact, non-nil base generation ID. The request body is:
 
 ```json
 {
-  "format_version": 2,
+  "format_version": 3,
   "operation": "remove_plugin",
   "request_id": "<uuid>",
   "plugin_id": "example.notify",
@@ -250,19 +259,19 @@ Removal requires the exact, non-nil base generation ID. The request body is:
 ```
 
 The `request_id` is the durable generation-job UUID and is reused if the daemon retries after a
-restart or a lost HTTPS response. The builder must deduplicate an identical v2 removal request and
+restart or a lost HTTPS response. The builder must deduplicate an identical v3 removal request and
 return its original signed response; it must reject the same ID with a different operation, plugin,
 base generation, or target.
 
-The response uses the same bounded base64 file bundle as v1 and adds the following signed
-operation fields: `format_version` (2), `operation` (`remove_plugin`), `request_id`, `plugin_id`,
-`base_generation_id`, `target_os`, `target_arch`, `generation_id`, and `artifact_sha256`. The
-Ed25519 signature is over the compact JSON serialization of those fields in exactly that order;
-`files` and `signature` are excluded from the signed envelope, while `artifact_sha256` covers the
-sorted decoded file bundle. The client verifies the version, operation, request ID, target plugin,
-exact base ID, target OS/architecture, generated manifest ID, file paths, file count and sizes,
-bundle digest, and pinned builder signature. The result must have a different, non-nil generation
-ID from its base.
+The response uses the same bounded base64 file bundle and signed attestation as install/update v2,
+and adds these envelope fields in order: `format_version` (3), `operation` (`remove_plugin`),
+`request_id`, `plugin_id`, `base_generation_id`, `target_os`, `target_arch`, `generation_id`,
+`artifact_sha256`, and `attestation_sha256`. The Ed25519 envelope signature covers those fields;
+`files`, `attestation`, `attestation_signature`, and `signature` are excluded from that envelope.
+The separately signed attestation binds the sorted per-file digests, source digest, pinned toolchain,
+target, and generation ID. The client verifies both signatures, every attested file digest, request
+identity, exact base ID, manifest target and ID, file paths, count and sizes, and the pinned builder
+toolchain configuration. The result must have a different, non-nil generation ID from its base.
 
 The builder contract requires the returned generation to omit the requested plugin while retaining
 all other payloads exactly as recorded by the active generation. HomeKhelper rejects removal while
@@ -276,6 +285,6 @@ activation path.
 The API exposes removal only to a CSRF-protected administrator with generation-management access,
 requires the explicit `REMOVE PLUGIN <plugin-id>` confirmation, and creates a normal recoverable
 generation job. The settings UI disables removal while another installed plugin depends on the
-target and shows a rollback warning. An older builder that lacks protocol v2 fails closed; it is
-never retried as install/update. The builder service must implement this v2 request before removal
+target and shows a rollback warning. An older builder that lacks protocol v3 fails closed; it is
+never retried as install/update. The builder service must implement this v3 request before removal
 can succeed on that installation. No generation directory is edited or deleted in place.

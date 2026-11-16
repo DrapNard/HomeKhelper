@@ -45,6 +45,39 @@ def _bundle_digest(files: list[tuple[str, bytes]]) -> str:
     return digest.hexdigest()
 
 
+def _builder_attestation(
+    openssl_key: Path, files: list[tuple[str, bytes]], generation_id: str,
+    target_os: str, target_arch: str,
+) -> tuple[dict[str, object], str, str]:
+    generation = json.loads(next(contents for path, contents in files if path == "generation.json"))
+    toolchain_path = Path(__file__).resolve().parents[1] / "rust-toolchain.toml"
+    toolchain_config = " ".join(toolchain_path.read_text().split())
+    channel = next(
+        line.split("=", 1)[1].strip().strip('"')
+        for line in toolchain_path.read_text().splitlines()
+        if line.strip().startswith("channel")
+    )
+    attestation = {
+        "format_version": 1,
+        "source_digest": generation["source_digest"],
+        "toolchain": {
+            "rust_toolchain": toolchain_config,
+            "rustc": f"rustc {channel} (fixture)",
+            "cargo": f"cargo {channel} (fixture)",
+        },
+        "target_os": target_os,
+        "target_arch": target_arch,
+        "generation_id": generation_id,
+        "output_sha256": {
+            path: hashlib.sha256(contents).hexdigest()
+            for path, contents in sorted(files, key=lambda entry: entry[0])
+        },
+    }
+    encoded = json.dumps(attestation, separators=(",", ":"), ensure_ascii=False).encode()
+    signature = _sign_bytes(openssl_key, encoded).hex()
+    return attestation, signature, hashlib.sha256(encoded).hexdigest()
+
+
 def _sign_bytes(openssl_key: Path, contents: bytes) -> bytes:
     with tempfile.TemporaryDirectory(prefix="hkh-builder-sign-") as signing_temp:
         signing_root = Path(signing_temp)
@@ -118,13 +151,13 @@ class _RemovalBuilder:
     def handle(self, request: dict[str, object]) -> tuple[int, dict[str, object]]:
         with self.lock:
             self.requests.append(request)
-            if request.get("format_version") == 1:
+            if request.get("format_version") == 2:
                 mode = self.install_modes.pop(0) if self.install_modes else "valid"
-            elif request.get("format_version") == 2:
+            elif request.get("format_version") == 3:
                 mode = self.removal_modes.pop(0) if self.removal_modes else "valid"
             else:
                 return 400, {"error": "unsupported builder protocol version"}
-        if request.get("format_version") == 1:
+        if request.get("format_version") == 2:
             return self._build_install_or_update(request, mode)
         return self._build_removal(request, mode)
 
@@ -204,15 +237,19 @@ class _RemovalBuilder:
             or not isinstance(request.get("plugin_id"), str)
             or not isinstance(request.get("version_requirement"), str)
         ):
-            return 400, {"error": "request did not bind the exact v1 build operation"}
+            return 400, {"error": "request did not bind the exact v2 build operation"}
         if mode == "reject":
             return 503, {"error": "fixture rejected this build request"}
         plugin_id = request["plugin_id"]
         requirement = request["version_requirement"]
         generation_id, files = self._signed_candidate(plugin_id, requirement)
         digest = _bundle_digest(files)
+        attestation, attestation_signature, attestation_sha256 = _builder_attestation(
+            self.openssl_key, files, generation_id, str(request["target_os"]),
+            str(request["target_arch"]),
+        )
         unsigned = {
-            "format_version": 1,
+            "format_version": 2,
             "request_id": request["request_id"],
             "plugin_id": plugin_id,
             "version_requirement": requirement,
@@ -221,6 +258,7 @@ class _RemovalBuilder:
             "target_arch": request["target_arch"],
             "generation_id": generation_id,
             "artifact_sha256": digest,
+            "attestation_sha256": attestation_sha256,
         }
         signature = _sign_bytes(
             self.openssl_key,
@@ -228,6 +266,8 @@ class _RemovalBuilder:
         ).hex()
         return 200, {
             **unsigned,
+            "attestation": attestation,
+            "attestation_signature": attestation_signature,
             "files": [
                 {"path": path, "data_base64": base64.b64encode(contents).decode("ascii")}
                 for path, contents in files
@@ -240,7 +280,7 @@ class _RemovalBuilder:
     ) -> tuple[int, dict[str, object]]:
         base = self._base_manifest()
         if (
-            request.get("format_version") != 2
+            request.get("format_version") != 3
             or request.get("operation") != "remove_plugin"
             or request.get("plugin_id") != "generation.wasm"
             or request.get("base_generation_id") != base["id"]
@@ -248,7 +288,7 @@ class _RemovalBuilder:
             or request.get("target_os") != "linux"
             or request.get("target_arch") != os.uname().machine
         ):
-            return 400, {"error": "request did not bind the exact v2 removal operation"}
+            return 400, {"error": "request did not bind the exact v3 removal operation"}
 
         plugin_manifest_path = None
         plugin_payload_path = None
@@ -296,8 +336,12 @@ class _RemovalBuilder:
 
         operation = "install_plugin" if mode == "wrong_operation" else "remove_plugin"
         digest = _bundle_digest(files)
+        attestation, attestation_signature, attestation_sha256 = _builder_attestation(
+            self.openssl_key, files, generation_id, str(request["target_os"]),
+            str(request["target_arch"]),
+        )
         response_unsigned = {
-            "format_version": 2,
+            "format_version": 3,
             "operation": operation,
             "request_id": request["request_id"],
             "plugin_id": request["plugin_id"],
@@ -306,6 +350,7 @@ class _RemovalBuilder:
             "target_arch": request["target_arch"],
             "generation_id": generation_id,
             "artifact_sha256": digest,
+            "attestation_sha256": attestation_sha256,
         }
         response_unsigned_bytes = json.dumps(
             response_unsigned, separators=(",", ":"), ensure_ascii=False
@@ -323,6 +368,8 @@ class _RemovalBuilder:
             encoded_files[target]["data_base64"] = base64.b64encode(changed).decode("ascii")
         return 200, {
             **response_unsigned,
+            "attestation": attestation,
+            "attestation_signature": attestation_signature,
             "files": encoded_files,
             "signature": response_signature,
         }
@@ -662,10 +709,10 @@ def run_plugin_removal_e2e(daemon: Path, generation_root: Path, base_generation_
                 raise RuntimeError(f"valid signed removal was not staged and handed to the helper: HTTP {status}, {job}")
             if len(fixture.requests) != 3 or len(helper.jobs) != 1:
                 raise RuntimeError("accepted signed removal did not reach the fixed helper handoff")
-            if any(request.get("format_version") != 2 or request.get("operation") != "remove_plugin"
+            if any(request.get("format_version") != 3 or request.get("operation") != "remove_plugin"
                    or request.get("base_generation_id") != base_generation_id
                    for request in fixture.requests):
-                raise RuntimeError("builder requests did not bind v2 operation and exact base generation")
+                raise RuntimeError("builder requests did not bind v3 operation and exact base generation")
 
             status, jobs = _api_request(opener, api_url, "/api/v1/generations/jobs", headers=headers)
             if status != 200 or not isinstance(jobs, list):
@@ -676,7 +723,7 @@ def run_plugin_removal_e2e(daemon: Path, generation_root: Path, base_generation_
             if (generation_root / "current").read_text().strip() != base_generation_id:
                 raise RuntimeError("the fake helper unexpectedly changed the active generation")
             print(
-                "PASS: plugin removal E2E v2 request binding, signed artifact acceptance, "
+                "PASS: plugin removal E2E v3 request binding, signed attestation/artifact acceptance, "
                 "wrong-operation/bundle rejection, dependency guard and mismatched receipt rejection"
             )
             from plugin_lifecycle_browser_e2e import run_plugin_lifecycle_browser_e2e

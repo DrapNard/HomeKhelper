@@ -11,6 +11,9 @@ operation export ABI.
 | `homekhelper.capability_granted` | `(i32) -> i32` | Returns `1` only for a recognized capability granted to this invocation. |
 | `homekhelper.invocation_abi_version` | `() -> i32` | Returns the bounded JSON operation ABI version `2`. |
 | `homekhelper.log` | `(level, pointer, length: i32) -> i32` | Writes one UTF-8 diagnostic message only when the signed `logging` grant is present. |
+| `homekhelper.state_get` | `(key_ptr, key_len, value_ptr, value_capacity: i32) -> i32` | Reads one user-private plugin value. Returns its byte length, `-2` when absent, `-3` when the caller buffer is too small, or a negative error code. |
+| `homekhelper.state_set` | `(key_ptr, key_len, value_ptr, value_len: i32) -> i32` | Writes one UTF-8 value for the current user and plugin. Returns `0` on success, `-2` on quota exhaustion, or another negative error code. |
+| `homekhelper.state_delete` | `(key_ptr, key_len: i32) -> i32` | Deletes one value for the current user and plugin; missing keys succeed as a no-op. |
 
 Each operation module exports its linear memory as `memory`, an allocator `alloc(i32) -> i32`,
 and the manifest-selected operation `(i32, i32) -> i64`. The host serializes the operation input
@@ -81,11 +84,21 @@ this generic adapter. Set `invocation_abi_version` to `2` in the signed plugin m
 Omitting it preserves the legacy no-input ABI, so existing v1 guests keep their previous behavior.
 
 Capability IDs are stable within guest API v1: `1` is `PluginState`, `2` is `Notifications`, and
-`3` is `Logging`. The first two remain discovery hints because no corresponding guest service
-calls are exposed yet. Logging is bounded: messages must be non-empty UTF-8, at most 4096 bytes,
-and contain no control characters; the host rechecks the signed per-invocation grant before
-reading guest memory. The host exposes no filesystem, network, subprocess, clock, randomness, or
-secret imports, and capability discovery does not authorize a later service operation.
+`3` is `Logging`. Core-WASM ABI v2 plugins may use bounded plugin state when the signed manifest
+grants `plugin.state`. State is isolated by both plugin ID and authenticated HomeKhelper user ID;
+keys are 1–128 ASCII letters, digits, `.`, `_`, or `-`, values are UTF-8 strings up to 4096 bytes,
+and each plugin/user pair is limited to 64 entries and 32 KiB of value data. Each plugin is also
+capped at 512 entries and 256 KiB across all users, including state left behind after an account
+is removed. The SDK's `state_get`, `state_set`, and `state_delete` helpers use these imports. State
+is not a SecretStore: plugins must
+not save credentials or other secrets there. ABI v1 and component-model plugins cannot request
+`plugin.state`; the loader rejects those manifests until a host-state bridge is available to the
+isolated component worker. `Notifications` remains a discovery hint without a guest service call.
+
+Logging is bounded: messages must be non-empty UTF-8, at most 4096 bytes, and contain no control
+characters; the host rechecks the signed per-invocation grant before reading guest memory. The host
+exposes no filesystem, network, subprocess, clock, randomness, or secret imports, and capability
+discovery does not authorize a later service operation.
 
 The source-level WIT contract is in
 [`crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit`](../../crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit).

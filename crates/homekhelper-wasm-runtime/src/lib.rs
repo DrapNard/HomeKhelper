@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier};
+use homekhelper_state::StateStore;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use wasmi::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 /// Version of the deliberately small guest-to-host contract for tier-2 plugins.
@@ -15,6 +16,18 @@ pub const WASM_GUEST_API_V1: i32 = 1;
 pub const WASM_GUEST_INVOCATION_ABI_V2: i32 = 2;
 /// Maximum UTF-8 message length accepted by the optional logging host call.
 pub const WASM_GUEST_MAX_LOG_BYTES: usize = 4096;
+/// Maximum UTF-8 key length for persistent plugin state.
+pub const WASM_GUEST_MAX_STATE_KEY_BYTES: usize = 128;
+/// Maximum persistent value size for one plugin state entry.
+pub const WASM_GUEST_MAX_STATE_VALUE_BYTES: usize = 4096;
+/// Maximum persistent entries per plugin and authenticated user.
+pub const WASM_GUEST_MAX_STATE_ENTRIES: usize = 64;
+/// Maximum combined value bytes per plugin and authenticated user.
+pub const WASM_GUEST_MAX_STATE_TOTAL_BYTES: usize = 32 * 1024;
+/// Maximum stored entries per plugin across all users, including state left by removed users.
+pub const WASM_GUEST_MAX_PLUGIN_STATE_ENTRIES: usize = 512;
+/// Maximum combined value bytes per plugin across all users.
+pub const WASM_GUEST_MAX_PLUGIN_STATE_TOTAL_BYTES: usize = 256 * 1024;
 /// Import module reserved for the stable, capability-limited WASM guest API.
 pub const WASM_GUEST_IMPORT_MODULE: &str = "homekhelper";
 /// Import exposed by the guest API to identify the host contract revision.
@@ -38,9 +51,9 @@ pub const WASM_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 /// Absolute ceiling for module/component payloads accepted from a signed generation.
 pub const WASM_MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Capability identifiers exposed to a WASM guest. These are grants, not ambient access: a
-/// guest must still use a future, separately authorized host operation for any privileged work.
-/// Unknown numeric identifiers are denied.
+/// Capability identifiers exposed to a WASM guest. Grants are checked again at every host call;
+/// they never grant ambient filesystem, network, subprocess, or secret access. Unknown numeric
+/// identifiers are denied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum WasmCapability {
@@ -123,6 +136,25 @@ impl Default for WasmPluginOptions {
 struct HostState {
     limits: StoreLimits,
     capabilities: WasmCapabilities,
+    plugin_state: Option<WasmPluginState>,
+}
+
+#[derive(Clone)]
+struct WasmPluginState {
+    store: StateStore,
+    /// Shared namespace is stable across invocations and package updates for this plugin ID.
+    namespace: String,
+    /// Derived from the authenticated subject by the host; guest input cannot select a user.
+    user_prefix: String,
+    /// Serializes quota check plus write for concurrent calls on one registered plugin instance.
+    mutation_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginStateCallError {
+    Invalid,
+    QuotaExceeded,
+    Backend,
 }
 
 /// A deliberately small WASM executor. It creates an engine only while a plugin is
@@ -143,6 +175,8 @@ pub struct WasmPlugin {
     component_model: bool,
     input_schema: Option<serde_json::Value>,
     runtime: WasmRuntime,
+    state_store: Arc<RwLock<Option<StateStore>>>,
+    state_mutation_lock: Arc<Mutex<()>>,
 }
 
 impl WasmPlugin {
@@ -188,6 +222,7 @@ impl WasmPlugin {
         }
         let id = id.into();
         if id.is_empty()
+            || id.len() > 128
             || !id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -215,6 +250,11 @@ impl WasmPlugin {
             bail!("WASM plugin module exceeds its configured size limit")
         }
         let component_model = is_component_binary(&module);
+        if capabilities.contains(WasmCapability::PluginState)
+            && (invocation_abi_version < 2 || component_model)
+        {
+            bail!("plugin.state is available only to core-WASM invocation ABI v2+ plugins")
+        }
         if component_model && invocation_abi_version == 2 && export != "run" {
             bail!("component-model ABI v2 plugins must select the WIT `run` export")
         }
@@ -246,6 +286,8 @@ impl WasmPlugin {
             component_model,
             input_schema: None,
             runtime: WasmRuntime::new(limits)?,
+            state_store: Arc::new(RwLock::new(None)),
+            state_mutation_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -291,6 +333,15 @@ impl Plugin for WasmPlugin {
         }]
     }
 
+    async fn init(&self, context: homekhelper_plugin_api::PluginContext) -> Result<()> {
+        let mut state_store = self
+            .state_store
+            .write()
+            .map_err(|_| anyhow::anyhow!("WASM plugin state lock is poisoned"))?;
+        *state_store = Some(context.state);
+        Ok(())
+    }
+
     fn operation_input_schema(&self, operation: &str) -> Option<serde_json::Value> {
         (operation == "run")
             .then(|| self.input_schema.clone())
@@ -298,6 +349,37 @@ impl Plugin for WasmPlugin {
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        self.invoke_guest(operation, input, None).await
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: homekhelper_plugin_api::InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let state_store = self
+            .state_store
+            .read()
+            .map_err(|_| anyhow::anyhow!("WASM plugin state lock is poisoned"))?
+            .clone();
+        let state = state_store.map(|store| WasmPluginState {
+            store,
+            namespace: format!("wasm.plugin.{}", self.metadata.id),
+            user_prefix: format!("{}:", context.subject.id),
+            mutation_lock: self.state_mutation_lock.clone(),
+        });
+        self.invoke_guest(operation, input, state).await
+    }
+}
+
+impl WasmPlugin {
+    async fn invoke_guest(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        state: Option<WasmPluginState>,
+    ) -> Result<serde_json::Value> {
         if operation != "run" {
             bail!("unknown WASM plugin operation {operation}")
         }
@@ -328,11 +410,12 @@ impl Plugin for WasmPlugin {
             )
             .await;
         }
-        let output = self.runtime.invoke_json_with_capabilities(
+        let output = self.runtime.invoke_json_with_state(
             &self.module,
             &self.export,
             &input,
             &self.capabilities,
+            state,
         )?;
         serde_json::from_slice(&output).context("WASM operation returned invalid JSON")
     }
@@ -341,6 +424,92 @@ impl Plugin for WasmPlugin {
 fn is_component_binary(bytes: &[u8]) -> bool {
     // WebAssembly component binaries share the core magic and use binary version 0x0d000100.
     bytes.starts_with(b"\0asm\x0d\0\x01\0")
+}
+
+fn valid_plugin_state_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= WASM_GUEST_MAX_STATE_KEY_BYTES
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn plugin_state_write(
+    access: &WasmPluginState,
+    key: &str,
+    value: &str,
+) -> std::result::Result<(), PluginStateCallError> {
+    if !valid_plugin_state_key(key) {
+        return Err(PluginStateCallError::Invalid);
+    }
+    if value.len() > WASM_GUEST_MAX_STATE_VALUE_BYTES {
+        return Err(PluginStateCallError::Invalid);
+    }
+    let _guard = access
+        .mutation_lock
+        .lock()
+        .map_err(|_| PluginStateCallError::Backend)?;
+    let entries = access
+        .store
+        .list(&access.namespace)
+        .map_err(|_| PluginStateCallError::Backend)?;
+    let scoped_key = format!("{}{key}", access.user_prefix);
+    let existing = entries
+        .iter()
+        .find(|(candidate, _)| candidate == &scoped_key);
+    let user_entries = entries
+        .iter()
+        .filter(|(candidate, _)| candidate.starts_with(&access.user_prefix))
+        .collect::<Vec<_>>();
+    if existing.is_none() && user_entries.len() >= WASM_GUEST_MAX_STATE_ENTRIES {
+        return Err(PluginStateCallError::QuotaExceeded);
+    }
+    if existing.is_none() && entries.len() >= WASM_GUEST_MAX_PLUGIN_STATE_ENTRIES {
+        return Err(PluginStateCallError::QuotaExceeded);
+    }
+    let user_bytes = user_entries
+        .iter()
+        .map(|(_, value)| value.len())
+        .sum::<usize>();
+    let total_bytes = entries.iter().map(|(_, value)| value.len()).sum::<usize>();
+    let old_bytes = existing.map_or(0, |(_, value)| value.len());
+    if user_bytes
+        .saturating_sub(old_bytes)
+        .saturating_add(value.len())
+        > WASM_GUEST_MAX_STATE_TOTAL_BYTES
+        || total_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(value.len())
+            > WASM_GUEST_MAX_PLUGIN_STATE_TOTAL_BYTES
+    {
+        return Err(PluginStateCallError::QuotaExceeded);
+    }
+    access
+        .store
+        .put(&access.namespace, &scoped_key, value)
+        .map_err(|_| PluginStateCallError::Backend)?;
+    Ok(())
+}
+
+fn plugin_state_read(access: &WasmPluginState, key: &str) -> Result<Option<String>> {
+    if !valid_plugin_state_key(key) {
+        bail!("plugin state key is invalid")
+    }
+    let scoped_key = format!("{}{key}", access.user_prefix);
+    access.store.get(&access.namespace, &scoped_key)
+}
+
+fn plugin_state_delete(access: &WasmPluginState, key: &str) -> Result<()> {
+    if !valid_plugin_state_key(key) {
+        bail!("plugin state key is invalid")
+    }
+    let _guard = access
+        .mutation_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("plugin state lock is poisoned"))?;
+    let scoped_key = format!("{}{key}", access.user_prefix);
+    access.store.delete(&access.namespace, &scoped_key)?;
+    Ok(())
 }
 
 mod component_worker {
@@ -534,17 +703,17 @@ impl WasmRuntime {
     }
 
     /// Invoke a guest with only the provided capability grants. The stable guest API consists of
-    /// `homekhelper.host_api_version() -> i32` and
-    /// `homekhelper.capability_granted(i32) -> i32`. It lets a guest negotiate this tiny ABI and
-    /// adapt its declarative flow without discovering any host resource. There is deliberately
-    /// no WASI, raw filesystem, network, subprocess, clock, random, or secret import.
+    /// `homekhelper.host_api_version() -> i32` and `homekhelper.capability_granted(i32) -> i32`,
+    /// plus capability-gated bounded logging and plugin-private state calls. State is available
+    /// only to registered core-WASM ABI v2+ plugins with the signed `plugin.state` grant. There is
+    /// deliberately no WASI, raw filesystem, network, subprocess, clock, random, or secret import.
     pub fn invoke_with_capabilities(
         &self,
         bytes: &[u8],
         export: &str,
         capabilities: &WasmCapabilities,
     ) -> Result<()> {
-        let (mut store, instance) = self.instantiate(bytes, capabilities)?;
+        let (mut store, instance) = self.instantiate(bytes, capabilities, None)?;
         let function = instance
             .get_func(&store, export)
             .with_context(|| format!("WASM export {export:?} does not exist"))?;
@@ -557,7 +726,7 @@ impl WasmRuntime {
     /// Invoke the versioned JSON guest contract. Guests export `memory`, `alloc(i32) -> i32`,
     /// and the selected operation as `(i32, i32) -> i64`. The operation returns its result as
     /// `(length << 32) | pointer`; both directions are bounded and remain subject to fuel and
-    /// store-memory limits. No ambient host API is added by this data channel.
+    /// store-memory limits.
     pub fn invoke_json_with_capabilities(
         &self,
         bytes: &[u8],
@@ -565,12 +734,23 @@ impl WasmRuntime {
         input: &[u8],
         capabilities: &WasmCapabilities,
     ) -> Result<Vec<u8>> {
+        self.invoke_json_with_state(bytes, export, input, capabilities, None)
+    }
+
+    fn invoke_json_with_state(
+        &self,
+        bytes: &[u8],
+        export: &str,
+        input: &[u8],
+        capabilities: &WasmCapabilities,
+        plugin_state: Option<WasmPluginState>,
+    ) -> Result<Vec<u8>> {
         if input.len() > WASM_MAX_INVOCATION_BYTES {
             bail!("WASM operation input exceeds the 64 KiB limit")
         }
         serde_json::from_slice::<serde_json::Value>(input)
             .context("WASM operation input must be valid JSON")?;
-        let (mut store, instance) = self.instantiate(bytes, capabilities)?;
+        let (mut store, instance) = self.instantiate(bytes, capabilities, plugin_state)?;
         let memory = instance
             .get_memory(&store, "memory")
             .context("WASM JSON guest must export linear memory as `memory`")?;
@@ -614,6 +794,7 @@ impl WasmRuntime {
         &self,
         bytes: &[u8],
         capabilities: &WasmCapabilities,
+        plugin_state: Option<WasmPluginState>,
     ) -> Result<(Store<HostState>, Instance)> {
         if bytes.len() > self.limits.max_module_bytes {
             bail!(
@@ -638,6 +819,7 @@ impl WasmRuntime {
             HostState {
                 limits,
                 capabilities: capabilities.clone(),
+                plugin_state,
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -715,6 +897,168 @@ impl WasmRuntime {
                 },
             )
             .context("define capability-gated WASM logging host call")?;
+        linker
+            .func_wrap(
+                WASM_GUEST_IMPORT_MODULE,
+                "state_get",
+                |mut caller: wasmi::Caller<'_, HostState>,
+                 key_pointer: i32,
+                 key_length: i32,
+                 value_pointer: i32,
+                 value_capacity: i32|
+                 -> i32 {
+                    if !caller
+                        .data()
+                        .capabilities
+                        .contains(WasmCapability::PluginState)
+                        || key_pointer < 0
+                        || !(1..=128).contains(&key_length)
+                        || value_pointer < 0
+                        || !(0..=WASM_GUEST_MAX_STATE_VALUE_BYTES as i32).contains(&value_capacity)
+                    {
+                        return -1;
+                    }
+                    let Some(access) = caller.data().plugin_state.clone() else {
+                        return -1;
+                    };
+                    let Some(memory) = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
+                    else {
+                        return -1;
+                    };
+                    let mut key_bytes = vec![0; key_length as usize];
+                    if memory
+                        .read(&caller, key_pointer as usize, &mut key_bytes)
+                        .is_err()
+                    {
+                        return -1;
+                    }
+                    let Ok(key) = std::str::from_utf8(&key_bytes) else {
+                        return -1;
+                    };
+                    let value = match plugin_state_read(&access, key) {
+                        Ok(Some(value)) => value,
+                        Ok(None) => return -2,
+                        Err(_) => return -4,
+                    };
+                    if value.len() > WASM_GUEST_MAX_STATE_VALUE_BYTES {
+                        return -4;
+                    }
+                    if value.len() > value_capacity as usize {
+                        return -3;
+                    }
+                    if value.is_empty() {
+                        return 0;
+                    }
+                    if memory
+                        .write(&mut caller, value_pointer as usize, value.as_bytes())
+                        .is_err()
+                    {
+                        return -1;
+                    }
+                    value.len() as i32
+                },
+            )
+            .context("define WASM persistent state read API")?;
+        linker
+            .func_wrap(
+                WASM_GUEST_IMPORT_MODULE,
+                "state_set",
+                |caller: wasmi::Caller<'_, HostState>,
+                 key_pointer: i32,
+                 key_length: i32,
+                 value_pointer: i32,
+                 value_length: i32|
+                 -> i32 {
+                    if !caller
+                        .data()
+                        .capabilities
+                        .contains(WasmCapability::PluginState)
+                        || key_pointer < 0
+                        || !(1..=128).contains(&key_length)
+                        || value_pointer < 0
+                        || !(0..=WASM_GUEST_MAX_STATE_VALUE_BYTES as i32).contains(&value_length)
+                    {
+                        return -1;
+                    }
+                    let Some(access) = caller.data().plugin_state.clone() else {
+                        return -1;
+                    };
+                    let Some(memory) = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
+                    else {
+                        return -1;
+                    };
+                    let mut key_bytes = vec![0; key_length as usize];
+                    let mut value_bytes = vec![0; value_length as usize];
+                    if memory
+                        .read(&caller, key_pointer as usize, &mut key_bytes)
+                        .is_err()
+                        || memory
+                            .read(&caller, value_pointer as usize, &mut value_bytes)
+                            .is_err()
+                    {
+                        return -1;
+                    }
+                    let (Ok(key), Ok(value)) = (
+                        std::str::from_utf8(&key_bytes),
+                        std::str::from_utf8(&value_bytes),
+                    ) else {
+                        return -1;
+                    };
+                    if let Err(error) = plugin_state_write(&access, key, value) {
+                        return match error {
+                            PluginStateCallError::Invalid => -1,
+                            PluginStateCallError::QuotaExceeded => -2,
+                            PluginStateCallError::Backend => -4,
+                        };
+                    }
+                    0
+                },
+            )
+            .context("define WASM persistent state write API")?;
+        linker
+            .func_wrap(
+                WASM_GUEST_IMPORT_MODULE,
+                "state_delete",
+                |caller: wasmi::Caller<'_, HostState>, key_pointer: i32, key_length: i32| -> i32 {
+                    if !caller
+                        .data()
+                        .capabilities
+                        .contains(WasmCapability::PluginState)
+                        || key_pointer < 0
+                        || !(1..=128).contains(&key_length)
+                    {
+                        return -1;
+                    }
+                    let Some(access) = caller.data().plugin_state.clone() else {
+                        return -1;
+                    };
+                    let Some(memory) = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
+                    else {
+                        return -1;
+                    };
+                    let mut key_bytes = vec![0; key_length as usize];
+                    if memory
+                        .read(&caller, key_pointer as usize, &mut key_bytes)
+                        .is_err()
+                    {
+                        return -1;
+                    }
+                    let Ok(key) = std::str::from_utf8(&key_bytes) else {
+                        return -1;
+                    };
+                    if plugin_state_delete(&access, key).is_err() {
+                        return -4;
+                    }
+                    0
+                },
+            )
+            .context("define WASM persistent state delete API")?;
         let instance = linker
             .instantiate(&mut store, &module)
             .context("link WASM module; host imports are not permitted")?
@@ -833,6 +1177,300 @@ mod tests {
     }
 
     #[test]
+    fn plugin_state_is_persistent_and_namespaced_by_plugin() {
+        let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
+        let store = StateStore::open(":memory:").unwrap();
+        let state = |namespace: &str| WasmPluginState {
+            store: store.clone(),
+            namespace: namespace.to_owned(),
+            user_prefix: "user-1:".to_owned(),
+            mutation_lock: Arc::new(Mutex::new(())),
+        };
+        let capabilities = WasmCapabilities::new([WasmCapability::PluginState]);
+        let set_module = wasm(
+            r#"(module
+              (import "homekhelper" "state_set"
+                (func $set (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "name")
+              (data (i32.const 16) "\22v1\22")
+              (data (i32.const 64) "null")
+              (func (export "alloc") (param i32) (result i32) i32.const 256)
+              (func (export "run") (param i32 i32) (result i64)
+                i32.const 0 i32.const 4 i32.const 16 i32.const 4 call $set
+                if (result i64)
+                  unreachable
+                else
+                  i64.const 4 i64.const 32 i64.shl i64.const 64 i64.or
+                end))"#,
+        );
+        let get_module = wasm(
+            r#"(module
+              (import "homekhelper" "state_get"
+                (func $get (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "name")
+              (data (i32.const 64) "null")
+              (func (export "alloc") (param i32) (result i32) i32.const 256)
+              (func (export "run") (param i32 i32) (result i64)
+                (local $length i32)
+                i32.const 0 i32.const 4 i32.const 64 i32.const 32 call $get
+                local.tee $length
+                i32.const -2
+                i32.eq
+                if (result i64)
+                  i64.const 4 i64.const 32 i64.shl i64.const 64 i64.or
+                else
+                  local.get $length
+                  i64.extend_i32_u
+                  i64.const 32
+                  i64.shl
+                  i64.const 64
+                  i64.or
+                end))"#,
+        );
+        let input = br#"{}"#;
+        assert_eq!(
+            runtime
+                .invoke_json_with_state(
+                    &set_module,
+                    "run",
+                    input,
+                    &capabilities,
+                    Some(state("wasm.plugin.example.one")),
+                )
+                .unwrap(),
+            b"null"
+        );
+        let stored = runtime
+            .invoke_json_with_state(
+                &get_module,
+                "run",
+                input,
+                &capabilities,
+                Some(state("wasm.plugin.example.one")),
+            )
+            .unwrap();
+        assert_eq!(stored, br#""v1""#);
+        let isolated = runtime
+            .invoke_json_with_state(
+                &get_module,
+                "run",
+                input,
+                &capabilities,
+                Some(state("wasm.plugin.example.two")),
+            )
+            .unwrap();
+        assert_eq!(isolated, b"null");
+    }
+
+    #[tokio::test]
+    async fn registered_plugin_state_is_isolated_by_authenticated_user() {
+        struct AllowAll;
+
+        #[async_trait]
+        impl homekhelper_plugin_api::InvocationAuthorizer for AllowAll {
+            async fn can(&self, _resource: &str, _action: &str) -> Result<bool> {
+                Ok(true)
+            }
+        }
+
+        let options = || WasmPluginOptions {
+            invocation_abi_version: 2,
+            capabilities: WasmCapabilities::new([WasmCapability::PluginState]),
+            ..WasmPluginOptions::default()
+        };
+        let writer = WasmPlugin::new_with_options(
+            "example.user-state",
+            "User state",
+            "1.0.0",
+            wasm(
+                r#"(module
+                  (import "homekhelper" "state_set"
+                    (func $set (param i32 i32 i32 i32) (result i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "name")
+                  (data (i32.const 16) "\22alice\22")
+                  (data (i32.const 64) "null")
+                  (func (export "alloc") (param i32) (result i32) i32.const 256)
+                  (func (export "run") (param i32 i32) (result i64)
+                    i32.const 0 i32.const 4 i32.const 16 i32.const 7 call $set
+                    if (result i64)
+                      unreachable
+                    else
+                      i64.const 4 i64.const 32 i64.shl i64.const 64 i64.or
+                    end))"#,
+            ),
+            "run",
+            options(),
+        )
+        .unwrap();
+        let reader = WasmPlugin::new_with_options(
+            "example.user-state",
+            "User state",
+            "1.0.0",
+            wasm(
+                r#"(module
+                  (import "homekhelper" "state_get"
+                    (func $get (param i32 i32 i32 i32) (result i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "name")
+                  (data (i32.const 64) "null")
+                  (func (export "alloc") (param i32) (result i32) i32.const 256)
+                  (func (export "run") (param i32 i32) (result i64)
+                    (local $length i32)
+                    i32.const 0 i32.const 4 i32.const 64 i32.const 32 call $get
+                    local.tee $length
+                    i32.const -2
+                    i32.eq
+                    if (result i64)
+                      i64.const 4 i64.const 32 i64.shl i64.const 64 i64.or
+                    else
+                      local.get $length
+                      i64.extend_i32_u
+                      i64.const 32
+                      i64.shl
+                      i64.const 64
+                      i64.or
+                    end))"#,
+            ),
+            "run",
+            options(),
+        )
+        .unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        let context = homekhelper_plugin_api::PluginContext {
+            events: homekhelper_events::EventBus::default(),
+            state,
+        };
+        Plugin::init(&writer, context.clone()).await.unwrap();
+        Plugin::init(&reader, context).await.unwrap();
+
+        let mut alice = homekhelper_auth::Subject::bootstrap_admin();
+        alice.id = uuid::Uuid::from_u128(1);
+        let mut bob = homekhelper_auth::Subject::bootstrap_admin();
+        bob.id = uuid::Uuid::from_u128(2);
+        let alice_context =
+            || homekhelper_plugin_api::InvocationContext::new(alice.clone(), Arc::new(AllowAll));
+        let bob_context =
+            || homekhelper_plugin_api::InvocationContext::new(bob.clone(), Arc::new(AllowAll));
+
+        Plugin::invoke_with_context(&writer, "run", serde_json::json!({}), alice_context())
+            .await
+            .unwrap();
+        let alice_value =
+            Plugin::invoke_with_context(&reader, "run", serde_json::json!({}), alice_context())
+                .await
+                .unwrap();
+        let bob_value =
+            Plugin::invoke_with_context(&reader, "run", serde_json::json!({}), bob_context())
+                .await
+                .unwrap();
+        assert_eq!(alice_value, serde_json::json!("alice"));
+        assert_eq!(bob_value, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn plugin_state_host_calls_fail_closed_without_grant_or_registered_state() {
+        let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
+        let module = wasm(
+            r#"(module
+              (import "homekhelper" "state_set"
+                (func $set (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "x")
+              (data (i32.const 8) "v")
+              (func (export "run")
+                i32.const 0 i32.const 1 i32.const 8 i32.const 1 call $set
+                i32.const -1
+                i32.ne
+                if unreachable end))"#,
+        );
+        runtime
+            .invoke_with_capabilities(&module, "run", &WasmCapabilities::default())
+            .unwrap();
+        runtime
+            .invoke_with_capabilities(
+                &module,
+                "run",
+                &WasmCapabilities::new([WasmCapability::PluginState]),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn plugin_state_enforces_key_value_and_namespace_quotas() {
+        let store = StateStore::open(":memory:").unwrap();
+        let access = WasmPluginState {
+            store: store.clone(),
+            namespace: "wasm.plugin.quota".into(),
+            user_prefix: "user-1:".into(),
+            mutation_lock: Arc::new(Mutex::new(())),
+        };
+        for index in 0..WASM_GUEST_MAX_STATE_ENTRIES {
+            plugin_state_write(&access, &format!("key-{index}"), "x").unwrap();
+        }
+        assert!(plugin_state_write(&access, "overflow", "x").is_err());
+        plugin_state_write(&access, "key-0", "updated").unwrap();
+        assert!(plugin_state_write(&access, "../escape", "x").is_err());
+        assert!(plugin_state_write(&access, "too-large", &"x".repeat(4097)).is_err());
+        plugin_state_delete(&access, "key-1").unwrap();
+        plugin_state_write(&access, "replacement", "x").unwrap();
+
+        let full = "x".repeat(WASM_GUEST_MAX_STATE_VALUE_BYTES);
+        let byte_limited = WasmPluginState {
+            store: StateStore::open(":memory:").unwrap(),
+            namespace: "wasm.plugin.bytes".into(),
+            user_prefix: "user-1:".into(),
+            mutation_lock: Arc::new(Mutex::new(())),
+        };
+        for index in 0..WASM_GUEST_MAX_STATE_TOTAL_BYTES / WASM_GUEST_MAX_STATE_VALUE_BYTES {
+            plugin_state_write(&byte_limited, &format!("chunk-{index}"), &full).unwrap();
+        }
+        assert!(plugin_state_write(&byte_limited, "extra", "x").is_err());
+        assert_eq!(
+            store.list("wasm.plugin.quota").unwrap().len(),
+            WASM_GUEST_MAX_STATE_ENTRIES
+        );
+
+        let global_limit_store = StateStore::open(":memory:").unwrap();
+        for index in 0..WASM_GUEST_MAX_PLUGIN_STATE_ENTRIES {
+            global_limit_store
+                .put(
+                    "wasm.plugin.global-count",
+                    &format!("old-user-{index}:key"),
+                    "x",
+                )
+                .unwrap();
+        }
+        let global_limit_access = WasmPluginState {
+            store: global_limit_store,
+            namespace: "wasm.plugin.global-count".into(),
+            user_prefix: "new-user:".into(),
+            mutation_lock: Arc::new(Mutex::new(())),
+        };
+        assert!(plugin_state_write(&global_limit_access, "key", "x").is_err());
+
+        let global_bytes_store = StateStore::open(":memory:").unwrap();
+        for index in 0..WASM_GUEST_MAX_PLUGIN_STATE_TOTAL_BYTES / 1024 {
+            global_bytes_store
+                .put(
+                    "wasm.plugin.global-bytes",
+                    &format!("old-user-{}:key-{index}", index % 64),
+                    &"x".repeat(1024),
+                )
+                .unwrap();
+        }
+        let global_bytes_access = WasmPluginState {
+            store: global_bytes_store,
+            namespace: "wasm.plugin.global-bytes".into(),
+            user_prefix: "new-user:".into(),
+            mutation_lock: Arc::new(Mutex::new(())),
+        };
+        assert!(plugin_state_write(&global_bytes_access, "key", "x").is_err());
+    }
+
+    #[test]
     fn wasi_and_other_ambient_imports_are_rejected() {
         let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
         let module = wasm(
@@ -908,6 +1546,20 @@ mod tests {
         )
         .unwrap();
         assert!(typed_ui.component_model);
+
+        let component_state = WasmPlugin::new_with_options(
+            "component.state",
+            "Component state",
+            "1.0.0",
+            component_header.to_vec(),
+            "run",
+            WasmPluginOptions {
+                invocation_abi_version: 2,
+                capabilities: WasmCapabilities::new([WasmCapability::PluginState]),
+                ..WasmPluginOptions::default()
+            },
+        );
+        assert!(component_state.is_err());
     }
 
     #[test]

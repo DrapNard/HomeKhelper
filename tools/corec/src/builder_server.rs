@@ -25,7 +25,8 @@ const FILE_LIMIT: usize = 4096;
 const DECODED_LIMIT: usize = 64 * 1024 * 1024;
 const CACHE_ENTRY_LIMIT: i64 = 4096;
 const CACHE_BYTE_LIMIT: i64 = 2 * 1024 * 1024 * 1024;
-const REMOVE_PROTOCOL_VERSION: u32 = 2;
+const INSTALL_PROTOCOL_VERSION: u32 = 2;
+const REMOVE_PROTOCOL_VERSION: u32 = 3;
 const BUILDER_TOKEN_LENGTH: usize = 43;
 #[cfg(test)]
 const TEST_BUILDER_TOKEN: &str = "1234567890123456789012345678901234567890123";
@@ -77,6 +78,26 @@ struct InstallRequest {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct BuilderToolchainIdentity {
+    rust_toolchain: String,
+    rustc: String,
+    cargo: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BuilderAttestation {
+    format_version: u32,
+    source_digest: String,
+    toolchain: BuilderToolchainIdentity,
+    target_os: String,
+    target_arch: String,
+    generation_id: Uuid,
+    output_sha256: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct RemoveRequest {
     format_version: u32,
     operation: String,
@@ -98,6 +119,7 @@ struct InstallResponse<'a> {
     target_arch: &'a str,
     generation_id: Uuid,
     artifact_sha256: &'a str,
+    attestation_sha256: &'a str,
 }
 
 #[derive(Serialize)]
@@ -111,6 +133,7 @@ struct RemoveResponse<'a> {
     target_arch: &'a str,
     generation_id: Uuid,
     artifact_sha256: &'a str,
+    attestation_sha256: &'a str,
 }
 
 #[derive(Serialize)]
@@ -135,6 +158,8 @@ struct InstallEnvelope {
     target_arch: String,
     generation_id: Uuid,
     artifact_sha256: String,
+    attestation: BuilderAttestation,
+    attestation_signature: String,
     files: Vec<EncodedFile>,
     signature: String,
 }
@@ -150,8 +175,76 @@ struct RemoveEnvelope {
     target_arch: String,
     generation_id: Uuid,
     artifact_sha256: String,
+    attestation: BuilderAttestation,
+    attestation_signature: String,
     files: Vec<EncodedFile>,
     signature: String,
+}
+
+#[derive(Deserialize)]
+struct AttestedGenerationManifest {
+    id: Uuid,
+    target_os: String,
+    target_arch: String,
+    source_digest: String,
+}
+
+fn build_attestation(
+    files: &[GenerationFile],
+    target_os: &str,
+    target_arch: &str,
+    generation_id: Uuid,
+) -> Result<BuilderAttestation> {
+    let manifest_file = files
+        .iter()
+        .find(|file| file.path == "generation.json")
+        .context("built generation manifest is missing")?;
+    let manifest: AttestedGenerationManifest = serde_json::from_slice(&manifest_file.contents)
+        .context("parse built generation manifest for attestation")?;
+    if manifest.id != generation_id
+        || manifest.target_os != target_os
+        || manifest.target_arch != target_arch
+        || !valid_sha256(&manifest.source_digest)
+    {
+        bail!("built generation manifest identity is invalid for attestation")
+    }
+    let mut output_sha256 = BTreeMap::new();
+    for file in files {
+        let digest = hex(&Sha256::digest(&file.contents));
+        if output_sha256.insert(file.path.clone(), digest).is_some() {
+            bail!("built generation contains a duplicate path while attesting")
+        }
+    }
+    Ok(BuilderAttestation {
+        format_version: 1,
+        source_digest: manifest.source_digest,
+        toolchain: BuilderToolchainIdentity {
+            rust_toolchain: env!("HOMEKHELPER_RUST_TOOLCHAIN").to_owned(),
+            rustc: env!("HOMEKHELPER_RUSTC_VERSION").to_owned(),
+            cargo: env!("HOMEKHELPER_CARGO_VERSION").to_owned(),
+        },
+        target_os: target_os.to_owned(),
+        target_arch: target_arch.to_owned(),
+        generation_id,
+        output_sha256,
+    })
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn sign_attestation(
+    attestation: &BuilderAttestation,
+    key: &SigningKey,
+) -> Result<(String, String)> {
+    let bytes = serde_json::to_vec(attestation)?;
+    let digest = hex(&Sha256::digest(&bytes));
+    let signature = hex(&key.sign(&bytes).to_bytes());
+    Ok((digest, signature))
 }
 
 pub(super) fn import_base(
@@ -586,7 +679,7 @@ async fn handle_request_inner(state: &BuilderState, body: &[u8]) -> Result<Vec<u
         .and_then(serde_json::Value::as_u64)
         .context("builder request has no format version")?;
     let (operation, request_id, request_hash, response) = match format_version {
-        1 => {
+        2 => {
             let request: InstallRequest = serde_json::from_value(value)?;
             validate_install_request(&request)?;
             let canonical = serde_json::to_vec(&request)?;
@@ -594,7 +687,7 @@ async fn handle_request_inner(state: &BuilderState, body: &[u8]) -> Result<Vec<u
             let response = cached_or_build_install(state, &request, &hash).await?;
             ("install", request.request_id, hash, response)
         }
-        2 => {
+        3 => {
             let request: RemoveRequest = serde_json::from_value(value)?;
             validate_remove_request(&request)?;
             let canonical = serde_json::to_vec(&request)?;
@@ -618,7 +711,7 @@ async fn handle_request_inner(state: &BuilderState, body: &[u8]) -> Result<Vec<u
 }
 
 fn validate_install_request(request: &InstallRequest) -> Result<()> {
-    if request.format_version != 1
+    if request.format_version != INSTALL_PROTOCOL_VERSION
         || request.request_id.is_nil()
         || request.base_generation_id.is_some_and(|id| id.is_nil())
         || request.target_os != std::env::consts::OS
@@ -674,11 +767,15 @@ async fn cached_or_build_install(
         Some(&request.version_requirement),
     )
     .await?;
+    let attestation =
+        build_attestation(&files, &request.target_os, &request.target_arch, generation)?;
+    let (attestation_sha256, attestation_signature) =
+        sign_attestation(&attestation, &state.response_key)?;
     let files = encode_files(files)?;
     let digest = bundle_digest(&files)?;
     let requirement = semver::VersionReq::parse(&request.version_requirement)?.to_string();
     let unsigned = InstallResponse {
-        format_version: 1,
+        format_version: INSTALL_PROTOCOL_VERSION,
         request_id: request.request_id,
         plugin_id: &request.plugin_id,
         version_requirement: &requirement,
@@ -687,13 +784,14 @@ async fn cached_or_build_install(
         target_arch: &request.target_arch,
         generation_id: generation,
         artifact_sha256: &digest,
+        attestation_sha256: &attestation_sha256,
     };
     let signature = hex(&state
         .response_key
         .sign(&serde_json::to_vec(&unsigned)?)
         .to_bytes());
     Ok(serde_json::to_vec(&InstallEnvelope {
-        format_version: 1,
+        format_version: INSTALL_PROTOCOL_VERSION,
         request_id: request.request_id,
         plugin_id: request.plugin_id.clone(),
         version_requirement: requirement,
@@ -702,6 +800,8 @@ async fn cached_or_build_install(
         target_arch: request.target_arch.clone(),
         generation_id: generation,
         artifact_sha256: digest,
+        attestation,
+        attestation_signature,
         files,
         signature,
     })?)
@@ -719,6 +819,10 @@ async fn cached_or_build_remove(
     }
     let (generation, files) =
         build_from_base(state, request.base_generation_id, &request.plugin_id, None).await?;
+    let attestation =
+        build_attestation(&files, &request.target_os, &request.target_arch, generation)?;
+    let (attestation_sha256, attestation_signature) =
+        sign_attestation(&attestation, &state.response_key)?;
     let files = encode_files(files)?;
     let digest = bundle_digest(&files)?;
     let unsigned = RemoveResponse {
@@ -731,6 +835,7 @@ async fn cached_or_build_remove(
         target_arch: &request.target_arch,
         generation_id: generation,
         artifact_sha256: &digest,
+        attestation_sha256: &attestation_sha256,
     };
     let signature = hex(&state
         .response_key
@@ -746,6 +851,8 @@ async fn cached_or_build_remove(
         target_arch: request.target_arch.clone(),
         generation_id: generation,
         artifact_sha256: digest,
+        attestation,
+        attestation_signature,
         files,
         signature,
     })?)
@@ -1241,7 +1348,7 @@ mod tests {
     fn protocol_request_bootstrap_base_is_resolved_and_targets_are_valid() {
         let id = Uuid::new_v4();
         let valid = InstallRequest {
-            format_version: 1,
+            format_version: INSTALL_PROTOCOL_VERSION,
             request_id: id,
             plugin_id: "example.notify".into(),
             version_requirement: "^1.0".into(),
@@ -1262,13 +1369,54 @@ mod tests {
         let mut wrong_target = valid.clone();
         wrong_target.target_arch = "foreign-target".into();
         assert!(validate_install_request(&wrong_target).is_err());
+        let mut old_protocol = valid.clone();
+        old_protocol.format_version = 1;
+        assert!(validate_install_request(&old_protocol).is_err());
         assert!(serde_json::from_str::<InstallRequest>(
             r#"{"format_version":1,"request_id":"00000000-0000-0000-0000-000000000001","plugin_id":"example.notify","version_requirement":"*","base_generation_id":null,"target_os":"linux","target_arch":"x86_64","command":"bad"}"#
         ).is_err());
     }
 
     #[test]
-    fn removal_requires_the_exact_v2_contract() {
+    fn builder_attestation_binds_manifest_and_every_output_file() {
+        let generation_id = Uuid::new_v4();
+        let manifest = serde_json::json!({
+            "id": generation_id,
+            "target_os": std::env::consts::OS,
+            "target_arch": std::env::consts::ARCH,
+            "source_digest": "a".repeat(64),
+        });
+        let files = vec![
+            GenerationFile {
+                path: "generation.json".into(),
+                contents: serde_json::to_vec(&manifest).unwrap(),
+            },
+            GenerationFile {
+                path: "web/index.html".into(),
+                contents: b"hello".to_vec(),
+            },
+        ];
+        let attestation = build_attestation(
+            &files,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            generation_id,
+        )
+        .unwrap();
+        assert_eq!(attestation.source_digest, "a".repeat(64));
+        assert_eq!(attestation.generation_id, generation_id);
+        assert_eq!(attestation.output_sha256.len(), files.len());
+        assert_eq!(
+            attestation.output_sha256["web/index.html"],
+            hex(&Sha256::digest(b"hello"))
+        );
+        assert!(!attestation.toolchain.rust_toolchain.is_empty());
+        assert!(!attestation.toolchain.rustc.is_empty());
+        assert!(!attestation.toolchain.cargo.is_empty());
+    }
+
+    #[test]
+    fn removal_requires_the_exact_v3_contract() {
         let request = RemoveRequest {
             format_version: REMOVE_PROTOCOL_VERSION,
             operation: "remove_plugin".into(),
@@ -1538,7 +1686,7 @@ mod tests {
         fs::write(base.join("web/index.html"), b"web bytes").unwrap();
         fs::write(base.join("plugins/payloads/keep.wasm"), b"plugin bytes").unwrap();
         let source = ExternalPluginSource {
-            format_version: 1,
+            format_version: INSTALL_PROTOCOL_VERSION,
             plugin_api_version: EXTERNAL_PLUGIN_API_VERSION,
             id: "example.keep".into(),
             name: "Keep".into(),

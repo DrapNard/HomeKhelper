@@ -2,9 +2,9 @@
 
 //! Tiny `no_std` guest bindings for HomeKhelper's WASM plugin contract.
 //!
-//! The guest can query the host contract version and ask whether a capability was explicitly
-//! granted for the current invocation. These queries do not themselves expose filesystem,
-//! network, subprocess, clock, randomness, or secret access.
+//! The guest can query the host contract version, ask whether a capability was explicitly
+//! granted for the current invocation, and use bounded plugin-private state when granted. These
+//! calls do not expose filesystem, network, subprocess, clock, randomness, or secret access.
 
 extern crate alloc;
 
@@ -68,6 +68,10 @@ pub const GUEST_API_VERSION: i32 = 1;
 pub const INVOCATION_ABI_VERSION: i32 = 2;
 /// Maximum UTF-8 JSON input or output size supported by one invocation.
 pub const MAX_INVOCATION_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 key length for persistent plugin state.
+pub const MAX_PLUGIN_STATE_KEY_BYTES: usize = 128;
+/// Maximum UTF-8 value length for persistent plugin state.
+pub const MAX_PLUGIN_STATE_VALUE_BYTES: usize = 4096;
 
 /// Packs a guest-memory pointer and length into the `i64` returned by an operation export.
 /// The low 32 bits hold the pointer and the high 32 bits hold the length.
@@ -85,7 +89,7 @@ pub const fn unpack_result(result: i64) -> (u32, u32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Capability {
-    /// Reserved for a future explicit plugin-state host operation.
+    /// Bounded plugin-private key/value state. Values are UTF-8 strings.
     PluginState = 1,
     /// Reserved for a future explicit notification host operation.
     Notifications = 2,
@@ -112,6 +116,18 @@ pub enum HostLogError {
     InvalidMessage,
 }
 
+/// A rejected bounded plugin-state host call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostStateError {
+    IncompatibleHost,
+    CapabilityDenied,
+    InvalidKey,
+    ValueTooLong,
+    BufferTooSmall,
+    QuotaExceeded,
+    HostFailure,
+}
+
 /// Maximum UTF-8 message length for a single host logging call.
 pub const MAX_HOST_LOG_BYTES: usize = 4096;
 
@@ -130,6 +146,25 @@ mod host {
 
         #[link_name = "log"]
         pub(super) fn log(level: i32, message_pointer: i32, message_length: i32) -> i32;
+
+        #[link_name = "state_get"]
+        pub(super) fn state_get(
+            key_pointer: i32,
+            key_length: i32,
+            value_pointer: i32,
+            value_capacity: i32,
+        ) -> i32;
+
+        #[link_name = "state_set"]
+        pub(super) fn state_set(
+            key_pointer: i32,
+            key_length: i32,
+            value_pointer: i32,
+            value_length: i32,
+        ) -> i32;
+
+        #[link_name = "state_delete"]
+        pub(super) fn state_delete(key_pointer: i32, key_length: i32) -> i32;
     }
 }
 
@@ -150,6 +185,18 @@ mod host {
     }
 
     pub(super) unsafe fn log(_: i32, _: i32, _: i32) -> i32 {
+        -1
+    }
+
+    pub(super) unsafe fn state_get(_: i32, _: i32, _: i32, _: i32) -> i32 {
+        -1
+    }
+
+    pub(super) unsafe fn state_set(_: i32, _: i32, _: i32, _: i32) -> i32 {
+        -1
+    }
+
+    pub(super) unsafe fn state_delete(_: i32, _: i32) -> i32 {
         -1
     }
 }
@@ -220,6 +267,109 @@ pub fn log(level: LogLevel, message: &str) -> Result<(), HostLogError> {
     } else {
         Err(HostLogError::CapabilityDenied)
     }
+}
+
+/// Read one UTF-8 value from state scoped to this plugin and authenticated HomeKhelper user.
+///
+/// The key must contain 1–128 ASCII letters, digits, `.`, `_`, or `-`. Values are limited to
+/// 4096 bytes. At most 64 keys and 32 KiB total value bytes are stored for each plugin/user pair.
+/// Pass a sufficiently large output buffer; when it is too small, no bytes are copied and
+/// [`HostStateError::BufferTooSmall`] is returned. The host independently checks the signed
+/// `plugin.state` grant on every call.
+pub fn state_get(key: &str, output: &mut [u8]) -> Result<Option<usize>, HostStateError> {
+    validate_state_key(key)?;
+    if !is_host_compatible() {
+        return Err(HostStateError::IncompatibleHost);
+    }
+    if !has_capability(Capability::PluginState) {
+        return Err(HostStateError::CapabilityDenied);
+    }
+    let output_capacity = output.len().min(MAX_PLUGIN_STATE_VALUE_BYTES);
+    let output = &mut output[..output_capacity];
+    let key_length = i32::try_from(key.len()).map_err(|_| HostStateError::InvalidKey)?;
+    let output_capacity =
+        i32::try_from(output.len()).map_err(|_| HostStateError::BufferTooSmall)?;
+    // SAFETY: both buffers remain alive and writable for this synchronous callback. The host
+    // checks their ranges against the exported linear memory before reading or writing them.
+    let result = unsafe {
+        host::state_get(
+            key.as_ptr() as usize as i32,
+            key_length,
+            output.as_mut_ptr() as usize as i32,
+            output_capacity,
+        )
+    };
+    match result {
+        -1 => Err(HostStateError::CapabilityDenied),
+        -2 => Ok(None),
+        -3 => Err(HostStateError::BufferTooSmall),
+        length if length >= 0 => Ok(Some(length as usize)),
+        _ => Err(HostStateError::HostFailure),
+    }
+}
+
+/// Store one UTF-8 value in state scoped to this plugin and authenticated HomeKhelper user.
+pub fn state_set(key: &str, value: &str) -> Result<(), HostStateError> {
+    validate_state_key(key)?;
+    if value.len() > MAX_PLUGIN_STATE_VALUE_BYTES {
+        return Err(HostStateError::ValueTooLong);
+    }
+    if !is_host_compatible() {
+        return Err(HostStateError::IncompatibleHost);
+    }
+    if !has_capability(Capability::PluginState) {
+        return Err(HostStateError::CapabilityDenied);
+    }
+    let key_length = i32::try_from(key.len()).map_err(|_| HostStateError::InvalidKey)?;
+    let value_length = i32::try_from(value.len()).map_err(|_| HostStateError::ValueTooLong)?;
+    // SAFETY: both immutable UTF-8 slices stay alive for this synchronous callback; the host
+    // checks their ranges against the exported linear memory before reading them.
+    let status = unsafe {
+        host::state_set(
+            key.as_ptr() as usize as i32,
+            key_length,
+            value.as_ptr() as usize as i32,
+            value_length,
+        )
+    };
+    match status {
+        0 => Ok(()),
+        -1 => Err(HostStateError::CapabilityDenied),
+        -2 => Err(HostStateError::QuotaExceeded),
+        _ => Err(HostStateError::HostFailure),
+    }
+}
+
+/// Delete one key from persistent plugin/user-private state. Missing keys are a successful no-op.
+pub fn state_delete(key: &str) -> Result<(), HostStateError> {
+    validate_state_key(key)?;
+    if !is_host_compatible() {
+        return Err(HostStateError::IncompatibleHost);
+    }
+    if !has_capability(Capability::PluginState) {
+        return Err(HostStateError::CapabilityDenied);
+    }
+    let key_length = i32::try_from(key.len()).map_err(|_| HostStateError::InvalidKey)?;
+    // SAFETY: the immutable key slice remains alive for this synchronous callback; the host
+    // checks its range against the exported linear memory before reading it.
+    let status = unsafe { host::state_delete(key.as_ptr() as usize as i32, key_length) };
+    match status {
+        0 => Ok(()),
+        -1 => Err(HostStateError::CapabilityDenied),
+        _ => Err(HostStateError::HostFailure),
+    }
+}
+
+fn validate_state_key(key: &str) -> Result<(), HostStateError> {
+    if key.is_empty()
+        || key.len() > MAX_PLUGIN_STATE_KEY_BYTES
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(HostStateError::InvalidKey);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -386,6 +536,28 @@ mod tests {
         assert_eq!(
             super::encode_json(&value),
             Err(super::JsonPayloadError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn plugin_state_sdk_fails_closed_in_native_builds_and_validates_keys() {
+        let mut output = [0u8; 16];
+        assert_eq!(
+            super::state_get("valid-key", &mut output),
+            Err(super::HostStateError::IncompatibleHost)
+        );
+        assert_eq!(
+            super::state_set("../escape", "value"),
+            Err(super::HostStateError::InvalidKey)
+        );
+        let large_value = alloc::string::String::from_utf8(alloc::vec![b'x'; 4097]).unwrap();
+        assert_eq!(
+            super::state_set("valid", &large_value),
+            Err(super::HostStateError::ValueTooLong)
+        );
+        assert_eq!(
+            super::state_delete(""),
+            Err(super::HostStateError::InvalidKey)
         );
     }
 }

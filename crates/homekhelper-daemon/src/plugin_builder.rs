@@ -5,7 +5,7 @@ use homekhelper_api::GenerationArtifactFile;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -19,12 +19,14 @@ const MAX_BUILDER_RESPONSE_BYTES: usize = 90 * 1024 * 1024;
 const MAX_GENERATION_FILES: usize = 4096;
 const MAX_GENERATION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 512;
-const PLUGIN_REMOVAL_PROTOCOL_VERSION: u32 = 2;
+const PLUGIN_BUILD_PROTOCOL_VERSION: u32 = 2;
+const PLUGIN_REMOVAL_PROTOCOL_VERSION: u32 = 3;
 const PLUGIN_REMOVAL_OPERATION: &str = "remove_plugin";
 const TRUST_FILE_FORMAT_VERSION: u32 = 1;
 const MAX_TRUSTED_BUILDER_KEYS: usize = 16;
 const MAX_TRUST_FILE_BYTES: usize = 64 * 1024;
 const BUILDER_TOKEN_BYTES: usize = 43;
+const PINNED_RUST_TOOLCHAIN_CONFIG: &str = include_str!("../../../rust-toolchain.toml");
 #[cfg(test)]
 const TEST_BUILDER_TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 
@@ -140,13 +142,15 @@ struct PluginBuildResponse {
     target_arch: String,
     generation_id: Uuid,
     artifact_sha256: String,
+    attestation: BuilderAttestation,
+    attestation_signature: String,
     files: Vec<EncodedGenerationFile>,
     signature: String,
 }
 
 /// Versioned builder request for removing one plugin from an exact immutable base generation.
-/// This is intentionally separate from the install/update v1 request so an older builder cannot
-/// mistake a removal request for an operation it supports.
+/// This is intentionally separate from install/update v2 so an older builder cannot mistake a
+/// removal request for an operation it supports.
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 struct PluginRemovalRequest<'a> {
@@ -171,6 +175,8 @@ struct PluginRemovalResponse {
     target_arch: String,
     generation_id: Uuid,
     artifact_sha256: String,
+    attestation: BuilderAttestation,
+    attestation_signature: String,
     files: Vec<EncodedGenerationFile>,
     signature: String,
 }
@@ -193,6 +199,7 @@ struct UnsignedPluginBuildResponse<'a> {
     target_arch: &'a str,
     generation_id: Uuid,
     artifact_sha256: &'a str,
+    attestation_sha256: &'a str,
 }
 
 #[derive(Serialize)]
@@ -206,6 +213,27 @@ struct UnsignedPluginRemovalResponse<'a> {
     target_arch: &'a str,
     generation_id: Uuid,
     artifact_sha256: &'a str,
+    attestation_sha256: &'a str,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BuilderToolchainIdentity {
+    rust_toolchain: String,
+    rustc: String,
+    cargo: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BuilderAttestation {
+    format_version: u32,
+    source_digest: String,
+    toolchain: BuilderToolchainIdentity,
+    target_os: String,
+    target_arch: String,
+    generation_id: Uuid,
+    output_sha256: BTreeMap<String, String>,
 }
 
 impl PluginBuilderClient {
@@ -308,7 +336,7 @@ impl PluginBuilderClient {
             .context("plugin version requirement is invalid")?;
         let normalized_requirement = requirement.to_string();
         let request = PluginBuildRequest {
-            format_version: 1,
+            format_version: PLUGIN_BUILD_PROTOCOL_VERSION,
             request_id,
             plugin_id,
             version_requirement: &normalized_requirement,
@@ -377,7 +405,7 @@ impl PluginBuilderClient {
     }
 
     /// Remove a plugin for one durable daemon job. The persisted job UUID is the idempotency key
-    /// across retries; the signed v2 response must bind that same key and exact base generation.
+    /// across retries; the signed v3 response must bind that same key and exact base generation.
     pub async fn remove_plugin_with_request_id(
         &self,
         plugin_id: &str,
@@ -788,6 +816,99 @@ fn validate_trust_label(label: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct GenerationAttestationIdentity {
+    id: Uuid,
+    target_os: String,
+    target_arch: String,
+    source_digest: String,
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn verify_builder_attestation(
+    attestation: &BuilderAttestation,
+    signature_hex: &str,
+    manifest: &GenerationAttestationIdentity,
+    files: &[GenerationArtifactFile],
+    trusted_keys: &[VerifyingKey],
+) -> Result<String> {
+    if attestation.format_version != 1
+        || attestation.source_digest != manifest.source_digest
+        || attestation.generation_id != manifest.id
+        || attestation.target_os != manifest.target_os
+        || attestation.target_arch != manifest.target_arch
+        || attestation.output_sha256.len() != files.len()
+        || !valid_sha256(&attestation.source_digest)
+    {
+        bail!("builder attestation does not match its generation")
+    }
+    for identity in [
+        &attestation.toolchain.rust_toolchain,
+        &attestation.toolchain.rustc,
+        &attestation.toolchain.cargo,
+    ] {
+        if identity.is_empty() || identity.len() > 1024 || identity.chars().any(char::is_control) {
+            bail!("builder attestation toolchain identity is invalid")
+        }
+    }
+    let pinned_toolchain = PINNED_RUST_TOOLCHAIN_CONFIG
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if attestation.toolchain.rust_toolchain != pinned_toolchain {
+        bail!("builder attestation does not match the pinned Rust toolchain configuration")
+    }
+    let pinned_channel = PINNED_RUST_TOOLCHAIN_CONFIG
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name.trim() == "channel").then(|| value.trim().trim_matches('"'))
+        })
+        .context("pinned Rust toolchain configuration has no channel")?;
+    if pinned_channel.starts_with("1.")
+        && (!attestation
+            .toolchain
+            .rustc
+            .starts_with(&format!("rustc {pinned_channel} "))
+            || !attestation
+                .toolchain
+                .cargo
+                .starts_with(&format!("cargo {pinned_channel} ")))
+    {
+        bail!("builder toolchain versions do not match the pinned channel")
+    }
+    let mut output_sha256 = BTreeMap::new();
+    for file in files {
+        output_sha256.insert(file.path.clone(), hex(&Sha256::digest(&file.contents)));
+    }
+    if output_sha256 != attestation.output_sha256
+        || attestation
+            .output_sha256
+            .values()
+            .any(|digest| !valid_sha256(digest))
+    {
+        bail!("builder attestation output digests do not match the returned files")
+    }
+    let attestation_bytes = serde_json::to_vec(attestation)?;
+    let signature_bytes =
+        decode_hex::<64>(signature_hex).context("builder attestation signature is invalid")?;
+    let signature = Signature::from_bytes(&signature_bytes);
+    if trusted_keys.is_empty()
+        || !trusted_keys
+            .iter()
+            .any(|key| key.verify(&attestation_bytes, &signature).is_ok())
+    {
+        bail!("builder attestation signature is not trusted")
+    }
+    Ok(hex(&Sha256::digest(attestation_bytes)))
+}
+
 struct BuildResponseExpectation<'a> {
     request_id: Uuid,
     plugin_id: &'a str,
@@ -813,7 +934,7 @@ fn verify_build_response_with_keys(
     expected: BuildResponseExpectation<'_>,
     trusted_keys: &[VerifyingKey],
 ) -> Result<(Uuid, Vec<GenerationArtifactFile>)> {
-    if response.format_version != 1
+    if response.format_version != PLUGIN_BUILD_PROTOCOL_VERSION
         || response.request_id != expected.request_id
         || response.plugin_id != expected.plugin_id
         || response.version_requirement != expected.version_requirement
@@ -829,16 +950,22 @@ fn verify_build_response_with_keys(
         .find(|file| file.path == "generation.json")
         .map(|file| file.contents.as_slice())
         .context("plugin builder generation manifest is missing")?;
-    let manifest: serde_json::Value =
+    let manifest: GenerationAttestationIdentity =
         serde_json::from_slice(manifest_bytes).context("parse builder generation manifest")?;
-    let manifest_generation_id = manifest
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .context("builder generation manifest has no valid id")?;
-    if manifest_generation_id != response.generation_id {
+    if manifest.id != response.generation_id
+        || manifest.target_os != response.target_os
+        || manifest.target_arch != response.target_arch
+        || !valid_sha256(&manifest.source_digest)
+    {
         bail!("plugin builder response does not match its generation manifest")
     }
+    let attestation_sha256 = verify_builder_attestation(
+        &response.attestation,
+        &response.attestation_signature,
+        &manifest,
+        &files,
+        trusted_keys,
+    )?;
     let digest = generation_bundle_digest(&files)?;
     if hex(&digest) != response.artifact_sha256 {
         bail!("plugin builder generation artifact digest does not match")
@@ -853,6 +980,7 @@ fn verify_build_response_with_keys(
         target_arch: &response.target_arch,
         generation_id: response.generation_id,
         artifact_sha256: &response.artifact_sha256,
+        attestation_sha256: &attestation_sha256,
     };
     let signature_bytes = decode_hex::<64>(&response.signature)
         .context("plugin builder response signature is invalid")?;
@@ -911,16 +1039,22 @@ fn verify_removal_response_with_keys(
         .find(|file| file.path == "generation.json")
         .map(|file| file.contents.as_slice())
         .context("plugin-removal generation manifest is missing")?;
-    let manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)
+    let manifest: GenerationAttestationIdentity = serde_json::from_slice(manifest_bytes)
         .context("parse plugin-removal generation manifest")?;
-    let manifest_generation_id = manifest
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .context("plugin-removal generation manifest has no valid ID")?;
-    if manifest_generation_id != response.generation_id {
+    if manifest.id != response.generation_id
+        || manifest.target_os != response.target_os
+        || manifest.target_arch != response.target_arch
+        || !valid_sha256(&manifest.source_digest)
+    {
         bail!("plugin-removal response does not match its generation manifest")
     }
+    let attestation_sha256 = verify_builder_attestation(
+        &response.attestation,
+        &response.attestation_signature,
+        &manifest,
+        &files,
+        trusted_keys,
+    )?;
     let digest = generation_bundle_digest(&files)?;
     if hex(&digest) != response.artifact_sha256 {
         bail!("plugin-removal generation artifact digest does not match")
@@ -935,6 +1069,7 @@ fn verify_removal_response_with_keys(
         target_arch: &response.target_arch,
         generation_id: response.generation_id,
         artifact_sha256: &response.artifact_sha256,
+        attestation_sha256: &attestation_sha256,
     };
     let signature_bytes = decode_hex::<64>(&response.signature)
         .context("plugin-removal builder signature is invalid")?;
@@ -1112,6 +1247,52 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
+    fn test_manifest(generation_id: Uuid) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "id": generation_id,
+            "target_os": std::env::consts::OS,
+            "target_arch": std::env::consts::ARCH,
+            "source_digest": "a".repeat(64),
+        }))
+        .unwrap()
+    }
+
+    fn test_attestation(
+        files: &[GenerationArtifactFile],
+        generation_id: Uuid,
+    ) -> BuilderAttestation {
+        BuilderAttestation {
+            format_version: 1,
+            source_digest: "a".repeat(64),
+            toolchain: BuilderToolchainIdentity {
+                rust_toolchain: PINNED_RUST_TOOLCHAIN_CONFIG
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                rustc: "rustc 1.97.1 (test build)".into(),
+                cargo: "cargo 1.97.1 (test build)".into(),
+            },
+            target_os: std::env::consts::OS.into(),
+            target_arch: std::env::consts::ARCH.into(),
+            generation_id,
+            output_sha256: files
+                .iter()
+                .map(|file| (file.path.clone(), hex(&Sha256::digest(&file.contents))))
+                .collect(),
+        }
+    }
+
+    fn sign_test_attestation(
+        attestation: &BuilderAttestation,
+        signing_key: &SigningKey,
+    ) -> (String, String) {
+        let bytes = serde_json::to_vec(attestation).unwrap();
+        (
+            hex(&Sha256::digest(&bytes)),
+            hex(&signing_key.sign(&bytes).to_bytes()),
+        )
+    }
+
     fn signed_response() -> (PluginBuildResponse, SigningKey, Uuid) {
         let signing_key = SigningKey::from_bytes(&[7; 32]);
         let request_id = Uuid::new_v4();
@@ -1119,11 +1300,14 @@ mod tests {
         let base_generation_id = Some(Uuid::new_v4());
         let files = vec![GenerationArtifactFile {
             path: "generation.json".into(),
-            contents: serde_json::to_vec(&serde_json::json!({"id": generation_id})).unwrap(),
+            contents: test_manifest(generation_id),
         }];
         let artifact_sha256 = hex(&generation_bundle_digest(&files).unwrap());
+        let attestation = test_attestation(&files, generation_id);
+        let (attestation_sha256, attestation_signature) =
+            sign_test_attestation(&attestation, &signing_key);
         let unsigned = UnsignedPluginBuildResponse {
-            format_version: 1,
+            format_version: PLUGIN_BUILD_PROTOCOL_VERSION,
             request_id,
             plugin_id: "example.notify",
             version_requirement: "^1.2.0",
@@ -1132,12 +1316,13 @@ mod tests {
             target_arch: std::env::consts::ARCH,
             generation_id,
             artifact_sha256: &artifact_sha256,
+            attestation_sha256: &attestation_sha256,
         };
         let signature = hex(&signing_key
             .sign(&serde_json::to_vec(&unsigned).unwrap())
             .to_bytes());
         let response = PluginBuildResponse {
-            format_version: 1,
+            format_version: PLUGIN_BUILD_PROTOCOL_VERSION,
             request_id,
             plugin_id: "example.notify".into(),
             version_requirement: "^1.2.0".into(),
@@ -1146,6 +1331,8 @@ mod tests {
             target_arch: std::env::consts::ARCH.into(),
             generation_id,
             artifact_sha256,
+            attestation,
+            attestation_signature,
             files: files
                 .into_iter()
                 .map(|file| EncodedGenerationFile {
@@ -1165,9 +1352,12 @@ mod tests {
         let generation_id = Uuid::new_v4();
         let files = vec![GenerationArtifactFile {
             path: "generation.json".into(),
-            contents: serde_json::to_vec(&serde_json::json!({"id": generation_id})).unwrap(),
+            contents: test_manifest(generation_id),
         }];
         let artifact_sha256 = hex(&generation_bundle_digest(&files).unwrap());
+        let attestation = test_attestation(&files, generation_id);
+        let (attestation_sha256, attestation_signature) =
+            sign_test_attestation(&attestation, &signing_key);
         let unsigned = UnsignedPluginRemovalResponse {
             format_version: PLUGIN_REMOVAL_PROTOCOL_VERSION,
             operation: PLUGIN_REMOVAL_OPERATION,
@@ -1178,6 +1368,7 @@ mod tests {
             target_arch: std::env::consts::ARCH,
             generation_id,
             artifact_sha256: &artifact_sha256,
+            attestation_sha256: &attestation_sha256,
         };
         let signature = hex(&signing_key
             .sign(&serde_json::to_vec(&unsigned).unwrap())
@@ -1192,6 +1383,8 @@ mod tests {
             target_arch: std::env::consts::ARCH.into(),
             generation_id,
             artifact_sha256,
+            attestation,
+            attestation_signature,
             files: files
                 .into_iter()
                 .map(|file| EncodedGenerationFile {
@@ -1374,6 +1567,68 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "generation.json");
         assert!(!generation_id.is_nil());
+    }
+
+    #[test]
+    fn builder_attestation_rejects_output_digest_and_unpinned_toolchain() {
+        let (response, signing_key, _) = signed_response();
+        let files = decode_generation_files(response.files).unwrap();
+        let manifest: GenerationAttestationIdentity =
+            serde_json::from_slice(&files[0].contents).unwrap();
+        let mut attestation = response.attestation;
+        let trusted_key = signing_key.verifying_key();
+        attestation
+            .output_sha256
+            .insert("generation.json".into(), "b".repeat(64));
+        let (_, signature) = sign_test_attestation(&attestation, &signing_key);
+        assert!(
+            verify_builder_attestation(
+                &attestation,
+                &signature,
+                &manifest,
+                &files,
+                std::slice::from_ref(&trusted_key),
+            )
+            .is_err()
+        );
+
+        let (response, signing_key, _) = signed_response();
+        let files = decode_generation_files(response.files).unwrap();
+        let manifest: GenerationAttestationIdentity =
+            serde_json::from_slice(&files[0].contents).unwrap();
+        let mut attestation = response.attestation;
+        attestation.source_digest = "b".repeat(64);
+        let (_, signature) = sign_test_attestation(&attestation, &signing_key);
+        let trusted_key = signing_key.verifying_key();
+        assert!(
+            verify_builder_attestation(
+                &attestation,
+                &signature,
+                &manifest,
+                &files,
+                std::slice::from_ref(&trusted_key),
+            )
+            .is_err()
+        );
+
+        let (response, signing_key, _) = signed_response();
+        let files = decode_generation_files(response.files).unwrap();
+        let manifest: GenerationAttestationIdentity =
+            serde_json::from_slice(&files[0].contents).unwrap();
+        let mut attestation = response.attestation;
+        attestation.toolchain.rustc = "rustc 1.96.0 (untrusted)".into();
+        let (_, signature) = sign_test_attestation(&attestation, &signing_key);
+        let trusted_key = signing_key.verifying_key();
+        assert!(
+            verify_builder_attestation(
+                &attestation,
+                &signature,
+                &manifest,
+                &files,
+                std::slice::from_ref(&trusted_key),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1626,6 +1881,7 @@ mod tests {
                 .unwrap();
             let request: serde_json::Value =
                 serde_json::from_slice(&received[header_end + 4..]).unwrap();
+            assert_eq!(request["format_version"], PLUGIN_BUILD_PROTOCOL_VERSION);
             let request_id = Uuid::parse_str(request["request_id"].as_str().unwrap()).unwrap();
             assert_eq!(request_id, build_request_id);
             assert_eq!(request["plugin_id"], "example.notify");
@@ -1640,11 +1896,14 @@ mod tests {
             let generation_id = Uuid::new_v4();
             let files = vec![GenerationArtifactFile {
                 path: "generation.json".into(),
-                contents: serde_json::to_vec(&serde_json::json!({"id": generation_id})).unwrap(),
+                contents: test_manifest(generation_id),
             }];
             let artifact_sha256 = hex(&generation_bundle_digest(&files).unwrap());
+            let attestation = test_attestation(&files, generation_id);
+            let (attestation_sha256, attestation_signature) =
+                sign_test_attestation(&attestation, &signing_key);
             let unsigned = UnsignedPluginBuildResponse {
-                format_version: 1,
+                format_version: PLUGIN_BUILD_PROTOCOL_VERSION,
                 request_id,
                 plugin_id: "example.notify",
                 version_requirement: "^1.2.0",
@@ -1653,12 +1912,13 @@ mod tests {
                 target_arch: std::env::consts::ARCH,
                 generation_id,
                 artifact_sha256: &artifact_sha256,
+                attestation_sha256: &attestation_sha256,
             };
             let signature = hex(&signing_key
                 .sign(&serde_json::to_vec(&unsigned).unwrap())
                 .to_bytes());
             let response = PluginBuildResponse {
-                format_version: 1,
+                format_version: PLUGIN_BUILD_PROTOCOL_VERSION,
                 request_id,
                 plugin_id: "example.notify".into(),
                 version_requirement: "^1.2.0".into(),
@@ -1667,6 +1927,8 @@ mod tests {
                 target_arch: std::env::consts::ARCH.into(),
                 generation_id,
                 artifact_sha256,
+                attestation,
+                attestation_signature,
                 files: files
                     .into_iter()
                     .map(|file| EncodedGenerationFile {
@@ -1769,9 +2031,13 @@ mod tests {
             let generation_id = Uuid::new_v4();
             let files = vec![GenerationArtifactFile {
                 path: "generation.json".into(),
-                contents: serde_json::to_vec(&serde_json::json!({"id": generation_id})).unwrap(),
+                contents: test_manifest(generation_id),
             }];
             let artifact_sha256 = hex(&generation_bundle_digest(&files).unwrap());
+            let removal_signing_key = SigningKey::from_bytes(&[9; 32]);
+            let attestation = test_attestation(&files, generation_id);
+            let (attestation_sha256, attestation_signature) =
+                sign_test_attestation(&attestation, &removal_signing_key);
             let unsigned = UnsignedPluginRemovalResponse {
                 format_version: PLUGIN_REMOVAL_PROTOCOL_VERSION,
                 operation: PLUGIN_REMOVAL_OPERATION,
@@ -1782,8 +2048,8 @@ mod tests {
                 target_arch: std::env::consts::ARCH,
                 generation_id,
                 artifact_sha256: &artifact_sha256,
+                attestation_sha256: &attestation_sha256,
             };
-            let removal_signing_key = SigningKey::from_bytes(&[9; 32]);
             let signature = hex(&removal_signing_key
                 .sign(&serde_json::to_vec(&unsigned).unwrap())
                 .to_bytes());
@@ -1797,6 +2063,8 @@ mod tests {
                 target_arch: std::env::consts::ARCH.into(),
                 generation_id,
                 artifact_sha256,
+                attestation,
+                attestation_signature,
                 files: files
                     .into_iter()
                     .map(|file| EncodedGenerationFile {
