@@ -671,14 +671,23 @@ impl Plugin for StoragePlugin {
                     input_example: serde_json::json!({}),
                 },
                 PluginOperation {
+                    id: "list_untracked_backup_snapshots".into(),
+                    title: "Find interrupted backup snapshots".into(),
+                    description: "List path-free UUIDs of read-only Btrfs snapshots left without a lease record after an interrupted create. Cleanup requires the exact root ID and UUID and refuses snapshots younger than 24 hours.".into(),
+                    kind: OperationKind::Query,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({}),
+                },
+                PluginOperation {
                     id: "cleanup_backup_snapshot_lease".into(),
                     title: "Clean up an old backup snapshot".into(),
-                    description: "Remove one snapshot lease at least 24 hours old after confirming its backup job is no longer running. This is irreversible; active jobs must not be cleaned up.".into(),
+                    description: "Remove one stale snapshot lease, or recover an untracked read-only snapshot left by interrupted creation. Orphan recovery requires its storage root ID and matching UUID; cleanup is delayed until at least 24 hours old and must not race a backup job.".into(),
                     kind: OperationKind::Command,
                     capability: "storage.manage".into(),
                     input_example: serde_json::json!({
                         "lease_id":"123e4567-e89b-42d3-a456-426614174000",
-                        "confirmation":"CLEAN UP STALE BACKUP SNAPSHOT 123e4567-e89b-42d3-a456-426614174000"
+                        "storage_root_id":"archive",
+                        "confirmation":"CLEAN UP STALE BACKUP SNAPSHOT 123e4567-e89b-42d3-a456-426614174000 ON ROOT archive"
                     }),
                 },
                 PluginOperation {
@@ -878,6 +887,9 @@ impl Plugin for StoragePlugin {
                 "list" => Ok("plugin:storage.core".into()),
                 "list_filesystems" => Ok("plugin:storage.core/filesystems".into()),
                 "list_backup_snapshot_leases" => Ok("plugin:storage.core/backup-snapshots".into()),
+                "list_untracked_backup_snapshots" => {
+                    Ok("plugin:storage.core/backup-snapshot-orphans".into())
+                }
                 _ => bail!("unknown storage operation or invalid input"),
             };
         }
@@ -907,6 +919,18 @@ impl Plugin for StoragePlugin {
                 {
                     PrivilegedResponse::ManagedBackupSnapshots { leases } => {
                         Ok(serde_json::to_value(leases)?)
+                    }
+                    _ => bail!("privileged storage helper returned an unexpected response"),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "list_untracked_backup_snapshots" => {
+                match self
+                    .call_helper(PrivilegedRequest::ListUntrackedManagedBackupSnapshots)
+                    .await?
+                {
+                    PrivilegedResponse::ManagedBackupSnapshotOrphans { snapshots } => {
+                        Ok(serde_json::to_value(snapshots)?)
                     }
                     _ => bail!("privileged storage helper returned an unexpected response"),
                 }
@@ -1364,6 +1388,16 @@ mod tests {
                 .unwrap(),
             "plugin:storage.core/backup-snapshots"
         );
+        assert!(enabled.operations().iter().any(|operation| {
+            operation.id == "list_untracked_backup_snapshots"
+                && operation.capability == "storage.manage"
+        }));
+        assert_eq!(
+            enabled
+                .operation_resource("list_untracked_backup_snapshots", &serde_json::json!({}))
+                .unwrap(),
+            "plugin:storage.core/backup-snapshot-orphans"
+        );
         assert_eq!(
             enabled
                 .operation_resource(
@@ -1802,7 +1836,8 @@ mod tests {
         use homekhelper_plugin_api::Plugin;
         use homekhelper_privileged::{
             ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLeaseSummary,
-            ManagedBackupVolumeSource, PrivilegedRequest, PrivilegedResponse,
+            ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeSource, PrivilegedRequest,
+            PrivilegedResponse,
         };
         use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1849,6 +1884,28 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
             stream.read_to_end(&mut bytes).await.unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<PrivilegedRequest>(&bytes).unwrap(),
+                PrivilegedRequest::ListUntrackedManagedBackupSnapshots
+            ));
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::ManagedBackupSnapshotOrphans {
+                        snapshots: vec![ManagedBackupSnapshotOrphanSummary {
+                            lease_id: "123e4567-e89b-42d3-a456-426614174001".into(),
+                            storage_root_id: "fast-btrfs".into(),
+                            changed_at_unix_seconds: 1_800_000_000,
+                        }],
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
             match serde_json::from_slice::<PrivilegedRequest>(&bytes).unwrap() {
                 PrivilegedRequest::CleanupManagedBackupSnapshot { cleanup } => {
                     assert_eq!(cleanup.lease_id, lease_id);
@@ -1882,8 +1939,21 @@ mod tests {
         assert_eq!(inventory[0]["created_at_unix_seconds"], 1_800_000_000_u64);
         assert!(inventory[0].get("snapshot_path").is_none());
 
+        let orphans = plugin
+            .invoke("list_untracked_backup_snapshots", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            orphans[0]["lease_id"],
+            "123e4567-e89b-42d3-a456-426614174001"
+        );
+        assert_eq!(orphans[0]["storage_root_id"], "fast-btrfs");
+        assert_eq!(orphans[0]["changed_at_unix_seconds"], 1_800_000_000_u64);
+        assert!(orphans[0].get("snapshot_path").is_none());
+
         let cleanup = ManagedBackupSnapshotCleanup {
             lease_id: lease_id.into(),
+            storage_root_id: None,
             confirmation: format!("CLEAN UP STALE BACKUP SNAPSHOT {lease_id}"),
         };
         let result = plugin

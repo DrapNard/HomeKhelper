@@ -301,12 +301,25 @@ pub struct ManagedBackupSnapshotLeaseSummary {
     pub created_at_unix_seconds: u64,
 }
 
+/// Path-free inventory record for an immutable Btrfs backup snapshot whose lease journal entry
+/// was not committed before a helper crash.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBackupSnapshotOrphanSummary {
+    pub lease_id: String,
+    pub storage_root_id: String,
+    pub changed_at_unix_seconds: u64,
+}
+
 /// Explicit cleanup request for a stale snapshot lease. Normal backup completion uses the
 /// idempotent release request; this separate request is reserved for operator recovery.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedBackupSnapshotCleanup {
     pub lease_id: String,
+    /// Required only to recover a read-only snapshot whose lease record was lost before commit.
+    #[serde(default)]
+    pub storage_root_id: Option<String>,
     pub confirmation: String,
 }
 
@@ -1119,6 +1132,8 @@ pub enum PrivilegedRequest {
     },
     /// List helper-owned snapshot leases without exposing host paths.
     ListManagedBackupSnapshots,
+    /// List aged, read-only UUID snapshots that have no matching lease journal entry.
+    ListUntrackedManagedBackupSnapshots,
     /// Explicitly remove a stale backup snapshot lease after operator confirmation.
     CleanupManagedBackupSnapshot {
         cleanup: ManagedBackupSnapshotCleanup,
@@ -1246,6 +1261,9 @@ pub enum PrivilegedResponse {
     },
     ManagedBackupSnapshots {
         leases: Vec<ManagedBackupSnapshotLeaseSummary>,
+    },
+    ManagedBackupSnapshotOrphans {
+        snapshots: Vec<ManagedBackupSnapshotOrphanSummary>,
     },
     ManagedBackupSnapshotCleaned {
         lease_id: String,
@@ -1630,6 +1648,11 @@ pub trait SystemActions {
     }
     fn list_managed_backup_snapshots(&self) -> Result<Vec<ManagedBackupSnapshotLeaseSummary>> {
         bail!("managed app-volume backup snapshot inventory is unavailable")
+    }
+    fn list_untracked_managed_backup_snapshots(
+        &self,
+    ) -> Result<Vec<ManagedBackupSnapshotOrphanSummary>> {
+        bail!("untracked managed app-volume backup snapshot inventory is unavailable")
     }
     fn cleanup_managed_backup_snapshot(&self, _: &ManagedBackupSnapshotCleanup) -> Result<bool> {
         bail!("managed app-volume backup snapshot recovery is unavailable")
@@ -2217,6 +2240,19 @@ pub fn handle_request(
                 }
                 Ok(_) => PrivilegedResponse::Rejected {
                     message: "managed backup snapshot inventory exceeds its limit".into(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ListUntrackedManagedBackupSnapshots => {
+            match actions.list_untracked_managed_backup_snapshots() {
+                Ok(snapshots) if snapshots.len() <= 4096 => {
+                    PrivilegedResponse::ManagedBackupSnapshotOrphans { snapshots }
+                }
+                Ok(_) => PrivilegedResponse::Rejected {
+                    message: "untracked managed backup snapshot inventory exceeds its limit".into(),
                 },
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
@@ -2840,7 +2876,19 @@ pub fn validate_managed_backup_snapshot_cleanup(
     cleanup: &ManagedBackupSnapshotCleanup,
 ) -> Result<()> {
     validate_managed_backup_snapshot_lease_id(&cleanup.lease_id)?;
-    let expected = format!("CLEAN UP STALE BACKUP SNAPSHOT {}", cleanup.lease_id);
+    if let Some(root_id) = cleanup.storage_root_id.as_deref()
+        && root_id != "default"
+    {
+        validate_managed_volume_root_id(root_id)
+            .context("managed backup snapshot storage root id is invalid")?;
+    }
+    let expected = match cleanup.storage_root_id.as_deref() {
+        Some(root_id) => format!(
+            "CLEAN UP STALE BACKUP SNAPSHOT {} ON ROOT {root_id}",
+            cleanup.lease_id
+        ),
+        None => format!("CLEAN UP STALE BACKUP SNAPSHOT {}", cleanup.lease_id),
+    };
     if cleanup.confirmation != expected {
         bail!("managed backup snapshot cleanup confirmation does not match the lease")
     }
@@ -5128,10 +5176,22 @@ mod tests {
     fn managed_backup_snapshot_cleanup_requires_the_exact_stale_lease_confirmation() {
         let mut cleanup = ManagedBackupSnapshotCleanup {
             lease_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+            storage_root_id: None,
             confirmation: "CLEAN UP STALE BACKUP SNAPSHOT 123e4567-e89b-42d3-a456-426614174000"
                 .into(),
         };
         assert!(validate_managed_backup_snapshot_cleanup(&cleanup).is_ok());
+        cleanup.storage_root_id = Some("archive".into());
+        cleanup.confirmation = format!(
+            "CLEAN UP STALE BACKUP SNAPSHOT {} ON ROOT archive",
+            cleanup.lease_id
+        );
+        assert!(validate_managed_backup_snapshot_cleanup(&cleanup).is_ok());
+        cleanup.confirmation = format!("CLEAN UP STALE BACKUP SNAPSHOT {}", cleanup.lease_id);
+        assert!(validate_managed_backup_snapshot_cleanup(&cleanup).is_err());
+        cleanup.storage_root_id = Some("../outside".into());
+        assert!(validate_managed_backup_snapshot_cleanup(&cleanup).is_err());
+        cleanup.storage_root_id = None;
         cleanup.confirmation.push('!');
         assert!(validate_managed_backup_snapshot_cleanup(&cleanup).is_err());
         cleanup.lease_id = "../outside".into();

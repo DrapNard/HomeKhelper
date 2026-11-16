@@ -191,9 +191,14 @@ never changed or retired by backup. Administrators can inspect path-free lease m
 `storage.core/list_backup_snapshot_leases`. After confirming that the associated backup job is no
 longer running, they can clean up a stale lease with
 `storage.core/cleanup_backup_snapshot_lease`; the helper requires the lease to be at least 24 hours
-old and an exact confirmation. Older lease records created before timestamps were added remain
-visible and are treated as old. Normal backup completion continues to use its own idempotent
-release request.
+old and an exact confirmation. If a crash left a Btrfs snapshot before its lease journal entry was
+committed, `storage.core/list_untracked_backup_snapshots` exposes only its UUID, root ID and
+metadata-change time, never the host path. Recovery uses the same cleanup operation with that
+`storage_root_id`; the helper independently verifies the UUID-named path is a read-only Btrfs
+subvolume and at least 24 hours old before deleting it. Its confirmation must also name that exact
+root (`CLEAN UP STALE BACKUP SNAPSHOT <uuid> ON ROOT <root-id>`). Older lease records created before
+timestamps were added remain visible and are treated as old. Normal backup completion continues to
+use its own idempotent release request.
 
 The snapshot is atomic at the filesystem level. The ordinary `volumes/` form gives a
 crash-consistent view. The `volumes-graceful-docker/` and `volumes-graceful-podman/` forms add a

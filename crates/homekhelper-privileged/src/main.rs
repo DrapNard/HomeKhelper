@@ -11,14 +11,14 @@ use homekhelper_privileged::{
     LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksOpenCommand,
     LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand,
     LuksStatusCommand, ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease,
-    ManagedBackupSnapshotLeaseSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
-    ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback,
-    ManagedVolumeRetirement, ManagedVolumeRoot, OPENVSCODE_HELPER_ACTION_TIMEOUT,
-    OpenVpnClientApply, OpenVpnClientDnsApply, OpenVpnServerApply, OpenVsCodeAction,
-    OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction, PrivilegedRequest, PrivilegedResponse,
-    SambaAccountApply, ShareDefinition, ShareProvider, StorageFilesystemFormat,
-    StorageFormatCommand, StorageMountCommand, StorageUnmountCommand, SystemActions,
-    WireGuardInterfaceApply, handle_request, plan, redact_openvscode_diagnostic,
+    ManagedBackupSnapshotLeaseSummary, ManagedBackupSnapshotOrphanSummary,
+    ManagedBackupVolumeSource, ManagedStorageFilesystem, ManagedStorageMount, ManagedVolumeCopy,
+    ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumeRetirement,
+    ManagedVolumeRoot, OPENVSCODE_HELPER_ACTION_TIMEOUT, OpenVpnClientApply, OpenVpnClientDnsApply,
+    OpenVpnServerApply, OpenVsCodeAction, OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction,
+    PrivilegedRequest, PrivilegedResponse, SambaAccountApply, ShareDefinition, ShareProvider,
+    StorageFilesystemFormat, StorageFormatCommand, StorageMountCommand, StorageUnmountCommand,
+    SystemActions, WireGuardInterfaceApply, handle_request, plan, redact_openvscode_diagnostic,
     request_from_reader, validate_openvscode_endpoint,
 };
 use serde::Deserialize;
@@ -55,6 +55,7 @@ const STORAGE_MOUNTS_FILE: &str = "/etc/homekhelper/storage-mounts.json";
 const STORAGE_MOUNT_ROOT: &str = "/mnt/homekhelper/storage";
 /// Root-owned lease ledger for temporary Btrfs snapshots exposed to backup providers.
 const BACKUP_SNAPSHOT_LEASES_FILE: &str = "/etc/homekhelper/backup-snapshot-leases.json";
+const MAX_UNTRACKED_BACKUP_SNAPSHOT_ENTRIES: usize = 4096;
 /// Durable desired state for explicitly enabled, HomeKhelper-owned inbound HTTPS rules. The
 /// privileged service reapplies this exact set at startup after distro firewall restoration.
 const EXTERNAL_FIREWALL_STATE_FILE: &str = "/var/lib/homekhelper-privileged/external-firewall.json";
@@ -3087,6 +3088,12 @@ impl SystemActions for LinuxActions {
 
     fn list_managed_backup_snapshots(&self) -> Result<Vec<ManagedBackupSnapshotLeaseSummary>> {
         list_managed_backup_snapshots()
+    }
+
+    fn list_untracked_managed_backup_snapshots(
+        &self,
+    ) -> Result<Vec<ManagedBackupSnapshotOrphanSummary>> {
+        list_untracked_managed_backup_snapshots()
     }
 
     fn cleanup_managed_backup_snapshot(
@@ -7292,6 +7299,77 @@ fn list_managed_backup_snapshots() -> Result<Vec<ManagedBackupSnapshotLeaseSumma
     })
 }
 
+fn list_untracked_managed_backup_snapshots() -> Result<Vec<ManagedBackupSnapshotOrphanSummary>> {
+    use std::os::unix::fs::MetadataExt;
+
+    with_container_volume_registry_lock(|| {
+        let leases = read_backup_snapshot_lease_registry()?;
+        let root_ids = configured_managed_volume_roots()?.into_keys();
+        let mut snapshots = Vec::new();
+        let mut entries_examined = 0;
+        for root_id in root_ids {
+            let root = managed_volume_root(Some(&root_id))?;
+            if !filesystem_is_btrfs(&root)? {
+                continue;
+            }
+            let snapshot_root = root
+                .parent()
+                .context("managed app-volume root has no snapshot parent")?
+                .join("backup-snapshots");
+            match fs::symlink_metadata(&snapshot_root) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).context("inspect managed backup snapshot root"),
+                Ok(_) => validate_backup_snapshot_root(&snapshot_root)?,
+            }
+            for entry in fs::read_dir(&snapshot_root)? {
+                entries_examined += 1;
+                if entries_examined > MAX_UNTRACKED_BACKUP_SNAPSHOT_ENTRIES {
+                    bail!("untracked managed backup snapshot inventory exceeds its scan limit")
+                }
+                let entry = entry?;
+                let Some(lease_id) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if homekhelper_privileged::validate_managed_backup_snapshot_lease_id(&lease_id)
+                    .is_err()
+                    || leases.contains_key(&lease_id)
+                {
+                    continue;
+                }
+                let snapshot_path = entry.path();
+                let metadata = fs::symlink_metadata(&snapshot_path)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    bail!("untracked backup snapshot entry is not a real directory")
+                }
+                let canonical = fs::canonicalize(&snapshot_path)?;
+                if canonical != snapshot_path || canonical.parent() != Some(snapshot_root.as_path())
+                {
+                    bail!("untracked backup snapshot escaped its dedicated root")
+                }
+                ensure_btrfs_subvolume(&canonical)?;
+                ensure_no_nested_btrfs_subvolumes(&canonical)?;
+                verify_backup_snapshot_readonly(&canonical)?;
+                let changed_at_unix_seconds = u64::try_from(metadata.ctime())
+                    .context("untracked backup snapshot has an invalid change time")?;
+                snapshots.push(ManagedBackupSnapshotOrphanSummary {
+                    lease_id,
+                    storage_root_id: root_id.clone(),
+                    changed_at_unix_seconds,
+                });
+                if snapshots.len() > MAX_UNTRACKED_BACKUP_SNAPSHOT_ENTRIES {
+                    bail!("untracked managed backup snapshot inventory exceeds its limit")
+                }
+            }
+        }
+        snapshots.sort_by(|left, right| {
+            left.storage_root_id
+                .cmp(&right.storage_root_id)
+                .then_with(|| left.lease_id.cmp(&right.lease_id))
+        });
+        Ok(snapshots)
+    })
+}
+
 /// Cleanup is deliberately separate from normal backup release. An operator must attest that
 /// the backup job is no longer active, and the helper independently refuses leases younger than
 /// one day to reduce the chance of racing a slow backup.
@@ -7300,8 +7378,20 @@ fn cleanup_managed_backup_snapshot(cleanup: &ManagedBackupSnapshotCleanup) -> Re
     with_container_volume_registry_lock(|| {
         let leases = read_backup_snapshot_lease_registry()?;
         let Some(record) = leases.get(&cleanup.lease_id) else {
-            return Ok(true);
+            let Some(root_id) = cleanup.storage_root_id.as_deref() else {
+                // Preserve the original idempotent release behavior for callers that do not
+                // explicitly identify a root while recovering an interrupted snapshot create.
+                return Ok(true);
+            };
+            return cleanup_untracked_backup_snapshot(root_id, &cleanup.lease_id);
         };
+        if cleanup
+            .storage_root_id
+            .as_deref()
+            .is_some_and(|root_id| root_id != record.source.storage_root_id)
+        {
+            bail!("backup snapshot lease belongs to a different storage root")
+        }
         if !backup_snapshot_cleanup_age_allowed(
             record.created_at_unix_seconds,
             current_unix_seconds()?,
@@ -7312,8 +7402,53 @@ fn cleanup_managed_backup_snapshot(cleanup: &ManagedBackupSnapshotCleanup) -> Re
     })
 }
 
+/// Recover a Btrfs snapshot created immediately before a crash prevented its lease record from
+/// being committed. The administrator must provide both its canonical lease UUID and root ID;
+/// the helper accepts only an old, read-only subvolume at that exact reserved path.
+fn cleanup_untracked_backup_snapshot(root_id: &str, lease_id: &str) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = managed_volume_root(Some(root_id))?;
+    if !filesystem_is_btrfs(&root)? {
+        bail!("untracked backup snapshot recovery requires a registered Btrfs root")
+    }
+    let snapshot_root = root
+        .parent()
+        .context("managed app-volume root has no snapshot parent")?
+        .join("backup-snapshots");
+    let snapshot_path = snapshot_root.join(lease_id);
+    match fs::symlink_metadata(&snapshot_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error).context("inspect untracked backup snapshot"),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            bail!("untracked backup snapshot is not a real directory")
+        }
+        Ok(_) => {}
+    }
+    validate_backup_snapshot_root(&snapshot_root)?;
+    let canonical = fs::canonicalize(&snapshot_path)?;
+    if canonical != snapshot_path || canonical.parent() != Some(snapshot_root.as_path()) {
+        bail!("untracked backup snapshot escaped its dedicated root")
+    }
+    ensure_btrfs_subvolume(&canonical)?;
+    ensure_no_nested_btrfs_subvolumes(&canonical)?;
+    verify_backup_snapshot_readonly(&canonical)?;
+    let metadata = fs::symlink_metadata(&canonical)?;
+    if !backup_snapshot_orphan_cleanup_age_allowed(metadata.ctime(), current_unix_seconds()?) {
+        bail!("untracked backup snapshot is less than 24 hours old and cannot be recovered yet")
+    }
+    delete_managed_subvolume(&canonical)?;
+    sync_directory(&snapshot_root)?;
+    Ok(false)
+}
+
 fn backup_snapshot_cleanup_age_allowed(created_at: u64, now: u64) -> bool {
     now.saturating_sub(created_at) >= 24 * 60 * 60
+}
+
+fn backup_snapshot_orphan_cleanup_age_allowed(changed_at: i64, now: u64) -> bool {
+    u64::try_from(changed_at)
+        .is_ok_and(|changed_at| backup_snapshot_cleanup_age_allowed(changed_at, now))
 }
 
 fn current_unix_seconds() -> Result<u64> {
@@ -8138,6 +8273,7 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string(&response)?);
                 }
                 response @ (PrivilegedResponse::ManagedBackupSnapshots { .. }
+                | PrivilegedResponse::ManagedBackupSnapshotOrphans { .. }
                 | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
@@ -9933,6 +10069,15 @@ mod tests {
         assert!(backup_snapshot_cleanup_age_allowed(1_000, 1_000 + DAY));
         assert!(!backup_snapshot_cleanup_age_allowed(1_001, 1_000 + DAY));
         assert!(backup_snapshot_cleanup_age_allowed(0, DAY));
+        assert!(!backup_snapshot_orphan_cleanup_age_allowed(
+            1_000,
+            1_000 + DAY - 1
+        ));
+        assert!(backup_snapshot_orphan_cleanup_age_allowed(
+            1_000,
+            1_000 + DAY
+        ));
+        assert!(!backup_snapshot_orphan_cleanup_age_allowed(-1, 1_000 + DAY));
     }
 
     #[test]
