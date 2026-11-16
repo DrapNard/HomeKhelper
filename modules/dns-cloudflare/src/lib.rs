@@ -308,6 +308,9 @@ pub struct CloudflareDnsPlugin {
     secrets: Arc<dyn SecretStore>,
     api: Arc<dyn CloudflareApi>,
     state: RwLock<Option<StateStore>>,
+    /// Prevents concurrent syncs from creating duplicate remote records before either stores
+    /// the provider ID in `STATE_NAMESPACE`.
+    sync_gate: tokio::sync::Mutex<()>,
 }
 
 impl CloudflareDnsPlugin {
@@ -318,6 +321,7 @@ impl CloudflareDnsPlugin {
             secrets,
             api: Arc::new(HttpCloudflareApi::new()?),
             state: RwLock::new(None),
+            sync_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -333,6 +337,7 @@ impl CloudflareDnsPlugin {
             secrets,
             api,
             state: RwLock::new(None),
+            sync_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -371,9 +376,12 @@ impl CloudflareDnsPlugin {
     }
 
     async fn apply(&self, token: &str) -> Result<usize> {
-        tokio::time::timeout(SYNC_TIMEOUT, self.apply_inner(token))
-            .await
-            .context("Cloudflare DNS synchronization exceeded two minutes")?
+        tokio::time::timeout(SYNC_TIMEOUT, async {
+            let _sync_guard = self.sync_gate.lock().await;
+            self.apply_inner(token).await
+        })
+        .await
+        .context("Cloudflare DNS synchronization exceeded two minutes")?
     }
 
     async fn apply_inner(&self, token: &str) -> Result<usize> {
@@ -544,6 +552,37 @@ mod tests {
         fail_update: bool,
     }
 
+    struct GatedCreateApi {
+        create_calls: std::sync::atomic::AtomicUsize,
+        release_first_create: tokio::sync::Notify,
+        created: Mutex<Vec<DnsRecord>>,
+    }
+
+    #[async_trait]
+    impl CloudflareApi for GatedCreateApi {
+        async fn create(&self, _: &str, _: &str, record: &DnsRecord) -> Result<ProviderRecord> {
+            let call = self
+                .create_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                self.release_first_create.notified().await;
+            }
+            self.created.lock().unwrap().push(record.clone());
+            Ok(ProviderRecord {
+                id: format!("{:032x}", call + 1),
+                comment: Some(owner_comment(record)),
+            })
+        }
+
+        async fn update(&self, _: &str, _: &str, _: &str, _: &str, _: &DnsRecord) -> Result<()> {
+            Ok(())
+        }
+
+        async fn delete(&self, _: &str, _: &str, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
     #[async_trait]
     impl CloudflareApi for FakeApi {
         async fn create(&self, _: &str, _: &str, record: &DnsRecord) -> Result<ProviderRecord> {
@@ -701,6 +740,76 @@ mod tests {
             format!("\"{:032x}\"", 1)
         );
         assert_eq!(*secrets.reads.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_syncs_do_not_create_duplicate_provider_records() {
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                "dns.records",
+                "home",
+                &serde_json::to_string(&record("home")).unwrap(),
+            )
+            .unwrap();
+        let api = Arc::new(GatedCreateApi {
+            create_calls: std::sync::atomic::AtomicUsize::new(0),
+            release_first_create: tokio::sync::Notify::new(),
+            created: Mutex::new(Vec::new()),
+        });
+        let plugin = Arc::new(
+            CloudflareDnsPlugin::with_api(
+                config(),
+                Arc::new(FakeSecrets {
+                    reads: Mutex::new(0),
+                }),
+                api.clone(),
+            )
+            .unwrap(),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+
+        let first = {
+            let plugin = plugin.clone();
+            tokio::spawn(async move {
+                plugin
+                    .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+                    .await
+            })
+        };
+        while api.create_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let second = {
+            let plugin = plugin.clone();
+            tokio::spawn(async move {
+                plugin
+                    .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            api.create_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a second provider create started before the first sync persisted its remote ID"
+        );
+
+        api.release_first_create.notify_one();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(api.created.lock().unwrap().len(), 1);
+        assert_eq!(
+            api.create_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[tokio::test]
