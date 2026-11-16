@@ -18,6 +18,7 @@ check:
 	node tools/ui_accessibility_test.mjs
 	node tools/media_preview_accessibility_test.mjs
 	node tools/docker_hub_store_ui_test.mjs
+	node tools/app_catalog_import_ui_test.mjs
 	node tools/managed_volume_purge_ui_test.mjs
 	node tools/plugin_component_tree_ui_test.mjs
 	node tools/admin_ui_interaction_test.mjs
