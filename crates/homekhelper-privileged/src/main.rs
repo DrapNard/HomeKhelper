@@ -5698,7 +5698,15 @@ fn register_managed_volume_root(id: &str, mount_path: &Path) -> Result<ManagedVo
             }
         };
         roots.insert(id.to_owned(), directory.clone());
-        if let Err(error) = write_container_volume_root_registry(&roots) {
+        // The registry is the durable reference to this tree. Persist the containing directory
+        // entries from the outside in before publishing that reference, so a sudden power loss
+        // cannot leave a committed root ID whose Btrfs directory creation was never durable.
+        if let Err(error) = commit_managed_volume_root_registration(
+            mount_path,
+            &reserved_parent,
+            sync_directory,
+            || write_container_volume_root_registry(&roots),
+        ) {
             if created_root {
                 let _ = fs::remove_dir(&directory);
             }
@@ -5707,13 +5715,24 @@ fn register_managed_volume_root(id: &str, mount_path: &Path) -> Result<ManagedVo
             }
             return Err(error);
         }
-        sync_directory(&reserved_parent)?;
         Ok(ManagedVolumeRoot {
             id: id.to_owned(),
             mount_path: mount_path.to_path_buf(),
             directory,
         })
     })
+}
+
+fn commit_managed_volume_root_registration(
+    mount_path: &Path,
+    reserved_parent: &Path,
+    mut sync_directory: impl FnMut(&Path) -> Result<()>,
+    publish_registry: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    sync_directory(mount_path).context("sync storage mount directory before registration")?;
+    sync_directory(reserved_parent)
+        .context("sync managed storage directory before registration")?;
+    publish_registry().context("publish managed storage root registry")
 }
 
 fn unregister_managed_volume_root(id: &str) -> Result<()> {
@@ -9968,6 +9987,58 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_root_registry_is_published_after_directory_syncs() {
+        use std::cell::{Cell, RefCell};
+
+        let mount_path = Path::new("/mnt/archive");
+        let reserved_parent = mount_path.join(".homekhelper");
+        let events = RefCell::new(Vec::new());
+        commit_managed_volume_root_registration(
+            mount_path,
+            &reserved_parent,
+            |path| {
+                events.borrow_mut().push(format!("sync:{}", path.display()));
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("publish-registry".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events.into_inner(),
+            [
+                "sync:/mnt/archive",
+                "sync:/mnt/archive/.homekhelper",
+                "publish-registry"
+            ]
+        );
+
+        let published = Cell::new(false);
+        let error = commit_managed_volume_root_registration(
+            mount_path,
+            &reserved_parent,
+            |path| {
+                if path == reserved_parent.as_path() {
+                    bail!("injected directory sync failure")
+                }
+                Ok(())
+            },
+            || {
+                published.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("sync managed storage directory"));
+        assert!(
+            !published.get(),
+            "registry must not publish after a sync failure"
+        );
     }
 
     #[test]

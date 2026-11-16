@@ -56,8 +56,10 @@ accepts an opaque root ID and an exact mount path selected from the live filesys
 The privileged helper rechecks that the path is a live, writable, non-root Btrfs mountpoint
 without symlink components. It creates only `/mnt/data/.homekhelper/containers`; callers
 cannot submit a device path or choose the managed directory. The root-owned registration
-ledger is updated through a locked, atomic write. Docker and Podman can then use the registered
-ID as a volume's `storage_root`.
+ledger is updated through a locked, atomic write. Before publishing that ledger entry, the helper
+syncs the mount directory and its `.homekhelper` parent so the storage-root directories are durable
+before the registry can refer to them. Docker and Podman can then use the registered ID as a
+volume's `storage_root`.
 
 Unregister removes only the registration and fixed directory when that directory is empty. It
 never recursively deletes workloads or volumes. APFS, ext4, NTFS, and macOS fail closed for this
@@ -107,8 +109,9 @@ If a copy response is ambiguous and no receipt was returned, the destination is 
 inspection rather than deleted speculatively. A focused UI transaction regression models the
 helper's refusal to roll back while that workload ID exists and verifies the receipt rollback
 happens before the old container is restored. The guest storage migration E2E independently
-verifies receipt-bound helper rollback; a single guest run combining the app editor with that
-rollback is not yet recorded.
+verifies receipt-bound helper rollback. A separate browser-to-runtime E2E is available to exercise
+the Apps editor against the installed daemon and runtime, as described below; it still awaits a
+fresh signed-candidate run.
 
 If a receive fails, the helper removes its unique staging snapshot and reports cleanup failures.
 If the helper or VM stops abruptly and leaves a `homekhelper-copy-<UUID>` staging subvolume, an
@@ -133,6 +136,36 @@ HOMEKHELPER_VM_ROOT=/path/to/disposable-vm \
 HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E=1 \
 make storage-migration-vm-e2e
 ```
+
+### Browser-to-runtime Btrfs volume migration
+
+The Apps workspace has a separate end-to-end gate for changing an installed app's managed volume
+root through **Edit definition**. It registers two guest-local Btrfs roots, starts a container from
+an image already cached in the guest, writes a marker into the source subvolume, then submits the
+root change in Chromium. The gate waits for the catalog declaration and running replacement
+container to agree on the destination mount before comparing source and destination hashes and
+checking the destination's `zstd` property. It also checks that the source subvolume remains
+available. The UI confirmation must describe both the copy and the brief workload interruption.
+
+This runs in a Debian 13 disposable QCOW2 guest after the exact signed candidate has been installed.
+It creates two 256 MiB sparse files under `/var/tmp` **inside that guest**, verifies each loop
+device's backing file before formatting, and formats only those loop devices as Btrfs. It never
+probes, formats, mounts or writes a host block device. The guest needs Chromium, Docker, the
+HomeKhelper systemd services, and the selected image already cached; no image pull is performed.
+The runner verifies the signed candidate archive before and after the test and does not rebuild it.
+
+```sh
+HOMEKHELPER_VM_ROOT=/path/to/disposable-debian-qcow2 \
+HOMEKHELPER_VM_ADMIN_PASSWORD='guest-test-password' \
+HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/signed-candidate \
+HOMEKHELPER_RUN_STORAGE_MIGRATION_UI_VM_E2E=1 \
+make storage-migration-ui-vm-e2e
+```
+
+If the browser/API/runtime operation fails, the guest stage is retained for inspection. On a
+successful run, the test containers, catalog entry, registered roots, mounts, loop devices,
+browser profile and uploaded scripts are cleaned up. The managed-root registry and lock are
+restored to their original bytes and metadata.
 
 ### Backing up a managed Btrfs app volume
 

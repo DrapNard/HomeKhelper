@@ -587,6 +587,47 @@ fn create_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)
+        .context("open removable-media directory for synchronization")?
+        .sync_all()
+        .context("synchronize removable-media directory")?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn sync_directory_tree(path: &Path) -> Result<()> {
+    sync_directory_tree_with(path, &mut sync_directory)
+}
+
+fn sync_directory_tree_with(
+    path: &Path,
+    sync_one: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .context("inspect removable-media directory tree for synchronization")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("removable-media synchronization tree contains a non-directory root")
+    }
+    for entry in fs::read_dir(path).context("read removable-media directory tree for sync")? {
+        let entry = entry.context("read removable-media directory tree entry")?;
+        let child = entry.path();
+        let metadata = fs::symlink_metadata(&child)
+            .context("inspect removable-media synchronization tree entry")?;
+        if metadata.file_type().is_symlink() {
+            bail!("removable-media synchronization tree contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            sync_directory_tree_with(&child, sync_one)?;
+        } else if !metadata.is_file() {
+            bail!("removable-media synchronization tree contains an unsupported entry")
+        }
+    }
+    sync_one(path).with_context(|| format!("synchronize directory {}", path.display()))
+}
+
 fn create_private_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -800,6 +841,7 @@ fn apply_retention(destination: &Path, keep: u32) -> Result<u32> {
     for (_, path) in expired {
         fs::remove_dir_all(path).context("remove expired removable-media backup version")?;
     }
+    sync_directory(destination).context("synchronize removable-media retention deletions")?;
     Ok(remove_count as u32)
 }
 
@@ -916,6 +958,7 @@ fn restore_backup_version(
 
     let result = (|| -> Result<u64> {
         let files = stage_restore_version(version_root, &staging, &manifest)?;
+        sync_directory_tree(&staging).context("synchronize staged removable restore")?;
         publish_no_replace(&staging, &target)
             .context("publish removable restore without replacing existing data")?;
         Ok(files)
@@ -932,6 +975,9 @@ fn restore_backup_version(
             }
         },
     };
+    sync_directory(parent).context(
+        "removable restore was published, but its destination directory could not be synchronized",
+    )?;
     Ok(serde_json::json!({
         "version": version_root.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
         "destination": destination,
@@ -1108,9 +1154,18 @@ fn run_removable_backup_from_source(
         let _ = fs::remove_dir_all(&staging);
         return Err(error).context("write removable-media backup manifest");
     }
+    if let Err(error) = sync_directory_tree(&staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error).context("synchronize staged removable-media backup");
+    }
     if let Err(error) = publish_no_replace(&staging, &final_path) {
         let _ = fs::remove_dir_all(&staging);
         return Err(error).context("publish removable-media backup version");
+    }
+    if let Err(error) = sync_directory(&destination) {
+        return Err(error).context(format!(
+            "removable-media version {version} was published, but its destination directory could not be synchronized; retention was skipped"
+        ));
     }
     let removed_versions = match plan.keep_versions {
         Some(keep) => apply_retention(&destination, keep)?,
@@ -1449,6 +1504,40 @@ mod tests {
     }
     fn root(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("homekhelper-removable-{label}-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn staged_directory_sync_is_bottom_up_and_a_failure_stops_publication_work() {
+        let root = root("sync-tree");
+        let nested = root.join("nested");
+        let deep = nested.join("deep");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("payload.txt"), b"payload").unwrap();
+
+        let mut synced = Vec::new();
+        sync_directory_tree_with(&root, &mut |path| {
+            synced.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced, vec![deep.clone(), nested.clone(), root.clone()]);
+
+        let mut attempted = Vec::new();
+        let error = sync_directory_tree_with(&root, &mut |path| {
+            attempted.push(path.to_path_buf());
+            if path == deep.as_path() {
+                bail!("simulated removable-media sync failure")
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.chain().any(|cause| {
+            cause
+                .to_string()
+                .contains("simulated removable-media sync failure")
+        }));
+        assert_eq!(attempted, vec![deep]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]
