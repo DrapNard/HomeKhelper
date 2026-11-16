@@ -75,17 +75,18 @@ try {
        };
        const schemaOperation = {
          id: 'run_typed',
-         input_example: { path: 'documents', limit: 4, tags: ['daily'], mode: 'read-only' },
+         input_example: { path: 'documents', limit: 4, tags: ['daily'], mode: 'read-only', permissions: ['view'] },
          input_schema: {
            type: 'object',
            additionalProperties: false,
-           required: ['path', 'limit', 'enabled', 'tags', 'mode'],
+           required: ['path', 'limit', 'enabled', 'tags', 'mode', 'permissions'],
            properties: {
              path: { type: 'string', description: 'Managed relative path.' },
              limit: { type: 'integer' },
              enabled: { type: 'boolean' },
              tags: { type: 'array', items: { type: 'string' } },
              mode: { type: 'string', enum: ['read-only', 'read-write'] },
+             permissions: { type: 'array', items: { type: 'string', enum: ['view', 'edit'] } },
              optional: { type: 'boolean' },
            },
          },
@@ -101,6 +102,8 @@ try {
        schemaEditor.querySelector('[name="enabled"]').checked = true;
        schemaEditor.querySelector('[name="tags"]').value = '["family", "shared"]';
        schemaEditor.querySelector('[name="mode"]').value = 'read-write';
+       const permissionChoices = schemaEditor.querySelectorAll('[name="permissions"]');
+       permissionChoices[1].checked = true;
        await schemaForm.onsubmit({ preventDefault() {} });
        const typedInput = window.calls[1]?.[2];
        checks.schemaInputsAreTyped =
@@ -109,13 +112,19 @@ try {
          typedInput?.enabled === true &&
          typedInput?.mode === 'read-write' &&
          JSON.stringify(typedInput?.tags) === JSON.stringify(['family', 'shared']) &&
+         JSON.stringify(typedInput?.permissions) === JSON.stringify(['view', 'edit']) &&
          !Object.hasOwn(typedInput || {}, 'optional');
        checks.schemaDescriptionRendered = [...schemaEditor.querySelectorAll('.hint')].some((node) => node.textContent === 'Managed relative path.');
        checks.schemaResultRendered = schemaFeedback.querySelector('.plugin-component-badge')?.textContent === 'Action complete';
        checks.enumRenderedAsSelect = schemaEditor.querySelector('[name="mode"]')?.tagName === 'SELECT' && schemaEditor.querySelector('[name="mode"]')?.options.length === 2;
+       checks.enumListRenderedAsCheckboxes = permissionChoices.length === 2 && [...permissionChoices].every((choice) => choice.type === 'checkbox') && permissionChoices[0].checked && permissionChoices[1].checked;
        schemaEditor.querySelector('[name="mode"]').value = 'invalid';
        await schemaForm.onsubmit({ preventDefault() {} });
        checks.invalidEnumRefused = window.calls.length === 2 && schemaFeedback.textContent.includes('listed options');
+       schemaEditor.querySelector('[name="mode"]').value = 'read-write';
+       permissionChoices[1].value = 'admin';
+       await schemaForm.onsubmit({ preventDefault() {} });
+       checks.invalidEnumListValueRefused = window.calls.length === 2 && schemaFeedback.textContent.includes('invalid listed option');
        document.body.dataset.result = Object.values(checks).every(Boolean) ? 'passed' : JSON.stringify(checks);
        document.body.dataset.checks = JSON.stringify(checks);
      };

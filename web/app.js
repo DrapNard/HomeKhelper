@@ -7482,7 +7482,7 @@ function renderCatalogDeploymentEditor(root, entry) {
         ports,
         volumes: deployment.volumes || [],
         secret_environment: deployment.secret_environment || [],
-        devices: createDevices,
+        devices,
       };
       if (runtime === 'apple_container') {
         createInput.networks = networks.map((network) => network.name);
@@ -12923,13 +12923,19 @@ function escapeHtml(value) {
 }
 
 function simpleOperationExample(value) {
+  const simpleValue = (item) =>
+    item === null ||
+    ['string', 'number', 'boolean'].includes(typeof item) ||
+    (Array.isArray(item) &&
+      item.length <= 32 &&
+      item.every(
+        (entry) => entry === null || ['string', 'number', 'boolean'].includes(typeof entry),
+      ));
   return (
     value !== null &&
     typeof value === 'object' &&
     !Array.isArray(value) &&
-    Object.values(value).every(
-      (item) => item === null || ['string', 'number', 'boolean'].includes(typeof item),
-    )
+    Object.values(value).every(simpleValue)
   );
 }
 
@@ -13422,6 +13428,7 @@ function pluginOperationSchemaFields(schema) {
     }
     let type = property.type;
     let itemType = null;
+    let itemOptions = null;
     let options = null;
     if (type === 'array') {
       itemType = property.items?.type;
@@ -13430,6 +13437,21 @@ function pluginOperationSchemaFields(schema) {
       }
       if (Object.hasOwn(property, 'enum')) {
         throw new Error('This plugin declares unsupported array enum values.');
+      }
+      if (Object.hasOwn(property.items, 'enum')) {
+        itemOptions = property.items.enum;
+        if (
+          itemType !== 'string' ||
+          !Array.isArray(itemOptions) ||
+          itemOptions.length < 1 ||
+          itemOptions.length > 32 ||
+          itemOptions.some(
+            (value) => typeof value !== 'string' || value.length < 1 || value.length > 128,
+          ) ||
+          new Set(itemOptions).size !== itemOptions.length
+        ) {
+          throw new Error('This plugin declares invalid array enum options.');
+        }
       }
     } else if (type === 'string' && Object.hasOwn(property, 'enum')) {
       options = property.enum;
@@ -13451,6 +13473,7 @@ function pluginOperationSchemaFields(schema) {
       name,
       type,
       itemType,
+      itemOptions,
       options,
       required: required.has(name),
       description: typeof property.description === 'string' ? property.description : '',
@@ -13487,16 +13510,47 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
               ? typeof example === 'number' && Number.isFinite(example)
               : Array.isArray(example) &&
                 example.every((item) =>
-                  field.itemType === 'string'
-                    ? typeof item === 'string'
-                    : field.itemType === 'boolean'
-                      ? typeof item === 'boolean'
-                      : field.itemType === 'integer'
-                        ? Number.isSafeInteger(item)
-                        : typeof item === 'number' && Number.isFinite(item),
+                  field.itemOptions
+                    ? typeof item === 'string' && field.itemOptions.includes(item)
+                    : field.itemType === 'string'
+                      ? typeof item === 'string'
+                      : field.itemType === 'boolean'
+                        ? typeof item === 'boolean'
+                        : field.itemType === 'integer'
+                          ? Number.isSafeInteger(item)
+                          : typeof item === 'number' && Number.isFinite(item),
                 );
     const initial = Object.hasOwn(examples, field.name) && validExample ? example : undefined;
     let input;
+    let choiceInputs = null;
+    if (field.type === 'array' && field.itemOptions) {
+      input = document.createElement('fieldset');
+      input.className = 'ui-field ui-enum-array';
+      const legend = document.createElement('legend');
+      legend.textContent = humanizeField(field.name);
+      input.append(legend);
+      choiceInputs = field.itemOptions.map((value) => {
+        const label = document.createElement('label');
+        label.className = 'check-label';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.name = field.name;
+        checkbox.value = value;
+        checkbox.checked = Array.isArray(initial) && initial.includes(value);
+        label.append(checkbox, document.createTextNode(value));
+        input.append(label);
+        return checkbox;
+      });
+      if (field.description) {
+        const hint = document.createElement('span');
+        hint.className = 'hint';
+        hint.textContent = field.description;
+        input.append(hint);
+      }
+      form.append(input);
+      fields.push({ ...field, input, choiceInputs });
+      continue;
+    }
     if (field.options) {
       input = document.createElement('select');
       if (!field.required) {
@@ -13567,6 +13621,16 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
     const input = {};
     try {
       for (const field of fields) {
+        if (field.type === 'array' && field.itemOptions) {
+          const value = field.choiceInputs
+            .filter((choice) => choice.checked)
+            .map((choice) => choice.value);
+          if (!value.every((item) => field.itemOptions.includes(item))) {
+            throw new Error(`${humanizeField(field.name)} contains an invalid listed option.`);
+          }
+          if (field.required || value.length) input[field.name] = value;
+          continue;
+        }
         const raw = field.input.value;
         if (field.options) {
           if (raw === '' && !field.required) continue;

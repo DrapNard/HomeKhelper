@@ -39,12 +39,34 @@ class ElementFixture {
 const operationCalls = [];
 let rejectOperation = false;
 const context = vm.createContext({
-  document: { createElement: (tagName) => new ElementFixture(tagName) },
+  document: {
+    createElement: (tagName) => new ElementFixture(tagName),
+    createTextNode: (text) => ({ tagName: '#TEXT', textContent: String(text), children: [] }),
+  },
   simpleOperationExample: (value) =>
-    value && typeof value === 'object' && !Array.isArray(value) &&
-    Object.values(value).every((item) => item === null || ['string', 'number', 'boolean'].includes(typeof item)),
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.values(value).every(
+      (item) =>
+        item === null ||
+        ['string', 'number', 'boolean'].includes(typeof item) ||
+        (Array.isArray(item) &&
+          item.length <= 32 &&
+          item.every(
+            (entry) => entry === null || ['string', 'number', 'boolean'].includes(typeof entry),
+          )),
+    ),
   humanizeField: (value) => value.replaceAll('_', ' '),
   errorMessage: (error, fallback) => error?.message || fallback,
+  ui: {
+    alert: (message) => {
+      const node = new ElementFixture('p');
+      node.textContent = message;
+      return node;
+    },
+  },
+  toast: () => {},
   pluginOperation: async (...call) => {
     operationCalls.push(call);
     if (rejectOperation) throw new Error('Provider denied the request.');
@@ -59,10 +81,23 @@ const context = vm.createContext({
 });
 
 const helpers = slice('function simpleOperationExample(', 'function sanitizePluginComponentTree(');
-const sanitizer = slice('function sanitizePluginComponentTree(', 'function renderPluginComponentTree(');
+const sanitizer = slice(
+  'function sanitizePluginComponentTree(',
+  'function renderPluginComponentTree(',
+);
 const renderer = slice('function renderPluginComponentTree(', 'function appendOperationResult(');
-const resultAppender = slice('function appendOperationResult(', 'function renderCleanOperationEditor(');
-vm.runInContext(`${helpers}\n${sanitizer}\n${renderer}\n${resultAppender}`, context);
+const resultAppender = slice(
+  'function appendOperationResult(',
+  'function renderCleanOperationEditor(',
+);
+const schemaRenderer = slice(
+  'function pluginOperationSchemaFields(',
+  'function renderCleanOperationEditor(',
+);
+vm.runInContext(
+  `${helpers}\n${sanitizer}\n${renderer}\n${resultAppender}\n${schemaRenderer}`,
+  context,
+);
 
 const untrustedText = '<img src=x onerror=alert(1)>';
 const tree = context.renderPluginComponentTree(
@@ -121,10 +156,7 @@ context.appendOperationResult(
   { component_tree: { type: 'raw_html', html: '<script>bad()</script>' } },
   'fixture.health',
 );
-assert.equal(
-  malformedTarget.textContent,
-  'Plugin UI component type is not supported.',
-);
+assert.equal(malformedTarget.textContent, 'Plugin UI component type is not supported.');
 assert.equal(malformedTarget.children.length, 0);
 
 const progress = context.renderPluginComponentTree(
@@ -148,5 +180,61 @@ assert.equal(form.children[1].children[0].tagName, 'INPUT');
 const formFeedback = form.children.at(-1).children[1];
 assert.equal(formFeedback.attributes.role, 'status');
 assert.equal(formFeedback.attributes['aria-live'], 'polite');
+
+const enumSchemaOperation = {
+  id: 'set_permissions',
+  input_example: { permissions: ['read'] },
+  input_schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['permissions'],
+    properties: {
+      permissions: {
+        type: 'array',
+        items: { type: 'string', enum: ['read', 'write', 'admin'] },
+      },
+    },
+  },
+};
+const enumEditor = new ElementFixture('section');
+const enumFeedback = new ElementFixture('div');
+const enumForm = new ElementFixture('form');
+context.renderSchemaOperationEditor(
+  'fixture.permissions',
+  enumSchemaOperation,
+  enumEditor,
+  enumFeedback,
+  enumForm,
+  new ElementFixture('button'),
+);
+const permissionSet = enumForm.children.find((node) => node.tagName === 'FIELDSET');
+assert.ok(permissionSet, 'list<enum> must render as an accessible choice group');
+const permissionChoices = permissionSet.children
+  .filter((node) => node.tagName === 'LABEL')
+  .map((label) => label.children[0]);
+assert.equal(permissionChoices.length, 3);
+assert.ok(permissionChoices.every((choice) => choice.type === 'checkbox'));
+assert.equal(permissionChoices[0].checked, true, 'a valid enum-list example selects its option');
+permissionChoices[1].checked = true;
+await enumForm.onsubmit({ preventDefault() {} });
+assert.deepEqual(JSON.parse(JSON.stringify(operationCalls.at(-1)[2])), {
+  permissions: ['read', 'write'],
+});
+const callsBeforeInvalidChoice = operationCalls.length;
+permissionChoices[1].value = 'unlisted';
+await enumForm.onsubmit({ preventDefault() {} });
+assert.equal(operationCalls.length, callsBeforeInvalidChoice);
+assert.match(enumFeedback.children[0].textContent, /invalid listed option/i);
+assert.throws(
+  () =>
+    context.pluginOperationSchemaFields({
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        invalid: { type: 'array', items: { type: 'string', enum: ['same', 'same'] } },
+      },
+    }),
+  /invalid array enum options/i,
+);
 
 console.log('Plugin component tree result, safety, and announcement checks passed');

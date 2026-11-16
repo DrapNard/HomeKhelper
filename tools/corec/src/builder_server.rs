@@ -916,13 +916,7 @@ fn restore_unchanged_base_payloads(
                 bail!("cached base generation contains a symbolic link")
             }
             if metadata.is_dir() {
-                restore_tree(
-                    base,
-                    &source_path,
-                    output,
-                    excluded,
-                    replacement_payloads,
-                )?;
+                restore_tree(base, &source_path, output, excluded, replacement_payloads)?;
                 continue;
             }
             if !metadata.is_file() || relative == "generation.json" || excluded.contains(&relative)
@@ -944,13 +938,7 @@ fn restore_unchanged_base_payloads(
         Ok(())
     }
 
-    restore_tree(
-        base,
-        base,
-        output,
-        &excluded,
-        &replacement_payloads,
-    )
+    restore_tree(base, base, output, &excluded, &replacement_payloads)
 }
 
 fn copy_base_plugins(

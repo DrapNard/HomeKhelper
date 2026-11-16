@@ -2,14 +2,17 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
     MAX_NATIVE_PLUGIN_OPERATION_BYTES, NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL,
-    NATIVE_PLUGIN_HOST_ABI_V1, NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL,
-    NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL, NativeAbiBytes, NativeAbiString,
-    NativePluginDescriptorV1Fn, NativePluginHostFunctionsV1, NativePluginLifecycleV1Fn,
-    NativePluginOperationsV1Fn, NativePluginOperationsV2Fn, NativePluginRequestV1,
+    NATIVE_PLUGIN_HOST_ABI_V1, NATIVE_PLUGIN_HOST_ABI_V2, NATIVE_PLUGIN_HOST_CAPABILITY_LOG,
+    NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME, NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL,
+    NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL, NATIVE_PLUGIN_OPERATIONS_V3_SYMBOL, NativeAbiBytes,
+    NativeAbiString, NativePluginDescriptorV1Fn, NativePluginHostFunctionsV1,
+    NativePluginHostFunctionsV2, NativePluginLifecycleV1Fn, NativePluginOperationsV1Fn,
+    NativePluginOperationsV2Fn, NativePluginOperationsV3Fn, NativePluginRequestV1,
     NativePluginResponseV1, Plugin, PluginMetadata, PluginTier, ValidatedNativePluginDescriptor,
     ValidatedNativePluginOperationsV1, ValidatedNativePluginOperationsV2,
-    validate_native_plugin_descriptor_v1, validate_native_plugin_operations_v1,
-    validate_native_plugin_operations_v2, validate_native_plugin_response_v1,
+    ValidatedNativePluginOperationsV3, validate_native_plugin_descriptor_v1,
+    validate_native_plugin_operations_v1, validate_native_plugin_operations_v2,
+    validate_native_plugin_operations_v3, validate_native_plugin_response_v1,
 };
 use libloading::Library;
 use sha2::{Digest, Sha256};
@@ -51,10 +54,31 @@ static NATIVE_PLUGIN_HOST_FUNCTIONS_V1: NativePluginHostFunctionsV1 = NativePlug
     log: Some(native_plugin_log_v1),
 };
 
+unsafe extern "C" fn native_plugin_unix_time_ms_v2(output: *mut u64) -> i32 {
+    if output.is_null() {
+        return -1;
+    }
+    let Ok(duration) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return -1;
+    };
+    // SAFETY: a non-null writable output pointer is part of this synchronous callback contract.
+    unsafe { *output = duration.as_millis().min(u64::MAX as u128) as u64 };
+    0
+}
+
+static NATIVE_PLUGIN_HOST_FUNCTIONS_V2: NativePluginHostFunctionsV2 = NativePluginHostFunctionsV2 {
+    abi_version: NATIVE_PLUGIN_HOST_ABI_V2,
+    struct_size: std::mem::size_of::<NativePluginHostFunctionsV2>() as u32,
+    capabilities: NATIVE_PLUGIN_HOST_CAPABILITY_LOG | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME,
+    log: Some(native_plugin_log_v1),
+    unix_time_ms: Some(native_plugin_unix_time_ms_v2),
+};
+
 #[derive(Clone, Copy)]
 enum NativeOperationTable {
     V1(ValidatedNativePluginOperationsV1),
     V2(ValidatedNativePluginOperationsV2),
+    V3(ValidatedNativePluginOperationsV3),
 }
 
 /// Verifies a native plugin before it is loaded. The core supplies a verifier backed by
@@ -123,7 +147,7 @@ impl LoadedNativePlugin {
     ) -> Result<NativeOperationResult> {
         let operations = self
             .operations
-            .context("native plugin does not export the V1 operation table")?;
+            .context("native plugin does not export an operation table")?;
         if operation.is_empty() || operation.len() > 1024 || !operation.is_ascii() {
             bail!("native plugin operation id is invalid")
         }
@@ -157,6 +181,13 @@ impl LoadedNativePlugin {
                 }
                 NativeOperationTable::V2(operations) => (operations.invoke)(
                     &NATIVE_PLUGIN_HOST_FUNCTIONS_V1,
+                    &request,
+                    &mut response,
+                    output.as_mut_ptr(),
+                    output.len(),
+                ),
+                NativeOperationTable::V3(operations) => (operations.invoke)(
+                    &NATIVE_PLUGIN_HOST_FUNCTIONS_V2,
                     &request,
                     &mut response,
                     output.as_mut_ptr(),
@@ -275,6 +306,19 @@ fn call_lifecycle_callback(phase: &str, callback: Option<NativePluginLifecycleV1
 pub struct NativePluginLoader;
 
 fn load_operation_table(library: &Library) -> Result<Option<NativeOperationTable>> {
+    let v3_symbol = format!("{NATIVE_PLUGIN_OPERATIONS_V3_SYMBOL}\0");
+    // Prefer the newest table. An invalid exported V3 table is a hard ABI error, never a reason
+    // to silently invoke an older callback contract from the same library.
+    // SAFETY: lookup occurs while `library` remains alive, and the symbol type matches the header.
+    if let Ok(entry) = unsafe { library.get::<NativePluginOperationsV3Fn>(v3_symbol.as_bytes()) } {
+        // SAFETY: trusted plugin promises the V3 table-entry contract.
+        let raw = unsafe { entry() };
+        // SAFETY: the table remains owned by the loaded library during validation.
+        return Ok(Some(NativeOperationTable::V3(unsafe {
+            validate_native_plugin_operations_v3(raw)
+        }?)));
+    }
+
     let v2_symbol = format!("{NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL}\0");
     // Prefer V2 when exported. An invalid V2 contract is a hard failure; silently falling back
     // could hide an ABI mismatch and run a different callback than the plugin intended.
@@ -530,6 +574,54 @@ mod tests {
         };
         assert_eq!(invocation_count, 0);
         drop(probe_library);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn invokes_v3_operations_with_negotiated_host_capabilities() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("homekhelper-native-v3-{nonce}"));
+        fs::create_dir_all(&directory).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/native_echo_v3.c");
+        #[cfg(target_os = "macos")]
+        let library_path = directory.join("plugin.dylib");
+        #[cfg(not(target_os = "macos"))]
+        let library_path = directory.join("plugin.so");
+        let include_directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../homekhelper-plugin-api/include");
+        let mut compiler = Command::new("cc");
+        compiler.arg("-I").arg(include_directory);
+        #[cfg(target_os = "macos")]
+        compiler.args(["-dynamiclib", "-o"]);
+        #[cfg(not(target_os = "macos"))]
+        compiler.args(["-shared", "-fPIC", "-o"]);
+        let output = compiler.arg(&library_path).arg(&source).output().unwrap();
+        assert!(
+            output.status.success(),
+            "compile V3 native plugin fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let library_path = fs::canonicalize(library_path).unwrap();
+        let mut trusted = BTreeMap::new();
+        trusted.insert(
+            library_path.clone(),
+            format!("{:x}", Sha256::digest(fs::read(&library_path).unwrap())),
+        );
+        let plugin = NativePluginLoader::load(&library_path, &TrustedDigestVerifier::new(trusted))
+            .expect("load a digest-verified V3 C ABI plugin");
+        assert_eq!(plugin.metadata().id, "example.native-v3-echo");
+        let mut output = [0_u8; 8];
+        let response = plugin
+            .invoke_operation("echo", b"pong", &mut output)
+            .unwrap();
+        assert_eq!(response.status, 0);
+        assert_eq!(&output[..response.payload_len], b"pong");
+        drop(plugin);
         fs::remove_dir_all(directory).unwrap();
     }
 }

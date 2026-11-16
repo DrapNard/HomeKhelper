@@ -27,6 +27,19 @@ static int32_t host_log(uint32_t level, const uint8_t *message, size_t message_l
     return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1;
 }
 
+static int32_t unix_time_ms(uint64_t *output) {
+    (void)output;
+    return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1;
+}
+
+static int32_t invoke_v3(const homekhelper_plugin_host_functions_v2_t *host,
+                         const homekhelper_plugin_request_v1 *request,
+                         homekhelper_plugin_response_v1 *response, uint8_t *output,
+                         size_t output_capacity) {
+    (void)host;
+    return invoke(request, response, output, output_capacity);
+}
+
 int native_abi_header_smoke(void) {
     static const uint8_t payload[] = {1, 2, 3};
     const homekhelper_abi_string_v1 id = HOMEKHELPER_ABI_STRING_LITERAL_V1("sample.native");
@@ -44,6 +57,11 @@ int native_abi_header_smoke(void) {
         homekhelper_plugin_host_functions_v1_make(host_log);
     const homekhelper_plugin_operations_v2_t operations_v2 =
         homekhelper_plugin_operations_v2_make(invoke_v2);
+    const homekhelper_plugin_host_functions_v2_t host_v2 = homekhelper_plugin_host_functions_v2_make(
+        HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG | HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME,
+        host_log, unix_time_ms);
+    const homekhelper_plugin_operations_v3_t operations_v3 =
+        homekhelper_plugin_operations_v3_make(invoke_v3);
     const homekhelper_plugin_response_v1 response = homekhelper_plugin_response_v1_make();
     return request.struct_size == sizeof(request) &&
                    descriptor.abi_version == HOMEKHELPER_PLUGIN_ABI_V1 &&
@@ -53,6 +71,12 @@ int native_abi_header_smoke(void) {
                    host.struct_size == sizeof(host) &&
                    operations_v2.abi_version == HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V2 &&
                    operations_v2.struct_size == sizeof(operations_v2) &&
+                   host_v2.abi_version == HOMEKHELPER_PLUGIN_HOST_ABI_V2 &&
+                   host_v2.struct_size == sizeof(host_v2) &&
+                   host_v2.capabilities == (HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG |
+                                            HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME) &&
+                   operations_v3.abi_version == HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V3 &&
+                   operations_v3.struct_size == sizeof(operations_v3) &&
                    response.struct_size == sizeof(response)
                ? 0
                : 1;

@@ -5,8 +5,8 @@ WASM plugin unless the feature requires native operating-system access.
 
 The public C header is
 [`homekhelper_plugin_v1.h`](../../crates/homekhelper-plugin-api/include/homekhelper_plugin_v1.h).
-It declares the versioned descriptor, lifecycle callbacks, V1 operation table, and the V2
-operation/host-function tables. C and C++ plugins can include it directly; Rust plugins should
+It declares the versioned descriptor, lifecycle callbacks, V1 operation table, and V2/V3
+operation and host-function tables. C and C++ plugins can include it directly; Rust plugins should
 keep the `repr(C)` types in `homekhelper-plugin-api` at the dynamic-library boundary. Rust plugins
 can implement `RustNativePluginV1` and invoke `export_native_plugin_v1!(PluginType)` once at the library root;
 the macro exports both v1 symbols and adapts borrowed C buffers to `&str`, `&[u8]`, and `&mut [u8]`.
@@ -151,3 +151,21 @@ homekhelper_sdk::export_native_plugin_v2!(Example);
 `homekhelper-sdk`'s native V2 adapter test compiles and exercises this path, including the host log
 callback. The trait, slices, and log-level enum are Rust-side conveniences only: the macro exports
 the fixed C descriptor/table and converts borrowed C buffers for the duration of each callback.
+
+## V3 negotiated host functions
+
+The V1 host table remains frozen. V3 operations use a separate `homekhelper_plugin_host_functions_v2_t`
+layout and `homekhelper_plugin_operations_v3` symbol. The loader prefers V3, then V2, then V1;
+an exported but malformed newer table is an error and never falls back. Host V2 advertises a fixed
+capability bitset and verifies that each bit matches the function pointer supplied. Current
+capabilities are bounded tracing (`LOG`) and Unix time in milliseconds (`UNIX_TIME`). Unknown
+bits, a missing mandatory log callback, inconsistent pointers, wrong ABI versions, or wrong struct
+sizes are rejected before calling plugin code. New function pointers must use another table
+version; the host V2 structure is also frozen once published.
+
+Rust plugin authors can use `RustNativePluginV3`, `NativePluginHostApiV2`, and
+`export_native_plugin_v3!`. The wrapper validates the table and exposes typed capability checks,
+bounded logging and a safe `unix_time_ms()` call. The V3 C fixture is compiled and loaded through
+the digest-verified runtime test, while the header smoke test compiles it as strict C11 and the
+public header helpers as C++17. These additions do not grant filesystem, network, process,
+authorization, or secret access; native code remains trusted and unsandboxed.

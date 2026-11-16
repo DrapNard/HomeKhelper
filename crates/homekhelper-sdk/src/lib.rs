@@ -1,10 +1,11 @@
 pub use homekhelper_capabilities::{Capability, CapabilitySet};
 pub use homekhelper_events::{Event, EventBus};
-pub use homekhelper_plugin_api::export_native_plugin_v2;
 pub use homekhelper_plugin_api::{
-    NativePluginHostApi, NativePluginLogLevel, NativePluginOutputV1, RustNativePluginV2,
+    NativePluginHostApi, NativePluginHostApiV2, NativePluginLogLevel, NativePluginOutputV1,
+    RustNativePluginV2, RustNativePluginV3,
 };
 pub use homekhelper_plugin_api::{Plugin, PluginContext, PluginMetadata, PluginTier};
+pub use homekhelper_plugin_api::{export_native_plugin_v2, export_native_plugin_v3};
 
 pub mod ui {
     #[derive(Clone, Debug)]
@@ -49,22 +50,24 @@ pub mod ui {
 mod tests {
     use super::*;
     use homekhelper_plugin_api::{
-        NATIVE_PLUGIN_HOST_ABI_V1, NativePluginHostFunctionsV1, NativePluginRequestV1,
-        NativePluginResponseV1, validate_native_plugin_operations_v2,
+        NATIVE_PLUGIN_HOST_ABI_V2, NATIVE_PLUGIN_HOST_CAPABILITY_LOG,
+        NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME, NativePluginHostFunctionsV2,
+        NativePluginRequestV1, NativePluginResponseV1, validate_native_plugin_operations_v3,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static HOST_LOG_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static HOST_TIME_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    struct RustSdkV2Echo;
+    struct RustSdkV3Echo;
 
-    impl RustNativePluginV2 for RustSdkV2Echo {
-        const ID: &'static str = "example.sdk-v2-echo";
-        const NAME: &'static str = "SDK V2 Echo";
+    impl RustNativePluginV3 for RustSdkV3Echo {
+        const ID: &'static str = "example.sdk-v3-echo";
+        const NAME: &'static str = "SDK V3 Echo";
         const VERSION: &'static str = "1.0.0";
 
         fn invoke(
-            host: &NativePluginHostApi<'_>,
+            host: &NativePluginHostApiV2<'_>,
             operation: &str,
             payload: &[u8],
             output: &mut [u8],
@@ -75,7 +78,10 @@ mod tests {
                     payload_len: 0,
                 };
             }
-            host.log(NativePluginLogLevel::Info, "SDK V2 echo invoked")
+            assert!(host.supports_log());
+            assert!(host.supports_unix_time());
+            assert!(host.unix_time_ms().unwrap() > 0);
+            host.log(NativePluginLogLevel::Info, "SDK V3 echo invoked")
                 .unwrap();
             output[..payload.len()].copy_from_slice(payload);
             NativePluginOutputV1 {
@@ -85,32 +91,46 @@ mod tests {
         }
     }
 
-    export_native_plugin_v2!(RustSdkV2Echo);
+    export_native_plugin_v3!(RustSdkV3Echo);
 
     unsafe extern "C" fn capture_log(level: u32, message: *const u8, len: usize) -> i32 {
-        if level != 3 || len != b"SDK V2 echo invoked".len() || message.is_null() {
+        if level != 3 || len != b"SDK V3 echo invoked".len() || message.is_null() {
             return -1;
         }
         // SAFETY: the SDK invokes this test callback synchronously with a valid borrowed message.
         let message = unsafe { std::slice::from_raw_parts(message, len) };
-        if message != b"SDK V2 echo invoked" {
+        if message != b"SDK V3 echo invoked" {
             return -1;
         }
         HOST_LOG_CALLS.fetch_add(1, Ordering::SeqCst);
         0
     }
 
+    unsafe extern "C" fn capture_unix_time(output: *mut u64) -> i32 {
+        if output.is_null() {
+            return -1;
+        }
+        // SAFETY: the SDK calls synchronously with a writable u64 output pointer.
+        unsafe { *output = 1_800_000_000_000 };
+        HOST_TIME_CALLS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
     #[test]
-    fn sdk_v2_adapter_keeps_c_abi_at_the_boundary_and_wraps_host_services() {
+    fn sdk_v3_adapter_keeps_c_abi_at_the_boundary_and_wraps_negotiated_host_services() {
         HOST_LOG_CALLS.store(0, Ordering::SeqCst);
-        let table = NativePluginHostFunctionsV1 {
-            abi_version: NATIVE_PLUGIN_HOST_ABI_V1,
-            struct_size: std::mem::size_of::<NativePluginHostFunctionsV1>() as u32,
+        HOST_TIME_CALLS.store(0, Ordering::SeqCst);
+        let table = NativePluginHostFunctionsV2 {
+            abi_version: NATIVE_PLUGIN_HOST_ABI_V2,
+            struct_size: std::mem::size_of::<NativePluginHostFunctionsV2>() as u32,
+            capabilities: NATIVE_PLUGIN_HOST_CAPABILITY_LOG
+                | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME,
             log: Some(capture_log),
+            unix_time_ms: Some(capture_unix_time),
         };
-        // SAFETY: this generated table remains static/valid for the duration of the test callback.
+        // SAFETY: this generated table remains valid for the duration of the test callback.
         let operations =
-            unsafe { validate_native_plugin_operations_v2(homekhelper_plugin_operations_v2()) }
+            unsafe { validate_native_plugin_operations_v3(homekhelper_plugin_operations_v3()) }
                 .unwrap();
         let request = NativePluginRequestV1::new("echo", b"pong");
         let mut response = NativePluginResponseV1::new();
@@ -130,5 +150,6 @@ mod tests {
         assert_eq!(response.payload_len, 4);
         assert_eq!(&output[..response.payload_len], b"pong");
         assert_eq!(HOST_LOG_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(HOST_TIME_CALLS.load(Ordering::SeqCst), 1);
     }
 }

@@ -250,10 +250,12 @@ mod tests {
         let decoded: super::generated_enum_input::AccessRequest =
             serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, input);
-        assert!(serde_json::from_str::<super::generated_enum_input::AccessRequest>(
-            r#"{"fallback":"admin","mode":"read-write"}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<super::generated_enum_input::AccessRequest>(
+                r#"{"fallback":"admin","mode":"read-write"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

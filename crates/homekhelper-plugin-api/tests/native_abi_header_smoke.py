@@ -15,6 +15,7 @@ INCLUDE = ROOT / "crates/homekhelper-plugin-api/include"
 TESTS = ROOT / "crates/homekhelper-plugin-api/tests"
 EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo.c"
 V2_EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo_v2.c"
+V3_EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo_v3.c"
 MISMATCH_EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_bad_operations_v2.c"
 
 
@@ -43,6 +44,10 @@ def main() -> None:
     check(
         compiler("CC", "cc") + ["-std=c11", *common, str(V2_EXAMPLE)],
         "C11 V2 host-function example",
+    )
+    check(
+        compiler("CC", "cc") + ["-std=c11", *common, str(V3_EXAMPLE)],
+        "C11 V3 negotiated host-function example",
     )
     check(
         compiler("CC", "cc") + ["-std=c11", *common, str(MISMATCH_EXAMPLE)],

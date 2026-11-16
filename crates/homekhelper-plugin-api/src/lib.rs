@@ -11,8 +11,12 @@ use std::sync::Arc;
 pub const NATIVE_PLUGIN_ABI_V1: u32 = 1;
 /// Version of the optional C host-function table passed to V2 operation callbacks.
 pub const NATIVE_PLUGIN_HOST_ABI_V1: u32 = 1;
+/// Version of the extended C host-function table passed to V3 operation callbacks.
+pub const NATIVE_PLUGIN_HOST_ABI_V2: u32 = 2;
 /// Version of the operation callback contract that receives a host-function table.
 pub const NATIVE_PLUGIN_OPERATIONS_ABI_V2: u32 = 2;
+/// Version of the operation callback contract that receives the extended host-function table.
+pub const NATIVE_PLUGIN_OPERATIONS_ABI_V3: u32 = 3;
 /// Callback success. `response.status` is separate and carries the operation's plugin-defined
 /// result code when this callback status is zero.
 pub const NATIVE_PLUGIN_CALLBACK_OK_V1: i32 = 0;
@@ -32,6 +36,8 @@ pub const NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL: &str = "homekhelper_plugin_descrip
 pub const NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL: &str = "homekhelper_plugin_operations_v1";
 /// Optional V2 request/response table. It is preferred over the legacy V1 table when present.
 pub const NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL: &str = "homekhelper_plugin_operations_v2";
+/// Optional V3 request/response table using the extended versioned host API.
+pub const NATIVE_PLUGIN_OPERATIONS_V3_SYMBOL: &str = "homekhelper_plugin_operations_v3";
 const MAX_NATIVE_ABI_STRING_BYTES: usize = 1024;
 /// Input and output buffers are deliberately bounded by the host. A native plugin is trusted,
 /// but this still prevents a malformed ABI table from asking the daemon to handle unbounded data.
@@ -216,6 +222,25 @@ pub struct NativePluginHostFunctionsV1 {
     pub log: Option<NativePluginHostLogV1Fn>,
 }
 
+/// Stable capabilities exposed by [`NativePluginHostFunctionsV2`].
+pub const NATIVE_PLUGIN_HOST_CAPABILITY_LOG: u64 = 1 << 0;
+pub const NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME: u64 = 1 << 1;
+
+/// Host Unix-time callback. On success, writes milliseconds since the Unix epoch to `output`.
+pub type NativePluginHostUnixTimeV2Fn = unsafe extern "C" fn(output: *mut u64) -> i32;
+
+/// Extended host-function table. This is a new type and version: the frozen V1 table is never
+/// extended in place, so already-built V2 plugins retain their exact layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginHostFunctionsV2 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub capabilities: u64,
+    pub log: Option<NativePluginHostLogV1Fn>,
+    pub unix_time_ms: Option<NativePluginHostUnixTimeV2Fn>,
+}
+
 /// Invoke one V2 operation. `host` points to a host-owned function table and all other pointer
 /// lifetimes follow the V1 request/response contract.
 pub type NativePluginOperationV2Fn = unsafe extern "C" fn(
@@ -236,6 +261,112 @@ pub struct NativePluginOperationsV2 {
 }
 
 pub type NativePluginOperationsV2Fn = unsafe extern "C" fn() -> *const NativePluginOperationsV2;
+
+/// V3 operation callback consumes the V2 host table and the unchanged V1 request/response data.
+pub type NativePluginOperationV3Fn = unsafe extern "C" fn(
+    host: *const NativePluginHostFunctionsV2,
+    request: *const NativePluginRequestV1,
+    response: *mut NativePluginResponseV1,
+    output: *mut u8,
+    output_capacity: usize,
+) -> i32;
+
+/// Optional V3 operation table for plugins that consume the extended host-function table.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginOperationsV3 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub invoke: Option<NativePluginOperationV3Fn>,
+}
+
+pub type NativePluginOperationsV3Fn = unsafe extern "C" fn() -> *const NativePluginOperationsV3;
+
+#[derive(Clone, Copy)]
+pub struct ValidatedNativePluginOperationsV3 {
+    pub invoke: NativePluginOperationV3Fn,
+}
+
+/// Validate an operation V3 table before any operation callback is invoked.
+///
+/// # Safety
+///
+/// `operations` must point to a readable table owned by a loaded, trusted plugin library.
+pub unsafe fn validate_native_plugin_operations_v3(
+    operations: *const NativePluginOperationsV3,
+) -> Result<ValidatedNativePluginOperationsV3> {
+    if operations.is_null() {
+        return Err(anyhow!("native plugin returned a null V3 operation table"));
+    }
+    // SAFETY: required by the caller; the pointer is checked for null above.
+    let operations = unsafe { &*operations };
+    if operations.abi_version != NATIVE_PLUGIN_OPERATIONS_ABI_V3 {
+        return Err(anyhow!(
+            "native plugin operations ABI {} is incompatible with host ABI {}",
+            operations.abi_version,
+            NATIVE_PLUGIN_OPERATIONS_ABI_V3
+        ));
+    }
+    if operations.struct_size != std::mem::size_of::<NativePluginOperationsV3>() as u32 {
+        return Err(anyhow!(
+            "native plugin V3 operation table has an incompatible size"
+        ));
+    }
+    let invoke = operations
+        .invoke
+        .ok_or_else(|| anyhow!("native plugin V3 operation table has no invoke callback"))?;
+    Ok(ValidatedNativePluginOperationsV3 { invoke })
+}
+
+/// Validate a V2 host-function table supplied to an operation V3 callback.
+///
+/// # Safety
+///
+/// `host` must point to a readable table that remains valid for the duration of the callback.
+pub unsafe fn validate_native_plugin_host_functions_v2(
+    host: *const NativePluginHostFunctionsV2,
+) -> Result<NativePluginHostFunctionsV2> {
+    if host.is_null() {
+        return Err(anyhow!(
+            "HomeKhelper supplied a null V2 host function table"
+        ));
+    }
+    // SAFETY: required by the caller; the pointer is checked for null above.
+    let host = unsafe { *host };
+    if host.abi_version != NATIVE_PLUGIN_HOST_ABI_V2 {
+        return Err(anyhow!(
+            "HomeKhelper host ABI {} is incompatible with plugin ABI {}",
+            host.abi_version,
+            NATIVE_PLUGIN_HOST_ABI_V2
+        ));
+    }
+    if host.struct_size != std::mem::size_of::<NativePluginHostFunctionsV2>() as u32 {
+        return Err(anyhow!(
+            "HomeKhelper V2 host function table has an incompatible size"
+        ));
+    }
+    if host.capabilities & NATIVE_PLUGIN_HOST_CAPABILITY_LOG == 0 || host.log.is_none() {
+        return Err(anyhow!(
+            "HomeKhelper V2 host table is missing its log capability"
+        ));
+    }
+    if (host.capabilities & NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME != 0)
+        != host.unix_time_ms.is_some()
+    {
+        return Err(anyhow!(
+            "HomeKhelper V2 host time capability is inconsistent"
+        ));
+    }
+    if host.capabilities
+        & !(NATIVE_PLUGIN_HOST_CAPABILITY_LOG | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME)
+        != 0
+    {
+        return Err(anyhow!(
+            "HomeKhelper V2 host table has unknown capability bits"
+        ));
+    }
+    Ok(host)
+}
 
 /// Host log levels available to Rust V2 native plugins. This Rust enum is never part of the C ABI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -304,6 +435,70 @@ impl<'a> NativePluginHostApi<'a> {
     }
 }
 
+/// Ergonomic, callback-scoped view of the extended V2 C host table.
+#[derive(Clone, Copy)]
+pub struct NativePluginHostApiV2<'a> {
+    table: NativePluginHostFunctionsV2,
+    _callback: std::marker::PhantomData<&'a NativePluginHostFunctionsV2>,
+}
+
+impl<'a> NativePluginHostApiV2<'a> {
+    /// Validate and wrap the host table for one callback.
+    ///
+    /// # Safety
+    ///
+    /// `host` must point to a readable table whose function pointers remain valid until the
+    /// callback returns. The callbacks must not unwind across the C ABI boundary.
+    pub unsafe fn from_abi(host: &'a NativePluginHostFunctionsV2) -> Result<Self> {
+        // SAFETY: the caller guarantees that `host` is readable and callback-scoped.
+        let table = unsafe { validate_native_plugin_host_functions_v2(host) }?;
+        Ok(Self {
+            table,
+            _callback: std::marker::PhantomData,
+        })
+    }
+
+    pub const fn supports_log(&self) -> bool {
+        self.table.capabilities & NATIVE_PLUGIN_HOST_CAPABILITY_LOG != 0
+    }
+
+    pub const fn supports_unix_time(&self) -> bool {
+        self.table.capabilities & NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME != 0
+    }
+
+    pub fn log(&self, level: NativePluginLogLevel, message: &str) -> Result<()> {
+        if message.len() > 4096 {
+            return Err(anyhow!("native plugin log message exceeds 4096 bytes"));
+        }
+        let log = self
+            .table
+            .log
+            .ok_or_else(|| anyhow!("HomeKhelper host does not provide logging"))?;
+        // SAFETY: `message` remains borrowed until the synchronous, validated callback returns.
+        let status = unsafe { log(level.abi_value(), message.as_ptr(), message.len()) };
+        if status != 0 {
+            return Err(anyhow!(
+                "HomeKhelper rejected the native plugin log message"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn unix_time_ms(&self) -> Result<u64> {
+        let callback = self
+            .table
+            .unix_time_ms
+            .ok_or_else(|| anyhow!("HomeKhelper host does not provide Unix time"))?;
+        let mut value = 0_u64;
+        // SAFETY: `value` is writable for the duration of this synchronous callback.
+        let status = unsafe { callback(&mut value) };
+        if status != 0 {
+            return Err(anyhow!("HomeKhelper Unix-time callback failed"));
+        }
+        Ok(value)
+    }
+}
+
 /// Safe Rust implementation surface for a native plugin using the V2 host-function table.
 pub trait RustNativePluginV2: 'static {
     const ID: &'static str;
@@ -324,6 +519,32 @@ pub trait RustNativePluginV2: 'static {
 
     fn invoke(
         host: &NativePluginHostApi<'_>,
+        operation: &str,
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> NativePluginOutputV1;
+}
+
+/// Safe Rust implementation surface using the extended V2 host-function table.
+pub trait RustNativePluginV3: 'static {
+    const ID: &'static str;
+    const NAME: &'static str;
+    const VERSION: &'static str;
+
+    fn init() -> i32 {
+        0
+    }
+
+    fn start() -> i32 {
+        0
+    }
+
+    fn stop() -> i32 {
+        0
+    }
+
+    fn invoke(
+        host: &NativePluginHostApiV2<'_>,
         operation: &str,
         payload: &[u8],
         output: &mut [u8],
@@ -467,6 +688,132 @@ macro_rules! export_native_plugin_v2 {
         pub extern "C" fn homekhelper_plugin_operations_v2()
         -> *const $crate::NativePluginOperationsV2 {
             &HOMEKHELPER_NATIVE_OPERATIONS_V2
+        }
+    };
+}
+
+/// Export a native plugin using the extended, versioned host table.
+#[macro_export]
+macro_rules! export_native_plugin_v3 {
+    ($plugin:ty) => {
+        struct __HomekhelperNativeDescriptorV3Sync($crate::NativePluginDescriptorV1);
+        // SAFETY: immutable static plugin metadata and function pointers only.
+        unsafe impl ::std::marker::Sync for __HomekhelperNativeDescriptorV3Sync {}
+        static HOMEKHELPER_NATIVE_DESCRIPTOR_V3: __HomekhelperNativeDescriptorV3Sync =
+            __HomekhelperNativeDescriptorV3Sync($crate::NativePluginDescriptorV1 {
+                abi_version: $crate::NATIVE_PLUGIN_ABI_V1,
+                struct_size: ::std::mem::size_of::<$crate::NativePluginDescriptorV1>() as u32,
+                id: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV3>::ID,
+                ),
+                name: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV3>::NAME,
+                ),
+                version: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV3>::VERSION,
+                ),
+                lifecycle: $crate::NativePluginLifecycleV1 {
+                    init: Some(__homekhelper_native_init_v3),
+                    start: Some(__homekhelper_native_start_v3),
+                    stop: Some(__homekhelper_native_stop_v3),
+                },
+            });
+
+        static HOMEKHELPER_NATIVE_OPERATIONS_V3: $crate::NativePluginOperationsV3 =
+            $crate::NativePluginOperationsV3 {
+                abi_version: $crate::NATIVE_PLUGIN_OPERATIONS_ABI_V3,
+                struct_size: ::std::mem::size_of::<$crate::NativePluginOperationsV3>() as u32,
+                invoke: Some(__homekhelper_native_invoke_v3),
+            };
+
+        unsafe extern "C" fn __homekhelper_native_init_v3() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV3>::init())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+        unsafe extern "C" fn __homekhelper_native_start_v3() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV3>::start())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+        unsafe extern "C" fn __homekhelper_native_stop_v3() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV3>::stop())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+        unsafe extern "C" fn __homekhelper_native_invoke_v3(
+            host: *const $crate::NativePluginHostFunctionsV2,
+            request: *const $crate::NativePluginRequestV1,
+            response: *mut $crate::NativePluginResponseV1,
+            output: *mut u8,
+            output_capacity: usize,
+        ) -> i32 {
+            if host.is_null()
+                || request.is_null()
+                || response.is_null()
+                || output_capacity > $crate::MAX_NATIVE_PLUGIN_OPERATION_BYTES
+            {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            // SAFETY: the trusted host keeps the request, response, table and output alive for
+            // this synchronous call. Validate each ABI table and all ranges before constructing
+            // Rust slices or entering plugin code.
+            let Ok(host_api) = (unsafe { $crate::NativePluginHostApiV2::from_abi(&*host) }) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            };
+            let request = unsafe { &*request };
+            let response = unsafe { &mut *response };
+            if request.struct_size != ::std::mem::size_of::<$crate::NativePluginRequestV1>() as u32
+                || response.struct_size
+                    != ::std::mem::size_of::<$crate::NativePluginResponseV1>() as u32
+                || request.operation.ptr.is_null()
+                || request.operation.len == 0
+                || request.operation.len > 1024
+                || request.payload.len > $crate::MAX_NATIVE_PLUGIN_OPERATION_BYTES
+                || (request.payload.len != 0 && request.payload.ptr.is_null())
+                || (output_capacity != 0 && output.is_null())
+            {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            let operation_bytes = unsafe {
+                ::std::slice::from_raw_parts(request.operation.ptr, request.operation.len)
+            };
+            let Ok(operation) = ::std::str::from_utf8(operation_bytes) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            };
+            if !operation.is_ascii() {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            let payload: &[u8] = if request.payload.len == 0 {
+                &[]
+            } else {
+                unsafe { ::std::slice::from_raw_parts(request.payload.ptr, request.payload.len) }
+            };
+            let output: &mut [u8] = if output_capacity == 0 {
+                &mut []
+            } else {
+                unsafe { ::std::slice::from_raw_parts_mut(output, output_capacity) }
+            };
+            let Ok(result) = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                <$plugin as $crate::RustNativePluginV3>::invoke(
+                    &host_api, operation, payload, output,
+                )
+            })) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1;
+            };
+            if result.payload_len > output_capacity {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            response.status = result.status;
+            response.payload_len = result.payload_len;
+            0
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn homekhelper_plugin_descriptor_v1()
+        -> *const $crate::NativePluginDescriptorV1 {
+            &HOMEKHELPER_NATIVE_DESCRIPTOR_V3.0
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn homekhelper_plugin_operations_v3()
+        -> *const $crate::NativePluginOperationsV3 {
+            &HOMEKHELPER_NATIVE_OPERATIONS_V3
         }
     };
 }
@@ -1527,6 +1874,17 @@ mod tests {
         0
     }
 
+    unsafe extern "C" fn operation_v3_counted(
+        _: *const NativePluginHostFunctionsV2,
+        _: *const NativePluginRequestV1,
+        _: *mut NativePluginResponseV1,
+        _: *mut u8,
+        _: usize,
+    ) -> i32 {
+        V2_INVOKE_CALLS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
     fn descriptor() -> NativePluginDescriptorV1 {
         NativePluginDescriptorV1 {
             abi_version: NATIVE_PLUGIN_ABI_V1,
@@ -1792,6 +2150,38 @@ mod tests {
     }
 
     #[test]
+    fn native_v3_operation_table_checks_version_size_and_entrypoint() {
+        let valid = NativePluginOperationsV3 {
+            abi_version: NATIVE_PLUGIN_OPERATIONS_ABI_V3,
+            struct_size: std::mem::size_of::<NativePluginOperationsV3>() as u32,
+            invoke: Some(operation_v3_counted),
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_operations_v3(&valid) }.is_ok());
+
+        let wrong_version = NativePluginOperationsV3 {
+            abi_version: NATIVE_PLUGIN_OPERATIONS_ABI_V3 + 1,
+            ..valid
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_operations_v3(&wrong_version) }.is_err());
+
+        let wrong_size = NativePluginOperationsV3 {
+            struct_size: valid.struct_size - 1,
+            ..valid
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_operations_v3(&wrong_size) }.is_err());
+
+        let missing_entrypoint = NativePluginOperationsV3 {
+            invoke: None,
+            ..valid
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_operations_v3(&missing_entrypoint) }.is_err());
+    }
+
+    #[test]
     fn host_function_table_requires_matching_version_size_and_callbacks() {
         let valid = NativePluginHostFunctionsV1 {
             abi_version: NATIVE_PLUGIN_HOST_ABI_V1,
@@ -1809,6 +2199,51 @@ mod tests {
         let missing_callback = NativePluginHostFunctionsV1 { log: None, ..valid };
         // SAFETY: local table is readable during validation.
         assert!(unsafe { validate_native_plugin_host_functions_v1(&missing_callback) }.is_err());
+    }
+
+    #[test]
+    fn native_v3_host_table_negotiates_known_capabilities_and_rejects_mismatch() {
+        let valid = NativePluginHostFunctionsV2 {
+            abi_version: NATIVE_PLUGIN_HOST_ABI_V2,
+            struct_size: std::mem::size_of::<NativePluginHostFunctionsV2>() as u32,
+            capabilities: NATIVE_PLUGIN_HOST_CAPABILITY_LOG
+                | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME,
+            log: Some(native_test_host_log),
+            unix_time_ms: Some(native_test_unix_time_ms),
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_host_functions_v2(&valid) }.is_ok());
+
+        let missing_time = NativePluginHostFunctionsV2 {
+            capabilities: NATIVE_PLUGIN_HOST_CAPABILITY_LOG,
+            unix_time_ms: None,
+            ..valid
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_host_functions_v2(&missing_time) }.is_ok());
+
+        let unknown_capability = NativePluginHostFunctionsV2 {
+            capabilities: valid.capabilities | (1 << 63),
+            ..valid
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_host_functions_v2(&unknown_capability) }.is_err());
+
+        let inconsistent = NativePluginHostFunctionsV2 {
+            unix_time_ms: None,
+            ..valid
+        };
+        // SAFETY: local table is readable during validation.
+        assert!(unsafe { validate_native_plugin_host_functions_v2(&inconsistent) }.is_err());
+    }
+
+    unsafe extern "C" fn native_test_unix_time_ms(output: *mut u64) -> i32 {
+        if output.is_null() {
+            return -1;
+        }
+        // SAFETY: the caller provides a writable u64 for this synchronous test callback.
+        unsafe { *output = 123 };
+        0
     }
 
     unsafe extern "C" fn native_test_host_log(_: u32, _: *const u8, _: usize) -> i32 {
