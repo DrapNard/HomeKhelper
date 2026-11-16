@@ -8204,6 +8204,7 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
   const nextVolumes = deployment.volumes || [];
   const nextVolumesByName = new Map(nextVolumes.map((volume) => [volume.name, volume]));
   const volumeCopies = [];
+  const volumeCompressionChanges = [];
   for (const previous of previousVolumes) {
     const next = nextVolumesByName.get(previous.name);
     if (!next) {
@@ -8213,6 +8214,18 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
     }
     const sourceRoot = previous.storage_root || 'default';
     const targetRoot = next.storage_root || 'default';
+    if (
+      sourceRoot === targetRoot &&
+      (previous.btrfs_compression || null) !== (next.btrfs_compression || null)
+    ) {
+      volumeCompressionChanges.push({
+        name: previous.name,
+        mount_path: next.mount_path,
+        storage_root: targetRoot,
+        previous: previous.btrfs_compression || null,
+        next: next.btrfs_compression || null,
+      });
+    }
     if (sourceRoot !== targetRoot) {
       if (!['docker', 'podman'].includes(entry.runtime)) {
         throw new Error('Managed volume migration is currently available for Docker and Podman.');
@@ -8246,6 +8259,7 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
   const migrationReceipts = [];
   let migrationReceiptWarning = '';
   let volumeCopyAttempted = false;
+  const appliedCompressionChanges = [];
   try {
     // Collect all fallible inventory and privilege checks before stopping the running service.
     proxyRoutePlan = await planCatalogProxyRouteSync(
@@ -8308,6 +8322,26 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
         migrationReceiptWarning = `copy receipt for ${copyInput.container}/${copyInput.volume} was invalid; any destination without a matching receipt was retained`;
         throw receiptError;
       }
+    }
+    for (const change of volumeCompressionChanges) {
+      const applyCompression = async (compression) => {
+        const policy = compression || 'default';
+        await pluginOperation(runtimePlugin, 'set_managed_volume_compression', {
+          id: entry.id,
+          volumes: [
+            {
+              name: change.name,
+              mount_path: change.mount_path,
+              storage_root: change.storage_root === 'default' ? null : change.storage_root,
+              btrfs_compression: compression,
+            },
+          ],
+          confirmation: `SET MANAGED VOLUME COMPRESSION ${entry.id}/${change.name} ${policy}`,
+        });
+      };
+      // Record before dispatch because a lost response can follow a completed helper mutation.
+      appliedCompressionChanges.push({ ...change, apply: applyCompression });
+      await applyCompression(change.next);
     }
     replacementPhaseAttempted = true;
     await createCatalogWorkload(runtimePlugin, nextEntry, nextEntry.package.image, wasRunning);
@@ -8395,6 +8429,19 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
               .filter(Boolean)
               .join('; ');
           }
+        }
+      }
+      for (const change of [...appliedCompressionChanges].reverse()) {
+        try {
+          await change.apply(change.previous);
+        } catch (compressionError) {
+          migrationRecoveryError = [
+            migrationRecoveryError,
+            `compression for ${entry.id}/${change.name} could not be restored: ${errorMessage(compressionError, 'restore failed')}`,
+          ]
+            .filter(Boolean)
+            .join('; ');
+          throw compressionError;
         }
       }
       if (backupExists) {
@@ -8750,8 +8797,10 @@ function composeReconciliationEntry(previous, desired, stacks) {
     oldByName.delete(volume.name);
     return {
       ...volume,
-      storage_root: volume.storage_root ?? previousVolume.storage_root,
-      btrfs_compression: volume.btrfs_compression ?? previousVolume.btrfs_compression,
+      // These are desired-state fields: omitting them means inherit the selected root defaults.
+      // Falling back to the old values here made the editor's "use default" choice impossible.
+      storage_root: volume.storage_root,
+      btrfs_compression: volume.btrfs_compression,
       apfs: volume.apfs ?? previousVolume.apfs,
     };
   });

@@ -5414,14 +5414,11 @@ fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> 
     }
     validate_existing_managed_subvolume(&path, &container_root)?;
     ensure_no_nested_btrfs_subvolumes(&path)?;
-    let compression = volume
-        .btrfs_compression
-        .as_ref()
-        .expect("validated compression request");
-    let algorithm = match compression {
-        ContainerVolumeBtrfsCompression::Zstd => "zstd",
-        ContainerVolumeBtrfsCompression::Lzo => "lzo",
-        ContainerVolumeBtrfsCompression::Zlib => "zlib",
+    let algorithm = match volume.btrfs_compression.as_ref() {
+        Some(ContainerVolumeBtrfsCompression::Zstd) => "zstd",
+        Some(ContainerVolumeBtrfsCompression::Lzo) => "lzo",
+        Some(ContainerVolumeBtrfsCompression::Zlib) => "zlib",
+        None => "",
     };
     set_btrfs_compression(path.to_str().context("managed volume path")?, algorithm)
 }
@@ -6402,7 +6399,7 @@ fn run_btrfs<const N: usize>(arguments: [&str; N]) -> Result<()> {
 }
 
 fn set_btrfs_compression(path: &str, algorithm: &str) -> Result<()> {
-    if !matches!(algorithm, "zstd" | "lzo" | "zlib") {
+    if !matches!(algorithm, "" | "zstd" | "lzo" | "zlib") {
         bail!("unsupported managed-volume compression policy")
     }
     run_btrfs(["property", "set", path, "compression", algorithm])?;
@@ -6505,18 +6502,18 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
         let staged_result = (|| -> Result<String> {
             validate_existing_managed_subvolume(&received_snapshot, &target_container)?;
             set_btrfs_readonly(&received_snapshot, false)?;
-            if let Some(compression) = &copy.compression {
-                set_btrfs_compression(
-                    received_snapshot
-                        .to_str()
-                        .context("managed destination volume path")?,
-                    match compression {
-                        ContainerVolumeBtrfsCompression::Zstd => "zstd",
-                        ContainerVolumeBtrfsCompression::Lzo => "lzo",
-                        ContainerVolumeBtrfsCompression::Zlib => "zlib",
-                    },
-                )?;
-            }
+            let compression = match copy.compression.as_ref() {
+                Some(ContainerVolumeBtrfsCompression::Zstd) => "zstd",
+                Some(ContainerVolumeBtrfsCompression::Lzo) => "lzo",
+                Some(ContainerVolumeBtrfsCompression::Zlib) => "zlib",
+                None => "",
+            };
+            set_btrfs_compression(
+                received_snapshot
+                    .to_str()
+                    .context("managed destination volume path")?,
+                compression,
+            )?;
             let target_subvolume_uuid = btrfs_subvolume_uuid(&received_snapshot)?;
             delete_managed_subvolume(&source_snapshot)?;
             fs::rename(&received_snapshot, &target)
@@ -9026,6 +9023,7 @@ mod tests {
             );
         }
         assert!(verify_btrfs_compression("compression=zstd\n", "lzo").is_err());
+        assert!(verify_btrfs_compression("compression=\n", "").is_ok());
         assert!(verify_btrfs_compression("compression=zstd\ncompression=lzo\n", "zstd").is_err());
         assert!(verify_btrfs_compression("compression=\n", "zstd").is_err());
         assert!(verify_btrfs_compression("compression property unavailable\n", "zstd").is_err());

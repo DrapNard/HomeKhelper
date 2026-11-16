@@ -24,6 +24,11 @@ break reflink/shared-extent savings (including sharing with snapshots), so it ma
 permanently increase disk use. The new compression policy remains in force if the operation is
 interrupted, and the operation can be retried.
 
+Selecting **Use storage root default** clears the volume's explicit Btrfs compression property,
+so future writes inherit the mounted storage root's policy. Updating a running Compose workload
+stops and renames the old container before applying that change; if replacement startup fails,
+HomeKhelper restores the previous volume policy together with the prior workload.
+
 APFS inventory includes ordinary user volumes as well as
 protected system volumes, so filesystem type alone does not make a volume eligible for
 managed workloads. Only a mounted, role-less volume at the reserved UUID mount path
@@ -81,7 +86,8 @@ from an installed app is refused until an explicit data-retirement flow exists.
 The helper accepts only registered Btrfs roots and an exact per-volume confirmation. It refuses a
 running/present workload, a destination that already exists, symlinks or non-subvolume layouts,
 and non-Btrfs roots. It creates a read-only Btrfs snapshot, sends it to the destination filesystem,
-verifies the received subvolume, applies and reads back any requested compression policy, then
+verifies the received subvolume, applies and reads back the requested compression policy (or clears
+the cloned source override when the target requests its storage-root default), then
 publishes it under the managed volume name. Btrfs send/receive carries file content, ownership,
 mode, hard links, symbolic links, xattrs, and POSIX access/default ACLs. The receive is detached
 from the source snapshot's replication identity before it is made writable. The source volume is

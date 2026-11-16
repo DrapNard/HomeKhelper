@@ -438,6 +438,8 @@ btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'co
 invoke recompress_managed_volume "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"RECOMPRESS MANAGED VOLUME $volume_container_name/app-data lzo\"}" >/dev/null
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=lzo'
 test "$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')" = "$fixture_sha256"
+invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\"}],\"confirmation\":\"SET MANAGED VOLUME COMPRESSION $volume_container_name/app-data default\"}" >/dev/null
+btrfs property get "$volume_path" compression | grep --extended-regexp --quiet '^compression=[[:space:]]*$'
 invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
 ! test -e "/var/lib/homekhelper-privileged/containers/$volume_container_name"
 

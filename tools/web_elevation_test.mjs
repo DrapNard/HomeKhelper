@@ -1303,6 +1303,40 @@ assert.ok(
   'the app must be copied before it is recreated against the new storage root',
 );
 
+const compressionEdit = imageUpdateFixture({ failCandidateStart: true });
+const defaultCompressionDefinition = compressionEdit.withImage(
+  compressionEdit.digest('b'),
+);
+delete defaultCompressionDefinition.package.deployment.volumes[0].btrfs_compression;
+await assert.rejects(
+  compressionEdit.context.updateCatalogWorkloadWithRollback(
+    compressionEdit.entry,
+    defaultCompressionDefinition,
+    'containers.docker',
+  ),
+  /candidate health startup failed.*previous workload.*restored/,
+  'a failed replacement restores the old per-volume compression policy',
+);
+const compressionEvents = compressionEdit.events.filter(
+  (event) => event.operation === 'set_managed_volume_compression',
+);
+assert.deepEqual(
+  compressionEvents.map((event) => event.input.volumes[0].btrfs_compression ?? null),
+  [null, 'zstd'],
+  'clearing a Compose compression choice applies the root default, then restores zstd on rollback',
+);
+assert.equal(
+  compressionEvents[0].input.confirmation,
+  'SET MANAGED VOLUME COMPRESSION media-app/config default',
+  'resetting a volume compression policy uses an explicit default confirmation',
+);
+assert.ok(
+  compressionEdit.events.findIndex(
+    (event) => event.operation === 'rename',
+  ) < compressionEdit.events.indexOf(compressionEvents[0]),
+  'the old workload is stopped and renamed before changing its mounted volume policy',
+);
+
 const failedAfterVolumeCopy = imageUpdateFixture({ failCandidateStart: true });
 const copyThenStartFailure = failedAfterVolumeCopy.withImage(failedAfterVolumeCopy.digest('b'));
 copyThenStartFailure.package.deployment.volumes[0].storage_root = 'archive-btrfs';

@@ -731,6 +731,14 @@ pub struct SambaAccountApply {
     pub password: String,
 }
 
+impl Drop for SambaAccountApply {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+
+        self.password.zeroize();
+    }
+}
+
 impl std::fmt::Debug for SambaAccountApply {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -3112,15 +3120,12 @@ fn validate_container_request_with_new_id_and_confirmation(
                 && new_id.is_none()
                 && volumes.len() == 1
                 && validate_container_volumes(volumes).is_ok()
-                && volumes[0].btrfs_compression.is_some()
                 && confirmation.is_some_and(|value| {
                     value
                         == format!(
                             "SET MANAGED VOLUME COMPRESSION {id}/{} {}",
                             volumes[0].name,
-                            compression_name(
-                                volumes[0].btrfs_compression.as_ref().expect("checked")
-                            )
+                            compression_confirmation_name(volumes[0].btrfs_compression.as_ref())
                         )
                 }) =>
         {
@@ -3158,6 +3163,12 @@ fn compression_name(compression: &ContainerVolumeBtrfsCompression) -> &'static s
         ContainerVolumeBtrfsCompression::Lzo => "lzo",
         ContainerVolumeBtrfsCompression::Zlib => "zlib",
     }
+}
+
+fn compression_confirmation_name(
+    compression: Option<&ContainerVolumeBtrfsCompression>,
+) -> &'static str {
+    compression.map(compression_name).unwrap_or("default")
 }
 
 fn valid_container_identifier(value: &str) -> bool {
@@ -5670,7 +5681,18 @@ mod tests {
             username: "family".into(),
             password: "line\nbreak".into(),
         };
-        assert!(validate_samba_accounts(&[invalid]).is_err());
+        let response = handle_request(
+            &PrivilegedRequest::ApplySambaAccounts {
+                accounts: vec![invalid],
+            },
+            &HelperPaths::default(),
+            &TestActions::stable(),
+        );
+        let PrivilegedResponse::Rejected { message } = response else {
+            panic!("unsafe Samba password should be rejected")
+        };
+        assert!(!message.contains("line"));
+        assert!(!message.contains("break"));
     }
 
     #[test]
@@ -6489,6 +6511,19 @@ mod tests {
             btrfs_compression: None,
             ..volume
         };
+        assert!(
+            validate_container_request_with_confirmation(
+                &ContainerAction::SetManagedVolumeCompression,
+                Some("jellyfin"),
+                None,
+                &[],
+                &[],
+                std::slice::from_ref(&no_policy),
+                None,
+                Some("SET MANAGED VOLUME COMPRESSION jellyfin/config default"),
+            )
+            .is_ok()
+        );
         assert!(
             validate_container_request_with_confirmation(
                 &ContainerAction::SetManagedVolumeCompression,
