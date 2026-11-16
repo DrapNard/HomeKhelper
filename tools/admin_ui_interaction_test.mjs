@@ -905,6 +905,50 @@ async function aclRuleEditFlow() {
   assert.equal(dialog.closed, true);
 }
 
+async function filePermissionRulesHaveIndependentIds() {
+  const dialog = { showModal() {}, close() {} };
+  const title = new ElementStub('h2');
+  const path = new ElementStub('p');
+  const rulesRoot = new ElementStub('section');
+  const seeds = [];
+  let token = 0;
+  const context = vm.createContext({
+    document: {
+      querySelector(selector) {
+        return {
+          '#file-properties-dialog': dialog,
+          '#file-properties-title': title,
+          '#file-properties-path': path,
+          '#file-properties-rules': rulesRoot,
+        }[selector];
+      },
+      createElement: (tag) => new ElementStub(tag),
+    },
+    crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++token).padStart(12, '0')}` },
+    json: async () => [],
+    displayBytes: () => '12 B',
+    filePolicyRuleApplies: () => false,
+    openRuleDialog: (seed) => seeds.push(seed),
+  });
+  vm.runInContext(`${asyncFunctionSource('openFileProperties')}\nthis.open = openFileProperties;`, context);
+
+  const file = { name: 'shared.txt', directory: false, bytes: 12, modified_unix: 0 };
+  await context.open('family/shared.txt', file);
+  rulesRoot.children.at(-1).onclick();
+  await context.open('family/shared.txt', file);
+  rulesRoot.children.at(-1).onclick();
+
+  assert.equal(seeds.length, 2);
+  assert.notEqual(
+    seeds[0].id,
+    seeds[1].id,
+    'adding a second user/group rule for the same path must not overwrite the first rule',
+  );
+  assert.match(seeds[0].id, /^file-family-shared\.txt-[A-Fa-f0-9]{32}$/);
+  assert.equal(seeds[0].resource, 'file:/family/shared.txt');
+  assert.equal(seeds[0].action, 'files.read');
+}
+
 async function sftpWorkspaceShowsLoadingState() {
   const root = new ElementStub();
   let resolvePlans;
@@ -957,6 +1001,7 @@ await partialGroupMembershipSaveReloadsCurrentState();
 await aclPriorityDenyFlow();
 await aclTrustedSubjectFlow();
 await aclRuleEditFlow();
+await filePermissionRulesHaveIndependentIds();
 await aclRuleRemovalFlow();
 await sftpWorkspaceShowsLoadingState();
 

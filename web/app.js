@@ -5138,8 +5138,9 @@ async function openFileProperties(path, entry) {
     add.textContent = 'Add permission rule';
     add.onclick = () => {
       dialog.close();
+      const pathId = path.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60) || 'root';
       openRuleDialog({
-        id: `file-${path.replace(/[^A-Za-z0-9._-]/g, '-')}`,
+        id: `file-${pathId}-${crypto.randomUUID().replaceAll('-', '')}`,
         resource: scopedResource,
         action: entry.directory ? 'files.read' : 'files.read',
       });
