@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_module_vpn_dns::{VpnDnsAssignment, VpnDnsTransport, load_assignments};
+use homekhelper_module_vpn_dns::{
+    VpnDnsAssignment, VpnDnsTransport, clear_transport_delivery, load_assignments,
+    record_transport_delivery,
+};
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
@@ -320,12 +323,14 @@ impl OpenVpnPlugin {
             .as_ref()
             .ok_or_else(|| anyhow!("OpenVPN privileged apply is unavailable"))?
             .remove_client(id.into())
-            .await
+            .await?;
+        clear_transport_delivery(&self.store()?, VpnDnsTransport::Openvpn, id)
     }
 
     async fn apply_client_dns(&self, id: &str) -> Result<()> {
         validate_id(id)?;
-        let assignments = load_assignments(&self.store()?)?;
+        let state = self.store()?;
+        let assignments = load_assignments(&state)?;
         let scoped: Vec<VpnDnsAssignment> = assignments
             .into_iter()
             .filter(|assignment| {
@@ -334,19 +339,19 @@ impl OpenVpnPlugin {
             })
             .collect();
         if scoped.is_empty() {
-            return self
-                .applier
+            self.applier
                 .as_ref()
                 .ok_or_else(|| anyhow!("OpenVPN privileged apply is unavailable"))?
                 .clear_client_dns(id.to_owned())
-                .await;
+                .await?;
+            return record_transport_delivery(&state, VpnDnsTransport::Openvpn, id, &scoped);
         }
         let mut resolvers = Vec::new();
         let mut domains = Vec::new();
-        for assignment in scoped {
-            for resolver in assignment.resolvers {
-                if !resolvers.contains(&resolver) {
-                    resolvers.push(resolver);
+        for assignment in &scoped {
+            for resolver in &assignment.resolvers {
+                if !resolvers.contains(resolver) {
+                    resolvers.push(*resolver);
                 }
             }
             let domain = format!("~{}", assignment.domain);
@@ -358,7 +363,8 @@ impl OpenVpnPlugin {
             .as_ref()
             .ok_or_else(|| anyhow!("OpenVPN privileged apply is unavailable"))?
             .apply_client_dns(id.to_owned(), resolvers, domains)
-            .await
+            .await?;
+        record_transport_delivery(&state, VpnDnsTransport::Openvpn, id, &scoped)
     }
 
     async fn apply_client_plan(&self, id: &str) -> Result<()> {
@@ -966,6 +972,17 @@ mod tests {
             .await
             .unwrap();
 
+        let applied: serde_json::Value = serde_json::from_str(
+            &state
+                .get("vpn.dns.applied-assignments", "family-zone")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(applied["transport"], "openvpn");
+        assert_eq!(applied["interface_id"], "laptop");
+        assert_eq!(applied["assignment"]["domain"], "family.example.test");
+
         assert_eq!(
             applier.client_dns.lock().unwrap().as_slice(),
             &[ClientDnsApply {
@@ -984,6 +1001,7 @@ mod tests {
     async fn stopping_client_with_same_id_does_not_remove_server_plan_or_runtime() {
         let secrets = Arc::new(TestSecrets::default());
         let applier = Arc::new(TestApplier::default());
+        let state = StateStore::open(":memory:").unwrap();
         let plugin = OpenVpnPlugin::with_secret_store_and_applier(
             "/run/openvpn.sock",
             secrets.clone(),
@@ -993,7 +1011,7 @@ mod tests {
         plugin
             .init(PluginContext {
                 events: EventBus::default(),
-                state: StateStore::open(":memory:").unwrap(),
+                state: state.clone(),
             })
             .await
             .unwrap();
@@ -1029,6 +1047,30 @@ mod tests {
             .invoke("apply_client_plan", serde_json::json!({"id":"home"}))
             .await
             .unwrap();
+        let assignment = VpnDnsAssignment {
+            id: "home-dns".into(),
+            domain: "home.example.test".into(),
+            resolvers: vec!["10.8.0.53".parse().unwrap()],
+            transport: VpnDnsTransport::Openvpn,
+            interface_id: Some("home".into()),
+        };
+        state
+            .put(
+                "vpn.dns.assignments",
+                &assignment.id,
+                &serde_json::to_string(&assignment).unwrap(),
+            )
+            .unwrap();
+        plugin
+            .invoke("apply_client_dns", serde_json::json!({"id":"home"}))
+            .await
+            .unwrap();
+        assert!(
+            state
+                .get("vpn.dns.applied-assignments", "home-dns")
+                .unwrap()
+                .is_some()
+        );
 
         plugin
             .invoke("stop_client", serde_json::json!({"id":"home"}))
@@ -1040,5 +1082,11 @@ mod tests {
         assert!(applier.removed_servers.lock().unwrap().is_empty());
         assert_eq!(applier.removed_clients.lock().unwrap().as_slice(), ["home"]);
         assert_eq!(plugin.plan("home").unwrap().id, "home");
+        assert!(
+            state
+                .get("vpn.dns.applied-assignments", "home-dns")
+                .unwrap()
+                .is_none()
+        );
     }
 }

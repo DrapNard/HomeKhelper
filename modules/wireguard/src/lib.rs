@@ -1,6 +1,8 @@
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_module_vpn_dns::{VpnDnsTransport, load_assignments};
+use homekhelper_module_vpn_dns::{
+    VpnDnsTransport, clear_transport_delivery, load_assignments, record_transport_delivery,
+};
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
@@ -212,8 +214,8 @@ impl WireGuardPlugin {
 
     async fn apply_plan(&self, name: &str) -> Result<()> {
         interface_name(name)?;
-        let plan: WireGuardInterfacePlan = self
-            .store()?
+        let state = self.store()?;
+        let plan: WireGuardInterfacePlan = state
             .get(CONFIG_NAMESPACE, name)?
             .ok_or_else(|| anyhow!("WireGuard interface plan does not exist"))
             .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
@@ -228,7 +230,7 @@ impl WireGuardPlugin {
             .ok_or_else(|| anyhow!("WireGuard private key is not present in SecretStore"))?;
         let private_key = String::from_utf8(private_key)
             .map_err(|_| anyhow!("WireGuard private key is not valid UTF-8"))?;
-        let assignments = load_assignments(&self.store()?)?;
+        let assignments = load_assignments(&state)?;
         let dns_assignments = assignments
             .into_iter()
             .filter(|assignment| {
@@ -252,6 +254,7 @@ impl WireGuardPlugin {
             .applier
             .as_ref()
             .ok_or_else(|| anyhow!("WireGuard privileged apply is unavailable"))?;
+        let interface_name = plan.name.clone();
         applier
             .apply(WireGuardInterfaceApply {
                 name: plan.name,
@@ -270,7 +273,13 @@ impl WireGuardPlugin {
                 dns_resolvers,
                 dns_domains,
             })
-            .await
+            .await?;
+        record_transport_delivery(
+            &state,
+            VpnDnsTransport::Wireguard,
+            &interface_name,
+            &dns_assignments,
+        )
     }
 }
 
@@ -598,6 +607,7 @@ impl Plugin for WireGuardPlugin {
                     .ok_or_else(|| anyhow!("WireGuard runtime apply is not configured"))?
                     .remove(name.to_owned())
                     .await?;
+                clear_transport_delivery(&self.store()?, VpnDnsTransport::Wireguard, name)?;
                 Ok(serde_json::json!({"stopped": name}))
             }
             _ => bail!("unknown WireGuard operation or invalid input"),
@@ -897,6 +907,23 @@ mod tests {
             .invoke("apply_plan", serde_json::json!({"name":"wg-other"}))
             .await
             .unwrap();
+
+        for assignment_id in ["home", "other"] {
+            let applied: serde_json::Value = serde_json::from_str(
+                &state
+                    .get("vpn.dns.applied-assignments", assignment_id)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(applied["transport"], "wireguard");
+        }
+        assert!(
+            state
+                .get("vpn.dns.applied-assignments", "pending-openvpn")
+                .unwrap()
+                .is_none()
+        );
 
         assert_eq!(
             applier.dns.lock().unwrap().as_slice(),

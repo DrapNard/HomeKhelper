@@ -20,6 +20,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const NAMESPACE: &str = "vpn.dns.assignments";
+const APPLIED_NAMESPACE: &str = "vpn.dns.applied-assignments";
 const CONFIG_NAMESPACE: &str = "vpn.dns.provider-config";
 const CONFIG_KEY: &str = "tailscale";
 const OWNED_NAMESPACE: &str = "vpn.dns.tailscale.owned";
@@ -328,6 +329,7 @@ struct DeliveryContract {
     required_provider_id: &'static str,
     delivery_scope: &'static str,
     delivery_applied: bool,
+    delivery_last_applied_matches_intent: bool,
     delivery_reason: &'static str,
 }
 
@@ -338,6 +340,7 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             required_provider_id: "dns.unbound",
             delivery_scope: "local_resolver",
             delivery_applied: false,
+            delivery_last_applied_matches_intent: false,
             delivery_reason: "The Unbound provider must apply this provider-neutral assignment.",
         },
         VpnDnsTransport::Wireguard if assignment.interface_id.is_some() => DeliveryContract {
@@ -345,6 +348,7 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             required_provider_id: "vpn.wireguard",
             delivery_scope: "managed_interface",
             delivery_applied: false,
+            delivery_last_applied_matches_intent: false,
             delivery_reason: "The WireGuard provider must apply this assignment to its managed interface.",
         },
         VpnDnsTransport::Wireguard => DeliveryContract {
@@ -352,6 +356,7 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             required_provider_id: "vpn.wireguard",
             delivery_scope: "managed_interface",
             delivery_applied: false,
+            delivery_last_applied_matches_intent: false,
             delivery_reason: "Select an exact HomeKhelper-managed WireGuard interface before delivery.",
         },
         VpnDnsTransport::Openvpn if assignment.interface_id.is_some() => DeliveryContract {
@@ -359,6 +364,7 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             required_provider_id: "vpn.openvpn",
             delivery_scope: "managed_client_tunnel",
             delivery_applied: false,
+            delivery_last_applied_matches_intent: false,
             delivery_reason: "The OpenVPN provider must apply this assignment to its managed client tunnel.",
         },
         VpnDnsTransport::Openvpn => DeliveryContract {
@@ -366,6 +372,7 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             required_provider_id: "vpn.openvpn",
             delivery_scope: "managed_client_tunnel",
             delivery_applied: false,
+            delivery_last_applied_matches_intent: false,
             delivery_reason: "Select an exact HomeKhelper-managed OpenVPN client before delivery.",
         },
         VpnDnsTransport::Tailnet => DeliveryContract {
@@ -373,9 +380,102 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             required_provider_id: "vpn.tailnet",
             delivery_scope: "tailnet_control_plane",
             delivery_applied: false,
+            delivery_last_applied_matches_intent: false,
             delivery_reason: "A configured Tailnet control-plane provider is required; local client status cannot apply split-DNS policy.",
         },
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct AppliedTransportAssignment {
+    transport: VpnDnsTransport,
+    interface_id: String,
+    assignment: VpnDnsAssignment,
+}
+
+/// Record the exact assignments carried by a successful, typed VPN provider apply. This records
+/// the last successful configuration only; it does not claim that the tunnel is currently up.
+pub fn record_transport_delivery(
+    state: &StateStore,
+    transport: VpnDnsTransport,
+    interface_id: &str,
+    assignments: &[VpnDnsAssignment],
+) -> Result<()> {
+    if !matches!(
+        &transport,
+        VpnDnsTransport::Wireguard | VpnDnsTransport::Openvpn
+    ) || interface_id.is_empty()
+        || interface_id.len() > 63
+    {
+        bail!("VPN DNS delivery binding is invalid")
+    }
+    for assignment in assignments {
+        validate_assignment(assignment)?;
+        if assignment.transport != transport
+            || assignment.interface_id.as_deref() != Some(interface_id)
+        {
+            bail!("VPN DNS assignment does not match the applied tunnel binding")
+        }
+    }
+    let applied: Vec<_> = state
+        .list(APPLIED_NAMESPACE)?
+        .into_iter()
+        .map(|(id, raw)| {
+            let value: AppliedTransportAssignment = serde_json::from_str(&raw)?;
+            Ok((id, value))
+        })
+        .collect::<Result<_>>()?;
+    for assignment in assignments {
+        state.put(
+            APPLIED_NAMESPACE,
+            &assignment.id,
+            &serde_json::to_string(&AppliedTransportAssignment {
+                transport: transport.clone(),
+                interface_id: interface_id.to_owned(),
+                assignment: assignment.clone(),
+            })?,
+        )?;
+    }
+    let current_ids: BTreeSet<_> = assignments.iter().map(|item| item.id.as_str()).collect();
+    for (id, previous) in applied {
+        if previous.transport == transport
+            && previous.interface_id == interface_id
+            && !current_ids.contains(id.as_str())
+        {
+            state.delete(APPLIED_NAMESPACE, &id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Forget the last-applied marker only after the corresponding managed tunnel has been removed.
+pub fn clear_transport_delivery(
+    state: &StateStore,
+    transport: VpnDnsTransport,
+    interface_id: &str,
+) -> Result<()> {
+    if !matches!(
+        &transport,
+        VpnDnsTransport::Wireguard | VpnDnsTransport::Openvpn
+    ) || interface_id.is_empty()
+        || interface_id.len() > 63
+    {
+        bail!("VPN DNS delivery binding is invalid")
+    }
+    let applied: Vec<_> = state
+        .list(APPLIED_NAMESPACE)?
+        .into_iter()
+        .map(|(id, raw)| {
+            let value: AppliedTransportAssignment = serde_json::from_str(&raw)?;
+            Ok((id, value))
+        })
+        .collect::<Result<_>>()?;
+    for (id, value) in applied {
+        if value.transport == transport && value.interface_id == interface_id {
+            state.delete(APPLIED_NAMESPACE, &id)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -712,11 +812,36 @@ impl VpnDnsPlugin {
             .tailscale_config()?
             .is_some_and(|config| config.enabled);
         let tailscale_state = self.tailscale_sync_state()?;
+        let applied_transports: BTreeMap<String, AppliedTransportAssignment> = self
+            .store()?
+            .list(APPLIED_NAMESPACE)?
+            .into_iter()
+            .map(|(id, raw)| Ok((id, serde_json::from_str(&raw)?)))
+            .collect::<Result<_>>()?;
         self.list()?
             .into_iter()
             .map(|assignment| {
                 let mut value = serde_json::to_value(&assignment)?;
                 let mut contract = delivery_contract(&assignment);
+                if let Some(applied) = applied_transports.get(&assignment.id)
+                    && applied.assignment == assignment
+                    && applied.transport == assignment.transport
+                    && assignment.interface_id.as_deref() == Some(applied.interface_id.as_str())
+                {
+                    match &assignment.transport {
+                        VpnDnsTransport::Wireguard => {
+                            contract.delivery_status = "wireguard_last_applied";
+                            contract.delivery_last_applied_matches_intent = true;
+                            contract.delivery_reason = "The HomeKhelper WireGuard provider last applied this matching assignment. Live tunnel state is not probed by vpn.dns.";
+                        }
+                        VpnDnsTransport::Openvpn => {
+                            contract.delivery_status = "openvpn_last_applied";
+                            contract.delivery_last_applied_matches_intent = true;
+                            contract.delivery_reason = "The HomeKhelper OpenVPN provider last applied this matching assignment. Live tunnel state is not probed by vpn.dns.";
+                        }
+                        VpnDnsTransport::Any | VpnDnsTransport::Tailnet => {}
+                    }
+                }
                 if assignment.transport == VpnDnsTransport::Tailnet {
                     if tailscale_enabled {
                         if tailscale_state
@@ -726,6 +851,7 @@ impl VpnDnsPlugin {
                         {
                             contract.delivery_status = "tailscale_applied";
                             contract.delivery_applied = true;
+                            contract.delivery_last_applied_matches_intent = true;
                             contract.delivery_reason = "The Tailscale provider last verified these split-DNS values in the control plane.";
                         } else {
                             contract.delivery_status = "tailscale_apply_required";
@@ -778,8 +904,8 @@ impl Plugin for VpnDnsPlugin {
 
     fn operations(&self) -> Vec<PluginOperation> {
         vec![
-            PluginOperation { id: "list".into(), title: "List VPN DNS assignments".into(), description: "List desired private split-DNS assignments with their required provider, delivery scope and applied state.".into(), kind: OperationKind::Query, capability: "vpn.dns.view".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "upsert".into(), title: "Create or update VPN DNS assignment".into(), description: "Persist validated private-DNS intent; this does not apply it. WireGuard and OpenVPN require an exact managed tunnel binding. Tailnet DNS requires an explicit provider that can update the Tailnet control plane; local Tailscale status is identity-only and never counts as delivery. The list operation reports the required provider, scope, and unapplied state.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({"id":"home","domain":"home.example.test","resolvers":["100.64.0.53"],"transport":"tailnet"}) },
+            PluginOperation { id: "list".into(), title: "List VPN DNS assignments".into(), description: "List desired private split-DNS assignments with their provider, scope, last-apply match, and live-state limits.".into(), kind: OperationKind::Query, capability: "vpn.dns.view".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "upsert".into(), title: "Create or update VPN DNS assignment".into(), description: "Persist validated private-DNS intent; this does not apply it. WireGuard and OpenVPN require an exact managed tunnel binding and an explicit provider apply. Tailnet DNS requires an explicit provider that can update the Tailnet control plane; local Tailscale status is identity-only and never counts as delivery. The list operation compares tunnel intent to the last successful provider apply but does not probe live tunnel state.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({"id":"home","domain":"home.example.test","resolvers":["100.64.0.53"],"transport":"tailnet"}) },
             PluginOperation { id: "configure_tailscale".into(), title: "Configure Tailscale DNS provider".into(), description: "Explicitly enable Tailscale split-DNS delivery for one validated tailnet domain. Store the OAuth client secret in SecretStore and provide its opaque key reference plus the non-secret client ID here. The provider requests a short-lived OAuth token with exactly the dns scope. Headscale is not configured by this operation.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({"enabled":true,"tailnet_domain":"example.com","oauth_client_id":"example-client-id","client_secret_key":"tailscale-dns-client-secret"}) },
             PluginOperation { id: "apply_tailscale".into(), title: "Apply Tailscale split-DNS assignments".into(), description: "Read, patch and verify only HomeKhelper-managed split-DNS domains in the configured Tailscale tailnet. Existing unrelated entries are preserved; conflicting external edits fail closed. Requires authorization to use the referenced SecretStore token.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "remove".into(), title: "Remove VPN DNS assignment".into(), description: "Remove one desired private-DNS assignment.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({"id":"home"}) },
@@ -862,7 +988,9 @@ impl Plugin for VpnDnsPlugin {
                 if !valid_id(id) {
                     bail!("VPN DNS assignment identifier is invalid")
                 }
-                self.store()?.delete(NAMESPACE, id)?;
+                let state = self.store()?;
+                state.delete(NAMESPACE, id)?;
+                state.delete(APPLIED_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed": id}))
             }
             _ => bail!("unknown VPN DNS operation"),
@@ -1175,6 +1303,88 @@ mod tests {
                 .unwrap()
                 .contains("Headscale")
         );
+    }
+
+    #[tokio::test]
+    async fn delivery_status_reports_last_provider_apply_without_claiming_live_tunnel_state() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = VpnDnsPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let mut wireguard = assignment();
+        wireguard.id = "wg-home".into();
+        wireguard.transport = VpnDnsTransport::Wireguard;
+        wireguard.interface_id = Some("wg-home".into());
+        let mut openvpn = assignment();
+        openvpn.id = "ovpn-laptop".into();
+        openvpn.transport = VpnDnsTransport::Openvpn;
+        openvpn.interface_id = Some("laptop".into());
+        for item in [&wireguard, &openvpn] {
+            state
+                .put(NAMESPACE, &item.id, &serde_json::to_string(item).unwrap())
+                .unwrap();
+        }
+        record_transport_delivery(
+            &state,
+            VpnDnsTransport::Wireguard,
+            "wg-home",
+            std::slice::from_ref(&wireguard),
+        )
+        .unwrap();
+        record_transport_delivery(
+            &state,
+            VpnDnsTransport::Openvpn,
+            "laptop",
+            std::slice::from_ref(&openvpn),
+        )
+        .unwrap();
+
+        let status = plugin.delivery_status().unwrap();
+        for (id, expected_status) in [
+            ("wg-home", "wireguard_last_applied"),
+            ("ovpn-laptop", "openvpn_last_applied"),
+        ] {
+            let item = status.iter().find(|item| item["id"] == id).unwrap();
+            assert_eq!(item["delivery_status"], expected_status);
+            assert_eq!(item["delivery_last_applied_matches_intent"], true);
+            assert_eq!(item["delivery_applied"], false);
+            assert!(
+                item["delivery_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not probed")
+            );
+        }
+
+        wireguard.resolvers = vec!["100.64.0.54".parse().unwrap()];
+        state
+            .put(
+                NAMESPACE,
+                &wireguard.id,
+                &serde_json::to_string(&wireguard).unwrap(),
+            )
+            .unwrap();
+        let status = plugin.delivery_status().unwrap();
+        let wireguard_status = status.iter().find(|item| item["id"] == "wg-home").unwrap();
+        assert_eq!(
+            wireguard_status["delivery_status"],
+            "wireguard_apply_required"
+        );
+        assert_eq!(
+            wireguard_status["delivery_last_applied_matches_intent"],
+            false
+        );
+
+        plugin
+            .invoke("remove", serde_json::json!({"id":"wg-home"}))
+            .await
+            .unwrap();
+        assert!(state.get(APPLIED_NAMESPACE, "wg-home").unwrap().is_none());
     }
 
     #[test]
