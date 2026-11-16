@@ -101,6 +101,12 @@ case "$mode" in
         command -v runuser >/dev/null || fail 'runuser is required'
         [[ -x /usr/bin/corec ]] || fail '/usr/bin/corec is not installed'
         id --user homekhelper-builder >/dev/null 2>&1 || fail 'install HomeKhelper before configuring the builder'
+        if systemctl is-active --quiet homekhelper-builder.service; then
+            fail 'builder service is already active without a fresh bootstrap; inspect it before retrying'
+        fi
+        if systemctl is-enabled --quiet homekhelper-builder.service; then
+            fail 'builder service is already enabled without a fresh bootstrap; inspect it before retrying'
+        fi
 
         builder_directory=/etc/homekhelper-builder
         [[ ! -e $builder_directory && ! -L $builder_directory ]] \
@@ -108,16 +114,77 @@ case "$mode" in
         [[ ! -L /var/cache/homekhelper-builder \
             && ! -L /var/cache/homekhelper-builder/bases ]] \
             || fail 'builder cache paths must not be symbolic links'
-        install --directory --owner root --group homekhelper-builder --mode 0750 "$builder_directory"
-        install --directory --owner root --group root --mode 0755 /var/cache/homekhelper-builder
-        install --directory --owner homekhelper-builder --group homekhelper-builder --mode 0700 \
-            /var/cache/homekhelper-builder/bases
+
+        builder_setup_complete=0
+        builder_directory_created=0
+        builder_cache_root_created=0
+        builder_base_cache_created=0
+        builder_service_activation_attempted=0
+        imported_base_id=''
+        stage=''
+        builder_setup_cleanup() {
+            local status=$?
+            local cleanup_safe=1
+            if [[ -n ${stage:-} && -e $stage ]]; then
+                rm -rf -- "$stage" || printf 'HomeKhelper builder setup: could not remove staging directory %s\n' "$stage" >&2
+            fi
+            if [[ ${builder_setup_complete:-0} != 1 ]]; then
+                if [[ ${builder_service_activation_attempted:-0} == 1 ]]; then
+                    systemctl disable --now homekhelper-builder.service >/dev/null 2>&1 || true
+                    systemctl daemon-reload >/dev/null 2>&1 || true
+                    if systemctl is-active --quiet homekhelper-builder.service \
+                        || systemctl is-enabled --quiet homekhelper-builder.service; then
+                        cleanup_safe=0
+                        printf 'HomeKhelper builder setup: service is still active or enabled; preserving its configuration for recovery\n' >&2
+                    fi
+                fi
+                if [[ $cleanup_safe == 1 ]]; then
+                    if [[ -n ${imported_base_id:-} ]]; then
+                        rm -rf -- "/var/cache/homekhelper-builder/bases/$imported_base_id" \
+                            || printf 'HomeKhelper builder setup: could not remove imported base %s\n' "$imported_base_id" >&2
+                    fi
+                    if [[ ${builder_directory_created:-0} == 1 ]]; then
+                        rm -rf -- "$builder_directory" \
+                            || printf 'HomeKhelper builder setup: could not remove configuration directory %s\n' "$builder_directory" >&2
+                    fi
+                    if [[ ${builder_base_cache_created:-0} == 1 ]]; then
+                        rmdir /var/cache/homekhelper-builder/bases 2>/dev/null || true
+                    fi
+                    if [[ ${builder_cache_root_created:-0} == 1 ]]; then
+                        rmdir /var/cache/homekhelper-builder 2>/dev/null || true
+                    fi
+                fi
+            fi
+            exit "$status"
+        }
+        trap builder_setup_cleanup EXIT
+
+        mkdir -- "$builder_directory"
+        builder_directory_created=1
+        chown root:homekhelper-builder "$builder_directory"
+        chmod 0750 "$builder_directory"
+        if [[ ! -e /var/cache/homekhelper-builder ]]; then
+            mkdir -- /var/cache/homekhelper-builder
+            builder_cache_root_created=1
+            chown root:root /var/cache/homekhelper-builder
+            chmod 0755 /var/cache/homekhelper-builder
+        else
+            [[ -d /var/cache/homekhelper-builder ]] \
+                || fail 'builder cache root must be a real directory'
+        fi
+        if [[ ! -e /var/cache/homekhelper-builder/bases ]]; then
+            mkdir -- /var/cache/homekhelper-builder/bases
+            builder_base_cache_created=1
+            chown homekhelper-builder:homekhelper-builder /var/cache/homekhelper-builder/bases
+            chmod 0700 /var/cache/homekhelper-builder/bases
+        else
+            [[ -d /var/cache/homekhelper-builder/bases ]] \
+                || fail 'builder base cache must be a real directory'
+        fi
 
         stage=$(mktemp -d "$builder_directory/.setup.XXXXXXXX")
         chmod 0700 "$stage"
         chown homekhelper-builder:homekhelper-builder "$stage"
-        cleanup() { rm -rf -- "$stage"; }
-        trap cleanup EXIT
         install --owner homekhelper-builder --group homekhelper-builder --mode 0600 \
             "$generation_key" "$stage/generation.key"
         /usr/bin/corec builder-public-key --private-key "$stage/generation.key" \
@@ -150,6 +217,7 @@ case "$mode" in
         runuser --user homekhelper-builder -- /usr/bin/corec builder-import-base "$base_generation" \
             --base-cache /var/cache/homekhelper-builder/bases \
             --trusted-public-key "$stage/generation.pub"
+        imported_base_id=$base_id
 
         install --owner homekhelper-builder --group homekhelper-builder --mode 0600 \
             "$stage/generation.key" "$builder_directory/generation.key"
@@ -177,9 +245,11 @@ HOMEKHELPER_BUILDER_AUTH_TOKEN_FILE=$builder_directory/auth.token
 HOMEKHELPER_BUILDER_BOOTSTRAP_BASE_GENERATION_ID=$base_id
 EOF
         systemctl daemon-reload
+        builder_service_activation_attempted=1
         systemctl enable --now homekhelper-builder.service
         systemctl is-active --quiet homekhelper-builder.service \
             || fail 'builder service did not become active; inspect journalctl -u homekhelper-builder.service'
+        builder_setup_complete=1
         printf 'Builder service: active (loopback 127.0.0.1:9444)\n'
         printf 'Response public key for the client: %s/response.pub\n' "$builder_directory"
         printf 'Transfer the bearer token securely from %s/auth.token to each client host.\n' "$builder_directory"

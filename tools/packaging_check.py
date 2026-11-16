@@ -139,9 +139,23 @@ def check_optional_builder_deployment() -> None:
         "corec builder-keygen", "corec builder-public-key", "corec builder-import-base",
         "systemctl enable --now homekhelper-builder.service",
         "HOMEKHELPER_PLUGIN_BUILDER_URL", "HTTPS_URL",
+        "trap builder_setup_cleanup EXIT",
+        "builder_setup_complete=0",
+        "builder_service_activation_attempted=1",
+        "builder_setup_complete=1",
+        "systemctl disable --now homekhelper-builder.service",
     ):
         if required not in setup:
             raise RuntimeError(f"explicit builder deployment flow is missing {required}")
+    if (
+        "if systemctl is-active --quiet homekhelper-builder.service \\\n                        || systemctl is-enabled --quiet homekhelper-builder.service;"
+        not in setup
+    ):
+        raise RuntimeError("builder setup rollback must preserve configuration for an active or enabled unit")
+    if setup.index("imported_base_id=$base_id") < setup.index("corec builder-import-base"):
+        raise RuntimeError("builder bootstrap must track the base only after a successful import")
+    if setup.index("builder_service_activation_attempted=1") > setup.index("systemctl enable --now homekhelper-builder.service"):
+        raise RuntimeError("builder bootstrap must arm rollback before enabling the service")
     proxy = (ROOT / "packaging/reverse-proxy/nginx/homekhelper-builder.conf").read_text()
     for required in ("listen 443 ssl", "allow 203.0.113.10/32", "deny all", "127.0.0.1:9444"):
         if required not in proxy:
