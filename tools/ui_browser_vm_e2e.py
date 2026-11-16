@@ -999,6 +999,7 @@ def main() -> None:
                         .some(button => button.textContent.trim() === 'Remove administrator'),
                       'Promoted administrator role',
                     );
+                    const rolePromotionSaved = browserUserRow().getAttribute('aria-label').includes('administrator');
                     administratorButton = [...browserUserRow().querySelectorAll('button')]
                       .find(button => button.textContent.trim() === 'Remove administrator');
                     if (!administratorButton) throw new Error('Administrator demotion action did not render');
@@ -1008,6 +1009,45 @@ def main() -> None:
                         .some(button => button.textContent.trim() === 'Make administrator'),
                       'Demoted administrator role',
                     );
+                    const roleDemotionSaved = !browserUserRow().getAttribute('aria-label').includes('administrator');
+                    const directoryBeforeLastAdminCheck = await fetch('/api/v1/users').then(response => response.json());
+                    const enabledAdministrators = directoryBeforeLastAdminCheck
+                      .filter(user => user.enabled && user.roles.includes('administrator'));
+                    const activeSession = await fetch('/api/v1/auth/session').then(response => response.json());
+                    if (enabledAdministrators.length !== 1
+                      || enabledAdministrators[0].username !== activeSession.subject?.username) {
+                      throw new Error('Last-admin browser check requires the signed-in account to be the sole enabled administrator');
+                    }
+                    const currentAdminRow = [...document.querySelectorAll('#server-users .setting-row')]
+                      .find(row => row.dataset.username === activeSession.subject.username);
+                    const removeLastAdmin = currentAdminRow && [...currentAdminRow.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Remove administrator');
+                    if (!removeLastAdmin) throw new Error('Last administrator action did not render');
+                    const originalFetch = window.fetch;
+                    let finalAdminResponseStatus = null;
+                    window.fetch = async (input, init = {}) => {
+                      const response = await originalFetch.call(window, input, init);
+                      if (input === `/api/v1/users/${encodeURIComponent(activeSession.subject.username)}`
+                        && init.method === 'PATCH'
+                        && JSON.parse(init.body || '{}').administrator === false) {
+                        finalAdminResponseStatus = response.status;
+                      }
+                      return response;
+                    };
+                    removeLastAdmin.click();
+                    await waitFor(
+                      () => finalAdminResponseStatus !== null,
+                      'final administrator update response',
+                    );
+                    window.fetch = originalFetch;
+                    const currentAdminAfterAttempt = (await fetch('/api/v1/users').then(response => response.json()))
+                      .find(user => user.username === activeSession.subject.username);
+                    const finalAdminProtection = finalAdminResponseStatus === 400
+                      && currentAdminAfterAttempt?.enabled
+                      && currentAdminAfterAttempt.roles.includes('administrator')
+                      && (await fetch('/api/v1/auth/session')).status === 200
+                      && [...(currentAdminRow?.querySelectorAll('button') || [])]
+                        .some(button => button.textContent.trim() === 'Remove administrator');
                     const resetPassword = [...document.querySelectorAll('#server-users .setting-row')]
                       .find(row => row.textContent.includes('browser-e2e-user'))
                       ?.querySelectorAll('button');
@@ -1040,6 +1080,7 @@ def main() -> None:
                     await delay(350);
                     const membershipSaved = (await fetch('/api/v1/users').then(response => response.json()))
                       .some(user => user.username === 'browser-e2e-user' && user.groups.includes('browser-e2e-group'));
+                    if (!membershipSaved) throw new Error('User membership in the access group did not persist');
                     const csrf = sessionStorage.getItem('homekhelper.csrf');
                     const request = (url, options = {}) => fetch(url, {
                       ...options, credentials: 'same-origin',
@@ -1143,7 +1184,10 @@ def main() -> None:
                     const subject = accessCard?.closest('#server-acl').querySelector('.access-subject');
                     const resource = accessCard?.querySelector('select');
                     if (!accessCard || !subject || !resource) throw new Error('Apps quick access did not render');
-                    subject.value = 'user:browser-e2e-user';
+                    if (![...subject.options].some(option => option.value === 'group:browser-e2e-group')) {
+                      throw new Error('Apps quick access did not offer the assigned group');
+                    }
+                    subject.value = 'group:browser-e2e-group';
                     resource.value = [...resource.options]
                       .find(option => JSON.parse(option.value).resource === 'app:browser-e2e-access')?.value;
                     const allow = [...accessCard.querySelectorAll('button')]
@@ -1160,7 +1204,7 @@ def main() -> None:
                     for (let attempt = 0; attempt < 40; attempt += 1) {
                       const currentRules = await fetch('/api/v1/policy/rules').then(response => response.json());
                       appsWorkspaceRuleSaved = currentRules.some(rule => rule.resource === 'plugin:apps.core'
-                        && rule.action === 'plugin.view' && rule.subject?.user === 'browser-e2e-user');
+                        && rule.action === 'plugin.view' && rule.subject?.group === 'browser-e2e-group');
                       if (appsWorkspaceRuleSaved) break;
                       await delay(50);
                     }
@@ -1170,14 +1214,15 @@ def main() -> None:
                       fetch('/api/v1/groups').then(response => response.json()),
                       fetch('/api/v1/policy/rules').then(response => response.json()),
                     ]);
-                    const adminFlow = appsSettingsLoaded && networkSettingsLoaded && resetPasswordResult.status === 200 && membershipSaved
+                    const adminFlow = appsSettingsLoaded && networkSettingsLoaded && resetPasswordResult.status === 200
+                      && rolePromotionSaved && roleDemotionSaved && finalAdminProtection && membershipSaved
                       && users.some(user => user.username === 'browser-e2e-user')
                       && groups.some(group => group.name === 'browser-e2e-group')
                       && accessAppSaved.status === 200
                       && rules.some(rule => rule.resource === 'app:browser-e2e-access'
-                        && rule.action === 'app.view' && rule.subject?.user === 'browser-e2e-user')
+                        && rule.action === 'app.view' && rule.subject?.group === 'browser-e2e-group')
                       && rules.some(rule => rule.resource === 'plugin:apps.core'
-                        && rule.action === 'plugin.view' && rule.subject?.user === 'browser-e2e-user');
+                        && rule.action === 'plugin.view' && rule.subject?.group === 'browser-e2e-group');
                     settings.close();
                     document.querySelector('[data-action="add-app"]').click();
                     const form = document.querySelector('#add-app-form');
@@ -2407,10 +2452,12 @@ def main() -> None:
                       headers: {'x-csrf-token': csrf, ...(options.headers || {})}
                     });
                     const rules = await request('/api/v1/policy/rules').then(response => response.json());
-                    const removable = rules.filter(rule => rule.subject?.user === 'browser-e2e-user'
-                      && (rule.resource === 'app:browser-e2e-access' || rule.resource === 'plugin:apps.core'
-                        || rule.resource === 'plugin:files.core' || rule.resource === 'file:/'
-                        || rule.resource === 'file:/browser-e2e-acl-note.txt'))
+                    const removable = rules.filter(rule =>
+                      (rule.subject?.user === 'browser-e2e-user'
+                        && (rule.resource === 'plugin:files.core' || rule.resource === 'file:/'
+                          || rule.resource === 'file:/browser-e2e-acl-note.txt'))
+                      || (rule.subject?.group === 'browser-e2e-group'
+                        && (rule.resource === 'app:browser-e2e-access' || rule.resource === 'plugin:apps.core')))
                       .concat(rules.filter(rule => rule.id === 'browser-e2e-folder-group-read'));
                     const responses = await Promise.all([
                       request('/api/v1/plugins/apps.core/operations/remove', {
