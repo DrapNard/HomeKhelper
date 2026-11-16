@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Prove flattened CDP auto-attach observes exact iframe and worker WebSockets."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+from ui_browser_vm_e2e import DevTools, evaluate, page_websocket_url
+
+
+class Fixture(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, _request: object, _client_address: object) -> None:
+        # Browsers can close keep-alive probes during teardown; these are not
+        # fixture failures and should not print exception traces.
+        pass
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        if self.headers.get("Upgrade", "").lower() == "websocket":
+            self._websocket()
+            return
+        if self.path == "/":
+            body = b'''<!doctype html><iframe src="http://iframe.other.test:PORT/frame"></iframe>
+<script>const s=new WebSocket("ws://editor.fixture.test:PORT/page");
+s.onopen=()=>setTimeout(()=>s.close(),250);</script>'''.replace(b"PORT", str(self.server.server_port).encode())
+        elif self.path == "/frame":
+            body = b'''<!doctype html><script>
+const a=new WebSocket("ws://editor.fixture.test:PORT/iframe-socket");
+const worker=new Worker(URL.createObjectURL(new Blob([
+  'const s=new WebSocket("ws://editor.fixture.test:PORT/worker-socket");'
+],{type:"text/javascript"})));
+</script>'''.replace(b"PORT", str(self.server.server_port).encode())
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _websocket(self) -> None:
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key:
+            self.send_error(400)
+            return
+        accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        ).decode()
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        try:
+            self.wfile.write(b"\x81\x02ok")
+            self.wfile.flush()
+            if self.path == "/page":
+                self.wfile.write(b"\x88\x00")
+                self.wfile.flush()
+                return
+            # Keep iframe/worker channels live for the assertion. Their sockets
+            # need no application data: handshake and open state are the proof.
+            self.connection.settimeout(60)
+            while self.connection.recv(1024):
+                # Ignore masked client control frames in this short-lived fixture.
+                continue
+        except (OSError, TimeoutError):
+            pass
+
+
+def main() -> None:
+    chromium = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
+    with Fixture(("127.0.0.1", 0), Handler) as fixture:
+        port = fixture.server_port
+        threading.Thread(target=fixture.serve_forever, daemon=True).start()
+        profile = Path(tempfile.mkdtemp(prefix="hk-cdp-iframe-smoke-"))
+        os.chmod(profile, 0o700)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            debug_port = reservation.getsockname()[1]
+        process = subprocess.Popen(
+            [
+                chromium,
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--site-per-process",
+                "--host-resolver-rules=MAP *.fixture.test 127.0.0.1, MAP *.other.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost",
+                f"--user-data-dir={profile}",
+                "--remote-debugging-address=127.0.0.1",
+                f"--remote-debugging-port={debug_port}",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            preexec_fn=lambda: os.sched_setaffinity(0, {min(os.sched_getaffinity(0))}),
+        )
+        devtools: DevTools | None = None
+        try:
+            for _ in range(100):
+                try:
+                    devtools = DevTools(page_websocket_url(debug_port))
+                    break
+                except (OSError, Exception) as error:
+                    if process.poll() is not None:
+                        raise RuntimeError("Chromium exited before CDP startup") from error
+                    time.sleep(0.1)
+            if devtools is None:
+                raise RuntimeError("Chromium DevTools endpoint did not start")
+            devtools.command("Page.enable")
+            devtools.command("Network.enable")
+            devtools.command(
+                "Target.setAutoAttach",
+                autoAttach=True,
+                waitForDebuggerOnStart=True,
+                flatten=True,
+            )
+            devtools.capture_navigation_network = True
+            devtools.command("Page.navigate", url=f"http://dashboard.fixture.test:{port}/")
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                evaluate(devtools, "document.readyState")
+                targets = devtools.attached_target_types
+                connections = devtools.websocket_connections
+                exact = {
+                    path: [
+                        (key, value)
+                        for key, value in connections.items()
+                        if value.get("host") == "editor.fixture.test"
+                        and value.get("path") == path
+                        and value.get("handshake_status") == 101
+                    ]
+                    for path in ("/page", "/iframe-socket", "/worker-socket")
+                }
+                iframe_ok = any(
+                    value.get("target_type") == "iframe"
+                    and value.get("closed") is False
+                    and key.split(":", 1)[0] in devtools.enabled_network_targets
+                    for key, value in exact["/iframe-socket"]
+                )
+                worker_ok = any(
+                    value.get("target_type") == "worker"
+                    and value.get("closed") is False
+                    and key.split(":", 1)[0] in devtools.enabled_network_targets
+                    for key, value in exact["/worker-socket"]
+                )
+                page_is_not_candidate = bool(exact["/page"]) and all(
+                    value.get("target_type") == "page" and value.get("closed") is True
+                    for _, value in exact["/page"]
+                )
+                if iframe_ok and worker_ok and page_is_not_candidate:
+                    print(json.dumps({"targets": sorted(targets), "result": "PASS"}))
+                    return
+                time.sleep(0.1)
+            raise RuntimeError(
+                "CDP iframe/worker smoke did not prove exact live sessions: "
+                + json.dumps(
+                    {
+                        "targets": sorted(devtools.attached_target_types),
+                        "enabled_network_targets": sorted(devtools.enabled_network_targets),
+                        "connections": devtools.websocket_connections,
+                    },
+                    sort_keys=True,
+                )
+            )
+        finally:
+            if devtools is not None:
+                devtools.close()
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            fixture.shutdown()
+            shutil.rmtree(profile)
+
+
+if __name__ == "__main__":
+    main()

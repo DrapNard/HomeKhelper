@@ -11,12 +11,17 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import uuid
 from urllib.parse import urlparse
 
-from ui_browser_vm_e2e import DevTools, evaluate, page_websocket_url
+from ui_browser_vm_e2e import (
+    DevTools,
+    evaluate,
+    page_websocket_url,
+)
 
 
 IMAGE = (
@@ -29,7 +34,14 @@ DASHBOARD_ORIGIN = os.environ.get(
 )
 RUNTIME = os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_RUNTIME", "docker")
 USERNAME = os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_USERNAME", "integration-admin")
-PASSWORD = os.environ["HOMEKHELPER_OPENVSCODE_E2E_PASSWORD"]
+if "HOMEKHELPER_OPENVSCODE_E2E_PASSWORD" in os.environ:
+    PASSWORD = os.environ["HOMEKHELPER_OPENVSCODE_E2E_PASSWORD"]
+elif os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_PASSWORD_STDIN") == "1":
+    PASSWORD = sys.stdin.buffer.read().decode()
+else:
+    raise RuntimeError("supply the disposable guest password through the environment or stdin")
+if not PASSWORD:
+    raise RuntimeError("the disposable guest password is empty")
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
 IDLE_SECONDS = 5 * 60
 GUEST_SSH_PORT = int(os.environ.get("HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_PORT", "0"))
@@ -322,10 +334,21 @@ def main() -> None:
               };
             })();""",
         )
+        # OpenVSCode may own its durable socket in a dedicated worker. Auto-attach
+        # that worker before navigation so CDP can observe the socket from its
+        # creation through the idle interval.
+        devtools.command(
+            "Target.setAutoAttach",
+            autoAttach=True,
+            waitForDebuggerOnStart=True,
+            flatten=True,
+        )
         devtools.capture_navigation_network = True
         navigation = devtools.command("Page.navigate", url=launch_url)
+        navigation_started = time.monotonic()
         editor = None
         last_evaluation_error = None
+        editor_attach_error = None
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             try:
@@ -341,14 +364,46 @@ def main() -> None:
                         timeout=5,
                     )
                 )
-                if editor["workbench"] and any(
-                    handshake.get("status") == 101
+                worker_types = devtools.attached_target_types.intersection(
+                    {"iframe", "worker", "shared_worker", "service_worker"}
+                )
+                live_worker_sockets = [
+                    handshake
                     for handshake in devtools.websocket_handshakes
-                ):
+                    if handshake.get("host") == expected_host
+                    and handshake.get("status") == 101
+                    and handshake.get("target_type")
+                    in {"iframe", "worker", "shared_worker", "service_worker"}
+                    and isinstance(handshake.get("connection_key"), str)
+                    and (
+                        connection := devtools.websocket_connections.get(
+                            handshake["connection_key"]
+                        )
+                    ) is not None
+                    and connection.get("closed") is False
+                    and connection.get("frame_error") is False
+                ]
+                if editor["workbench"] and live_worker_sockets:
+                    break
+                if editor["workbench"] and not worker_types and time.monotonic() - navigation_started > 30:
+                    editor_attach_error = (
+                        "Chromium CDP did not attach to an OpenVSCode worker target"
+                    )
+                    break
+                if editor["workbench"] and worker_types and time.monotonic() - navigation_started > 45:
+                    editor_attach_error = (
+                        "no live editor-host WebSocket appeared on an attached worker target"
+                    )
                     break
             except (json.JSONDecodeError, RuntimeError) as error:
                 last_evaluation_error = str(error)
             time.sleep(1)
+        if editor_attach_error:
+            raise RuntimeError(
+                f"{editor_attach_error}; "
+                f"attached_target_types={sorted(devtools.attached_target_types)}; "
+                f"cdp_connections={json.dumps(devtools.websocket_connections, sort_keys=True)}"
+            )
         expected_origin = session["origin"]
         if (
             not editor
@@ -356,7 +411,8 @@ def main() -> None:
             or editor["search"]
             or not editor["workbench"]
             or not any(
-                handshake.get("status") == 101
+                handshake.get("host") == expected_host
+                and handshake.get("status") == 101
                 for handshake in devtools.websocket_handshakes
             )
         ):
@@ -387,10 +443,49 @@ def main() -> None:
             raise RuntimeError(f"isolated editor cookie attributes are incorrect: {safe_cookie}")
 
         container_name = f"hk-openvscode-{session_id}"
+        editor_socket_refs = [
+            str(handshake["connection_key"])
+            for handshake in devtools.websocket_handshakes
+            if handshake.get("host") == expected_host
+            and handshake.get("status") == 101
+            and handshake.get("target_type")
+            in {"iframe", "worker", "shared_worker", "service_worker"}
+            and isinstance(handshake.get("connection_key"), str)
+            and (
+                connection := devtools.websocket_connections.get(
+                    handshake["connection_key"]
+                )
+            ) is not None
+            and connection.get("closed") is False
+            and connection.get("frame_error") is False
+        ]
+        if not editor_socket_refs:
+            raise RuntimeError(
+                "no live editor-host WebSocket was observed on an attached iframe/worker target; "
+                f"attached_target_types={sorted(devtools.attached_target_types)}; "
+                f"cdp_connections={json.dumps(devtools.websocket_connections, sort_keys=True)}"
+            )
         time.sleep(IDLE_SECONDS + 30)
+        # Flush queued CDP lifecycle events after the idle interval. A socket
+        # that closes or errors and reconnects is still a failed lease check.
+        evaluate(devtools, "location.origin")
         active_websockets = int(evaluate(devtools, "window.__hkOpenWebSockets || 0"))
-        if active_websockets <= 0:
-            raise RuntimeError("editor WebSocket did not remain active through the idle interval")
+        editor_connections = [
+            devtools.websocket_connections.get(connection_key)
+            for connection_key in editor_socket_refs
+        ]
+        if not any(
+            connection is not None
+            and connection.get("closed") is False
+            and connection.get("frame_error") is False
+            for connection in editor_connections
+        ):
+            raise RuntimeError(
+                "editor WebSocket closed or errored before the idle interval completed: "
+                f"window_count={active_websockets}; "
+                f"editor_socket_ids={editor_socket_refs}; "
+                f"cdp_connections={json.dumps(devtools.websocket_connections, sort_keys=True)}"
+            )
         running = runtime_command(
             "inspect",
             "--format",

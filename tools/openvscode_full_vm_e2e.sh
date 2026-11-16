@@ -8,9 +8,10 @@ set -euo pipefail
 }
 
 readonly runtime="${HOMEKHELPER_OPENVSCODE_E2E_RUNTIME:-docker}"
-readonly guest_dashboard_origin='https://dashboard.homekhelper.test:8443'
-readonly dashboard_origin="${HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN:-$guest_dashboard_origin}"
 readonly public_port="${HOMEKHELPER_OPENVSCODE_E2E_PUBLIC_PORT:-8443}"
+readonly caddy_port="${HOMEKHELPER_OPENVSCODE_E2E_CADDY_PORT:-8443}"
+readonly guest_dashboard_origin="https://dashboard.homekhelper.test:$caddy_port"
+readonly dashboard_origin="${HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN:-https://dashboard.homekhelper.test:$public_port}"
 readonly host_client="${HOMEKHELPER_OPENVSCODE_E2E_HOST_CLIENT:-0}"
 readonly image='gitpod/openvscode-server@sha256:5e7b8750749f282940a799ed59ccd02fac698ef6744f9113ac01c0ef8e76485e'
 readonly caddyfile='/etc/caddy/Caddyfile'
@@ -173,10 +174,50 @@ esac
   printf '%s\n' 'HOMEKHELPER_OPENVSCODE_E2E_HOST_CLIENT must be 0 or 1.' >&2
   exit 2
 }
+: "${HOMEKHELPER_OPENVSCODE_E2E_PASSWORD:?supply the disposable guest administrator password}"
+if [[ $host_client == 0 ]]; then
+  readonly browser_helper='/tmp/ui_browser_vm_e2e.py'
+  readonly chromium="${HOMEKHELPER_CHROMIUM:-/usr/bin/chromium}"
+  if ! test -s /tmp/openvscode_browser_vm_e2e.py \
+    || [[ ! -f /tmp/openvscode_browser_vm_e2e.py || -L /tmp/openvscode_browser_vm_e2e.py ]]; then
+    printf '%s\n' 'Refusing to modify guest services: /tmp/openvscode_browser_vm_e2e.py is missing or unsafe.' >&2
+    exit 1
+  fi
+  if [[ $(stat --format='%u' -- /tmp/openvscode_browser_vm_e2e.py) != 0 ]]; then
+    printf '%s\n' 'Refusing to run browser test code not owned by root.' >&2
+    exit 1
+  fi
+  if [[ ! -f $browser_helper || -L $browser_helper || ! -s $browser_helper ]]; then
+    printf 'Refusing to modify guest services: required browser helper is missing or unsafe: %s\n' \
+      "$browser_helper" >&2
+    exit 1
+  fi
+  if [[ $(stat --format='%u' -- "$browser_helper") != 0 ]]; then
+    printf 'Refusing to run browser helper code not owned by root: %s\n' "$browser_helper" >&2
+    exit 1
+  fi
+  if [[ ! -x $chromium ]]; then
+    printf 'Refusing to modify guest services: Chromium is unavailable at %s.\n' "$chromium" >&2
+    exit 1
+  fi
+  if ! HOMEKHELPER_OPENVSCODE_E2E_PASSWORD="$HOMEKHELPER_OPENVSCODE_E2E_PASSWORD" \
+    python3 -c 'import sys; sys.path.insert(0, "/tmp"); import openvscode_browser_vm_e2e, ui_browser_vm_e2e'; then
+    printf '%s\n' 'Refusing to modify guest services: the browser E2E Python imports failed.' >&2
+    exit 1
+  fi
+fi
 [[ $public_port =~ ^[0-9]{1,5}$ ]] && ((public_port > 0 && public_port <= 65535)) || {
   printf '%s\n' 'HOMEKHELPER_OPENVSCODE_E2E_PUBLIC_PORT is invalid.' >&2
   exit 2
 }
+[[ $caddy_port =~ ^[0-9]{1,5}$ ]] && ((caddy_port > 0 && caddy_port <= 65535)) || {
+  printf '%s\n' 'HOMEKHELPER_OPENVSCODE_E2E_CADDY_PORT is invalid.' >&2
+  exit 2
+}
+if [[ $host_client == 0 && $public_port != "$caddy_port" ]]; then
+  printf '%s\n' 'Local Chromium mode requires PUBLIC_PORT to match CADDY_PORT.' >&2
+  exit 2
+fi
 if [[ $dashboard_origin != "https://dashboard.homekhelper.test:$public_port" ]]; then
   printf '%s\n' 'Dashboard origin and advertised public port must match.' >&2
   exit 2
@@ -193,7 +234,7 @@ if "$runtime" ps --all --format '{{.Names}}' | grep --quiet '^hk-openvscode-'; t
   printf '%s\n' 'Refusing to run while an OpenVSCode container already exists in the guest.' >&2
   exit 1
 fi
-for port in 8443 39001 39002; do
+for port in "$caddy_port" 39001 39002; do
   if ss -Hltn "sport = :$port" | grep --quiet .; then
     printf 'Refusing to use occupied guest TCP port %s for the OpenVSCode E2E.\n' "$port" >&2
     exit 1
@@ -223,9 +264,10 @@ else
   printf '%s\n' 'Environment=HOMEKHELPER_PODMAN_RUNTIME=true' >> "$override"
 fi
 
-cat > "$caddyfile" <<'CADDY'
+cat -- "$caddy_backup" > "$caddyfile"
+cat >> "$caddyfile" <<CADDY
 # Keep this fixture compatible with Debian 13's packaged Caddy 2.6.x.
-https://dashboard.homekhelper.test:8443 {
+https://dashboard.homekhelper.test:$caddy_port {
   tls internal
   log {
     output file /var/log/caddy/homekhelper-openvscode-e2e-access.json
@@ -241,7 +283,7 @@ https://dashboard.homekhelper.test:8443 {
   reverse_proxy 127.0.0.1:9080
 }
 
-https://*.editor.homekhelper.test:8443 {
+https://*.editor.homekhelper.test:$caddy_port {
   tls internal
   reverse_proxy 127.0.0.1:39002
 }
@@ -255,25 +297,24 @@ systemctl is-active --quiet caddy.service
 systemctl is-active --quiet homekhelperd.service
 
 for _ in $(seq 1 60); do
-  curl --fail --silent --insecure --resolve dashboard.homekhelper.test:8443:127.0.0.1 \
+  curl --fail --silent --insecure --resolve "dashboard.homekhelper.test:$caddy_port:127.0.0.1" \
     "$guest_dashboard_origin/api/v1/health" >/dev/null && break
   sleep 1
 done
-curl --fail --silent --insecure --resolve dashboard.homekhelper.test:8443:127.0.0.1 \
+curl --fail --silent --insecure --resolve "dashboard.homekhelper.test:$caddy_port:127.0.0.1" \
   "$guest_dashboard_origin/api/v1/health" >/dev/null
-curl --fail --silent --insecure --resolve dashboard.homekhelper.test:8443:127.0.0.1 \
+curl --fail --silent --insecure --resolve "dashboard.homekhelper.test:$caddy_port:127.0.0.1" \
   "$guest_dashboard_origin/" >/dev/null
 
 export HOMEKHELPER_OPENVSCODE_E2E_RUNTIME="$runtime"
 export HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN="$dashboard_origin"
 export HOMEKHELPER_OPENVSCODE_E2E_PUBLIC_PORT="$public_port"
-export HOMEKHELPER_OPENVSCODE_E2E_PASSWORD="${HOMEKHELPER_OPENVSCODE_E2E_PASSWORD:?supply the disposable guest administrator password}"
-test -s /tmp/openvscode_browser_vm_e2e.py
+export HOMEKHELPER_OPENVSCODE_E2E_PASSWORD
 if [[ $host_client == 1 ]]; then
   rm -f -- "$host_client_ready" "$host_client_done"
   install --directory --mode 0755 /run/homekhelper
   touch "$host_client_ready"
-  printf 'OpenVSCode guest ready: caddy_port=8443 public_origin=%s\n' "$dashboard_origin"
+  printf 'OpenVSCode guest ready: caddy_port=%s public_origin=%s\n' "$caddy_port" "$dashboard_origin"
   for _ in $(seq 1 900); do
     [[ -f $host_client_done ]] && break
     sleep 1

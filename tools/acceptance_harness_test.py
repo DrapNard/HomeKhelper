@@ -95,10 +95,33 @@ class AcceptanceHarnessTests(unittest.TestCase):
     def test_openvscode_guest_dashboard_curl_uses_local_route_resolution(self) -> None:
         self.assertEqual(
             OPENVSCODE_FULL_GATE.count(
-                "--resolve dashboard.homekhelper.test:8443:127.0.0.1"
+                '--resolve "dashboard.homekhelper.test:$caddy_port:127.0.0.1"'
             ),
             3,
         )
+
+    def test_openvscode_guest_uses_isolated_caddy_port_and_keeps_baseline_route(self) -> None:
+        self.assertIn(
+            'readonly caddy_port="${HOMEKHELPER_OPENVSCODE_E2E_CADDY_PORT:-8443}"',
+            OPENVSCODE_FULL_GATE,
+        )
+        self.assertIn('for port in "$caddy_port" 39001 39002; do', OPENVSCODE_FULL_GATE)
+        self.assertIn('cat -- "$caddy_backup" > "$caddyfile"', OPENVSCODE_FULL_GATE)
+        self.assertIn('cat >> "$caddyfile" <<CADDY', OPENVSCODE_FULL_GATE)
+        self.assertIn('https://dashboard.homekhelper.test:$caddy_port {', OPENVSCODE_FULL_GATE)
+        self.assertIn('https://*.editor.homekhelper.test:$caddy_port {', OPENVSCODE_FULL_GATE)
+        self.assertIn('Local Chromium mode requires PUBLIC_PORT to match CADDY_PORT.', OPENVSCODE_FULL_GATE)
+
+    def test_openvscode_browser_prerequisites_precede_guest_service_mutation(self) -> None:
+        password_check = OPENVSCODE_FULL_GATE.index(
+            ': "${HOMEKHELPER_OPENVSCODE_E2E_PASSWORD:'
+        )
+        browser_check = OPENVSCODE_FULL_GATE.index('test -s /tmp/openvscode_browser_vm_e2e.py')
+        caddy_backup = OPENVSCODE_FULL_GATE.index('cp --preserve=mode,ownership -- "$caddyfile"')
+        self.assertLess(password_check, caddy_backup)
+        self.assertLess(browser_check, caddy_backup)
+        self.assertIn("readonly browser_helper='/tmp/ui_browser_vm_e2e.py'", OPENVSCODE_FULL_GATE)
+        self.assertIn('python3 -c \'import sys; sys.path.insert(0, "/tmp"); import openvscode_browser_vm_e2e, ui_browser_vm_e2e\'', OPENVSCODE_FULL_GATE)
 
     def test_openvscode_guest_uses_staged_browser_harness_basename(self) -> None:
         self.assertIn(
@@ -147,6 +170,35 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("sanitized browser request trace=", OPENVSCODE_BROWSER)
         self.assertIn("Never log headers", UI_BROWSER)
         self.assertIn('"corsErrorStatus"', UI_BROWSER)
+
+    def test_openvscode_idle_gate_tracks_exact_cdp_socket_lifecycle(self) -> None:
+        self.assertIn('Network.webSocketClosed', UI_BROWSER)
+        self.assertIn('Target.setAutoAttach', OPENVSCODE_BROWSER)
+        self.assertIn('waitForDebuggerOnStart=True', OPENVSCODE_BROWSER)
+        self.assertIn('attached_target_types.intersection', OPENVSCODE_BROWSER)
+        self.assertIn('"iframe", "worker", "shared_worker", "service_worker"', OPENVSCODE_BROWSER)
+        self.assertIn('no live editor-host WebSocket was observed on an attached iframe/worker target', OPENVSCODE_BROWSER)
+        self.assertIn('"Target.attachedToTarget"', UI_BROWSER)
+        self.assertIn('("Network.enable", target_session, {})', UI_BROWSER)
+        self.assertIn('("Runtime.runIfWaitingForDebugger", target_session, {})', UI_BROWSER)
+        self.assertIn('pending_method,', UI_BROWSER)
+        self.assertIn('**pending_params,', UI_BROWSER)
+        self.assertIn('f"{target_session}:{request_id}"', UI_BROWSER)
+        self.assertIn('"handshake_status": None', UI_BROWSER)
+        self.assertIn('connection["closed"] = True', UI_BROWSER)
+        self.assertIn('connection["frame_error"] = True', UI_BROWSER)
+        self.assertNotIn('response_data.get("errorMessage")', UI_BROWSER)
+        self.assertIn('handshake.get("host") == expected_host', OPENVSCODE_BROWSER)
+        self.assertIn('"editor WebSocket closed or errored before the idle interval completed:', OPENVSCODE_BROWSER)
+        self.assertIn('time.sleep(IDLE_SECONDS + 30)', OPENVSCODE_BROWSER)
+
+    def test_openvscode_iframe_worker_smoke_proves_exact_live_sessions(self) -> None:
+        smoke = (Path(__file__).parent / "openvscode_cdp_iframe_smoke.py").read_text()
+        self.assertIn('"/iframe-socket", "/worker-socket"', smoke)
+        self.assertIn('value.get("target_type") == "iframe"', smoke)
+        self.assertIn('value.get("target_type") == "worker"', smoke)
+        self.assertIn('key.split(":", 1)[0] in devtools.enabled_network_targets', smoke)
+        self.assertIn('value.get("closed") is True', smoke)
 
     def test_openvscode_failure_diagnostics_include_api_and_dashboard_http_logs(self) -> None:
         self.assertIn("journalctl --no-pager --unit=homekhelperd.service", OPENVSCODE_FULL_GATE)

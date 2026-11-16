@@ -75,11 +75,21 @@ class DevTools:
         if b" 101 " not in response or f"Sec-WebSocket-Accept: {expected}".encode() not in response:
             raise RuntimeError("DevTools WebSocket handshake failed")
         self.sequence = 0
+        self.pending_responses: dict[int, dict] = {}
         self.network_events: list[dict[str, object]] = []
         self.tracked_network_requests: set[str] = set()
         self.capture_navigation_network = False
         self.navigation_events: list[dict[str, object]] = []
         self.websocket_handshakes: list[dict[str, object]] = []
+        # CDP observes sockets created by workers as well as the page's window.
+        # Keep only non-secret transport metadata; never retain query strings,
+        # frames, cookies, or handshake headers.
+        self.websocket_connections: dict[str, dict[str, object]] = {}
+        self.websocket_target_types: dict[str, str] = {}
+        self.attached_target_types: set[str] = set()
+        self.pending_target_commands: list[tuple[str, str, dict[str, object]]] = []
+        self.draining_target_commands = False
+        self.enabled_network_targets: set[str] = set()
 
     def _receive(self) -> dict:
         header = self.socket.recv(2)
@@ -99,10 +109,35 @@ class DevTools:
             chunks.extend(chunk)
         return json.loads(chunks)
 
-    def command(self, method: str, **params: object) -> dict:
+    def command(
+        self, method: str, *, session_id: str | None = None, **params: object
+    ) -> dict:
+        if not self.draining_target_commands and self.pending_target_commands:
+            self.draining_target_commands = True
+            try:
+                while self.pending_target_commands:
+                    pending_method, pending_session, pending_params = (
+                        self.pending_target_commands.pop(0)
+                    )
+                    self.command(
+                        pending_method,
+                        session_id=pending_session,
+                        **pending_params,
+                    )
+                    if pending_method == "Network.enable":
+                        self.enabled_network_targets.add(pending_session)
+            finally:
+                self.draining_target_commands = False
         self.sequence += 1
         identifier = self.sequence
-        message = json.dumps({"id": identifier, "method": method, "params": params}).encode()
+        command: dict[str, object] = {
+            "id": identifier,
+            "method": method,
+            "params": params,
+        }
+        if session_id is not None:
+            command["sessionId"] = session_id
+        message = json.dumps(command).encode()
         mask = secrets.token_bytes(4)
         length = len(message)
         if length < 126:
@@ -113,12 +148,20 @@ class DevTools:
             frame = bytes([0x81, 0x80 | 127]) + struct.pack("!Q", length)
         masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(message))
         self.socket.sendall(frame + mask + masked)
+        deferred = self.pending_responses.pop(identifier, None)
+        if deferred is not None:
+            if "error" in deferred:
+                raise RuntimeError(f"DevTools {method} failed: {deferred['error']}")
+            return deferred["result"]
         while True:
             response = self._receive()
-            if response.get("id") == identifier:
+            response_id = response.get("id")
+            if response_id == identifier:
                 if "error" in response:
                     raise RuntimeError(f"DevTools {method} failed: {response['error']}")
                 return response["result"]
+            if isinstance(response_id, int):
+                self.pending_responses[response_id] = response
             if response.get("method") == "Runtime.consoleAPICalled":
                 parameters = response.get("params", {})
                 values = [
@@ -143,8 +186,53 @@ class DevTools:
                 "Network.webSocketCreated",
                 "Network.webSocketHandshakeResponseReceived",
                 "Network.webSocketFrameError",
+                "Network.webSocketFrameSent",
+                "Network.webSocketFrameReceived",
+                "Network.webSocketClosed",
             }:
                 self._record_network_event(response)
+            elif response.get("method") == "Target.attachedToTarget":
+                self._attach_worker_network(response)
+
+    def _attach_worker_network(self, response: dict) -> None:
+        parameters = response.get("params", {})
+        if not isinstance(parameters, dict):
+            return
+        target_session = parameters.get("sessionId")
+        target = parameters.get("targetInfo", {})
+        if not isinstance(target_session, str) or not isinstance(target, dict):
+            return
+        target_type = target.get("type")
+        if isinstance(target_type, str):
+            self.attached_target_types.add(target_type)
+        if target_type in {"page", "iframe"}:
+            self.websocket_target_types[target_session] = target_type
+            self.pending_target_commands.extend(
+                [
+                    ("Network.enable", target_session, {}),
+                    (
+                        "Target.setAutoAttach",
+                        target_session,
+                        {
+                            "autoAttach": True,
+                            "waitForDebuggerOnStart": True,
+                            "flatten": True,
+                        },
+                    ),
+                    ("Runtime.runIfWaitingForDebugger", target_session, {}),
+                ]
+            )
+            return
+        if target_type not in {"worker", "shared_worker", "service_worker"}:
+            return
+        self.websocket_target_types[target_session] = target_type
+        self.pending_target_commands.extend(
+            [
+                ("Network.enable", target_session, {}),
+                ("Runtime.runIfWaitingForDebugger", target_session, {}),
+            ]
+        )
+
 
     def _record_network_event(self, response: dict) -> None:
         if response.get("method") in {
@@ -154,6 +242,9 @@ class DevTools:
             "Network.webSocketCreated",
             "Network.webSocketHandshakeResponseReceived",
             "Network.webSocketFrameError",
+            "Network.webSocketFrameSent",
+            "Network.webSocketFrameReceived",
+            "Network.webSocketClosed",
         }:
             # Retain only the request path and transport outcome. Never log headers,
             # cookies, request bodies, or query strings from browser traffic.
@@ -166,6 +257,49 @@ class DevTools:
             path = parsed.path if parsed else ""
             request_id = parameters.get("requestId")
             event_method = response["method"]
+            target_session = response.get("sessionId")
+            connection_key = (
+                f"{target_session}:{request_id}"
+                if isinstance(target_session, str) and isinstance(request_id, str)
+                else request_id
+            )
+            connection = (
+                self.websocket_connections.get(connection_key)
+                if isinstance(connection_key, str)
+                else None
+            )
+            if isinstance(request_id, str):
+                if event_method == "Network.webSocketCreated":
+                    websocket_url = parameters.get("url", "")
+                    parsed_url = (
+                        urlsplit(websocket_url)
+                        if isinstance(websocket_url, str)
+                        else None
+                    )
+                    connection = {
+                        "host": parsed_url.hostname if parsed_url else None,
+                        "path": parsed_url.path if parsed_url else None,
+                        "target_type": self.websocket_target_types.get(target_session, "page"),
+                        "handshake_status": None,
+                        "closed": False,
+                        "frame_count": 0,
+                        "frame_error": False,
+                    }
+                    self.websocket_connections[connection_key] = connection
+                if connection is not None:
+                    if event_method == "Network.webSocketHandshakeResponseReceived":
+                        response_data = parameters.get("response", {})
+                        if isinstance(response_data, dict):
+                            connection["handshake_status"] = response_data.get("status")
+                    elif event_method in {
+                        "Network.webSocketFrameSent",
+                        "Network.webSocketFrameReceived",
+                    }:
+                        connection["frame_count"] = int(connection["frame_count"]) + 1
+                    elif event_method == "Network.webSocketClosed":
+                        connection["closed"] = True
+                    elif event_method == "Network.webSocketFrameError":
+                        connection["frame_error"] = True
             if self.capture_navigation_network:
                 navigation_event: dict[str, object] = {"event": event_method}
                 if event_method == "Network.webSocketCreated":
@@ -178,13 +312,20 @@ class DevTools:
                     response_data = parameters.get("response", {})
                     if isinstance(response_data, dict):
                         navigation_event["status"] = response_data.get("status")
-                        self.websocket_handshakes.append({"status": response_data.get("status")})
+                        self.websocket_handshakes.append(
+                            {
+                                "request_id": request_id,
+                                "connection_key": connection_key,
+                                "host": connection.get("host") if connection else None,
+                                "path": connection.get("path") if connection else None,
+                                "target_type": connection.get("target_type") if connection else None,
+                                "status": response_data.get("status"),
+                            }
+                        )
                         if len(self.websocket_handshakes) > 20:
                             del self.websocket_handshakes[:-20]
                 if event_method == "Network.webSocketFrameError":
-                    response_data = parameters.get("response", {})
-                    if isinstance(response_data, dict):
-                        navigation_event["error"] = response_data.get("errorMessage")
+                    navigation_event["error"] = True
                 if event_method == "Network.requestWillBeSent" and isinstance(request, dict):
                     navigation_url = request.get("url", "")
                     if isinstance(navigation_url, str):
