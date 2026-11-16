@@ -63,6 +63,67 @@ assert.throws(
   'unsupported runtimes are refused',
 );
 
+const downloadStart = source.indexOf('function downloadTextFile(');
+const downloadEnd = source.indexOf('\nfunction uploadManagedFiles(', downloadStart);
+assert.ok(downloadStart >= 0 && downloadEnd > downloadStart, 'text-file download helper exists');
+const downloads = [];
+const revokedUrls = [];
+const downloadContext = vm.createContext({
+  Blob: class TestBlob {
+    constructor(parts, options) {
+      this.parts = parts;
+      this.type = options.type;
+    }
+  },
+  URL: {
+    createObjectURL(blob) {
+      downloads.push({ blob });
+      return 'blob:compose-test';
+    },
+    revokeObjectURL(url) {
+      revokedUrls.push(url);
+    },
+  },
+  document: {
+    createElement(tag) {
+      assert.equal(tag, 'a');
+      return {
+        click() {
+          downloads.at(-1).clicked = true;
+          downloads.at(-1).href = this.href;
+          downloads.at(-1).filename = this.download;
+        },
+      };
+    },
+  },
+  window: {
+    setTimeout(callback, delay) {
+      assert.equal(delay, 30_000);
+      callback();
+    },
+  },
+});
+vm.runInContext(source.slice(downloadStart, downloadEnd), downloadContext);
+const exportText = context.buildInstalledStackComposeDocument(stack, catalog);
+downloadContext.downloadTextFile('media.compose.yaml', exportText, 'application/yaml');
+assert.equal(downloads[0].blob.parts[0], exportText);
+assert.equal(downloads[0].blob.type, 'application/yaml');
+assert.equal(downloads[0].filename, 'media.compose.yaml');
+assert.equal(downloads[0].href, 'blob:compose-test');
+assert.equal(downloads[0].clicked, true);
+assert.deepEqual(revokedUrls, ['blob:compose-test']);
+
+const stackCardStart = source.indexOf("const exportCompose = document.createElement('button');");
+const stackCardEnd = source.indexOf(
+  'controls.append(manage, composeEdit, exportCompose, edit, remove);',
+  stackCardStart,
+);
+assert.ok(stackCardStart >= 0 && stackCardEnd > stackCardStart);
+assert.ok(
+  source.slice(stackCardStart, stackCardEnd).includes('buildInstalledStackComposeDocument'),
+);
+assert.ok(source.slice(stackCardStart, stackCardEnd).includes('downloadTextFile'));
+
 const recordsStart = source.indexOf('function parseRuntimeJsonRecords(');
 const recordsEnd = source.indexOf(
   '\nasync function removeRuntimeWorkloadWithCompensation(',

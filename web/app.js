@@ -4200,6 +4200,18 @@ async function downloadManagedFile(path, name) {
   toast(`Downloading ${name}`);
 }
 
+function downloadTextFile(name, text, type = 'text/plain;charset=utf-8') {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+}
+
 function uploadManagedFiles(root, files) {
   const selected = [...files].map((item) =>
     item.file ? item : { file: item, path: item.webkitRelativePath || item.name },
@@ -6457,6 +6469,23 @@ async function renderAppsManager(root) {
         : 'Load the installed stack definition, review changes, and apply them safely.';
       composeEdit.onclick = () =>
         renderInstalledStackComposeEditor(root, stack, catalog, runtimeOperations);
+      const exportCompose = document.createElement('button');
+      exportCompose.type = 'button';
+      exportCompose.className = 'ui-button ui-button--ghost';
+      exportCompose.textContent = 'Export Compose';
+      exportCompose.disabled = !['docker', 'podman'].includes(stack.runtime);
+      exportCompose.title = exportCompose.disabled
+        ? 'Compose export currently supports Docker and Podman stacks.'
+        : 'Download a safe Compose definition containing immutable images and SecretStore references.';
+      exportCompose.onclick = () => {
+        try {
+          const documentText = buildInstalledStackComposeDocument(stack, catalog);
+          downloadTextFile(`${stack.id}.compose.yaml`, documentText, 'application/yaml');
+          toast(`Compose definition for ${stack.name} downloaded.`);
+        } catch (error) {
+          toast(errorMessage(error, 'Could not export this Compose stack.'));
+        }
+      };
       const edit = document.createElement('button');
       edit.type = 'button';
       edit.className = 'ui-button ui-button--ghost';
@@ -6487,7 +6516,7 @@ async function renderAppsManager(root) {
           remove.disabled = false;
         }
       };
-      controls.append(manage, composeEdit, edit, remove);
+      controls.append(manage, composeEdit, exportCompose, edit, remove);
       card.append(name, metadata, controls);
       stackGrid.append(card);
     }
@@ -13023,28 +13052,64 @@ async function backupVersionsEditor(root, job) {
       const row = ui.card([], { className: 'backup-version-card' });
       const label = document.createElement('strong');
       label.textContent = `Version ${version.version}`;
-      const restore = ui.button('Restore', { variant: 'primary' });
-      restore.onclick = async () => {
-        const destination = window.prompt(
-          'Restore into a new managed folder. Prefix with files/ to restore into Files:',
-          `${job.source.startsWith('files/') ? 'files/' : ''}restore-${job.id}-${version.version}`,
-        );
-        if (!destination) return;
+      const restoreForm = document.createElement('form');
+      restoreForm.className = 'manager-form backup-restore-form';
+      const destinationLabel = document.createElement('label');
+      destinationLabel.className = 'ui-field';
+      destinationLabel.append(document.createTextNode('New restore folder'));
+      const destination = document.createElement('input');
+      destination.className = 'ui-field-control';
+      destination.name = 'destination';
+      destination.required = true;
+      destination.maxLength = 512;
+      destination.value = `${job.source.startsWith('files/') ? 'files/' : ''}restore-${job.id}-${version.version}`;
+      const destinationHelp = document.createElement('span');
+      destinationHelp.className = 'hint';
+      destinationHelp.textContent =
+        'Use a new managed folder. Prefix with files/ to restore into Files; existing data is never overwritten.';
+      destinationLabel.append(destination, destinationHelp);
+      const restoreFeedback = document.createElement('p');
+      restoreFeedback.className = 'hint backup-restore-feedback';
+      restoreFeedback.setAttribute('role', 'status');
+      restoreFeedback.setAttribute('aria-live', 'polite');
+      const restore = ui.button('Verify and restore', {
+        variant: 'primary',
+        type: 'submit',
+      });
+      restoreForm.append(destinationLabel, restoreFeedback, restore);
+      restoreForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const target = destination.value.trim();
+        if (!validSftpRestoreDestination(target)) {
+          restoreFeedback.textContent =
+            'Enter a normalized managed folder path without empty, . or .. path segments.';
+          destination.focus();
+          return;
+        }
+        if (
+          !window.confirm(
+            `Verify and restore version ${version.version} into “${target}”? Existing data will not be overwritten.`,
+          )
+        ) {
+          return;
+        }
         restore.disabled = true;
+        restoreFeedback.textContent = 'Verifying the backup and restoring files…';
         try {
-          await pluginOperation('backup.core', 'restore', {
+          const result = await pluginOperation('backup.core', 'restore', {
             id: job.id,
             version: version.version,
-            destination,
+            destination: target,
           });
-          toast(`Restored into ${destination}`);
+          restoreFeedback.textContent = `Restored ${result.files} file(s) into ${target}.`;
+          toast(`Restored into ${target}`);
         } catch (error) {
-          toast(errorMessage(error, 'The version could not be restored.'));
+          restoreFeedback.textContent = errorMessage(error, 'The version could not be restored.');
         } finally {
           restore.disabled = false;
         }
       };
-      row.append(label, restore);
+      row.append(label, restoreForm);
       editor.append(row);
     }
     const stagingSection = document.createElement('section');

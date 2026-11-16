@@ -1653,6 +1653,21 @@ dialog form {
   margin-top: 10px;
   padding: 13px 15px;
 }
+.backup-restore-form {
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  margin: 0;
+}
+.backup-restore-form .backup-restore-feedback {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+.backup-restore-form .ui-field .hint {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 400;
+}
 .manager-editor .manager-form .ui-field-control,
 .manager-editor .manager-fieldset .ui-field-control {
   box-sizing: border-box;
