@@ -237,6 +237,16 @@ pub trait ApplicationProxyService: Send + Sync {
     }
 }
 
+/// Digest of the fully buffered, size-limited request body prepared by the API boundary before
+/// the application proxy service receives it. This is an internal request extension, never a
+/// network header, so clients cannot supply or override it.
+#[derive(Clone, Debug)]
+pub struct ProxyRequestBodySha256 {
+    pub digest: String,
+    // Retain the bounded-buffer slot as long as a service or request body still owns these bytes.
+    _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+
 /// A fully authorized upstream WebSocket handshake, prepared before the browser receives 101.
 /// Implementations own the remote socket so handshake failures can still be returned as HTTP.
 #[async_trait]
@@ -400,6 +410,13 @@ const MAX_GLOBAL_THEME_BYTES: usize = 1024 * 1024;
 const MAX_GENERATION_ARTIFACT_FILES: usize = 4096;
 const MAX_GENERATION_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_PROXY_BODY_BUFFERS: usize = 2;
+static PROXY_BODY_BUFFER_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        Arc::new(tokio::sync::Semaphore::const_new(
+            MAX_CONCURRENT_PROXY_BODY_BUFFERS,
+        ))
+    });
 const MAX_APP_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROXY_HEADER_COUNT: usize = 64;
 const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
@@ -5976,6 +5993,10 @@ async fn app_proxy_browser(
             MAX_PROXY_REQUEST_BODY_BYTES,
         )),
     );
+    let request = match buffer_proxy_request_body(request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     match tokio::time::timeout(
         PROXY_SERVICE_TIMEOUT,
         service.proxy_browser_request(&app_id, subject, policy_context, request),
@@ -6073,6 +6094,10 @@ async fn app_proxy_node(
             MAX_PROXY_REQUEST_BODY_BYTES,
         )),
     );
+    let request = match buffer_proxy_request_body(request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     match tokio::time::timeout(
         PROXY_SERVICE_TIMEOUT,
         service.proxy_node_request(&app_id, request),
@@ -6093,6 +6118,51 @@ async fn app_proxy_node(
         Err(_) => ApiErrorResponse::new(StatusCode::GATEWAY_TIMEOUT, "node proxy timed out")
             .into_response(),
     }
+}
+
+async fn buffer_proxy_request_body(request: Request) -> Result<Request, Response> {
+    let permit = tokio::time::timeout(
+        PROXY_SERVICE_TIMEOUT,
+        Arc::clone(&PROXY_BODY_BUFFER_SLOTS).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        ApiErrorResponse::new(StatusCode::SERVICE_UNAVAILABLE, "proxy body buffer is busy")
+            .into_response()
+    })?
+    .map_err(|_| {
+        ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application proxy body buffer is unavailable",
+        )
+        .into_response()
+    })?;
+    let (mut parts, body) = request.into_parts();
+    let body = tokio::time::timeout(
+        PROXY_SERVICE_TIMEOUT,
+        axum::body::to_bytes(body, MAX_PROXY_REQUEST_BODY_BYTES),
+    )
+    .await
+    .map_err(|_| {
+        ApiErrorResponse::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "request body buffering timed out",
+        )
+        .into_response()
+    })?
+    .map_err(|_| {
+        ApiErrorResponse::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds proxy limit",
+        )
+        .into_response()
+    })?;
+    let digest = hex::encode(sha2::Sha256::digest(&body));
+    parts.extensions.insert(ProxyRequestBodySha256 {
+        digest,
+        _permit: Arc::new(permit),
+    });
+    Ok(Request::from_parts(parts, Body::from(body)))
 }
 
 fn is_websocket_request(request: &Request) -> bool {
@@ -6865,6 +6935,7 @@ mod tests {
         homekhelper_cookie: bool,
         csrf_header: bool,
         ticket_header: bool,
+        body_sha256: Option<String>,
     }
 
     impl RecordingApplicationProxy {
@@ -6890,6 +6961,10 @@ mod tests {
                     .is_some_and(|value| value.contains("homekhelper_session=")),
                 csrf_header: request.headers().contains_key("x-csrf-token"),
                 ticket_header: request.headers().contains_key("x-homekhelper-node-ticket"),
+                body_sha256: request
+                    .extensions()
+                    .get::<ProxyRequestBodySha256>()
+                    .map(|digest| digest.digest.clone()),
             };
             self.0.lock().unwrap().push(call);
         }
@@ -8064,7 +8139,7 @@ mod tests {
                 format!("homekhelper_session={}; app_session=keep", session.token),
             )
             .header("x-csrf-token", session.csrf_token.clone())
-            .body(Body::empty())
+            .body(Body::from("payload"))
             .unwrap();
         request.headers_mut().insert(
             "x-homekhelper-node-ticket",
@@ -8082,6 +8157,10 @@ mod tests {
         assert!(!calls[0].csrf_header);
         assert!(calls[0].ticket_header);
         assert!(!calls[0].from_node);
+        assert_eq!(
+            calls[0].body_sha256.as_deref(),
+            Some(hex::encode(sha2::Sha256::digest(b"payload")).as_str())
+        );
     }
 
     #[tokio::test]
@@ -8300,7 +8379,7 @@ mod tests {
                 format!("homekhelper_session={}; app_session=keep", session.token),
             )
             .header("x-homekhelper-node-ticket", "signed-peer-ticket")
-            .body(Body::empty())
+            .body(Body::from("payload"))
             .unwrap();
         let response = app_proxy_node(state, "demo".into(), "health".into(), request).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -8311,6 +8390,10 @@ mod tests {
         assert!(calls[0].ticket_header);
         assert!(!calls[0].homekhelper_cookie);
         assert_eq!(calls[0].subject, None);
+        assert_eq!(
+            calls[0].body_sha256.as_deref(),
+            Some(hex::encode(sha2::Sha256::digest(b"payload")).as_str())
+        );
     }
 
     #[test]

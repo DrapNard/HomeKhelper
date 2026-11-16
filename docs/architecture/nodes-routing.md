@@ -45,16 +45,22 @@ It bounds request bodies to 64 MiB and request headers to 64 entries / 32 KiB. H
 and CSRF credentials are removed before forwarding; hop-by-hop and `x-homekhelper-*` headers are
 filtered.
 
-When routing to another node, the source signs a one-use Ed25519 ticket for that request. The ticket
-binds the enrolled issuer, destination audience, user ID and canonical username, app resource, HTTP
-method, exact path and query, issue/expiry time, and nonce. Its lifetime is at most 30 seconds. The
-destination validates and consumes the ticket, maps the username to an enabled local account, and
-checks that node's own `app.open` policy before resolving the upstream from its local app catalog.
+When routing to another node, the source signs a one-use Ed25519 ticket for that request. Version 2
+tickets bind the enrolled issuer, destination audience, user ID and canonical username, app resource,
+HTTP method, exact path and query, SHA-256 of the bounded request body, issue/expiry time, and nonce.
+Their lifetime is at most 30 seconds. The API buffers at most two proxy request bodies at once, with
+a 64 MiB per-request limit; the digest is carried only as an internal request extension and cannot
+be supplied by the browser. The source signs the digest, and the destination recomputes it before
+accepting the ticket or resolving the upstream app. Version 1 tickets remain valid only for
+bodyless `GET`, `HEAD`, or `OPTIONS` requests. The destination validates and consumes the ticket,
+maps the username to an enabled local account, and checks that node's own `app.open` policy before
+resolving the upstream from its local app catalog.
 Source roles and ACLs do not override destination policy. Upstream selection is never accepted from
 a client-supplied URL.
 
-Node transport uses HTTPS with the configured private node CA. The proxy streams request and
-response bodies, scopes application cookies under the proxy path, and does not forward the
+Node transport uses HTTPS with the configured private node CA. Request bodies are bounded and
+buffered to bind their digest into the ticket; response bodies remain streamed. The proxy scopes
+application cookies under the proxy path and does not forward the
 HomeKhelper browser session to the application. If no remote route is selected, the same boundary
 uses the locally catalogued app URL. New authenticated sessions are assigned to the lowest
 active-affinity load relative to the endpoint's signed `capacity_weight`, among eligible endpoints
@@ -111,7 +117,7 @@ subjects keep their route until expiry or failover. Version 3 endpoint advertise
 bounded capacity weight in the node signature; version 1 and 2 signatures remain verifiable and
 receive the default weight of 1. Operators control the weight through endpoint publication. There
 is no live capacity telemetry or polling yet. Retry/replay policy for non-idempotent HTTP requests
-is also not implemented. The request body is protected in transit by HTTPS but is not
-independently included in the signed ticket. The three-node WebSocket check exercises the same-origin browser handshake and an echoed frame,
+is also not implemented. WebSocket handshakes use a signed empty-body digest and retain the existing
+upgrade behavior. The three-node WebSocket check exercises the same-origin browser handshake and an echoed frame,
 including when the destination has no matching local ACL grant. Broader load and fault testing
 remains necessary.

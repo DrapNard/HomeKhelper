@@ -7,13 +7,16 @@ use axum::{
 };
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use homekhelper_api::{ApplicationProxyService, PreparedApplicationWebSocket};
+use homekhelper_api::{
+    ApplicationProxyService, PreparedApplicationWebSocket, ProxyRequestBodySha256,
+};
 use homekhelper_auth::Subject;
 use homekhelper_core::{Core, PolicyRequest};
 use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, TrustedPolicyContext};
 use http_body::Body as HttpBody;
 use rustls::pki_types::pem::PemObject;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::{Message as UpstreamMessage, client::IntoClientRequest};
 use tokio_tungstenite::{
@@ -27,6 +30,7 @@ const MAX_TARGET_BYTES: usize = 4096;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ACTIVE_APP_WEBSOCKETS: usize = 32;
 const MAX_REMOTE_NODE_ATTEMPTS: usize = 3;
 
@@ -276,6 +280,7 @@ impl NodeApplicationProxy {
                             "resource": resource,
                             "method": "GET",
                             "path_and_query": target,
+                            "body_sha256": homekhelper_module_nodes::EMPTY_APP_PROXY_BODY_SHA256,
                         }),
                         invocation_context_with_context(
                             &self.core,
@@ -368,7 +373,14 @@ impl NodeApplicationProxy {
         }
         let subject = user.subject();
         let upstream = self
-            .app_url_from_node_ticket(app_id, subject, ticket, "GET", &target)
+            .app_url_from_node_ticket(
+                app_id,
+                subject,
+                ticket,
+                "GET",
+                &target,
+                homekhelper_module_nodes::EMPTY_APP_PROXY_BODY_SHA256,
+            )
             .await
             .context("node WebSocket proxy ticket was denied")?;
         let app_url = websocket_url(app_request_url(&upstream, &target)?)?;
@@ -450,6 +462,7 @@ impl NodeApplicationProxy {
         ticket: Value,
         method: &str,
         target: &str,
+        body_sha256: &str,
     ) -> Result<Url> {
         let nodes = self
             .core
@@ -464,6 +477,7 @@ impl NodeApplicationProxy {
                     "resource": format!("app:{app_id}"),
                     "method": method,
                     "path_and_query": target,
+                    "body_sha256": body_sha256,
                 }),
                 invocation_context(&self.core, subject.clone()),
             )
@@ -550,6 +564,7 @@ impl ApplicationProxyService for NodeApplicationProxy {
         request: Request<Body>,
     ) -> Result<Response<Body>> {
         validate_app_id(app_id)?;
+        let (request, body_sha256) = buffer_proxy_body(request).await?;
         let target = request
             .uri()
             .path_and_query()
@@ -611,6 +626,7 @@ impl ApplicationProxyService for NodeApplicationProxy {
                             "resource": resource,
                             "method": request_method,
                             "path_and_query": target,
+                            "body_sha256": body_sha256,
                         }),
                         invocation_context_with_context(
                             &self.core,
@@ -724,13 +740,24 @@ impl ApplicationProxyService for NodeApplicationProxy {
             return Ok(denied_proxy_response());
         }
         let subject = user.subject();
+        let (request, body_sha256) = match buffer_proxy_body(request).await {
+            Ok(buffered) => buffered,
+            Err(_) => return Ok(denied_proxy_response()),
+        };
         if self.core.plugins.get("nodes.core").is_none() {
             return Ok(Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .body(Body::from("node routing is unavailable"))?);
         }
         let upstream = match self
-            .app_url_from_node_ticket(app_id, subject, ticket, &request_method, &target)
+            .app_url_from_node_ticket(
+                app_id,
+                subject,
+                ticket,
+                &request_method,
+                &target,
+                &body_sha256,
+            )
             .await
         {
             Ok(upstream) => upstream,
@@ -771,6 +798,40 @@ impl ApplicationProxyService for NodeApplicationProxy {
             NodeApplicationProxy::prepare_node_websocket(self, app_id, request, protocols).await?,
         ))
     }
+}
+
+async fn buffer_proxy_body(request: Request<Body>) -> Result<(Request<Body>, String)> {
+    let api_digest = request
+        .extensions()
+        .get::<ProxyRequestBodySha256>()
+        .map(|digest| digest.digest.clone());
+    if let Some(digest) = api_digest {
+        if !is_sha256_digest(&digest) {
+            bail!("API supplied an invalid proxy request body digest")
+        }
+        return Ok((request, digest));
+    }
+
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, MAX_PROXY_REQUEST_BODY_BYTES)
+        .await
+        .context("read bounded application proxy request body")?;
+    let digest = sha256_hex(&body);
+    Ok((Request::from_parts(parts, Body::from(body)), digest))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn is_sha256_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 struct PreparedProxyWebSocket {
@@ -1485,6 +1546,7 @@ mod tests {
                     ticket.clone(),
                     "GET",
                     "/socket?mode=mesh",
+                    homekhelper_module_nodes::EMPTY_APP_PROXY_BODY_SHA256,
                 )
                 .await
                 .unwrap_or_else(|error| panic!("{transport} mesh ticket was denied: {error:#}"));
@@ -1500,6 +1562,7 @@ mod tests {
                     ticket,
                     "GET",
                     "/socket?mode=primary-secondary",
+                    homekhelper_module_nodes::EMPTY_APP_PROXY_BODY_SHA256,
                 )
                 .await
                 .is_err(),
@@ -1513,6 +1576,21 @@ mod tests {
         assert!(validate_target("/../etc/passwd").is_err());
         assert!(validate_target("//evil.example/path").is_err());
         assert!(validate_target("/path#fragment").is_err());
+    }
+
+    #[tokio::test]
+    async fn proxy_body_digest_is_bounded_and_preserves_body_bytes() {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/item")
+            .body(Body::from("payload"))
+            .unwrap();
+        let (request, digest) = buffer_proxy_body(request).await.unwrap();
+        assert_eq!(digest, sha256_hex(b"payload"));
+        let body = to_bytes(request.into_body(), MAX_PROXY_REQUEST_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"payload");
     }
 
     #[test]

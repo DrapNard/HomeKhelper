@@ -45,7 +45,9 @@ pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 3;
 pub const ENROLLMENT_REQUEST_VERSION: u32 = 1;
 pub const POLICY_SNAPSHOT_VERSION: u32 = 1;
 pub const APP_OPEN_HANDOFF_VERSION: u32 = 1;
-pub const APP_PROXY_TICKET_VERSION: u32 = 1;
+pub const APP_PROXY_TICKET_VERSION: u32 = 2;
+pub const EMPTY_APP_PROXY_BODY_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_ENDPOINT_LIFETIME_SECONDS: u64 = 300;
 const MAX_ENDPOINT_OBSERVATION_AGE_SECONDS: u64 = 30;
 const MAX_FAILED_ENDPOINT_RETRY_SECONDS: u64 = 10;
@@ -321,10 +323,22 @@ pub struct AppProxyAuthorizationTicket {
     pub action: String,
     pub method: String,
     pub path_and_query: String,
+    /// SHA-256 of the bounded HTTP request body. Legacy v1 tickets default to the empty body.
+    #[serde(default = "empty_app_proxy_body_sha256")]
+    pub body_sha256: String,
     pub issued_at_unix_seconds: u64,
     pub expires_at_unix_seconds: u64,
     pub nonce: String,
     pub signature: String,
+}
+
+/// Exact HTTP request attributes checked against a source-signed app proxy ticket.
+#[derive(Clone, Copy, Debug)]
+pub struct AppProxyRequestBinding<'a> {
+    pub resource: &'a str,
+    pub method: &'a str,
+    pub path_and_query: &'a str,
+    pub body_sha256: &'a str,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -350,6 +364,8 @@ struct CreateAppProxyTicketRequest {
     resource: String,
     method: String,
     path_and_query: String,
+    #[serde(default = "empty_app_proxy_body_sha256")]
+    body_sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -359,6 +375,12 @@ struct ValidateAppProxyTicketRequest {
     resource: String,
     method: String,
     path_and_query: String,
+    #[serde(default = "empty_app_proxy_body_sha256")]
+    body_sha256: String,
+}
+
+fn empty_app_proxy_body_sha256() -> String {
+    EMPTY_APP_PROXY_BODY_SHA256.to_owned()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -2140,6 +2162,7 @@ impl NodesPlugin {
         validate_node_id(&request.audience_node_id)?;
         validate_app_resource(&request.resource)?;
         validate_app_proxy_request_target(&request.method, &request.path_and_query)?;
+        validate_app_proxy_body_digest(&request.body_sha256)?;
         if !context.can(&request.resource, "app.open").await? {
             bail!("source node ACL denied app.open")
         }
@@ -2179,6 +2202,7 @@ impl NodesPlugin {
             action: "app.open".into(),
             method: request.method,
             path_and_query: request.path_and_query,
+            body_sha256: request.body_sha256,
             issued_at_unix_seconds: now,
             expires_at_unix_seconds: now + MAX_APP_PROXY_TICKET_LIFETIME_SECONDS,
             nonce: hex_encode(&nonce),
@@ -2206,9 +2230,12 @@ impl NodesPlugin {
             &request.ticket,
             &issuer,
             &configuration.local_node_id,
-            &request.resource,
-            &request.method,
-            &request.path_and_query,
+            AppProxyRequestBinding {
+                resource: &request.resource,
+                method: &request.method,
+                path_and_query: &request.path_and_query,
+                body_sha256: &request.body_sha256,
+            },
             now,
         )?;
 
@@ -3001,24 +3028,44 @@ pub fn app_open_handoff_signing_bytes(handoff: &AppOpenAuthorizationHandoff) -> 
 }
 
 /// Canonical, domain-separated bytes for one signed app proxy request. Every field is included
-/// explicitly so a ticket cannot be retargeted to another node, app, method, or URI.
+/// explicitly so a ticket cannot be retargeted to another node, app, method, URI, or body.
 pub fn app_proxy_ticket_signing_bytes(ticket: &AppProxyAuthorizationTicket) -> Vec<u8> {
-    format!(
-        "homekhelper/app-proxy-ticket/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        ticket.version,
-        ticket.issuer_node_id,
-        ticket.audience_node_id,
-        ticket.subject_id,
-        ticket.subject_username,
-        ticket.resource,
-        ticket.action,
-        ticket.method,
-        ticket.path_and_query,
-        ticket.issued_at_unix_seconds,
-        ticket.expires_at_unix_seconds,
-        ticket.nonce,
-    )
-    .into_bytes()
+    if ticket.version == 1 {
+        format!(
+            "homekhelper/app-proxy-ticket/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            ticket.version,
+            ticket.issuer_node_id,
+            ticket.audience_node_id,
+            ticket.subject_id,
+            ticket.subject_username,
+            ticket.resource,
+            ticket.action,
+            ticket.method,
+            ticket.path_and_query,
+            ticket.issued_at_unix_seconds,
+            ticket.expires_at_unix_seconds,
+            ticket.nonce,
+        )
+        .into_bytes()
+    } else {
+        format!(
+            "homekhelper/app-proxy-ticket/v2\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            ticket.version,
+            ticket.issuer_node_id,
+            ticket.audience_node_id,
+            ticket.subject_id,
+            ticket.subject_username,
+            ticket.resource,
+            ticket.action,
+            ticket.method,
+            ticket.path_and_query,
+            ticket.body_sha256,
+            ticket.issued_at_unix_seconds,
+            ticket.expires_at_unix_seconds,
+            ticket.nonce,
+        )
+        .into_bytes()
+    }
 }
 
 /// Validate a peer signature and exact app-proxy request binding. The source node's short-lived
@@ -3028,9 +3075,7 @@ pub fn validate_app_proxy_ticket(
     ticket: &AppProxyAuthorizationTicket,
     peer: &NodePeer,
     local_node_id: &str,
-    requested_resource: &str,
-    requested_method: &str,
-    requested_path_and_query: &str,
+    request: AppProxyRequestBinding<'_>,
     now: u64,
 ) -> Result<()> {
     if peer.revoked {
@@ -3039,22 +3084,36 @@ pub fn validate_app_proxy_ticket(
     validate_node_id(local_node_id)?;
     validate_node_id(&ticket.issuer_node_id)?;
     validate_node_id(&ticket.audience_node_id)?;
-    if ticket.version != APP_PROXY_TICKET_VERSION
+    if !matches!(ticket.version, 1 | APP_PROXY_TICKET_VERSION)
         || ticket.issuer_node_id != peer.node_id
         || ticket.audience_node_id != local_node_id
     {
         bail!("app proxy ticket has an incompatible version or node identity")
     }
     validate_app_resource(&ticket.resource)?;
-    validate_app_resource(requested_resource)?;
+    validate_app_resource(request.resource)?;
     validate_app_proxy_request_target(&ticket.method, &ticket.path_and_query)?;
-    validate_app_proxy_request_target(requested_method, requested_path_and_query)?;
-    if ticket.resource != requested_resource
+    validate_app_proxy_request_target(request.method, request.path_and_query)?;
+    validate_app_proxy_body_digest(&ticket.body_sha256)?;
+    validate_app_proxy_body_digest(request.body_sha256)?;
+    if ticket.resource != request.resource
         || ticket.action != "app.open"
-        || ticket.method != requested_method
-        || ticket.path_and_query != requested_path_and_query
+        || ticket.method != request.method
+        || ticket.path_and_query != request.path_and_query
     {
         bail!("app proxy ticket does not match the requested app, method or target")
+    }
+    if ticket.version == 1 {
+        // Old peers did not sign a body digest. Accept their tickets only for bodyless safe
+        // requests, where there is no payload whose content could be changed in transit.
+        if ticket.body_sha256 != EMPTY_APP_PROXY_BODY_SHA256
+            || request.body_sha256 != EMPTY_APP_PROXY_BODY_SHA256
+            || !matches!(request.method, "GET" | "HEAD" | "OPTIONS")
+        {
+            bail!("legacy app proxy tickets cannot authorize request bodies or unsafe methods")
+        }
+    } else if ticket.body_sha256 != request.body_sha256 {
+        bail!("app proxy ticket body digest does not match the request body")
     }
     uuid::Uuid::parse_str(&ticket.subject_id)
         .map_err(|_| anyhow!("app proxy ticket subject id is invalid"))?;
@@ -3089,6 +3148,17 @@ pub fn validate_app_proxy_ticket(
             &Signature::from_bytes(&signature),
         )
         .map_err(|_| anyhow!("app proxy ticket signature does not match peer identity"))
+}
+
+fn validate_app_proxy_body_digest(value: &str) -> Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        bail!("app proxy body digest must be lowercase SHA-256 hexadecimal")
+    }
+    Ok(())
 }
 
 fn validate_app_proxy_request_target(method: &str, path_and_query: &str) -> Result<()> {
@@ -3666,15 +3736,15 @@ impl Plugin for NodesPlugin {
             PluginOperation {
                 id: "create_app_proxy_ticket".into(),
                 title: "Authorize one proxied app request".into(),
-                description: "Issue a short-lived, one-use node signature bound to the exact application, HTTP method and request target after source-node app.open authorization.".into(),
+                description: "Issue a short-lived, one-use node signature bound to the exact application, method, request target and bounded HTTP body digest after source-node app.open authorization.".into(),
                 kind: OperationKind::Command,
                 capability: "app.open".into(),
-                input_example: serde_json::json!({"audience_node_id":"home-b","resource":"app:jellyfin","method":"GET","path_and_query":"/web/index.html?theme=dark"}),
+                input_example: serde_json::json!({"audience_node_id":"home-b","resource":"app:jellyfin","method":"POST","path_and_query":"/api/item","body_sha256":"<64 lowercase hex characters>"}),
             },
             PluginOperation {
                 id: "validate_app_proxy_ticket".into(),
                 title: "Validate one proxied app request".into(),
-                description: "Validate and consume a peer-signed app proxy request. In mesh mode the source grant is authoritative after matching the local username; primary-secondary mode also enforces this node's app.open ACL.".into(),
+                description: "Validate and consume a peer-signed app proxy request, including its bounded body digest. Legacy v1 tickets are accepted only for bodyless safe requests. In mesh mode the source grant is authoritative after matching the local username; primary-secondary mode also enforces this node's app.open ACL.".into(),
                 kind: OperationKind::Command,
                 capability: "app.open".into(),
                 input_example: serde_json::json!({"resource":"app:jellyfin","method":"GET","path_and_query":"/web/index.html?theme=dark","ticket":{"version":1,"issuer_node_id":"home-a","audience_node_id":"home-b","subject_id":"<source user UUID>","subject_username":"alice","resource":"app:jellyfin","action":"app.open","method":"GET","path_and_query":"/web/index.html?theme=dark","issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000030,"nonce":"<64 lowercase hex characters>","signature":"<128 hex characters>"}}),
@@ -4804,9 +4874,12 @@ mod tests {
                     revoked: false,
                 },
                 "node-b",
-                "app:jellyfin",
-                "GET",
-                target,
+                AppProxyRequestBinding {
+                    resource: "app:jellyfin",
+                    method: "GET",
+                    path_and_query: target,
+                    body_sha256: EMPTY_APP_PROXY_BODY_SHA256,
+                },
                 now,
             )
             .is_err()
@@ -4982,6 +5055,137 @@ mod tests {
             assert!(validate_app_proxy_request_target("GET", target).is_err());
         }
         assert!(validate_app_proxy_request_target("GET", "/ok?q=a%20b").is_ok());
+    }
+
+    #[test]
+    fn app_proxy_ticket_signs_the_body_digest_and_limits_legacy_tickets() {
+        use ed25519_dalek::Signer;
+
+        let signing_key = SigningKey::from_bytes(&[84; 32]);
+        let peer = NodePeer {
+            node_id: "node-a".into(),
+            identity_public_key: hex_encode(&signing_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        let now = now_unix_seconds().unwrap();
+        let body_digest = hex_encode(&Sha256::digest(b"payload"));
+        let mut ticket = AppProxyAuthorizationTicket {
+            version: APP_PROXY_TICKET_VERSION,
+            issuer_node_id: "node-a".into(),
+            audience_node_id: "node-b".into(),
+            subject_id: uuid::Uuid::new_v4().to_string(),
+            subject_username: "alice".into(),
+            resource: "app:jellyfin".into(),
+            action: "app.open".into(),
+            method: "POST".into(),
+            path_and_query: "/api/item".into(),
+            body_sha256: body_digest.clone(),
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_APP_PROXY_TICKET_LIFETIME_SECONDS,
+            nonce: "ab".repeat(32),
+            signature: String::new(),
+        };
+        ticket.signature = hex_encode(
+            &signing_key
+                .sign(&app_proxy_ticket_signing_bytes(&ticket))
+                .to_bytes(),
+        );
+
+        assert!(
+            validate_app_proxy_ticket(
+                &ticket,
+                &peer,
+                "node-b",
+                AppProxyRequestBinding {
+                    resource: "app:jellyfin",
+                    method: "POST",
+                    path_and_query: "/api/item",
+                    body_sha256: &body_digest,
+                },
+                now,
+            )
+            .is_ok()
+        );
+        let altered_body_digest = hex_encode(&Sha256::digest(b"altered"));
+        assert!(
+            validate_app_proxy_ticket(
+                &ticket,
+                &peer,
+                "node-b",
+                AppProxyRequestBinding {
+                    resource: "app:jellyfin",
+                    method: "POST",
+                    path_and_query: "/api/item",
+                    body_sha256: &altered_body_digest,
+                },
+                now,
+            )
+            .is_err()
+        );
+
+        let mut legacy = AppProxyAuthorizationTicket {
+            version: 1,
+            issuer_node_id: "node-a".into(),
+            audience_node_id: "node-b".into(),
+            subject_id: ticket.subject_id.clone(),
+            subject_username: "alice".into(),
+            resource: "app:jellyfin".into(),
+            action: "app.open".into(),
+            method: "GET".into(),
+            path_and_query: "/web".into(),
+            body_sha256: EMPTY_APP_PROXY_BODY_SHA256.into(),
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_APP_PROXY_TICKET_LIFETIME_SECONDS,
+            nonce: "cd".repeat(32),
+            signature: String::new(),
+        };
+        legacy.signature = hex_encode(
+            &signing_key
+                .sign(&app_proxy_ticket_signing_bytes(&legacy))
+                .to_bytes(),
+        );
+        let mut serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        serialized_legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("body_sha256");
+        let decoded_legacy: AppProxyAuthorizationTicket =
+            serde_json::from_value(serialized_legacy).unwrap();
+        assert_eq!(decoded_legacy.body_sha256, EMPTY_APP_PROXY_BODY_SHA256);
+        assert_eq!(
+            app_proxy_ticket_signing_bytes(&decoded_legacy),
+            app_proxy_ticket_signing_bytes(&legacy)
+        );
+        assert!(
+            validate_app_proxy_ticket(
+                &legacy,
+                &peer,
+                "node-b",
+                AppProxyRequestBinding {
+                    resource: "app:jellyfin",
+                    method: "GET",
+                    path_and_query: "/web",
+                    body_sha256: EMPTY_APP_PROXY_BODY_SHA256,
+                },
+                now,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_app_proxy_ticket(
+                &legacy,
+                &peer,
+                "node-b",
+                AppProxyRequestBinding {
+                    resource: "app:jellyfin",
+                    method: "POST",
+                    path_and_query: "/web",
+                    body_sha256: EMPTY_APP_PROXY_BODY_SHA256,
+                },
+                now,
+            )
+            .is_err()
+        );
     }
 
     #[test]
