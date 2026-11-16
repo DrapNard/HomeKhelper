@@ -283,6 +283,9 @@ pub struct AuthService {
 }
 
 impl AuthService {
+    pub const HOST_ACCESS_POLICY_NAMESPACE: &'static str = "server.security";
+    pub const HOST_ACCESS_POLICY_KEY: &'static str = "host_access_policy";
+
     pub fn new(state: StateStore) -> Self {
         Self { state }
     }
@@ -978,6 +981,33 @@ impl AuthService {
     pub fn revoke_sessions_for_user(&self, user_id: Uuid) -> Result<()> {
         self.state.transaction(|transaction| {
             Self::revoke_user_credentials_in_transaction(transaction, user_id)
+        })
+    }
+
+    /// Persist the server elevation policy and revoke outstanding elevated host-filesystem
+    /// credentials as one state transition. Tokens retain the TTL and second-factor decision
+    /// made when minted, so they must not survive a policy change.
+    pub fn store_host_access_policy(
+        &self,
+        serialized_policy: &str,
+        revoke_existing_elevations: bool,
+    ) -> Result<()> {
+        self.state.transaction(|transaction| {
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (
+                    Self::HOST_ACCESS_POLICY_NAMESPACE,
+                    Self::HOST_ACCESS_POLICY_KEY,
+                    serialized_policy,
+                ),
+            )?;
+            if revoke_existing_elevations {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1",
+                    [HOST_ACCESS_TOKENS_NAMESPACE],
+                )?;
+            }
+            Ok(())
         })
     }
 

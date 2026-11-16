@@ -330,11 +330,10 @@ impl ApiState {
     /// Apply the last administrator-saved host elevation policy on top of the startup baseline.
     /// Corrupt persisted settings fail startup rather than silently weakening the baseline.
     pub fn with_persisted_host_access_policy(self) -> anyhow::Result<Self> {
-        if let Some(value) = self
-            .core
-            .state
-            .get(HOST_ACCESS_POLICY_NAMESPACE, HOST_ACCESS_POLICY_KEY)?
-        {
+        if let Some(value) = self.core.state.get(
+            AuthService::HOST_ACCESS_POLICY_NAMESPACE,
+            AuthService::HOST_ACCESS_POLICY_KEY,
+        )? {
             let stored: StoredHostAccessPolicy =
                 serde_json::from_str(&value).context("stored host access policy is invalid")?;
             if stored.version != HOST_ACCESS_POLICY_VERSION {
@@ -395,8 +394,6 @@ const MAX_REQUEST_BODY_BYTES: usize = 17 * 1024 * 1024;
 const MAX_GENERATION_REQUEST_BODY_BYTES: usize = 90 * 1024 * 1024;
 const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
 const GLOBAL_THEMES_NAMESPACE: &str = "ui.global-themes";
-const HOST_ACCESS_POLICY_NAMESPACE: &str = "server.security";
-const HOST_ACCESS_POLICY_KEY: &str = "host_access_policy";
 const HOST_ACCESS_POLICY_VERSION: u8 = 1;
 const MAX_GLOBAL_THEME_BYTES: usize = 1024 * 1024;
 const MAX_GENERATION_ARTIFACT_FILES: usize = 4096;
@@ -1545,20 +1542,6 @@ async fn put_host_access_policy(
         }
     };
     let previous = *current;
-    let prior_persisted = match state
-        .core
-        .state
-        .get(HOST_ACCESS_POLICY_NAMESPACE, HOST_ACCESS_POLICY_KEY)
-    {
-        Ok(value) => value,
-        Err(_) => {
-            return ApiErrorResponse::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not read stored host access policy",
-            )
-            .into_response();
-        }
-    };
     let serialized = match serde_json::to_string(&StoredHostAccessPolicy::new(policy)) {
         Ok(serialized) => serialized,
         Err(_) => {
@@ -1571,12 +1554,8 @@ async fn put_host_access_policy(
     };
     if state
         .core
-        .state
-        .put(
-            HOST_ACCESS_POLICY_NAMESPACE,
-            HOST_ACCESS_POLICY_KEY,
-            &serialized,
-        )
+        .auth
+        .store_host_access_policy(&serialized, previous != policy)
         .is_err()
     {
         let _ = record_operation_outcome(
@@ -1588,7 +1567,7 @@ async fn put_host_access_policy(
         );
         return ApiErrorResponse::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "could not save host access policy",
+            "could not save policy and revoke previous host access elevations",
         )
         .into_response();
     }
@@ -1622,25 +1601,9 @@ async fn put_host_access_policy(
         )
         .is_err()
     {
-        *current = previous;
-        match prior_persisted {
-            Some(previous) => {
-                let _ = state.core.state.put(
-                    HOST_ACCESS_POLICY_NAMESPACE,
-                    HOST_ACCESS_POLICY_KEY,
-                    &previous,
-                );
-            }
-            None => {
-                let _ = state
-                    .core
-                    .state
-                    .delete(HOST_ACCESS_POLICY_NAMESPACE, HOST_ACCESS_POLICY_KEY);
-            }
-        }
         return ApiErrorResponse::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "could not audit host access policy change",
+            "policy was saved, but its audit record could not be written",
         )
         .into_response();
     }
@@ -9701,6 +9664,15 @@ mod tests {
             .auth
             .authenticate_password("admin", "correct horse battery staple")
             .unwrap();
+        let prior_elevation = core
+            .auth
+            .issue_host_access_token(session.subject.id, &session.token)
+            .unwrap();
+        assert!(
+            core.auth
+                .authenticate_host_access_token(&session.token, &prior_elevation.token)
+                .is_ok()
+        );
         let mut headers = HeaderMap::new();
         headers.insert(
             "cookie",
@@ -9721,6 +9693,12 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            core.auth
+                .authenticate_host_access_token(&session.token, &prior_elevation.token)
+                .is_err(),
+            "changing the second-factor policy must revoke elevations minted under the old policy"
+        );
         let response = get_host_access_policy(State(state), headers.clone()).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
