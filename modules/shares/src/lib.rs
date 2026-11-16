@@ -238,6 +238,7 @@ impl ShareApplier for UnixSocketShareApplier {
                 | PrivilegedResponse::ApfsVolumeManaged { .. }
                 | PrivilegedResponse::ManagedVolumeRoots { .. }
                 | PrivilegedResponse::ManagedVolumeCopied { .. }
+                | PrivilegedResponse::ManagedVolumeCopyPreflight { .. }
                 | PrivilegedResponse::ManagedVolumeCopiesRecovered { .. }
                 | PrivilegedResponse::ManagedVolumeCopyRolledBack { .. }
                 | PrivilegedResponse::ManagedVolumeRetired { .. }

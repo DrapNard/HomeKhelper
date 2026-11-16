@@ -2483,7 +2483,13 @@ impl SystemActions for LinuxActions {
                     command.args(["network", "create", network]);
                 }
                 ContainerAction::NetworkRemove => {
-                    command.args(["network", "rm", id.expect("validated network id")]);
+                    let network = id.expect("validated network id");
+                    // Network removal is used by rollback. A lost reply after a successful
+                    // removal must not turn a retry into a false failure.
+                    if !container_network_exists(binary, network)? {
+                        return Ok(String::new());
+                    }
+                    command.args(["network", "rm", network]);
                 }
                 ContainerAction::NetworkConnect => {
                     let container = id.expect("validated container id");
@@ -2502,10 +2508,30 @@ impl SystemActions for LinuxActions {
                     command.args(["network", "disconnect", network, container]);
                 }
                 ContainerAction::Start => {
-                    command.args(["start", id.expect("validated container id")]);
+                    let id = id.expect("validated container id");
+                    let exists = container_runtime_has_id(binary, id)?;
+                    let running = if exists {
+                        container_runtime_is_running(binary, id)?
+                    } else {
+                        false
+                    };
+                    if container_action_already_satisfied(action, exists, running) {
+                        return Ok(String::new());
+                    }
+                    command.args(["start", id]);
                 }
                 ContainerAction::Stop => {
-                    command.args(["stop", "--time", "10", id.expect("validated container id")]);
+                    let id = id.expect("validated container id");
+                    let exists = container_runtime_has_id(binary, id)?;
+                    let running = if exists {
+                        container_runtime_is_running(binary, id)?
+                    } else {
+                        false
+                    };
+                    if container_action_already_satisfied(action, exists, running) {
+                        return Ok(String::new());
+                    }
+                    command.args(["stop", "--time", "10", id]);
                 }
                 ContainerAction::Restart => {
                     command.args([
@@ -2516,7 +2542,15 @@ impl SystemActions for LinuxActions {
                     ]);
                 }
                 ContainerAction::Remove => {
-                    command.args(["rm", "--force", id.expect("validated container id")]);
+                    let id = id.expect("validated container id");
+                    if container_action_already_satisfied(
+                        action,
+                        container_runtime_has_id(binary, id)?,
+                        false,
+                    ) {
+                        return Ok(String::new());
+                    }
+                    command.args(["rm", "--force", id]);
                 }
                 ContainerAction::Rename => {
                     command.args([
@@ -3017,6 +3051,10 @@ impl SystemActions for LinuxActions {
 
     fn unregister_managed_volume_root(&self, id: &str) -> Result<()> {
         unregister_managed_volume_root(id)
+    }
+
+    fn preflight_managed_volume_copy(&self, copy: &ManagedVolumeCopy) -> Result<()> {
+        preflight_managed_volume_copy(copy)
     }
 
     fn copy_managed_volume(&self, copy: &ManagedVolumeCopy) -> Result<String> {
@@ -5139,6 +5177,23 @@ fn container_network_exists(binary: &str, network: &str) -> Result<bool> {
     Ok(status.success())
 }
 
+/// Lifecycle operations used by the UI's transactional Compose flow must converge after a
+/// transport failure: the helper may complete the runtime command before its reply is lost.
+/// `Create` and `Rename` intentionally do not participate because an existing object does not
+/// prove that it has the requested immutable image or the requested destination identity.
+fn container_action_already_satisfied(
+    action: &ContainerAction,
+    exists: bool,
+    running: bool,
+) -> bool {
+    match action {
+        ContainerAction::Start => exists && running,
+        ContainerAction::Stop => !exists || !running,
+        ContainerAction::Remove => !exists,
+        _ => false,
+    }
+}
+
 /// Ask the selected runtime for names with a fixed, non-inspecting format. A runtime error is
 /// not treated as "absent": deleting data while the runtime is unavailable would be unsafe.
 fn container_runtime_has_id(binary: &str, id: &str) -> Result<bool> {
@@ -6413,6 +6468,61 @@ fn set_btrfs_compression(path: &str, algorithm: &str) -> Result<()> {
     let stdout = std::str::from_utf8(&output.stdout)
         .context("Btrfs compression property output is not UTF-8")?;
     verify_btrfs_compression(stdout, algorithm)
+}
+
+/// Check migration prerequisites before the app editor stops or renames its workload. This is
+/// intentionally read-only and permits the current source container to still be running; the
+/// copy operation repeats all relevant checks after the workload transition.
+fn preflight_managed_volume_copy(copy: &ManagedVolumeCopy) -> Result<()> {
+    homekhelper_privileged::validate_managed_volume_copy(copy)?;
+    with_container_volume_registry_lock(|| {
+        let source_root = managed_volume_root(Some(&copy.source_root))?;
+        let target_root = managed_volume_root(Some(&copy.target_root))?;
+        validate_distinct_managed_volume_roots(&source_root, &target_root)?;
+        if !filesystem_is_btrfs(&source_root)? || !filesystem_is_btrfs(&target_root)? {
+            bail!("managed volume copies require Btrfs source and destination roots")
+        }
+
+        let source_container = managed_container_root(&source_root, &copy.container, false)?;
+        let source = source_container.join(&copy.volume);
+        validate_existing_managed_subvolume(&source, &source_container)?;
+        ensure_no_nested_btrfs_subvolumes(&source)?;
+
+        validate_managed_volume_copy_target_at_root(
+            &target_root,
+            &copy.container,
+            &copy.volume,
+            ensure_btrfs_subvolume,
+        )
+    })
+}
+
+fn validate_managed_volume_copy_target_at_root(
+    target_root: &Path,
+    container: &str,
+    volume: &str,
+    validate_container_subvolume: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let target_container = target_root.join(container);
+    match fs::symlink_metadata(&target_container) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect managed volume destination root"),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            bail!("managed volume destination root is not a real directory")
+        }
+        Ok(_) => {}
+    }
+    let canonical = fs::canonicalize(&target_container)?;
+    if canonical.parent() != Some(target_root) {
+        bail!("managed volume destination root escaped its boundary")
+    }
+    validate_container_subvolume(&canonical)?;
+    let target = canonical.join(volume);
+    match fs::symlink_metadata(&target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("inspect managed volume destination"),
+        Ok(_) => bail!("managed volume destination already exists"),
+    }
 }
 
 /// Copy one stopped workload subvolume across registered Btrfs roots using a read-only snapshot
@@ -7995,7 +8105,8 @@ fn main() -> Result<()> {
                 PrivilegedResponse::ManagedVolumeRoots { roots } => {
                     println!("{}", serde_json::to_string(&roots)?);
                 }
-                response @ PrivilegedResponse::ManagedVolumeCopied { .. } => {
+                response @ (PrivilegedResponse::ManagedVolumeCopyPreflight { .. }
+                | PrivilegedResponse::ManagedVolumeCopied { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
                 response @ PrivilegedResponse::ManagedVolumeCopiesRecovered { .. } => {
@@ -8037,6 +8148,62 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn retryable_container_lifecycle_actions_only_accept_their_converged_state() {
+        assert!(container_action_already_satisfied(
+            &ContainerAction::Start,
+            true,
+            true
+        ));
+        assert!(!container_action_already_satisfied(
+            &ContainerAction::Start,
+            true,
+            false
+        ));
+        assert!(!container_action_already_satisfied(
+            &ContainerAction::Start,
+            false,
+            false
+        ));
+
+        assert!(container_action_already_satisfied(
+            &ContainerAction::Stop,
+            false,
+            false
+        ));
+        assert!(container_action_already_satisfied(
+            &ContainerAction::Stop,
+            true,
+            false
+        ));
+        assert!(!container_action_already_satisfied(
+            &ContainerAction::Stop,
+            true,
+            true
+        ));
+
+        assert!(container_action_already_satisfied(
+            &ContainerAction::Remove,
+            false,
+            false
+        ));
+        assert!(!container_action_already_satisfied(
+            &ContainerAction::Remove,
+            true,
+            false
+        ));
+        assert!(!container_action_already_satisfied(
+            &ContainerAction::Create,
+            true,
+            true
+        ));
+        assert!(!container_action_already_satisfied(
+            &ContainerAction::Rename,
+            false,
+            false
+        ));
+    }
 
     #[test]
     fn managed_directory_traverse_acl_allows_only_the_service_user_execute_bit() {
@@ -9874,6 +10041,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn managed_volume_copy_preflight_rejects_existing_destination_without_mutation() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-copy-preflight-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        assert!(
+            validate_managed_volume_copy_target_at_root(&root, "media-app", "config", |_| {
+                Ok(())
+            })
+            .is_ok(),
+            "an absent container directory can be created later by the copy operation"
+        );
+
+        let target_volume = root.join("media-app/config");
+        fs::create_dir_all(&target_volume).unwrap();
+        let marker = target_volume.join("keep");
+        fs::write(&marker, "pre-existing destination data").unwrap();
+        let error =
+            validate_managed_volume_copy_target_at_root(&root, "media-app", "config", |_| Ok(()))
+                .unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            "pre-existing destination data"
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

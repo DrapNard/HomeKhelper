@@ -1082,6 +1082,11 @@ pub enum PrivilegedRequest {
     UnregisterManagedVolumeRoot {
         id: String,
     },
+    /// Read-only migration preflight. It verifies the managed roots and source/destination
+    /// layout but does not require the current workload to be stopped or alter any files.
+    PreflightManagedVolumeCopy {
+        copy: ManagedVolumeCopy,
+    },
     /// Return persisted managed mount intents with live state checked against PID 1 mountinfo.
     ListStorageMounts,
     /// Copy a stopped workload's Btrfs subvolume to another registered Btrfs root. The source is
@@ -1206,6 +1211,12 @@ pub enum PrivilegedResponse {
         source_root: String,
         target_root: String,
         target_subvolume_uuid: String,
+    },
+    ManagedVolumeCopyPreflight {
+        container: String,
+        volume: String,
+        source_root: String,
+        target_root: String,
     },
     ManagedVolumeCopiesRecovered {
         container: String,
@@ -1591,6 +1602,9 @@ pub trait SystemActions {
     }
     fn unregister_managed_volume_root(&self, _: &str) -> Result<()> {
         bail!("managed workload storage roots are unavailable")
+    }
+    fn preflight_managed_volume_copy(&self, _: &ManagedVolumeCopy) -> Result<()> {
+        bail!("managed workload volume preflight is unavailable")
     }
     fn copy_managed_volume(&self, _: &ManagedVolumeCopy) -> Result<String> {
         bail!("managed workload volume migration is unavailable")
@@ -2083,6 +2097,24 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::PreflightManagedVolumeCopy { copy } => {
+            match validate_managed_volume_copy(copy) {
+                Ok(()) => match actions.preflight_managed_volume_copy(copy) {
+                    Ok(()) => PrivilegedResponse::ManagedVolumeCopyPreflight {
+                        container: copy.container.clone(),
+                        volume: copy.volume.clone(),
+                        source_root: copy.source_root.clone(),
+                        target_root: copy.target_root.clone(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::RecoverManagedVolumeCopies { recovery } => {
             match validate_managed_volume_copy_recovery(recovery) {
                 Ok(()) => match actions.recover_managed_volume_copies(recovery) {

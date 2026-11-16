@@ -684,7 +684,7 @@ impl Plugin for StoragePlugin {
                 PluginOperation {
                     id: "preflight_managed_volume_copy".into(),
                     title: "Check managed-volume migration access".into(),
-                    description: "Authorize a managed-volume copy without touching its source or destination.".into(),
+                    description: "Verify the registered Btrfs roots, source subvolume, and empty destination before stopping the workload. This read-only check exposes no host paths; the copy repeats all checks before mutation.".into(),
                     kind: OperationKind::Query,
                     capability: "storage.manage".into(),
                     input_example: serde_json::json!({"runtime":"docker","container":"media-server","volume":"config","source_root":"default","target_root":"fast-storage","compression":"zstd","confirmation":"COPY MANAGED VOLUME media-server/config FROM default TO fast-storage"}),
@@ -996,9 +996,29 @@ impl Plugin for StoragePlugin {
             #[cfg(target_os = "linux")]
             "preflight_managed_volume_copy" => {
                 let copy: ManagedVolumeCopy = serde_json::from_value(input)?;
-                Ok(
-                    serde_json::json!({"authorized":true,"container":copy.container,"volume":copy.volume}),
-                )
+                match self
+                    .call_helper_with_timeout(
+                        PrivilegedRequest::PreflightManagedVolumeCopy { copy: copy.clone() },
+                        Duration::from_secs(35),
+                    )
+                    .await?
+                {
+                    PrivilegedResponse::ManagedVolumeCopyPreflight {
+                        container,
+                        volume,
+                        source_root,
+                        target_root,
+                    } => Ok(serde_json::json!({
+                        "ready":true,
+                        "container":container,
+                        "volume":volume,
+                        "source_root":source_root,
+                        "target_root":target_root
+                    })),
+                    _ => {
+                        bail!("privileged storage helper returned an unexpected preflight response")
+                    }
+                }
             }
             #[cfg(target_os = "linux")]
             "copy_managed_volume" => {
@@ -1420,6 +1440,93 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_volume_copy_preflight_uses_read_only_helper_validation() {
+        use homekhelper_plugin_api::Plugin;
+        use homekhelper_privileged::{
+            ContainerRuntime, ContainerVolumeBtrfsCompression, ManagedVolumeCopy,
+            PrivilegedRequest, PrivilegedResponse,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let socket = std::path::Path::new("/tmp").join(format!(
+            "hks-storage-preflight-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let helper = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            match serde_json::from_slice::<PrivilegedRequest>(&bytes).unwrap() {
+                PrivilegedRequest::PreflightManagedVolumeCopy { copy } => {
+                    assert_eq!(copy.runtime, ContainerRuntime::Docker);
+                    assert_eq!(copy.container, "media-server");
+                    assert_eq!(copy.volume, "config");
+                    assert_eq!(copy.source_root, "default");
+                    assert_eq!(copy.target_root, "fast-storage");
+                    assert_eq!(
+                        copy.compression,
+                        Some(ContainerVolumeBtrfsCompression::Zstd)
+                    );
+                }
+                other => panic!("unexpected privileged request: {other:?}"),
+            }
+            stream
+                .write_all(
+                    &serde_json::to_vec(&PrivilegedResponse::ManagedVolumeCopyPreflight {
+                        container: "media-server".into(),
+                        volume: "config".into(),
+                        source_root: "default".into(),
+                        target_root: "fast-storage".into(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let plugin = super::StoragePlugin::with_helper_socket(Some(socket.clone()));
+        let result = plugin
+            .invoke(
+                "preflight_managed_volume_copy",
+                serde_json::to_value(ManagedVolumeCopy {
+                    runtime: ContainerRuntime::Docker,
+                    container: "media-server".into(),
+                    stopped_container: None,
+                    volume: "config".into(),
+                    source_root: "default".into(),
+                    target_root: "fast-storage".into(),
+                    compression: Some(ContainerVolumeBtrfsCompression::Zstd),
+                    confirmation:
+                        "COPY MANAGED VOLUME media-server/config FROM default TO fast-storage"
+                            .into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "ready":true,
+                "container":"media-server",
+                "volume":"config",
+                "source_root":"default",
+                "target_root":"fast-storage"
+            })
+        );
+        helper.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
     }
 
     #[cfg(target_os = "linux")]
