@@ -2528,7 +2528,10 @@ fn atomic_private_write(path: &Path, value: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&temporary);
         return Err(error).context("activate encrypted vault secret");
     }
-    Ok(())
+    // The file contents are synced before rename, but the rename itself is only durable
+    // after syncing its containing directory. This matters for recovery-key rotation:
+    // report success only once the new wrapper name is committed to the filesystem.
+    sync_parent_directory(path).context("persist encrypted vault secret replacement")
 }
 
 fn private_temporary_path(path: &Path, extension: &str) -> Result<PathBuf> {
