@@ -36,9 +36,18 @@ homekhelper_copy_release_input() {
         || { printf 'HomeKhelper release installer: refusing to replace staged %s\n' "$label" >&2; return 1; }
     # Read at most one byte above the limit. This keeps a concurrently replaced input from
     # consuming unbounded privileged temporary storage between stat and open.
-    head -c "$((maximum + 1))" -- "$source" > "$destination" || return
-    homekhelper_validate_release_input "$destination" "$label" "$maximum" || return
-    chmod 0600 -- "$destination"
+    if ! head -c "$((maximum + 1))" -- "$source" > "$destination"; then
+        rm -f -- "$destination"
+        return 1
+    fi
+    if ! homekhelper_validate_release_input "$destination" "$label" "$maximum"; then
+        rm -f -- "$destination"
+        return 1
+    fi
+    if ! chmod 0600 -- "$destination"; then
+        rm -f -- "$destination"
+        return 1
+    fi
 }
 
 homekhelper_copy_release_inputs() {

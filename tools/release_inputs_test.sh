@@ -29,6 +29,27 @@ if homekhelper_copy_release_input "$temporary_directory/oversized-source" \
 fi
 [[ ! -e $temporary_directory/bounded-copy ]] \
     || { printf '%s\n' 'oversized source was staged before its size check' >&2; exit 1; }
+
+# Simulate a regular file growing after the privileged pre-copy stat. The helper reads at most
+# one extra byte and must remove that rejected partial copy from its private staging directory.
+printf '1234567890' > "$temporary_directory/racing-source"
+printf 'oversized replacement data' > "$temporary_directory/racing-replacement"
+racing_source="$temporary_directory/racing-source"
+head() {
+    if [[ ${1:-} == -c && ${4:-} == "$racing_source" ]]; then
+        cp -- "$temporary_directory/racing-replacement" "$racing_source"
+    fi
+    command head "$@"
+}
+if homekhelper_copy_release_input "$racing_source" "$temporary_directory/racing-copy" \
+    test-file 10 > /dev/null 2>&1; then
+    printf '%s\n' 'release-input copy accepted a file that grew after its size check' >&2
+    exit 1
+fi
+unset -f head
+[[ ! -e $temporary_directory/racing-copy ]] \
+    || { printf '%s\n' 'rejected racing copy remained in staging' >&2; exit 1; }
+
 head -c 10 "$temporary_directory/oversized-source" > "$temporary_directory/exact-size-source"
 homekhelper_copy_release_input "$temporary_directory/exact-size-source" \
     "$temporary_directory/bounded-copy" test-file 10
