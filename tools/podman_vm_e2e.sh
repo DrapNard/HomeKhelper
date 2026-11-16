@@ -222,6 +222,29 @@ podman inspect "$port_container_name" | grep --fixed-strings --quiet "$stack_net
 invoke_apps remove '{"id":"homekhelper-podman-port-e2e"}' >/dev/null
 invoke_apps remove_catalog '{"id":"homekhelper-podman-port-e2e"}' >/dev/null
 
+# API-side purge requires an exact app-catalog volume declaration. Register the typed plan for
+# this disposable workload so the test reaches the Podman helper's confirmed purge path.
+volume_catalog_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'manifest_version': 1,
+    'id': 'homekhelper-podman-volume-e2e',
+    'name': 'Podman managed volume E2E',
+    'runtime': 'podman',
+    'description': 'Disposable managed-volume integration workload',
+    'package': {
+        'format_version': 1,
+        'image': os.environ['HOMEKHELPER_E2E_IMAGE'],
+        'deployment': {
+            'volumes': [{'name': 'app-data', 'mount_path': '/var/lib/app'}],
+        },
+    },
+}))
+PY
+)
+invoke_apps upsert_catalog "$volume_catalog_payload" >/dev/null
 invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null
 volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/app-data"
 btrfs subvolume show "$volume_path" >/dev/null
@@ -246,8 +269,9 @@ btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'co
 test "$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')" = "$fixture_sha256"
 invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\"}],\"confirmation\":\"SET MANAGED VOLUME COMPRESSION $volume_container_name/app-data default\"}" >/dev/null
 test -z "$(btrfs property get "$volume_path" compression)"
-invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
+invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
 ! test -e "/var/lib/homekhelper-privileged/containers/$volume_container_name"
+invoke_apps remove_catalog "{\"id\":\"$volume_container_name\"}" >/dev/null
 
 # A runtime-side name collision occurs after the helper has provisioned the bind source.  Verify
 # the request is compensated without removing any existing managed volume.

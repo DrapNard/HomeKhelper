@@ -428,6 +428,30 @@ api_token=''
 
 # The helper derives the source itself below a root-only directory. On the Btrfs-backed test VM,
 # the data path is a real subvolume and its requested per-volume compression is visible.
+# Purging is authorized against the app catalog declaration at the API boundary. Register the
+# exact typed volume plan for this disposable workload so this exercise tests the permitted path
+# rather than an undeclared request rejected before reaching the helper.
+volume_catalog_payload=$(HOMEKHELPER_VOLUME_IMAGE="$image_digest" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'manifest_version': 1,
+    'id': 'homekhelper-docker-volume-e2e',
+    'name': 'Docker managed volume E2E',
+    'runtime': 'docker',
+    'description': 'Disposable managed-volume integration workload',
+    'package': {
+        'format_version': 1,
+        'image': os.environ['HOMEKHELPER_VOLUME_IMAGE'],
+        'deployment': {
+            'volumes': [{'name': 'app-data', 'mount_path': '/var/lib/app'}],
+        },
+    },
+}))
+PY
+)
+invoke_apps upsert_catalog "$volume_catalog_payload" >/dev/null
 invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null
 volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/app-data"
 btrfs subvolume show "$volume_path" >/dev/null
@@ -459,6 +483,7 @@ invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volu
 test -z "$(btrfs property get "$volume_path" compression)"
 invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
 ! test -e "/var/lib/homekhelper-privileged/containers/$volume_container_name"
+invoke_apps remove_catalog "{\"id\":\"$volume_container_name\"}" >/dev/null
 
 # The runtime create itself can still fail after the helper has created a bind-mount source.
 # That source is a transaction participant: a failed request must remove only the newly-created
