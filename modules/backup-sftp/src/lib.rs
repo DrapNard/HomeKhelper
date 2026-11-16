@@ -4219,4 +4219,70 @@ mod tests {
         assert_eq!(cleanup[0].2, record.entries);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn sftp_restore_target_confines_paths_and_never_replaces_existing_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-sftp-restore-target-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_root = root.join("data");
+        let files_root = root.join("files");
+        let outside = root.join("outside");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&files_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let target = restore_target(&data_root, Some(&files_root), "files/new-folder").unwrap();
+        assert_eq!(target.path, files_root.join("new-folder"));
+        assert_eq!(target.acl_resource, "file:/new-folder");
+        assert!(target.staging.is_dir());
+        cleanup_restore_staging(&target.staging).unwrap();
+
+        assert!(restore_target(&data_root, Some(&files_root), "files/../outside").is_err());
+        assert!(restore_target(&data_root, Some(&files_root), "files/").is_err());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, files_root.join("redirect")).unwrap();
+        assert!(restore_target(&data_root, Some(&files_root), "files/redirect/escape").is_err());
+
+        fs::create_dir(files_root.join("already-exists")).unwrap();
+        assert!(restore_target(&data_root, Some(&files_root), "files/already-exists").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sftp_restore_publication_refuses_replacement_and_staging_cleanup_is_safe() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-sftp-restore-publish-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let staging = root.join("stage");
+        let payload = staging.join("payload");
+        let existing = root.join("restored");
+        fs::create_dir_all(&payload).unwrap();
+        fs::create_dir(&existing).unwrap();
+        fs::write(payload.join("backup.txt"), b"backup content").unwrap();
+        fs::write(existing.join("keep.txt"), b"existing content").unwrap();
+
+        assert!(publish_restore_no_replace(&payload, &existing).is_err());
+        assert_eq!(
+            fs::read(existing.join("keep.txt")).unwrap().as_slice(),
+            b"existing content"
+        );
+        assert!(fs::read_dir(&payload).unwrap().next().is_some());
+
+        cleanup_restore_staging(&staging).unwrap();
+        cleanup_restore_staging(&staging).unwrap();
+        assert!(!staging.exists());
+        #[cfg(unix)]
+        {
+            let link = root.join("stage-link");
+            std::os::unix::fs::symlink(&existing, &link).unwrap();
+            assert!(cleanup_restore_staging(&link).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }

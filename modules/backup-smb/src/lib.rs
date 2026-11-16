@@ -705,6 +705,34 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn sync_directory_tree(path: &Path) -> Result<()> {
+    sync_directory_tree_with(path, &mut sync_directory)
+}
+
+fn sync_directory_tree_with(
+    path: &Path,
+    sync_one: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context("inspect SMB directory tree for sync")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("SMB synchronization tree contains a non-directory root")
+    }
+    for entry in fs::read_dir(path).context("read SMB directory tree for sync")? {
+        let entry = entry.context("read SMB directory tree entry")?;
+        let child = entry.path();
+        let metadata = fs::symlink_metadata(&child).context("inspect SMB sync tree entry")?;
+        if metadata.file_type().is_symlink() {
+            bail!("SMB synchronization tree contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            sync_directory_tree_with(&child, sync_one)?;
+        } else if !metadata.is_file() {
+            bail!("SMB synchronization tree contains an unsupported filesystem entry")
+        }
+    }
+    sync_one(path).with_context(|| format!("synchronize SMB directory {}", path.display()))
+}
+
 fn publish_no_replace(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -857,7 +885,7 @@ fn restore_smb_backup(
         if staged_manifest != expected {
             bail!("SMB backup changed while it was being restored")
         }
-        sync_directory(&staging).context("synchronize restored SMB data")?;
+        sync_directory_tree(&staging).context("synchronize restored SMB data")?;
         publish_no_replace(&staging, &target)
             .context("publish SMB restore atomically without replacement")?;
         sync_directory(parent).context("synchronize SMB restore publication")?;
@@ -1009,12 +1037,21 @@ fn run_smb_backup_from_source(
         schema_version: SMB_BACKUP_MANIFEST_SCHEMA,
         files: manifest_files,
     };
+    // Payload and manifest files are individually synchronized. Sync nested directory entries
+    // from the leaves up before the atomic rename, then sync the version parent before retention
+    // may delete any older version.
     let staged = write_smb_backup_manifest(&staging, &manifest)
         .and_then(|()| verify_smb_backup_version(&staging).map(|_| ()))
+        .and_then(|()| sync_directory_tree(&staging))
         .and_then(|()| publish_no_replace(&staging, &final_path));
     if let Err(error) = staged {
         let _ = fs::remove_dir_all(&staging);
         return Err(error).context("verify and publish SMB backup version");
+    }
+    if let Err(error) = sync_directory(&destination) {
+        return Err(error).context(format!(
+            "SMB version {version} was published, but its destination directory could not be synchronized; retention was skipped"
+        ));
     }
     let removed_versions = match plan.keep_versions {
         Some(keep) => apply_retention(&destination, keep)?,
@@ -1386,6 +1423,63 @@ mod tests {
     }
     fn root(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("homekhelper-smb-{label}-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn staged_tree_sync_is_bottom_up_and_a_failure_blocks_parent_publication() {
+        let root = root("sync-tree");
+        let nested = root.join("nested");
+        let deep = nested.join("deep");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("payload.txt"), b"payload").unwrap();
+
+        let mut synced = Vec::new();
+        sync_directory_tree_with(&root, &mut |path| {
+            synced.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced, vec![deep.clone(), nested.clone(), root.clone()]);
+
+        let mut attempted = Vec::new();
+        let error = sync_directory_tree_with(&root, &mut |path| {
+            attempted.push(path.to_path_buf());
+            if path == deep.as_path() {
+                bail!("simulated directory sync failure")
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.chain().any(|cause| {
+            cause
+                .to_string()
+                .contains("simulated directory sync failure")
+        }));
+        assert_eq!(attempted, vec![deep]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_tree_sync_rejects_symlinks_without_following_them() {
+        use std::os::unix::fs::symlink;
+
+        let root = root("sync-tree-link");
+        let outside = root.join("outside");
+        let staging = root.join("staging");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir(&staging).unwrap();
+        symlink(&outside, staging.join("escape")).unwrap();
+        let mut synced = Vec::new();
+        assert!(
+            sync_directory_tree_with(&staging, &mut |path| {
+                synced.push(path.to_path_buf());
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(synced.is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

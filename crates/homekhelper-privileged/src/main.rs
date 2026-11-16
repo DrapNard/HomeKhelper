@@ -5682,6 +5682,8 @@ fn unregister_managed_volume_root(id: &str) -> Result<()> {
         validate_live_btrfs_mountpoint(mount_path)?;
         validate_secure_managed_directory(&mount_path.join(".homekhelper"))?;
         validate_secure_managed_directory(&directory)?;
+        let backup_leases = read_backup_snapshot_lease_registry()?;
+        validate_managed_volume_root_backup_state(id, mount_path, &backup_leases)?;
         if fs::read_dir(&directory)?.next().is_some() {
             bail!("managed workload storage root is not empty; remove its workloads first")
         }
@@ -5706,6 +5708,40 @@ fn unregister_managed_volume_root(id: &str) -> Result<()> {
         sync_directory(parent)?;
         Ok(())
     })
+}
+
+/// Prevent a storage root from being detached while a backup still holds an immutable snapshot
+/// there. This runs under the shared volume registry lock, the same lock used when creating and
+/// releasing leases, so a new lease cannot race between this check and root unregistration.
+fn validate_managed_volume_root_backup_state(
+    root_id: &str,
+    mount_path: &Path,
+    leases: &BTreeMap<String, BackupSnapshotLeaseRecord>,
+) -> Result<()> {
+    if leases
+        .values()
+        .any(|lease| lease.source.storage_root_id == root_id)
+    {
+        bail!("managed workload storage root still has backup snapshot leases")
+    }
+
+    // A helper crash can leave a snapshot before its lease is durably registered. Refuse to
+    // unregister the filesystem while any untracked entry remains in the dedicated snapshot
+    // directory rather than leaving orphan data behind on an inaccessible root.
+    let snapshots = mount_path.join(".homekhelper/backup-snapshots");
+    match fs::symlink_metadata(&snapshots) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("inspect managed backup snapshots before root removal"),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            bail!("managed backup snapshot directory is not a real directory")
+        }
+        Ok(_) if fs::read_dir(&snapshots)?.next().is_some() => {
+            bail!(
+                "managed backup snapshot directory is not empty; release or recover its snapshots first"
+            )
+        }
+        Ok(_) => Ok(()),
+    }
 }
 
 fn create_secure_managed_directory(path: &Path, allow_existing: bool) -> Result<bool> {
@@ -6219,7 +6255,7 @@ fn ensure_no_nested_btrfs_subvolumes(path: &Path) -> Result<()> {
         .context("nested Btrfs subvolume listing is not UTF-8")?;
     if btrfs_subvolume_listing_has_children(listing)? {
         bail!(
-            "managed Btrfs volume contains nested subvolumes, which this operation cannot safely copy or purge"
+            "managed Btrfs volume contains nested subvolumes, which this operation cannot safely snapshot, copy, or purge"
         )
     }
     Ok(())
@@ -6422,10 +6458,10 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
         let source = source_container.join(&copy.volume);
         validate_existing_managed_subvolume(&source, &source_container)?;
         ensure_no_nested_btrfs_subvolumes(&source)?;
-        if let Some(stopped_container) = &copy.stopped_container {
-            if !container_runtime_has_managed_source_mount(binary, stopped_container, &source)? {
-                bail!("stopped rollback workload does not mount the selected source volume")
-            }
+        if let Some(stopped_container) = &copy.stopped_container
+            && !container_runtime_has_managed_source_mount(binary, stopped_container, &source)?
+        {
+            bail!("stopped rollback workload does not mount the selected source volume")
         }
 
         let target_container_path = target_root.join(&copy.container);
@@ -6770,7 +6806,9 @@ fn validate_managed_backup_snapshot_source(source: &ManagedBackupVolumeSource) -
         bail!("app-volume backup snapshots require a registered Btrfs root")
     }
     let app_root = managed_container_root(&root, &source.app_id, false)?;
-    validate_existing_managed_subvolume(&app_root.join(&source.volume_id), &app_root)
+    let volume_path = app_root.join(&source.volume_id);
+    validate_existing_managed_subvolume(&volume_path, &app_root)?;
+    ensure_no_nested_btrfs_subvolumes(&volume_path)
 }
 
 trait SnapshotContainerControl {
@@ -6989,6 +7027,7 @@ fn create_managed_backup_snapshot_locked(
     let app_root = managed_container_root(&root, &source.app_id, false)?;
     let volume_path = app_root.join(&source.volume_id);
     validate_existing_managed_subvolume(&volume_path, &app_root)?;
+    ensure_no_nested_btrfs_subvolumes(&volume_path)?;
 
     let snapshot_root = root
         .parent()
@@ -9651,6 +9690,60 @@ mod tests {
     }
 
     #[test]
+    fn managed_volume_root_unregistration_refuses_backup_leases_and_orphan_snapshots() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-root-unregister-backup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mount_path = root.join("external-volume");
+        fs::create_dir_all(mount_path.join(".homekhelper")).unwrap();
+
+        let mut leases = BTreeMap::new();
+        assert!(validate_managed_volume_root_backup_state("archive", &mount_path, &leases).is_ok());
+
+        leases.insert(
+            "123e4567-e89b-42d3-a456-426614174000".into(),
+            BackupSnapshotLeaseRecord {
+                source: ManagedBackupVolumeSource {
+                    storage_root_id: "archive".into(),
+                    app_id: "media-app".into(),
+                    volume_id: "config".into(),
+                    quiesce_runtime: None,
+                },
+                created_at_unix_seconds: 1,
+            },
+        );
+        assert!(
+            validate_managed_volume_root_backup_state("archive", &mount_path, &leases)
+                .unwrap_err()
+                .to_string()
+                .contains("backup snapshot leases")
+        );
+        assert!(
+            validate_managed_volume_root_backup_state("different-root", &mount_path, &leases)
+                .is_ok(),
+            "a lease on another storage root must not pin this volume"
+        );
+
+        leases.clear();
+        let snapshots = mount_path.join(".homekhelper/backup-snapshots");
+        fs::create_dir(&snapshots).unwrap();
+        fs::write(snapshots.join("untracked-snapshot"), "orphan marker").unwrap();
+        assert!(
+            validate_managed_volume_root_backup_state("archive", &mount_path, &leases)
+                .unwrap_err()
+                .to_string()
+                .contains("not empty")
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn btrfs_copy_receipt_requires_one_canonical_non_nil_uuid() {
         let uuid = "123e4567-e89b-42d3-a456-426614174000";
         assert_eq!(
@@ -9688,6 +9781,14 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn managed_backup_snapshot_rejects_nested_volume_listing_before_mutation() {
+        let nested_listing = "ID 257 gen 18 top level 5 path app/config/database\n";
+        assert!(btrfs_subvolume_listing_has_children(nested_listing).unwrap());
+        assert!(!btrfs_subvolume_listing_has_children("\n  \n").unwrap());
+        assert!(btrfs_subvolume_listing_has_children("truncated listing\n").is_err());
     }
 
     #[test]
