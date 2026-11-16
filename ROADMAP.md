@@ -164,8 +164,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   never mounts or receives SMB credentials, verifies an active CIFS mount before copying, confines
   destinations beneath a fixed mount root and publishes version directories atomically. Its
   disposable Debian gate provisions a temporary authenticated Samba service and CIFS mount, then
-  verifies API/session/CSRF transfer and remote retention. Operator UX, S3, cloud and
-  removable-media providers, retention and broader restore UI remain planned.
+  verifies API/session/CSRF transfer and remote retention. `backup.s3` has its own provider and
+  Garage integration coverage. `backup.removable` now has plan, version, integrity-check and safe
+  restore controls in its dedicated UI. Other cloud-provider adapters and a unified cross-provider
+  restore workspace remain planned.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.
 - **Planned:** explicit firewall/NAT/DNS providers; reverse proxy never implies public exposure.

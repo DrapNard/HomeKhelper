@@ -2,6 +2,29 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Focused follow-up verification — 2026-11-16
+
+- The removable-media backup workspace now has a dedicated plan editor, enable/disable and
+  removal controls, manual runs, version listing, integrity verification, and restore into a new
+  managed destination. Inputs use storage mount IDs and relative paths only; the UI never mounts
+  or formats a device. `npm run check` passes, including the new removable-backup UI regression.
+- Group membership changes now wait for all writes to settle. If only some writes succeed, the UI
+  reloads authoritative membership and reopens the editor with persisted selections and an
+  accessible retry message. The admin interaction regression covers a slow success alongside a
+  failed write.
+- Btrfs backup snapshots left behind by a crash before lease publication can now be inventoried
+  without exposing host paths, then explicitly cleaned by root ID and UUID after 24 hours. The
+  helper revalidates the real read-only Btrfs subvolume and rejects nested subvolumes; inventory is
+  bounded to 4,096 entries. Storage and privileged-helper suites pass (13 + 80 + 75 tests), and
+  strict targeted Clippy passes with one Cargo job on one pinned core. A disposable-Btrfs mutation
+  test for this recovery path remains outstanding.
+- Remote-builder setup now rolls back only resources created by the failed setup attempt and does
+  not leave a partially enabled service. Bash syntax and packaging assertions pass. Clean-host
+  builder deployment and cross-host reproducible-build tests remain outstanding.
+- The full web check, packaging check, `cargo fmt --check`, and `git diff --check` pass. This is
+  source-level evidence only: no new signed candidate/VM matrix or native macOS run was performed;
+  no host disk or public network was touched.
+
 ## Focused follow-up verification — 2026-11-11
 
 - After the focused fixes below, `make check` and `make test` both pass on the Linux worktree.
