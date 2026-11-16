@@ -14,8 +14,15 @@ readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly btrfs_device="$HOMEKHELPER_BTRFS_VM_DEVICE"
+readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
 readonly registered_root_mount='/mnt/homekhelper-storage-root-e2e'
 readonly registered_root_subvolume='homekhelper-storage-root-e2e'
+
+[[ $skip_apt_update == 0 || $skip_apt_update == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_SKIP_APT_UPDATE must be 0 or 1' >&2
+    exit 2
+}
+export HOMEKHELPER_VM_SKIP_APT_UPDATE="$skip_apt_update"
 
 [[ $HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E == 1 ]] || {
     printf '%s\n' 'HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E must equal 1' >&2
@@ -51,19 +58,28 @@ fi
 bootstrap_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
   --header 'content-type: application/json' --data "$payload" \
   http://127.0.0.1:9080/api/v1/auth/bootstrap)
-if [ "$bootstrap_status" != 201 ] && [ "$bootstrap_status" != 409 ]; then
-  printf 'Integration-admin bootstrap returned unexpected HTTP %s\n' "$bootstrap_status" >&2
-  exit 1
+if [ "$bootstrap_status" = 201 ]; then
+  printf 'Integration administrator was bootstrapped.\n'
+else
+  # Reused disposable VMs may have this dedicated integration account already. Reset only that
+  # account through the local recovery CLI; never clear or replace the VM's state database.
+  if ! printf '%s' "$password" | /usr/bin/homectl recovery reset-password \
+    integration-admin --i-understand-this-resets-local-access >/dev/null; then
+    printf 'Integration-admin bootstrap returned HTTP %s and local recovery failed.\n' \
+      "$bootstrap_status" >&2
+    exit 1
+  fi
+  printf '%s\n' 'Existing integration administrator password was reset locally.'
 fi
 login_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
   --header 'content-type: application/json' --data "$payload" \
   http://127.0.0.1:9080/api/v1/auth/login)
 if [ "$login_status" != 200 ]; then
-  printf 'Integration-admin login after bootstrap HTTP %s returned HTTP %s\n' \
+  printf 'Integration-admin login after setup HTTP %s returned HTTP %s\n' \
     "$bootstrap_status" "$login_status" >&2
   exit 1
 fi
-printf 'Integration administrator is ready (bootstrap HTTP %s, login HTTP 200).\n' \
+printf 'Integration administrator is ready after setup HTTP %s (login HTTP 200).\n' \
   "$bootstrap_status"
 REMOTE
 )
@@ -102,7 +118,7 @@ trap cleanup EXIT
 
 ensure_integration_admin
 
-ssh_vm "bash -s -- '$btrfs_device' '$registered_root_mount' '$registered_root_subvolume'" <<'REMOTE'
+ssh_vm "HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' bash -s -- '$btrfs_device' '$registered_root_mount' '$registered_root_subvolume'" <<'REMOTE'
 set -euo pipefail
 device=$1
 registered_mount=$2
@@ -126,8 +142,12 @@ install --directory --owner root --group root --mode 0700 "$root"
 test -z "$(find "$root" -mindepth 1 -maxdepth 1 -print -quit)"
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update --quiet
-apt-get install --yes --quiet btrfs-progs
+if ! command -v btrfs >/dev/null 2>&1; then
+  if [ "${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}" != 1 ]; then
+    apt-get update --quiet
+  fi
+  apt-get install --yes --quiet btrfs-progs
+fi
 device_filesystem=$(blkid --match-tag TYPE --output value "$device" 2>/dev/null || true)
 if [ -z "$device_filesystem" ]; then
   mkfs.btrfs --force --quiet "$device"

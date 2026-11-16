@@ -10,12 +10,19 @@ readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
+readonly test_image="${HOMEKHELPER_VM_TEST_IMAGE:-docker.io/library/busybox:1.36.1}"
+readonly test_image_base64=$(printf '%s' "$test_image" | base64 | tr -d '\n')
+readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
+[[ $skip_apt_update == 0 || $skip_apt_update == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_SKIP_APT_UPDATE must be 0 or 1' >&2
+    exit 2
+}
 
 readonly password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "HOMEKHELPER_E2E_PASSWORD_BASE64='$password_base64' bash -s" <<'REMOTE'
+    "HOMEKHELPER_E2E_PASSWORD_BASE64='$password_base64' HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' bash -s" <<'REMOTE'
 set -euo pipefail
 
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
@@ -28,7 +35,8 @@ readonly network_name='homekhelper-podman-network-e2e'
 readonly secondary_network_name='homekhelper-podman-network-e2e-secondary'
 readonly removable_network_name='homekhelper-podman-network-e2e-removable'
 readonly stack_network_name='homekhelper-podman-stack-network-e2e'
-readonly image='docker.io/library/busybox:1.36.1'
+readonly image=$(printf '%s' "${HOMEKHELPER_E2E_TEST_IMAGE_BASE64:?missing test image}" | base64 --decode)
+readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
 readonly managed_volume_root='/var/lib/homekhelper-privileged/containers'
 readonly btrfs_image='/var/lib/homekhelper/podman-e2e-btrfs.img'
 managed_volume_mount_owned=false
@@ -63,8 +71,15 @@ cleanup() {
 trap cleanup EXIT
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update --quiet
-apt-get install --yes --quiet podman btrfs-progs
+missing_packages=()
+command -v podman >/dev/null 2>&1 || missing_packages+=(podman)
+command -v btrfs >/dev/null 2>&1 || missing_packages+=(btrfs-progs)
+if ((${#missing_packages[@]} > 0)); then
+  if [ "$skip_apt_update" != 1 ]; then
+    apt-get update --quiet
+  fi
+  apt-get install --yes --quiet "${missing_packages[@]}"
+fi
 podman info >/dev/null
 install --directory --mode 0700 "$managed_volume_root"
 if findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
@@ -230,7 +245,7 @@ invoke recompress_managed_volume "{\"id\":\"$volume_container_name\",\"volumes\"
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=lzo'
 test "$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')" = "$fixture_sha256"
 invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\"}],\"confirmation\":\"SET MANAGED VOLUME COMPRESSION $volume_container_name/app-data default\"}" >/dev/null
-btrfs property get "$volume_path" compression | grep --extended-regexp --quiet '^compression=[[:space:]]*$'
+test -z "$(btrfs property get "$volume_path" compression)"
 invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
 ! test -e "/var/lib/homekhelper-privileged/containers/$volume_container_name"
 

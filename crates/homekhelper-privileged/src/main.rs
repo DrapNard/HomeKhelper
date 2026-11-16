@@ -6613,10 +6613,23 @@ fn rollback_managed_volume_copy(rollback: &ManagedVolumeCopyRollback) -> Result<
         let source = source_container.join(&rollback.volume);
         validate_existing_managed_subvolume(&source, &source_container)?;
 
-        let target_container = managed_container_root(&target_root, &rollback.container, false)?;
+        let target_container_path = target_root.join(&rollback.container);
+        let target_container = match fs::symlink_metadata(&target_container_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => {
+                return Err(error).context("inspect copied managed-volume container root");
+            }
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                bail!("managed container root is not a real directory")
+            }
+            Ok(_) => managed_container_root(&target_root, &rollback.container, false)?,
+        };
         let target = target_container.join(&rollback.volume);
         match fs::symlink_metadata(&target) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                finish_idempotent_managed_volume_copy_rollback(&target_container, &target_root)?;
+                return Ok(true);
+            }
             Err(error) => return Err(error).context("inspect copied managed-volume target"),
             Ok(_) => {}
         }
@@ -6635,6 +6648,14 @@ fn rollback_managed_volume_copy(rollback: &ManagedVolumeCopyRollback) -> Result<
         sync_directory(&target_root)?;
         Ok(false)
     })
+}
+
+fn finish_idempotent_managed_volume_copy_rollback(
+    target_container: &Path,
+    target_root: &Path,
+) -> Result<()> {
+    remove_empty_managed_container_root(target_container, target_root)?;
+    sync_directory(target_root)
 }
 
 fn remove_copy_destination_after_receipt(
@@ -7570,6 +7591,12 @@ fn delete_managed_subvolume(path: &Path) -> Result<()> {
 }
 
 fn verify_btrfs_compression(output: &str, expected: &str) -> Result<()> {
+    // `btrfs property set <subvolume> compression ""` clears the local property. On current
+    // btrfs-progs, a successful `property get` then prints no line at all; an empty result is the
+    // expected inherited/default policy, not a malformed response.
+    if expected.is_empty() && output.trim().is_empty() {
+        return Ok(());
+    }
     let mut values = output
         .lines()
         .filter_map(|line| line.trim().strip_prefix("compression=").map(str::trim));
@@ -9024,6 +9051,8 @@ mod tests {
         }
         assert!(verify_btrfs_compression("compression=zstd\n", "lzo").is_err());
         assert!(verify_btrfs_compression("compression=\n", "").is_ok());
+        assert!(verify_btrfs_compression("", "").is_ok());
+        assert!(verify_btrfs_compression(" \n", "").is_ok());
         assert!(verify_btrfs_compression("compression=zstd\ncompression=lzo\n", "zstd").is_err());
         assert!(verify_btrfs_compression("compression=\n", "zstd").is_err());
         assert!(verify_btrfs_compression("compression property unavailable\n", "zstd").is_err());
@@ -9640,6 +9669,39 @@ mod tests {
             fs::read_to_string(target.join("new")).unwrap(),
             "verified destination data"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retrying_copy_rollback_removes_only_an_empty_orphan_container_root() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-copy-rollback-retry-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let empty_container = root.join("media-app");
+        fs::create_dir(&empty_container).unwrap();
+
+        finish_idempotent_managed_volume_copy_rollback(&empty_container, &root).unwrap();
+        assert!(!empty_container.exists());
+
+        let retained_container = root.join("another-app");
+        fs::create_dir(&retained_container).unwrap();
+        fs::write(
+            retained_container.join("other-volume"),
+            "preserve sibling data",
+        )
+        .unwrap();
+        finish_idempotent_managed_volume_copy_rollback(&retained_container, &root).unwrap();
+        assert_eq!(
+            fs::read_to_string(retained_container.join("other-volume")).unwrap(),
+            "preserve sibling data"
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 

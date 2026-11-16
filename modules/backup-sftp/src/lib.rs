@@ -1312,6 +1312,63 @@ fn verify_payload_tree(root: &Path, expected: &[SftpManifestFile]) -> Result<()>
     Ok(())
 }
 
+fn sync_and_publish_restore(source: &Path, destination: &Path) -> Result<()> {
+    sync_and_publish_restore_with(source, destination, &mut |entry| {
+        fs::File::open(entry)
+            .with_context(|| {
+                format!(
+                    "open SFTP restore entry {} for synchronization",
+                    entry.display()
+                )
+            })?
+            .sync_all()
+            .with_context(|| format!("synchronize SFTP restore entry {}", entry.display()))
+    })
+}
+
+fn sync_and_publish_restore_with(
+    source: &Path,
+    destination: &Path,
+    sync_entry: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    sync_restore_tree_with(source, sync_entry)?;
+    publish_restore_no_replace(source, destination)
+}
+
+fn sync_restore_tree_with(
+    path: &Path,
+    sync_entry: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context("inspect SFTP restore tree for sync")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("SFTP restore synchronization root is not a real directory")
+    }
+    for entry in fs::read_dir(path).context("read SFTP restore tree for sync")? {
+        let entry = entry.context("read SFTP restore tree entry")?;
+        let child = entry.path();
+        let metadata = fs::symlink_metadata(&child).context("inspect SFTP restore sync entry")?;
+        if metadata.file_type().is_symlink() {
+            bail!("SFTP restore synchronization tree contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            sync_restore_tree_with(&child, sync_entry)?;
+        } else if metadata.is_file() {
+            sync_entry(&child)?;
+        } else {
+            bail!("SFTP restore synchronization tree contains an unsupported entry")
+        }
+    }
+    sync_entry(path)
+        .with_context(|| format!("synchronize SFTP restore directory {}", path.display()))
+}
+
+fn sync_restore_directory(path: &Path) -> Result<()> {
+    fs::File::open(path)
+        .context("open SFTP restore parent directory for synchronization")?
+        .sync_all()
+        .context("synchronize SFTP restore parent directory")
+}
+
 fn parse_remote_versions(root: &str, listing: &str) -> Result<Vec<SftpRemoteVersion>> {
     let root = Path::new(root);
     let root_text = root.to_string_lossy();
@@ -2269,7 +2326,14 @@ impl BackupSftpPlugin {
                 .await?;
             let payload = target.staging.join("payload");
             verify_payload_tree(&payload, &manifest.files)?;
-            publish_restore_no_replace(&payload, &target.path)?;
+            sync_and_publish_restore(&payload, &target.path)
+                .context("synchronize and publish restored SFTP payload")?;
+            sync_restore_directory(target.path.parent().ok_or_else(|| {
+                anyhow!("SFTP restore destination has no parent after publication")
+            })?)
+            .context(
+                "SFTP restore was published, but its parent directory could not be synchronized",
+            )?;
             Ok::<(), anyhow::Error>(())
         }
         .await;
@@ -4283,6 +4347,50 @@ mod tests {
             std::os::unix::fs::symlink(&existing, &link).unwrap();
             assert!(cleanup_restore_staging(&link).is_err());
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sftp_restore_syncs_bottom_up_and_does_not_publish_after_sync_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-sftp-restore-sync-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let deep = root.join("payload/nested/deep");
+        fs::create_dir_all(&deep).unwrap();
+        let payload = root.join("payload");
+        let file = deep.join("settings.db");
+        fs::write(&file, b"durable restore").unwrap();
+
+        let mut synced = Vec::new();
+        sync_restore_tree_with(&payload, &mut |path| {
+            synced.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            synced,
+            vec![
+                file.clone(),
+                deep.clone(),
+                deep.parent().unwrap().to_path_buf(),
+                payload.clone()
+            ]
+        );
+
+        let destination = root.join("published");
+        let mut attempted = Vec::new();
+        let result = sync_and_publish_restore_with(&payload, &destination, &mut |path| {
+            attempted.push(path.to_path_buf());
+            if path == file {
+                bail!("simulated file sync failure")
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempted, vec![file]);
+        assert!(!destination.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }
