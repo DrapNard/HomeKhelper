@@ -3157,7 +3157,7 @@ mod tests {
         );
         assert!(
             store
-                .export_recovery_package(&root.join("wrong-key-package"), &[0x42; 32])
+                .export_recovery_package(root.join("wrong-key-package"), &[0x42; 32])
                 .is_err()
         );
 

@@ -580,7 +580,7 @@ mod tests {
         assert_eq!(requests.len(), MAX_REQUEST_ATTEMPTS);
         assert!(requests.iter().all(|request| request[1] == PCP_MAP_OPCODE));
         assert!(requests.iter().all(|request| {
-            &request[24..36] == &requests[0][24..36] && request[4..8] == LEASE_SECONDS.to_be_bytes()
+            request[24..36] == requests[0][24..36] && request[4..8] == LEASE_SECONDS.to_be_bytes()
         }));
         assert_eq!(
             provider.active_exposures().unwrap(),
