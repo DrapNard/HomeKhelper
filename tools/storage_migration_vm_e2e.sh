@@ -9,6 +9,11 @@ umask 077
     printf '%s\n' 'HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E must be 1' >&2
     exit 2
 }
+readonly run_orphan_recovery_e2e="${HOMEKHELPER_RUN_BACKUP_SNAPSHOT_ORPHAN_VM_E2E:-0}"
+[[ $run_orphan_recovery_e2e == 0 || $run_orphan_recovery_e2e == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_RUN_BACKUP_SNAPSHOT_ORPHAN_VM_E2E must be 0 or 1' >&2
+    exit 2
+}
 
 readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
@@ -19,6 +24,11 @@ readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly token="$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 readonly remote_root="/var/tmp/homekhelper-storage-copy-${token}"
+
+if [[ $run_orphan_recovery_e2e == 1 && $ssh_host != 127.0.0.1 && $ssh_host != ::1 ]]; then
+    printf '%s\n' 'orphan recovery test requires the disposable VM SSH endpoint to be loopback-only' >&2
+    exit 2
+fi
 
 [[ -r $ssh_key && -r $ssh_known_hosts ]] || {
     printf 'missing disposable VM SSH key or known-hosts file under %s\n' "$vm_root" >&2
@@ -40,13 +50,20 @@ nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build --offline --locked --
 
 ssh_vm "test ! -e '$remote_root' && install -d -o root -g root -m 0700 '$remote_root'"
 scp_vm "$project_root/target/debug/homekhelper-privileged" "$ssh_target:$remote_root/helper"
-ssh_vm "bash -s -- '$remote_root' '$token'" <<'REMOTE'
+ssh_vm "bash -s -- '$remote_root' '$token' '$run_orphan_recovery_e2e'" <<'REMOTE'
 set -euo pipefail
 umask 077
 trap 'status=$?; printf "storage migration guest failed: %s (status %s)\\n" "$BASH_COMMAND" "$status" >&2' ERR
 stage=$1
 token=$2
+run_orphan_recovery_e2e=$3
 [[ $token =~ ^[a-f0-9]{12}$ && $stage == "/var/tmp/homekhelper-storage-copy-$token" ]]
+if [[ $run_orphan_recovery_e2e == 1 ]]; then
+  guest_virtualization=$(systemd-detect-virt --vm)
+  [[ $guest_virtualization == qemu || $guest_virtualization == kvm ]]
+  . /etc/os-release
+  [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]]
+fi
 readonly helper="$stage/helper"
 readonly work="$stage/data"
 readonly registry=/etc/homekhelper/container-volume-roots.json
@@ -78,17 +95,34 @@ mounted_source=false
 mounted_target=false
 source_loop=''
 target_loop=''
+guest_clock_changed=false
+guest_original_epoch=''
+guest_original_ntp=''
 
 cleanup() {
   status=$?
+  preserve_stage=false
   trap - EXIT
   set +e
+  if [[ $guest_clock_changed == true ]]; then
+    timedatectl set-ntp false >/dev/null 2>&1
+    if ! date --set="@$guest_original_epoch" >/dev/null 2>&1; then
+      printf '%s\n' 'could not restore the disposable guest clock; preserving the guest stage' >&2
+      status=1
+      preserve_stage=true
+    fi
+    if [[ $guest_original_ntp == yes ]]; then
+      timedatectl set-ntp true >/dev/null 2>&1 || {
+        status=1
+        preserve_stage=true
+      }
+    fi
+    guest_clock_changed=false
+  fi
   docker rm --force "$container_id" >/dev/null 2>&1
   docker image rm "homekhelper-storage-copy-e2e:$token" >/dev/null 2>&1
-  if [[ $mounted_target == true ]]; then umount "$target_mount"; fi
-  if [[ $mounted_source == true ]]; then umount "$source_mount"; fi
-  if [[ -n $target_loop ]]; then losetup -d "$target_loop"; fi
-  if [[ -n $source_loop ]]; then losetup -d "$source_loop"; fi
+  if [[ $mounted_target == true ]]; then umount "$target_mount" || status=1; fi
+  if [[ $mounted_source == true ]]; then umount "$source_mount" || status=1; fi
   if [[ $registry_saved == true ]]; then
     mv -fT -- "$registry_backup" "$registry"
   elif [[ $registry_written == true ]]; then
@@ -105,7 +139,23 @@ cleanup() {
     rm -f -- "$operation_lock"
   fi
   if [[ -d $stage && ! -L $stage && $stage == "/var/tmp/homekhelper-storage-copy-$token" ]]; then
-    rm -rf -- "$stage"
+    local_mounts=''
+    if mountpoint -q "$target_mount" || mountpoint -q "$source_mount"; then
+      local_mounts=mounted
+    fi
+    if [[ -z $local_mounts && -n $target_loop ]]; then
+      losetup -d "$target_loop" || local_mounts=loop-attached
+    fi
+    if [[ -z $local_mounts && -n $source_loop ]]; then
+      losetup -d "$source_loop" || local_mounts=loop-attached
+    fi
+    if [[ -z $local_mounts && $preserve_stage == false ]]; then
+      rm -rf -- "$stage"
+    else
+      printf 'preserving guest stage because cleanup was incomplete: %s (%s)\n' \
+        "$stage" "${local_mounts:-guest clock restoration failed}" >&2
+      status=1
+    fi
   fi
   exit "$status"
 }
@@ -692,6 +742,97 @@ test -f "$interrupted_source/payload.bin"
 test ! -e "$interrupted_target"
 test "$(find "$source_mount/.homekhelper/containers/$container_id" -maxdepth 1 -name 'homekhelper-copy-*' | wc -l)" = 0
 test "$(find "$target_mount/.homekhelper/containers/$container_id" -maxdepth 1 -name 'homekhelper-copy-*' | wc -l)" = 0
+
+if [[ $run_orphan_recovery_e2e == 1 ]]; then
+  orphan_lease_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  orphan_snapshot_path="$source_mount/.homekhelper/backup-snapshots/$orphan_lease_id"
+  btrfs subvolume snapshot -r "$backup_snapshot_source" "$orphan_snapshot_path" >/dev/null
+  python3 - "$stage/orphan-inventory.json" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "x", encoding="utf-8") as output:
+    json.dump("list_untracked_managed_backup_snapshots", output, separators=(",", ":"))
+PY
+  printf '%s\n' 'Checking path-free untracked backup snapshot inventory.'
+  "$helper" apply < "$stage/orphan-inventory.json" > "$stage/orphan-inventory-response.json"
+  python3 - "$stage/orphan-inventory-response.json" "$source_mount" "$source_root_id" "$orphan_lease_id" <<'PY'
+import json
+import sys
+
+response_path, host_root, root_id, lease_id = sys.argv[1:]
+raw = open(response_path, encoding="utf-8").read()
+if host_root in raw:
+    raise SystemExit("orphan inventory exposed a host filesystem path")
+response = json.loads(raw)
+snapshots = response.get("managed_backup_snapshot_orphans", {}).get("snapshots")
+if not isinstance(snapshots, list) or len(snapshots) != 1:
+    raise SystemExit(f"orphan inventory did not return one fixture: {response!r}")
+snapshot = snapshots[0]
+if snapshot.get("lease_id") != lease_id or snapshot.get("storage_root_id") != root_id:
+    raise SystemExit(f"orphan inventory did not identify the exact UUID/root: {response!r}")
+if not isinstance(snapshot.get("changed_at_unix_seconds"), int):
+    raise SystemExit("orphan inventory omitted the snapshot metadata time")
+if any("path" in key.lower() for key in snapshot):
+    raise SystemExit("orphan inventory included a path field")
+PY
+
+  python3 - "$stage/orphan-cleanup-request.json" "$source_root_id" "$orphan_lease_id" <<'PY'
+import json
+import sys
+
+path, root_id, lease_id = sys.argv[1:]
+request = {"cleanup_managed_backup_snapshot": {"cleanup": {
+    "lease_id": lease_id,
+    "storage_root_id": root_id,
+    "confirmation": f"CLEAN UP STALE BACKUP SNAPSHOT {lease_id} ON ROOT {root_id}",
+}}}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump(request, output, separators=(",", ":"))
+PY
+  if "$helper" apply < "$stage/orphan-cleanup-request.json" \
+    > "$stage/orphan-young-cleanup-response.json" 2>&1; then
+    echo 'untracked backup snapshot cleanup unexpectedly accepted a young snapshot' >&2
+    exit 1
+  fi
+  grep -Fq 'less than 24 hours old' "$stage/orphan-young-cleanup-response.json"
+  test -d "$orphan_snapshot_path"
+  test "$(btrfs property get "$orphan_snapshot_path" ro | cut -d= -f2)" = true
+
+  # Isolate time mutation to this disposable Debian QEMU/KVM guest. The EXIT trap restores the
+  # recorded epoch and the previous NTP setting even when the age assertion or cleanup fails.
+  guest_original_epoch=$(date +%s)
+  guest_original_ntp=$(timedatectl show -p NTP --value)
+  [[ $guest_original_ntp == yes || $guest_original_ntp == no ]]
+  timedatectl set-ntp false
+  guest_clock_changed=true
+  date --set="@$((guest_original_epoch + 25 * 60 * 60))" >/dev/null
+  printf '%s\n' 'Cleaning the same orphan after advancing only the disposable guest clock.'
+  "$helper" apply < "$stage/orphan-cleanup-request.json" > "$stage/orphan-aged-cleanup-response.json"
+  python3 - "$stage/orphan-aged-cleanup-response.json" "$source_root_id" "$orphan_lease_id" <<'PY'
+import json
+import sys
+
+response_path, root_id, lease_id = sys.argv[1:]
+response = json.load(open(response_path, encoding="utf-8"))
+if response != {"managed_backup_snapshot_cleaned": {
+        "lease_id": lease_id, "already_released": False}}:
+    raise SystemExit(f"orphan cleanup did not confirm exact UUID/root {root_id}: {response!r}")
+PY
+  test ! -e "$orphan_snapshot_path"
+  "$helper" apply < "$stage/orphan-inventory.json" > "$stage/orphan-inventory-after-cleanup.json"
+  python3 - "$stage/orphan-inventory-after-cleanup.json" "$orphan_lease_id" <<'PY'
+import json
+import sys
+
+response_path, lease_id = sys.argv[1:]
+response = json.load(open(response_path, encoding="utf-8"))
+snapshots = response.get("managed_backup_snapshot_orphans", {}).get("snapshots")
+if snapshots != []:
+    raise SystemExit(f"cleaned orphan remains in inventory: {lease_id}: {response!r}")
+PY
+fi
 
 # Explicit purge removes only the named volume beneath the selected registered root and leaves
 # sibling data untouched. This exercises the helper boundary that Docker and Podman call.
