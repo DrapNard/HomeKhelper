@@ -189,6 +189,16 @@ fn publish_no_replace(source: &Path, destination: &Path) -> Result<()> {
     }
 }
 
+fn sync_parent_directory(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("published archive has no parent directory")?;
+    File::open(parent)
+        .with_context(|| format!("open archive parent directory {}", parent.display()))?
+        .sync_all()
+        .with_context(|| format!("sync archive parent directory {}", parent.display()))
+}
+
 fn checked_archive_path(root: &Path, value: &str, must_be_directory: bool) -> Result<PathBuf> {
     ArchivePlugin::resource(value)?;
     let root = fs::canonicalize(root)?;
@@ -308,6 +318,7 @@ fn create_zip(root: &Path, source_relative: &str) -> Result<serde_json::Value> {
     }
     publish_no_replace(&temporary, &destination)?;
     cleanup.published = true;
+    sync_parent_directory(&destination)?;
     Ok(
         serde_json::json!({"created": destination_relative, "entries": entries, "source_bytes": total_bytes}),
     )
@@ -517,6 +528,7 @@ fn extract_zip(
     }
     publish_no_replace(&staging, &destination)?;
     cleanup.published = true;
+    sync_parent_directory(&destination)?;
     Ok(
         serde_json::json!({"extracted_to": destination_relative, "entries": plans.len(), "bytes": extracted_bytes}),
     )
