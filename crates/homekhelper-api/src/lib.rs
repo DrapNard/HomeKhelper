@@ -3117,7 +3117,7 @@ async fn revoke_host_access_token(State(state): State<ApiState>, headers: Header
                 "host filesystem elevation revocation rejected",
             );
             ApiErrorResponse::new(
-                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
                 "invalid or expired host filesystem elevation token",
             )
             .into_response()
@@ -9848,7 +9848,7 @@ mod tests {
 
         let rejected_session =
             revoke_host_access_token(State(state.clone()), headers_for(&other_session)).await;
-        assert_eq!(rejected_session.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(rejected_session.status(), StatusCode::FORBIDDEN);
         assert!(
             core.auth
                 .authenticate_host_access_token(&owner_session.token, &elevation.token)
@@ -9866,7 +9866,7 @@ mod tests {
                 .is_err()
         );
         let replay = revoke_host_access_token(State(state), headers_for(&owner_session)).await;
-        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

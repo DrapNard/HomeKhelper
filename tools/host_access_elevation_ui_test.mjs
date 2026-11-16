@@ -16,8 +16,18 @@ function fixture({ passkeyAvailable = true } = {}) {
   const storage = new Map();
   const submit = { disabled: false };
   const error = { hidden: true, textContent: '' };
-  const dialog = { open: true, close() { this.open = false; } };
-  const deviceDialog = { open: false, close() { this.open = false; } };
+  const dialog = {
+    open: true,
+    close() {
+      this.open = false;
+    },
+  };
+  const deviceDialog = {
+    open: false,
+    close() {
+      this.open = false;
+    },
+  };
   const deviceForm = { reset() {}, querySelector: () => submit };
   const form = {
     elements: { password: { value: 'fresh administrator password' } },
@@ -63,7 +73,11 @@ function fixture({ passkeyAvailable = true } = {}) {
     publicKeyOptionsFromJson: (value) => value,
     credentialToJson: (credential) => ({ credential_id: credential.id }),
     navigator: passkeyAvailable
-      ? { credentials: { get: async ({ publicKey }) => ({ id: `assertion:${publicKey.challenge}` }) } }
+      ? {
+          credentials: {
+            get: async ({ publicKey }) => ({ id: `assertion:${publicKey.challenge}` }),
+          },
+        }
       : { credentials: {} },
     toast: () => {},
     errorMessage: (reason) => String(reason?.message || reason),
@@ -100,17 +114,154 @@ assert.deepEqual(JSON.parse(completed.requests[1].options.body), {
 });
 assert.equal(completed.storage.get('homekhelper.host-access-token'), 'opaque-five-minute-token');
 const browserExpiry = Number(completed.storage.get('homekhelper.host-access-expiry'));
-assert.ok(browserExpiry > Math.floor(Date.now() / 1000) && browserExpiry <= Math.floor(Date.now() / 1000) + 301);
+assert.ok(
+  browserExpiry > Math.floor(Date.now() / 1000) &&
+    browserExpiry <= Math.floor(Date.now() / 1000) + 301,
+);
 assert.equal(completed.dialog.open, false, 'the dialog closes only after step-up succeeds');
 assert.equal(completed.error.hidden, true);
 assert.equal(completed.submit.disabled, false);
 
 const missingPasskey = fixture({ passkeyAvailable: false });
 await missingPasskey.form.onsubmit({ preventDefault() {}, currentTarget: missingPasskey.form });
-assert.equal(missingPasskey.requests.length, 1, 'a missing passkey must stop before token issuance');
+assert.equal(
+  missingPasskey.requests.length,
+  1,
+  'a missing passkey must stop before token issuance',
+);
 assert.equal(missingPasskey.storage.has('homekhelper.host-access-token'), false);
 assert.match(missingPasskey.error.textContent, /passkey is required/i);
-assert.equal(missingPasskey.dialog.open, true, 'the protected-access dialog stays open after failure');
+assert.equal(
+  missingPasskey.dialog.open,
+  true,
+  'the protected-access dialog stays open after failure',
+);
 assert.equal(missingPasskey.submit.disabled, false);
 
-console.log('Browser protected-access password+passkey UI flow passed.');
+const lockStart = source.indexOf('function clearHostFilesystemElevation() {');
+const lockEnd = source.indexOf(
+  '\ndocument.querySelectorAll(\'[data-action="close-host-access"]\')',
+  lockStart,
+);
+assert.ok(
+  lockStart >= 0 && lockEnd > lockStart,
+  'host filesystem lock controls must remain present',
+);
+const lockSource = source.slice(lockStart, lockEnd);
+
+function lockFixture({ status = 200, failureMessage } = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const storage = new Map([
+    ['homekhelper.host-access-token', 'active-elevation-token'],
+    ['homekhelper.host-access-expiry', String(now + 300)],
+  ]);
+  const requests = [];
+  const notices = [];
+  const makeElement = (tagName) => ({
+    tagName,
+    children: [],
+    append(...children) {
+      for (const child of children) {
+        child.parent = this;
+        this.children.push(child);
+      }
+    },
+    remove() {
+      if (this.parent)
+        this.parent.children = this.parent.children.filter((child) => child !== this);
+    },
+    setAttribute() {},
+  });
+  const root = {
+    children: [],
+    append(child) {
+      child.parent = this;
+      this.children.push(child);
+    },
+    querySelector(selector) {
+      const expectedClass = selector.startsWith('.') ? selector.slice(1) : selector;
+      return (
+        this.children.find((child) => child.className.split(/\s+/).includes(expectedClass)) || null
+      );
+    },
+  };
+  const form = { reset() {} };
+  const dialog = { showModal() {} };
+  const document = {
+    createElement: makeElement,
+    querySelector(selector) {
+      if (selector === '#host-access-error') return { hidden: true };
+      if (selector === '#host-access-form') return form;
+      if (selector === '#host-access-dialog') return dialog;
+      throw new Error(`unexpected selector ${selector}`);
+    },
+  };
+  const context = vm.createContext({
+    currentSubject: { roles: ['administrator'] },
+    document,
+    sessionStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, String(value)),
+      removeItem: (key) => storage.delete(key),
+    },
+    hostAccessTokenKey: 'homekhelper.host-access-token',
+    hostAccessExpiryKey: 'homekhelper.host-access-expiry',
+    Date,
+    Number,
+    errorMessage: (error) => String(error?.message || error),
+    toast: (message) => notices.push(message),
+    json: async (url, options) => {
+      requests.push({ url, options });
+      if (status !== 200) {
+        const error = new Error(
+          failureMessage || (status === 401 ? 'invalid or expired session' : 'CSRF rejected'),
+        );
+        error.status = status;
+        throw error;
+      }
+      return { revoked: true };
+    },
+  });
+  vm.runInContext(lockSource, context);
+  context.renderHostFilesystemElevation(root);
+  return { root, requests, storage, notices };
+}
+
+const locked = lockFixture();
+const lockButton = locked.root.children[0].children[1];
+assert.equal(lockButton.textContent, 'Lock now');
+await lockButton.onclick();
+assert.equal(locked.requests.length, 1);
+assert.equal(locked.requests[0].url, '/api/v1/auth/host-access-token');
+assert.equal(locked.requests[0].options.method, 'DELETE');
+assert.equal(
+  locked.requests[0].options.headers['x-homekhelper-host-access-token'],
+  'active-elevation-token',
+);
+assert.equal(locked.storage.has('homekhelper.host-access-token'), false);
+assert.equal(locked.storage.has('homekhelper.host-access-expiry'), false);
+assert.match(locked.notices.at(-1), /access is locked/i);
+assert.equal(locked.root.children[0].children[1].textContent, 'Unlock protected files');
+
+const expiredLock = lockFixture({
+  status: 403,
+  failureMessage: 'invalid or expired host filesystem elevation token',
+});
+await expiredLock.root.children[0].children[1].onclick();
+assert.equal(expiredLock.storage.has('homekhelper.host-access-token'), false);
+assert.match(expiredLock.notices.at(-1), /expired/i);
+assert.equal(expiredLock.root.children[0].children[1].textContent, 'Unlock protected files');
+
+const failedLock = lockFixture({ status: 403 });
+await failedLock.root.children[0].children[1].onclick();
+assert.equal(failedLock.storage.get('homekhelper.host-access-token'), 'active-elevation-token');
+assert.match(failedLock.notices.at(-1), /CSRF rejected/i);
+assert.equal(failedLock.root.children[0].children[1].textContent, 'Lock now');
+
+const expiredSession = lockFixture({ status: 401 });
+await expiredSession.root.children[0].children[1].onclick();
+assert.equal(expiredSession.storage.get('homekhelper.host-access-token'), 'active-elevation-token');
+assert.match(expiredSession.notices.at(-1), /invalid or expired session/i);
+assert.equal(expiredSession.root.children[0].children[1].textContent, 'Lock now');
+
+console.log('Browser protected-access password+passkey and server lock UI flows passed.');

@@ -2447,11 +2447,33 @@ function renderHostFilesystemElevation(root) {
     ? 'ui-button ui-button--danger'
     : 'ui-button ui-button--primary';
   button.textContent = hostFilesystemElevationActive() ? 'Lock now' : 'Unlock protected files';
-  button.onclick = () => {
+  button.onclick = async () => {
     if (hostFilesystemElevationActive()) {
-      clearHostFilesystemElevation();
-      renderHostFilesystemElevation(root);
-      toast('Host filesystem access locked.');
+      button.disabled = true;
+      try {
+        await json('/api/v1/auth/host-access-token', {
+          method: 'DELETE',
+          headers: {
+            'x-homekhelper-host-access-token': sessionStorage.getItem(hostAccessTokenKey),
+          },
+        });
+        clearHostFilesystemElevation();
+        renderHostFilesystemElevation(root);
+        toast('Protected host filesystem access is locked.');
+      } catch (error) {
+        if (
+          error.status === 403 &&
+          /invalid or expired host filesystem elevation token/i.test(error.message || '')
+        ) {
+          clearHostFilesystemElevation();
+          renderHostFilesystemElevation(root);
+          toast('The elevation expired or was already locked; protected files are locked.');
+        } else {
+          toast(errorMessage(error, 'Could not lock protected host filesystem access.'));
+        }
+      } finally {
+        button.disabled = false;
+      }
     } else {
       document.querySelector('#host-access-error').hidden = true;
       document.querySelector('#host-access-form').reset();
