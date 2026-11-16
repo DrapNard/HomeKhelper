@@ -345,6 +345,99 @@ async function groupMembershipFlow() {
   assert.deepEqual(refreshedGroups, [{ name: 'family', display_name: 'Family' }]);
 }
 
+async function partialGroupMembershipSaveReloadsCurrentState() {
+  const users = [
+    { username: 'alice', groups: [] },
+    { username: 'bob', groups: [] },
+  ];
+  const groups = [{ name: 'family', display_name: 'Family' }];
+  const requests = [];
+  const checkboxes = new Map([
+    ['alice', { checked: true }],
+    ['bob', { checked: true }],
+  ]);
+  const dialog = { dataset: { group: 'family' }, close() { this.closed = true; } };
+  dialog.showModal = () => {
+    dialog.open = true;
+  };
+  const options = new ElementStub();
+  const title = new ElementStub('h2');
+  const error = new ElementStub();
+  error.hidden = true;
+  const submit = { disabled: false };
+  const form = { querySelector: () => submit };
+  let finishAlice;
+  let refreshReads = 0;
+  const context = vm.createContext({
+    document: {
+      createElement: (tag) => new ElementStub(tag),
+      querySelector(selector) {
+        if (selector === '#manage-group-members-dialog') return dialog;
+        if (selector === '#manage-group-members-options') return options;
+        if (selector === '#manage-group-members-title') return title;
+        if (selector === '#manage-group-members-error') return error;
+        if (selector === '#manage-group-members-form') return form;
+        const match = selector.match(/input\[name="([^"]+)"\]/);
+        if (match) return checkboxes.get(match[1]);
+        return new ElementStub();
+      },
+    },
+    CSS: { escape: (value) => value },
+    serverUsers: users,
+    serverGroups: groups,
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      if (url.endsWith('/members') && options.method === 'POST') {
+        const change = JSON.parse(options.body);
+        if (change.username === 'bob') throw new Error('Temporary membership failure');
+        return await new Promise((resolve) => {
+          finishAlice = () => {
+            users[0].groups = ['family'];
+            resolve({});
+          };
+        });
+      }
+      if (url === '/api/v1/users' || url === '/api/v1/groups') refreshReads += 1;
+      if (url === '/api/v1/users') return users;
+      if (url === '/api/v1/groups') return groups;
+      throw new Error(`Unexpected request: ${url}`);
+    },
+    renderServerUsers() {},
+    renderServerGroups() {},
+    focusAdminError(errorElement) {
+      errorElement.setAttribute('tabindex', '-1');
+      errorElement.focus();
+    },
+    errorMessage: (reason) => reason.message,
+    toast() {},
+  });
+  vm.runInContext(
+    `${asyncFunctionSource('refreshServerDirectory')}\n${functionSource('openGroupMembersEditor')}\n${assignmentSource("document.querySelector('#manage-group-members-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-acl-rule"]\')')}\nthis.handler = document.querySelector('#manage-group-members-form').onsubmit;`,
+    context,
+  );
+
+  const pendingSave = context.handler({ currentTarget: form, preventDefault() {} });
+  await Promise.resolve();
+  assert.equal(refreshReads, 0, 'the UI waits for every membership request before reloading');
+  finishAlice();
+  await pendingSave;
+
+  assert.equal(refreshReads, 2, 'both user and group membership state are reloaded');
+  assert.deepEqual(context.serverUsers[0].groups, ['family']);
+  assert.deepEqual(context.serverUsers[1].groups, []);
+  assert.equal(dialog.open, true, 'the membership editor reopens after refreshing');
+  assert.deepEqual(
+    options.children.map((row) => row.children[1].checked),
+    [true, false],
+    'the reopened editor reflects only the membership change that actually succeeded',
+  );
+  assert.match(error.textContent, /1 membership change could not be saved/);
+  assert.match(error.textContent, /Current memberships have been reloaded/);
+  assert.equal(error.hidden, false);
+  assert.equal(error.focused, true, 'the partial-save error receives focus');
+  assert.equal(submit.disabled, false);
+}
+
 async function groupCreateDeleteFlow() {
   const requests = [];
   let groups = [];
@@ -860,6 +953,7 @@ await createUserFlow();
 await userEditDeleteFlow();
 await groupCreateDeleteFlow();
 await groupMembershipFlow();
+await partialGroupMembershipSaveReloadsCurrentState();
 await aclPriorityDenyFlow();
 await aclTrustedSubjectFlow();
 await aclRuleEditFlow();
