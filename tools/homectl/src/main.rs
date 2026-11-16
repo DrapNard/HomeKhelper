@@ -10,6 +10,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(name = "homectl", about = "HomeKhelper administration CLI")]
@@ -482,39 +483,37 @@ fn read_secret_stdin() -> Result<Vec<u8>> {
     Ok(value)
 }
 
-fn read_recovery_key_stdin() -> Result<[u8; 32]> {
-    let mut bytes = Vec::with_capacity(33);
+fn read_recovery_key_stdin() -> Result<Zeroizing<[u8; 32]>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(33));
     std::io::stdin().take(33).read_to_end(&mut bytes)?;
     recovery_key_from_bytes(bytes)
 }
 
-fn read_recovery_key_pair_stdin() -> Result<([u8; 32], [u8; 32])> {
-    let mut bytes = Vec::with_capacity(65);
+type RecoveryKeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+
+fn read_recovery_key_pair_stdin() -> Result<RecoveryKeyPair> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(65));
     std::io::stdin().take(65).read_to_end(&mut bytes)?;
     recovery_key_pair_from_bytes(bytes)
 }
 
-fn recovery_key_from_bytes(mut bytes: Vec<u8>) -> Result<[u8; 32]> {
+fn recovery_key_from_bytes(bytes: Zeroizing<Vec<u8>>) -> Result<Zeroizing<[u8; 32]>> {
     if bytes.len() != 32 {
-        bytes.fill(0);
         anyhow::bail!("recovery key standard input must contain exactly 32 bytes")
     }
-    let mut key = [0; 32];
+    let mut key = Zeroizing::new([0; 32]);
     key.copy_from_slice(&bytes);
-    bytes.fill(0);
     Ok(key)
 }
 
-fn recovery_key_pair_from_bytes(mut bytes: Vec<u8>) -> Result<([u8; 32], [u8; 32])> {
+fn recovery_key_pair_from_bytes(bytes: Zeroizing<Vec<u8>>) -> Result<RecoveryKeyPair> {
     if bytes.len() != 64 {
-        bytes.fill(0);
         anyhow::bail!("recovery key rotation standard input must contain exactly 64 bytes")
     }
-    let mut old = [0; 32];
-    let mut new = [0; 32];
+    let mut old = Zeroizing::new([0; 32]);
+    let mut new = Zeroizing::new([0; 32]);
     old.copy_from_slice(&bytes[..32]);
     new.copy_from_slice(&bytes[32..]);
-    bytes.fill(0);
     Ok((old, new))
 }
 
@@ -764,7 +763,7 @@ async fn main() -> Result<()> {
         } => {
             require_secret_export_ack(i_understand_this_exports_all_secrets)?;
             require_secret_store_owner(&state_path)?;
-            let mut recovery_key = read_recovery_key_stdin()?;
+            let recovery_key = read_recovery_key_stdin()?;
             let root = secret_store_root(&state_path);
             let result = if RecoverableTpmVaultStore::is_recoverable_root(&root) {
                 RecoverableTpmVaultStore::open_with_recovery_key(root, &recovery_key)
@@ -772,7 +771,6 @@ async fn main() -> Result<()> {
             } else {
                 SystemdCredentialsStore::tpm2(root).export_recovery_package(&package, &recovery_key)
             };
-            recovery_key.fill(0);
             let count = result?;
             eprintln!(
                 "exported {count} encrypted SecretStore record(s) to {}",
@@ -788,14 +786,13 @@ async fn main() -> Result<()> {
                 },
         } => {
             require_secret_store_owner(&state_path)?;
-            let mut recovery_key = read_recovery_key_stdin()?;
+            let recovery_key = read_recovery_key_stdin()?;
             let root = secret_store_root(&state_path);
             let result = if tpm_wrapped {
                 RecoverableTpmVaultStore::restore_from_package(&package, &root, &recovery_key)
             } else {
                 EncryptedVaultStore::recover_from_package(&package, &root, &recovery_key)
             };
-            recovery_key.fill(0);
             let count = result?;
             eprintln!(
                 "restored {count} encrypted secret record(s) into {}",
@@ -805,10 +802,9 @@ async fn main() -> Result<()> {
         Command::Secret {
             command: SecretCommand::RecoveryVerify { package },
         } => {
-            let mut recovery_key = read_recovery_key_stdin()?;
+            let recovery_key = read_recovery_key_stdin()?;
             let result =
                 EncryptedVaultStore::verify_recovery_package_integrity(&package, &recovery_key);
-            recovery_key.fill(0);
             let count = result?;
             eprintln!(
                 "verified {count} encrypted recovery record(s) in {}",
@@ -822,15 +818,13 @@ async fn main() -> Result<()> {
                     replacement_package,
                 },
         } => {
-            let (mut old_recovery_key, mut new_recovery_key) = read_recovery_key_pair_stdin()?;
+            let (old_recovery_key, new_recovery_key) = read_recovery_key_pair_stdin()?;
             let result = EncryptedVaultStore::rotate_recovery_package(
                 &package,
                 &replacement_package,
                 &old_recovery_key,
                 &new_recovery_key,
             );
-            old_recovery_key.fill(0);
-            new_recovery_key.fill(0);
             let count = result?;
             eprintln!(
                 "rotated the recovery key for {count} encrypted record(s); original package remains unchanged"
@@ -840,15 +834,13 @@ async fn main() -> Result<()> {
             command: SecretCommand::RecoveryKeyRotate { state_path },
         } => {
             require_secret_store_owner(&state_path)?;
-            let (mut old_recovery_key, mut new_recovery_key) = read_recovery_key_pair_stdin()?;
+            let (old_recovery_key, new_recovery_key) = read_recovery_key_pair_stdin()?;
             let root = secret_store_root(&state_path);
             let result = RecoverableTpmVaultStore::rotate_recovery_key(
                 &root,
                 &old_recovery_key,
                 &new_recovery_key,
             );
-            old_recovery_key.fill(0);
-            new_recovery_key.fill(0);
             result?;
             eprintln!(
                 "rotated live TPM vault recovery wrapper in {}",
@@ -1670,15 +1662,18 @@ mod tests {
 
     #[test]
     fn recovery_keys_are_exactly_32_stdin_bytes() {
-        assert_eq!(recovery_key_from_bytes(vec![0x42; 32]).unwrap(), [0x42; 32]);
-        assert!(recovery_key_from_bytes(vec![0x42; 31]).is_err());
-        assert!(recovery_key_from_bytes(vec![0x42; 33]).is_err());
         assert_eq!(
-            recovery_key_pair_from_bytes([vec![0x11; 32], vec![0x22; 32]].concat()).unwrap(),
-            ([0x11; 32], [0x22; 32])
+            &*recovery_key_from_bytes(Zeroizing::new(vec![0x42; 32])).unwrap(),
+            &[0x42; 32]
         );
-        assert!(recovery_key_pair_from_bytes(vec![0; 63]).is_err());
-        assert!(recovery_key_pair_from_bytes(vec![0; 65]).is_err());
+        assert!(recovery_key_from_bytes(Zeroizing::new(vec![0x42; 31])).is_err());
+        assert!(recovery_key_from_bytes(Zeroizing::new(vec![0x42; 33])).is_err());
+        let (old, new) =
+            recovery_key_pair_from_bytes(Zeroizing::new([vec![0x11; 32], vec![0x22; 32]].concat()))
+                .unwrap();
+        assert_eq!((&*old, &*new), (&[0x11; 32], &[0x22; 32]));
+        assert!(recovery_key_pair_from_bytes(Zeroizing::new(vec![0; 63])).is_err());
+        assert!(recovery_key_pair_from_bytes(Zeroizing::new(vec![0; 65])).is_err());
     }
 
     #[test]

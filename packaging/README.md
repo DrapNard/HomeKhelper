@@ -109,7 +109,9 @@ socket restricted to the `homekhelper` group and do not add a general command-ex
 The Linux release installs `homekhelper-builder.service` but leaves it disabled. The daemon has
 an optional `EnvironmentFile` which is absent by default, so a normal install neither starts a
 builder nor contacts one. The builder runs as the separate `homekhelper-builder` account, has a
-single request slot, and binds only to loopback port 9444.
+single request slot, and binds only to loopback port 9444. Its systemd unit also grants no Linux
+capabilities and caps the service at one CPU, 4 GiB of memory, and 64 tasks; operators can tune
+those ceilings with a reviewed systemd drop-in on a dedicated build host.
 
 To explicitly configure a builder host, prepare a signed baseline generation, its private
 generation key, and at least one trusted registry public key. Private generation keys must already
