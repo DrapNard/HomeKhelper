@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Exercise the optional builder server bootstrap and activation rollback only inside an explicitly
+# selected disposable Debian QCOW2 guest. No host service, path, disk, or network is modified.
+set -euo pipefail
+umask 077
+
+: "${HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E:?set to 1 to run the disposable builder setup test}"
+[[ $HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E must be 1' >&2
+    exit 2
+}
+: "${HOMEKHELPER_VM_ROOT:?set the root of the disposable Debian QCOW2 guest}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the exact signed candidate installed in the guest}"
+
+readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly vm_root=$(cd -- "$HOMEKHELPER_VM_ROOT" && pwd -P)
+readonly candidate_directory=$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)
+readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-$vm_root/id_ed25519}"
+readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
+readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@$ssh_host}"
+readonly known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-$vm_root/known_hosts}"
+readonly local_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-builder-setup.XXXXXXXX")
+readonly remote_root="/var/tmp/homekhelper-builder-setup-e2e-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+
+fail() { printf 'builder setup VM E2E: %s\n' "$1" >&2; exit 1; }
+cpu2() { nice -n 19 taskset -c 2 "$@"; }
+ssh_vm() {
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" "$@"
+}
+cleanup_local() {
+    rm -rf -- "$local_root"
+    ssh_vm "rm -rf -- '$remote_root'" >/dev/null 2>&1 || true
+}
+trap cleanup_local EXIT
+
+[[ $ssh_host == 127.0.0.1 && $ssh_target == root@127.0.0.1 ]] \
+    || fail 'SSH is permitted only through the loopback VM forward'
+[[ -r $ssh_key && -r $known_hosts ]] || fail 'the selected disposable VM credentials are missing'
+compgen -G "$vm_root/*.qcow2" >/dev/null || fail 'VM root must contain its Debian QCOW2 guest'
+[[ -d $candidate_directory && ! -L $candidate_directory ]] \
+    || fail 'signed candidate directory must be a real directory'
+cpu2 "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
+candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")
+[[ -n $candidate_commit && $candidate_commit == "$(git -C "$project_root" rev-parse HEAD)" ]] \
+    || fail 'candidate commit differs from this checkout'
+expected_corec=$(awk '$2 == "target/debug/corec" {print $1}' "$candidate_directory/artifacts.sha256")
+expected_daemon=$(awk '$2 == "target/debug/homekhelperd" {print $1}' "$candidate_directory/artifacts.sha256")
+[[ $expected_corec =~ ^[0-9a-f]{64}$ && $expected_daemon =~ ^[0-9a-f]{64}$ ]] \
+    || fail 'candidate artifact inventory omits corec or homekhelperd'
+ssh_vm 'virt=$(systemd-detect-virt --vm); case "$virt" in qemu|kvm) ;; *) exit 1 ;; esac; . /etc/os-release; test "$ID" = debian && test "$VERSION_ID" = 13; test -f /usr/lib/homekhelper/installed-artifacts.sha256'
+for binary in corec homekhelperd; do
+    if [[ $binary == corec ]]; then expected=$expected_corec; else expected=$expected_daemon; fi
+    ssh_vm "awk '\$2 == \"usr/bin/$binary\" {print \$1}' /usr/lib/homekhelper/installed-artifacts.sha256 | grep --fixed-strings --line-regexp --quiet '$expected'"
+done
+
+mkdir -- "$local_root/candidate"
+tar --extract --file "$candidate_directory/candidate-artifact.tar" \
+    --directory "$local_root/candidate" --no-same-owner --no-same-permissions \
+    packaging/homekhelper-builder-setup.sh
+cmp --silent -- "$project_root/packaging/homekhelper-builder-setup.sh" \
+    "$local_root/candidate/packaging/homekhelper-builder-setup.sh" \
+    || fail 'signed builder setup script differs from the current source checkout'
+git -C "$project_root" archive --format=tar "$candidate_commit" web \
+    > "$local_root/candidate/web.tar"
+[[ -s $local_root/candidate/web.tar ]] || fail 'candidate source archive has no web assets'
+web_archive_sha256=$(sha256sum "$local_root/candidate/web.tar" | awk '{print $1}')
+[[ $web_archive_sha256 =~ ^[0-9a-f]{64}$ ]] || fail 'could not fingerprint candidate web assets'
+ssh_vm "test ! -e '$remote_root' && test ! -L '$remote_root' && install --directory --owner root --group root --mode 0700 '$remote_root'"
+scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -P "$ssh_port" \
+    "$local_root/candidate/packaging/homekhelper-builder-setup.sh" \
+    "$ssh_target:$remote_root/homekhelper-builder-setup.sh"
+scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -P "$ssh_port" \
+    "$local_root/candidate/web.tar" "$ssh_target:$remote_root/web.tar"
+
+remote_script="$local_root/guest-test.sh"
+cat > "$remote_script" <<'REMOTE'
+set -euo pipefail
+umask 077
+readonly root=$1
+readonly candidate_commit=$2
+readonly expected_web_archive_sha256=$3
+readonly setup="$root/homekhelper-builder-setup.sh"
+readonly web_archive="$root/web.tar"
+readonly shim="$root/systemctl-shim"
+readonly base_generation="$root/base-generation"
+readonly generation_key="$root/generation.key"
+readonly registry_private="$root/registry.key"
+readonly registry_public="$root/registry.pub"
+readonly daemon_health=http://127.0.0.1:9080/api/v1/health
+readonly builder_health=http://127.0.0.1:9444/healthz
+readonly builder_configuration=/etc/homekhelper-builder
+readonly builder_cache=/var/cache/homekhelper-builder
+readonly builder_state=/var/lib/homekhelper-builder
+readonly shim_directory="$root/systemctl-injected"
+
+for path in "$builder_configuration" "$builder_cache" "$builder_state"; do
+  [[ ! -e $path && ! -L $path ]] || { printf 'refusing pre-existing builder state: %s\n' "$path" >&2; exit 1; }
+done
+! systemctl is-active --quiet homekhelper-builder.service
+! systemctl is-enabled --quiet homekhelper-builder.service
+systemctl is-active --quiet homekhelperd.service
+systemctl is-active --quiet homekhelper-privileged.service
+printf '%s  %s\n' "$expected_web_archive_sha256" "$web_archive" | sha256sum --check --status
+tar --extract --file "$web_archive" --directory "$root" --no-same-owner --no-same-permissions
+[[ -f $root/web/index.html && -f $root/web/app.js && -f $root/web/style.css ]] \
+  || { echo 'candidate commit web assets are incomplete' >&2; exit 1; }
+printf '%s\n' "$candidate_commit" > "$root/web-source-commit"
+cleanup_guest() {
+  local status=$?
+  systemctl disable --now homekhelper-builder.service >/dev/null 2>&1 || true
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if ! systemctl is-active --quiet homekhelper-builder.service \
+    && ! systemctl is-enabled --quiet homekhelper-builder.service; then
+    rm -rf -- "$builder_configuration" "$builder_cache" "$builder_state"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  else
+    printf '%s\n' 'builder service remained active/enabled; preserving its config and state for guest recovery' >&2
+  fi
+  exit "$status"
+}
+trap cleanup_guest EXIT
+install --mode 0755 "$setup" "$root/setup.sh"
+openssl rand -out "$generation_key" 32
+chmod 0600 "$generation_key"
+/usr/bin/corec builder-keygen --private-key "$registry_private" --public-key "$registry_public"
+chmod 0600 "$registry_private"
+chmod 0644 "$registry_public"
+(cd -- "$root" && /usr/bin/corec build --output "$base_generation" \
+  --daemon /usr/bin/homekhelperd --signing-key "$generation_key" --reproducible)
+
+mkdir -m 0700 -- "$shim_directory"
+shim="$shim_directory/systemctl"
+cat > "$shim" <<'SHIM'
+#!/usr/bin/env bash
+if [[ $1 == enable && $2 == --now && $3 == homekhelper-builder.service ]]; then
+  /usr/bin/systemctl "$@"
+  status=$?
+  if (( status == 0 )); then
+    printf '%s\n' 'injected builder activation failure after enable/start' >&2
+    exit 73
+  fi
+  exit "$status"
+fi
+exec /usr/bin/systemctl "$@"
+SHIM
+chmod 0755 "$shim"
+registry_url=https://registry.example.test/index.json
+if PATH="$shim_directory:$PATH" \
+  "$setup" server --registry-url "$registry_url" --registry-key "$registry_public" \
+    --generation-key "$generation_key" --base-generation "$base_generation" \
+    >"$root/rollback.log" 2>&1; then
+  echo 'builder bootstrap unexpectedly succeeded despite the injected activation failure' >&2
+  exit 1
+fi
+grep --fixed-strings --quiet 'injected builder activation failure' "$root/rollback.log"
+[[ ! -e $builder_configuration && ! -L $builder_configuration ]] \
+  || { echo 'failed builder bootstrap retained its configuration directory' >&2; exit 1; }
+! systemctl is-active --quiet homekhelper-builder.service
+! systemctl is-enabled --quiet homekhelper-builder.service
+[[ ! -e $builder_state && ! -L $builder_state ]] \
+  || { echo 'failed builder bootstrap left the systemd-created StateDirectory behind' >&2; exit 1; }
+[[ ! -d $builder_cache/bases || -z $(find "$builder_cache/bases" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]] \
+  || { echo 'failed builder bootstrap retained an imported base' >&2; exit 1; }
+
+"$setup" server --registry-url "$registry_url" --registry-key "$registry_public" \
+  --generation-key "$generation_key" --base-generation "$base_generation" \
+  >"$root/success.log"
+systemctl is-enabled --quiet homekhelper-builder.service
+systemctl is-active --quiet homekhelper-builder.service
+for attempt in {1..60}; do
+  if curl --fail --silent --show-error "$builder_health" > "$root/health.json"; then break; fi
+  [[ $attempt != 60 ]] || { echo 'builder service health endpoint did not become ready' >&2; exit 1; }
+  sleep 1
+done
+python3 - "$root/health.json" <<'PY'
+import json
+import sys
+health = json.load(open(sys.argv[1], encoding='utf-8'))
+assert health['status'] == 'ready', health
+assert isinstance(health['cache_entries'], int), health
+assert isinstance(health['largest_response_headroom_bytes'], int), health
+PY
+curl --fail --silent --show-error "$daemon_health" >/dev/null
+test "$(stat --format='%U:%G:%a' "$builder_configuration")" = root:homekhelper-builder:750
+test "$(stat --format='%U:%G:%a' "$builder_configuration/generation.key")" = homekhelper-builder:homekhelper-builder:600
+test "$(stat --format='%U:%G:%a' "$builder_configuration/response.key")" = homekhelper-builder:homekhelper-builder:600
+test "$(stat --format='%U:%G:%a' "$builder_configuration/auth.token")" = homekhelper-builder:homekhelper-builder:600
+ss -ltn | grep --fixed-strings --quiet '127.0.0.1:9444'
+! ss -ltn | grep --extended-regexp --quiet '0\.0\.0\.0:9444|\*:9444'
+printf '%s\n' 'builder setup rollback, enabled service, loopback bind, and health passed.'
+
+systemctl disable --now homekhelper-builder.service
+rm -rf -- "$builder_configuration" "$builder_cache" "$builder_state"
+systemctl daemon-reload
+! systemctl is-active --quiet homekhelper-builder.service
+! systemctl is-enabled --quiet homekhelper-builder.service
+REMOTE
+
+chmod 0600 "$remote_script"
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
+    "bash -s -- '$remote_root' '$candidate_commit' '$web_archive_sha256'" < "$remote_script"
+cpu2 "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
+printf 'Optional builder server bootstrap passed on signed candidate %s.\n' "$candidate_commit"

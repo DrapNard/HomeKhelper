@@ -107,6 +107,10 @@ case "$mode" in
         if systemctl is-enabled --quiet homekhelper-builder.service; then
             fail 'builder service is already enabled without a fresh bootstrap; inspect it before retrying'
         fi
+        builder_state_directory=/var/lib/homekhelper-builder
+        [[ ! -e $builder_state_directory && ! -L $builder_state_directory ]] \
+            || fail 'builder state directory already exists; preserve it and inspect the previous setup before retrying'
+        builder_state_directory_initially_absent=1
 
         builder_directory=/etc/homekhelper-builder
         [[ ! -e $builder_directory && ! -L $builder_directory ]] \
@@ -146,6 +150,11 @@ case "$mode" in
                     if [[ ${builder_directory_created:-0} == 1 ]]; then
                         rm -rf -- "$builder_directory" \
                             || printf 'HomeKhelper builder setup: could not remove configuration directory %s\n' "$builder_directory" >&2
+                    fi
+                    if [[ ${builder_service_activation_attempted:-0} == 1 \
+                        && ${builder_state_directory_initially_absent:-0} == 1 ]]; then
+                        rm -rf -- "$builder_state_directory" \
+                            || printf 'HomeKhelper builder setup: could not remove state directory %s\n' "$builder_state_directory" >&2
                     fi
                     if [[ ${builder_base_cache_created:-0} == 1 ]]; then
                         rmdir /var/cache/homekhelper-builder/bases 2>/dev/null || true

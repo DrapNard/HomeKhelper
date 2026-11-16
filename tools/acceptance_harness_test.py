@@ -41,6 +41,7 @@ TAILNET_GATE = (Path(__file__).parent / "tailnet_vm_e2e.sh").read_text()
 STORAGE_FORMAT_GATE = (Path(__file__).parent / "storage_format_vm_e2e.sh").read_text()
 BACKUP_S3_GATE = (Path(__file__).parent / "backup_s3_garage_vm_e2e.sh").read_text()
 TRAEFIK_GATE = (Path(__file__).parent / "traefik_vm_e2e.sh").read_text()
+BUILDER_SETUP_VM_GATE = (Path(__file__).parent / "builder_setup_vm_e2e.sh").read_text()
 PRIVILEGED_LIBRARY = (Path(__file__).parents[1] / "crates/homekhelper-privileged/src/lib.rs").read_text()
 PASSKEY_VM_GATE = (Path(__file__).parent / "passkey_vm_e2e.sh").read_text()
 PASSKEY_BROWSER_GATE = (Path(__file__).parent / "passkey_browser_vm_e2e.py").read_text()
@@ -639,6 +640,29 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('actions.validate_traefik(&paths.traefik_main)?;', apply_body)
         self.assertNotIn('actions.validate_traefik(&temporary)', apply_body)
         self.assertIn('"check-config"', PRIVILEGED_SOURCE)
+
+    def test_optional_builder_bootstrap_gate_is_candidate_bound_and_guest_scoped(self) -> None:
+        for expected in (
+            "HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E",
+            "HOMEKHELPER_SIGNED_CANDIDATE_DIR",
+            "target/debug/corec",
+            "installed-artifacts.sha256",
+            "packaging/homekhelper-builder-setup.sh",
+            'git -C "$project_root" archive --format=tar "$candidate_commit" web',
+            'sha256sum --check --status',
+            '(cd -- "$root" && /usr/bin/corec build',
+            "[[ -f $root/web/index.html",
+            "builder setup rollback",
+            "injected builder activation failure",
+            "systemd-created StateDirectory behind",
+            "127.0.0.1:9444",
+            "/healthz",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, BUILDER_SETUP_VM_GATE)
+        self.assertIn("make builder-setup-vm-e2e", SOURCE)
+        self.assertIn("HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E=1", SOURCE)
+        self.assertIn("builder-setup-vm-e2e:", (Path(__file__).parents[1] / "Makefile").read_text())
 
     def test_focused_installer_candidate_is_fresh_pinned_and_under_tmp(self) -> None:
         self.assertIn('/tmp/homekhelper-verified-candidate.XXXXXXXX', CANDIDATE_GATE)

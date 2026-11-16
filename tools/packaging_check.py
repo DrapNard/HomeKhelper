@@ -144,6 +144,9 @@ def check_optional_builder_deployment() -> None:
         "builder_service_activation_attempted=1",
         "builder_setup_complete=1",
         "systemctl disable --now homekhelper-builder.service",
+        "builder_state_directory_initially_absent=1",
+        "builder state directory already exists; preserve it",
+        "rm -rf -- \"$builder_state_directory\"",
     ):
         if required not in setup:
             raise RuntimeError(f"explicit builder deployment flow is missing {required}")
@@ -156,6 +159,28 @@ def check_optional_builder_deployment() -> None:
         raise RuntimeError("builder bootstrap must track the base only after a successful import")
     if setup.index("builder_service_activation_attempted=1") > setup.index("systemctl enable --now homekhelper-builder.service"):
         raise RuntimeError("builder bootstrap must arm rollback before enabling the service")
+    setup_gate_path = ROOT / "tools/builder_setup_vm_e2e.sh"
+    if not setup_gate_path.is_file():
+        raise RuntimeError("optional builder guest bootstrap/rollback E2E is missing")
+    setup_gate = setup_gate_path.read_text()
+    for required in (
+        "HOMEKHELPER_SIGNED_CANDIDATE_DIR",
+        'packaging/homekhelper-builder-setup.sh',
+        "installed-artifacts.sha256",
+        'git -C "$project_root" archive --format=tar "$candidate_commit" web',
+        'sha256sum --check --status',
+        '(cd -- "$root" && /usr/bin/corec build',
+        "[[ -f $root/web/index.html",
+        "injected builder activation failure",
+        "127.0.0.1:9444/healthz",
+        "builder setup rollback",
+    ):
+        if required not in setup_gate:
+            raise RuntimeError(f"optional builder VM gate is missing {required}")
+    acceptance = (ROOT / "tools/linux_v0_acceptance.sh").read_text()
+    if "make builder-setup-vm-e2e" not in acceptance or \
+        'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"' not in acceptance:
+        raise RuntimeError("Linux acceptance must run the optional builder gate on its signed candidate")
     proxy = (ROOT / "packaging/reverse-proxy/nginx/homekhelper-builder.conf").read_text()
     for required in ("listen 443 ssl", "allow 203.0.113.10/32", "deny all", "127.0.0.1:9444"):
         if required not in proxy:
