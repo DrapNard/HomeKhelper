@@ -96,14 +96,31 @@ pub struct FormField {
     pub name: String,
     /// User-facing label.
     pub label: String,
-    /// One of text, number, password, checkbox, or select.
+    /// A field type supported by the shell's declarative renderer.
     #[serde(rename = "type")]
-    pub field_type: String,
+    pub field_type: FormFieldType,
     /// Default value, whose type must match `field_type`.
     pub value: serde_json::Value,
     /// Options used only for select fields.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<SelectOption>,
+}
+
+/// Input types supported by plugin forms. Keeping this as an enum prevents guests from emitting
+/// renderer-incompatible values such as arbitrary HTML input types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FormFieldType {
+    /// Single-line text.
+    Text,
+    /// Finite numeric value.
+    Number,
+    /// Password input whose value is never persisted by the shell.
+    Password,
+    /// Boolean choice.
+    Checkbox,
+    /// One choice from a bounded list.
+    Select,
 }
 
 /// A safe label/value choice for a select field.
@@ -131,6 +148,8 @@ pub enum ComponentTreeError {
     TooLarge,
     /// The tree could not be serialized as JSON.
     SerializationFailed,
+    /// The tree did not satisfy the bounded HomeKhelper component contract.
+    InvalidTree,
 }
 
 /// Encodes an operation result containing a component tree for the HomeKhelper renderer.
@@ -138,6 +157,8 @@ pub enum ComponentTreeError {
 /// Runtime-side validation remains authoritative. This helper bounds the serialized result to
 /// the same 64 KiB operation limit as all other guest outputs.
 pub fn encode_component_tree_result(component: &Component) -> Result<Vec<u8>, ComponentTreeError> {
+    validate_component(component)?;
+
     #[derive(Serialize)]
     struct Result<'a> {
         component_tree: &'a Component,
@@ -152,6 +173,169 @@ pub fn encode_component_tree_result(component: &Component) -> Result<Vec<u8>, Co
             ComponentTreeError::SerializationFailed
         }
     })
+}
+
+const MAX_COMPONENTS: usize = 256;
+const MAX_COMPONENT_DEPTH: usize = 10;
+
+fn validate_component(component: &Component) -> Result<(), ComponentTreeError> {
+    fn text(value: &str, maximum: usize) -> bool {
+        value.len() <= maximum
+    }
+
+    fn operation(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    }
+
+    fn input_is_flat(value: &serde_json::Value) -> bool {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        object.values().all(|value| match value {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => true,
+            serde_json::Value::Array(items) => {
+                items.len() <= 32
+                    && items.iter().all(|item| {
+                        matches!(
+                            item,
+                            serde_json::Value::Null
+                                | serde_json::Value::Bool(_)
+                                | serde_json::Value::Number(_)
+                                | serde_json::Value::String(_)
+                        )
+                    })
+            }
+            serde_json::Value::Object(_) => false,
+        })
+    }
+
+    fn visit(
+        component: &Component,
+        depth: usize,
+        count: &mut usize,
+    ) -> Result<(), ComponentTreeError> {
+        *count += 1;
+        if *count > MAX_COMPONENTS || depth > MAX_COMPONENT_DEPTH {
+            return Err(ComponentTreeError::InvalidTree);
+        }
+
+        let valid = match component {
+            Component::Text { text: value, .. } => text(value, 2048),
+            Component::Badge { text: value, .. } => text(value, 256),
+            Component::Card { title, children } => {
+                text(title, 256)
+                    && children.len() <= 64
+                    && children
+                        .iter()
+                        .try_for_each(|child| visit(child, depth + 1, count))
+                        .is_ok()
+            }
+            Component::Stack { children, .. } => {
+                children.len() <= 64
+                    && children
+                        .iter()
+                        .try_for_each(|child| visit(child, depth + 1, count))
+                        .is_ok()
+            }
+            Component::Progress { label, value, max } => {
+                text(label, 256)
+                    && value.is_finite()
+                    && *value >= 0.0
+                    && max.is_finite()
+                    && *max > 0.0
+            }
+            Component::Table { columns, rows } => {
+                !columns.is_empty()
+                    && columns.len() <= 12
+                    && rows.len() <= 100
+                    && columns.iter().all(|column| text(column, 128))
+                    && rows.iter().all(|row| {
+                        row.len() == columns.len() && row.iter().all(|cell| text(cell, 512))
+                    })
+            }
+            Component::Button {
+                label,
+                operation: target,
+                input,
+            } => text(label, 128) && operation(target) && input_is_flat(input),
+            Component::Form {
+                title,
+                submit_label,
+                operation: target,
+                fields,
+            } => {
+                if !text(title, 256)
+                    || !text(submit_label, 64)
+                    || !operation(target)
+                    || fields.len() > 24
+                {
+                    return Err(ComponentTreeError::InvalidTree);
+                }
+                let mut names = alloc::collections::BTreeSet::new();
+                fields.iter().all(|field| {
+                    if !text(&field.name, 64)
+                        || field.name.is_empty()
+                        || !field
+                            .name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                        || !names.insert(field.name.as_str())
+                        || !text(&field.label, 128)
+                    {
+                        return false;
+                    }
+                    match field.field_type {
+                        FormFieldType::Text | FormFieldType::Password => {
+                            field.value.as_str().is_some_and(|value| text(value, 2048))
+                        }
+                        FormFieldType::Number => field.value.as_f64().is_some_and(f64::is_finite),
+                        FormFieldType::Checkbox => field.value.is_boolean(),
+                        FormFieldType::Select => {
+                            let Some(value) = field.value.as_str() else {
+                                return false;
+                            };
+                            !field.options.is_empty()
+                                && field.options.len() <= 32
+                                && text(value, 2048)
+                                && field.options.iter().any(|option| option.value == value)
+                                && field.options.iter().all(|option| {
+                                    text(&option.label, 128) && text(&option.value, 128)
+                                })
+                        }
+                    }
+                })
+            }
+            Component::Tabs { items } => {
+                !items.is_empty()
+                    && items.len() <= 12
+                    && items.iter().all(|item| {
+                        text(&item.label, 128)
+                            && item.children.len() <= 64
+                            && item
+                                .children
+                                .iter()
+                                .try_for_each(|child| visit(child, depth + 1, count))
+                                .is_ok()
+                    })
+            }
+        };
+
+        if valid {
+            Ok(())
+        } else {
+            Err(ComponentTreeError::InvalidTree)
+        }
+    }
+
+    let mut count = 0;
+    visit(component, 0, &mut count)
 }
 
 #[cfg(test)]
@@ -180,13 +364,64 @@ mod tests {
 
     #[test]
     fn component_tree_obeys_guest_result_size_limit() {
-        let tree = Component::Text {
-            text: String::from("x").repeat(crate::MAX_INVOCATION_BYTES),
-            tone: super::TextTone::Body,
+        let tree = Component::Table {
+            columns: vec![String::from("column"); 12],
+            rows: vec![vec![String::from("x").repeat(512); 12]; 100],
         };
         assert_eq!(
             encode_component_tree_result(&tree),
             Err(ComponentTreeError::TooLarge)
         );
+    }
+
+    #[test]
+    fn component_tree_sdk_rejects_unbounded_or_non_declarative_values() {
+        let mut nested = Component::Text {
+            text: String::from("leaf"),
+            tone: super::TextTone::Body,
+        };
+        for _ in 0..=super::MAX_COMPONENT_DEPTH {
+            nested = Component::Stack {
+                direction: super::StackDirection::Vertical,
+                children: vec![nested],
+            };
+        }
+        assert_eq!(
+            encode_component_tree_result(&nested),
+            Err(ComponentTreeError::InvalidTree)
+        );
+
+        let nested_input = Component::Button {
+            label: String::from("Run"),
+            operation: String::from("refresh"),
+            input: serde_json::json!({"options":{"recursive":true}}),
+        };
+        assert_eq!(
+            encode_component_tree_result(&nested_input),
+            Err(ComponentTreeError::InvalidTree)
+        );
+    }
+
+    #[test]
+    fn component_tree_sdk_encodes_typed_select_fields() {
+        let tree = Component::Form {
+            title: String::from("Storage policy"),
+            submit_label: String::from("Apply"),
+            operation: String::from("set_policy"),
+            fields: vec![super::FormField {
+                name: String::from("compression"),
+                label: String::from("Compression"),
+                field_type: super::FormFieldType::Select,
+                value: serde_json::json!("zstd"),
+                options: vec![super::SelectOption {
+                    label: String::from("Zstandard"),
+                    value: String::from("zstd"),
+                }],
+            }],
+        };
+
+        let encoded = encode_component_tree_result(&tree).expect("typed form is valid");
+        let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(value["component_tree"]["fields"][0]["type"], "select");
     }
 }
