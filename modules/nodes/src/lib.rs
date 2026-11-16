@@ -941,6 +941,12 @@ impl NodesPlugin {
                 )?;
                 let mut entries: Vec<NodeEndpointAdvertisement> =
                     serde_json::from_str(&value).context("stored endpoint inventory is invalid")?;
+                // Expired advertisements are ignored by selection and by remote listings, but
+                // retaining them forever lets a peer that has published 256 distinct, temporary
+                // resources exhaust its inventory permanently. Prune only after the conflict
+                // scan above, so an expired signed revision cannot hide equivocation at the same
+                // sequence number.
+                retain_unexpired_endpoint_advertisements(&mut entries, now);
 
                 for advertisement in advertisements {
                     if advertisement.version >= 2 {
@@ -2761,6 +2767,13 @@ fn merge_endpoint_advertisement(
     entries.push(advertisement);
     entries.sort_by(|left, right| left.resource.cmp(&right.resource));
     Ok(true)
+}
+
+fn retain_unexpired_endpoint_advertisements(
+    entries: &mut Vec<NodeEndpointAdvertisement>,
+    now: u64,
+) {
+    entries.retain(|entry| entry.expires_at_unix_seconds > now);
 }
 
 fn validate_public_key(value: &str) -> Result<()> {
@@ -6988,6 +7001,7 @@ mod tests {
             })
             .await
             .unwrap();
+        let now = now_unix_seconds().unwrap();
         for index in 0..MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE {
             plugin
                 .upsert_endpoint_advertisement(NodeEndpointAdvertisement {
@@ -6998,8 +7012,8 @@ mod tests {
                     latency_millis: 1,
                     capacity_weight: DEFAULT_ENDPOINT_CAPACITY_WEIGHT,
                     sequence: 1,
-                    issued_at_unix_seconds: 0,
-                    expires_at_unix_seconds: 0,
+                    issued_at_unix_seconds: now,
+                    expires_at_unix_seconds: now + MAX_ENDPOINT_LIFETIME_SECONDS,
                     signature: String::new(),
                 })
                 .unwrap();
@@ -7012,8 +7026,8 @@ mod tests {
             latency_millis: 1,
             capacity_weight: DEFAULT_ENDPOINT_CAPACITY_WEIGHT,
             sequence: 1,
-            issued_at_unix_seconds: 0,
-            expires_at_unix_seconds: 0,
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_ENDPOINT_LIFETIME_SECONDS,
             signature: String::new(),
         };
         assert!(plugin.upsert_endpoint_advertisement(overflow).is_err());
@@ -7026,12 +7040,57 @@ mod tests {
             latency_millis: 1,
             capacity_weight: DEFAULT_ENDPOINT_CAPACITY_WEIGHT,
             sequence: 2,
-            issued_at_unix_seconds: 0,
-            expires_at_unix_seconds: 0,
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_ENDPOINT_LIFETIME_SECONDS,
             signature: String::new(),
         };
         plugin.upsert_endpoint_advertisement(refreshed).unwrap();
         assert_eq!(plugin.endpoint_advertisements("peer").unwrap().len(), 256);
+    }
+
+    #[tokio::test]
+    async fn endpoint_inventory_reclaims_expired_slots_for_new_resources() {
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        for index in 0..MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE {
+            plugin
+                .upsert_endpoint_advertisement(NodeEndpointAdvertisement {
+                    version: ENDPOINT_ADVERTISEMENT_VERSION,
+                    node_id: "peer".into(),
+                    resource: format!("app:expired-{index}"),
+                    endpoint: format!("https://peer.test/expired-{index}"),
+                    latency_millis: 1,
+                    capacity_weight: DEFAULT_ENDPOINT_CAPACITY_WEIGHT,
+                    sequence: 1,
+                    issued_at_unix_seconds: 0,
+                    expires_at_unix_seconds: 0,
+                    signature: String::new(),
+                })
+                .unwrap();
+        }
+
+        let now = now_unix_seconds().unwrap();
+        let fresh = NodeEndpointAdvertisement {
+            version: ENDPOINT_ADVERTISEMENT_VERSION,
+            node_id: "peer".into(),
+            resource: "app:new-service".into(),
+            endpoint: "https://peer.test/new-service".into(),
+            latency_millis: 1,
+            capacity_weight: DEFAULT_ENDPOINT_CAPACITY_WEIGHT,
+            sequence: 1,
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            signature: String::new(),
+        };
+        plugin.upsert_endpoint_advertisement(fresh.clone()).unwrap();
+
+        assert_eq!(plugin.endpoint_advertisements("peer").unwrap(), vec![fresh]);
     }
 
     #[tokio::test]
