@@ -524,6 +524,79 @@ fn validate_plugin_removal_generation(
     Ok(())
 }
 
+/// Validate the semantic contract of an install/update response before it is handed to the
+/// privileged generation worker. The worker remains the authority for the generation signature
+/// and every payload digest; this check binds a trusted builder response to the operation the
+/// administrator actually requested. In particular, a validly signed response must not silently
+/// omit another active plugin or satisfy a selector with a different package version.
+fn validate_plugin_install_generation(
+    base: Option<&VerifiedGeneration>,
+    plugin_id: &str,
+    version_requirement: &str,
+    expected_generation_id: uuid::Uuid,
+    staged_directory: &Path,
+) -> Result<()> {
+    let requirement = semver::VersionReq::parse(version_requirement)
+        .context("plugin install version requirement is invalid")?;
+    let manifest_path = staged_directory.join("generation.json");
+    let metadata = fs::symlink_metadata(&manifest_path).context("inspect install generation")?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 1024 * 1024 {
+        anyhow::bail!("install generation manifest is not a bounded regular file")
+    }
+    let manifest: GenerationManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    if manifest.unsigned.id != expected_generation_id
+        || manifest.unsigned.format_version != 2
+        || manifest.unsigned.target_os != std::env::consts::OS
+        || manifest.unsigned.target_arch != std::env::consts::ARCH
+    {
+        anyhow::bail!("install generation identity or target does not match the builder response")
+    }
+
+    // `generation_plugin_manifest_paths` also validates plugin metadata, dependency ranges,
+    // signed payload membership, duplicate IDs, and the permitted WASM declaration surface.
+    // Signature and payload-byte verification happen again in homekhelper-buildd, which owns the
+    // generation trust anchor and is deliberately outside daemon-writable state.
+    let candidate = VerifiedGeneration {
+        directory: staged_directory.to_path_buf(),
+        manifest,
+    };
+    let candidate_paths = generation_plugin_manifest_paths(&candidate)?;
+    let mut candidate_ids = BTreeSet::new();
+    let mut selected_version = None;
+    for path in &candidate_paths {
+        let plugin: ExternalPluginManifest =
+            serde_json::from_slice(&fs::read(candidate.directory.join(path))?)?;
+        if plugin.id == plugin_id {
+            selected_version = Some(
+                semver::Version::parse(&plugin.version)
+                    .context("selected plugin version is invalid")?,
+            );
+        }
+        candidate_ids.insert(plugin.id);
+    }
+    let selected_version =
+        selected_version.context("builder generation omitted the requested plugin")?;
+    if !requirement.matches(&selected_version) {
+        anyhow::bail!(
+            "builder generation selected plugin version {selected_version}, which does not satisfy {requirement}"
+        )
+    }
+
+    if let Some(base) = base {
+        for path in generation_plugin_manifest_paths(base)? {
+            let plugin: ExternalPluginManifest =
+                serde_json::from_slice(&fs::read(base.directory.join(path))?)?;
+            if plugin.id != plugin_id && !candidate_ids.contains(&plugin.id) {
+                anyhow::bail!(
+                    "builder generation omitted active plugin {} while installing {plugin_id}",
+                    plugin.id
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
 fn external_plugin_is_enabled(core: &Core, id: &str) -> Result<bool> {
     match core
         .state
@@ -1523,6 +1596,23 @@ impl GenerationJobController for UnixSocketGenerationJobController {
                 )?;
                 anyhow::bail!("staged plugin generation ID does not match persisted job metadata")
             }
+        }
+        let staged_directory = self.inbox.join(id.to_string()).join("generation");
+        if let Err(error) = validate_plugin_install_generation(
+            self.base_generation.as_deref(),
+            plugin_id,
+            version_requirement,
+            job.generation_id
+                .context("plugin install generation ID is missing")?,
+            &staged_directory,
+        ) {
+            self.update_job(
+                id,
+                "failed",
+                job.generation_id,
+                Some("Builder artifact does not match the requested plugin update.".into()),
+            )?;
+            return Err(error).context("validate trusted plugin install artifact");
         }
         job.state = Some("staged".into());
         job.message = None;
@@ -2833,6 +2923,86 @@ mod tests {
                 "example.notify",
                 unremoved_candidate.manifest.unsigned.id,
                 &unremoved_candidate.directory,
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plugin_install_generation_binds_selector_and_preserves_active_plugins() {
+        let root = temporary_root();
+        let signing_key = SigningKey::from_bytes(&[42; 32]);
+        let base = signed_generation_fixture(
+            &root.join("base"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[
+                ("example.notify", "notify-v1"),
+                ("example.files", "files-v1"),
+            ],
+        );
+        let candidate = signed_generation_fixture(
+            &root.join("candidate"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[
+                ("example.notify", "notify-v2"),
+                ("example.files", "files-v1"),
+            ],
+        );
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^1",
+                candidate.manifest.unsigned.id,
+                &candidate.directory,
+            )
+            .is_ok()
+        );
+
+        let missing_requested = signed_generation_fixture(
+            &root.join("missing-requested"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[("example.files", "files-v1")],
+        );
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^1",
+                missing_requested.manifest.unsigned.id,
+                &missing_requested.directory,
+            )
+            .is_err()
+        );
+
+        let missing_active = signed_generation_fixture(
+            &root.join("missing-active"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[("example.notify", "notify-v2")],
+        );
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^1",
+                missing_active.manifest.unsigned.id,
+                &missing_active.directory,
+            )
+            .is_err()
+        );
+
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^2",
+                candidate.manifest.unsigned.id,
+                &candidate.directory,
             )
             .is_err()
         );

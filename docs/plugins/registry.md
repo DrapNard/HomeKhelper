@@ -213,10 +213,13 @@ match. The API checks safe relative paths, duplicate names, the generation ID an
 and bounds the response to 4096 files, 64 MiB decoded, and 90 MiB encoded.
 
 The signed bundle then enters the same daemon-owned staging and fixed privileged deployment path
-as a manually imported generation. `homekhelper-buildd` verifies the generation signer and every
-payload digest before installation or activation; activation retains its existing health gate and
-rollback. A bad builder signature, tampered response, wrong base generation, unsafe path or
-invalid generation is rejected before it can become active. The worker publishes its final result
+as a manually imported generation. Before dispatching it, the daemon confirms that the staged
+generation contains the requested plugin at a version satisfying the submitted selector and, when
+updating an active generation, has not omitted any other active plugin. `homekhelper-buildd`
+verifies the generation signer and every payload digest before installation or activation;
+activation retains its existing health gate and rollback. A bad builder signature, tampered
+response, wrong base generation, selector mismatch, omitted active plugin, unsafe path or invalid
+generation is rejected before it can become active. The worker publishes its final result
 as a UUID-scoped receipt in a pre-created root-owned directory outside daemon-writable state and
 generation payloads. It uses a create-new temporary file, file and directory sync, and atomic
 rename; the daemon has read-only access and validates ownership, file type and job ID before using
