@@ -175,3 +175,28 @@ time support; the second returns true only for known capabilities in a valid tab
 fixture covers valid, absent, unknown, and inconsistent capabilities. These additions do not grant
 filesystem, network, process, authorization, or secret access; native code remains trusted and
 unsandboxed.
+
+## V4 operations and central resource authorization
+
+Callable native operations are declared in the signed external plugin manifest using the typed
+`NativePluginOperationContract` shape. `primary_resource` binds one JSON Pointer string to a
+resource prefix and must use the operation's declared capability. Each
+`authorization_requirements` entry binds another input field to a resource/action pair. HomeKhelper
+validates every field and evaluates the checks through the same central authorizer used at the API
+boundary before invoking native code. Manifests are bounded to 128 operations and 64 nested checks
+per operation; resource and action values are bounded to 512 and 128 bytes.
+
+V4 callbacks use `homekhelper_plugin_operations_v4` and receive the new callback-scoped
+`homekhelper_plugin_host_functions_v3_t`. Its immutable authorization table contains only the
+decisions the API already evaluated for this invocation. C plugins use
+`homekhelper_plugin_host_functions_v3_can`; Rust host-side consumers can use
+`NativePluginHostApiV3::can`. A missing resource/action pair always returns denied. The table is
+valid only until the operation callback returns, and it cannot issue a new policy query or reach
+SQLite. The API runs trusted native invocation callbacks on a bounded blocking worker, so native
+work does not block the single-thread daemon reactor.
+
+An older V1–V3 library can still be loaded for lifecycle-only use, but a signed manifest that
+declares callable operations requires V4 and is rejected otherwise. The Linux API integration test
+loads the V4 C fixture, proves a nested ACL deny returns before the C callback, then permits the
+nested resource and verifies that the callback observes the prepared allow decision and denies an
+unlisted query.

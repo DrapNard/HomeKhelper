@@ -13,10 +13,14 @@ pub const NATIVE_PLUGIN_ABI_V1: u32 = 1;
 pub const NATIVE_PLUGIN_HOST_ABI_V1: u32 = 1;
 /// Version of the extended C host-function table passed to V3 operation callbacks.
 pub const NATIVE_PLUGIN_HOST_ABI_V2: u32 = 2;
+/// Version of the callback-scoped host table carrying pre-authorized resource decisions.
+pub const NATIVE_PLUGIN_HOST_ABI_V3: u32 = 3;
 /// Version of the operation callback contract that receives a host-function table.
 pub const NATIVE_PLUGIN_OPERATIONS_ABI_V2: u32 = 2;
 /// Version of the operation callback contract that receives the extended host-function table.
 pub const NATIVE_PLUGIN_OPERATIONS_ABI_V3: u32 = 3;
+/// Version of the native operation contract that consumes callback-scoped policy decisions.
+pub const NATIVE_PLUGIN_OPERATIONS_ABI_V4: u32 = 4;
 /// Callback success. `response.status` is separate and carries the operation's plugin-defined
 /// result code when this callback status is zero.
 pub const NATIVE_PLUGIN_CALLBACK_OK_V1: i32 = 0;
@@ -38,6 +42,7 @@ pub const NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL: &str = "homekhelper_plugin_operati
 pub const NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL: &str = "homekhelper_plugin_operations_v2";
 /// Optional V3 request/response table using the extended versioned host API.
 pub const NATIVE_PLUGIN_OPERATIONS_V3_SYMBOL: &str = "homekhelper_plugin_operations_v3";
+pub const NATIVE_PLUGIN_OPERATIONS_V4_SYMBOL: &str = "homekhelper_plugin_operations_v4";
 const MAX_NATIVE_ABI_STRING_BYTES: usize = 1024;
 /// Input and output buffers are deliberately bounded by the host. A native plugin is trusted,
 /// but this still prevents a malformed ABI table from asking the daemon to handle unbounded data.
@@ -225,6 +230,8 @@ pub struct NativePluginHostFunctionsV1 {
 /// Stable capabilities exposed by [`NativePluginHostFunctionsV2`].
 pub const NATIVE_PLUGIN_HOST_CAPABILITY_LOG: u64 = 1 << 0;
 pub const NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME: u64 = 1 << 1;
+pub const NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS: u64 = 1 << 2;
+pub const NATIVE_PLUGIN_AUTHORIZATION_TABLE_ABI_V1: u32 = 1;
 
 /// Host Unix-time callback. On success, writes milliseconds since the Unix epoch to `output`.
 pub type NativePluginHostUnixTimeV2Fn = unsafe extern "C" fn(output: *mut u64) -> i32;
@@ -239,6 +246,72 @@ pub struct NativePluginHostFunctionsV2 {
     pub capabilities: u64,
     pub log: Option<NativePluginHostLogV1Fn>,
     pub unix_time_ms: Option<NativePluginHostUnixTimeV2Fn>,
+}
+
+/// Ergonomic view of the immutable V3 policy table. It is callback scoped; a plugin cannot ask
+/// HomeKhelper to perform a new check here, and an absent entry always returns `false`.
+pub struct NativePluginHostApiV3<'a> {
+    table: NativePluginHostFunctionsV3,
+    decisions: Vec<InvocationAuthorizationDecision>,
+    _callback: std::marker::PhantomData<&'a NativePluginHostFunctionsV3>,
+}
+
+impl<'a> NativePluginHostApiV3<'a> {
+    /// Validate and wrap the host table for one synchronous native callback.
+    ///
+    /// # Safety
+    /// `host` and all nested authorization pointers must remain readable until this function
+    /// returns. The callback table and referenced bytes must not be concurrently mutated.
+    pub unsafe fn from_abi(host: &'a NativePluginHostFunctionsV3) -> Result<Self> {
+        // SAFETY: guaranteed by the caller; validation checks table versions, sizes and contents.
+        let table = unsafe { validate_native_plugin_host_functions_v3(host) }?;
+        // SAFETY: the same callback-scoped contract applies to this nested table.
+        let decisions =
+            unsafe { validate_native_plugin_authorization_table_v1(table.authorization) }?;
+        Ok(Self {
+            table,
+            decisions,
+            _callback: std::marker::PhantomData,
+        })
+    }
+
+    pub fn can(&self, resource: &str, action: &str) -> bool {
+        self.decisions.iter().any(|decision| {
+            decision.resource == resource && decision.action == action && decision.allowed
+        })
+    }
+
+    pub fn log(&self, level: NativePluginLogLevel, message: &str) -> Result<()> {
+        if message.len() > 4096 {
+            return Err(anyhow!("native plugin log message exceeds 4096 bytes"));
+        }
+        let callback = self
+            .table
+            .log
+            .ok_or_else(|| anyhow!("HomeKhelper host does not provide logging"))?;
+        // SAFETY: message remains borrowed until the validated host callback returns.
+        let status = unsafe { callback(level.abi_value(), message.as_ptr(), message.len()) };
+        if status != 0 {
+            return Err(anyhow!(
+                "HomeKhelper rejected the native plugin log message"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn unix_time_ms(&self) -> Result<u64> {
+        let callback = self
+            .table
+            .unix_time_ms
+            .ok_or_else(|| anyhow!("HomeKhelper host does not provide Unix time"))?;
+        let mut value = 0_u64;
+        // SAFETY: value is writable for the duration of this synchronous callback.
+        let status = unsafe { callback(&mut value) };
+        if status != 0 {
+            return Err(anyhow!("HomeKhelper Unix-time callback failed"));
+        }
+        Ok(value)
+    }
 }
 
 /// Invoke one V2 operation. `host` points to a host-owned function table and all other pointer
@@ -281,6 +354,179 @@ pub struct NativePluginOperationsV3 {
 }
 
 pub type NativePluginOperationsV3Fn = unsafe extern "C" fn() -> *const NativePluginOperationsV3;
+
+/// One central-authorizer decision exposed to native code for a single operation callback.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginAuthorizationDecisionV1 {
+    pub resource: NativeAbiString,
+    pub action: NativeAbiString,
+    /// Exactly zero or one. Values outside that range invalidate the complete table.
+    pub allowed: u32,
+}
+
+/// Immutable authorization results checked by the API before invoking a native plugin.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginAuthorizationTableV1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub decision_count: u32,
+    pub decisions: *const NativePluginAuthorizationDecisionV1,
+}
+
+/// V3 callback-scoped host table. The authorization pointer is valid only until the operation
+/// callback returns and contains only decisions evaluated by HomeKhelper's central policy engine.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginHostFunctionsV3 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub capabilities: u64,
+    pub log: Option<NativePluginHostLogV1Fn>,
+    pub unix_time_ms: Option<NativePluginHostUnixTimeV2Fn>,
+    pub authorization: *const NativePluginAuthorizationTableV1,
+}
+
+pub type NativePluginOperationV4Fn = unsafe extern "C" fn(
+    host: *const NativePluginHostFunctionsV3,
+    request: *const NativePluginRequestV1,
+    response: *mut NativePluginResponseV1,
+    output: *mut u8,
+    output_capacity: usize,
+) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativePluginOperationsV4 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub invoke: Option<NativePluginOperationV4Fn>,
+}
+
+pub type NativePluginOperationsV4Fn = unsafe extern "C" fn() -> *const NativePluginOperationsV4;
+
+#[derive(Clone, Copy)]
+pub struct ValidatedNativePluginOperationsV4 {
+    pub invoke: NativePluginOperationV4Fn,
+}
+
+/// Validate a V4 operation table before any operation callback is invoked.
+///
+/// # Safety
+/// `operations` must point to a readable table owned by a loaded, trusted plugin library.
+pub unsafe fn validate_native_plugin_operations_v4(
+    operations: *const NativePluginOperationsV4,
+) -> Result<ValidatedNativePluginOperationsV4> {
+    if operations.is_null() {
+        return Err(anyhow!("native plugin returned a null V4 operation table"));
+    }
+    // SAFETY: required by the caller; the pointer is checked for null above.
+    let operations = unsafe { &*operations };
+    if operations.abi_version != NATIVE_PLUGIN_OPERATIONS_ABI_V4
+        || operations.struct_size != std::mem::size_of::<NativePluginOperationsV4>() as u32
+    {
+        return Err(anyhow!("native plugin V4 operation table is incompatible"));
+    }
+    let invoke = operations
+        .invoke
+        .ok_or_else(|| anyhow!("native plugin V4 operation table has no invoke callback"))?;
+    Ok(ValidatedNativePluginOperationsV4 { invoke })
+}
+
+/// Validate the callback-scoped immutable authorization table supplied to V4 plugins.
+///
+/// # Safety
+/// The table and each referenced byte range must remain readable for this callback.
+pub unsafe fn validate_native_plugin_authorization_table_v1(
+    table: *const NativePluginAuthorizationTableV1,
+) -> Result<Vec<InvocationAuthorizationDecision>> {
+    if table.is_null() {
+        return Err(anyhow!("native plugin authorization table is null"));
+    }
+    // SAFETY: required by the caller; the pointer is checked for null above.
+    let table = unsafe { &*table };
+    if table.abi_version != NATIVE_PLUGIN_AUTHORIZATION_TABLE_ABI_V1
+        || table.struct_size != std::mem::size_of::<NativePluginAuthorizationTableV1>() as u32
+        || table.decision_count as usize > MAX_INVOCATION_AUTHORIZATION_DECISIONS
+        || (table.decision_count != 0 && table.decisions.is_null())
+    {
+        return Err(anyhow!("native plugin authorization table is incompatible"));
+    }
+    // SAFETY: the caller promises a readable array of `decision_count` entries.
+    let entries = if table.decision_count == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller promises a readable array of `decision_count` entries.
+        unsafe { std::slice::from_raw_parts(table.decisions, table.decision_count as usize) }
+    };
+    let mut decisions = Vec::with_capacity(entries.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        if entry.allowed > 1 {
+            return Err(anyhow!("native plugin authorization result is invalid"));
+        }
+        // SAFETY: this table came from a trusted native callback, and its ABI contract requires
+        // each non-null bounded string pointer to remain readable for the callback's lifetime.
+        let resource = unsafe {
+            read_bounded_abi_utf8(entry.resource, MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES)
+        }?;
+        // SAFETY: the table contract gives the action string the same callback-scoped lifetime.
+        let action = unsafe {
+            read_bounded_abi_utf8(entry.action, MAX_INVOCATION_AUTHORIZATION_ACTION_BYTES)
+        }?;
+        let request = InvocationAuthorizationRequest { resource, action };
+        request.validate()?;
+        if !seen.insert((request.resource.clone(), request.action.clone())) {
+            return Err(anyhow!(
+                "native plugin authorization table has duplicate decisions"
+            ));
+        }
+        decisions.push(InvocationAuthorizationDecision {
+            resource: request.resource,
+            action: request.action,
+            allowed: entry.allowed == 1,
+        });
+    }
+    Ok(decisions)
+}
+
+/// Validate a V3 host table and its immutable authorization data.
+///
+/// # Safety
+/// `host`, its authorization table, and all nested byte ranges must be readable for this callback.
+pub unsafe fn validate_native_plugin_host_functions_v3(
+    host: *const NativePluginHostFunctionsV3,
+) -> Result<NativePluginHostFunctionsV3> {
+    if host.is_null() {
+        return Err(anyhow!("HomeKhelper supplied a null V3 host table"));
+    }
+    // SAFETY: required by the caller; the pointer is checked for null above.
+    let host = unsafe { *host };
+    if host.abi_version != NATIVE_PLUGIN_HOST_ABI_V3
+        || host.struct_size != std::mem::size_of::<NativePluginHostFunctionsV3>() as u32
+        || host.capabilities
+            != (NATIVE_PLUGIN_HOST_CAPABILITY_LOG
+                | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME
+                | NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS)
+        || host.log.is_none()
+        || host.unix_time_ms.is_none()
+    {
+        return Err(anyhow!("HomeKhelper V3 host table is incompatible"));
+    }
+    // SAFETY: required by the function contract; this validates all borrowed table ranges.
+    unsafe { validate_native_plugin_authorization_table_v1(host.authorization)? };
+    Ok(host)
+}
+
+unsafe fn read_bounded_abi_utf8(value: NativeAbiString, maximum: usize) -> Result<String> {
+    if value.len == 0 || value.len > maximum || value.ptr.is_null() {
+        return Err(anyhow!("native plugin authorization field is invalid"));
+    }
+    // SAFETY: required by the parent ABI contract; the length is bounded and pointer non-null.
+    let bytes = unsafe { std::slice::from_raw_parts(value.ptr, value.len) };
+    Ok(std::str::from_utf8(bytes)?.to_owned())
+}
 
 #[derive(Clone, Copy)]
 pub struct ValidatedNativePluginOperationsV3 {
@@ -1692,6 +1938,48 @@ pub trait InvocationAuthorizer: Send + Sync {
     }
 }
 
+/// A nested resource check requested by a plugin before its operation executes. The API resolves
+/// these requests through the central policy engine and supplies the resulting immutable table to
+/// the invocation. Native plugins use this two-phase contract instead of making blocking policy
+/// callbacks across the C ABI.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InvocationAuthorizationRequest {
+    pub resource: String,
+    pub action: String,
+}
+
+/// A central-policy result bound to one invocation. Plugins may inspect only decisions included
+/// in this table; an absent query is denied by the native ABI helpers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InvocationAuthorizationDecision {
+    pub resource: String,
+    pub action: String,
+    pub allowed: bool,
+}
+
+pub const MAX_INVOCATION_AUTHORIZATION_REQUESTS: usize = 64;
+pub const MAX_INVOCATION_AUTHORIZATION_DECISIONS: usize = MAX_INVOCATION_AUTHORIZATION_REQUESTS + 1;
+pub const MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES: usize = 512;
+pub const MAX_INVOCATION_AUTHORIZATION_ACTION_BYTES: usize = 128;
+
+impl InvocationAuthorizationRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.resource.is_empty()
+            || self.resource.len() > MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES
+            || self.action.is_empty()
+            || self.action.len() > MAX_INVOCATION_AUTHORIZATION_ACTION_BYTES
+            || !self.action.is_ascii()
+            || self.resource.chars().any(char::is_control)
+            || self.action.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(anyhow!(
+                "plugin authorization request is invalid or exceeds limits"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Immutable attributes independently verified by the server for the current request, such as
 /// the socket peer address or an address accepted from an explicitly trusted TLS proxy.
 ///
@@ -1723,6 +2011,7 @@ pub struct InvocationContext {
     pub subject: Subject,
     authorizer: Arc<dyn InvocationAuthorizer>,
     trusted_policy_context: TrustedPolicyContext,
+    authorized_decisions: Arc<BTreeMap<(String, String), bool>>,
 }
 
 impl InvocationContext {
@@ -1731,6 +2020,7 @@ impl InvocationContext {
             subject,
             authorizer,
             trusted_policy_context: TrustedPolicyContext::default(),
+            authorized_decisions: Arc::new(BTreeMap::new()),
         }
     }
 
@@ -1745,10 +2035,64 @@ impl InvocationContext {
             subject,
             authorizer,
             trusted_policy_context,
+            authorized_decisions: Arc::new(BTreeMap::new()),
         }
     }
 
+    /// Attach decisions already evaluated by the central authorizer for this exact invocation.
+    /// This is used to pass bounded, callback-scoped policy results to synchronous native code.
+    pub fn with_authorized_decisions(
+        mut self,
+        decisions: impl IntoIterator<Item = InvocationAuthorizationDecision>,
+    ) -> Result<Self> {
+        let mut table = BTreeMap::new();
+        for decision in decisions {
+            let request = InvocationAuthorizationRequest {
+                resource: decision.resource.clone(),
+                action: decision.action.clone(),
+            };
+            request.validate()?;
+            if table.len() >= MAX_INVOCATION_AUTHORIZATION_DECISIONS
+                && !table.contains_key(&(decision.resource.clone(), decision.action.clone()))
+            {
+                return Err(anyhow!("invocation authorization table exceeds limits"));
+            }
+            let key = (decision.resource, decision.action);
+            if table
+                .insert(key.clone(), decision.allowed)
+                .is_some_and(|previous| previous != decision.allowed)
+            {
+                return Err(anyhow!(
+                    "invocation authorization table has conflicting decisions"
+                ));
+            }
+        }
+        self.authorized_decisions = Arc::new(table);
+        Ok(self)
+    }
+
+    /// Decisions prepared by the server for this invocation. Native ABI adapters must keep the
+    /// borrowed view within the synchronous operation callback and never retain it.
+    pub fn authorized_decisions(&self) -> Vec<InvocationAuthorizationDecision> {
+        self.authorized_decisions
+            .iter()
+            .map(
+                |((resource, action), allowed)| InvocationAuthorizationDecision {
+                    resource: resource.clone(),
+                    action: action.clone(),
+                    allowed: *allowed,
+                },
+            )
+            .collect()
+    }
+
     pub async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+        if let Some(allowed) = self
+            .authorized_decisions
+            .get(&(resource.to_owned(), action.to_owned()))
+        {
+            return Ok(*allowed);
+        }
         self.authorizer
             .can_with_context(resource, action, &self.trusted_policy_context)
             .await
@@ -1799,6 +2143,17 @@ pub trait Plugin: Send + Sync {
             return Err(anyhow!("unknown operation {operation}"));
         }
         Ok(format!("plugin:{}", self.metadata().id))
+    }
+    /// Declare every additional resource/action pair the operation may need before it executes.
+    /// The server validates and checks these against its central authorizer; plugins cannot mark
+    /// their own requests as allowed. Native adapters must derive requests in a side-effect-free
+    /// prepare phase, and the server bounds the returned list before invocation.
+    async fn authorization_requirements(
+        &self,
+        _operation: &str,
+        _input: &serde_json::Value,
+    ) -> Result<Vec<InvocationAuthorizationRequest>> {
+        Ok(Vec::new())
     }
     /// Invocation with a read-only policy context. Existing plugins retain the compact
     /// `invoke` implementation until they need result filtering by resource.
@@ -2457,5 +2812,153 @@ mod tests {
             "properties":{"x":{"type":"string","description":"x".repeat(65_537)}}
         });
         assert!(validate_operation_input_schema(&oversized_schema).is_err());
+    }
+
+    #[test]
+    fn invocation_authorization_table_is_bounded_and_rejects_conflicts() {
+        let decisions = (0..MAX_INVOCATION_AUTHORIZATION_DECISIONS).map(|index| {
+            InvocationAuthorizationDecision {
+                resource: format!("app:{index}"),
+                action: "app.view".into(),
+                allowed: index % 2 == 0,
+            }
+        });
+        let context =
+            InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowNoneAuthorizer))
+                .with_authorized_decisions(decisions)
+                .unwrap();
+        assert_eq!(
+            context.authorized_decisions().len(),
+            MAX_INVOCATION_AUTHORIZATION_DECISIONS
+        );
+
+        let too_many = (0..=MAX_INVOCATION_AUTHORIZATION_DECISIONS).map(|index| {
+            InvocationAuthorizationDecision {
+                resource: format!("app:{index}"),
+                action: "app.view".into(),
+                allowed: true,
+            }
+        });
+        assert!(context.clone().with_authorized_decisions(too_many).is_err());
+
+        let conflicting = [
+            InvocationAuthorizationDecision {
+                resource: "app:media".into(),
+                action: "app.view".into(),
+                allowed: true,
+            },
+            InvocationAuthorizationDecision {
+                resource: "app:media".into(),
+                action: "app.view".into(),
+                allowed: false,
+            },
+        ];
+        assert!(context.with_authorized_decisions(conflicting).is_err());
+    }
+
+    struct AllowNoneAuthorizer;
+
+    #[async_trait]
+    impl InvocationAuthorizer for AllowNoneAuthorizer {
+        async fn can(&self, _resource: &str, _action: &str) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn native_authorization_abi_table_validates_and_preserves_unicode_resources() {
+        let resource = "file:/media/été";
+        let action = "file.read";
+        let decision = NativePluginAuthorizationDecisionV1 {
+            resource: NativeAbiString::borrowed_utf8(resource),
+            action: NativeAbiString::borrowed_utf8(action),
+            allowed: 1,
+        };
+        let table = NativePluginAuthorizationTableV1 {
+            abi_version: NATIVE_PLUGIN_AUTHORIZATION_TABLE_ABI_V1,
+            struct_size: std::mem::size_of::<NativePluginAuthorizationTableV1>() as u32,
+            decision_count: 1,
+            decisions: &decision,
+        };
+        // SAFETY: every table pointer references live stack storage for the duration of validation.
+        let decoded = unsafe { validate_native_plugin_authorization_table_v1(&table) }.unwrap();
+        assert_eq!(decoded[0].resource, resource);
+        assert!(decoded[0].allowed);
+
+        let invalid = NativePluginAuthorizationDecisionV1 {
+            allowed: 2,
+            ..decision
+        };
+        let invalid_table = NativePluginAuthorizationTableV1 {
+            decisions: &invalid,
+            ..table
+        };
+        // SAFETY: the invalid-value case still points to a live, readable stack entry.
+        assert!(unsafe { validate_native_plugin_authorization_table_v1(&invalid_table) }.is_err());
+
+        let empty = NativePluginAuthorizationTableV1 {
+            decision_count: 0,
+            decisions: std::ptr::null(),
+            ..table
+        };
+        assert!(
+            // SAFETY: the empty table has no decision pointers to dereference.
+            unsafe { validate_native_plugin_authorization_table_v1(&empty) }
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn native_v3_sdk_lookup_denies_absent_and_explicitly_denied_resources() {
+        unsafe extern "C" fn log_noop(_: u32, _: *const u8, _: usize) -> i32 {
+            NATIVE_PLUGIN_CALLBACK_OK_V1
+        }
+        unsafe extern "C" fn time_noop(output: *mut u64) -> i32 {
+            if output.is_null() {
+                return NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            // SAFETY: the callback contract guarantees a writable output pointer.
+            unsafe { *output = 1 };
+            NATIVE_PLUGIN_CALLBACK_OK_V1
+        }
+
+        let resource = "app:media";
+        let action = "app.view";
+        let denied_resource = "share:private";
+        let denied_action = "share.connect";
+        let entries = [
+            NativePluginAuthorizationDecisionV1 {
+                resource: NativeAbiString::borrowed_utf8(resource),
+                action: NativeAbiString::borrowed_utf8(action),
+                allowed: 1,
+            },
+            NativePluginAuthorizationDecisionV1 {
+                resource: NativeAbiString::borrowed_utf8(denied_resource),
+                action: NativeAbiString::borrowed_utf8(denied_action),
+                allowed: 0,
+            },
+        ];
+        let authorization = NativePluginAuthorizationTableV1 {
+            abi_version: NATIVE_PLUGIN_AUTHORIZATION_TABLE_ABI_V1,
+            struct_size: std::mem::size_of::<NativePluginAuthorizationTableV1>() as u32,
+            decision_count: entries.len() as u32,
+            decisions: entries.as_ptr(),
+        };
+        let host = NativePluginHostFunctionsV3 {
+            abi_version: NATIVE_PLUGIN_HOST_ABI_V3,
+            struct_size: std::mem::size_of::<NativePluginHostFunctionsV3>() as u32,
+            capabilities: NATIVE_PLUGIN_HOST_CAPABILITY_LOG
+                | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME
+                | NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS,
+            log: Some(log_noop),
+            unix_time_ms: Some(time_noop),
+            authorization: &authorization,
+        };
+        // SAFETY: host, strings, entries and nested byte ranges remain alive for this callback.
+        let api = unsafe { NativePluginHostApiV3::from_abi(&host) }.unwrap();
+        assert!(api.can(resource, action));
+        assert!(!api.can(denied_resource, denied_action));
+        assert!(!api.can("app:unlisted", action));
     }
 }

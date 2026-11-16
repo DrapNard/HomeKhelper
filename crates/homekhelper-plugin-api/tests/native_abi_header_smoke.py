@@ -57,12 +57,39 @@ def check_host_table_v2_runtime() -> None:
         check([str(executable)], "C11 V2 host-table validation behavior")
 
 
+def check_host_table_v3_runtime() -> None:
+    with tempfile.TemporaryDirectory(prefix="homekhelper-native-abi-v3-") as directory:
+        executable = Path(directory) / "host-table-v3-test"
+        check(
+            compiler("CC", "cc")
+            + [
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-I",
+                str(INCLUDE),
+                str(TESTS / "native_abi_host_table_v3_test.c"),
+                "-o",
+                str(executable),
+            ],
+            "C11 V3 callback-scoped authorization table compile",
+        )
+        check([str(executable)], "C11 V3 authorization allow/deny/missing behavior")
+
+
 def main() -> None:
     common = ["-Wall", "-Wextra", "-Werror", "-pedantic", "-fsyntax-only", "-I", str(INCLUDE)]
     check(
         compiler("CC", "cc")
         + ["-std=c11", *common, str(TESTS / "native_abi_header_smoke.c"), str(EXAMPLE)],
         "C11 ABI header and echo example",
+    )
+    check(
+        compiler("CC", "cc")
+        + ["-std=c11", *common, str(TESTS / "native_abi_host_table_v3_test.c")],
+        "C11 V3 callback-scoped authorization table header",
     )
     check(
         compiler("CC", "cc") + ["-std=c11", *common, str(V2_EXAMPLE)],
@@ -82,6 +109,7 @@ def main() -> None:
         "C++17 ABI header helpers",
     )
     check_host_table_v2_runtime()
+    check_host_table_v3_runtime()
 
 
 if __name__ == "__main__":

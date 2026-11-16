@@ -29,6 +29,51 @@ independent memory, fuel, or JSON validation.
 `is_invocation_abi_compatible` checks the JSON operation ABI separately from the guest API version;
 component-model plugins negotiate their own WIT call boundary instead.
 
+## Typed component-model UI (ABI v3)
+
+The default SDK remains small and has no component-model dependency. Enable the optional
+`component-model` feature to generate Rust bindings for the worker's `plugin-ui` WIT world. This
+feature uses `wit-bindgen` with its standard-library support disabled, so guest code remains
+`no_std` + `alloc` compatible. The SDK exposes the generated `Guest` trait and `ComponentTree`
+type through `component_model`.
+
+Use the existing ergonomic `Component` enum and call
+`component_model::build_component_tree(&component)` from the WIT `run_ui` implementation. The
+builder validates the same bounded renderer rules, flattens the tree into the WIT `root` plus
+`nodes` table, and creates child indices itself. The flat representation prevents the guest from
+constructing an unchecked recursive WIT value; the worker independently rejects invalid indices,
+duplicate parents, cycles, unreachable nodes, over-deep trees and oversized output.
+
+`examples/minimal_component_guest.rs` implements the generated `Guest::run_ui` export and returns a
+typed card with a badge and text. Component guests select `export: "run-ui"` and
+`invocation_abi_version: 3` in the signed manifest. Existing ABI v2 component plugins keep using
+the JSON-string `run` export. This SDK feature supplies guest bindings and a source example; it does
+not package or sign the component artifact, which remains the generation builder's responsibility.
+
+Keep host unit tests separate from the `no_std` guest example. With the Rust target installed, the
+SDK checks are:
+
+```sh
+cargo test --offline -p homekhelper-wasm-sdk --lib
+cargo check --offline -p homekhelper-wasm-sdk --target wasm32-unknown-unknown \
+  --features component-model --example minimal_component_guest
+```
+
+The second command compiles the guest example for WASM; it is not a component packaging step. A
+release pipeline must still package the resulting guest with the component tooling and signed
+manifest.
+
+To exercise the complete typed WIT call path, including componentization and the worker's real
+`run-ui` instantiation, run:
+
+```sh
+tools/wasm_component_sdk_ui_test.sh
+```
+
+This builds the same example and uses the Rust `wit-component` encoder in the ignored worker test;
+no `wasm-tools` CLI is needed. It requires the `wasm32-unknown-unknown` target, the locked Cargo
+dependencies in the local cache, and the worker's optional Wasmtime feature.
+
 The generic plugin page exposes a bounded text `payload` field for this adapter. Its request is
 still a JSON object (`{"payload":"..."}`), and the plugin may return any JSON value. Plugins that
 need structured forms should declare operation schemas through the plugin API rather than rely on
@@ -48,15 +93,17 @@ The Wasmi adapter accepts **core WebAssembly modules** using the flattened impor
 Component-model binaries use the separate `homekhelper-wasm-component-worker` executable and the
 fixed WIT world in
 [`crates/homekhelper-wasm-component-worker/wit/plugin-component.wit`](../../crates/homekhelper-wasm-component-worker/wit/plugin-component.wit).
-The worker accepts only `run(string) -> string` and the version, capability-discovery, and
-capability-gated bounded logging imports generated from that WIT. WASI and every other import are
-rejected.
-The worker validates JSON input and output. When output contains `component_tree`, the component
-worker independently checks its shape before returning it: a fixed set of text-only components,
-no unknown keys, at most 256 nodes and ten levels, and bounded text, table, form, tab, and operation
-fields. The browser repeats these checks before rendering. Both checks use data-only JSON; neither
-accepts HTML, CSS, URLs, script, or DOM attributes. This does not add a WIT host service for
-rendering: the component guest returns the tree as part of its bounded JSON operation result.
+The worker preserves ABI v2 `run(string) -> string` and adds an opt-in ABI v3 `run-ui(string) ->
+component-tree` world. ABI v3 returns a flat WIT record containing a root index and typed node table;
+container children refer to node indices. Both worlds expose only version, capability-discovery,
+and capability-gated bounded logging imports. WASI and every other import are rejected. ABI v3
+manifests select `export: "run-ui"` and `invocation_abi_version: 3`; existing ABI v2 manifests and
+component exports remain unchanged. ABI v2 continues to validate JSON input/output, including any
+JSON `component_tree` it returns. ABI v3 validates the typed graph, rejects invalid indices,
+duplicate parents, cycles, unreachable nodes, over-deep trees and oversized output, then converts
+it to the same bounded JSON renderer shape. The browser repeats the renderer-shape checks before
+rendering. Neither path accepts HTML, CSS, URLs, script, or DOM attributes. No WIT host service is
+added for rendering; v3 returns the tree as a typed function result.
 
 The daemon does not link Wasmtime or spawn the JIT worker under its own systemd restrictions. A
 single systemd socket-activated worker starts on the first component invocation and exits after 60
@@ -156,12 +203,12 @@ WIT worlds, WASI, and plugin-specific host interfaces are unsupported. Capabilit
 discovery hints only. The component host provides no plugin-state storage or notifications; its
 only service call is explicitly granted bounded diagnostics.
 
-The safe UI result contract is currently JSON carried by an operation result, not a typed
-component-model WIT export. Both runtimes can transport it: the default core-WASM path uses Wasmi
+The safe UI result contract can be JSON carried by a core-WASM or ABI v2 operation result, or a
+typed WIT component result for ABI v3 component-model plugins. The default core-WASM path uses Wasmi
 and accepts the SDK helper's JSON output; the optional Linux component path uses Wasmtime and
-performs additional independent tree validation in the isolated component worker. Browser
-rendering validates again for both paths. No arbitrary plugin-supplied WASM UI module,
-JavaScript, HTML, CSS, URL, or browser DOM access is supported.
+performs independent graph and renderer-shape validation in the isolated component worker. Browser
+rendering validates again for both paths. No arbitrary plugin-supplied WASM UI module, JavaScript,
+HTML, CSS, URL, or browser DOM access is supported.
 
 ## Declarative plugin UI results
 
@@ -191,10 +238,12 @@ An operation may return a controlled component tree for the shell to render:
 The shell supports text, badges, cards, stacks, progress, tables, buttons, forms, and tabs. It
 constructs DOM elements from a fixed allowlist, assigns plugin text through `textContent`, and
 does not interpret HTML, URLs, CSS, script, or arbitrary DOM attributes. Trees are limited to 256
-nodes, ten nested levels, bounded text/cell lengths, and bounded table/form/tab sizes. Buttons and
-forms call the normal plugin operation API, so server-side capability and resource authorization
-still runs for every action. This is a JSON component-tree contract, not component-model WIT or a
-plugin-supplied browser runtime.
+nodes, ten nested levels, bounded text/cell lengths, and bounded table/form/tab sizes. The guest
+SDK rejects invalid or over-budget JSON trees before encoding, while the worker and browser
+validate independently. ABI v3 component-model guests return the equivalent allowlisted tree as
+typed WIT values; the isolated worker validates and converts it to this renderer shape. Buttons
+and forms call the normal plugin operation API, so server-side capability and resource
+authorization still runs for every action. Neither ABI accepts a plugin-supplied browser runtime.
 
 `npm run check` exercises the renderer with a DOM interaction fixture and, when Chromium is
 installed, with Chromium's real DOM. The browser check sends a result through

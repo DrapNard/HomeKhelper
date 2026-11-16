@@ -25,8 +25,9 @@ use homekhelper_oidc_provider::{
     TokenRequest as ProviderTokenRequest,
 };
 use homekhelper_plugin_api::{
-    FileOpenAccess, FileOpenTarget, InvocationAuthorizer, InvocationContext, OperationKind,
-    TrustedPolicyContext, UiContribution,
+    FileOpenAccess, FileOpenTarget, InvocationAuthorizationDecision,
+    InvocationAuthorizationRequest, InvocationAuthorizer, InvocationContext,
+    MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, TrustedPolicyContext, UiContribution,
 };
 use homekhelper_webauthn::PasskeyService;
 use serde::{Deserialize, Serialize};
@@ -450,6 +451,47 @@ impl InvocationAuthorizer for ApiInvocationAuthorizer {
             .await
             .allowed)
     }
+}
+
+#[derive(Debug)]
+enum PluginAuthorizationPreflightError {
+    Invalid(anyhow::Error),
+    Denied(InvocationAuthorizationRequest),
+    Provider(anyhow::Error),
+}
+
+async fn evaluate_plugin_authorization_requirements(
+    context: &InvocationContext,
+    requirements: Vec<InvocationAuthorizationRequest>,
+) -> Result<Vec<InvocationAuthorizationDecision>, PluginAuthorizationPreflightError> {
+    if requirements.len() > MAX_INVOCATION_AUTHORIZATION_REQUESTS {
+        return Err(PluginAuthorizationPreflightError::Invalid(anyhow::anyhow!(
+            "plugin requested too many resource permissions"
+        )));
+    }
+    let mut decisions = Vec::with_capacity(requirements.len());
+    let mut requested = std::collections::BTreeSet::new();
+    for requirement in requirements {
+        requirement
+            .validate()
+            .map_err(PluginAuthorizationPreflightError::Invalid)?;
+        if !requested.insert((requirement.resource.clone(), requirement.action.clone())) {
+            continue;
+        }
+        let allowed = context
+            .can(&requirement.resource, &requirement.action)
+            .await
+            .map_err(PluginAuthorizationPreflightError::Provider)?;
+        decisions.push(InvocationAuthorizationDecision {
+            resource: requirement.resource.clone(),
+            action: requirement.action.clone(),
+            allowed,
+        });
+        if !allowed {
+            return Err(PluginAuthorizationPreflightError::Denied(requirement));
+        }
+    }
+    Ok(decisions)
 }
 
 impl LoginThrottle {
@@ -5053,6 +5095,78 @@ async fn plugin_invoke(
         }),
         TrustedPolicyContext::from_verified(trusted_policy_context(&headers)),
     );
+    let requirements = match plugin
+        .authorization_requirements(&operation_id, &input)
+        .await
+    {
+        Ok(requirements) if requirements.len() <= MAX_INVOCATION_AUTHORIZATION_REQUESTS => {
+            requirements
+        }
+        Ok(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "plugin requested too many resource permissions",
+            )
+            .into_response();
+        }
+        Err(error) => {
+            tracing::warn!(plugin = %plugin_id, operation = %operation_id, error = %error, "plugin authorization preflight failed");
+            return ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "plugin resource permission request is invalid",
+            )
+            .into_response();
+        }
+    };
+    let mut decisions = vec![InvocationAuthorizationDecision {
+        resource: resource.clone(),
+        action: operation.capability.clone(),
+        allowed: true,
+    }];
+    match evaluate_plugin_authorization_requirements(&context, requirements).await {
+        Ok(nested_decisions) => decisions.extend(nested_decisions),
+        Err(PluginAuthorizationPreflightError::Invalid(error)) => {
+            tracing::warn!(plugin = %plugin_id, operation = %operation_id, error = %error, "plugin authorization preflight returned invalid request");
+            return ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "plugin resource permission request is invalid",
+            )
+            .into_response();
+        }
+        Err(PluginAuthorizationPreflightError::Provider(error)) => {
+            tracing::error!(plugin = %plugin_id, operation = %operation_id, error = %error, "central authorization provider failed for nested plugin resource");
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "resource authorization could not be evaluated",
+            )
+            .into_response();
+        }
+        Err(PluginAuthorizationPreflightError::Denied(requirement)) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &requirement.resource,
+                &requirement.action,
+                false,
+            );
+            return ApiErrorResponse::new(
+                StatusCode::FORBIDDEN,
+                "plugin resource permission denied",
+            )
+            .into_response();
+        }
+    }
+    let context = match context.with_authorized_decisions(decisions) {
+        Ok(context) => context,
+        Err(error) => {
+            tracing::error!(plugin = %plugin_id, operation = %operation_id, error = %error, "failed to construct bounded plugin authorization context");
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "resource authorization context could not be constructed",
+            )
+            .into_response();
+        }
+    };
     let audit_plugin_operation = matches!(operation.kind, OperationKind::Command);
     match plugin
         .invoke_with_context(&operation_id, input, context)
@@ -6529,8 +6643,72 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ed25519_dalek::SigningKey;
     use homekhelper_oidc::ReqwestOidcHttpClient;
-    use homekhelper_plugin_api::{Plugin, PluginMetadata, PluginOperation, PluginTier};
+    use homekhelper_plugin_api::{
+        MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES, OperationKind, Plugin, PluginMetadata,
+        PluginOperation, PluginTier,
+    };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct StaticInvocationAuthorizer {
+        results: BTreeMap<(String, String), bool>,
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for StaticInvocationAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> anyhow::Result<bool> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((resource.to_owned(), action.to_owned()));
+            Ok(self
+                .results
+                .get(&(resource.to_owned(), action.to_owned()))
+                .copied()
+                .unwrap_or(false))
+        }
+    }
+
+    #[tokio::test]
+    async fn native_nested_authorization_requirements_use_central_policy_and_deny_missing() {
+        let authorizer = Arc::new(StaticInvocationAuthorizer {
+            results: BTreeMap::from([(("app:media".into(), "app.view".into()), true)]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let context = InvocationContext::new(Subject::bootstrap_admin(), authorizer.clone());
+        let allowed = InvocationAuthorizationRequest {
+            resource: "app:media".into(),
+            action: "app.view".into(),
+        };
+        let decisions =
+            evaluate_plugin_authorization_requirements(&context, vec![allowed.clone(), allowed])
+                .await
+                .unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].allowed);
+        assert_eq!(authorizer.calls.lock().unwrap().len(), 1);
+
+        let missing = InvocationAuthorizationRequest {
+            resource: "share:private".into(),
+            action: "share.connect".into(),
+        };
+        let result =
+            evaluate_plugin_authorization_requirements(&context, vec![missing.clone()]).await;
+        assert!(matches!(
+            result,
+            Err(PluginAuthorizationPreflightError::Denied(denied)) if denied == missing
+        ));
+
+        let invalid = InvocationAuthorizationRequest {
+            resource: "r".repeat(MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES + 1),
+            action: "app.view".into(),
+        };
+        assert!(matches!(
+            evaluate_plugin_authorization_requirements(&context, vec![invalid]).await,
+            Err(PluginAuthorizationPreflightError::Invalid(_))
+        ));
+    }
 
     fn browser_recovery_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -10689,5 +10867,164 @@ mod tests {
                 &serde_json::json!({})
             ));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_resource_acl_denial_skips_c_and_allow_passes_callback_scoped_table() {
+        use homekhelper_plugin_runtime::{
+            NativePluginAdapter, NativePluginLoader, NativePluginOperationContract,
+            NativePluginResourceBinding, TrustedDigestVerifier,
+        };
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-api-native-v4-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let library_path = root.join("plugin.so");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../homekhelper-plugin-runtime/examples/native_echo_v4.c");
+        let include = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../homekhelper-plugin-api/include");
+        let compiler = Command::new("cc")
+            .arg("-I")
+            .arg(include)
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&library_path)
+            .arg(source)
+            .output()
+            .unwrap();
+        assert!(
+            compiler.status.success(),
+            "compile native API fixture: {}",
+            String::from_utf8_lossy(&compiler.stderr)
+        );
+        let library_path = std::fs::canonicalize(library_path).unwrap();
+        let digest = format!(
+            "{:x}",
+            sha2::Sha256::digest(std::fs::read(&library_path).unwrap())
+        );
+        let loaded = NativePluginLoader::load(
+            &library_path,
+            &TrustedDigestVerifier::new(BTreeMap::from([(library_path.clone(), digest)])),
+        )
+        .unwrap();
+        let adapter = NativePluginAdapter::new(
+            Arc::new(loaded),
+            vec![NativePluginOperationContract {
+                operation: PluginOperation {
+                    id: "check".into(),
+                    title: "Check target access".into(),
+                    description: "Evaluate a nested resource permission centrally.".into(),
+                    kind: OperationKind::Query,
+                    capability: "app.open".into(),
+                    input_example: serde_json::json!({"resource":"worker", "target":"private"}),
+                },
+                primary_resource: Some(NativePluginResourceBinding {
+                    json_pointer: "/resource".into(),
+                    resource_prefix: "app:".into(),
+                    action: "app.open".into(),
+                }),
+                authorization_requirements: vec![NativePluginResourceBinding {
+                    json_pointer: "/target".into(),
+                    resource_prefix: "file:/".into(),
+                    action: "file.read".into(),
+                }],
+            }],
+        )
+        .unwrap();
+
+        let core = Arc::new(Core::new(
+            homekhelper_state::StateStore::open(":memory:").unwrap(),
+        ));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "native-test-password")
+            .unwrap();
+        core.auth
+            .create_user("alice", "Alice", "alice-test-password", false)
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "native-plugin-page".into(),
+                priority: 10,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "plugin:example.native-v4-policy".into(),
+                action: "plugin.view".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "native-primary-allow".into(),
+                priority: 10,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "app:worker".into(),
+                action: "app.open".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "native-nested-deny".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                effect: homekhelper_core::AclEffect::Deny,
+            })
+            .unwrap();
+        core.plugins.register(Arc::new(adapter)).await.unwrap();
+        let session = core
+            .auth
+            .authenticate_password("alice", "alice-test-password")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let state = ApiState::new(core.clone(), false, false);
+        let input = serde_json::json!({"resource":"worker", "target":"private"});
+        let denied = plugin_invoke(
+            State(state.clone()),
+            headers.clone(),
+            Path(("example.native-v4-policy".into(), "check".into())),
+            Json(input.clone()),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        core.policy.remove_rule("native-nested-deny").unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "native-nested-allow".into(),
+                priority: 10,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let allowed = plugin_invoke(
+            State(state),
+            headers,
+            Path(("example.native-v4-policy".into(), "check".into())),
+            Json(input),
+        )
+        .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let body = to_bytes(allowed.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"allowed":true,"missing":false})
+        );
+        core.plugins.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -9,6 +9,11 @@ description = "No-std guest bindings for HomeKhelper's capability-limited WASM A
 [dependencies]
 serde = { version = "1.0.229", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
+wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc"], optional = true }
+
+[features]
+default = []
+component-model = ["dep:wit-bindgen"]
 
 [lib]
 path = "src/lib.rs"
@@ -17,5 +22,13 @@ path = "src/lib.rs"
 name = "minimal_guest"
 path = "examples/minimal_guest.rs"
 crate-type = ["cdylib"]
+test = false
+bench = false
+
+[[example]]
+name = "minimal_component_guest"
+path = "examples/minimal_component_guest.rs"
+crate-type = ["cdylib"]
+required-features = ["component-model"]
 test = false
 bench = false

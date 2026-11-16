@@ -58,6 +58,7 @@ impl Drop for ChildGuard {
 #[derive(Serialize)]
 struct Request {
     component_base64: String,
+    invocation_abi_version: u32,
     input: serde_json::Value,
     fuel: u64,
     max_memory_bytes: usize,
@@ -150,6 +151,7 @@ fn systemd_activated_worker_process_executes_a_component_over_its_unix_socket() 
     let component = valid_component();
     let request = Request {
         component_base64: base64::engine::general_purpose::STANDARD.encode(component),
+        invocation_abi_version: 2,
         input: serde_json::json!({"query":"status"}),
         fuel: 100_000,
         max_memory_bytes: 64 * 1024,

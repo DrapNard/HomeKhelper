@@ -1,0 +1,335 @@
+//! Optional WIT component-model bindings and a bounded tree builder.
+//!
+//! Enable the `component-model` feature when compiling a component guest. The generated exports
+//! implement the `plugin-ui` WIT world, whose `run-ui` result is a flat node table rather than
+//! recursive host data.
+
+wit_bindgen::generate!({
+    path: "../homekhelper-wasm-component-worker/wit",
+    world: "plugin-ui",
+    pub_export_macro: true,
+});
+
+use crate::ui::{
+    BadgeTone, Component, ComponentTreeError, FormFieldType, StackDirection, TextTone,
+};
+use alloc::vec::Vec;
+use homekhelper::guest::ui as wit;
+
+/// Convert the SDK's ergonomic recursive UI description to the flat ABI v3 WIT result.
+///
+/// The input is validated against the same node, depth, field, and byte limits enforced by the
+/// worker. Children are emitted before their parent, and every reference is created internally,
+/// so callers cannot produce a cycle or dangling index through this API.
+pub fn build_component_tree(component: &Component) -> Result<ComponentTree, ComponentTreeError> {
+    crate::ui::encode_component_tree_result(component)?;
+    let mut nodes = Vec::new();
+    let root = append_node(component, &mut nodes)?;
+    Ok(ComponentTree { root, nodes })
+}
+
+fn append_node(
+    component: &Component,
+    nodes: &mut Vec<wit::ComponentNode>,
+) -> Result<u32, ComponentTreeError> {
+    let node = match component {
+        Component::Text { text, tone } => wit::ComponentNode::Text(wit::TextComponent {
+            text: text.clone(),
+            tone: match tone {
+                TextTone::Body => wit::TextTone::Body,
+                TextTone::Muted => wit::TextTone::Muted,
+                TextTone::Title => wit::TextTone::Title,
+            },
+        }),
+        Component::Badge { text, tone } => wit::ComponentNode::Badge(wit::BadgeComponent {
+            text: text.clone(),
+            tone: match tone {
+                BadgeTone::Neutral => wit::BadgeTone::Neutral,
+                BadgeTone::Success => wit::BadgeTone::Success,
+                BadgeTone::Warning => wit::BadgeTone::Warning,
+                BadgeTone::Danger => wit::BadgeTone::Danger,
+            },
+        }),
+        Component::Card { title, children } => {
+            let children = children
+                .iter()
+                .map(|child| append_node(child, nodes))
+                .collect::<Result<Vec<_>, _>>()?;
+            wit::ComponentNode::Card(wit::CardComponent {
+                title: title.clone(),
+                children,
+            })
+        }
+        Component::Stack {
+            direction,
+            children,
+        } => {
+            let children = children
+                .iter()
+                .map(|child| append_node(child, nodes))
+                .collect::<Result<Vec<_>, _>>()?;
+            wit::ComponentNode::Stack(wit::StackComponent {
+                direction: match direction {
+                    StackDirection::Vertical => wit::StackDirection::Vertical,
+                    StackDirection::Horizontal => wit::StackDirection::Horizontal,
+                },
+                children,
+            })
+        }
+        Component::Progress { label, value, max } => {
+            wit::ComponentNode::Progress(wit::ProgressComponent {
+                label: label.clone(),
+                value: *value,
+                max: *max,
+            })
+        }
+        Component::Table { columns, rows } => wit::ComponentNode::Table(wit::TableComponent {
+            columns: columns.clone(),
+            rows: rows.clone(),
+        }),
+        Component::Button {
+            label,
+            operation,
+            input,
+        } => {
+            let object = input.as_object().ok_or(ComponentTreeError::InvalidTree)?;
+            if object.len() > 64 {
+                return Err(ComponentTreeError::InvalidTree);
+            }
+            let input = object
+                .iter()
+                .map(|(name, value)| {
+                    if !valid_name(name, 128) {
+                        return Err(ComponentTreeError::InvalidTree);
+                    }
+                    Ok(wit::OperationInputField {
+                        name: name.clone(),
+                        value: input_value(value)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, ComponentTreeError>>()?;
+            wit::ComponentNode::Button(wit::ButtonComponent {
+                label: label.clone(),
+                operation: operation.clone(),
+                input,
+            })
+        }
+        Component::Form {
+            title,
+            submit_label,
+            operation,
+            fields,
+        } => {
+            let fields = fields
+                .iter()
+                .map(|field| {
+                    let value = match (&field.field_type, &field.value) {
+                        (
+                            FormFieldType::Text | FormFieldType::Password | FormFieldType::Select,
+                            value,
+                        ) => wit::FieldValue::Text(
+                            value
+                                .as_str()
+                                .ok_or(ComponentTreeError::InvalidTree)?
+                                .into(),
+                        ),
+                        (FormFieldType::Number, value) => wit::FieldValue::Number(
+                            value.as_f64().ok_or(ComponentTreeError::InvalidTree)?,
+                        ),
+                        (FormFieldType::Checkbox, value) => wit::FieldValue::Checkbox(
+                            value.as_bool().ok_or(ComponentTreeError::InvalidTree)?,
+                        ),
+                    };
+                    Ok(wit::FormField {
+                        name: field.name.clone(),
+                        label: field.label.clone(),
+                        field_type: match field.field_type {
+                            FormFieldType::Text => wit::FormFieldType::Text,
+                            FormFieldType::Number => wit::FormFieldType::Number,
+                            FormFieldType::Password => wit::FormFieldType::Password,
+                            FormFieldType::Checkbox => wit::FormFieldType::Checkbox,
+                            FormFieldType::Select => wit::FormFieldType::Select,
+                        },
+                        value,
+                        options: field
+                            .options
+                            .iter()
+                            .map(|option| wit::SelectOption {
+                                label: option.label.clone(),
+                                value: option.value.clone(),
+                            })
+                            .collect(),
+                    })
+                })
+                .collect::<Result<Vec<_>, ComponentTreeError>>()?;
+            wit::ComponentNode::Form(wit::FormComponent {
+                title: title.clone(),
+                submit_label: submit_label.clone(),
+                operation: operation.clone(),
+                fields,
+            })
+        }
+        Component::Tabs { items } => {
+            let items = items
+                .iter()
+                .map(|item| {
+                    let children = item
+                        .children
+                        .iter()
+                        .map(|child| append_node(child, nodes))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(wit::TabItem {
+                        label: item.label.clone(),
+                        children,
+                    })
+                })
+                .collect::<Result<Vec<_>, ComponentTreeError>>()?;
+            wit::ComponentNode::Tabs(wit::TabsComponent { items })
+        }
+    };
+
+    let index = u32::try_from(nodes.len()).map_err(|_| ComponentTreeError::InvalidTree)?;
+    nodes.push(node);
+    Ok(index)
+}
+
+fn input_value(value: &serde_json::Value) -> Result<wit::InputValue, ComponentTreeError> {
+    let scalar = match value {
+        serde_json::Value::Null => wit::InputScalar::NullValue,
+        serde_json::Value::Bool(value) => wit::InputScalar::Checkbox(*value),
+        serde_json::Value::Number(value) => wit::InputScalar::Number(input_number(value)?),
+        serde_json::Value::String(value) if value.len() <= 2048 => {
+            wit::InputScalar::Text(value.clone())
+        }
+        serde_json::Value::String(_) => return Err(ComponentTreeError::InvalidTree),
+        serde_json::Value::Array(values) => {
+            if values.len() > 32 {
+                return Err(ComponentTreeError::InvalidTree);
+            }
+            let values = values
+                .iter()
+                .map(input_scalar)
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(wit::InputValue::Values(values));
+        }
+        serde_json::Value::Object(_) => return Err(ComponentTreeError::InvalidTree),
+    };
+    Ok(wit::InputValue::Scalar(scalar))
+}
+
+fn input_scalar(value: &serde_json::Value) -> Result<wit::InputScalar, ComponentTreeError> {
+    match value {
+        serde_json::Value::Null => Ok(wit::InputScalar::NullValue),
+        serde_json::Value::Bool(value) => Ok(wit::InputScalar::Checkbox(*value)),
+        serde_json::Value::String(value) if value.len() <= 2048 => {
+            Ok(wit::InputScalar::Text(value.clone()))
+        }
+        serde_json::Value::Number(value) => Ok(wit::InputScalar::Number(input_number(value)?)),
+        _ => Err(ComponentTreeError::InvalidTree),
+    }
+}
+
+fn input_number(value: &serde_json::Number) -> Result<f64, ComponentTreeError> {
+    const MAX_EXACT_INTEGER: u64 = 9_007_199_254_740_991;
+    if value
+        .as_i64()
+        .is_some_and(|integer| integer.unsigned_abs() > MAX_EXACT_INTEGER)
+        || value
+            .as_u64()
+            .is_some_and(|integer| integer > MAX_EXACT_INTEGER)
+    {
+        return Err(ComponentTreeError::InvalidTree);
+    }
+    let number = value.as_f64().ok_or(ComponentTreeError::InvalidTree)?;
+    if !number.is_finite() {
+        return Err(ComponentTreeError::InvalidTree);
+    }
+    Ok(number)
+}
+
+fn valid_name(value: &str, maximum: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= maximum
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::String, vec};
+
+    use crate::ui::{BadgeTone, Component, ComponentTreeError, StackDirection, TextTone};
+
+    use super::{build_component_tree, wit};
+
+    #[test]
+    fn builder_flattens_children_and_assigns_only_valid_indices() {
+        let component = Component::Card {
+            title: String::from("Overview"),
+            children: vec![
+                Component::Text {
+                    text: String::from("Status"),
+                    tone: TextTone::Title,
+                },
+                Component::Stack {
+                    direction: StackDirection::Horizontal,
+                    children: vec![Component::Badge {
+                        text: String::from("Ready"),
+                        tone: BadgeTone::Success,
+                    }],
+                },
+            ],
+        };
+
+        let tree = build_component_tree(&component).expect("bounded component tree");
+        assert_eq!(tree.root, 3);
+        assert_eq!(tree.nodes.len(), 4);
+        assert!(matches!(&tree.nodes[0], wit::ComponentNode::Text(_)));
+        assert!(matches!(&tree.nodes[1], wit::ComponentNode::Badge(_)));
+        match &tree.nodes[2] {
+            wit::ComponentNode::Stack(stack) => assert_eq!(stack.children, vec![1]),
+            _ => panic!("expected stack node"),
+        }
+        match &tree.nodes[3] {
+            wit::ComponentNode::Card(card) => assert_eq!(card.children, vec![0, 2]),
+            _ => panic!("expected root card"),
+        }
+    }
+
+    #[test]
+    fn builder_preserves_string_operation_inputs_as_typed_values() {
+        let component = Component::Button {
+            label: String::from("Open"),
+            operation: String::from("files.open"),
+            input: serde_json::json!({"path": "docs/readme.txt"}),
+        };
+
+        let tree = build_component_tree(&component).expect("string input is supported");
+        match &tree.nodes[tree.root as usize] {
+            wit::ComponentNode::Button(button) => {
+                assert_eq!(button.input.len(), 1);
+                assert_eq!(button.input[0].name, "path");
+                assert!(matches!(
+                    &button.input[0].value,
+                    wit::InputValue::Scalar(wit::InputScalar::Text(path))
+                        if path == "docs/readme.txt"
+                ));
+            }
+            _ => panic!("expected button node"),
+        }
+    }
+
+    #[test]
+    fn builder_rejects_invalid_trees_before_returning_wit_values() {
+        let component = Component::Button {
+            label: String::from("Open"),
+            operation: String::from("files.open"),
+            input: serde_json::json!({"path": "x".repeat(2049)}),
+        };
+        assert!(matches!(
+            build_component_tree(&component),
+            Err(ComponentTreeError::InvalidTree)
+        ));
+    }
+}

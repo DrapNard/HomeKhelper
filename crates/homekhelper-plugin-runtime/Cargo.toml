@@ -11,4 +11,10 @@ async-trait.workspace = true
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 libloading.workspace = true
 sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+homekhelper-auth = { path = "../homekhelper-auth" }

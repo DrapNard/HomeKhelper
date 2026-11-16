@@ -1,18 +1,23 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
+    InvocationAuthorizationDecision, InvocationAuthorizationRequest, InvocationContext,
     MAX_NATIVE_PLUGIN_OPERATION_BYTES, NATIVE_PLUGIN_DESCRIPTOR_V1_SYMBOL,
     NATIVE_PLUGIN_HOST_ABI_V1, NATIVE_PLUGIN_HOST_ABI_V2, NATIVE_PLUGIN_HOST_CAPABILITY_LOG,
     NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME, NATIVE_PLUGIN_OPERATIONS_V1_SYMBOL,
-    NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL, NATIVE_PLUGIN_OPERATIONS_V3_SYMBOL, NativeAbiBytes,
-    NativeAbiString, NativePluginDescriptorV1Fn, NativePluginHostFunctionsV1,
-    NativePluginHostFunctionsV2, NativePluginLifecycleV1Fn, NativePluginOperationsV1Fn,
-    NativePluginOperationsV2Fn, NativePluginOperationsV3Fn, NativePluginRequestV1,
-    NativePluginResponseV1, Plugin, PluginMetadata, PluginTier, ValidatedNativePluginDescriptor,
-    ValidatedNativePluginOperationsV1, ValidatedNativePluginOperationsV2,
-    ValidatedNativePluginOperationsV3, validate_native_plugin_descriptor_v1,
+    NATIVE_PLUGIN_OPERATIONS_V2_SYMBOL, NATIVE_PLUGIN_OPERATIONS_V3_SYMBOL,
+    NATIVE_PLUGIN_OPERATIONS_V4_SYMBOL, NativeAbiBytes, NativeAbiString,
+    NativePluginAuthorizationDecisionV1, NativePluginAuthorizationTableV1,
+    NativePluginDescriptorV1Fn, NativePluginHostFunctionsV1, NativePluginHostFunctionsV2,
+    NativePluginHostFunctionsV3, NativePluginLifecycleV1Fn, NativePluginOperationsV1Fn,
+    NativePluginOperationsV2Fn, NativePluginOperationsV3Fn, NativePluginOperationsV4Fn,
+    NativePluginRequestV1, NativePluginResponseV1, Plugin, PluginMetadata, PluginOperation,
+    PluginTier, ValidatedNativePluginDescriptor, ValidatedNativePluginOperationsV1,
+    ValidatedNativePluginOperationsV2, ValidatedNativePluginOperationsV3,
+    ValidatedNativePluginOperationsV4, validate_native_plugin_descriptor_v1,
     validate_native_plugin_operations_v1, validate_native_plugin_operations_v2,
-    validate_native_plugin_operations_v3, validate_native_plugin_response_v1,
+    validate_native_plugin_operations_v3, validate_native_plugin_operations_v4,
+    validate_native_plugin_response_v1,
 };
 use libloading::Library;
 use sha2::{Digest, Sha256};
@@ -79,6 +84,7 @@ enum NativeOperationTable {
     V1(ValidatedNativePluginOperationsV1),
     V2(ValidatedNativePluginOperationsV2),
     V3(ValidatedNativePluginOperationsV3),
+    V4(ValidatedNativePluginOperationsV4),
 }
 
 /// Verifies a native plugin before it is loaded. The core supplies a verifier backed by
@@ -132,6 +138,120 @@ pub struct LoadedNativePlugin {
     _library: Library,
 }
 
+/// Maps a string field in the untrusted operation JSON to one central-policy resource. The
+/// manifest is expected to be covered by the signed generation just like the native payload.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePluginResourceBinding {
+    pub json_pointer: String,
+    #[serde(default)]
+    pub resource_prefix: String,
+    pub action: String,
+}
+
+/// Manifest declaration for a callable native operation. Policy requirements are derived from
+/// typed fields in the submitted JSON, then evaluated by the API before the C callback runs.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePluginOperationContract {
+    pub operation: PluginOperation,
+    #[serde(default)]
+    pub primary_resource: Option<NativePluginResourceBinding>,
+    #[serde(default)]
+    pub authorization_requirements: Vec<NativePluginResourceBinding>,
+}
+
+/// Adapts a signed native operation contract to the normal plugin API. The C plugin sees only
+/// immutable decisions produced by the API's Authorizer; it cannot call into the database or
+/// assert a decision itself.
+pub struct NativePluginAdapter {
+    plugin: std::sync::Arc<LoadedNativePlugin>,
+    contracts: BTreeMap<String, NativePluginOperationContract>,
+    invocation_slot: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl NativePluginAdapter {
+    pub fn new(
+        plugin: std::sync::Arc<LoadedNativePlugin>,
+        contracts: Vec<NativePluginOperationContract>,
+    ) -> Result<Self> {
+        if !matches!(plugin.operations, Some(NativeOperationTable::V4(_))) {
+            bail!("native resource authorization requires the V4 callback ABI")
+        }
+        if contracts.is_empty() || contracts.len() > 128 {
+            bail!("native plugin operation manifest is empty or exceeds limits")
+        }
+        let mut by_id = BTreeMap::new();
+        for contract in contracts {
+            let operation = &contract.operation;
+            if operation.id.is_empty()
+                || operation.id.len() > 128
+                || !operation
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+                || operation.title.is_empty()
+                || operation.title.len() > 128
+                || operation.description.len() > 2048
+                || operation.capability.is_empty()
+                || operation.capability.len() > 128
+                || contract.authorization_requirements.len()
+                    > homekhelper_plugin_api::MAX_INVOCATION_AUTHORIZATION_REQUESTS
+            {
+                bail!("native plugin operation metadata is invalid")
+            }
+            if let Some(binding) = &contract.primary_resource {
+                validate_resource_binding(binding)?;
+            }
+            for binding in &contract.authorization_requirements {
+                validate_resource_binding(binding)?;
+            }
+            if by_id.insert(operation.id.clone(), contract).is_some() {
+                bail!("native plugin operation id is duplicated")
+            }
+        }
+        Ok(Self {
+            plugin,
+            contracts: by_id,
+            invocation_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        })
+    }
+
+    fn bound_resource(
+        binding: &NativePluginResourceBinding,
+        input: &serde_json::Value,
+    ) -> Result<String> {
+        let value = input
+            .pointer(&binding.json_pointer)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .context("native plugin resource binding is missing")?;
+        let resource = format!("{}{}", binding.resource_prefix, value);
+        let request = InvocationAuthorizationRequest {
+            resource: resource.clone(),
+            action: binding.action.clone(),
+        };
+        request.validate()?;
+        Ok(resource)
+    }
+}
+
+fn validate_resource_binding(binding: &NativePluginResourceBinding) -> Result<()> {
+    if binding.json_pointer.is_empty()
+        || binding.json_pointer.len() > 512
+        || !binding.json_pointer.starts_with('/')
+        || binding.resource_prefix.len() > 256
+        || binding.resource_prefix.chars().any(char::is_control)
+    {
+        bail!("native plugin resource binding is invalid")
+    }
+    InvocationAuthorizationRequest {
+        resource: format!("{}bound-value", binding.resource_prefix),
+        action: binding.action.clone(),
+    }
+    .validate()
+}
+
 impl LoadedNativePlugin {
     pub fn path(&self) -> &Path {
         &self.path
@@ -144,6 +264,19 @@ impl LoadedNativePlugin {
         operation: &str,
         payload: &[u8],
         output: &mut [u8],
+    ) -> Result<NativeOperationResult> {
+        self.invoke_operation_with_authorization(operation, payload, output, &[])
+    }
+
+    /// Invoke an operation with central-authorizer decisions prepared for this exact request.
+    /// The V4 host table and its strings live only during the C callback; no authorization call
+    /// can synchronously reach SQLite or mutate policy.
+    pub fn invoke_operation_with_authorization(
+        &self,
+        operation: &str,
+        payload: &[u8],
+        output: &mut [u8],
+        decisions: &[InvocationAuthorizationDecision],
     ) -> Result<NativeOperationResult> {
         let operations = self
             .operations
@@ -172,6 +305,47 @@ impl LoadedNativePlugin {
             status: -1,
             payload_len: 0,
         };
+        let mut authorization_strings = decisions.to_vec();
+        if authorization_strings.len()
+            > homekhelper_plugin_api::MAX_INVOCATION_AUTHORIZATION_DECISIONS
+        {
+            bail!("native plugin authorization table exceeds limits")
+        }
+        let authorization_entries: Vec<_> = authorization_strings
+            .iter_mut()
+            .map(|decision| {
+                let request = homekhelper_plugin_api::InvocationAuthorizationRequest {
+                    resource: decision.resource.clone(),
+                    action: decision.action.clone(),
+                };
+                request.validate()?;
+                Ok(NativePluginAuthorizationDecisionV1 {
+                    resource: NativeAbiString::borrowed_utf8(&decision.resource),
+                    action: NativeAbiString::borrowed_utf8(&decision.action),
+                    allowed: u32::from(decision.allowed),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let authorization_table = NativePluginAuthorizationTableV1 {
+            abi_version: homekhelper_plugin_api::NATIVE_PLUGIN_AUTHORIZATION_TABLE_ABI_V1,
+            struct_size: std::mem::size_of::<NativePluginAuthorizationTableV1>() as u32,
+            decision_count: authorization_entries.len() as u32,
+            decisions: if authorization_entries.is_empty() {
+                std::ptr::null()
+            } else {
+                authorization_entries.as_ptr()
+            },
+        };
+        let host_v3 = NativePluginHostFunctionsV3 {
+            abi_version: homekhelper_plugin_api::NATIVE_PLUGIN_HOST_ABI_V3,
+            struct_size: std::mem::size_of::<NativePluginHostFunctionsV3>() as u32,
+            capabilities: NATIVE_PLUGIN_HOST_CAPABILITY_LOG
+                | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME
+                | homekhelper_plugin_api::NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS,
+            log: Some(native_plugin_log_v1),
+            unix_time_ms: Some(native_plugin_unix_time_ms_v2),
+            authorization: &authorization_table,
+        };
         // Safety: callback came from a validated table in a loaded library. Request and response
         // point to stack values retained for this call; output is a mutable host-owned buffer.
         let callback_status = unsafe {
@@ -188,6 +362,13 @@ impl LoadedNativePlugin {
                 ),
                 NativeOperationTable::V3(operations) => (operations.invoke)(
                     &NATIVE_PLUGIN_HOST_FUNCTIONS_V2,
+                    &request,
+                    &mut response,
+                    output.as_mut_ptr(),
+                    output.len(),
+                ),
+                NativeOperationTable::V4(operations) => (operations.invoke)(
+                    &host_v3,
                     &request,
                     &mut response,
                     output.as_mut_ptr(),
@@ -289,6 +470,117 @@ impl Plugin for LoadedNativePlugin {
     }
 }
 
+#[async_trait]
+impl Plugin for NativePluginAdapter {
+    fn metadata(&self) -> PluginMetadata {
+        self.plugin.metadata()
+    }
+
+    async fn init(&self, context: homekhelper_plugin_api::PluginContext) -> Result<()> {
+        Plugin::init(self.plugin.as_ref(), context).await
+    }
+
+    async fn start(&self) -> Result<()> {
+        Plugin::start(self.plugin.as_ref()).await
+    }
+
+    async fn stop(&self) -> Result<()> {
+        Plugin::stop(self.plugin.as_ref()).await
+    }
+
+    fn operations(&self) -> Vec<PluginOperation> {
+        self.contracts
+            .values()
+            .map(|contract| contract.operation.clone())
+            .collect()
+    }
+
+    fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        let contract = self
+            .contracts
+            .get(operation)
+            .context("unknown native plugin operation")?;
+        if let Some(binding) = &contract.primary_resource {
+            if binding.action != contract.operation.capability {
+                bail!("native primary resource action must match the operation capability")
+            }
+            Self::bound_resource(binding, input)
+        } else {
+            Ok(format!("plugin:{}", self.plugin.descriptor.id))
+        }
+    }
+
+    async fn authorization_requirements(
+        &self,
+        operation: &str,
+        input: &serde_json::Value,
+    ) -> Result<Vec<InvocationAuthorizationRequest>> {
+        let contract = self
+            .contracts
+            .get(operation)
+            .context("unknown native plugin operation")?;
+        contract
+            .authorization_requirements
+            .iter()
+            .map(|binding| {
+                Ok(InvocationAuthorizationRequest {
+                    resource: Self::bound_resource(binding, input)?,
+                    action: binding.action.clone(),
+                })
+            })
+            .collect()
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if !self.contracts.contains_key(operation) {
+            bail!("unknown native plugin operation")
+        }
+        let payload = serde_json::to_vec(&input)?;
+        if payload.len() > MAX_NATIVE_PLUGIN_OPERATION_BYTES {
+            bail!("native plugin JSON input exceeds the ABI limit")
+        }
+        let decisions = context.authorized_decisions();
+        let plugin = self.plugin.clone();
+        let operation = operation.to_owned();
+        let invocation_permit = self
+            .invocation_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .context("native plugin invocation queue was closed")?;
+        tokio::task::spawn_blocking(move || {
+            let _invocation_permit = invocation_permit;
+            let mut output = vec![0; MAX_NATIVE_PLUGIN_OPERATION_BYTES];
+            let result = plugin.invoke_operation_with_authorization(
+                &operation,
+                &payload,
+                &mut output,
+                &decisions,
+            )?;
+            if result.status != 0 {
+                bail!("native plugin operation returned status {}", result.status)
+            }
+            serde_json::from_slice(&output[..result.payload_len])
+                .context("native plugin returned invalid JSON")
+        })
+        .await
+        .context("native plugin invocation worker failed")?
+    }
+
+    async fn invoke(
+        &self,
+        _operation: &str,
+        _input: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        bail!("native plugin operation requires the API authorization context")
+    }
+}
+
 fn call_lifecycle_callback(phase: &str, callback: Option<NativePluginLifecycleV1Fn>) -> Result<()> {
     let callback = callback.context("native plugin lifecycle callback is missing")?;
     // Safety: the callback was read from a validated descriptor owned by `_library`, which is
@@ -306,6 +598,19 @@ fn call_lifecycle_callback(phase: &str, callback: Option<NativePluginLifecycleV1
 pub struct NativePluginLoader;
 
 fn load_operation_table(library: &Library) -> Result<Option<NativeOperationTable>> {
+    let v4_symbol = format!("{NATIVE_PLUGIN_OPERATIONS_V4_SYMBOL}\0");
+    // V4 is the first contract that receives immutable, centrally pre-authorized resource
+    // decisions. A malformed newest table is a hard error rather than a downgrade opportunity.
+    // SAFETY: the entrypoint is read only while the verified library remains loaded.
+    if let Ok(entry) = unsafe { library.get::<NativePluginOperationsV4Fn>(v4_symbol.as_bytes()) } {
+        // SAFETY: trusted plugin promises the V4 table-entry contract.
+        let raw = unsafe { entry() };
+        // SAFETY: the returned table remains owned by the loaded library during validation.
+        return Ok(Some(NativeOperationTable::V4(unsafe {
+            validate_native_plugin_operations_v4(raw)
+        }?)));
+    }
+
     let v3_symbol = format!("{NATIVE_PLUGIN_OPERATIONS_V3_SYMBOL}\0");
     // Prefer the newest table. An invalid exported V3 table is a hard ABI error, never a reason
     // to silently invoke an older callback contract from the same library.
@@ -626,5 +931,134 @@ mod tests {
         plugin.stop().unwrap();
         drop(plugin);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_adapter_binds_requirements_and_passes_only_prepared_v4_decisions() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("homekhelper-native-v4-{nonce}"));
+        fs::create_dir_all(&directory).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/native_echo_v4.c");
+        let library_path = directory.join("plugin.so");
+        let include_directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../homekhelper-plugin-api/include");
+        let output = Command::new("cc")
+            .arg("-I")
+            .arg(include_directory)
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&library_path)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "compile V4 policy fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let library_path = fs::canonicalize(library_path).unwrap();
+        let trusted = BTreeMap::from([(
+            library_path.clone(),
+            format!("{:x}", Sha256::digest(fs::read(&library_path).unwrap())),
+        )]);
+        let loaded =
+            NativePluginLoader::load(&library_path, &TrustedDigestVerifier::new(trusted)).unwrap();
+        let input = serde_json::json!({"resource":"worker", "target":"private"});
+        let adapter = NativePluginAdapter::new(
+            std::sync::Arc::new(loaded),
+            vec![NativePluginOperationContract {
+                operation: PluginOperation {
+                    id: "check".into(),
+                    title: "Check policy".into(),
+                    description: "Return only prepared central policy decisions.".into(),
+                    kind: homekhelper_plugin_api::OperationKind::Query,
+                    capability: "app.open".into(),
+                    input_example: input.clone(),
+                },
+                primary_resource: Some(NativePluginResourceBinding {
+                    json_pointer: "/resource".into(),
+                    resource_prefix: "app:".into(),
+                    action: "app.open".into(),
+                }),
+                authorization_requirements: vec![NativePluginResourceBinding {
+                    json_pointer: "/target".into(),
+                    resource_prefix: "file:/".into(),
+                    action: "file.read".into(),
+                }],
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            adapter.operation_resource("check", &input).unwrap(),
+            "app:worker"
+        );
+        assert_eq!(
+            adapter
+                .authorization_requirements("check", &input)
+                .await
+                .unwrap(),
+            vec![InvocationAuthorizationRequest {
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+            }]
+        );
+
+        let context = InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            std::sync::Arc::new(DenyUnpreparedAuthorizer),
+        )
+        .with_authorized_decisions([
+            InvocationAuthorizationDecision {
+                resource: "app:worker".into(),
+                action: "app.open".into(),
+                allowed: true,
+            },
+            InvocationAuthorizationDecision {
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                allowed: true,
+            },
+        ])
+        .unwrap();
+        let response = adapter
+            .invoke_with_context("check", input.clone(), context)
+            .await
+            .unwrap();
+        assert_eq!(
+            response,
+            serde_json::json!({"allowed":true,"missing":false})
+        );
+
+        let missing_decision = InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            std::sync::Arc::new(DenyUnpreparedAuthorizer),
+        )
+        .with_authorized_decisions([InvocationAuthorizationDecision {
+            resource: "app:worker".into(),
+            action: "app.open".into(),
+            allowed: true,
+        }])
+        .unwrap();
+        assert!(
+            adapter
+                .invoke_with_context("check", input, missing_decision)
+                .await
+                .is_err()
+        );
+        drop(adapter);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    struct DenyUnpreparedAuthorizer;
+
+    #[async_trait]
+    impl homekhelper_plugin_api::InvocationAuthorizer for DenyUnpreparedAuthorizer {
+        async fn can(&self, _resource: &str, _action: &str) -> Result<bool> {
+            Ok(false)
+        }
     }
 }

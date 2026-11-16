@@ -1,0 +1,106 @@
+#![no_std]
+
+extern crate alloc;
+
+use alloc::{
+    alloc::{GlobalAlloc, Layout},
+    string::String,
+    vec,
+};
+use core::{
+    panic::PanicInfo,
+    ptr::{self, addr_of_mut},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use homekhelper_wasm_sdk::{
+    BadgeTone, Component, StackDirection, TextTone,
+    component_model::{self, ComponentTree, Guest},
+};
+
+const HEAP_BYTES: usize = 64 * 1024;
+#[repr(align(16))]
+struct AlignedHeap([u8; HEAP_BYTES]);
+
+static mut HEAP: AlignedHeap = AlignedHeap([0; HEAP_BYTES]);
+static HEAP_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+struct FixedAllocator;
+
+// SAFETY: component guests are single-threaded. Allocations use a monotonic, bounded heap and
+// remain unique until the invocation ends; deallocation is intentionally a no-op.
+unsafe impl GlobalAlloc for FixedAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let cursor = HEAP_CURSOR.load(Ordering::Relaxed);
+        // SAFETY: obtaining the raw address of the static backing store does not create a Rust
+        // reference; accesses remain bounded by the allocator cursor below.
+        let base = unsafe { addr_of_mut!(HEAP.0).cast::<u8>() };
+        let base_address = base as usize;
+        let Some(current_address) = base_address.checked_add(cursor) else {
+            return ptr::null_mut();
+        };
+        let Some(rounded_address) = current_address.checked_add(layout.align().saturating_sub(1))
+        else {
+            return ptr::null_mut();
+        };
+        let aligned_address = rounded_address & !layout.align().saturating_sub(1);
+        let Some(aligned) = aligned_address.checked_sub(base_address) else {
+            return ptr::null_mut();
+        };
+        let Some(end) = aligned.checked_add(layout.size()) else {
+            return ptr::null_mut();
+        };
+        if end > HEAP_BYTES {
+            return ptr::null_mut();
+        }
+        HEAP_CURSOR.store(end, Ordering::Relaxed);
+        // SAFETY: `end` is bounded by `HEAP_BYTES` and no Rust reference to the mutable static
+        // heap is created. The component worker serializes each invocation.
+        unsafe { base.add(aligned) }
+    }
+
+    unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+}
+
+#[global_allocator]
+static ALLOCATOR: FixedAllocator = FixedAllocator;
+
+struct Plugin;
+
+impl Guest for Plugin {
+    fn run_ui(_input: String) -> ComponentTree {
+        let tree = Component::Card {
+            title: String::from("HomeKhelper component plugin"),
+            children: vec![
+                Component::Badge {
+                    text: String::from("Ready"),
+                    tone: BadgeTone::Success,
+                },
+                Component::Stack {
+                    direction: StackDirection::Vertical,
+                    children: vec![Component::Text {
+                        text: String::from("This tree is returned through typed WIT."),
+                        tone: TextTone::Body,
+                    }],
+                },
+            ],
+        };
+
+        match component_model::build_component_tree(&tree) {
+            Ok(result) => result,
+            // The fixed sample tree is valid by construction. A failure indicates a guest-side
+            // programming error; trap rather than emitting a malformed WIT result.
+            Err(_) => loop {
+                core::hint::spin_loop();
+            },
+        }
+    }
+}
+
+component_model::export!(Plugin with_types_in component_model);
+
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}

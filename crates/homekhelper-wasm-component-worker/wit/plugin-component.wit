@@ -10,9 +10,156 @@ interface host {
     log: func(level: u32, message: string) -> s32;
 }
 
+/// Declarative UI values for the optional typed component-model plugin world. These are plain
+/// records and variants only; the host never accepts HTML, CSS, URLs, DOM attributes or scripts.
+interface ui {
+    enum text-tone {
+        body,
+        muted,
+        title,
+    }
+
+    enum badge-tone {
+        neutral,
+        success,
+        warning,
+        danger,
+    }
+
+    enum stack-direction {
+        vertical,
+        horizontal,
+    }
+
+    record text-component {
+        text: string,
+        tone: text-tone,
+    }
+
+    record badge-component {
+        text: string,
+        tone: badge-tone,
+    }
+
+    record card-component {
+        title: string,
+        children: list<u32>,
+    }
+
+    record stack-component {
+        direction: stack-direction,
+        children: list<u32>,
+    }
+
+    record progress-component {
+        label: string,
+        value: f64,
+        max: f64,
+    }
+
+    record table-component {
+        columns: list<string>,
+        rows: list<list<string>>,
+    }
+
+    record select-option {
+        label: string,
+        value: string,
+    }
+
+    enum form-field-type {
+        text,
+        number,
+        password,
+        checkbox,
+        select,
+    }
+
+    variant field-value {
+        text(string),
+        number(f64),
+        checkbox(bool),
+    }
+
+    variant input-scalar {
+        text(string),
+        number(f64),
+        checkbox(bool),
+        null-value,
+    }
+
+    variant input-value {
+        scalar(input-scalar),
+        values(list<input-scalar>),
+    }
+
+    record operation-input-field {
+        name: string,
+        value: input-value,
+    }
+
+    record form-field {
+        name: string,
+        label: string,
+        field-type: form-field-type,
+        value: field-value,
+        options: list<select-option>,
+    }
+
+    record button-component {
+        label: string,
+        operation: string,
+        input: list<operation-input-field>,
+    }
+
+    record form-component {
+        title: string,
+        submit-label: string,
+        operation: string,
+        fields: list<form-field>,
+    }
+
+    record tab-item {
+        label: string,
+        children: list<u32>,
+    }
+
+    record tabs-component {
+        items: list<tab-item>,
+    }
+
+    variant component-node {
+        text(text-component),
+        badge(badge-component),
+        card(card-component),
+        stack(stack-component),
+        progress(progress-component),
+        table(table-component),
+        button(button-component),
+        form(form-component),
+        tabs(tabs-component),
+    }
+
+    /// A flat bounded node table. Container children and the root refer to indices in `nodes`.
+    /// Each non-root index must have exactly one parent and every node must be reachable.
+    record component-tree {
+        root: u32,
+        nodes: list<component-node>,
+    }
+}
+
 world plugin {
     import host;
     /// Components exchange bounded JSON strings so schema validation stays shared with the
     /// versioned plugin operation API. The canonical ABI owns all memory adaptation.
     export run: func(input: string) -> string;
+}
+
+/// Opt-in ABI v3 world. Existing ABI v2 components keep the original `run(input) -> string`
+/// contract. A v3 component exports `run-ui`; the host converts this typed result into the same
+/// bounded renderer contract and independently validates it before returning it to the API.
+world plugin-ui {
+    import host;
+    use ui.{component-tree};
+    export run-ui: func(input: string) -> component-tree;
 }

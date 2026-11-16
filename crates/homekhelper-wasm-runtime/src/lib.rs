@@ -104,7 +104,8 @@ impl Default for WasmLimits {
 #[derive(Clone, Debug)]
 pub struct WasmPluginOptions {
     pub capabilities: WasmCapabilities,
-    /// Legacy no-input ABI is retained when this is not explicitly set to version 2.
+    /// ABI 1 is the legacy no-input contract; ABI 2 is JSON string-based WIT, and ABI 3 returns a
+    /// typed declarative UI component from the component-model worker.
     pub invocation_abi_version: u32,
     pub limits: WasmLimits,
 }
@@ -182,7 +183,7 @@ impl WasmPlugin {
             invocation_abi_version,
             limits,
         } = options;
-        if !matches!(invocation_abi_version, 1 | 2) {
+        if !matches!(invocation_abi_version, 1..=3) {
             bail!("WASM invocation ABI version is unsupported")
         }
         let id = id.into();
@@ -214,11 +215,17 @@ impl WasmPlugin {
             bail!("WASM plugin module exceeds its configured size limit")
         }
         let component_model = is_component_binary(&module);
-        if component_model && invocation_abi_version != 2 {
-            bail!("component-model plugins require invocation ABI v2")
+        if component_model && invocation_abi_version == 2 && export != "run" {
+            bail!("component-model ABI v2 plugins must select the WIT `run` export")
         }
-        if component_model && export != "run" {
-            bail!("component-model plugins must select the WIT `run` export")
+        if component_model && invocation_abi_version == 3 && export != "run-ui" {
+            bail!("component-model ABI v3 plugins must select the typed WIT `run-ui` export")
+        }
+        if component_model && invocation_abi_version == 1 {
+            bail!("component-model plugins require invocation ABI v2 or v3")
+        }
+        if !component_model && invocation_abi_version == 3 {
+            bail!("typed component-tree ABI v3 requires a component-model binary")
         }
         Ok(Self {
             metadata: PluginMetadata {
@@ -253,8 +260,8 @@ impl WasmPlugin {
         options: WasmPluginOptions,
         input_schema: serde_json::Value,
     ) -> Result<Self> {
-        if options.invocation_abi_version != 2 {
-            bail!("declared WASM input schema requires invocation ABI v2")
+        if !matches!(options.invocation_abi_version, 2 | 3) {
+            bail!("declared WASM input schema requires invocation ABI v2 or v3")
         }
         homekhelper_plugin_api::validate_operation_input_schema(&input_schema)?;
         let mut plugin = Self::new_with_options(id, name, version, module, export, options)?;
@@ -276,7 +283,7 @@ impl Plugin for WasmPlugin {
             description: "Run this capability-limited WASM plugin with a text payload.".into(),
             kind: OperationKind::Command,
             capability: "plugin.run".into(),
-            input_example: if self.invocation_abi_version == 2 {
+            input_example: if self.invocation_abi_version >= 2 {
                 serde_json::json!({"payload":""})
             } else {
                 serde_json::Value::Null
@@ -314,6 +321,7 @@ impl Plugin for WasmPlugin {
             return component_worker::invoke(
                 &self.module,
                 &input,
+                self.invocation_abi_version,
                 self.runtime.limits.fuel,
                 self.runtime.limits.max_memory_bytes,
                 self.capabilities.codes(),
@@ -350,6 +358,7 @@ mod component_worker {
     #[derive(Serialize)]
     struct Request<'a> {
         component_base64: String,
+        invocation_abi_version: u32,
         input: serde_json::Value,
         fuel: u64,
         max_memory_bytes: usize,
@@ -372,6 +381,7 @@ mod component_worker {
     pub(super) async fn invoke(
         component: &[u8],
         input: &[u8],
+        invocation_abi_version: u32,
         fuel: u64,
         max_memory_bytes: usize,
         capabilities: Vec<i32>,
@@ -383,6 +393,7 @@ mod component_worker {
             &socket_path,
             component,
             input,
+            invocation_abi_version,
             fuel,
             max_memory_bytes,
             capabilities,
@@ -395,6 +406,7 @@ mod component_worker {
         socket_path: &std::path::Path,
         component: &[u8],
         input: &[u8],
+        invocation_abi_version: u32,
         fuel: u64,
         max_memory_bytes: usize,
         capabilities: Vec<i32>,
@@ -409,6 +421,7 @@ mod component_worker {
             serde_json::from_slice(input).context("component input must be valid JSON")?;
         let request = Request {
             component_base64: STANDARD.encode(component),
+            invocation_abi_version,
             input,
             fuel,
             max_memory_bytes,
@@ -469,6 +482,7 @@ mod component_worker {
     pub(super) async fn invoke(
         _: &[u8],
         _: &[u8],
+        _: u32,
         _: u64,
         _: usize,
         _: Vec<i32>,
@@ -828,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn component_binaries_require_the_fixed_v2_run_contract() {
+    fn component_binaries_require_the_selected_fixed_wit_contract() {
         let component_header = b"\0asm\x0d\0\x01\0";
         let v1 = WasmPlugin::new(
             "component.v1",
@@ -867,6 +881,33 @@ mod tests {
         )
         .unwrap();
         assert!(supported.component_model);
+
+        let wrong_v3_export = WasmPlugin::new_with_options(
+            "component.ui.export",
+            "Typed UI component",
+            "1.0.0",
+            component_header.to_vec(),
+            "run",
+            WasmPluginOptions {
+                invocation_abi_version: 3,
+                ..WasmPluginOptions::default()
+            },
+        );
+        assert!(wrong_v3_export.is_err());
+
+        let typed_ui = WasmPlugin::new_with_options(
+            "component.ui",
+            "Typed UI component",
+            "1.0.0",
+            component_header.to_vec(),
+            "run-ui",
+            WasmPluginOptions {
+                invocation_abi_version: 3,
+                ..WasmPluginOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(typed_ui.component_model);
     }
 
     #[test]
@@ -902,6 +943,12 @@ mod tests {
         assert!(wit.contains("invocation-abi-version: func() -> s32"));
         assert!(wit.contains("export alloc: func(size: s32) -> s32"));
         assert!(wit.contains("export run: func(input-pointer: s32, input-length: s32) -> u64"));
+
+        let component_wit =
+            include_str!("../../homekhelper-wasm-component-worker/wit/plugin-component.wit");
+        assert!(component_wit.contains("world plugin {"));
+        assert!(component_wit.contains("world plugin-ui {"));
+        assert!(component_wit.contains("export run-ui: func(input: string) -> component-tree"));
     }
 
     #[tokio::test]
@@ -993,6 +1040,7 @@ mod tests {
             let request: serde_json::Value =
                 serde_json::from_slice(&frame[..frame.len() - 1]).unwrap();
             assert_eq!(request["component_base64"], "AGFzbQ0AAQA=");
+            assert_eq!(request["invocation_abi_version"], 2);
             assert_eq!(request["input"], serde_json::json!({"query":"status"}));
             assert_eq!(request["fuel"], 1234);
             assert_eq!(request["max_memory_bytes"], 64 * 1024);
@@ -1007,6 +1055,7 @@ mod tests {
             &path,
             b"\0asm\x0d\0\x01\0",
             b"{\"query\":\"status\"}",
+            2,
             1234,
             64 * 1024,
             vec![1, 2],

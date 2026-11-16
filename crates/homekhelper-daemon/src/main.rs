@@ -107,7 +107,9 @@ use homekhelper_module_zfs::ZfsPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_oidc_provider::OidcProviderService;
 use homekhelper_plugin_api::{Plugin, validate_plugin_package_version};
-use homekhelper_plugin_runtime::{NativePluginLoader, TrustedDigestVerifier};
+use homekhelper_plugin_runtime::{
+    NativePluginAdapter, NativePluginLoader, NativePluginOperationContract, TrustedDigestVerifier,
+};
 use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
 use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
@@ -262,6 +264,11 @@ struct ExternalPluginManifest {
     max_memory_bytes: Option<usize>,
     #[serde(default)]
     dependencies: BTreeMap<String, String>,
+    /// Native operation metadata and resource bindings are part of this signed generation
+    /// manifest. The API resolves these fields before central authorization and only then invokes
+    /// a V4 native callback with the bounded decision table.
+    #[serde(default)]
+    operations: Vec<NativePluginOperationContract>,
 }
 
 const fn default_external_plugin_api_version() -> u32 {
@@ -657,19 +664,22 @@ fn validate_generation_plugin_manifest(
             }
         }
         ExternalPluginKind::Wasm => {
+            if !manifest.operations.is_empty() {
+                anyhow::bail!("native operation contracts are not valid for WASM plugins")
+            }
             let export = manifest.export.as_deref().unwrap_or_default();
             if export.is_empty() || export.len() > 128 {
                 anyhow::bail!("WASM plugin has no valid export")
             }
             if manifest
                 .invocation_abi_version
-                .is_some_and(|version| !matches!(version, 1 | 2))
+                .is_some_and(|version| !matches!(version, 1..=3))
             {
                 anyhow::bail!("WASM invocation ABI version is unsupported")
             }
             if let Some(schema) = &manifest.input_schema {
-                if manifest.invocation_abi_version != Some(2) {
-                    anyhow::bail!("WASM input schema requires invocation ABI v2")
+                if !matches!(manifest.invocation_abi_version, Some(2 | 3)) {
+                    anyhow::bail!("WASM input schema requires invocation ABI v2 or v3")
                 }
                 homekhelper_plugin_api::validate_operation_input_schema(schema)?;
             }
@@ -720,7 +730,13 @@ async fn register_generation_plugin(
             {
                 anyhow::bail!("native plugin descriptor does not match its signed manifest")
             }
-            core.plugins.register(Arc::new(plugin)).await?;
+            let plugin = Arc::new(plugin);
+            if manifest.operations.is_empty() {
+                core.plugins.register(plugin).await?;
+            } else {
+                let adapter = NativePluginAdapter::new(plugin, manifest.operations)?;
+                core.plugins.register(Arc::new(adapter)).await?;
+            }
         }
         ExternalPluginKind::Wasm => {
             let export = manifest.export.context("WASM plugin has no export")?;
@@ -3694,6 +3710,193 @@ mod tests {
             .unwrap();
         assert_eq!(core.plugins.list().len(), 1);
         assert_eq!(core.plugins.list()[0].id, "example.native-v3-echo");
+        core.plugins.shutdown().await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn signed_native_v4_manifest_routes_nested_resource_through_central_acl() {
+        let root = temporary_root();
+        let id = uuid::Uuid::new_v4();
+        let directory = root.join(id.to_string());
+        let plugin_directory = directory.join("plugins");
+        let payload_directory = plugin_directory.join("payloads");
+        fs::create_dir_all(&payload_directory).unwrap();
+        let payload_path = payload_directory.join("policy.so");
+        let source_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../homekhelper-plugin-runtime/examples/native_echo_v4.c");
+        let include_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../homekhelper-plugin-api/include");
+        let compiler = Command::new("cc")
+            .arg("-I")
+            .arg(include_path)
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&payload_path)
+            .arg(&source_path)
+            .output()
+            .unwrap();
+        assert!(
+            compiler.status.success(),
+            "compile native V4 policy fixture: {}",
+            String::from_utf8_lossy(&compiler.stderr)
+        );
+
+        let plugin_manifest_path = plugin_directory.join("example.native-v4.json");
+        let plugin_manifest = serde_json::json!({
+            "format_version": 1,
+            "id": "example.native-v4-policy",
+            "name": "Native V4 Policy",
+            "version": "1.0.0",
+            "kind": "native",
+            "payload": "plugins/payloads/policy.so",
+            "operations": [{
+                "operation": {
+                    "id": "check",
+                    "title": "Check target access",
+                    "description": "Check a signed resource binding through central policy.",
+                    "kind": "query",
+                    "capability": "app.open",
+                    "input_example": {"resource":"worker", "target":"private"}
+                },
+                "primary_resource": {
+                    "json_pointer":"/resource",
+                    "resource_prefix":"app:",
+                    "action":"app.open"
+                },
+                "authorization_requirements": [{
+                    "json_pointer":"/target",
+                    "resource_prefix":"file:/",
+                    "action":"file.read"
+                }]
+            }]
+        });
+        fs::write(
+            &plugin_manifest_path,
+            serde_json::to_vec(&plugin_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[15; 32]);
+        let public_key = signing_key.verifying_key().to_bytes();
+        let mut payload_sha256 = BTreeMap::new();
+        for relative in [
+            "plugins/example.native-v4.json",
+            "plugins/payloads/policy.so",
+        ] {
+            payload_sha256.insert(
+                relative.to_owned(),
+                format!(
+                    "{:x}",
+                    sha2::Sha256::digest(fs::read(directory.join(relative)).unwrap())
+                ),
+            );
+        }
+        let unsigned = UnsignedGenerationManifest {
+            id,
+            format_version: 2,
+            homekhelper_version: "test".to_owned(),
+            target_os: std::env::consts::OS.to_owned(),
+            target_arch: std::env::consts::ARCH.to_owned(),
+            source_digest: "test".to_owned(),
+            payload_sha256,
+            signing_public_key: hex(&public_key),
+        };
+        let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
+        let manifest = serde_json::json!({
+            "id": unsigned.id,
+            "format_version": unsigned.format_version,
+            "homekhelper_version": unsigned.homekhelper_version,
+            "target_os": unsigned.target_os,
+            "target_arch": unsigned.target_arch,
+            "source_digest": unsigned.source_digest,
+            "payload_sha256": unsigned.payload_sha256,
+            "signing_public_key": unsigned.signing_public_key,
+            "signature": hex(&signature.to_bytes()),
+        });
+        fs::write(
+            directory.join("generation.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("current"), id.to_string()).unwrap();
+        fs::write(root.join("trusted-generation-public-key"), hex(&public_key)).unwrap();
+
+        let generation = verified_current_generation(&root).unwrap().unwrap();
+        let core = Arc::new(Core::new(
+            StateStore::open(root.join("homekhelper.db")).unwrap(),
+        ));
+        register_generation_plugins(&core, &generation)
+            .await
+            .unwrap();
+        let plugin = core.plugins.get("example.native-v4-policy").unwrap();
+        assert_eq!(plugin.operations().len(), 1);
+        let input = serde_json::json!({"resource":"worker", "target":"private"});
+        assert_eq!(
+            plugin.operation_resource("check", &input).unwrap(),
+            "app:worker"
+        );
+        let requirements = plugin
+            .authorization_requirements("check", &input)
+            .await
+            .unwrap();
+        assert_eq!(requirements.len(), 1);
+        assert_eq!(requirements[0].resource, "file:/private");
+
+        core.policy
+            .upsert_rule(&homekhelper_core::AclRule {
+                id: "native-v4-primary-allow".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "app:worker".into(),
+                action: "app.open".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.policy
+            .upsert_rule(&homekhelper_core::AclRule {
+                id: "native-v4-target-deny".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                effect: homekhelper_core::AclEffect::Deny,
+            })
+            .unwrap();
+        let subject = homekhelper_auth::Subject {
+            id: uuid::Uuid::new_v4(),
+            username: "alice".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        };
+        let primary = core
+            .policy
+            .evaluate(
+                &subject,
+                &homekhelper_core::PolicyRequest {
+                    resource: "app:worker".into(),
+                    action: "app.open".into(),
+                    context: BTreeMap::new(),
+                },
+            )
+            .await;
+        let nested = core
+            .policy
+            .evaluate(
+                &subject,
+                &homekhelper_core::PolicyRequest {
+                    resource: requirements[0].resource.clone(),
+                    action: requirements[0].action.clone(),
+                    context: BTreeMap::new(),
+                },
+            )
+            .await;
+        assert!(primary.allowed, "primary ACL should allow the operation");
+        assert!(
+            !nested.allowed,
+            "nested resource ACL must deny before invoke"
+        );
         core.plugins.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }

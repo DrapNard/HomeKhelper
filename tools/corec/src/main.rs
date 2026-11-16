@@ -340,7 +340,7 @@ struct PluginRegistryPackage {
     payload_size_bytes: u64,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum ExternalPluginKind {
     Native,
@@ -366,8 +366,8 @@ struct ExternalPluginSource {
     /// Flat guest operation ABI; omission selects the backwards-compatible no-input v1 ABI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     invocation_abi_version: Option<u32>,
-    /// Closed JSON Schema used by core WASM ABI v2. The daemon validates request JSON against
-    /// this signed declaration before it reaches the guest.
+    /// Closed JSON Schema used by core WASM ABI v2 or component WIT ABI v3. The daemon validates
+    /// request JSON against this signed declaration before it reaches the guest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_schema: Option<serde_json::Value>,
     #[serde(default)]
@@ -1318,18 +1318,38 @@ fn validate_publish_source(source: &ExternalPluginSource) -> Result<()> {
             }
             if source
                 .invocation_abi_version
-                .is_some_and(|version| !matches!(version, 1 | 2))
+                .is_some_and(|version| !matches!(version, 1..=3))
             {
                 bail!("WASM invocation ABI version is unsupported")
             }
+            if source.invocation_abi_version == Some(3) && export != "run-ui" {
+                bail!("WASM invocation ABI v3 requires the typed `run-ui` export")
+            }
             if let Some(schema) = &source.input_schema {
-                if source.invocation_abi_version != Some(2) {
-                    bail!("WASM input schemas require invocation ABI v2")
+                if !matches!(source.invocation_abi_version, Some(2 | 3)) {
+                    bail!("WASM input schemas require invocation ABI v2 or v3")
                 }
                 homekhelper_plugin_api::validate_operation_input_schema(schema)
                     .context("invalid WASM operation input schema")?;
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_wasm_payload_abi(source: &ExternalPluginSource, payload: &Path) -> Result<()> {
+    if source.kind != ExternalPluginKind::Wasm || source.invocation_abi_version != Some(3) {
+        return Ok(());
+    }
+    if source.export.as_deref() != Some("run-ui") {
+        bail!("WASM invocation ABI v3 requires the typed `run-ui` export")
+    }
+    let mut file = fs::File::open(payload)?;
+    let mut header = [0; 8];
+    file.read_exact(&mut header)
+        .context("read typed component-model plugin header")?;
+    if &header != b"\0asm\x0d\0\x01\0" {
+        bail!("WASM invocation ABI v3 requires a component-model payload")
     }
     Ok(())
 }
@@ -1394,6 +1414,7 @@ fn publish_plugin_registry(
             .context("parse plugin manifest for registry publishing")?;
         validate_publish_source(&source)?;
         let payload_source = safe_plugin_payload(manifest_path, &source.payload)?;
+        validate_wasm_payload_abi(&source, &payload_source)?;
         let (payload_size_bytes, payload_sha256) =
             digest_file(&payload_source, MAX_PLUGIN_PAYLOAD_BYTES)?;
         if payload_size_bytes == 0 {
@@ -3127,13 +3148,13 @@ fn assemble_generation_from(
                 }
                 if source
                     .invocation_abi_version
-                    .is_some_and(|version| !matches!(version, 1 | 2))
+                    .is_some_and(|version| !matches!(version, 1..=3))
                 {
                     bail!("WASM invocation ABI version is unsupported")
                 }
                 if let Some(schema) = &source.input_schema {
-                    if source.invocation_abi_version != Some(2) {
-                        bail!("WASM input schemas require invocation ABI v2")
+                    if !matches!(source.invocation_abi_version, Some(2 | 3)) {
+                        bail!("WASM input schemas require invocation ABI v2 or v3")
                     }
                     homekhelper_plugin_api::validate_operation_input_schema(schema)
                         .context("invalid WASM operation input schema")?;
@@ -3146,6 +3167,7 @@ fn assemble_generation_from(
     for index in order {
         let (source_path, source) = &sources[index];
         let payload = safe_plugin_payload(source_path, &source.payload)?;
+        validate_wasm_payload_abi(source, &payload)?;
         fs::create_dir_all(&payload_dir)?;
         let extension = payload
             .extension()
@@ -3190,11 +3212,15 @@ fn assemble_generation_from(
 fn resolve_external_plugin_dependencies(
     sources: &[(PathBuf, ExternalPluginSource)],
 ) -> Result<Vec<usize>> {
-    let by_id = sources
-        .iter()
-        .enumerate()
-        .map(|(index, (_, source))| (source.id.as_str(), index))
-        .collect::<BTreeMap<_, _>>();
+    let mut by_id = BTreeMap::new();
+    for (index, (_, source)) in sources.iter().enumerate() {
+        if by_id.insert(source.id.as_str(), index).is_some() {
+            bail!(
+                "generation contains duplicate external plugin id {}",
+                source.id
+            )
+        }
+    }
     let mut marks = vec![0_u8; sources.len()];
     let mut order = Vec::with_capacity(sources.len());
 
@@ -3244,7 +3270,12 @@ fn resolve_external_plugin_dependencies(
         Ok(())
     }
 
-    for index in 0..sources.len() {
+    // Root visitation order is independent of the manifest's array order. Dependencies already
+    // use BTreeMap key order, so the resulting topological order is reproducible for identical
+    // plugin sets even when a registry or caller serializes them differently.
+    let mut roots = (0..sources.len()).collect::<Vec<_>>();
+    roots.sort_by(|left, right| sources[*left].1.id.cmp(&sources[*right].1.id));
+    for index in roots {
         visit(index, sources, &by_id, &mut marks, &mut order)?;
     }
     Ok(order)
@@ -3745,10 +3776,33 @@ mod tests {
         }));
         assert!(validate_publish_source(&manifest).is_ok());
         manifest.invocation_abi_version = Some(3);
+        manifest.export = Some("run-ui".into());
+        assert!(validate_publish_source(&manifest).is_ok());
+        manifest.invocation_abi_version = Some(4);
         assert!(validate_publish_source(&manifest).is_err());
         manifest.kind = ExternalPluginKind::Native;
         manifest.invocation_abi_version = None;
         assert!(validate_publish_source(&manifest).is_err());
+    }
+
+    #[test]
+    fn typed_component_abi_requires_its_wit_export_and_component_payload() {
+        let root = temp_dir("typed-component-abi");
+        fs::create_dir_all(&root).unwrap();
+        let payload = root.join("plugin.wasm");
+        let mut manifest = plugin_source("typed.ui", "1.0.0", &[]);
+        manifest.invocation_abi_version = Some(3);
+        manifest.export = Some("run-ui".into());
+
+        fs::write(&payload, b"\0asm\x0d\0\x01\0component").unwrap();
+        assert!(validate_wasm_payload_abi(&manifest, &payload).is_ok());
+
+        fs::write(&payload, b"\0asm\x01\0\0\0module").unwrap();
+        assert!(validate_wasm_payload_abi(&manifest, &payload).is_err());
+
+        manifest.export = Some("run".into());
+        assert!(validate_wasm_payload_abi(&manifest, &payload).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4323,6 +4377,43 @@ mod tests {
             resolve_external_plugin_dependencies(&sources).unwrap(),
             vec![1, 0]
         );
+
+        let independent = vec![
+            (
+                PathBuf::from("zeta.json"),
+                plugin_source("zeta", "1.0.0", &[]),
+            ),
+            (
+                PathBuf::from("alpha.json"),
+                plugin_source("alpha", "1.0.0", &[]),
+            ),
+        ];
+        let order = resolve_external_plugin_dependencies(&independent)
+            .unwrap()
+            .into_iter()
+            .map(|index| independent[index].1.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(order, vec!["alpha", "zeta"]);
+
+        let reversed = independent.iter().cloned().rev().collect::<Vec<_>>();
+        let reversed_order = resolve_external_plugin_dependencies(&reversed)
+            .unwrap()
+            .into_iter()
+            .map(|index| reversed[index].1.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(reversed_order, order);
+
+        let duplicate = vec![
+            (
+                PathBuf::from("first.json"),
+                plugin_source("duplicate", "1.0.0", &[]),
+            ),
+            (
+                PathBuf::from("second.json"),
+                plugin_source("duplicate", "2.0.0", &[]),
+            ),
+        ];
+        assert!(resolve_external_plugin_dependencies(&duplicate).is_err());
 
         let missing = vec![(
             PathBuf::from("consumer.json"),

@@ -20,6 +20,9 @@ pub const WORKER_REQUEST_READ_TIMEOUT_SECS: u64 = 10;
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub component_base64: String,
+    /// Selects the WIT world. ABI 2 preserves the string-based `run`; ABI 3 returns a typed UI
+    /// component through `run-ui`.
+    pub invocation_abi_version: u32,
     pub input: serde_json::Value,
     pub fuel: u64,
     pub max_memory_bytes: usize,
@@ -41,6 +44,7 @@ pub struct Response {
 pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
     use base64::Engine as _;
     if request.fuel == 0
+        || !matches!(request.invocation_abi_version, 2 | 3)
         || request.max_memory_bytes < 64 * 1024
         || request.max_memory_bytes > 256 * 1024 * 1024
         || request.max_tables > 1
@@ -472,6 +476,14 @@ mod bindings {
 }
 
 #[cfg(feature = "worker")]
+mod ui_bindings {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "plugin-ui",
+    });
+}
+
+#[cfg(feature = "worker")]
 struct HostState {
     limits: wasmtime::StoreLimits,
     capabilities: std::collections::BTreeSet<i32>,
@@ -508,7 +520,450 @@ impl bindings::homekhelper::guest::host::Host for HostState {
 }
 
 #[cfg(feature = "worker")]
+impl ui_bindings::homekhelper::guest::host::Host for HostState {
+    fn host_api_version(&mut self) -> i32 {
+        1
+    }
+
+    fn capability_granted(&mut self, capability: i32) -> i32 {
+        i32::from(self.capabilities.contains(&capability))
+    }
+
+    fn log(&mut self, level: u32, message: String) -> i32 {
+        if !self.capabilities.contains(&3)
+            || !(1..=4).contains(&level)
+            || message.is_empty()
+            || message.len() > 4096
+            || message.chars().any(char::is_control)
+        {
+            return -1;
+        }
+        match level {
+            1 => tracing::error!(target: "homekhelper_wasm_component", "{message}"),
+            2 => tracing::warn!(target: "homekhelper_wasm_component", "{message}"),
+            3 => tracing::info!(target: "homekhelper_wasm_component", "{message}"),
+            4 => tracing::debug!(target: "homekhelper_wasm_component", "{message}"),
+            _ => unreachable!(),
+        }
+        0
+    }
+}
+
+// The WIT world re-exports the typed UI interface as an imported type namespace. It has no host
+// functions, but Wasmtime still requires its empty Host implementation to link the world.
+#[cfg(feature = "worker")]
+impl ui_bindings::homekhelper::guest::ui::Host for HostState {}
+
+#[cfg(feature = "worker")]
+fn typed_ui_component_to_json(
+    tree: ui_bindings::homekhelper::guest::ui::ComponentTree,
+) -> Result<serde_json::Value> {
+    use serde_json::{Map, Number, Value, json};
+    use ui_bindings::homekhelper::guest::ui;
+
+    fn add_text_budget(value: &str, maximum: usize, budget: &mut usize) -> Result<()> {
+        if value.len() > maximum {
+            bail!("typed component tree text exceeds its field limit")
+        }
+        // JSON escaping can expand a control character to six bytes. Include fixed structural
+        // overhead as well so very large typed lists are refused before host-side JSON allocation.
+        *budget = budget
+            .saturating_add(value.len().saturating_mul(6))
+            .saturating_add(16);
+        if *budget > MAX_INVOCATION_BYTES {
+            bail!("typed component tree exceeds its byte limit")
+        }
+        Ok(())
+    }
+
+    fn valid_operation(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    }
+
+    fn valid_name(value: &str, maximum: usize) -> bool {
+        !value.is_empty()
+            && value.len() <= maximum
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    }
+
+    fn child_refs(node: &ui::ComponentNode) -> Result<Vec<u32>> {
+        let mut children = Vec::new();
+        match node {
+            ui::ComponentNode::Card(value) => {
+                if value.children.len() > 64 {
+                    bail!("typed card has too many children")
+                }
+                children.extend_from_slice(&value.children);
+            }
+            ui::ComponentNode::Stack(value) => {
+                if value.children.len() > 64 {
+                    bail!("typed stack has too many children")
+                }
+                children.extend_from_slice(&value.children);
+            }
+            ui::ComponentNode::Tabs(value) => {
+                if value.items.is_empty() || value.items.len() > 12 {
+                    bail!("typed tab count exceeds its limit")
+                }
+                for item in &value.items {
+                    if item.children.len() > 64 {
+                        bail!("typed tab has too many children")
+                    }
+                    children.extend_from_slice(&item.children);
+                }
+            }
+            _ => {}
+        }
+        Ok(children)
+    }
+
+    fn preflight_node(node: &ui::ComponentNode, budget: &mut usize) -> Result<()> {
+        *budget = budget.saturating_add(64);
+        if *budget > MAX_INVOCATION_BYTES {
+            bail!("typed component tree exceeds its byte limit")
+        }
+        match node {
+            ui::ComponentNode::Text(value) => add_text_budget(&value.text, 2048, budget)?,
+            ui::ComponentNode::Badge(value) => add_text_budget(&value.text, 256, budget)?,
+            ui::ComponentNode::Card(value) => add_text_budget(&value.title, 256, budget)?,
+            ui::ComponentNode::Stack(_) => {}
+            ui::ComponentNode::Progress(value) => {
+                add_text_budget(&value.label, 256, budget)?;
+                if !value.value.is_finite()
+                    || value.value < 0.0
+                    || !value.max.is_finite()
+                    || value.max <= 0.0
+                {
+                    bail!("typed progress values are invalid")
+                }
+            }
+            ui::ComponentNode::Table(value) => {
+                if value.columns.is_empty() || value.columns.len() > 12 || value.rows.len() > 100 {
+                    bail!("typed table dimensions exceed their limits")
+                }
+                for column in &value.columns {
+                    add_text_budget(column, 128, budget)?;
+                }
+                for row in &value.rows {
+                    if row.len() != value.columns.len() {
+                        bail!("typed table row does not match its columns")
+                    }
+                    for cell in row {
+                        add_text_budget(cell, 512, budget)?;
+                    }
+                }
+            }
+            ui::ComponentNode::Button(value) => {
+                add_text_budget(&value.label, 128, budget)?;
+                if !valid_operation(&value.operation) || value.input.len() > 64 {
+                    bail!("typed button operation input is invalid")
+                }
+                let mut names = std::collections::BTreeSet::new();
+                for entry in &value.input {
+                    if !valid_name(&entry.name, 128) || !names.insert(entry.name.as_str()) {
+                        bail!("typed button operation input has invalid or repeated fields")
+                    }
+                    add_text_budget(&entry.name, 128, budget)?;
+                    match &entry.value {
+                        ui::InputValue::Scalar(ui::InputScalar::Text(text)) => {
+                            add_text_budget(text, 2048, budget)?
+                        }
+                        ui::InputValue::Scalar(ui::InputScalar::Number(value))
+                            if !value.is_finite() =>
+                        {
+                            bail!("typed button number must be finite")
+                        }
+                        ui::InputValue::Values(values) => {
+                            if values.len() > 32 {
+                                bail!("typed button input list exceeds its limit")
+                            }
+                            for value in values {
+                                match value {
+                                    ui::InputScalar::Text(text) => {
+                                        add_text_budget(text, 2048, budget)?
+                                    }
+                                    ui::InputScalar::Number(value) if !value.is_finite() => {
+                                        bail!("typed button number must be finite")
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ui::ComponentNode::Form(value) => {
+                add_text_budget(&value.title, 256, budget)?;
+                add_text_budget(&value.submit_label, 64, budget)?;
+                if !valid_operation(&value.operation) || value.fields.len() > 24 {
+                    bail!("typed form declaration is invalid")
+                }
+                let mut names = std::collections::BTreeSet::new();
+                for field in &value.fields {
+                    if !valid_name(&field.name, 64) || !names.insert(field.name.as_str()) {
+                        bail!("typed form has invalid or repeated field names")
+                    }
+                    add_text_budget(&field.name, 64, budget)?;
+                    add_text_budget(&field.label, 128, budget)?;
+                    match (&field.field_type, &field.value) {
+                        (
+                            ui::FormFieldType::Text
+                            | ui::FormFieldType::Password
+                            | ui::FormFieldType::Select,
+                            ui::FieldValue::Text(text),
+                        ) => add_text_budget(text, 2048, budget)?,
+                        (ui::FormFieldType::Number, ui::FieldValue::Number(value))
+                            if value.is_finite() => {}
+                        (ui::FormFieldType::Checkbox, ui::FieldValue::Checkbox(_)) => {}
+                        _ => bail!("typed form value does not match its field type"),
+                    }
+                    if field.field_type == ui::FormFieldType::Select {
+                        if field.options.is_empty() || field.options.len() > 32 {
+                            bail!("typed form select options are invalid")
+                        }
+                        let ui::FieldValue::Text(selected) = &field.value else {
+                            bail!("typed form select value must be text")
+                        };
+                        let mut option_values = std::collections::BTreeSet::new();
+                        for option in &field.options {
+                            add_text_budget(&option.label, 128, budget)?;
+                            add_text_budget(&option.value, 128, budget)?;
+                            if !option_values.insert(option.value.as_str()) {
+                                bail!("typed form select option values are duplicated")
+                            }
+                        }
+                        if !option_values.contains(selected.as_str()) {
+                            bail!("typed form select value is not one of its options")
+                        }
+                    } else if !field.options.is_empty() {
+                        bail!("typed non-select form field cannot have options")
+                    }
+                }
+            }
+            ui::ComponentNode::Tabs(value) => {
+                if value.items.is_empty() || value.items.len() > 12 {
+                    bail!("typed tab count exceeds its limit")
+                }
+                for item in &value.items {
+                    add_text_budget(&item.label, 128, budget)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_graph(tree: &ui::ComponentTree) -> Result<Vec<Vec<usize>>> {
+        let node_count = tree.nodes.len();
+        if node_count == 0 || node_count > MAX_UI_TREE_NODES || tree.root as usize >= node_count {
+            bail!("typed component tree root or node count is invalid")
+        }
+        let mut edges = vec![Vec::new(); node_count];
+        let mut parents = vec![0usize; node_count];
+        for (parent, node) in tree.nodes.iter().enumerate() {
+            for child in child_refs(node)? {
+                let child = child as usize;
+                if child >= node_count {
+                    bail!("typed component child index is out of range")
+                }
+                parents[child] += 1;
+                if parents[child] > 1 {
+                    bail!("typed component node has duplicate parents")
+                }
+                edges[parent].push(child);
+            }
+        }
+        let root = tree.root as usize;
+        for (index, parent_count) in parents.iter().enumerate() {
+            if (index == root && *parent_count != 0) || (index != root && *parent_count != 1) {
+                bail!("typed component tree has an invalid parent relationship")
+            }
+        }
+        fn walk(index: usize, depth: usize, edges: &[Vec<usize>], marks: &mut [u8]) -> Result<()> {
+            if depth > MAX_UI_TREE_DEPTH {
+                bail!("typed component tree exceeds its depth limit")
+            }
+            if marks[index] == 1 {
+                bail!("typed component tree contains a cycle")
+            }
+            if marks[index] == 2 {
+                bail!("typed component node is referenced more than once")
+            }
+            marks[index] = 1;
+            for child in &edges[index] {
+                walk(*child, depth + 1, edges, marks)?;
+            }
+            marks[index] = 2;
+            Ok(())
+        }
+        let mut marks = vec![0u8; node_count];
+        walk(root, 0, &edges, &mut marks)?;
+        if marks.iter().any(|mark| *mark != 2) {
+            bail!("typed component tree contains unreachable nodes")
+        }
+        Ok(edges)
+    }
+
+    let _edges = validate_graph(&tree)?;
+    let mut byte_budget = 0;
+    for node in &tree.nodes {
+        preflight_node(node, &mut byte_budget)?;
+    }
+
+    fn scalar(value: &ui::InputScalar) -> Result<Value> {
+        Ok(match value {
+            ui::InputScalar::Text(value) => Value::String(value.clone()),
+            ui::InputScalar::Number(value) => {
+                Value::Number(Number::from_f64(*value).context("typed UI number must be finite")?)
+            }
+            ui::InputScalar::Checkbox(value) => Value::Bool(*value),
+            ui::InputScalar::NullValue => Value::Null,
+        })
+    }
+
+    fn field_value(field_type: &ui::FormFieldType, value: &ui::FieldValue) -> Result<Value> {
+        match (field_type, value) {
+            (
+                ui::FormFieldType::Text | ui::FormFieldType::Password | ui::FormFieldType::Select,
+                ui::FieldValue::Text(value),
+            ) => Ok(Value::String(value.clone())),
+            (ui::FormFieldType::Number, ui::FieldValue::Number(value)) => Ok(Value::Number(
+                Number::from_f64(*value).context("typed UI field number must be finite")?,
+            )),
+            (ui::FormFieldType::Checkbox, ui::FieldValue::Checkbox(value)) => {
+                Ok(Value::Bool(*value))
+            }
+            _ => bail!("typed UI form value does not match its field type"),
+        }
+    }
+
+    fn convert(tree: &ui::ComponentTree, index: usize) -> Result<Value> {
+        Ok(match &tree.nodes[index] {
+            ui::ComponentNode::Text(value) => json!({
+                "type": "text",
+                "text": &value.text,
+                "tone": match value.tone {
+                    ui::TextTone::Body => "body",
+                    ui::TextTone::Muted => "muted",
+                    ui::TextTone::Title => "title",
+                },
+            }),
+            ui::ComponentNode::Badge(value) => json!({
+                "type": "badge",
+                "text": &value.text,
+                "tone": match value.tone {
+                    ui::BadgeTone::Neutral => "neutral",
+                    ui::BadgeTone::Success => "success",
+                    ui::BadgeTone::Warning => "warning",
+                    ui::BadgeTone::Danger => "danger",
+                },
+            }),
+            ui::ComponentNode::Card(value) => json!({
+                "type": "card",
+                "title": &value.title,
+                "children": value.children.iter().map(|child| convert(tree, *child as usize)).collect::<Result<Vec<_>>>()?,
+            }),
+            ui::ComponentNode::Stack(value) => json!({
+                "type": "stack",
+                "direction": match value.direction {
+                    ui::StackDirection::Vertical => "vertical",
+                    ui::StackDirection::Horizontal => "horizontal",
+                },
+                "children": value.children.iter().map(|child| convert(tree, *child as usize)).collect::<Result<Vec<_>>>()?,
+            }),
+            ui::ComponentNode::Progress(value) => json!({
+                "type": "progress",
+                "label": &value.label,
+                "value": value.value,
+                "max": value.max,
+            }),
+            ui::ComponentNode::Table(value) => json!({
+                "type": "table",
+                "columns": &value.columns,
+                "rows": &value.rows,
+            }),
+            ui::ComponentNode::Button(value) => {
+                let mut input = Map::new();
+                for entry in &value.input {
+                    let item = match &entry.value {
+                        ui::InputValue::Scalar(value) => scalar(value)?,
+                        ui::InputValue::Values(values) => {
+                            Value::Array(values.iter().map(scalar).collect::<Result<Vec<_>>>()?)
+                        }
+                    };
+                    if input.insert(entry.name.clone(), item).is_some() {
+                        bail!("typed UI operation input has duplicate field names")
+                    }
+                }
+                json!({
+                    "type": "button",
+                    "label": &value.label,
+                    "operation": &value.operation,
+                    "input": Value::Object(input),
+                })
+            }
+            ui::ComponentNode::Form(value) => {
+                let mut fields = Vec::with_capacity(value.fields.len());
+                for field in &value.fields {
+                    let kind = match &field.field_type {
+                        ui::FormFieldType::Text => "text",
+                        ui::FormFieldType::Number => "number",
+                        ui::FormFieldType::Password => "password",
+                        ui::FormFieldType::Checkbox => "checkbox",
+                        ui::FormFieldType::Select => "select",
+                    };
+                    let default = field_value(&field.field_type, &field.value)?;
+                    fields.push(json!({
+                        "name": &field.name,
+                        "label": &field.label,
+                        "type": kind,
+                        "value": default,
+                        "options": field.options
+                            .iter()
+                            .map(|option| json!({"label": &option.label, "value": &option.value}))
+                            .collect::<Vec<_>>(),
+                    }));
+                }
+                json!({
+                    "type": "form",
+                    "title": &value.title,
+                    "submit_label": &value.submit_label,
+                    "operation": &value.operation,
+                    "fields": fields,
+                })
+            }
+            ui::ComponentNode::Tabs(value) => json!({
+                "type": "tabs",
+                "items": value.items.iter().map(|item| {
+                    Ok(json!({
+                        "label": &item.label,
+                        "children": item.children.iter().map(|child| convert(tree, *child as usize)).collect::<Result<Vec<_>>>()?,
+                    }))
+                }).collect::<Result<Vec<_>>>()?,
+            }),
+        })
+    }
+
+    let result = json!({"component_tree": convert(&tree, tree.root as usize)?});
+    validate_component_tree_result(&result)?;
+    if serde_json::to_vec(&result)?.len() > MAX_INVOCATION_BYTES {
+        bail!("typed component tree exceeds its byte limit")
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "worker")]
 pub fn execute_component(request: &Request) -> Result<serde_json::Value> {
+    if request.invocation_abi_version == 3 {
+        return execute_typed_ui_component(request);
+    }
+
     use wasmtime::component::{Component, HasSelf, Linker};
     use wasmtime::error::Context as WasmtimeContext;
     use wasmtime::{Config, Engine, Store, StoreLimitsBuilder};
@@ -563,6 +1018,57 @@ pub fn execute_component(request: &Request) -> Result<serde_json::Value> {
     )?;
     validate_component_tree_result(&value)?;
     Ok(value)
+}
+
+#[cfg(feature = "worker")]
+fn execute_typed_ui_component(request: &Request) -> Result<serde_json::Value> {
+    use wasmtime::component::{Component, HasSelf, Linker};
+    use wasmtime::error::Context as WasmtimeContext;
+    use wasmtime::{Config, Engine, Store, StoreLimitsBuilder};
+
+    if request.invocation_abi_version != 3 {
+        bail!("typed UI component executor requires invocation ABI v3")
+    }
+    let bytes = decode_request_component(request)?;
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.consume_fuel(true);
+    let engine = WasmtimeContext::context(Engine::new(&config), "create bounded component engine")?;
+    let component = WasmtimeContext::context(Component::new(&engine, &bytes), "compile component")?;
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(request.max_memory_bytes)
+        .memories(1)
+        .tables(request.max_tables)
+        .table_elements(request.max_table_elements)
+        .instances(request.max_instances)
+        .build();
+    let mut store = Store::new(
+        &engine,
+        HostState {
+            limits,
+            capabilities: request.capabilities.iter().copied().collect(),
+        },
+    );
+    store.limiter(|state| &mut state.limits);
+    WasmtimeContext::context(store.set_fuel(request.fuel), "set component fuel")?;
+    store.set_hostcall_fuel(request.max_hostcall_fuel);
+    store.set_max_component_handles(request.max_component_handles);
+
+    let mut linker = Linker::new(&engine);
+    WasmtimeContext::context(
+        ui_bindings::PluginUi::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state),
+        "link fixed typed UI component host interface",
+    )?;
+    let instance = WasmtimeContext::context(
+        ui_bindings::PluginUi::instantiate(&mut store, &component, &linker),
+        "instantiate typed UI component; unsupported imports are denied",
+    )?;
+    let payload = serde_json::to_string(&request.input)?;
+    let output = WasmtimeContext::context(
+        instance.call_run_ui(&mut store, &payload),
+        "call typed component run-ui export",
+    )?;
+    typed_ui_component_to_json(output)
 }
 
 pub fn validate_socket_activation(
@@ -788,6 +1294,7 @@ mod tests {
     fn request(component: &[u8], fuel: u64, memory: usize) -> Request {
         Request {
             component_base64: base64::engine::general_purpose::STANDARD.encode(component),
+            invocation_abi_version: 2,
             input: serde_json::json!({"query":"select 1"}),
             fuel,
             max_memory_bytes: memory,
@@ -939,6 +1446,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "build the SDK WIT guest first with tools/wasm_component_sdk_ui_test.sh"]
+    fn sdk_wit_guest_executes_run_ui_and_returns_validated_renderer_tree() {
+        let guest_path = std::env::var_os("HOMEKHELPER_TYPED_UI_GUEST_WASM")
+            .expect("test script sets HOMEKHELPER_TYPED_UI_GUEST_WASM");
+        let guest_module = std::fs::read(guest_path).expect("read compiled SDK guest module");
+        let mut encoder = wit_component::ComponentEncoder::default()
+            .module(&guest_module)
+            .expect("SDK guest module contains component type metadata")
+            .validate(true);
+        let component = encoder
+            .encode()
+            .expect("componentize the SDK guest against its embedded WIT world");
+        assert!(
+            component.len() <= super::MAX_COMPONENT_BYTES,
+            "optimized SDK component fixture must remain within the production byte limit"
+        );
+
+        // The optimized wit-bindgen guest has an 18-page minimum memory. Keep its fixture cap
+        // small and explicit rather than weakening the worker's production memory policy.
+        let mut request = request(&component, 1_000_000, 2 * 1024 * 1024);
+        request.invocation_abi_version = 3;
+        request.input = serde_json::json!("fixture invocation");
+        let result = execute_component(&request).expect("execute typed run-ui export");
+
+        assert_eq!(
+            result["component_tree"]["type"],
+            serde_json::Value::String("card".into())
+        );
+        assert_eq!(
+            result["component_tree"]["title"],
+            serde_json::Value::String("HomeKhelper component plugin".into())
+        );
+        assert_eq!(
+            result["component_tree"]["children"][0]["text"],
+            serde_json::Value::String("Ready".into())
+        );
+        assert_eq!(
+            result["component_tree"]["children"][1]["children"][0]["text"],
+            serde_json::Value::String("This tree is returned through typed WIT.".into())
+        );
+    }
+
+    #[test]
     fn component_execution_rejects_invalid_component_tree_before_returning_it() {
         let fixture = fixture_component_with_result(
             r#"{"component_tree":{"type":"html","content":"<script>bad()</script>"}}"#,
@@ -1020,6 +1570,52 @@ mod tests {
     }
 
     #[test]
+    fn typed_wit_tree_rebuilds_indexed_nodes_and_rejects_invalid_graphs() {
+        use ui_bindings::homekhelper::guest::ui;
+
+        let tree = ui::ComponentTree {
+            root: 0,
+            nodes: vec![
+                ui::ComponentNode::Card(ui::CardComponent {
+                    title: "Storage".into(),
+                    children: vec![1],
+                }),
+                ui::ComponentNode::Text(ui::TextComponent {
+                    text: "Healthy".into(),
+                    tone: ui::TextTone::Body,
+                }),
+            ],
+        };
+        let result = typed_ui_component_to_json(tree).expect("valid indexed tree is converted");
+        assert_eq!(result["component_tree"]["type"], "card");
+        assert_eq!(result["component_tree"]["children"][0]["text"], "Healthy");
+
+        let cycle = ui::ComponentTree {
+            root: 0,
+            nodes: vec![ui::ComponentNode::Stack(ui::StackComponent {
+                direction: ui::StackDirection::Vertical,
+                children: vec![0],
+            })],
+        };
+        assert!(typed_ui_component_to_json(cycle).is_err());
+
+        let unreachable = ui::ComponentTree {
+            root: 0,
+            nodes: vec![
+                ui::ComponentNode::Text(ui::TextComponent {
+                    text: "Visible".into(),
+                    tone: ui::TextTone::Body,
+                }),
+                ui::ComponentNode::Text(ui::TextComponent {
+                    text: "Unreachable".into(),
+                    tone: ui::TextTone::Body,
+                }),
+            ],
+        };
+        assert!(typed_ui_component_to_json(unreachable).is_err());
+    }
+
+    #[test]
     fn wit_capability_probe_observes_only_the_invocation_grant() {
         let fixture = wat::parse_str(include_str!(
             "../tests/fixtures/capability-probe.component.wat"
@@ -1074,6 +1670,7 @@ mod tests {
         let large_input = serde_json::Value::String("x".repeat(MAX_INVOCATION_BYTES + 1));
         let request = Request {
             component_base64: base64::engine::general_purpose::STANDARD.encode(b"component"),
+            invocation_abi_version: 2,
             input: large_input,
             fuel: 10,
             max_memory_bytes: 64 * 1024,
@@ -1088,6 +1685,7 @@ mod tests {
         assert!(
             decode_request_component(&Request {
                 component_base64: "%%%".into(),
+                invocation_abi_version: 2,
                 input: serde_json::Value::Null,
                 fuel: 10,
                 max_memory_bytes: 64 * 1024,

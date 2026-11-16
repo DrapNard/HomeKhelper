@@ -17,8 +17,13 @@ pub use serde;
 
 mod ui;
 pub use ui::{
-    Component, ComponentTreeError, FormField, FormFieldType, TabItem, encode_component_tree_result,
+    BadgeTone, Component, ComponentTreeError, FormField, FormFieldType, StackDirection, TabItem,
+    TextTone, encode_component_tree_result,
 };
+
+/// Optional canonical-ABI bindings for the component-model `plugin-ui` WIT world.
+#[cfg(feature = "component-model")]
+pub mod component_model;
 
 /// Error returned when an operation JSON payload is invalid or exceeds the host ABI limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

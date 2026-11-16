@@ -91,7 +91,8 @@ is disabled. An enabled plugin also prevents disabling a dependency it currently
 manifests without `dependencies` remain valid.
 
 `input_schema` is optional and applies to the WASM `run` JSON input. It requires
-`invocation_abi_version: 2`. The supported schema subset is a closed root object with primitive
+`invocation_abi_version: 2` for core-WASM, or version `2`/`3` for a component-model WIT plugin.
+The typed WIT UI export uses the same bounded JSON operation input. The supported schema subset is a closed root object with primitive
 properties (`string`, `boolean`, `integer`, `number`) and arrays of primitive values. The
 generation builder checks the schema before signing it; the daemon rechecks it, then validates each
 request before resource resolution and guest execution. Unsupported JSON Schema features fail

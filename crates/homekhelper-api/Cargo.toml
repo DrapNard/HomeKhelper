@@ -35,6 +35,7 @@ base64.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 homekhelper-secrets = { path = "../homekhelper-secrets" }
+homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }
 homekhelper-state = { path = "../homekhelper-state" }
 jsonwebtoken.workspace = true
 tokio.workspace = true
