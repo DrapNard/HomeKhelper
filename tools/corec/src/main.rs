@@ -3899,16 +3899,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_registry_fetch_closure_selects_latest_and_resolves_transitive_dependencies() {
+    async fn signed_registry_fetch_closure_backtracks_across_sibling_constraints() {
         let root = temp_dir("plugin-registry-closure");
         let app_dir = root.join("app-source");
+        let consumer_dir = root.join("consumer-source");
         let library_dir = root.join("library-source");
         let old_library_dir = root.join("old-library-source");
         let runtime_dir = root.join("runtime-source");
+        let old_runtime_dir = root.join("old-runtime-source");
         let app_payload = b"\0asm\x01\0\0\0 app";
+        let consumer_payload = b"\0asm\x01\0\0\0 consumer";
         let library_payload = b"\0asm\x01\0\0\0 library";
         let old_library_payload = b"\0asm\x01\0\0\0 old library";
         let runtime_payload = b"\0asm\x01\0\0\0 runtime";
+        let old_runtime_payload = b"\0asm\x01\0\0\0 old runtime";
         let write_package = |directory: &Path,
                              id: &str,
                              version: &str,
@@ -3928,14 +3932,21 @@ mod tests {
             &app_dir,
             "demo.app",
             "2.1.0",
-            &[("demo.library", "^1.0")],
+            &[("demo.consumer", "^1.0"), ("demo.library", "*")],
             app_payload,
+        );
+        let consumer_manifest = write_package(
+            &consumer_dir,
+            "demo.consumer",
+            "1.0.0",
+            &[("demo.runtime", "^2.0")],
+            consumer_payload,
         );
         let old_library_manifest = write_package(
             &old_library_dir,
             "demo.library",
             "1.1.0",
-            &[],
+            &[("demo.runtime", "^2.0")],
             old_library_payload,
         );
         let library_manifest = write_package(
@@ -3947,14 +3958,23 @@ mod tests {
         );
         let runtime_manifest =
             write_package(&runtime_dir, "demo.runtime", "3.2.0", &[], runtime_payload);
+        let old_runtime_manifest = write_package(
+            &old_runtime_dir,
+            "demo.runtime",
+            "2.4.0",
+            &[],
+            old_runtime_payload,
+        );
         let signing = SigningKey::from_bytes(&[27; 32]);
         let registry_root = root.join("signed-registry");
         publish_plugin_registry(
             &[
                 app_manifest,
+                consumer_manifest,
                 old_library_manifest,
                 library_manifest,
                 runtime_manifest,
+                old_runtime_manifest,
             ],
             &signing,
             &registry_root,
@@ -3978,8 +3998,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            // One signed index, three manifests in dependency order, and three payloads.
-            for _ in 0..7 {
+            // One signed index, five manifest reads (including the rejected higher library),
+            // then four selected payloads. This proves the resolver backtracks across sibling
+            // dependency constraints instead of failing after greedily selecting library 1.4.
+            for _ in 0..10 {
                 let (mut socket, peer) = listener.accept().await.unwrap();
                 assert!(peer.ip().is_loopback());
                 let mut request = Vec::new();
@@ -4024,21 +4046,25 @@ mod tests {
         server.await.unwrap();
 
         let fetched_app_path = output.join("demo.app/2.1.0/plugin.json");
-        let fetched_library_path = output.join("demo.library/1.4.2/plugin.json");
-        let fetched_runtime_path = output.join("demo.runtime/3.2.0/plugin.json");
+        let fetched_consumer_path = output.join("demo.consumer/1.0.0/plugin.json");
+        let fetched_library_path = output.join("demo.library/1.1.0/plugin.json");
+        let fetched_runtime_path = output.join("demo.runtime/2.4.0/plugin.json");
         let fetched_app: ExternalPluginSource =
             serde_json::from_slice(&fs::read(&fetched_app_path).unwrap()).unwrap();
+        let fetched_consumer: ExternalPluginSource =
+            serde_json::from_slice(&fs::read(&fetched_consumer_path).unwrap()).unwrap();
         let fetched_library: ExternalPluginSource =
             serde_json::from_slice(&fs::read(&fetched_library_path).unwrap()).unwrap();
         let fetched_runtime: ExternalPluginSource =
             serde_json::from_slice(&fs::read(&fetched_runtime_path).unwrap()).unwrap();
+        assert_eq!(fetched_app.dependencies.get("demo.library").unwrap(), "*");
         assert_eq!(
-            fetched_app.dependencies.get("demo.library").unwrap(),
-            "^1.0"
+            fetched_consumer.dependencies.get("demo.runtime").unwrap(),
+            "^2.0"
         );
         assert_eq!(
             fetched_library.dependencies.get("demo.runtime").unwrap(),
-            "^3.0"
+            "^2.0"
         );
         assert_eq!(fetched_app.payload, PathBuf::from("payload"));
         assert_eq!(fetched_library.payload, PathBuf::from("payload"));
@@ -4048,14 +4074,19 @@ mod tests {
             app_payload
         );
         assert_eq!(
-            fs::read(output.join("demo.library/1.4.2/payload")).unwrap(),
-            library_payload
+            fs::read(output.join("demo.consumer/1.0.0/payload")).unwrap(),
+            consumer_payload
         );
         assert_eq!(
-            fs::read(output.join("demo.runtime/3.2.0/payload")).unwrap(),
-            runtime_payload
+            fs::read(output.join("demo.library/1.1.0/payload")).unwrap(),
+            old_library_payload
         );
-        assert!(!output.join("demo.library/1.1.0").exists());
+        assert_eq!(
+            fs::read(output.join("demo.runtime/2.4.0/payload")).unwrap(),
+            old_runtime_payload
+        );
+        assert!(!output.join("demo.library/1.4.2").exists());
+        assert!(!output.join("demo.runtime/3.2.0").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
