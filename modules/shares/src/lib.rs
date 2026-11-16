@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 const SHARES_NAMESPACE: &str = "shares";
 const SAMBA_ACCOUNTS_NAMESPACE: &str = "shares.samba.accounts";
@@ -121,9 +122,11 @@ impl UnixSocketShareApplier {
 #[async_trait]
 impl SambaAccountApplier for UnixSocketShareApplier {
     async fn apply_account(&self, account: SambaAccountApply) -> Result<()> {
-        let request = serde_json::to_vec(&PrivilegedRequest::ApplySambaAccounts {
-            accounts: vec![account],
-        })?;
+        let request = Zeroizing::new(serde_json::to_vec(
+            &PrivilegedRequest::ApplySambaAccounts {
+                accounts: vec![account],
+            },
+        )?);
         if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
             bail!("Samba account request exceeds the privileged helper limit")
         }
@@ -131,7 +134,7 @@ impl SambaAccountApplier for UnixSocketShareApplier {
             let mut stream = tokio::net::UnixStream::connect(&self.socket)
                 .await
                 .map_err(|error| anyhow!("connect to privileged Samba helper: {error}"))?;
-            stream.write_all(&request).await?;
+            stream.write_all(request.as_slice()).await?;
             stream.shutdown().await?;
             let mut response = Vec::new();
             stream
@@ -895,7 +898,7 @@ mod tests {
             self.active
                 .lock()
                 .unwrap()
-                .insert(account.username.clone(), account.password);
+                .insert(account.username.clone(), account.password.clone());
             if self
                 .fail_next_provision_after_commit
                 .swap(false, Ordering::SeqCst)
