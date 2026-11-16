@@ -15,6 +15,9 @@ extern crate self as homekhelper_wasm_sdk;
 /// default `std` feature so derived request/response types remain usable in no-std guests.
 pub use serde;
 
+mod ui;
+pub use ui::{Component, ComponentTreeError, FormField, TabItem, encode_component_tree_result};
+
 /// Error returned when an operation JSON payload is invalid or exceeds the host ABI limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JsonPayloadError {

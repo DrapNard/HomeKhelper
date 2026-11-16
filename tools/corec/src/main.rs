@@ -8,7 +8,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     future::Future,
     io::{Read, Write},
@@ -961,6 +961,24 @@ fn validate_plugin_dependency_graph(
     Ok(())
 }
 
+/// A recoverable solver condition. A malformed manifest, failed digest, or failed registry
+/// request must never be treated as a reason to silently downgrade; only an incompatible version
+/// bound or a dependency cycle may cause the resolver to try the next signed candidate.
+#[derive(Debug)]
+struct RegistryDependencyConflict(String);
+
+impl std::fmt::Display for RegistryDependencyConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RegistryDependencyConflict {}
+
+fn registry_dependency_conflict(message: impl Into<String>) -> anyhow::Error {
+    RegistryDependencyConflict(message.into()).into()
+}
+
 fn resolve_registry_dependency<'a>(
     client: &'a reqwest::Client,
     index_url: &'a Url,
@@ -972,21 +990,24 @@ fn resolve_registry_dependency<'a>(
 ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
         if visiting.contains(&plugin_id) {
-            bail!("plugin dependency cycle includes {plugin_id}")
+            return Err(registry_dependency_conflict(format!(
+                "plugin dependency cycle includes {plugin_id}"
+            )));
         }
         if let Some(existing) = selected.get(&plugin_id) {
             let version = semver::Version::parse(&existing.package.version)?;
             if !requirement.matches(&version) {
-                bail!(
+                return Err(registry_dependency_conflict(format!(
                     "plugin dependency conflict: selected {} {} does not satisfy {requirement}",
-                    plugin_id,
-                    version
-                )
+                    plugin_id, version
+                )));
             }
             return Ok(());
         }
         if selected.len() >= MAX_PLUGIN_CLOSURE_PACKAGES {
-            bail!("plugin dependency closure exceeds its package limit")
+            return Err(registry_dependency_conflict(
+                "plugin dependency closure exceeds its package limit",
+            ));
         }
 
         let mut candidates = registry
@@ -1001,8 +1022,10 @@ fn resolve_registry_dependency<'a>(
             })
             .collect::<Vec<_>>();
         candidates.sort_by(|left, right| right.1.cmp(&left.1));
-        let Some((package, version)) = candidates.first().cloned() else {
-            bail!("signed registry has no {plugin_id} package matching {requirement}")
+        let Some((_, version)) = candidates.first().cloned() else {
+            return Err(registry_dependency_conflict(format!(
+                "signed registry has no {plugin_id} package matching {requirement}"
+            )));
         };
         if candidates
             .get(1)
@@ -1010,66 +1033,87 @@ fn resolve_registry_dependency<'a>(
         {
             bail!("signed registry has ambiguous equal-precedence versions for {plugin_id}")
         }
+        let mut last_conflict = None;
+        for (package, _) in candidates {
+            // Keep snapshots small: package sources can be 1 MiB each, while package identities
+            // and the active recursion stack are bounded to 256 entries. A failed attempt only
+            // ever appends selections, so retaining this identity set precisely restores state.
+            let selected_before = selected.keys().cloned().collect::<BTreeSet<_>>();
+            let visiting_before = visiting.clone();
+            let attempt = async {
+                let manifest_url = registry_resource_url(index_url, &package.manifest_path)?;
+                let manifest_bytes = response_bytes_bounded(
+                    client.get(manifest_url).send().await?,
+                    MAX_PLUGIN_MANIFEST_BYTES,
+                )
+                .await?;
+                if hex(&Sha256::digest(&manifest_bytes)) != package.manifest_sha256 {
+                    bail!("registry plugin manifest digest does not match its signed index")
+                }
+                let source: ExternalPluginSource = serde_json::from_slice(&manifest_bytes)
+                    .context("parse dependency plugin manifest")?;
+                if source.format_version != 1
+                    || source.plugin_api_version != EXTERNAL_PLUGIN_API_VERSION
+                    || source.id != package.id
+                    || source.version != package.version
+                    || source.payload.to_string_lossy() != package.payload_path
+                {
+                    bail!("dependency plugin manifest does not match its signed registry entry")
+                }
+                validate_publish_source(&source)?;
+                validate_registry_path(&package.payload_path)?;
+                if source.dependencies.len() > registry.packages.len() {
+                    bail!("plugin dependency closure exceeds the signed registry package limit")
+                }
 
-        let manifest_url = registry_resource_url(index_url, &package.manifest_path)?;
-        let manifest_bytes = response_bytes_bounded(
-            client.get(manifest_url).send().await?,
-            MAX_PLUGIN_MANIFEST_BYTES,
-        )
-        .await?;
-        if hex(&Sha256::digest(&manifest_bytes)) != package.manifest_sha256 {
-            bail!("registry plugin manifest digest does not match its signed index")
+                let dependencies = source
+                    .dependencies
+                    .iter()
+                    .map(|(dependency, range)| {
+                        Ok((
+                            dependency.clone(),
+                            semver::VersionReq::parse(range).with_context(|| {
+                                format!("invalid version requirement for {dependency}")
+                            })?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                selected.insert(
+                    plugin_id.clone(),
+                    ResolvedRegistryPlugin {
+                        package: package.clone(),
+                        source,
+                        manifest_bytes,
+                    },
+                );
+                visiting.insert(plugin_id.clone());
+                for (dependency, requirement) in dependencies {
+                    resolve_registry_dependency(
+                        client,
+                        index_url,
+                        registry,
+                        dependency,
+                        requirement,
+                        selected,
+                        visiting,
+                    )
+                    .await?;
+                }
+                visiting.remove(&plugin_id);
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            match attempt {
+                Ok(()) => return Ok(()),
+                Err(error) if error.downcast_ref::<RegistryDependencyConflict>().is_some() => {
+                    selected.retain(|id, _| selected_before.contains(id));
+                    *visiting = visiting_before;
+                    last_conflict = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let source: ExternalPluginSource =
-            serde_json::from_slice(&manifest_bytes).context("parse dependency plugin manifest")?;
-        if source.format_version != 1
-            || source.plugin_api_version != EXTERNAL_PLUGIN_API_VERSION
-            || source.id != package.id
-            || source.version != package.version
-            || source.payload.to_string_lossy() != package.payload_path
-        {
-            bail!("dependency plugin manifest does not match its signed registry entry")
-        }
-        validate_publish_source(&source)?;
-        validate_registry_path(&package.payload_path)?;
-        if source.dependencies.len() > registry.packages.len() {
-            bail!("plugin dependency closure exceeds the signed registry package limit")
-        }
-
-        let dependencies = source
-            .dependencies
-            .iter()
-            .map(|(dependency, range)| {
-                Ok((
-                    dependency.clone(),
-                    semver::VersionReq::parse(range)
-                        .with_context(|| format!("invalid version requirement for {dependency}"))?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        selected.insert(
-            plugin_id.clone(),
-            ResolvedRegistryPlugin {
-                package: package.clone(),
-                source,
-                manifest_bytes,
-            },
-        );
-        visiting.insert(plugin_id.clone());
-        for (dependency, requirement) in dependencies {
-            resolve_registry_dependency(
-                client,
-                index_url,
-                registry,
-                dependency,
-                requirement,
-                selected,
-                visiting,
-            )
-            .await?;
-        }
-        visiting.remove(&plugin_id);
-        Ok(())
+        Err(last_conflict.expect("at least one matching registry candidate was attempted"))
     })
 }
 
