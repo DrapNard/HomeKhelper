@@ -1138,7 +1138,7 @@ impl EncryptedVaultStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         create_private_directory(&root)?;
-        let master_key = load_or_create_master_key(&root.join(Self::MASTER_KEY_FILE))?;
+        let master_key = load_or_create_master_key(&root, &root.join(Self::MASTER_KEY_FILE))?;
         Ok(Self { root, master_key })
     }
 
@@ -1175,10 +1175,9 @@ impl EncryptedVaultStore {
             }
         }
         let master_path = root.join(Self::MASTER_KEY_FILE);
-        if !master_path.exists() {
-            bail!("encrypted vault master key does not exist")
-        }
-        let master_key = load_or_create_master_key(&master_path)?;
+        // Recovery/export must never initialize a missing or concurrently removed key. The
+        // normal constructor is allowed to create one; opening an existing vault is read-only.
+        let master_key = load_existing_master_key(&master_path)?;
         Ok(Self { root, master_key })
     }
 
@@ -2463,18 +2462,14 @@ fn restrict_file_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn load_or_create_master_key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+fn load_or_create_master_key(root: &Path, path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     if path.exists() {
-        reject_symlink(path)?;
-        require_private_file(path)?;
-        let mut key = Zeroizing::new([0_u8; 32]);
-        let mut file = std::fs::File::open(path).context("open encrypted vault master key")?;
-        file.read_exact(&mut key[..])
-            .context("read encrypted vault master key")?;
-        if file.read(&mut [0_u8; 1])? != 0 {
-            bail!("encrypted vault master key has an invalid length")
-        }
-        return Ok(key);
+        return load_existing_master_key(path);
+    }
+    if !collect_vault_records(root)?.is_empty() {
+        bail!(
+            "encrypted vault master key is missing while secret records remain; recover the vault before opening it"
+        )
     }
     let mut key = Zeroizing::new([0_u8; 32]);
     random_fill(&mut key[..])
@@ -2482,10 +2477,35 @@ fn load_or_create_master_key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     match private_create_new(path, &key[..]) {
         Ok(()) => Ok(key),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            load_or_create_master_key(path)
+            load_existing_master_key(path)
         }
         Err(error) => Err(error).context("write encrypted vault master key"),
     }
+}
+
+fn load_existing_master_key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    reject_symlink(path)?;
+    let mut file = std::fs::File::open(path).context("open encrypted vault master key")?;
+    let metadata = file
+        .metadata()
+        .context("inspect encrypted vault master key")?;
+    if !metadata.is_file() {
+        bail!("encrypted vault master key must be a regular file")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            bail!("encrypted vault master key permissions are too broad")
+        }
+    }
+    let mut key = Zeroizing::new([0_u8; 32]);
+    file.read_exact(&mut key[..])
+        .context("read encrypted vault master key")?;
+    if file.read(&mut [0_u8; 1])? != 0 {
+        bail!("encrypted vault master key has an invalid length")
+    }
+    Ok(key)
 }
 
 fn private_create_new(path: &Path, value: &[u8]) -> std::io::Result<()> {
@@ -2944,6 +2964,34 @@ mod tests {
         *ciphertext.last_mut().unwrap() ^= 1;
         std::fs::write(path, ciphertext).unwrap();
         assert!(store.get("oidc", "client").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_vault_master_key_fails_closed_until_recovery() {
+        let root = temporary_vault_root();
+        let recovery_key = [0x9a; 32];
+        let store = EncryptedVaultStore::new(&root).unwrap();
+        store
+            .put("oidc", "client", b"still-recoverable-secret")
+            .await
+            .unwrap();
+        store.configure_recovery_key(&recovery_key).unwrap();
+        let master_path = root.join(EncryptedVaultStore::MASTER_KEY_FILE);
+        drop(store);
+        std::fs::remove_file(&master_path).unwrap();
+
+        assert!(EncryptedVaultStore::open_existing(&root).is_err());
+        assert!(!master_path.exists());
+        assert!(EncryptedVaultStore::new(&root).is_err());
+        assert!(!master_path.exists());
+        assert!(root.join("oidc/client.secret").is_file());
+
+        let recovered = EncryptedVaultStore::recover(&root, &recovery_key).unwrap();
+        assert_eq!(
+            recovered.get("oidc", "client").await.unwrap(),
+            Some(b"still-recoverable-secret".to_vec())
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
