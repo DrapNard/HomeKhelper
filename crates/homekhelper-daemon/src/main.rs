@@ -99,6 +99,8 @@ use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_ups::UpsPlugin;
 use homekhelper_module_vpn_core::VpnCorePlugin;
+#[cfg(target_os = "linux")]
+use homekhelper_module_vpn_dns::UnixSocketTailnetLinkDnsApplier;
 use homekhelper_module_vpn_dns::VpnDnsPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_wireguard::{UnixSocketWireGuardApplier, WireGuardPlugin};
@@ -2116,11 +2118,19 @@ async fn main() -> Result<()> {
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("secrets");
-    core.plugins
-        .register(Arc::new(VpnDnsPlugin::with_secret_store(Arc::from(
-            platform_default(vpn_dns_secrets_root),
-        ))))
-        .await?;
+    let vpn_dns_secrets: Arc<dyn SecretStore> = Arc::from(platform_default(vpn_dns_secrets_root));
+    #[cfg(target_os = "linux")]
+    let vpn_dns = if let Some(socket) = config.privileged_socket.as_ref() {
+        VpnDnsPlugin::with_secret_store_and_tailnet_link_applier(
+            vpn_dns_secrets,
+            Arc::new(UnixSocketTailnetLinkDnsApplier::new(socket)),
+        )
+    } else {
+        VpnDnsPlugin::with_secret_store(vpn_dns_secrets)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let vpn_dns = VpnDnsPlugin::with_secret_store(vpn_dns_secrets);
+    core.plugins.register(Arc::new(vpn_dns)).await?;
     #[cfg(target_os = "linux")]
     if config.caddy_runtime {
         if caddy_available() {

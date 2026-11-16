@@ -8,20 +8,21 @@ use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerRuntime, ContainerVolume,
     ContainerVolumeBtrfsCompression, ExternalFirewallBinding, HelperPaths, HostFilesystemEntry,
-    LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksOpenCommand,
-    LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand,
-    LuksStatusCommand, ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease,
-    ManagedBackupSnapshotLeaseSummary, ManagedBackupSnapshotOrphanSummary,
-    ManagedBackupVolumeSource, ManagedStorageFilesystem, ManagedStorageMount, ManagedVolumeCopy,
-    ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumeRetirement,
-    ManagedVolumeRoot, OPENVSCODE_HELPER_ACTION_TIMEOUT, OpenVpnClientApply, OpenVpnClientDnsApply,
-    OpenVpnServerApply, OpenVsCodeAction, OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction,
-    PrivilegedRequest, PrivilegedResponse, SambaAccountApply, ShareDefinition, ShareProvider,
-    StorageFilesystemFormat, StorageFormatCommand, StorageMountCommand, StorageUnmountCommand,
-    SystemActions, WireGuardInterfaceApply, handle_request, plan, redact_openvscode_diagnostic,
-    request_from_reader, validate_openvscode_endpoint,
+    LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksOpenAndMountCommand,
+    LuksOpenCommand, LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand,
+    LuksRotateRecoveryKeyCommand, LuksStatusCommand, ManagedBackupSnapshotCleanup,
+    ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
+    ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
+    ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback,
+    ManagedVolumeRetirement, ManagedVolumeRoot, OPENVSCODE_HELPER_ACTION_TIMEOUT,
+    OpenVpnClientApply, OpenVpnClientDnsApply, OpenVpnServerApply, OpenVsCodeAction,
+    OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction, PrivilegedRequest, PrivilegedResponse,
+    SambaAccountApply, ShareDefinition, ShareProvider, StorageFilesystemFormat,
+    StorageFormatCommand, StorageMountCommand, StorageMountRecoveryCommand, StorageUnmountCommand,
+    SystemActions, TailnetDnsApply, WireGuardInterfaceApply, handle_request, plan,
+    redact_openvscode_diagnostic, request_from_reader, validate_openvscode_endpoint,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
 use std::{
@@ -43,6 +44,7 @@ use std::{
 /// deletable one.
 const PRIVILEGED_STATE_DIRECTORY: &str = "/var/lib/homekhelper-privileged";
 const WIREGUARD_OWNERSHIP_FILE: &str = "/var/lib/homekhelper-privileged/wireguard-interfaces";
+const TAILNET_DNS_STATE_FILE: &str = "/var/lib/homekhelper-privileged/tailnet-dns.json";
 const LEGACY_WIREGUARD_OWNERSHIP_FILE: &str =
     "/var/lib/homekhelper/privileged-wireguard-interfaces";
 /// Administrator-owned registry of named managed container storage roots. The daemon can select
@@ -848,10 +850,104 @@ struct WireGuardRuntimeSnapshot {
     dns: Option<WireGuardDnsSnapshot>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 struct WireGuardDnsSnapshot {
     resolvers: Vec<std::net::IpAddr>,
     domains: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct TailnetDnsManagedState {
+    tailnet_self_id: String,
+    previous: WireGuardDnsSnapshot,
+    applied: WireGuardDnsSnapshot,
+}
+
+#[derive(Deserialize)]
+struct TailnetStatusIdentity {
+    #[serde(rename = "BackendState")]
+    backend_state: String,
+    #[serde(rename = "Self")]
+    self_node: Option<TailnetSelfNode>,
+}
+
+#[derive(Deserialize)]
+struct TailnetSelfNode {
+    #[serde(rename = "ID")]
+    id: String,
+    #[serde(rename = "TailscaleIPs")]
+    ips: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedTailnetIdentity {
+    self_id: String,
+    ips: BTreeSet<std::net::IpAddr>,
+}
+
+fn parse_tailnet_identity(bytes: &[u8]) -> Result<VerifiedTailnetIdentity> {
+    if bytes.len() > 1024 * 1024 {
+        bail!("Tailnet status response exceeds the size limit")
+    }
+    let status: TailnetStatusIdentity =
+        serde_json::from_slice(bytes).context("parse local Tailnet identity status")?;
+    let self_node = status
+        .self_node
+        .context("local Tailnet identity is unavailable")?;
+    let ips: BTreeSet<_> = self_node
+        .ips
+        .iter()
+        .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+        .filter(|ip| is_tailnet_ip(*ip))
+        .collect();
+    if status.backend_state != "Running" || !valid_tailnet_self_id(&self_node.id) || ips.is_empty()
+    {
+        bail!("local Tailnet identity is not verified and running")
+    }
+    Ok(VerifiedTailnetIdentity {
+        self_id: self_node.id,
+        ips,
+    })
+}
+
+fn valid_tailnet_self_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn is_tailnet_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]),
+        std::net::IpAddr::V6(ip) => ip.octets()[..6] == [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0],
+    }
+}
+
+fn verified_tailnet_identity() -> Result<VerifiedTailnetIdentity> {
+    let mut command = system_command("/usr/bin/tailscale")
+        .args(["status", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start local Tailnet identity check")?;
+    let stdout = command
+        .stdout
+        .take()
+        .context("capture local Tailnet identity status")?;
+    let capture = std::thread::spawn(move || drain_bounded(stdout, 1024 * 1024));
+    let status = wait_for_child_with_timeout(
+        &mut command,
+        Duration::from_secs(2),
+        "local Tailnet identity check",
+    )?;
+    if !status.success() {
+        let _ = capture.join();
+        bail!("local Tailnet identity check failed")
+    }
+    let output = join_capture(capture, "local Tailnet identity status")?;
+    if output.exceeded {
+        bail!("local Tailnet identity status exceeds the size limit")
+    }
+    parse_tailnet_identity(&output.bytes)
 }
 
 trait WireGuardDnsApplier: Send + Sync {
@@ -907,6 +1003,198 @@ impl WireGuardDnsApplier for ResolvectlWireGuardDnsApplier {
             "revert HomeKhelper WireGuard link DNS",
         )
     }
+}
+
+fn read_tailnet_dns_state_at(
+    path: &Path,
+    require_root_owner: bool,
+) -> Result<Option<TailnetDnsManagedState>> {
+    let Some(file) = open_checked_state_file(path, require_root_owner)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > 64 * 1024 {
+        bail!("managed Tailnet DNS state exceeds the size limit")
+    }
+    Ok(Some(
+        serde_json::from_slice(&bytes).context("parse managed Tailnet DNS state")?,
+    ))
+}
+
+fn publish_tailnet_dns_state_at(
+    path: &Path,
+    state: &TailnetDnsManagedState,
+    require_root_owner: bool,
+) -> Result<()> {
+    publish_privileged_state(path, &serde_json::to_vec(state)?, require_root_owner)
+}
+
+fn restore_link_dns(
+    applier: &dyn WireGuardDnsApplier,
+    interface: &str,
+    snapshot: &WireGuardDnsSnapshot,
+) -> Result<()> {
+    if snapshot.resolvers.is_empty() && snapshot.domains.is_empty() {
+        applier.revert(interface)
+    } else {
+        applier.apply(interface, snapshot)
+    }
+}
+
+fn apply_tailnet_dns_at(
+    path: &Path,
+    require_root_owner: bool,
+    self_id: &str,
+    settings: &TailnetDnsApply,
+    applier: &dyn WireGuardDnsApplier,
+) -> Result<()> {
+    if !valid_tailnet_self_id(self_id) {
+        bail!("verified Tailnet identity is invalid")
+    }
+    let before = applier
+        .snapshot("tailscale0")?
+        .context("systemd-resolved is required for local Tailnet DNS")?;
+    let existing = read_tailnet_dns_state_at(path, require_root_owner)?;
+    let previous = if let Some(existing) = existing {
+        if existing.tailnet_self_id != self_id {
+            bail!("Tailnet identity changed; clear the existing DNS assignment before applying")
+        }
+        if before != existing.applied {
+            bail!("Tailnet link DNS changed outside HomeKhelper; refusing to overwrite it")
+        }
+        existing.previous
+    } else {
+        before.clone()
+    };
+    let applied = WireGuardDnsSnapshot {
+        resolvers: settings.resolvers.clone(),
+        domains: settings
+            .domains
+            .iter()
+            .map(|domain| {
+                if domain.starts_with('~') {
+                    domain.clone()
+                } else {
+                    format!("~{domain}")
+                }
+            })
+            .collect(),
+    };
+    if let Err(error) = applier.apply("tailscale0", &applied) {
+        return match restore_link_dns(applier, "tailscale0", &before) {
+            Ok(()) => {
+                Err(error).context("Tailnet DNS apply failed and prior link state was restored")
+            }
+            Err(rollback) => Err(error).context(format!(
+                "Tailnet DNS apply failed; prior link-state rollback also failed: {rollback:#}"
+            )),
+        };
+    }
+    let state = TailnetDnsManagedState {
+        tailnet_self_id: self_id.to_owned(),
+        previous,
+        applied,
+    };
+    if let Err(error) = publish_tailnet_dns_state_at(path, &state, require_root_owner) {
+        return match restore_link_dns(applier, "tailscale0", &before) {
+            Ok(()) => Err(error)
+                .context("could not persist Tailnet DNS ownership; prior link state was restored"),
+            Err(rollback) => Err(error).context(format!(
+                "could not persist Tailnet DNS ownership; rollback also failed: {rollback:#}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn clear_tailnet_dns_at(
+    path: &Path,
+    require_root_owner: bool,
+    self_id: &str,
+    applier: &dyn WireGuardDnsApplier,
+) -> Result<()> {
+    let state = read_tailnet_dns_state_at(path, require_root_owner)?
+        .context("no HomeKhelper Tailnet DNS assignment is recorded")?;
+    if state.tailnet_self_id != self_id {
+        bail!("Tailnet identity changed; refusing to restore a different node's DNS snapshot")
+    }
+    let current = applier
+        .snapshot("tailscale0")?
+        .context("systemd-resolved is required to clear local Tailnet DNS")?;
+    if current != state.applied {
+        bail!("Tailnet link DNS changed outside HomeKhelper; refusing to clear it")
+    }
+    if let Err(error) = restore_link_dns(applier, "tailscale0", &state.previous) {
+        return match applier.apply("tailscale0", &state.applied) {
+            Ok(()) => Err(error).context("restoring prior Tailnet DNS failed; managed settings were reapplied"),
+            Err(rollback) => Err(error).context(format!(
+                "restoring prior Tailnet DNS failed and reapplying managed settings also failed: {rollback:#}"
+            )),
+        };
+    }
+    if let Err(error) = fs::remove_file(path)
+        .context("remove Tailnet DNS ownership snapshot")
+        .and_then(|()| {
+            File::open(path.parent().context("Tailnet DNS state has no parent")?)?.sync_all()?;
+            Ok(())
+        })
+    {
+        return match applier.apply("tailscale0", &state.applied) {
+            Ok(()) => {
+                let persist = publish_tailnet_dns_state_at(path, &state, require_root_owner);
+                match persist {
+                    Ok(()) => Err(error).context(
+                        "could not remove Tailnet DNS ownership snapshot; managed settings were restored",
+                    ),
+                    Err(rollback) => Err(error).context(format!(
+                        "could not remove Tailnet DNS ownership snapshot and could not restore it: {rollback:#}"
+                    )),
+                }
+            }
+            Err(rollback) => Err(error).context(format!(
+                "could not remove Tailnet DNS ownership snapshot; reapplying managed settings failed: {rollback:#}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn verify_tailnet_dns_link() -> Result<String> {
+    let identity = verified_tailnet_identity()?;
+    let output = system_command("/usr/sbin/ip")
+        .args(["link", "show", "dev", "tailscale0"])
+        .output()
+        .context("inspect verified Tailnet interface")?;
+    if !output.status.success() {
+        bail!("verified Tailnet interface tailscale0 is unavailable")
+    }
+    let link = String::from_utf8_lossy(&output.stdout);
+    let flags = link
+        .split_once('<')
+        .and_then(|(_, remainder)| remainder.split_once('>'))
+        .map(|(flags, _)| flags.split(',').any(|flag| flag == "UP"))
+        .unwrap_or(false);
+    if !flags {
+        bail!("verified Tailnet interface tailscale0 is not up")
+    }
+    let addresses = system_command("/usr/sbin/ip")
+        .args(["-o", "address", "show", "dev", "tailscale0"])
+        .output()
+        .context("verify addresses on local Tailnet interface")?;
+    if !addresses.status.success() {
+        bail!("could not verify addresses on local Tailnet interface")
+    }
+    let link_ips: BTreeSet<_> = String::from_utf8_lossy(&addresses.stdout)
+        .split_ascii_whitespace()
+        .filter_map(|word| word.split('/').next())
+        .filter_map(|word| word.parse::<std::net::IpAddr>().ok())
+        .filter(|ip| is_tailnet_ip(*ip))
+        .collect();
+    if identity.ips.is_disjoint(&link_ips) {
+        bail!("tailscale0 does not contain an address from the verified local Tailnet identity")
+    }
+    Ok(identity.self_id)
 }
 
 fn run_resolvectl(arguments: &[String], action: &str) -> Result<()> {
@@ -2342,6 +2630,27 @@ impl SystemActions for LinuxActions {
         clear_openvpn_client_dns(id, runtime_directory)
     }
 
+    fn apply_tailnet_dns(&self, settings: &TailnetDnsApply) -> Result<()> {
+        let self_id = verify_tailnet_dns_link()?;
+        apply_tailnet_dns_at(
+            Path::new(TAILNET_DNS_STATE_FILE),
+            true,
+            &self_id,
+            settings,
+            &ResolvectlWireGuardDnsApplier,
+        )
+    }
+
+    fn clear_tailnet_dns(&self) -> Result<()> {
+        let self_id = verify_tailnet_dns_link()?;
+        clear_tailnet_dns_at(
+            Path::new(TAILNET_DNS_STATE_FILE),
+            true,
+            &self_id,
+            &ResolvectlWireGuardDnsApplier,
+        )
+    }
+
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
         let operation_locks = if matches!(
             &request.action,
@@ -2819,6 +3128,58 @@ impl SystemActions for LinuxActions {
             bail!("LUKS mapper did not become active")
         }
         Ok(false)
+    }
+
+    fn open_luks_and_mount(
+        &self,
+        command: &LuksOpenAndMountCommand,
+    ) -> Result<(PathBuf, bool, bool)> {
+        verify_luks_device_identity(&command.device, &command.device_identity)?;
+        let existing_mount = list_managed_storage_mounts()?
+            .into_iter()
+            .find(|mount| mount.id == command.mount.id);
+        if existing_mount.as_ref().is_some_and(|mount| {
+            mount.filesystem_uuid != command.mount.filesystem_uuid
+                || mount.filesystem != command.mount.filesystem
+        }) {
+            bail!("storage mount id is already registered to a different encrypted filesystem")
+        }
+        let already_mounted = existing_mount.as_ref().is_some_and(|mount| mount.mounted);
+        let already_open = self.open_luks(&LuksOpenCommand {
+            device: command.device.clone(),
+            device_identity: command.device_identity.clone(),
+            mapper: command.mapper.clone(),
+            key: command.key.clone(),
+        })?;
+        let result = (|| {
+            verify_luks_filesystem_matches_mount(command)?;
+            if existing_mount.is_some() {
+                recover_managed_storage_mount(&StorageMountRecoveryCommand {
+                    id: command.mount.id.clone(),
+                })
+                .map(|(mount_path, _)| mount_path)
+            } else {
+                mount_managed_storage(&command.mount)
+            }
+        })();
+        match result {
+            Ok(mount_path) => Ok((mount_path, already_open, already_mounted)),
+            Err(error) if already_open => Err(error).context(
+                "encrypted filesystem was already open; mount failed and the mapper was left open",
+            ),
+            Err(error) => match self.close_luks(&LuksCloseCommand {
+                device: command.device.clone(),
+                device_identity: command.device_identity.clone(),
+                mapper: command.mapper.clone(),
+            }) {
+                Ok(_) => {
+                    Err(error).context("encrypted mount failed; newly opened mapper was closed")
+                }
+                Err(rollback_error) => Err(error).context(format!(
+                    "encrypted mount failed and mapper rollback also failed: {rollback_error:#}"
+                )),
+            },
+        }
     }
 
     fn close_luks(&self, command: &LuksCloseCommand) -> Result<bool> {
@@ -4901,6 +5262,73 @@ fn luks_mapper_status(device: &Path, identity: &str, mapper: &str) -> Result<boo
     }
     verify_luks_device_identity(device, identity)?;
     Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_luks_filesystem_matches_mount(command: &LuksOpenAndMountCommand) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mapper_path = Path::new("/dev/mapper").join(&command.mapper);
+    let output = system_command("/usr/sbin/blkid")
+        .args([
+            "--cache-file",
+            "/dev/null",
+            "--probe",
+            "--output",
+            "export",
+            "--",
+        ])
+        .arg(&mapper_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .context("inspect filesystem inside the opened LUKS mapper")?;
+    if !output.status.success() || output.stdout.len() > 64 * 1024 {
+        bail!("opened LUKS mapper does not contain a supported filesystem")
+    }
+    let text = std::str::from_utf8(&output.stdout)
+        .context("filesystem metadata from opened LUKS mapper is not UTF-8")?;
+    let mut uuid = None;
+    let mut filesystem = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("UUID=") {
+            if uuid.replace(value).is_some() {
+                bail!("opened LUKS mapper reports duplicate filesystem UUID metadata")
+            }
+        } else if let Some(value) = line.strip_prefix("TYPE=")
+            && filesystem.replace(value).is_some()
+        {
+            bail!("opened LUKS mapper reports duplicate filesystem type metadata")
+        } else if let Some(value) = line.strip_prefix("TYPE=") {
+            filesystem = Some(value);
+        }
+    }
+    if !uuid.is_some_and(|actual| actual.eq_ignore_ascii_case(&command.mount.filesystem_uuid)) {
+        bail!("filesystem UUID does not belong to the opened LUKS mapper")
+    }
+    let expected_type = match &command.mount.filesystem {
+        ManagedStorageFilesystem::Btrfs => "btrfs",
+        ManagedStorageFilesystem::Ext4 => "ext4",
+        ManagedStorageFilesystem::Ntfs3 => "ntfs",
+    };
+    if filesystem != Some(expected_type) {
+        bail!("filesystem type does not match the selected LUKS mount request")
+    }
+
+    let mapper_metadata = fs::metadata(&mapper_path).context("inspect opened LUKS mapper")?;
+    if !mapper_metadata.file_type().is_block_device() {
+        bail!("opened LUKS mapper is not a block device")
+    }
+    let uuid_path =
+        Path::new("/dev/disk/by-uuid").join(command.mount.filesystem_uuid.to_ascii_lowercase());
+    let uuid_metadata = fs::metadata(&uuid_path)
+        .context("resolve the requested filesystem UUID to a live device")?;
+    if !uuid_metadata.file_type().is_block_device()
+        || uuid_metadata.rdev() != mapper_metadata.rdev()
+    {
+        bail!("filesystem UUID does not resolve uniquely to the opened LUKS mapper")
+    }
+    Ok(())
 }
 
 fn storage_mounts_present(value: &serde_json::Value) -> bool {
@@ -8237,6 +8665,7 @@ fn main() -> Result<()> {
                 }
                 response @ (PrivilegedResponse::LuksFormatted { .. }
                 | PrivilegedResponse::LuksOpened { .. }
+                | PrivilegedResponse::LuksMounted { .. }
                 | PrivilegedResponse::LuksClosed { .. }
                 | PrivilegedResponse::LuksStatus { .. }
                 | PrivilegedResponse::LuksKeyRotated { .. }
@@ -9753,6 +10182,7 @@ mod tests {
     struct FakeWireGuardDnsApplier {
         links: std::sync::Mutex<BTreeMap<String, WireGuardDnsSnapshot>>,
         events: std::sync::Mutex<Vec<String>>,
+        fail_next_apply: std::sync::Mutex<bool>,
     }
 
     impl WireGuardDnsApplier for FakeWireGuardDnsApplier {
@@ -9765,6 +10195,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("apply:{interface}"));
+            if std::mem::take(&mut *self.fail_next_apply.lock().unwrap()) {
+                self.links.lock().unwrap().insert(
+                    interface.into(),
+                    WireGuardDnsSnapshot {
+                        resolvers: vec!["203.0.113.53".parse().unwrap()],
+                        domains: vec!["~partial.example.test".into()],
+                    },
+                );
+                bail!("injected resolvectl apply failure")
+            }
             self.links
                 .lock()
                 .unwrap()
@@ -9780,6 +10220,97 @@ mod tests {
             self.links.lock().unwrap().remove(interface);
             Ok(())
         }
+    }
+
+    #[test]
+    fn tailnet_status_requires_running_self_identity_and_tailnet_ip() {
+        let valid = br#"{"BackendState":"Running","Self":{"ID":"node-123","TailscaleIPs":["100.90.0.12","fd7a:115c:a1e0::12"],"HostName":"server"},"Peer":null}"#;
+        let identity = parse_tailnet_identity(valid).unwrap();
+        assert_eq!(identity.self_id, "node-123");
+        assert!(identity.ips.contains(&"100.90.0.12".parse().unwrap()));
+
+        let stopped = br#"{"BackendState":"Stopped","Self":{"ID":"node-123","TailscaleIPs":["100.90.0.12"]}}"#;
+        assert!(parse_tailnet_identity(stopped).is_err());
+        let absent = br#"{"BackendState":"Running","Self":null}"#;
+        assert!(parse_tailnet_identity(absent).is_err());
+        let non_tailnet_ip = br#"{"BackendState":"Running","Self":{"ID":"node-123","TailscaleIPs":["192.168.1.2"]}}"#;
+        assert!(parse_tailnet_identity(non_tailnet_ip).is_err());
+
+        let opaque_id = br#"{"BackendState":"Running","Self":{"ID":"node:opaque/123+v2","TailscaleIPs":["100.90.0.13"]}}"#;
+        assert_eq!(
+            parse_tailnet_identity(opaque_id).unwrap().self_id,
+            "node:opaque/123+v2"
+        );
+        let whitespace_id =
+            br#"{"BackendState":"Running","Self":{"ID":"node id","TailscaleIPs":["100.90.0.13"]}}"#;
+        assert!(parse_tailnet_identity(whitespace_id).is_err());
+        let control_id = br#"{"BackendState":"Running","Self":{"ID":"node\nid","TailscaleIPs":["100.90.0.13"]}}"#;
+        assert!(parse_tailnet_identity(control_id).is_err());
+    }
+
+    #[test]
+    fn tailnet_dns_apply_restores_exact_snapshot_and_refuses_external_drift() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-tailnet-dns-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("tailnet-dns.json");
+        let applier = FakeWireGuardDnsApplier::default();
+        let previous = WireGuardDnsSnapshot {
+            resolvers: vec!["192.0.2.53".parse().unwrap()],
+            domains: vec!["~admin.example.test".into()],
+        };
+        let desired = TailnetDnsApply {
+            resolvers: vec!["100.64.0.53".parse().unwrap()],
+            domains: vec!["home.example.test".into()],
+        };
+        applier
+            .links
+            .lock()
+            .unwrap()
+            .insert("tailscale0".into(), previous.clone());
+
+        *applier.fail_next_apply.lock().unwrap() = true;
+        assert!(apply_tailnet_dns_at(&path, false, "node-123", &desired, &applier).is_err());
+        assert_eq!(
+            applier.snapshot("tailscale0").unwrap(),
+            Some(previous.clone())
+        );
+        assert!(read_tailnet_dns_state_at(&path, false).unwrap().is_none());
+
+        apply_tailnet_dns_at(&path, false, "node-123", &desired, &applier).unwrap();
+        let managed = applier.snapshot("tailscale0").unwrap().unwrap();
+        assert_eq!(managed.resolvers, desired.resolvers);
+        assert_eq!(managed.domains, ["~home.example.test"]);
+        let ownership = read_tailnet_dns_state_at(&path, false).unwrap().unwrap();
+        assert_eq!(ownership.tailnet_self_id, "node-123");
+        assert_eq!(ownership.previous, previous);
+
+        applier.links.lock().unwrap().insert(
+            "tailscale0".into(),
+            WireGuardDnsSnapshot {
+                resolvers: vec!["192.0.2.54".parse().unwrap()],
+                domains: vec!["~external.example.test".into()],
+            },
+        );
+        assert!(clear_tailnet_dns_at(&path, false, "node-123", &applier).is_err());
+        assert!(read_tailnet_dns_state_at(&path, false).unwrap().is_some());
+
+        applier
+            .links
+            .lock()
+            .unwrap()
+            .insert("tailscale0".into(), managed);
+        clear_tailnet_dns_at(&path, false, "node-123", &applier).unwrap();
+        assert_eq!(applier.snapshot("tailscale0").unwrap(), Some(previous));
+        assert!(read_tailnet_dns_state_at(&path, false).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

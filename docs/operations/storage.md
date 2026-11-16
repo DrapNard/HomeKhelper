@@ -268,8 +268,8 @@ distinct current and recovery credentials, `secret.use` authorization for both, 
 confirmation. The helper finds slots accepted by the recovery credential, removes only those slots
 using the separately verified current credential, confirms the current key remains valid, and
 supports a retry after a lost response. A removed credential remains in SecretStore until an
-administrator separately deletes it. Automatic mounting, boot-time unlock, and macOS/APFS LUKS
-support remain unimplemented. The installed `storage.luks` workspace provides guided recovery-key
+administrator separately deletes it. Boot-time unlock and macOS/APFS LUKS support remain
+unimplemented. The installed `storage.luks` workspace provides guided recovery-key
 enrollment, replacement, and removal using SecretStore references only; raw key material is never
 entered in the browser. Every mutation still requires fresh administrator elevation and the exact
 device confirmation.
@@ -288,6 +288,23 @@ rechecked around each removal, but after an unexpected interruption verify all t
 against the live device before taking further action; if the current and replacement keys work,
 retry with the same references. A failure before removal leaves the old recovery key in place.
 SecretStore entries are not changed automatically.
+
+For interactive use, `storage.luks/open_and_mount` can unlock the selected LUKS device and mount
+the filesystem inside its mapper in one elevated operation. It requires both the `storage.manage`
+permission for `storage:volume:<mount-id>` and `secret.use` for the selected key reference. The
+helper checks the live device identity, confirms the filesystem UUID and type belong to the opened
+mapper, rejects a UUID that does not resolve to that same mapper, and applies the existing fixed
+mount policy beneath `/mnt/homekhelper/storage/<mount-id>`. If verification or mount fails after a
+new mapper was opened, it attempts to close that mapper; if the mapper had already been open, it
+leaves it open and reports the mount failure. Unmount the managed volume before using the regular
+LUKS close operation.
+
+This interactive flow does not configure boot-time unlock. No persistent key reference or key
+material is added to the mount registry, and the current systemd mount restoration boundary cannot
+read SecretStore credentials. After reboot, unlock and mount the volume explicitly. Automatic
+boot unlock remains unsupported until a dedicated, bounded service lifecycle is designed and
+tested; HomeKhelper never writes a LUKS key into crypttab, a unit file, an environment variable,
+or a key file.
 
 The opt-in disposable guest test is `make luks-vm-e2e`; it formats only a fresh sparse image and
 loop device inside the selected Debian test VM. The recorded 2026-11-02 run passed format,

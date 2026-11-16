@@ -661,6 +661,19 @@ pub struct LuksOpenCommand {
     pub key: LuksKeyMaterial,
 }
 
+/// Unlock one LUKS device and mount the filesystem inside its fixed HomeKhelper mapper. The
+/// helper verifies that the requested UUID and filesystem type belong to this mapper before
+/// mounting; callers cannot supply a device source, target path, or mount options.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LuksOpenAndMountCommand {
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub mapper: String,
+    pub key: LuksKeyMaterial,
+    pub mount: StorageMountCommand,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct LuksCloseCommand {
     pub device: PathBuf,
@@ -932,6 +945,14 @@ pub struct OpenVpnClientDnsApply {
     pub domains: Vec<String>,
 }
 
+/// Split-DNS settings for the local Tailnet link. The interface is intentionally absent from
+/// this protocol: the helper owns the fixed `tailscale0` target and verifies its live identity.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TailnetDnsApply {
+    pub resolvers: Vec<IpAddr>,
+    pub domains: Vec<String>,
+}
+
 impl std::fmt::Debug for OpenVpnClientApply {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1037,6 +1058,13 @@ pub enum PrivilegedRequest {
     ClearOpenVpnClientDns {
         id: String,
     },
+    /// Apply split DNS only to the verified local Tailscale interface. This never updates the
+    /// Tailnet control plane or the host-wide resolver configuration.
+    ApplyTailnetDns {
+        settings: TailnetDnsApply,
+    },
+    /// Restore the exact resolver/domain state captured before HomeKhelper's Tailnet apply.
+    ClearTailnetDns,
     /// Container management is opt-in and restricted to a portable container identifier.
     Container {
         #[serde(default)]
@@ -1171,6 +1199,9 @@ pub enum PrivilegedRequest {
     LuksOpen {
         command: LuksOpenCommand,
     },
+    LuksOpenAndMount {
+        command: LuksOpenAndMountCommand,
+    },
     LuksClose {
         command: LuksCloseCommand,
     },
@@ -1304,6 +1335,14 @@ pub enum PrivilegedResponse {
         device: PathBuf,
         mapper: String,
         already_open: bool,
+    },
+    LuksMounted {
+        device: PathBuf,
+        mapper: String,
+        mount_id: String,
+        mount_path: PathBuf,
+        already_open: bool,
+        already_mounted: bool,
     },
     LuksClosed {
         device: PathBuf,
@@ -1608,6 +1647,12 @@ pub trait SystemActions {
         runtime_directory: &Path,
     ) -> Result<()>;
     fn clear_openvpn_client_dns(&self, id: &str, runtime_directory: &Path) -> Result<()>;
+    fn apply_tailnet_dns(&self, _: &TailnetDnsApply) -> Result<()> {
+        bail!("local Tailnet split DNS is unavailable")
+    }
+    fn clear_tailnet_dns(&self) -> Result<()> {
+        bail!("local Tailnet split DNS is unavailable")
+    }
     fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
     fn manage_openvscode(&self, _: OpenVsCodeCommand<'_>) -> Result<String> {
         bail!("OpenVSCode runtime is unavailable")
@@ -1677,6 +1722,9 @@ pub trait SystemActions {
     }
     fn open_luks(&self, _: &LuksOpenCommand) -> Result<bool> {
         bail!("LUKS storage is unavailable")
+    }
+    fn open_luks_and_mount(&self, _: &LuksOpenAndMountCommand) -> Result<(PathBuf, bool, bool)> {
+        bail!("LUKS encrypted mounting is unavailable")
     }
     fn close_luks(&self, _: &LuksCloseCommand) -> Result<bool> {
         bail!("LUKS storage is unavailable")
@@ -1974,6 +2022,23 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::ApplyTailnetDns { settings } => match validate_tailnet_dns(settings) {
+            Ok(()) => match actions.apply_tailnet_dns(settings) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::ClearTailnetDns => match actions.clear_tailnet_dns() {
+            Ok(()) => PrivilegedResponse::Applied,
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
         PrivilegedRequest::Container {
             runtime,
             action,
@@ -2418,6 +2483,28 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::LuksOpenAndMount { command } => {
+            match validate_luks_open_and_mount(command) {
+                Ok(()) => match actions.open_luks_and_mount(command) {
+                    Ok((mount_path, already_open, already_mounted)) => {
+                        PrivilegedResponse::LuksMounted {
+                            device: command.device.clone(),
+                            mapper: command.mapper.clone(),
+                            mount_id: command.mount.id.clone(),
+                            mount_path,
+                            already_open,
+                            already_mounted,
+                        }
+                    }
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::LuksClose { command } => match validate_luks_close(command) {
             Ok(()) => match actions.close_luks(command) {
                 Ok(already_closed) => PrivilegedResponse::LuksClosed {
@@ -2638,6 +2725,25 @@ fn validate_luks_format(command: &LuksFormatCommand) -> Result<()> {
 fn validate_luks_open(command: &LuksOpenCommand) -> Result<()> {
     validate_luks_device(&command.device, &command.device_identity, &command.mapper)?;
     validate_luks_key(&command.key)
+}
+
+fn validate_luks_open_and_mount(command: &LuksOpenAndMountCommand) -> Result<()> {
+    validate_luks_device(&command.device, &command.device_identity, &command.mapper)?;
+    validate_luks_key(&command.key)?;
+    command.mount.validate()?;
+    let expected_mapper = format!(
+        "hkh-{}",
+        command
+            .device
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    );
+    if command.mapper != expected_mapper {
+        bail!("LUKS mapper does not match the selected device")
+    }
+    Ok(())
 }
 
 fn validate_luks_close(command: &LuksCloseCommand) -> Result<()> {
@@ -4411,6 +4517,30 @@ fn validate_openvpn_client_dns(request: &OpenVpnClientDnsApply) -> Result<()> {
     Ok(())
 }
 
+fn validate_tailnet_dns(request: &TailnetDnsApply) -> Result<()> {
+    validate_dns_link_settings(&request.resolvers, &request.domains)
+}
+
+fn validate_dns_link_settings(resolvers: &[IpAddr], domains: &[String]) -> Result<()> {
+    if resolvers.is_empty() || resolvers.len() > 32 || domains.is_empty() || domains.len() > 128 {
+        bail!("split-DNS request is invalid")
+    }
+    let mut unique_resolvers = BTreeSet::new();
+    if resolvers.iter().any(|resolver| {
+        resolver.is_unspecified() || resolver.is_multicast() || !unique_resolvers.insert(*resolver)
+    }) {
+        bail!("split-DNS resolver list is invalid")
+    }
+    let mut unique_domains = BTreeSet::new();
+    for domain in domains {
+        let domain = domain.strip_prefix('~').unwrap_or(domain);
+        if !valid_unbound_domain(domain) || !unique_domains.insert(domain) {
+            bail!("split-DNS domains are invalid")
+        }
+    }
+    Ok(())
+}
+
 fn valid_wireguard_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 15
@@ -6156,6 +6286,43 @@ mod tests {
         let mut invalid = open;
         invalid.mapper = "root".into();
         assert!(validate_luks_open(&invalid).is_err());
+    }
+
+    #[test]
+    fn luks_open_and_mount_is_typed_to_one_mapper_and_managed_volume() {
+        let command = LuksOpenAndMountCommand {
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            mapper: "hkh-vdb".into(),
+            key: LuksKeyMaterial(b"correct horse".to_vec()),
+            mount: StorageMountCommand {
+                id: "encrypted-media".into(),
+                filesystem_uuid: "12345678-abcd-90ef-1234-567890abcdef".into(),
+                filesystem: ManagedStorageFilesystem::Btrfs,
+            },
+        };
+        assert!(validate_luks_open_and_mount(&command).is_ok());
+        let request = PrivilegedRequest::LuksOpenAndMount {
+            command: command.clone(),
+        };
+        let debug = format!("{request:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("correct horse"));
+        assert_eq!(
+            serde_json::from_str::<PrivilegedRequest>(&serde_json::to_string(&request).unwrap())
+                .unwrap(),
+            request
+        );
+
+        let mut invalid = command.clone();
+        invalid.mapper = "hkh-vda".into();
+        assert!(validate_luks_open_and_mount(&invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.mount.id = "../outside".into();
+        assert!(validate_luks_open_and_mount(&invalid).is_err());
+        let mut invalid = command;
+        invalid.mount.filesystem_uuid = "../../etc/passwd".into();
+        assert!(validate_luks_open_and_mount(&invalid).is_err());
     }
 
     #[test]

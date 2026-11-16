@@ -9,8 +9,9 @@ use homekhelper_plugin_api::{
 };
 use homekhelper_privileged::{
     LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksKeyMaterial,
-    LuksOpenCommand, LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand,
+    LuksOpenAndMountCommand, LuksOpenCommand, LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand,
     LuksRotateRecoveryKeyCommand, LuksStatusCommand, PrivilegedRequest, PrivilegedResponse,
+    StorageMountCommand,
 };
 use homekhelper_secrets::SecretStore;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -24,6 +25,10 @@ const SECRET_NAMESPACE: &str = "storage.luks";
 pub trait LuksManager: Send + Sync {
     async fn format(&self, command: LuksFormatCommand) -> Result<()>;
     async fn open(&self, command: LuksOpenCommand) -> Result<bool>;
+    async fn open_and_mount(
+        &self,
+        command: LuksOpenAndMountCommand,
+    ) -> Result<(PathBuf, bool, bool)>;
     async fn close(&self, command: LuksCloseCommand) -> Result<bool>;
     async fn status(&self, command: LuksStatusCommand) -> Result<bool>;
     async fn rotate_key(&self, command: LuksRotateKeyCommand) -> Result<()>;
@@ -93,6 +98,24 @@ impl LuksManager for UnixSocketLuksManager {
         {
             PrivilegedResponse::LuksOpened { already_open, .. } => Ok(already_open),
             _ => bail!("privileged helper returned an unexpected LUKS open response"),
+        }
+    }
+
+    async fn open_and_mount(
+        &self,
+        command: LuksOpenAndMountCommand,
+    ) -> Result<(PathBuf, bool, bool)> {
+        match self
+            .request(PrivilegedRequest::LuksOpenAndMount { command })
+            .await?
+        {
+            PrivilegedResponse::LuksMounted {
+                mount_path,
+                already_open,
+                already_mounted,
+                ..
+            } => Ok((mount_path, already_open, already_mounted)),
+            _ => bail!("privileged helper returned an unexpected LUKS mount response"),
         }
     }
 
@@ -220,6 +243,47 @@ impl StorageLuksPlugin {
         Ok(key)
     }
 
+    fn mount_command(input: &serde_json::Value) -> Result<StorageMountCommand> {
+        let allowed = [
+            "device",
+            "device_identity",
+            "secret_key",
+            "mount_id",
+            "filesystem_uuid",
+            "filesystem",
+        ];
+        if !input.is_object()
+            || input.as_object().is_some_and(|object| {
+                object.len() != allowed.len()
+                    || object.keys().any(|key| !allowed.contains(&key.as_str()))
+            })
+        {
+            bail!(
+                "unlock and mount accepts only the typed device, key reference, and filesystem fields"
+            )
+        }
+        let command = StorageMountCommand {
+            id: input
+                .get("mount_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("mount_id is required"))?
+                .to_owned(),
+            filesystem_uuid: input
+                .get("filesystem_uuid")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("filesystem_uuid is required"))?
+                .to_owned(),
+            filesystem: serde_json::from_value(
+                input
+                    .get("filesystem")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("filesystem is required"))?,
+            )?,
+        };
+        command.validate()?;
+        Ok(command)
+    }
+
     async fn load_key(&self, input: &serde_json::Value, field: &str) -> Result<LuksKeyMaterial> {
         let key = Self::secret_key(input, field)?;
         let mut bytes = self
@@ -283,6 +347,21 @@ impl Plugin for StorageLuksPlugin {
                 input_example: serde_json::json!({"device":"/dev/vdb","device_identity":"252:16","secret_key":"storage-disk-key"}),
             },
             PluginOperation {
+                id: "open_and_mount".into(),
+                title: "Unlock and mount encrypted volume".into(),
+                description: "Unlock this device and mount its verified Btrfs, ext4, or NTFS3 filesystem under HomeKhelper's fixed storage directory. Requires storage.manage and secret.use; the key is resolved from SecretStore only for this elevated request.".into(),
+                kind: OperationKind::Command,
+                capability: "storage.manage".into(),
+                input_example: serde_json::json!({
+                    "device":"/dev/vdb",
+                    "device_identity":"252:16",
+                    "secret_key":"storage-disk-key",
+                    "mount_id":"encrypted-media",
+                    "filesystem_uuid":"12345678-abcd-90ef-1234-567890abcdef",
+                    "filesystem":"btrfs"
+                }),
+            },
+            PluginOperation {
                 id: "close".into(),
                 title: "Close encrypted volume".into(),
                 description: "Close only this HomeKhelper mapper when it is active for the selected device. Repeating a closed request is safe.".into(),
@@ -331,6 +410,7 @@ impl Plugin for StorageLuksPlugin {
             "status"
                 | "format"
                 | "open"
+                | "open_and_mount"
                 | "close"
                 | "rotate_key"
                 | "enroll_recovery_key"
@@ -340,8 +420,12 @@ impl Plugin for StorageLuksPlugin {
             bail!("unknown LUKS operation")
         }
         let (device, _, _) = Self::selected_device(input)?;
-        if matches!(operation, "format" | "open") {
+        if matches!(operation, "format" | "open" | "open_and_mount") {
             Self::secret_key(input, "secret_key")?;
+        }
+        if operation == "open_and_mount" {
+            let mount = Self::mount_command(input)?;
+            return Ok(format!("storage:volume:{}", mount.id));
         }
         if matches!(
             operation,
@@ -378,6 +462,7 @@ impl Plugin for StorageLuksPlugin {
             operation,
             "format"
                 | "open"
+                | "open_and_mount"
                 | "rotate_key"
                 | "enroll_recovery_key"
                 | "remove_recovery_key"
@@ -398,6 +483,7 @@ impl Plugin for StorageLuksPlugin {
             operation,
             "format"
                 | "open"
+                | "open_and_mount"
                 | "rotate_key"
                 | "enroll_recovery_key"
                 | "remove_recovery_key"
@@ -488,6 +574,27 @@ impl StorageLuksPlugin {
                     })
                     .await?;
                 Ok(serde_json::json!({"device":device,"opened":true,"already_open":already_open}))
+            }
+            "open_and_mount" => {
+                let key = self.load_key(&input, "secret_key").await?;
+                let mount = Self::mount_command(&input)?;
+                let (mount_path, already_open, already_mounted) = self
+                    .manager
+                    .open_and_mount(LuksOpenAndMountCommand {
+                        device: device.clone(),
+                        device_identity,
+                        mapper,
+                        key,
+                        mount,
+                    })
+                    .await?;
+                Ok(serde_json::json!({
+                    "device": device,
+                    "mounted": true,
+                    "mount_path": mount_path,
+                    "already_open": already_open,
+                    "already_mounted": already_mounted
+                }))
             }
             "close" => {
                 let already_closed = self
@@ -729,6 +836,25 @@ mod tests {
             Ok(true)
         }
 
+        async fn open_and_mount(
+            &self,
+            command: LuksOpenAndMountCommand,
+        ) -> Result<(PathBuf, bool, bool)> {
+            self.0.lock().unwrap().push("open-and-mount".into());
+            assert_eq!(command.key.0, b"test passphrase");
+            assert!(!format!("{command:?}").contains("test passphrase"));
+            assert_eq!(command.mount.id, "encrypted-media");
+            assert_eq!(
+                command.mount.filesystem_uuid,
+                "12345678-abcd-90ef-1234-567890abcdef"
+            );
+            Ok((
+                PathBuf::from("/mnt/homekhelper/storage/encrypted-media"),
+                false,
+                false,
+            ))
+        }
+
         async fn close(&self, _: LuksCloseCommand) -> Result<bool> {
             self.0.lock().unwrap().push("close".into());
             Ok(true)
@@ -780,8 +906,13 @@ mod tests {
             "device":"/dev/vdb",
             "device_identity":"252:16"
         });
-        if matches!(operation, "format" | "open") {
+        if matches!(operation, "format" | "open" | "open_and_mount") {
             input["secret_key"] = serde_json::json!("disk-key");
+        }
+        if operation == "open_and_mount" {
+            input["mount_id"] = serde_json::json!("encrypted-media");
+            input["filesystem_uuid"] = serde_json::json!("12345678-abcd-90ef-1234-567890abcdef");
+            input["filesystem"] = serde_json::json!("btrfs");
         }
         if operation == "format" {
             input["confirmation"] = serde_json::json!("FORMAT LUKS /dev/vdb");
@@ -872,6 +1003,78 @@ mod tests {
         );
         assert_eq!(secrets.gets.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(format!("{:?}", LuksKeyMaterial(b"test passphrase".to_vec())).contains("REDACTED"));
+    }
+
+    #[tokio::test]
+    async fn unlock_mount_requires_secret_use_and_scopes_storage_manage_to_mount_id() {
+        let manager = Arc::new(TestManager::default());
+        let secrets = Arc::new(TestSecrets {
+            value: b"test passphrase".to_vec(),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let plugin = StorageLuksPlugin::new(secrets.clone(), manager.clone());
+        let input = input("open_and_mount");
+
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "open_and_mount")
+            .expect("unlock-and-mount operation is registered");
+        assert_eq!(operation.capability, "storage.manage");
+        assert_eq!(
+            plugin.operation_resource("open_and_mount", &input).unwrap(),
+            "storage:volume:encrypted-media"
+        );
+        assert!(
+            plugin
+                .invoke("open_and_mount", input.clone())
+                .await
+                .is_err()
+        );
+        let mut invalid_mount = input.clone();
+        invalid_mount["mount_id"] = serde_json::json!("../outside");
+        assert!(
+            plugin
+                .operation_resource("open_and_mount", &invalid_mount)
+                .is_err()
+        );
+        let mut unsupported_filesystem = input.clone();
+        unsupported_filesystem["filesystem"] = serde_json::json!("xfs");
+        assert!(
+            plugin
+                .operation_resource("open_and_mount", &unsupported_filesystem)
+                .is_err()
+        );
+        let mut unexpected_field = input.clone();
+        unexpected_field["mount_path"] = serde_json::json!("/etc");
+        assert!(
+            plugin
+                .operation_resource("open_and_mount", &unexpected_field)
+                .is_err()
+        );
+        let denied = plugin
+            .invoke_with_context(
+                "open_and_mount",
+                input.clone(),
+                context_allowing_old_key_only(),
+            )
+            .await;
+        assert!(denied.is_err());
+        assert_eq!(secrets.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let result = plugin
+            .invoke_with_context("open_and_mount", input, context(true))
+            .await
+            .unwrap();
+        assert_eq!(result["mounted"], true);
+        assert_eq!(result["already_open"], false);
+        assert_eq!(result["already_mounted"], false);
+        assert_eq!(
+            result["mount_path"],
+            "/mnt/homekhelper/storage/encrypted-media"
+        );
+        assert_eq!(secrets.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(*manager.0.lock().unwrap(), ["open-and-mount"]);
     }
 
     #[tokio::test]

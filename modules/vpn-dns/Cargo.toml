@@ -13,8 +13,10 @@ serde_json.workspace = true
 reqwest.workspace = true
 zeroize.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
+homekhelper-privileged = { path = "../../crates/homekhelper-privileged" }
 homekhelper-secrets = { path = "../../crates/homekhelper-secrets" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
+tokio.workspace = true
 
 [dev-dependencies]
 homekhelper-auth = { path = "../../crates/homekhelper-auth" }

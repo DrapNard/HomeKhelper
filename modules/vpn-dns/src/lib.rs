@@ -9,13 +9,20 @@ use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
     PluginTier, UiContribution,
 };
+use homekhelper_privileged::{PrivilegedRequest, PrivilegedResponse, TailnetDnsApply};
 use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
+    path::PathBuf,
     sync::{Arc, RwLock},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    time::{Duration, timeout},
 };
 use zeroize::Zeroizing;
 
@@ -31,6 +38,64 @@ const MAX_RESOLVERS: usize = 8;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const API_ORIGIN: &str = "https://api.tailscale.com";
+const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[async_trait]
+pub trait TailnetLinkDnsApplier: Send + Sync {
+    async fn apply(&self, settings: TailnetDnsApply) -> Result<()>;
+    async fn clear(&self) -> Result<()>;
+}
+
+pub struct UnixSocketTailnetLinkDnsApplier {
+    socket: PathBuf,
+}
+
+impl UnixSocketTailnetLinkDnsApplier {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    async fn request(&self, request: PrivilegedRequest) -> Result<()> {
+        let payload = serde_json::to_vec(&request)?;
+        if payload.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("Tailnet DNS request exceeds the privileged helper limit")
+        }
+        let mut stream = timeout(HELPER_TIMEOUT, UnixStream::connect(&self.socket))
+            .await
+            .map_err(|_| anyhow!("connect to privileged Tailnet DNS helper timed out"))??;
+        stream.write_all(&payload).await?;
+        stream.shutdown().await?;
+        let mut response = Vec::new();
+        stream
+            .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+            .read_to_end(&mut response)
+            .await?;
+        if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("privileged Tailnet DNS response exceeds its limit")
+        }
+        match serde_json::from_slice(&response)? {
+            PrivilegedResponse::Applied => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged Tailnet DNS apply rejected: {message}")
+            }
+            _ => bail!("privileged Tailnet DNS helper returned an unexpected response"),
+        }
+    }
+}
+
+#[async_trait]
+impl TailnetLinkDnsApplier for UnixSocketTailnetLinkDnsApplier {
+    async fn apply(&self, settings: TailnetDnsApply) -> Result<()> {
+        self.request(PrivilegedRequest::ApplyTailnetDns { settings })
+            .await
+    }
+
+    async fn clear(&self) -> Result<()> {
+        self.request(PrivilegedRequest::ClearTailnetDns).await
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct TailscaleDnsConfig {
@@ -330,6 +395,7 @@ struct DeliveryContract {
     delivery_scope: &'static str,
     delivery_applied: bool,
     delivery_last_applied_matches_intent: bool,
+    delivery_recovery_required: bool,
     delivery_reason: &'static str,
 }
 
@@ -341,6 +407,7 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             delivery_scope: "local_resolver",
             delivery_applied: false,
             delivery_last_applied_matches_intent: false,
+            delivery_recovery_required: false,
             delivery_reason: "The Unbound provider must apply this provider-neutral assignment.",
         },
         VpnDnsTransport::Wireguard if assignment.interface_id.is_some() => DeliveryContract {
@@ -349,6 +416,7 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             delivery_scope: "managed_interface",
             delivery_applied: false,
             delivery_last_applied_matches_intent: false,
+            delivery_recovery_required: false,
             delivery_reason: "The WireGuard provider must apply this assignment to its managed interface.",
         },
         VpnDnsTransport::Wireguard => DeliveryContract {
@@ -357,6 +425,7 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             delivery_scope: "managed_interface",
             delivery_applied: false,
             delivery_last_applied_matches_intent: false,
+            delivery_recovery_required: false,
             delivery_reason: "Select an exact HomeKhelper-managed WireGuard interface before delivery.",
         },
         VpnDnsTransport::Openvpn if assignment.interface_id.is_some() => DeliveryContract {
@@ -365,6 +434,7 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             delivery_scope: "managed_client_tunnel",
             delivery_applied: false,
             delivery_last_applied_matches_intent: false,
+            delivery_recovery_required: false,
             delivery_reason: "The OpenVPN provider must apply this assignment to its managed client tunnel.",
         },
         VpnDnsTransport::Openvpn => DeliveryContract {
@@ -373,15 +443,17 @@ fn delivery_contract(assignment: &VpnDnsAssignment) -> DeliveryContract {
             delivery_scope: "managed_client_tunnel",
             delivery_applied: false,
             delivery_last_applied_matches_intent: false,
+            delivery_recovery_required: false,
             delivery_reason: "Select an exact HomeKhelper-managed OpenVPN client before delivery.",
         },
         VpnDnsTransport::Tailnet => DeliveryContract {
-            delivery_status: "pending_provider_configuration",
+            delivery_status: "tailnet_local_apply_required",
             required_provider_id: "vpn.tailnet",
-            delivery_scope: "tailnet_control_plane",
+            delivery_scope: "managed_interface",
             delivery_applied: false,
             delivery_last_applied_matches_intent: false,
-            delivery_reason: "A configured Tailnet control-plane provider is required; local client status cannot apply split-DNS policy.",
+            delivery_recovery_required: false,
+            delivery_reason: "The explicit local Tailnet provider applies split DNS only to a verified tailscale0 link.",
         },
     }
 }
@@ -391,6 +463,137 @@ struct AppliedTransportAssignment {
     transport: VpnDnsTransport,
     interface_id: String,
     assignment: VpnDnsAssignment,
+    #[serde(default)]
+    delivery_state: AppliedDeliveryState,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AppliedDeliveryState {
+    Applying,
+    #[default]
+    Applied,
+    Clearing,
+}
+
+fn read_tailnet_delivery_records(
+    state: &StateStore,
+) -> Result<Vec<(String, AppliedTransportAssignment)>> {
+    state
+        .list(APPLIED_NAMESPACE)?
+        .into_iter()
+        .map(|(id, raw)| {
+            let record: AppliedTransportAssignment = serde_json::from_str(&raw)?;
+            Ok((id, record))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|records| {
+            records
+                .into_iter()
+                .filter(|(_, record)| {
+                    record.transport == VpnDnsTransport::Tailnet
+                        && record.interface_id == "tailscale0"
+                })
+                .collect()
+        })
+}
+
+/// Replace all local Tailnet delivery markers atomically. The transition marker is written before
+/// external helper I/O and is not reported as applied until the helper operation succeeds.
+fn replace_tailnet_delivery_records(
+    state: &StateStore,
+    records: &[(String, AppliedTransportAssignment)],
+) -> Result<()> {
+    for (id, record) in records {
+        if !valid_id(id)
+            || id != &record.assignment.id
+            || record.transport != VpnDnsTransport::Tailnet
+            || record.interface_id != "tailscale0"
+            || record.assignment.transport != VpnDnsTransport::Tailnet
+            || record.assignment.interface_id.is_some()
+        {
+            bail!("local Tailnet delivery marker is invalid")
+        }
+        validate_assignment(&record.assignment)?;
+    }
+    state.transaction(|transaction| {
+        let existing = {
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+            let rows = statement.query_map([APPLIED_NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (id, raw) in existing {
+            let record: AppliedTransportAssignment = serde_json::from_str(&raw)?;
+            if record.transport == VpnDnsTransport::Tailnet && record.interface_id == "tailscale0" {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (APPLIED_NAMESPACE, id),
+                )?;
+            }
+        }
+        for (id, record) in records {
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (APPLIED_NAMESPACE, id, serde_json::to_string(record)?),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn tailnet_delivery_records(
+    assignments: &[VpnDnsAssignment],
+    delivery_state: AppliedDeliveryState,
+) -> Result<Vec<(String, AppliedTransportAssignment)>> {
+    assignments
+        .iter()
+        .map(|assignment| {
+            validate_assignment(assignment)?;
+            if assignment.transport != VpnDnsTransport::Tailnet || assignment.interface_id.is_some()
+            {
+                bail!("assignment does not target local Tailnet DNS")
+            }
+            Ok((
+                assignment.id.clone(),
+                AppliedTransportAssignment {
+                    transport: VpnDnsTransport::Tailnet,
+                    interface_id: "tailscale0".into(),
+                    assignment: assignment.clone(),
+                    delivery_state,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn tailnet_link_settings(assignments: &[VpnDnsAssignment]) -> Result<TailnetDnsApply> {
+    let mut resolvers = Vec::new();
+    let mut domains = Vec::new();
+    for assignment in assignments {
+        validate_assignment(assignment)?;
+        if assignment.transport != VpnDnsTransport::Tailnet || assignment.interface_id.is_some() {
+            bail!("assignment does not target local Tailnet DNS")
+        }
+        for resolver in &assignment.resolvers {
+            if !resolvers.contains(resolver) {
+                resolvers.push(*resolver);
+            }
+        }
+        let domain = format!("~{}", assignment.domain);
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    if assignments.is_empty() {
+        bail!("no Tailnet DNS assignments are configured")
+    }
+    if resolvers.len() > 32 || domains.len() > 128 {
+        bail!("combined Tailnet DNS settings exceed the helper limits")
+    }
+    Ok(TailnetDnsApply { resolvers, domains })
 }
 
 /// Record the exact assignments carried by a successful, typed VPN provider apply. This records
@@ -403,17 +606,25 @@ pub fn record_transport_delivery(
 ) -> Result<()> {
     if !matches!(
         &transport,
-        VpnDnsTransport::Wireguard | VpnDnsTransport::Openvpn
+        VpnDnsTransport::Tailnet | VpnDnsTransport::Wireguard | VpnDnsTransport::Openvpn
     ) || interface_id.is_empty()
         || interface_id.len() > 63
+        || (transport == VpnDnsTransport::Tailnet && interface_id != "tailscale0")
     {
         bail!("VPN DNS delivery binding is invalid")
     }
     for assignment in assignments {
         validate_assignment(assignment)?;
-        if assignment.transport != transport
-            || assignment.interface_id.as_deref() != Some(interface_id)
-        {
+        let binding_matches = match &transport {
+            VpnDnsTransport::Tailnet => {
+                assignment.interface_id.is_none() && interface_id == "tailscale0"
+            }
+            VpnDnsTransport::Wireguard | VpnDnsTransport::Openvpn => {
+                assignment.interface_id.as_deref() == Some(interface_id)
+            }
+            VpnDnsTransport::Any => false,
+        };
+        if assignment.transport != transport || !binding_matches {
             bail!("VPN DNS assignment does not match the applied tunnel binding")
         }
     }
@@ -433,6 +644,7 @@ pub fn record_transport_delivery(
                 transport: transport.clone(),
                 interface_id: interface_id.to_owned(),
                 assignment: assignment.clone(),
+                delivery_state: AppliedDeliveryState::Applied,
             })?,
         )?;
     }
@@ -456,9 +668,10 @@ pub fn clear_transport_delivery(
 ) -> Result<()> {
     if !matches!(
         &transport,
-        VpnDnsTransport::Wireguard | VpnDnsTransport::Openvpn
+        VpnDnsTransport::Tailnet | VpnDnsTransport::Wireguard | VpnDnsTransport::Openvpn
     ) || interface_id.is_empty()
         || interface_id.len() > 63
+        || (transport == VpnDnsTransport::Tailnet && interface_id != "tailscale0")
     {
         bail!("VPN DNS delivery binding is invalid")
     }
@@ -483,6 +696,7 @@ pub struct VpnDnsPlugin {
     state: RwLock<Option<StateStore>>,
     secrets: Option<Arc<dyn SecretStore>>,
     tailscale_api: Option<Arc<dyn TailscaleDnsApi>>,
+    tailnet_link_applier: Option<Arc<dyn TailnetLinkDnsApplier>>,
 }
 
 impl VpnDnsPlugin {
@@ -491,6 +705,19 @@ impl VpnDnsPlugin {
             state: RwLock::new(None),
             secrets: Some(secrets),
             tailscale_api: None,
+            tailnet_link_applier: None,
+        }
+    }
+
+    pub fn with_secret_store_and_tailnet_link_applier(
+        secrets: Arc<dyn SecretStore>,
+        applier: Arc<dyn TailnetLinkDnsApplier>,
+    ) -> Self {
+        Self {
+            state: RwLock::new(None),
+            secrets: Some(secrets),
+            tailscale_api: None,
+            tailnet_link_applier: Some(applier),
         }
     }
 
@@ -503,7 +730,122 @@ impl VpnDnsPlugin {
             state: RwLock::new(None),
             secrets: Some(secrets),
             tailscale_api: Some(tailscale_api),
+            tailnet_link_applier: None,
         }
+    }
+
+    async fn apply_tailnet_local(&self) -> Result<serde_json::Value> {
+        let state = self.store()?;
+        let assignments: Vec<_> = load_assignments(&state)?
+            .into_iter()
+            .filter(|assignment| assignment.transport == VpnDnsTransport::Tailnet)
+            .collect();
+        let settings = tailnet_link_settings(&assignments)?;
+        let applier = self
+            .tailnet_link_applier
+            .as_ref()
+            .context("local Tailnet DNS helper is not configured")?;
+        let previous = read_tailnet_delivery_records(&state)?;
+        replace_tailnet_delivery_records(
+            &state,
+            &tailnet_delivery_records(&assignments, AppliedDeliveryState::Applying)?,
+        )?;
+        if let Err(error) = applier.apply(settings).await {
+            return match replace_tailnet_delivery_records(&state, &previous) {
+                Ok(()) => Err(error).context("local Tailnet DNS apply failed; delivery markers were restored"),
+                Err(restore_error) => Err(error).context(format!(
+                    "local Tailnet DNS apply failed and prior delivery markers could not be restored: {restore_error:#}"
+                )),
+            };
+        }
+        let applied_records =
+            tailnet_delivery_records(&assignments, AppliedDeliveryState::Applied)?;
+        if let Err(error) = replace_tailnet_delivery_records(&state, &applied_records) {
+            let persisted = match read_tailnet_delivery_records(&state) {
+                Ok(records) => records,
+                Err(read_error) => {
+                    return Err(error).context(format!(
+                        "SQLite could not confirm the Tailnet delivery transition; no compensating DNS mutation was attempted, and the helper ownership ledger remains available: {read_error:#}"
+                    ));
+                }
+            };
+            let committed = persisted.len() == applied_records.len()
+                && applied_records.iter().all(|(id, record)| {
+                    persisted.iter().any(|(persisted_id, persisted_record)| {
+                        persisted_id == id && persisted_record == record
+                    })
+                });
+            if committed {
+                return Err(error).context(
+                    "Tailnet DNS and its delivery marker were committed, but SQLite file hardening reported an error",
+                );
+            }
+            let previous_assignments: Vec<_> = previous
+                .iter()
+                .filter(|(_, record)| record.delivery_state == AppliedDeliveryState::Applied)
+                .map(|(_, record)| record.assignment.clone())
+                .collect();
+            let compensation = if previous_assignments.is_empty() {
+                applier.clear().await
+            } else {
+                match tailnet_link_settings(&previous_assignments) {
+                    Ok(settings) => applier.apply(settings).await,
+                    Err(restore_error) => Err(restore_error),
+                }
+            };
+            return match compensation {
+                Ok(()) => match replace_tailnet_delivery_records(&state, &previous) {
+                    Ok(()) => Err(error).context(
+                        "could not persist local Tailnet apply status; the previous resolver state was restored",
+                    ),
+                    Err(restore_error) => Err(error).context(format!(
+                        "could not persist local Tailnet apply status and delivery markers could not be restored: {restore_error:#}"
+                    )),
+                },
+                Err(rollback_error) => Err(error).context(format!(
+                    "could not persist local Tailnet apply status; helper compensation failed and the applying marker was retained: {rollback_error:#}"
+                )),
+            };
+        }
+        Ok(serde_json::json!({
+            "applied": true,
+            "provider": "vpn.tailnet",
+            "interface": "tailscale0",
+            "assignment_count": assignments.len(),
+        }))
+    }
+
+    async fn clear_tailnet_local(&self) -> Result<serde_json::Value> {
+        let state = self.store()?;
+        let applier = self
+            .tailnet_link_applier
+            .as_ref()
+            .context("local Tailnet DNS helper is not configured")?;
+        let previous = read_tailnet_delivery_records(&state)?;
+        let clearing: Vec<_> = previous
+            .iter()
+            .map(|(id, record)| {
+                let mut record = record.clone();
+                record.delivery_state = AppliedDeliveryState::Clearing;
+                (id.clone(), record)
+            })
+            .collect();
+        replace_tailnet_delivery_records(&state, &clearing)?;
+        if let Err(error) = applier.clear().await {
+            return match replace_tailnet_delivery_records(&state, &previous) {
+                Ok(()) => Err(error).context("local Tailnet DNS clear failed; delivery markers were restored"),
+                Err(restore_error) => Err(error).context(format!(
+                    "local Tailnet DNS clear failed and delivery markers remain in recovery state: {restore_error:#}"
+                )),
+            };
+        }
+        replace_tailnet_delivery_records(&state, &[])
+            .context("local Tailnet DNS was restored, but SQLite delivery markers need cleanup")?;
+        Ok(serde_json::json!({
+            "cleared": true,
+            "provider": "vpn.tailnet",
+            "interface": "tailscale0",
+        }))
     }
 }
 
@@ -823,10 +1165,25 @@ impl VpnDnsPlugin {
             .map(|assignment| {
                 let mut value = serde_json::to_value(&assignment)?;
                 let mut contract = delivery_contract(&assignment);
+                let tailnet_transition_pending = applied_transports
+                    .get(&assignment.id)
+                    .is_some_and(|applied| {
+                        applied.transport == VpnDnsTransport::Tailnet
+                            && applied.interface_id == "tailscale0"
+                            && applied.delivery_state != AppliedDeliveryState::Applied
+                    });
                 if let Some(applied) = applied_transports.get(&assignment.id)
                     && applied.assignment == assignment
                     && applied.transport == assignment.transport
-                    && assignment.interface_id.as_deref() == Some(applied.interface_id.as_str())
+                    && applied.delivery_state == AppliedDeliveryState::Applied
+                    && match &assignment.transport {
+                        VpnDnsTransport::Tailnet => applied.interface_id == "tailscale0",
+                        VpnDnsTransport::Wireguard | VpnDnsTransport::Openvpn => {
+                            assignment.interface_id.as_deref()
+                                == Some(applied.interface_id.as_str())
+                        }
+                        VpnDnsTransport::Any => false,
+                    }
                 {
                     match &assignment.transport {
                         VpnDnsTransport::Wireguard => {
@@ -839,27 +1196,42 @@ impl VpnDnsPlugin {
                             contract.delivery_last_applied_matches_intent = true;
                             contract.delivery_reason = "The HomeKhelper OpenVPN provider last applied this matching assignment. Live tunnel state is not probed by vpn.dns.";
                         }
-                        VpnDnsTransport::Any | VpnDnsTransport::Tailnet => {}
+                        VpnDnsTransport::Tailnet => {
+                            contract.delivery_status = "tailnet_local_last_applied";
+                            contract.delivery_last_applied_matches_intent = true;
+                            contract.delivery_reason = "The local Tailnet provider last applied this matching split-DNS assignment to tailscale0. Live link state is not probed by vpn.dns.";
+                        }
+                        VpnDnsTransport::Any => {}
                     }
                 }
                 if assignment.transport == VpnDnsTransport::Tailnet {
+                    if tailnet_transition_pending {
+                        contract.delivery_status = "tailnet_local_recovery_required";
+                        contract.delivery_last_applied_matches_intent = false;
+                        contract.delivery_recovery_required = true;
+                        contract.delivery_reason = "A local Tailnet DNS transition is incomplete in SQLite. The helper keeps a root-owned ownership ledger whenever it has applied DNS; retry apply or clear to reconcile.";
+                    }
                     if tailscale_enabled {
                         if tailscale_state
                             .last_applied
                             .get(&assignment.domain)
                             == Some(&assignment.resolvers)
                         {
-                            contract.delivery_status = "tailscale_applied";
+                            contract.delivery_status = "tailscale_control_plane_applied";
                             contract.delivery_applied = true;
                             contract.delivery_last_applied_matches_intent = true;
                             contract.delivery_reason = "The Tailscale provider last verified these split-DNS values in the control plane.";
-                        } else {
-                            contract.delivery_status = "tailscale_apply_required";
-                            contract.delivery_reason = "Tailscale is enabled; explicitly run the provider apply operation to update the control plane.";
+                        } else if !contract.delivery_last_applied_matches_intent
+                            && !tailnet_transition_pending
+                        {
+                            contract.delivery_status = "tailnet_local_apply_required";
+                            contract.delivery_reason = "Explicitly apply this assignment to the local tailscale0 link or, separately, use the configured control-plane provider.";
                         }
-                    } else {
-                        contract.delivery_status = "pending_provider_configuration";
-                        contract.delivery_reason = "Configure and explicitly enable the Tailscale provider; Headscale application is not implemented.";
+                    } else if !contract.delivery_last_applied_matches_intent
+                        && !tailnet_transition_pending
+                    {
+                        contract.delivery_status = "tailnet_local_apply_required";
+                        contract.delivery_reason = "Explicitly apply local DNS to the verified tailscale0 link; the optional control-plane provider is separate.";
                     }
                 }
                 let contract = serde_json::to_value(contract)?;
@@ -905,9 +1277,11 @@ impl Plugin for VpnDnsPlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         vec![
             PluginOperation { id: "list".into(), title: "List VPN DNS assignments".into(), description: "List desired private split-DNS assignments with their provider, scope, last-apply match, and live-state limits.".into(), kind: OperationKind::Query, capability: "vpn.dns.view".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "upsert".into(), title: "Create or update VPN DNS assignment".into(), description: "Persist validated private-DNS intent; this does not apply it. WireGuard and OpenVPN require an exact managed tunnel binding and an explicit provider apply. Tailnet DNS requires an explicit provider that can update the Tailnet control plane; local Tailscale status is identity-only and never counts as delivery. The list operation compares tunnel intent to the last successful provider apply but does not probe live tunnel state.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({"id":"home","domain":"home.example.test","resolvers":["100.64.0.53"],"transport":"tailnet"}) },
+            PluginOperation { id: "upsert".into(), title: "Create or update VPN DNS assignment".into(), description: "Persist validated private-DNS intent; this does not apply it. WireGuard and OpenVPN require an exact managed tunnel binding. Tailnet assignments can be applied explicitly to the verified local tailscale0 link; the optional control-plane provider remains a separate operation. The list operation compares intent to the last successful provider apply but does not probe live tunnel state.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({"id":"home","domain":"home.example.test","resolvers":["100.64.0.53"],"transport":"tailnet"}) },
             PluginOperation { id: "configure_tailscale".into(), title: "Configure Tailscale DNS provider".into(), description: "Explicitly enable Tailscale split-DNS delivery for one validated tailnet domain. Store the OAuth client secret in SecretStore and provide its opaque key reference plus the non-secret client ID here. The provider requests a short-lived OAuth token with exactly the dns scope. Headscale is not configured by this operation.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({"enabled":true,"tailnet_domain":"example.com","oauth_client_id":"example-client-id","client_secret_key":"tailscale-dns-client-secret"}) },
             PluginOperation { id: "apply_tailscale".into(), title: "Apply Tailscale split-DNS assignments".into(), description: "Read, patch and verify only HomeKhelper-managed split-DNS domains in the configured Tailscale tailnet. Existing unrelated entries are preserved; conflicting external edits fail closed. Requires authorization to use the referenced SecretStore token.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "apply_tailnet_local".into(), title: "Apply local Tailnet split DNS".into(), description: "Apply all stored Tailnet DNS assignments to the verified local tailscale0 link through the privileged helper. This changes only per-link systemd-resolved settings, never global DNS or the Tailnet control plane.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "clear_tailnet_local".into(), title: "Clear local Tailnet split DNS".into(), description: "Restore the exact per-link resolver and domain snapshot saved before the HomeKhelper Tailnet apply. It fails closed if the Tailnet identity or current managed link settings changed.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "remove".into(), title: "Remove VPN DNS assignment".into(), description: "Remove one desired private-DNS assignment.".into(), kind: OperationKind::Command, capability: "vpn.dns.manage".into(), input_example: serde_json::json!({"id":"home"}) },
         ]
     }
@@ -921,6 +1295,9 @@ impl Plugin for VpnDnsPlugin {
                 Ok("plugin:vpn.dns".into())
             }
             "apply_tailscale" if input == &serde_json::json!({}) => Ok("plugin:vpn.dns".into()),
+            "apply_tailnet_local" | "clear_tailnet_local" if input == &serde_json::json!({}) => {
+                Ok("plugin:vpn.dns".into())
+            }
             "upsert" => {
                 let assignment: VpnDnsAssignment = serde_json::from_value(input.clone())?;
                 validate_assignment(&assignment)?;
@@ -980,6 +1357,9 @@ impl Plugin for VpnDnsPlugin {
             "apply_tailscale" if input == serde_json::json!({}) => {
                 bail!("Tailscale DNS apply requires an authorized invocation context")
             }
+            "apply_tailnet_local" | "clear_tailnet_local" if input == serde_json::json!({}) => {
+                bail!("local Tailnet DNS apply requires an authorized invocation context")
+            }
             "remove" => {
                 let id = input
                     .get("id")
@@ -989,8 +1369,18 @@ impl Plugin for VpnDnsPlugin {
                     bail!("VPN DNS assignment identifier is invalid")
                 }
                 let state = self.store()?;
+                let keep_tailnet_delivery = state
+                    .get(APPLIED_NAMESPACE, id)?
+                    .map(|raw| serde_json::from_str::<AppliedTransportAssignment>(&raw))
+                    .transpose()?
+                    .is_some_and(|record| {
+                        record.transport == VpnDnsTransport::Tailnet
+                            && record.interface_id == "tailscale0"
+                    });
                 state.delete(NAMESPACE, id)?;
-                state.delete(APPLIED_NAMESPACE, id)?;
+                if !keep_tailnet_delivery {
+                    state.delete(APPLIED_NAMESPACE, id)?;
+                }
                 Ok(serde_json::json!({"removed": id}))
             }
             _ => bail!("unknown VPN DNS operation"),
@@ -1006,6 +1396,12 @@ impl Plugin for VpnDnsPlugin {
         self.operation_resource(operation, &input)?;
         match operation {
             "apply_tailscale" => self.apply_tailscale(&context).await,
+            "apply_tailnet_local" if input == serde_json::json!({}) => {
+                self.apply_tailnet_local().await
+            }
+            "clear_tailnet_local" if input == serde_json::json!({}) => {
+                self.clear_tailnet_local().await
+            }
             _ => self.invoke(operation, input).await,
         }
     }
@@ -1199,6 +1595,283 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeTailnetLinkDnsApplier {
+        applied: std::sync::Mutex<Vec<TailnetDnsApply>>,
+        clears: std::sync::Mutex<usize>,
+        fail_apply: std::sync::Mutex<bool>,
+        fail_clear: std::sync::Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl TailnetLinkDnsApplier for FakeTailnetLinkDnsApplier {
+        async fn apply(&self, settings: TailnetDnsApply) -> Result<()> {
+            if std::mem::take(&mut *self.fail_apply.lock().unwrap()) {
+                bail!("injected local Tailnet apply failure")
+            }
+            self.applied.lock().unwrap().push(settings);
+            Ok(())
+        }
+
+        async fn clear(&self) -> Result<()> {
+            if std::mem::take(&mut *self.fail_clear.lock().unwrap()) {
+                bail!("injected local Tailnet clear failure")
+            }
+            *self.clears.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn local_tailnet_apply_uses_all_assignments_and_tracks_exact_intent() {
+        let applier = Arc::new(FakeTailnetLinkDnsApplier::default());
+        let plugin = VpnDnsPlugin {
+            tailnet_link_applier: Some(applier.clone()),
+            ..VpnDnsPlugin::default()
+        };
+        let state = StateStore::open(":memory:").unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+
+        let first = assignment();
+        let mut second = first.clone();
+        second.id = "media".into();
+        second.domain = "media.example.test".into();
+        second.resolvers = vec!["100.64.0.54".parse().unwrap()];
+        for item in [&first, &second] {
+            plugin
+                .invoke("upsert", serde_json::to_value(item).unwrap())
+                .await
+                .unwrap();
+        }
+
+        plugin.apply_tailnet_local().await.unwrap();
+        {
+            let applied = applier.applied.lock().unwrap();
+            assert_eq!(applied.len(), 1);
+            assert_eq!(applied[0].resolvers.len(), 2);
+            assert_eq!(
+                applied[0].domains,
+                ["~home.example.test", "~media.example.test"]
+            );
+        }
+        for id in ["home", "media"] {
+            let record: AppliedTransportAssignment =
+                serde_json::from_str(&state.get(APPLIED_NAMESPACE, id).unwrap().unwrap()).unwrap();
+            assert_eq!(record.transport, VpnDnsTransport::Tailnet);
+            assert_eq!(record.interface_id, "tailscale0");
+        }
+
+        let pending = tailnet_delivery_records(
+            &[first.clone(), second.clone()],
+            AppliedDeliveryState::Applying,
+        )
+        .unwrap();
+        replace_tailnet_delivery_records(&state, &pending).unwrap();
+        let pending_status = plugin.delivery_status().unwrap();
+        let home_status = pending_status
+            .iter()
+            .find(|item| item["id"] == "home")
+            .unwrap();
+        assert_eq!(
+            home_status["delivery_status"],
+            "tailnet_local_recovery_required"
+        );
+        assert_eq!(home_status["delivery_recovery_required"], true);
+        replace_tailnet_delivery_records(
+            &state,
+            &tailnet_delivery_records(
+                &[first.clone(), second.clone()],
+                AppliedDeliveryState::Applied,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut edited = first.clone();
+        edited.resolvers = vec!["100.64.0.55".parse().unwrap()];
+        plugin
+            .invoke("upsert", serde_json::to_value(edited).unwrap())
+            .await
+            .unwrap();
+        let status = plugin.delivery_status().unwrap();
+        assert_eq!(
+            status.iter().find(|item| item["id"] == "home").unwrap()["delivery_status"],
+            "tailnet_local_apply_required"
+        );
+
+        plugin.clear_tailnet_local().await.unwrap();
+        assert_eq!(*applier.clears.lock().unwrap(), 1);
+        assert!(state.get(APPLIED_NAMESPACE, "home").unwrap().is_none());
+        assert!(state.get(APPLIED_NAMESPACE, "media").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn local_tailnet_marker_transitions_precede_helper_mutations() {
+        let applier = Arc::new(FakeTailnetLinkDnsApplier::default());
+        let plugin = VpnDnsPlugin {
+            tailnet_link_applier: Some(applier.clone()),
+            ..VpnDnsPlugin::default()
+        };
+        let state = StateStore::open(":memory:").unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(assignment()).unwrap())
+            .await
+            .unwrap();
+
+        *applier.fail_apply.lock().unwrap() = true;
+        assert!(plugin.apply_tailnet_local().await.is_err());
+        assert!(read_tailnet_delivery_records(&state).unwrap().is_empty());
+        assert!(applier.applied.lock().unwrap().is_empty());
+
+        plugin.apply_tailnet_local().await.unwrap();
+        *applier.fail_clear.lock().unwrap() = true;
+        assert!(plugin.clear_tailnet_local().await.is_err());
+        let status = plugin.delivery_status().unwrap();
+        assert_eq!(status[0]["delivery_status"], "tailnet_local_last_applied");
+        assert_eq!(status[0]["delivery_recovery_required"], false);
+    }
+
+    #[tokio::test]
+    async fn removing_last_tailnet_intent_keeps_marker_until_helper_clear_succeeds() {
+        let applier = Arc::new(FakeTailnetLinkDnsApplier::default());
+        let plugin = VpnDnsPlugin {
+            tailnet_link_applier: Some(applier.clone()),
+            ..VpnDnsPlugin::default()
+        };
+        let state = StateStore::open(":memory:").unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(assignment()).unwrap())
+            .await
+            .unwrap();
+        plugin.apply_tailnet_local().await.unwrap();
+
+        plugin
+            .invoke("remove", serde_json::json!({"id":"home"}))
+            .await
+            .unwrap();
+        assert!(state.get(NAMESPACE, "home").unwrap().is_none());
+        assert!(state.get(APPLIED_NAMESPACE, "home").unwrap().is_some());
+
+        *applier.fail_clear.lock().unwrap() = true;
+        assert!(plugin.clear_tailnet_local().await.is_err());
+        let retained: AppliedTransportAssignment =
+            serde_json::from_str(&state.get(APPLIED_NAMESPACE, "home").unwrap().unwrap()).unwrap();
+        assert_eq!(retained.delivery_state, AppliedDeliveryState::Applied);
+
+        plugin.clear_tailnet_local().await.unwrap();
+        assert!(state.get(APPLIED_NAMESPACE, "home").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sqlite_failure_after_tailnet_apply_compensates_and_keeps_recovery_visible() {
+        let applier = Arc::new(FakeTailnetLinkDnsApplier::default());
+        let plugin = VpnDnsPlugin {
+            tailnet_link_applier: Some(applier.clone()),
+            ..VpnDnsPlugin::default()
+        };
+        let state = StateStore::open(":memory:").unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(assignment()).unwrap())
+            .await
+            .unwrap();
+        state
+            .transaction(|transaction| {
+                transaction.execute_batch(
+                    r#"CREATE TRIGGER fail_tailnet_applied_marker
+                    BEFORE INSERT ON kv
+                    WHEN NEW.namespace='vpn.dns.applied-assignments'
+                    AND instr(NEW.value, '"delivery_state":"applied"') > 0
+                    BEGIN SELECT RAISE(ABORT, 'injected applied marker failure'); END;"#,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        *applier.fail_clear.lock().unwrap() = true;
+        assert!(plugin.apply_tailnet_local().await.is_err());
+        assert_eq!(*applier.clears.lock().unwrap(), 0);
+        assert_eq!(
+            read_tailnet_delivery_records(&state)
+                .unwrap()
+                .iter()
+                .map(|(_, record)| record.delivery_state)
+                .collect::<Vec<_>>(),
+            [AppliedDeliveryState::Applying]
+        );
+        let status = plugin.delivery_status().unwrap();
+        assert_eq!(status[0]["delivery_recovery_required"], true);
+    }
+
+    #[tokio::test]
+    async fn sqlite_failure_after_tailnet_clear_never_reports_dns_as_applied() {
+        let applier = Arc::new(FakeTailnetLinkDnsApplier::default());
+        let plugin = VpnDnsPlugin {
+            tailnet_link_applier: Some(applier.clone()),
+            ..VpnDnsPlugin::default()
+        };
+        let state = StateStore::open(":memory:").unwrap();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(assignment()).unwrap())
+            .await
+            .unwrap();
+        plugin.apply_tailnet_local().await.unwrap();
+        state
+            .transaction(|transaction| {
+                transaction.execute_batch(
+                    r#"CREATE TRIGGER fail_tailnet_cleared_marker
+                    BEFORE DELETE ON kv
+                    WHEN OLD.namespace='vpn.dns.applied-assignments'
+                    AND instr(OLD.value, '"delivery_state":"clearing"') > 0
+                    BEGIN SELECT RAISE(ABORT, 'injected clear marker failure'); END;"#,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(plugin.clear_tailnet_local().await.is_err());
+        let status = plugin.delivery_status().unwrap();
+        assert_eq!(
+            status[0]["delivery_status"],
+            "tailnet_local_recovery_required"
+        );
+        assert_eq!(status[0]["delivery_last_applied_matches_intent"], false);
+        assert_eq!(status[0]["delivery_recovery_required"], true);
+    }
+
     #[test]
     fn rejects_unsafe_dns_assignments() {
         let mut value = assignment();
@@ -1282,7 +1955,7 @@ mod tests {
                 .unwrap()
                 .to_owned()
         };
-        assert_eq!(status_for("tailnet"), "pending_provider_configuration");
+        assert_eq!(status_for("tailnet"), "tailnet_local_apply_required");
         assert_eq!(status_for("openvpn"), "pending_interface_binding");
         assert_eq!(status_for("openvpn-bound"), "openvpn_apply_required");
         assert_eq!(status_for("wg-unbound"), "pending_interface_binding");
@@ -1295,13 +1968,13 @@ mod tests {
             .find(|entry| entry["id"] == "tailnet")
             .unwrap();
         assert_eq!(tailnet["required_provider_id"], "vpn.tailnet");
-        assert_eq!(tailnet["delivery_scope"], "tailnet_control_plane");
+        assert_eq!(tailnet["delivery_scope"], "managed_interface");
         assert_eq!(tailnet["delivery_applied"], false);
         assert!(
             tailnet["delivery_reason"]
                 .as_str()
                 .unwrap()
-                .contains("Headscale")
+                .contains("tailscale0")
         );
     }
 
@@ -1388,14 +2061,14 @@ mod tests {
     }
 
     #[test]
-    fn tailnet_contract_never_claims_local_status_applies_split_dns() {
+    fn tailnet_contract_requires_explicit_local_link_application() {
         let contract = delivery_contract(&assignment());
 
-        assert_eq!(contract.delivery_status, "pending_provider_configuration");
+        assert_eq!(contract.delivery_status, "tailnet_local_apply_required");
         assert_eq!(contract.required_provider_id, "vpn.tailnet");
-        assert_eq!(contract.delivery_scope, "tailnet_control_plane");
+        assert_eq!(contract.delivery_scope, "managed_interface");
         assert!(!contract.delivery_applied);
-        assert!(contract.delivery_reason.contains("local client status"));
+        assert!(contract.delivery_reason.contains("tailscale0"));
     }
 
     #[test]
@@ -1408,7 +2081,7 @@ mod tests {
         invalid.client_secret_key = "../../token".into();
         assert!(invalid.validate().is_err());
         let pending = delivery_contract(&assignment());
-        assert_eq!(pending.delivery_status, "pending_provider_configuration");
+        assert_eq!(pending.delivery_status, "tailnet_local_apply_required");
     }
 
     #[test]
@@ -1460,7 +2133,10 @@ mod tests {
             Some(&vec![unrelated_resolver])
         );
         let status = plugin.invoke("list", serde_json::json!({})).await.unwrap();
-        assert_eq!(status[0]["delivery_status"], "tailscale_applied");
+        assert_eq!(
+            status[0]["delivery_status"],
+            "tailscale_control_plane_applied"
+        );
         assert_eq!(status[0]["delivery_applied"], true);
 
         plugin

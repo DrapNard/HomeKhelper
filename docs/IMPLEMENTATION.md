@@ -68,8 +68,13 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   management socket is restricted to the fixed read-only `status 3` query. Explicitly client-bound
   OpenVPN `vpn.dns` assignments apply only to that client's generated tunnel link through
   `resolvectl`; apply failures restore the prior link DNS state, and client removal reverts it.
-  Tailnet DNS remains unsupported until that provider has a scoped resolver consumer. Neither
-  transport writes global resolver state.
+  Tailnet DNS assignments can be applied explicitly to the verified local `tailscale0` interface
+  through the privileged helper. The helper requires a running local Tailnet identity whose
+  Tailnet address is present on that link, changes only per-link `resolvectl` state, and persists
+  the exact prior and HomeKhelper-applied settings. Clear restores the snapshot only while the
+  same identity and managed link settings still match; changed state fails closed for manual
+  recovery. This local path does not update Tailscale or Headscale control-plane DNS. Neither
+  VPN transport writes global resolver state.
 - `virtualization.kvm` — optional Linux KVM capability discovery. It is absent unless enabled and
   `/dev/kvm` is a character device; VM lifecycle remains a future typed privileged provider.
 - `virtualization.macos` — optional macOS discovery of Apple's documented Virtualization
@@ -77,7 +82,9 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   reviewed VM lifecycle provider is implemented.
 - `vpn.tailnet` — optional Headscale/Tailscale-style ACL policy bridge. It resolves
   authenticated local client status on demand with a short cache and exposes only a safe routing
-  summary; Tailnet context enriches central ACL evaluation but never replaces it.
+  summary; Tailnet context enriches central ACL evaluation but never replaces it. The Linux
+  `vpn.dns` provider can also apply stored split-DNS assignments to the verified local interface
+  without changing control-plane settings.
 - `vpn.reverse-proxy` — validated persisted records for independently revocable VPN-only and
   external-TLS publications. It has no listener or network side effect by itself.
 - Publications created from the app deployment form record their selected adapter. Editing an

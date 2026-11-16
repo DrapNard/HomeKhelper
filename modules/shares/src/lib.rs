@@ -229,6 +229,7 @@ impl ShareApplier for UnixSocketShareApplier {
                 | PrivilegedResponse::StorageMounts { .. }
                 | PrivilegedResponse::LuksFormatted { .. }
                 | PrivilegedResponse::LuksOpened { .. }
+                | PrivilegedResponse::LuksMounted { .. }
                 | PrivilegedResponse::LuksClosed { .. }
                 | PrivilegedResponse::LuksStatus { .. }
                 | PrivilegedResponse::LuksKeyRotated { .. }
@@ -245,6 +246,7 @@ impl ShareApplier for UnixSocketShareApplier {
                 | PrivilegedResponse::ManagedBackupSnapshotCreated { .. }
                 | PrivilegedResponse::ManagedBackupSnapshotReleased { .. }
                 | PrivilegedResponse::ManagedBackupSnapshots { .. }
+                | PrivilegedResponse::ManagedBackupSnapshotOrphans { .. }
                 | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. } => {
                     bail!("privileged share helper returned an unexpected storage response")
                 }
