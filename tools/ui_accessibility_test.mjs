@@ -59,6 +59,11 @@ assert.ok(app.includes('nextTab.focus();') && app.includes('nextTab.click();'));
 assert.ok(app.includes("editor.setAttribute('aria-labelledby', title.id);"));
 assert.ok(app.includes("status.setAttribute('aria-live', 'polite');"));
 assert.ok(app.includes("row.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');"));
+assert.match(
+  css,
+  /\.file-row\s*\{[^}]*-webkit-touch-callout:\s*none;[^}]*user-select:\s*none;/s,
+  'touching a file row does not select page text',
+);
 assert.ok(app.includes('if (invokerToRestore?.isConnected) invokerToRestore.focus();'));
 assert.ok(app.includes("menu.setAttribute('aria-label', `Actions for ${entry.name}`);"));
 assert.ok(app.includes('nameLabel.append(name);') && app.includes('contentLabel.append(content);'));
@@ -91,6 +96,92 @@ const namedFunctionSource = (name) => {
   }
   assert.fail(`${name} has a complete function body`);
 };
+
+const longPressTimers = new Map();
+let nextLongPressTimer = 1;
+const longPressContext = vm.createContext({
+  window: {
+    setTimeout(callback) {
+      const id = nextLongPressTimer++;
+      longPressTimers.set(id, callback);
+      return id;
+    },
+    clearTimeout(id) {
+      longPressTimers.delete(id);
+    },
+  },
+});
+vm.runInContext(
+  `${namedFunctionSource('attachFileLongPressContextMenu')}\nthis.attach = attachFileLongPressContextMenu`,
+  longPressContext,
+);
+class PointerRowStub {
+  listeners = new Map();
+
+  addEventListener(name, callback) {
+    this.listeners.set(name, callback);
+  }
+
+  emit(name, event) {
+    this.listeners.get(name)?.(event);
+  }
+}
+const touchRow = new PointerRowStub();
+let longPressMenuCount = 0;
+const consumeTouchClick = longPressContext.attach(touchRow, (event) => {
+  longPressMenuCount += 1;
+  assert.equal(event.clientX, 24);
+  assert.equal(event.clientY, 36);
+});
+touchRow.emit('pointerdown', {
+  pointerType: 'mouse',
+  button: 0,
+  isPrimary: true,
+  clientX: 24,
+  clientY: 36,
+});
+assert.equal(longPressTimers.size, 0, 'desktop mouse clicks do not start the touch timer');
+touchRow.emit('pointerdown', {
+  pointerType: 'touch',
+  button: 0,
+  isPrimary: true,
+  clientX: 24,
+  clientY: 36,
+});
+const [longPressTimerId, longPressCallback] = [...longPressTimers.entries()][0] || [];
+assert.ok(longPressCallback, 'a touch press schedules the long-press action');
+longPressTimers.delete(longPressTimerId);
+longPressCallback();
+assert.equal(longPressMenuCount, 1, 'a held touch opens the file action menu');
+assert.equal(consumeTouchClick(), true, 'the release click does not also open the file');
+assert.equal(consumeTouchClick(), false, 'only the click following the long press is suppressed');
+let nativeMenuPrevented = false;
+let nativeMenuStopped = false;
+touchRow.emit('contextmenu', {
+  preventDefault() {
+    nativeMenuPrevented = true;
+  },
+  stopImmediatePropagation() {
+    nativeMenuStopped = true;
+  },
+});
+assert.equal(nativeMenuPrevented, true, 'the browser menu does not duplicate the app menu');
+assert.equal(nativeMenuStopped, true);
+
+const movedTouchRow = new PointerRowStub();
+longPressContext.attach(movedTouchRow, () => {
+  longPressMenuCount += 1;
+});
+movedTouchRow.emit('pointerdown', {
+  pointerType: 'touch',
+  button: 0,
+  isPrimary: true,
+  clientX: 10,
+  clientY: 10,
+});
+movedTouchRow.emit('pointermove', { clientX: 25, clientY: 10 });
+assert.equal(longPressTimers.size, 0, 'dragging cancels the pending long-press');
+assert.equal(longPressMenuCount, 1, 'dragging does not open the context menu');
 
 const sftpRestoreContext = vm.createContext({});
 const usersUi = namedFunctionSource('renderServerUsers');

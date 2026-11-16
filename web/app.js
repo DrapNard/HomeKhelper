@@ -4846,6 +4846,59 @@ async function startOpenVsCodeSession(root, path) {
   }
 }
 
+function attachFileLongPressContextMenu(row, openMenu) {
+  let timer = null;
+  let startX = 0;
+  let startY = 0;
+  let suppressClick = false;
+  let suppressNativeContextMenu = false;
+  let contextMenuReset = null;
+
+  const cancel = () => {
+    if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+  };
+
+  row.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' || event.button !== 0 || event.isPrimary === false) return;
+    cancel();
+    startX = event.clientX;
+    startY = event.clientY;
+    timer = window.setTimeout(() => {
+      timer = null;
+      suppressClick = true;
+      suppressNativeContextMenu = true;
+      contextMenuReset = window.setTimeout(() => {
+        suppressNativeContextMenu = false;
+        contextMenuReset = null;
+      }, 900);
+      openMenu({ preventDefault() {}, clientX: startX, clientY: startY });
+    }, 550);
+  });
+  row.addEventListener('pointermove', (event) => {
+    if (timer !== null && Math.hypot(event.clientX - startX, event.clientY - startY) > 10) {
+      cancel();
+    }
+  });
+  row.addEventListener('pointerup', cancel);
+  row.addEventListener('pointercancel', cancel);
+  row.addEventListener('contextmenu', (event) => {
+    if (timer !== null) cancel();
+    if (!suppressNativeContextMenu) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    suppressNativeContextMenu = false;
+    if (contextMenuReset !== null) window.clearTimeout(contextMenuReset);
+    contextMenuReset = null;
+  });
+
+  return () => {
+    if (!suppressClick) return false;
+    suppressClick = false;
+    return true;
+  };
+}
+
 function openFileContextMenu(event, root, entry, path, invoker = null) {
   event.preventDefault();
   const menu = document.querySelector('#file-context-menu');
@@ -5792,7 +5845,11 @@ async function renderFileBrowser(root) {
       : `${displayBytes(entry.bytes)} · ${entry.modified_unix ? new Date(entry.modified_unix * 1000).toLocaleDateString() : 'Unknown date'}${openers.length ? ` · ${openers[0][1].title} available` : ''}`;
     if (openers.length) detail.classList.add('file-opener-available');
     row.append(iconWrap, label, detail);
+    const consumeLongPressClick = attachFileLongPressContextMenu(row, (event) =>
+      openFileContextMenu(event, root, entry, path, row),
+    );
     row.onclick = () => {
+      if (consumeLongPressClick()) return;
       if (entry.directory) {
         fileBrowserPath = path;
         renderFileBrowser(root).catch((error) => renderPluginError(root, error));
@@ -6680,10 +6737,16 @@ function buildInstalledStackComposeDocument(stack, catalog) {
   );
 }
 
+function stackWorkloadRuntimeStatus(inventory, workloadId) {
+  const workloadNames = parseRuntimeContainerNames(inventory);
+  if (!workloadNames.includes(workloadId)) return 'missing';
+  return parseRuntimeContainerState(inventory, workloadId);
+}
+
 // Stack metadata is intentionally separate from runtime state. This page makes that boundary
 // explicit: it provides the operational lifecycle and a deliberately confirmed decommission
 // flow, but it never turns a metadata "Remove stack" click into an implicit data deletion.
-function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
+async function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
   root.replaceChildren();
   const editor = document.createElement('section');
   editor.className = 'ui-card ui-animate-in manager-editor';
@@ -6695,6 +6758,28 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     'Manage the runtime workloads behind this stack. Container data is retained unless it is separately and explicitly purged.';
   const runtimePlugin = runtimePluginId(stack.runtime);
   const packageById = new Map(catalog.map((entry) => [entry.id, entry.package]));
+  let runtimeStatuses = new Map();
+  let inventoryError = null;
+  try {
+    const inventory = await pluginOperation(runtimePlugin, 'list', {});
+    runtimeStatuses = new Map(
+      stack.app_ids.map((id) => [id, stackWorkloadRuntimeStatus(inventory, id)]),
+    );
+  } catch (error) {
+    inventoryError = error;
+  }
+  if (inventoryError) {
+    const unavailable = ui.alert(
+      `Runtime status is unavailable. Lifecycle and removal actions are disabled until inventory can be read. ${errorMessage(inventoryError, 'The runtime inventory request failed.')}`,
+      { variant: 'warning', icon: 'warning' },
+    );
+    const retryInventory = ui.button('Refresh status', { variant: 'secondary' });
+    retryInventory.onclick = () =>
+      renderStackManagementEditor(root, stack, catalog, runtimeOperations).catch((error) =>
+        renderPluginError(root, error),
+      );
+    editor.append(unavailable, retryInventory);
+  }
   const workloads = document.createElement('div');
   workloads.className = 'manager-stack-workloads';
   for (const id of stack.app_ids) {
@@ -6702,6 +6787,20 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     item.className = 'ui-card manager-stack-workload';
     const name = document.createElement('strong');
     name.textContent = id;
+    const runtimeStatus = runtimeStatuses.get(id) || 'unknown';
+    const status = document.createElement('span');
+    status.className = `ui-badge manager-stack-status manager-stack-status--${runtimeStatus}`;
+    status.textContent =
+      runtimeStatus === 'running'
+        ? 'Running'
+        : runtimeStatus === 'stopped'
+          ? 'Stopped'
+          : runtimeStatus === 'missing'
+            ? 'Missing'
+            : 'Unknown';
+    const heading = document.createElement('div');
+    heading.className = 'manager-stack-workload-heading';
+    heading.append(name, status);
     const image = document.createElement('span');
     image.className = 'hint';
     image.textContent = packageById.get(id)?.image || 'Catalog package unavailable';
@@ -6716,7 +6815,22 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
       button.type = 'button';
       button.className = 'ui-button ui-button--ghost';
       button.textContent = label;
-      button.disabled = !runtimeSupports(runtimeOperations, stack.runtime, action);
+      const stateAllowsAction =
+        (action === 'start' && runtimeStatus === 'stopped') ||
+        (['stop', 'restart'].includes(action) && runtimeStatus === 'running');
+      button.disabled =
+        inventoryError !== null ||
+        !stateAllowsAction ||
+        !runtimeSupports(runtimeOperations, stack.runtime, action);
+      button.title = button.disabled
+        ? inventoryError
+          ? 'Refresh runtime status before managing this workload.'
+          : runtimeStatus === 'missing'
+            ? 'This workload is absent from the runtime. Use Repair from Compose to recreate it.'
+            : runtimeStatus === 'unknown'
+              ? 'The runtime state could not be safely identified.'
+              : `This action is unavailable while the workload is ${runtimeStatus}.`
+        : '';
       button.onclick = async () => {
         button.disabled = true;
         try {
@@ -6724,9 +6838,10 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
           toast(`${id}: ${action} completed`);
         } catch (error) {
           toast(errorMessage(error, `${id}: could not ${action}.`));
-        } finally {
-          button.disabled = false;
         }
+        await renderStackManagementEditor(root, stack, catalog, runtimeOperations).catch((error) =>
+          renderPluginError(root, error),
+        );
       };
       controls.append(button);
     }
@@ -6734,26 +6849,44 @@ function renderStackManagementEditor(root, stack, catalog, runtimeOperations) {
     logs.type = 'button';
     logs.className = 'ui-button ui-button--ghost';
     logs.textContent = 'Logs';
-    logs.disabled = !runtimeSupports(runtimeOperations, stack.runtime, 'logs');
+    logs.disabled =
+      inventoryError !== null ||
+      runtimeStatus === 'missing' ||
+      runtimeStatus === 'unknown' ||
+      !runtimeSupports(runtimeOperations, stack.runtime, 'logs');
     logs.onclick = () => renderContainerLogs(root, stack, catalog, runtimeOperations, id);
     const removeWorkload = document.createElement('button');
     removeWorkload.type = 'button';
     removeWorkload.className = 'ui-button ui-button--danger';
     removeWorkload.textContent = 'Remove app';
-    removeWorkload.disabled = !runtimeSupports(
-      runtimeOperations,
-      stack.runtime,
-      'list',
-      'stop',
-      'remove',
-    );
+    removeWorkload.disabled =
+      !runtimeSupports(runtimeOperations, stack.runtime, 'list', 'stop', 'remove') ||
+      inventoryError !== null ||
+      runtimeStatus === 'missing' ||
+      runtimeStatus === 'unknown';
     removeWorkload.title = removeWorkload.disabled
       ? 'The installed runtime cannot safely remove this workload.'
       : 'Remove this workload and update its stack metadata. Managed data is a separate choice.';
     removeWorkload.onclick = () =>
       renderStackWorkloadRemovalEditor(root, stack, id, catalog, runtimeOperations);
     controls.append(logs, removeWorkload);
-    item.append(name, image, controls);
+    if (
+      runtimeStatus === 'missing' &&
+      !inventoryError &&
+      packageById.get(id) &&
+      ['docker', 'podman'].includes(stack.runtime)
+    ) {
+      const repair = document.createElement('button');
+      repair.type = 'button';
+      repair.className = 'ui-button ui-button--primary';
+      repair.textContent = 'Repair from Compose';
+      repair.title =
+        'Review and confirm recreating this missing workload from the saved definition.';
+      repair.onclick = () =>
+        renderInstalledStackComposeEditor(root, stack, catalog, runtimeOperations);
+      controls.append(repair);
+    }
+    item.append(heading, image, controls);
     workloads.append(item);
   }
   const back = document.createElement('button');

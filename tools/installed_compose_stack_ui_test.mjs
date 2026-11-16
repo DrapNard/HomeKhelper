@@ -156,6 +156,50 @@ vm.runInContext(
   runtimeContext,
 );
 
+const workloadStatusStart = source.indexOf('function stackWorkloadRuntimeStatus(');
+const workloadStatusEnd = source.indexOf(
+  '\n// Stack metadata is intentionally separate',
+  workloadStatusStart,
+);
+assert.ok(workloadStatusStart >= 0 && workloadStatusEnd > workloadStatusStart);
+vm.runInContext(source.slice(workloadStatusStart, workloadStatusEnd), runtimeContext);
+assert.equal(
+  runtimeContext.stackWorkloadRuntimeStatus(
+    { output: JSON.stringify([{ Names: ['/media-web'], State: 'running' }]) },
+    'media-web',
+  ),
+  'running',
+);
+assert.equal(
+  runtimeContext.stackWorkloadRuntimeStatus(
+    { output: JSON.stringify([{ Names: ['media-web'], Status: 'Exited (0) 2 minutes ago' }]) },
+    'media-web',
+  ),
+  'stopped',
+);
+assert.equal(runtimeContext.stackWorkloadRuntimeStatus({ output: '[]' }, 'media-web'), 'missing');
+assert.throws(
+  () =>
+    runtimeContext.stackWorkloadRuntimeStatus(
+      { output: JSON.stringify([{ Names: ['media-web'], State: 'restarting' }]) },
+      'media-web',
+    ),
+  /not safely understood/,
+  'unrecognized runtime states stay unavailable rather than enabling lifecycle actions',
+);
+const stackManagementStart = source.indexOf('async function renderStackManagementEditor(');
+const stackManagementEnd = source.indexOf(
+  '\nfunction renderStackWorkloadRemovalEditor(',
+  stackManagementStart,
+);
+assert.ok(stackManagementStart >= 0 && stackManagementEnd > stackManagementStart);
+const stackManagement = source.slice(stackManagementStart, stackManagementEnd);
+assert.ok(stackManagement.includes("pluginOperation(runtimePlugin, 'list', {})"));
+assert.ok(stackManagement.includes('stackWorkloadRuntimeStatus(inventory, id)'));
+assert.ok(stackManagement.includes('Repair from Compose'));
+assert.ok(stackManagement.includes("runtimeStatus === 'missing'"));
+assert.ok(stackManagement.includes('inventoryError !== null'));
+
 const item = {
   id: 'media-web',
   action: 'update',

@@ -1535,6 +1535,25 @@ dialog form {
   padding: 13px;
   border-radius: var(--radius-md);
 }
+.manager-stack-workload-heading {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+}
+.manager-stack-status--running {
+  background: color-mix(in srgb, var(--success, #2b9b78), transparent 84%);
+  color: var(--success, #2b9b78);
+}
+.manager-stack-status--stopped,
+.manager-stack-status--missing {
+  background: color-mix(in srgb, var(--warning, #c08b26), transparent 84%);
+  color: var(--warning, #c08b26);
+}
+.manager-stack-status--unknown {
+  background: color-mix(in srgb, var(--danger, #c95365), transparent 84%);
+  color: var(--danger, #c95365);
+}
 .manager-stack-workload .hint {
   min-width: 0;
   overflow: hidden;
@@ -2067,6 +2086,10 @@ object.file-media-preview__content {
   cursor: pointer;
   text-align: left;
   font: inherit;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
 }
 .file-row:last-child {
   border-bottom: 0;
