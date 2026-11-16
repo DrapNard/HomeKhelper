@@ -88,12 +88,12 @@ the run's newly created guest directories are removed during cleanup.
 | Requirement | Assertion in the topology gate |
 | --- | --- |
 | Independent mesh | All pairwise enrollments and pinned HTTPS transports are created. C advertises only to A; B discovers C's signed endpoint transitively from A, validates it, and lists it beside A's direct advertisement. |
-| Nearest authorized endpoint / load distribution | Two authorized providers of the same app are advertised with different latency. The client node chooses the low-latency endpoint, withdraws it after a reported failure, then chooses the remaining authorized endpoint. This is deterministic latency-aware selection, not a claim of packet-level round-robin. |
+| Nearest authorized endpoint / load distribution | Two authorized providers of the same app are measured with guest-only `tc netem` delays; the test checks that measured minimum RTT is selected. A real HTTP app-proxy request is then rerouted after its selected peer's guest HTTPS ingress stops. After restoring ingress, a fresh session selects the recovered low-RTT peer. Separate advertised-latency tests cover withdrawal and session distribution; this remains latency-aware routing, not packet-level round-robin. |
 | Primary-secondary | Only node A can publish an authoritative policy snapshot; both secondaries receive it and a secondary-to-secondary authoritative sync is rejected. |
 | Node-local users and applications | Node A creates a non-admin user, local launchers/files and allow rules. The same local identity on B and C has no matching policy and is denied, proving independent mesh membership does not copy ordinary ACLs. Node B additionally creates its own local identity/data before receiving primary policy. Explicit deny rules win over allows both locally and after primary-secondary replication. |
 | Files and volumes | Every node has a separately formatted `/dev/vdb` Btrfs volume. A user can read its granted managed file and is denied a protected file; deleting node A's subvolume cannot affect B or C. |
 | Private DNS / proxy publication | DNS desired state is persisted, dnsmasq resolves the private name, and separate `vpn_only` and `external_tls` publication intents are persisted. Both TLS reachability checks stay on the private guest LAN. |
-| Failure / isolation | Endpoint withdrawal triggers re-selection; isolated Btrfs markers prove no cross-node data access. The cleanup deletes only test VM roots and generated test certificates. |
+| Failure / isolation | Endpoint withdrawal and real peer-transport failure trigger re-selection; the recovered peer accepts new sessions after a fresh measurement. Isolated Btrfs markers prove no cross-node data access. The cleanup removes guest netem qdiscs, test VM roots and generated test certificates. |
 
 The standalone topology gate was rerun after adding authenticated on-demand RTT probes. On
 2026-10-31, node B contacted both advertised peers over their configured HTTPS transports, verified
@@ -111,6 +111,9 @@ DNS/proxy checks and Btrfs isolation. It is included as step 33 in the latest fu
 record below. The run used one host CPU core, three disposable guests and their QCOW2 data devices;
 all guest roots were removed by test cleanup. No host physical disk or host network configuration
 was touched.
+
+The measured-RTT shaping and real HTTPS ingress outage/recovery assertions in the current harness
+were added after that recorded run and remain unverified until the updated three-VM gate is run.
 
 ## Candidate artifact consistency
 

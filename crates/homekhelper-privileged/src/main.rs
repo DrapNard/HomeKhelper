@@ -247,6 +247,77 @@ fn system_command(program: &str) -> Command {
     command
 }
 
+const TPM_CREDENTIAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn finish_tpm_credential_output(
+    output: std::io::Result<zeroize::Zeroizing<Vec<u8>>>,
+    status: Result<ExitStatus>,
+    max_output: usize,
+) -> Result<Vec<u8>> {
+    let mut output = output.context("read systemd-creds TPM output")?;
+    if output.len() > max_output {
+        bail!("systemd-creds TPM output exceeds its size limit")
+    }
+    if !status?.success() {
+        bail!("systemd-creds TPM operation failed")
+    }
+    Ok(std::mem::take(&mut *output))
+}
+
+/// Run only the fixed systemd-creds TPM profile. Plaintext and ciphertext travel through pipes;
+/// the daemon supplies no filename, key selector, or command arguments.
+fn systemd_creds_tpm(operation: &str, input: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    if !matches!(operation, "encrypt" | "decrypt") {
+        bail!("unsupported TPM credential operation")
+    }
+    if input.len() > homekhelper_privileged::MAX_TPM_CIPHERTEXT_BYTES {
+        bail!("TPM credential input exceeds its size limit")
+    }
+    let mut child = system_command("systemd-creds")
+        .args([
+            operation,
+            "--with-key=tpm2",
+            "--name=homekhelper-secret",
+            "-",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start fixed systemd-creds TPM operation")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("open systemd-creds TPM output")?;
+    let output_reader = std::thread::spawn(move || {
+        let mut output = zeroize::Zeroizing::new(Vec::new());
+        stdout
+            .by_ref()
+            .take(max_output as u64 + 1)
+            .read_to_end(&mut output)
+            .map(|_| output)
+    });
+    let mut stdin = child.stdin.take().context("open systemd-creds TPM input")?;
+    let input_result = stdin.write_all(input);
+    drop(stdin);
+    if let Err(error) = input_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = output_reader.join();
+        return Err(error).context("write transient TPM credential input");
+    }
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        TPM_CREDENTIAL_COMMAND_TIMEOUT,
+        "systemd-creds TPM operation",
+    );
+    let output = output_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("systemd-creds TPM output worker panicked"))?;
+    finish_tpm_credential_output(output, status, max_output)
+}
+
 fn container_action_timeout(action: &ContainerAction) -> Duration {
     match action {
         // Pulling a large image can take a while on a slow or metered connection. Keep a firm
@@ -1879,6 +1950,28 @@ fn samba_account_exists_in_listing(
 }
 
 impl SystemActions for LinuxActions {
+    fn encrypt_tpm_credential(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        if plaintext.len() > homekhelper_privileged::MAX_TPM_CREDENTIAL_BYTES {
+            bail!("TPM plaintext exceeds its size limit")
+        }
+        systemd_creds_tpm(
+            "encrypt",
+            plaintext,
+            homekhelper_privileged::MAX_TPM_CIPHERTEXT_BYTES,
+        )
+    }
+
+    fn decrypt_tpm_credential(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        if ciphertext.len() > homekhelper_privileged::MAX_TPM_CIPHERTEXT_BYTES {
+            bail!("TPM ciphertext exceeds its size limit")
+        }
+        systemd_creds_tpm(
+            "decrypt",
+            ciphertext,
+            homekhelper_privileged::MAX_TPM_CREDENTIAL_BYTES,
+        )
+    }
+
     fn apply_external_firewall(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
         apply_external_firewall_rules(bindings)
     }
@@ -5233,6 +5326,12 @@ fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<Mana
         if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
             bail!("managed container root is not a real directory")
         }
+        if btrfs {
+            // A managed container root is part of the per-workload isolation boundary. Never
+            // silently reuse a plain directory on Btrfs; doing so would make its child volumes
+            // share the parent's subvolume and weaken snapshot/purge guarantees.
+            ensure_btrfs_subvolume(&container_root)?;
+        }
         let path = container_root.join(&volume.name);
         if !path.exists() {
             if btrfs {
@@ -5256,6 +5355,10 @@ fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<Mana
         let path = fs::canonicalize(path)?;
         if !path.starts_with(&root) {
             bail!("managed container volume escaped its root")
+        }
+        if btrfs {
+            ensure_btrfs_subvolume(&path)?;
+            ensure_no_nested_btrfs_subvolumes(&path)?;
         }
         if let Some(compression) = &volume.btrfs_compression {
             if !btrfs {
@@ -5299,6 +5402,7 @@ fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> 
     if container_root.parent() != Some(root.as_path()) {
         bail!("managed container volume root escaped its boundary")
     }
+    ensure_btrfs_subvolume(&container_root)?;
     let path = container_root.join(&volume.name);
     let metadata = fs::symlink_metadata(&path).context("inspect retained managed volume")?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -5308,6 +5412,8 @@ fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> 
     if path.parent() != Some(container_root.as_path()) {
         bail!("managed container volume escaped its boundary")
     }
+    validate_existing_managed_subvolume(&path, &container_root)?;
+    ensure_no_nested_btrfs_subvolumes(&path)?;
     let compression = volume
         .btrfs_compression
         .as_ref()
@@ -5338,6 +5444,7 @@ fn recompress_managed_volume(container: &str, volume: &ContainerVolume) -> Resul
     if container_root.parent() != Some(root.as_path()) {
         bail!("managed container volume root escaped its boundary")
     }
+    ensure_btrfs_subvolume(&container_root)?;
     let path = container_root.join(&volume.name);
     let metadata = fs::symlink_metadata(&path).context("inspect retained managed volume")?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -5348,6 +5455,7 @@ fn recompress_managed_volume(container: &str, volume: &ContainerVolume) -> Resul
         bail!("managed container volume escaped its boundary")
     }
     validate_existing_managed_subvolume(&path, &container_root)?;
+    ensure_no_nested_btrfs_subvolumes(&path)?;
 
     let compression = volume
         .btrfs_compression
@@ -6030,6 +6138,9 @@ fn plan_managed_volume_purge_at_root(
     if canonical_container_root.parent() != Some(root) {
         bail!("managed container volume root escaped its boundary")
     }
+    if is_btrfs {
+        ensure_btrfs_subvolume(&canonical_container_root)?;
+    }
 
     let mut targets = Vec::new();
     for volume in volumes {
@@ -6048,6 +6159,7 @@ fn plan_managed_volume_purge_at_root(
         }
         if is_btrfs {
             ensure_btrfs_subvolume(&canonical_path)?;
+            ensure_no_nested_btrfs_subvolumes(&canonical_path)?;
         }
         targets.push(ManagedVolumePurgeTarget {
             root: root.to_path_buf(),
@@ -6071,6 +6183,75 @@ fn ensure_btrfs_subvolume(path: &Path) -> Result<()> {
         bail!("managed Btrfs volume is not an eligible subvolume")
     }
     Ok(())
+}
+
+/// `btrfs send` does not include nested subvolumes. Treating a parent volume as a complete
+/// managed-volume copy would therefore silently omit data. Purge preflight uses the same check
+/// before deleting any selected volume, preventing a nested child from causing a partial purge.
+fn ensure_no_nested_btrfs_subvolumes(path: &Path) -> Result<()> {
+    let mut child = system_command("/usr/bin/btrfs")
+        .args(["subvolume", "list", "-o"])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("inspect nested Btrfs subvolumes")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("nested Btrfs subvolume listing stdout was not captured")?;
+    let captured = std::thread::spawn(move || drain_bounded(stdout, 1024 * 1024));
+    let status_result = wait_for_child_with_timeout(
+        &mut child,
+        Duration::from_secs(30),
+        "inspect nested Btrfs subvolumes",
+    );
+    let captured_result = join_capture(captured, "nested Btrfs subvolume listing");
+    let status = status_result?;
+    let captured = captured_result?;
+    if captured.exceeded {
+        bail!("nested Btrfs subvolume listing exceeds its response limit")
+    }
+    if !status.success() {
+        bail!("could not inspect nested Btrfs subvolumes")
+    }
+    let listing = std::str::from_utf8(&captured.bytes)
+        .context("nested Btrfs subvolume listing is not UTF-8")?;
+    if btrfs_subvolume_listing_has_children(listing)? {
+        bail!(
+            "managed Btrfs volume contains nested subvolumes, which this operation cannot safely copy or purge"
+        )
+    }
+    Ok(())
+}
+
+fn btrfs_subvolume_listing_has_children(listing: &str) -> Result<bool> {
+    let listing = listing.trim();
+    if listing.is_empty() {
+        return Ok(false);
+    }
+    for line in listing.lines() {
+        let mut fields = line.split_whitespace();
+        let valid = fields.next() == Some("ID")
+            && fields
+                .next()
+                .is_some_and(|field| field.parse::<u64>().is_ok())
+            && fields.next() == Some("gen")
+            && fields
+                .next()
+                .is_some_and(|field| field.parse::<u64>().is_ok())
+            && fields.next() == Some("top")
+            && fields.next() == Some("level")
+            && fields
+                .next()
+                .is_some_and(|field| field.parse::<u64>().is_ok())
+            && fields.next() == Some("path")
+            && fields.next().is_some();
+        if !valid {
+            bail!("Btrfs returned an invalid nested-subvolume listing")
+        }
+    }
+    Ok(true)
 }
 
 fn remove_empty_managed_container_root(container_root: &Path, root: &Path) -> Result<()> {
@@ -6240,6 +6421,7 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
         let source_container = managed_container_root(&source_root, &copy.container, false)?;
         let source = source_container.join(&copy.volume);
         validate_existing_managed_subvolume(&source, &source_container)?;
+        ensure_no_nested_btrfs_subvolumes(&source)?;
         if let Some(stopped_container) = &copy.stopped_container {
             if !container_runtime_has_managed_source_mount(binary, stopped_container, &source)? {
                 bail!("stopped rollback workload does not mount the selected source volume")
@@ -6406,6 +6588,7 @@ fn rollback_managed_volume_copy(rollback: &ManagedVolumeCopyRollback) -> Result<
             Ok(_) => {}
         }
         validate_existing_managed_subvolume(&target, &target_container)?;
+        ensure_no_nested_btrfs_subvolumes(&target)?;
         let actual_uuid = btrfs_subvolume_uuid(&target)?;
         remove_copy_destination_after_receipt(
             &source,
@@ -6474,6 +6657,8 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
         let target = target_container.join(&retirement.volume);
         validate_existing_managed_subvolume(&source, &source_container)?;
         validate_existing_managed_subvolume(&target, &target_container)?;
+        ensure_no_nested_btrfs_subvolumes(&source)?;
+        ensure_no_nested_btrfs_subvolumes(&target)?;
         retire_verified_managed_volume_source(&source, &target, delete_managed_subvolume)
             .context("retire old managed application volume after verified migration")?;
         remove_empty_managed_container_root(&source_container, &source_root)?;
@@ -7762,6 +7947,9 @@ fn main() -> Result<()> {
                 response @ (PrivilegedResponse::ManagedBackupSnapshots { .. }
                 | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
+                }
+                PrivilegedResponse::TpmCredential { .. } => {
+                    bail!("TPM credential payloads are available only on the authenticated socket")
                 }
                 PrivilegedResponse::Rejected { message } => bail!(message),
             }
@@ -9295,6 +9483,17 @@ mod tests {
     }
 
     #[test]
+    fn tpm_credential_plaintext_capture_is_discarded_on_timeout() {
+        let partial_plaintext = zeroize::Zeroizing::new(b"partial-decrypted-secret".to_vec());
+        let result = finish_tpm_credential_output(
+            Ok(partial_plaintext),
+            Err(anyhow::anyhow!("controlled TPM timeout")),
+            homekhelper_privileged::MAX_TPM_CREDENTIAL_BYTES,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn network_attachment_inspection_accepts_only_a_runtime_network_map() {
         assert!(network_map_contains(br#"{"private": {"NetworkID": "id"}}"#, "private").unwrap());
         assert!(!network_map_contains(br#"{"private": null}"#, "other").unwrap());
@@ -9467,6 +9666,28 @@ mod tests {
             .is_err()
         );
         assert!(parse_btrfs_subvolume_uuid("Name: config\n").is_err());
+    }
+
+    #[test]
+    fn nested_btrfs_subvolume_inventory_is_empty_or_rejected_fail_closed() {
+        assert!(!btrfs_subvolume_listing_has_children("\n  \n").unwrap());
+        assert!(
+            btrfs_subvolume_listing_has_children(
+                "ID 257 gen 18 top level 5 path app/config/cache\n"
+            )
+            .unwrap()
+        );
+        assert!(btrfs_subvolume_listing_has_children(
+            "ID 257 gen 18 top level 5 path app/config/cache with spaces\nID 258 gen 19 top level 5 path app/config/db\n"
+        )
+        .unwrap());
+        assert!(btrfs_subvolume_listing_has_children("unexpected listing output\n").is_err());
+        assert!(
+            btrfs_subvolume_listing_has_children(
+                "ID 257 gen 18 top level 5 path app/config/cache\ntruncated second row\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

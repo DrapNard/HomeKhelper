@@ -247,6 +247,9 @@ impl ShareApplier for UnixSocketShareApplier {
                 PrivilegedResponse::PowerScheduled { .. } => {
                     bail!("privileged share helper returned an unexpected power response")
                 }
+                PrivilegedResponse::TpmCredential { .. } => {
+                    bail!("privileged share helper returned an unexpected TPM response")
+                }
                 PrivilegedResponse::GenerationJobStarted { .. } => {
                     bail!("privileged share helper returned an unexpected generation response")
                 }

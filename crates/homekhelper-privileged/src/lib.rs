@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -18,6 +19,10 @@ pub mod hostfs;
 /// contents or arbitrary commands.
 pub const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 4 * 1024;
+/// Maximum plaintext accepted by the narrow TPM credential bridge. Base64 encoding keeps the
+/// request and response comfortably within the existing 1 MiB socket framing limit.
+pub const MAX_TPM_CREDENTIAL_BYTES: usize = 128 * 1024;
+pub const MAX_TPM_CIPHERTEXT_BYTES: usize = 256 * 1024;
 pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_CONTAINER_ENVIRONMENT_VARIABLES: usize = 32;
 pub const MAX_CONTAINER_ENVIRONMENT_BYTES: usize = 256 * 1024;
@@ -354,6 +359,43 @@ impl fmt::Debug for ContainerEnvironment {
 pub enum PowerAction {
     Poweroff,
     Reboot,
+}
+
+/// Base64 wire representation for transient credential bytes. Debug output is redacted and the
+/// in-memory encoding is zeroized when dropped; callers cannot pass filenames or command args.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct TpmCredentialPayload(String);
+
+impl TpmCredentialPayload {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self(BASE64.encode(bytes))
+    }
+
+    pub fn decode(&self, max_bytes: usize) -> Result<Vec<u8>> {
+        let mut decoded = zeroize::Zeroizing::new(
+            BASE64
+                .decode(&self.0)
+                .context("decode TPM credential payload")?,
+        );
+        if decoded.len() > max_bytes {
+            bail!("TPM credential payload exceeds its size limit")
+        }
+        Ok(std::mem::take(&mut *decoded))
+    }
+}
+
+impl fmt::Debug for TpmCredentialPayload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("TpmCredentialPayload([REDACTED])")
+    }
+}
+
+impl Drop for TpmCredentialPayload {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
 }
 
 /// A single device explicitly granted to one container. This is intentionally not a host bind
@@ -886,6 +928,15 @@ impl std::fmt::Debug for OpenVpnClientApply {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedRequest {
+    /// Encrypt transient secret bytes with the machine TPM using a fixed systemd-creds profile.
+    EncryptTpmCredential {
+        plaintext: TpmCredentialPayload,
+    },
+    /// Decrypt only a bounded TPM credential blob. No paths or arbitrary systemd-creds options
+    /// cross the protocol boundary.
+    DecryptTpmCredential {
+        ciphertext: TpmCredentialPayload,
+    },
     ApplyShares {
         shares: Vec<ShareDefinition>,
     },
@@ -1132,6 +1183,9 @@ pub enum PrivilegedRequest {
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedResponse {
     Applied,
+    TpmCredential {
+        payload: TpmCredentialPayload,
+    },
     Containers {
         output: String,
     },
@@ -1248,6 +1302,97 @@ pub enum PrivilegedResponse {
     Rejected {
         message: String,
     },
+}
+
+/// Typed client for the two machine-TPM credential operations. This client has no command,
+/// filename, key-selection, or path parameter; the helper fixes all systemd-creds arguments.
+#[derive(Clone)]
+pub struct TpmCredentialClient {
+    socket: PathBuf,
+}
+
+impl TpmCredentialClient {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        if plaintext.len() > MAX_TPM_CREDENTIAL_BYTES {
+            bail!("TPM plaintext exceeds its size limit")
+        }
+        self.request(
+            PrivilegedRequest::EncryptTpmCredential {
+                plaintext: TpmCredentialPayload::from_bytes(plaintext),
+            },
+            MAX_TPM_CIPHERTEXT_BYTES,
+        )
+    }
+
+    pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        if ciphertext.len() > MAX_TPM_CIPHERTEXT_BYTES {
+            bail!("TPM ciphertext exceeds its size limit")
+        }
+        self.request(
+            PrivilegedRequest::DecryptTpmCredential {
+                ciphertext: TpmCredentialPayload::from_bytes(ciphertext),
+            },
+            MAX_TPM_CREDENTIAL_BYTES,
+        )
+    }
+
+    #[cfg(unix)]
+    fn request(&self, request: PrivilegedRequest, maximum_payload: usize) -> Result<Vec<u8>> {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            time::Duration,
+        };
+
+        let mut request_bytes = serde_json::to_vec(&request)?;
+        if request_bytes.len() as u64 > MAX_REQUEST_BYTES {
+            use zeroize::Zeroize;
+            request_bytes.zeroize();
+            bail!("TPM request exceeds the helper transport limit")
+        }
+        let result = (|| -> Result<Vec<u8>> {
+            let mut stream = UnixStream::connect(&self.socket)
+                .context("connect to the privileged TPM credential helper")?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+            stream.write_all(&request_bytes)?;
+            stream.shutdown(std::net::Shutdown::Write)?;
+            let mut response_bytes = Vec::new();
+            stream
+                .take(MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response_bytes)?;
+            if response_bytes.len() as u64 > MAX_REQUEST_BYTES {
+                use zeroize::Zeroize;
+                response_bytes.zeroize();
+                bail!("TPM response exceeds the helper transport limit")
+            }
+            let response: PrivilegedResponse = serde_json::from_slice(&response_bytes)
+                .context("decode privileged TPM credential response")?;
+            use zeroize::Zeroize;
+            response_bytes.zeroize();
+            match response {
+                PrivilegedResponse::TpmCredential { payload } => payload.decode(maximum_payload),
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged TPM credential operation rejected: {message}")
+                }
+                _ => bail!("privileged helper returned an unexpected TPM response"),
+            }
+        })();
+        use zeroize::Zeroize;
+        request_bytes.zeroize();
+        result
+    }
+
+    #[cfg(not(unix))]
+    fn request(&self, _: PrivilegedRequest, _: usize) -> Result<Vec<u8>> {
+        bail!("TPM credential helper is available only on Unix")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1370,6 +1515,12 @@ pub fn validate_openvscode_action(action: &OpenVsCodeAction) -> Result<()> {
 /// The helper's narrow system boundary. Production implementations may only perform
 /// these named actions after a typed share configuration has been rendered and written.
 pub trait SystemActions {
+    fn encrypt_tpm_credential(&self, _: &[u8]) -> Result<Vec<u8>> {
+        bail!("TPM credential encryption is unavailable")
+    }
+    fn decrypt_tpm_credential(&self, _: &[u8]) -> Result<Vec<u8>> {
+        bail!("TPM credential decryption is unavailable")
+    }
     fn validate_samba(&self, configuration: &Path) -> Result<()>;
     fn reload_samba(&self) -> Result<()>;
     /// Provision a Samba password for an existing local identity. Implementations must not put
@@ -1534,6 +1685,64 @@ pub fn handle_request(
     actions: &dyn SystemActions,
 ) -> PrivilegedResponse {
     match request {
+        PrivilegedRequest::EncryptTpmCredential { plaintext } => {
+            let mut plaintext = match plaintext.decode(MAX_TPM_CREDENTIAL_BYTES) {
+                Ok(value) => value,
+                Err(error) => {
+                    return PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    };
+                }
+            };
+            let result = actions.encrypt_tpm_credential(&plaintext);
+            use zeroize::Zeroize;
+            plaintext.zeroize();
+            match result {
+                Ok(mut ciphertext) if ciphertext.len() <= MAX_TPM_CIPHERTEXT_BYTES => {
+                    let payload = TpmCredentialPayload::from_bytes(&ciphertext);
+                    ciphertext.zeroize();
+                    PrivilegedResponse::TpmCredential { payload }
+                }
+                Ok(mut ciphertext) => {
+                    ciphertext.zeroize();
+                    PrivilegedResponse::Rejected {
+                        message: "TPM ciphertext exceeds its size limit".into(),
+                    }
+                }
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::DecryptTpmCredential { ciphertext } => {
+            let mut ciphertext = match ciphertext.decode(MAX_TPM_CIPHERTEXT_BYTES) {
+                Ok(value) => value,
+                Err(error) => {
+                    return PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    };
+                }
+            };
+            let result = actions.decrypt_tpm_credential(&ciphertext);
+            use zeroize::Zeroize;
+            ciphertext.zeroize();
+            match result {
+                Ok(mut plaintext) if plaintext.len() <= MAX_TPM_CREDENTIAL_BYTES => {
+                    let payload = TpmCredentialPayload::from_bytes(&plaintext);
+                    plaintext.zeroize();
+                    PrivilegedResponse::TpmCredential { payload }
+                }
+                Ok(mut plaintext) => {
+                    plaintext.zeroize();
+                    PrivilegedResponse::Rejected {
+                        message: "TPM plaintext exceeds its size limit".into(),
+                    }
+                }
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::ApplyShares { .. } => match apply(request, paths, actions) {
             Ok(()) => PrivilegedResponse::Applied,
             Err(error) => PrivilegedResponse::Rejected {
@@ -2487,7 +2696,7 @@ pub fn validate_managed_volume_root_id(id: &str) -> Result<()> {
 
 pub fn validate_managed_volume_copy(copy: &ManagedVolumeCopy) -> Result<()> {
     if !valid_container_identifier(&copy.container)
-        || !valid_container_identifier(&copy.volume)
+        || !valid_managed_volume_identifier(&copy.volume)
         || copy.stopped_container.as_ref().is_some_and(|stopped| {
             !valid_container_identifier(stopped) || stopped == &copy.container
         })
@@ -2514,7 +2723,7 @@ pub fn validate_managed_volume_copy(copy: &ManagedVolumeCopy) -> Result<()> {
 
 pub fn validate_managed_volume_copy_rollback(rollback: &ManagedVolumeCopyRollback) -> Result<()> {
     if !valid_container_identifier(&rollback.container)
-        || !valid_container_identifier(&rollback.volume)
+        || !valid_managed_volume_identifier(&rollback.volume)
         || !(rollback.source_root == "default"
             || validate_managed_volume_root_id(&rollback.source_root).is_ok())
         || !(rollback.target_root == "default"
@@ -2544,7 +2753,7 @@ pub fn validate_managed_volume_copy_rollback(rollback: &ManagedVolumeCopyRollbac
 
 pub fn validate_managed_volume_retirement(retirement: &ManagedVolumeRetirement) -> Result<()> {
     if !valid_container_identifier(&retirement.container)
-        || !valid_container_identifier(&retirement.volume)
+        || !valid_managed_volume_identifier(&retirement.volume)
         || !(retirement.source_root == "default"
             || validate_managed_volume_root_id(&retirement.source_root).is_ok())
         || !(retirement.target_root == "default"
@@ -2571,9 +2780,7 @@ pub fn validate_managed_backup_volume_source(source: &ManagedBackupVolumeSource)
         || source.app_id == "."
         || source.app_id == ".."
         || !valid_container_identifier(&source.app_id)
-        || source.volume_id == "."
-        || source.volume_id == ".."
-        || !valid_container_identifier(&source.volume_id)
+        || !valid_managed_volume_identifier(&source.volume_id)
     {
         bail!("managed app-volume backup source identity is invalid")
     }
@@ -2955,10 +3162,17 @@ fn compression_name(compression: &ContainerVolumeBtrfsCompression) -> &'static s
 
 fn valid_container_identifier(value: &str) -> bool {
     !value.is_empty()
+        && !matches!(value, "." | "..")
         && value.len() <= 128
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_managed_volume_identifier(value: &str) -> bool {
+    valid_container_identifier(value)
+        && !matches!(value, "." | "..")
+        && !value.starts_with("homekhelper-copy-")
 }
 
 fn validate_container_devices(devices: &[ContainerDevice]) -> Result<()> {
@@ -3009,8 +3223,7 @@ fn validate_container_volumes(volumes: &[ContainerVolume]) -> Result<()> {
     }
     let mut names = std::collections::BTreeSet::new();
     for volume in volumes {
-        if !valid_container_identifier(&volume.name)
-            || volume.name.starts_with("homekhelper-copy-")
+        if !valid_managed_volume_identifier(&volume.name)
             || !names.insert(&volume.name)
             || volume
                 .storage_root
@@ -4667,6 +4880,8 @@ mod tests {
     fn managed_volume_root_requests_reject_reserved_ids_and_mount_aliases() {
         assert!(validate_managed_volume_root_id("ssd").is_ok());
         assert!(validate_managed_volume_root_id("default").is_err());
+        assert!(validate_managed_volume_root_id(".").is_err());
+        assert!(validate_managed_volume_root_id("..").is_err());
         assert!(validate_managed_volume_root_id("../ssd").is_err());
         assert!(validate_managed_volume_root_id("ssd;erase").is_err());
 
@@ -4712,6 +4927,26 @@ mod tests {
         assert!(validate_managed_volume_copy(&copy).is_err());
 
         copy.container = "media-server".into();
+        for invalid_container in [".", ".."] {
+            copy.container = invalid_container.into();
+            assert!(
+                validate_managed_volume_copy(&copy).is_err(),
+                "accepted unsafe container path component {invalid_container}"
+            );
+        }
+        copy.container = "media-server".into();
+        for invalid_volume in [
+            ".",
+            "..",
+            "homekhelper-copy-123e4567-e89b-42d3-a456-426614174000",
+        ] {
+            copy.volume = invalid_volume.into();
+            assert!(
+                validate_managed_volume_copy(&copy).is_err(),
+                "accepted unsafe managed-volume identity {invalid_volume}"
+            );
+        }
+        copy.volume = "config".into();
         copy.stopped_container = Some("rollback-container".into());
         copy.confirmation
             .push_str(" WITH STOPPED CONTAINER rollback-container");
@@ -4721,6 +4956,13 @@ mod tests {
         copy.confirmation.pop();
         copy.stopped_container = Some("media-server".into());
         assert!(validate_managed_volume_copy(&copy).is_err());
+        for invalid_container in [".", ".."] {
+            copy.stopped_container = Some(invalid_container.into());
+            assert!(
+                validate_managed_volume_copy(&copy).is_err(),
+                "accepted unsafe stopped container path component {invalid_container}"
+            );
+        }
         copy.stopped_container = Some("../outside".into());
         assert!(validate_managed_volume_copy(&copy).is_err());
     }
@@ -4740,6 +4982,14 @@ mod tests {
             ),
         };
         assert!(validate_managed_volume_copy_rollback(&rollback).is_ok());
+        for invalid_container in [".", ".."] {
+            rollback.container = invalid_container.into();
+            assert!(validate_managed_volume_copy_rollback(&rollback).is_err());
+        }
+        rollback.container = "media-server".into();
+        rollback.volume = "..".into();
+        assert!(validate_managed_volume_copy_rollback(&rollback).is_err());
+        rollback.volume = "config".into();
         rollback.target_subvolume_uuid = "../outside".into();
         assert!(validate_managed_volume_copy_rollback(&rollback).is_err());
         rollback.target_subvolume_uuid = receipt.into();
@@ -4759,6 +5009,14 @@ mod tests {
         };
         assert!(validate_managed_volume_retirement(&retirement).is_ok());
 
+        for invalid_container in [".", ".."] {
+            retirement.container = invalid_container.into();
+            assert!(validate_managed_volume_retirement(&retirement).is_err());
+        }
+        retirement.container = "media-server".into();
+        retirement.volume = "..".into();
+        assert!(validate_managed_volume_retirement(&retirement).is_err());
+        retirement.volume = "config".into();
         retirement.target_root = "default".into();
         assert!(validate_managed_volume_retirement(&retirement).is_err());
         retirement.target_root = "fast-storage".into();
@@ -4798,6 +5056,10 @@ mod tests {
             },
             ManagedBackupVolumeSource {
                 volume_id: "..".into(),
+                ..source.clone()
+            },
+            ManagedBackupVolumeSource {
+                volume_id: "homekhelper-copy-123e4567-e89b-42d3-a456-426614174000".into(),
                 ..source.clone()
             },
         ] {
@@ -4852,6 +5114,11 @@ mod tests {
                 .into();
         recovery.target_root = recovery.source_root.clone();
         assert!(validate_managed_volume_copy_recovery(&recovery).is_err());
+        recovery.target_root = "archive-storage".into();
+        for invalid_container in [".", ".."] {
+            recovery.container = invalid_container.into();
+            assert!(validate_managed_volume_copy_recovery(&recovery).is_err());
+        }
     }
 
     fn share(provider: ShareProvider) -> ShareDefinition {
@@ -5148,6 +5415,19 @@ mod tests {
     }
 
     impl SystemActions for TestActions {
+        fn encrypt_tpm_credential(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+            let mut encrypted = b"sealed:".to_vec();
+            encrypted.extend_from_slice(plaintext);
+            Ok(encrypted)
+        }
+
+        fn decrypt_tpm_credential(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+            ciphertext
+                .strip_prefix(b"sealed:")
+                .map(<[u8]>::to_vec)
+                .context("test TPM payload is invalid")
+        }
+
         fn validate_samba(&self, _: &Path) -> Result<()> {
             self.samba_validations.set(self.samba_validations.get() + 1);
             if self.samba_validation_failures.get() > 0 {
@@ -6034,6 +6314,21 @@ mod tests {
             )
             .is_err()
         );
+        for invalid_container in [".", ".."] {
+            assert!(
+                validate_container_request(
+                    &ContainerAction::Create,
+                    Some(invalid_container),
+                    Some(&image),
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .is_err(),
+                "accepted unsafe container path component {invalid_container}"
+            );
+        }
     }
 
     #[test]
@@ -6434,16 +6729,23 @@ mod tests {
         };
         assert!(validate_container_volumes(std::slice::from_ref(&safe)).is_ok());
         assert!(validate_container_volumes(&[safe.clone(), safe]).is_err());
-        assert!(
-            validate_container_volumes(&[ContainerVolume {
-                name: "homekhelper-copy-00000000-0000-0000-0000-000000000001".into(),
-                mount_path: "/var/lib/app".into(),
-                read_only: false,
-                storage_root: None,
-                btrfs_compression: None,
-            }])
-            .is_err()
-        );
+        for invalid_name in [
+            ".",
+            "..",
+            "homekhelper-copy-00000000-0000-0000-0000-000000000001",
+        ] {
+            assert!(
+                validate_container_volumes(&[ContainerVolume {
+                    name: invalid_name.into(),
+                    mount_path: "/var/lib/app".into(),
+                    read_only: false,
+                    storage_root: None,
+                    btrfs_compression: None,
+                }])
+                .is_err(),
+                "accepted unsafe managed-volume name {invalid_name}"
+            );
+        }
         assert!(
             validate_container_volumes(&[ContainerVolume {
                 name: "app-data".into(),
@@ -6625,6 +6927,61 @@ mod tests {
         assert!(message.ends_with('…'));
         assert!(message.len() <= MAX_RESPONSE_MESSAGE_BYTES);
         assert_eq!(message.chars().last(), Some('…'));
+    }
+
+    #[test]
+    fn tpm_credential_protocol_round_trips_and_redacts_payloads() {
+        let actions = TestActions::stable();
+        let paths = HelperPaths::default();
+        let secret = b"never-print-this-credential";
+        let request = PrivilegedRequest::EncryptTpmCredential {
+            plaintext: TpmCredentialPayload::from_bytes(secret),
+        };
+        assert!(!format!("{request:?}").contains("never-print-this-credential"));
+        let encoded = serde_json::to_vec(&request).unwrap();
+        let request: PrivilegedRequest = serde_json::from_slice(&encoded).unwrap();
+        let PrivilegedResponse::TpmCredential { payload } =
+            handle_request(&request, &paths, &actions)
+        else {
+            panic!("TPM encryption request did not return a typed credential")
+        };
+        let ciphertext = payload.decode(MAX_TPM_CIPHERTEXT_BYTES).unwrap();
+
+        let request = PrivilegedRequest::DecryptTpmCredential {
+            ciphertext: TpmCredentialPayload::from_bytes(&ciphertext),
+        };
+        let PrivilegedResponse::TpmCredential { payload } =
+            handle_request(&request, &paths, &actions)
+        else {
+            panic!("TPM decryption request did not return a typed credential")
+        };
+        assert_eq!(payload.decode(MAX_TPM_CREDENTIAL_BYTES).unwrap(), secret);
+    }
+
+    #[test]
+    fn tpm_credential_protocol_rejects_malformed_and_oversized_payloads() {
+        let actions = TestActions::stable();
+        assert!(
+            TpmCredentialPayload::from_bytes(b"secret")
+                .decode(5)
+                .is_err()
+        );
+        let oversized = PrivilegedRequest::EncryptTpmCredential {
+            plaintext: TpmCredentialPayload::from_bytes(&vec![0_u8; MAX_TPM_CREDENTIAL_BYTES + 1]),
+        };
+        assert!(matches!(
+            handle_request(&oversized, &HelperPaths::default(), &actions),
+            PrivilegedResponse::Rejected { .. }
+        ));
+
+        let malformed: TpmCredentialPayload = serde_json::from_str("\"%%%\"").unwrap();
+        let request = PrivilegedRequest::DecryptTpmCredential {
+            ciphertext: malformed,
+        };
+        assert!(matches!(
+            handle_request(&request, &HelperPaths::default(), &actions),
+            PrivilegedResponse::Rejected { .. }
+        ));
     }
 
     #[test]

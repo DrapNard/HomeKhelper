@@ -5,6 +5,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use getrandom::fill as random_fill;
+use homekhelper_privileged::TpmCredentialClient;
 use serde::Serialize;
 use std::{
     io::{Read, Write},
@@ -259,6 +260,41 @@ pub enum SecretBackendKind {
     EncryptedVault,
     Unavailable,
 }
+
+/// Narrow TPM credential bridge supplied by the root-owned privileged helper. It accepts only
+/// transient bytes and returns ciphertext/plaintext; it has no filesystem or command surface.
+pub trait TpmCredentialProvider: Send + Sync {
+    fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>>;
+    fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>>;
+}
+
+#[cfg(target_os = "linux")]
+struct UnixSocketTpmCredentialProvider(TpmCredentialClient);
+
+#[cfg(target_os = "linux")]
+impl TpmCredentialProvider for UnixSocketTpmCredentialProvider {
+    fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        self.0.encrypt(plaintext)
+    }
+
+    fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        self.0.decrypt(ciphertext)
+    }
+}
+
+fn default_tpm_credential_provider() -> Option<Arc<dyn TpmCredentialProvider>> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(Arc::new(UnixSocketTpmCredentialProvider(
+            TpmCredentialClient::new("/run/homekhelper/privileged.sock"),
+        )))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 #[async_trait]
 pub trait SecretStore: Send + Sync {
     fn kind(&self) -> SecretBackendKind;
@@ -356,13 +392,24 @@ pub struct SystemdCredentialsStore {
     root: PathBuf,
     with_key: &'static str,
     kind: SecretBackendKind,
+    tpm_provider: Option<Arc<dyn TpmCredentialProvider>>,
 }
 impl SystemdCredentialsStore {
+    const MAX_PLAINTEXT_BYTES: usize = 128 * 1024;
+    const MAX_CIPHERTEXT_BYTES: u64 = 256 * 1024;
     pub fn tpm2(root: impl Into<PathBuf>) -> Self {
+        Self::tpm2_with_provider(root, default_tpm_credential_provider())
+    }
+
+    pub fn tpm2_with_provider(
+        root: impl Into<PathBuf>,
+        provider: Option<Arc<dyn TpmCredentialProvider>>,
+    ) -> Self {
         Self {
             root: root.into(),
             with_key: "tpm2",
             kind: SecretBackendKind::LinuxTpm2Vault,
+            tpm_provider: provider,
         }
     }
     pub fn host_encrypted(root: impl Into<PathBuf>) -> Self {
@@ -370,6 +417,7 @@ impl SystemdCredentialsStore {
             root: root.into(),
             with_key: "host",
             kind: SecretBackendKind::EncryptedVault,
+            tpm_provider: None,
         }
     }
     fn path(&self, ns: &str, key: &str) -> Result<PathBuf> {
@@ -389,12 +437,28 @@ impl SystemdCredentialsStore {
     }
 
     fn put_blocking(&self, ns: &str, key: &str, secret: &[u8]) -> Result<()> {
+        if secret.len() > Self::MAX_PLAINTEXT_BYTES {
+            bail!("secret exceeds the TPM credential size limit")
+        }
         let path = self.path(ns, key)?;
         create_private_directory(&self.root)?;
         let parent = path.parent().context("credential has no parent")?;
         create_private_directory(parent)?;
         reject_symlink(&path)?;
         let tmp = private_temporary_path(&path, "cred.tmp")?;
+        if let Some(provider) = &self.tpm_provider {
+            let mut encrypted = provider.encrypt(secret)?;
+            if encrypted.len() as u64 > Self::MAX_CIPHERTEXT_BYTES {
+                encrypted.zeroize();
+                bail!("TPM credential ciphertext exceeds its size limit")
+            }
+            private_create_new(&tmp, &encrypted)?;
+            encrypted.zeroize();
+            restrict_file_permissions(&tmp)?;
+            require_private_file(&tmp)?;
+            std::fs::rename(tmp, path)?;
+            return Ok(());
+        }
         let mut child = self
             .command()
             .args([
@@ -443,6 +507,12 @@ impl SystemdCredentialsStore {
     fn decrypt_credential_file(&self, path: &Path) -> Result<Vec<u8>> {
         reject_symlink(path)?;
         require_private_file(path)?;
+        if let Some(provider) = &self.tpm_provider {
+            let mut ciphertext = read_private_bounded(path, Self::MAX_CIPHERTEXT_BYTES)?;
+            let plaintext = provider.decrypt(&ciphertext);
+            ciphertext.zeroize();
+            return plaintext;
+        }
         let child = self
             .command()
             .args([
@@ -483,17 +553,30 @@ impl RecoverableTpmVaultStore {
     /// Create an empty recoverable vault. The destination must be absent; the key itself is
     /// generated in memory and published only through its TPM and recovery wrappers.
     pub fn initialize(destination: impl AsRef<Path>, recovery_key: &[u8; 32]) -> Result<Self> {
+        Self::initialize_with_tpm_provider(
+            destination,
+            recovery_key,
+            default_tpm_credential_provider(),
+        )
+    }
+
+    pub fn initialize_with_tpm_provider(
+        destination: impl AsRef<Path>,
+        recovery_key: &[u8; 32],
+        tpm_provider: Option<Arc<dyn TpmCredentialProvider>>,
+    ) -> Result<Self> {
+        let write_provider = tpm_provider.clone();
+        let verify_provider = tpm_provider.clone();
         Self::initialize_with_host_wrapper(
             destination,
             recovery_key,
             |wrapper_root, key| {
-                SystemdCredentialsStore::tpm2(wrapper_root).put_blocking(
-                    Self::HOST_NAMESPACE,
-                    Self::HOST_KEY,
-                    key,
-                )
+                SystemdCredentialsStore::tpm2_with_provider(wrapper_root, write_provider)
+                    .put_blocking(Self::HOST_NAMESPACE, Self::HOST_KEY, key)
             },
-            |root, key| Self::verify_recovery_wrapper(root, key),
+            |root, key| {
+                Self::verify_recovery_wrapper_with_tpm_provider(root, key, verify_provider.clone())
+            },
         )
     }
 
@@ -544,10 +627,17 @@ impl RecoverableTpmVaultStore {
     /// Open by unwrapping the data key with this machine's TPM. Recovery material is not needed
     /// during normal operation; a missing or invalid host wrapper fails closed.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with_tpm_provider(root, default_tpm_credential_provider())
+    }
+
+    pub fn open_with_tpm_provider(
+        root: impl Into<PathBuf>,
+        tpm_provider: Option<Arc<dyn TpmCredentialProvider>>,
+    ) -> Result<Self> {
         let root = root.into();
         Self::verify_format(&root)?;
         let wrapper_root = root.join(Self::DIRECTORY).join(Self::HOST_STORE);
-        let host = SystemdCredentialsStore::tpm2(&wrapper_root);
+        let host = SystemdCredentialsStore::tpm2_with_provider(&wrapper_root, tpm_provider.clone());
         let host_key_bytes = Zeroizing::new(
             host.decrypt_credential_file(
                 &wrapper_root
@@ -605,18 +695,33 @@ impl RecoverableTpmVaultStore {
         destination: impl AsRef<Path>,
         recovery_key: &[u8; 32],
     ) -> Result<usize> {
+        Self::restore_from_package_with_tpm_provider(
+            package,
+            destination,
+            recovery_key,
+            default_tpm_credential_provider(),
+        )
+    }
+
+    pub fn restore_from_package_with_tpm_provider(
+        package: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        recovery_key: &[u8; 32],
+        tpm_provider: Option<Arc<dyn TpmCredentialProvider>>,
+    ) -> Result<usize> {
+        let write_provider = tpm_provider.clone();
+        let verify_provider = tpm_provider;
         Self::restore_from_package_with(
             package,
             destination,
             recovery_key,
             |wrapper_root, key| {
-                SystemdCredentialsStore::tpm2(wrapper_root).put_blocking(
-                    Self::HOST_NAMESPACE,
-                    Self::HOST_KEY,
-                    key,
-                )
+                SystemdCredentialsStore::tpm2_with_provider(wrapper_root, write_provider)
+                    .put_blocking(Self::HOST_NAMESPACE, Self::HOST_KEY, key)
             },
-            |root, key| Self::verify_recovery_wrapper(root, key),
+            |root, key| {
+                Self::verify_recovery_wrapper_with_tpm_provider(root, key, verify_provider.clone())
+            },
         )
     }
 
@@ -717,12 +822,24 @@ impl RecoverableTpmVaultStore {
     }
 
     pub fn verify_recovery_wrapper(root: impl AsRef<Path>, recovery_key: &[u8; 32]) -> Result<()> {
+        Self::verify_recovery_wrapper_with_tpm_provider(
+            root,
+            recovery_key,
+            default_tpm_credential_provider(),
+        )
+    }
+
+    pub fn verify_recovery_wrapper_with_tpm_provider(
+        root: impl AsRef<Path>,
+        recovery_key: &[u8; 32],
+        tpm_provider: Option<Arc<dyn TpmCredentialProvider>>,
+    ) -> Result<()> {
         let root = root.as_ref();
         Self::verify_format(root)?;
         let wrapper = Self::read_recovery_wrapper(root)?;
         let recovery_key_bytes = Self::unwrap_recovery_key(&wrapper, recovery_key)?;
         let host_root = root.join(Self::DIRECTORY).join(Self::HOST_STORE);
-        let host = SystemdCredentialsStore::tpm2(&host_root);
+        let host = SystemdCredentialsStore::tpm2_with_provider(&host_root, tpm_provider);
         let host_key_bytes = Zeroizing::new(
             host.decrypt_credential_file(
                 &host_root
@@ -943,13 +1060,14 @@ impl SecretStore for UnavailableSecretStore {
 /// helper exists yet is unusable for the daemon account. This occurs in minimal environments
 /// where the systemd credential executable is present but host-key access is denied. The
 /// fallback never writes plaintext and is kept outside the SQLite state database.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 struct FallbackSecretStore {
     primary: Box<dyn SecretStore>,
     fallback: EncryptedVaultStore,
     kind: SecretBackendKind,
 }
 
+#[cfg(test)]
 #[async_trait]
 impl SecretStore for FallbackSecretStore {
     fn kind(&self) -> SecretBackendKind {
@@ -2419,8 +2537,16 @@ fn configured_macos_store(root: &Path, backend: Option<&str>) -> Box<dyn SecretS
 }
 
 pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
+    platform_default_with_tpm_provider(root, default_tpm_credential_provider())
+}
+
+pub fn platform_default_with_tpm_provider(
+    root: impl AsRef<Path>,
+    tpm_provider: Option<Arc<dyn TpmCredentialProvider>>,
+) -> Box<dyn SecretStore> {
     #[cfg(target_os = "macos")]
     {
+        let _ = tpm_provider;
         let backend = match std::env::var("HOMEKHELPER_SECRET_BACKEND") {
             Ok(value) => Some(value),
             Err(std::env::VarError::NotPresent) => None,
@@ -2432,7 +2558,7 @@ pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
     {
         let root = root.as_ref().to_owned();
         if root.join(RecoverableTpmVaultStore::DIRECTORY).exists() {
-            return match RecoverableTpmVaultStore::open(root) {
+            return match RecoverableTpmVaultStore::open_with_tpm_provider(root, tpm_provider) {
                 Ok(store) => Box::new(store),
                 Err(_) => Box::new(UnavailableSecretStore),
             };
@@ -2443,24 +2569,18 @@ pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
             .map(|x| x.status.success())
             .unwrap_or(false);
         if systemd_creds && Path::new("/sys/class/tpm/tpm0").exists() {
-            let primary = SystemdCredentialsStore::tpm2(root.clone());
-            match EncryptedVaultStore::new(root) {
-                Ok(fallback) => Box::new(FallbackSecretStore {
-                    kind: primary.kind(),
-                    primary: Box::new(primary),
-                    fallback,
-                }),
-                Err(_) => Box::new(primary),
-            }
-        } else if systemd_creds {
-            let primary = SystemdCredentialsStore::host_encrypted(root.clone());
-            match EncryptedVaultStore::new(root) {
-                Ok(fallback) => Box::new(FallbackSecretStore {
-                    kind: primary.kind(),
-                    primary: Box::new(primary),
-                    fallback,
-                }),
-                Err(_) => Box::new(primary),
+            if let Some(provider) = tpm_provider {
+                Box::new(SystemdCredentialsStore::tpm2_with_provider(
+                    root,
+                    Some(provider),
+                ))
+            } else {
+                // Never report a TPM backend while silently storing into a software vault. A
+                // daemon must be given the authenticated helper bridge to select the TPM path.
+                match EncryptedVaultStore::new(root) {
+                    Ok(store) => Box::new(store),
+                    Err(_) => Box::new(UnavailableSecretStore),
+                }
             }
         } else {
             match EncryptedVaultStore::new(root) {
@@ -2472,6 +2592,7 @@ pub fn platform_default(root: impl AsRef<Path>) -> Box<dyn SecretStore> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = root;
+        let _ = tpm_provider;
         Box::new(UnavailableSecretStore)
     }
 }

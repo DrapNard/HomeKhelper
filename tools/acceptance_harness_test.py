@@ -166,6 +166,13 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("HOMEKHELPER_CHROMIUM=/usr/bin/chromium", OPENVSCODE_VM_DRIVER)
         self.assertIn("HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_KEY", OPENVSCODE_VM_DRIVER)
 
+    def test_container_vm_defaults_to_disk_backed_temp_and_rejects_tmpfs(self) -> None:
+        self.assertIn('readonly default_vm_root="${TMPDIR:-/var/tmp}/', OPENVSCODE_VM_DRIVER)
+        self.assertIn("stat -f -c %T -- \"$vm_storage_probe\"", OPENVSCODE_VM_DRIVER)
+        self.assertIn("== tmpfs", OPENVSCODE_VM_DRIVER)
+        self.assertIn("Refusing to place the disposable VM on tmpfs", OPENVSCODE_VM_DRIVER)
+        self.assertIn("vm_storage_available_bytes < 17179869184", OPENVSCODE_VM_DRIVER)
+
     def test_openvscode_guest_cleanup_builds_valid_privileged_remove_json(self) -> None:
         self.assertIn(
             'json.dumps({"open_vs_code":{"runtime":sys.argv[1],"command":{"action":"remove","id":sys.argv[2]}}}))',

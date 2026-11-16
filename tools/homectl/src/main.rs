@@ -185,8 +185,8 @@ enum AppCommand {
         /// May be repeated. The runtime helper validates the parsed mapping again.
         #[arg(long = "publish")]
         published_ports: Vec<String>,
-        /// Create a helper-managed data volume as NAME:/absolute/container/path[:ro]. This is
-        /// never a host bind-mount path.
+        /// Create a helper-managed data volume as NAME:/container/path[:ro][;root=ID]
+        /// [;compression=zstd|lzo|zlib]. This is never a host bind-mount path.
         #[arg(long = "volume")]
         managed_volumes: Vec<String>,
     },
@@ -345,17 +345,17 @@ fn parse_published_port(value: &str) -> Result<serde_json::Value> {
 }
 
 fn parse_managed_volume(value: &str) -> Result<serde_json::Value> {
-    let (mapping, read_only) = value
+    let mut parts = value.split(';');
+    let mapping = parts
+        .next()
+        .context("managed volume declaration is empty")?;
+    let (mapping, read_only) = mapping
         .strip_suffix(":ro")
-        .map_or((value, false), |mapping| (mapping, true));
-    let (name, mount_path) = mapping
-        .split_once(':')
-        .context("managed volume must use NAME:/container/path[:ro]")?;
-    if name.is_empty()
-        || name.len() > 128
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        .map_or((mapping, false), |mapping| (mapping, true));
+    let (name, mount_path) = mapping.split_once(':').context(
+        "managed volume must use NAME:/container/path[:ro][;root=ID][;compression=POLICY]",
+    )?;
+    if !valid_managed_volume_component(name)
         || !mount_path.starts_with('/')
         || mount_path == "/"
         || mount_path.contains("//")
@@ -363,11 +363,45 @@ fn parse_managed_volume(value: &str) -> Result<serde_json::Value> {
     {
         anyhow::bail!("managed volume is invalid")
     }
-    Ok(serde_json::json!({
+    let mut storage_root = None;
+    let mut compression = None;
+    for option in parts {
+        let (key, value) = option
+            .split_once('=')
+            .context("managed-volume options must use key=value")?;
+        match key {
+            "root" if storage_root.is_none() && valid_managed_volume_component(value) => {
+                storage_root = Some(value);
+            }
+            "compression" if compression.is_none() && matches!(value, "zstd" | "lzo" | "zlib") => {
+                compression = Some(value);
+            }
+            _ => anyhow::bail!("managed-volume option is invalid or repeated: {key}"),
+        }
+    }
+    let mut volume = serde_json::json!({
         "name": name,
         "mount_path": mount_path,
         "read_only": read_only,
-    }))
+    });
+    if let Some(storage_root) = storage_root {
+        volume["storage_root"] = serde_json::json!(storage_root);
+    }
+    if let Some(compression) = compression {
+        volume["btrfs_compression"] = serde_json::json!(compression);
+    }
+    Ok(volume)
+}
+
+fn valid_managed_volume_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.starts_with("homekhelper-copy-")
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// A failed deployment must not leave an installable-but-nonexistent catalog record behind.
@@ -1746,11 +1780,29 @@ mod tests {
             parse_managed_volume("app-data:/var/lib/app:ro").unwrap(),
             serde_json::json!({"name":"app-data","mount_path":"/var/lib/app","read_only":true})
         );
+        assert_eq!(
+            parse_managed_volume("app-data:/var/lib/app:ro;root=archive-btrfs;compression=zstd")
+                .unwrap(),
+            serde_json::json!({
+                "name":"app-data",
+                "mount_path":"/var/lib/app",
+                "read_only":true,
+                "storage_root":"archive-btrfs",
+                "btrfs_compression":"zstd"
+            })
+        );
         for value in [
             "/host:/container",
             "data:relative",
             "data:/",
             "data:/var/../etc",
+            ".:/data",
+            "..:/data",
+            "homekhelper-copy-123e4567-e89b-42d3-a456-426614174000:/data",
+            "data:/data;root=../outside",
+            "data:/data;compression=invalid",
+            "data:/data;root=fast;root=slow",
+            "data:/data;unknown=value",
         ] {
             assert!(parse_managed_volume(value).is_err(), "{value}");
         }

@@ -13,6 +13,7 @@ getrandom.workspace = true
 serde.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
+homekhelper-privileged = { path = "../homekhelper-privileged" }
 
 [dev-dependencies]
 tokio.workspace = true
