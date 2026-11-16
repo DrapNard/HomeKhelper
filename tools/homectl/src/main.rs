@@ -77,6 +77,14 @@ enum SecretCommand {
         #[arg(long, default_value = "./homekhelper.db")]
         state_path: PathBuf,
     },
+    /// Compare a stored secret with standard input without printing either value.
+    Verify {
+        namespace: String,
+        key: String,
+        /// Database path used by the daemon; its parent contains the SecretStore directory.
+        #[arg(long, default_value = "./homekhelper.db")]
+        state_path: PathBuf,
+    },
     /// Delete one secret from the local SecretStore.
     Delete {
         namespace: String,
@@ -483,6 +491,19 @@ fn read_secret_stdin() -> Result<Vec<u8>> {
     Ok(value)
 }
 
+fn secret_values_match(expected: &[u8], actual: &[u8]) -> bool {
+    if expected.len() != actual.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(actual)
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        })
+        == 0
+}
+
 fn read_recovery_key_stdin() -> Result<Zeroizing<[u8; 32]>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(33));
     std::io::stdin().take(33).read_to_end(&mut bytes)?;
@@ -737,6 +758,28 @@ async fn main() -> Result<()> {
             let store = platform_default(secret_store_root(&state_path));
             store.rotate(&namespace, &key, &value).await?;
             eprintln!("rotated secret {namespace}/{key}");
+        }
+        Command::Secret {
+            command:
+                SecretCommand::Verify {
+                    namespace,
+                    key,
+                    state_path,
+                },
+        } => {
+            require_secret_store_owner(&state_path)?;
+            let expected = Zeroizing::new(read_secret_stdin()?);
+            let store = platform_default(secret_store_root(&state_path));
+            let actual = Zeroizing::new(
+                store
+                    .get(&namespace, &key)
+                    .await?
+                    .context("secret does not exist")?,
+            );
+            if !secret_values_match(&expected, &actual) {
+                anyhow::bail!("stored secret does not match standard input")
+            }
+            eprintln!("verified secret {namespace}/{key}");
         }
         Command::Secret {
             command:
@@ -1394,6 +1437,33 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_verification_compares_without_exposing_values() {
+        assert!(secret_values_match(b"matching secret", b"matching secret"));
+        assert!(!secret_values_match(
+            b"matching secret",
+            b"different secret"
+        ));
+        assert!(!secret_values_match(b"short", b"longer"));
+
+        let parsed = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "verify",
+            "integration",
+            "probe",
+            "--state-path",
+            "/tmp/homekhelper-test/homekhelper.db",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Secret {
+                command: SecretCommand::Verify { .. }
+            }
+        ));
+    }
 
     #[test]
     fn recovery_reset_requires_an_explicit_acknowledgement_flag() {
