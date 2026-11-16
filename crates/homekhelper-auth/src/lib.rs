@@ -957,6 +957,43 @@ impl AuthService {
         Ok(subject)
     }
 
+    /// Immediately revoke a host-filesystem elevation minted by this exact administrator
+    /// browser session. This backs the UI's explicit "Lock now" action without ending the
+    /// broader authenticated session.
+    pub fn revoke_host_access_token(&self, browser_session_token: &str, token: &str) -> Result<()> {
+        let subject = self.authenticate_session(browser_session_token)?;
+        if !subject.roles.contains("administrator") {
+            bail!("host filesystem elevation requires administrator role")
+        }
+        let key = token_hash(token)?;
+        let session_hash = token_hash(browser_session_token)?;
+        self.state.transaction(|transaction| {
+            let value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (HOST_ACCESS_TOKENS_NAMESPACE, &key),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(value) = value else {
+                bail!("invalid or expired host filesystem elevation token")
+            };
+            let stored: StoredHostAccessToken = serde_json::from_str(&value)
+                .context("stored host filesystem elevation token is invalid")?;
+            if stored.user_id != subject.id || stored.session_token_hash != session_hash {
+                bail!("invalid or expired host filesystem elevation token")
+            }
+            let deleted = transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (HOST_ACCESS_TOKENS_NAMESPACE, &key),
+            )?;
+            if deleted != 1 {
+                bail!("invalid or expired host filesystem elevation token")
+            }
+            Ok(())
+        })
+    }
+
     pub fn authenticate_browser_session(&self, token: &str, csrf_token: &str) -> Result<Subject> {
         let session = self.browser_session(token)?;
         if csrf_token != session.csrf_token {

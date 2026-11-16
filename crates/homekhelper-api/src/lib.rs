@@ -3050,6 +3050,81 @@ async fn create_host_access_token(
     }
 }
 
+/// Locks host filesystem access without ending the authenticated browser session. The elevation
+/// token is accepted only from its owning administrator session and is never returned by this API.
+async fn revoke_host_access_token(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let cookie = match browser_session_cookie(&headers) {
+        Ok(cookie) => cookie,
+        Err(error) => return error.into_response(),
+    };
+    let Some(csrf) = csrf_header(&headers) else {
+        return ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required").into_response();
+    };
+    let subject = match state.core.auth.authenticate_browser_session(cookie, csrf) {
+        Ok(subject) => subject,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
+                .into_response();
+        }
+    };
+    if !subject.roles.contains("administrator") {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "host filesystem elevation requires administrator role",
+        )
+        .into_response();
+    }
+    let Some(token) = headers
+        .get("x-homekhelper-host-access-token")
+        .and_then(|value| value.to_str().ok())
+        .filter(|token| !token.is_empty() && token.len() <= 256)
+    else {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "host filesystem elevation token required",
+        )
+        .into_response();
+    };
+
+    match state.core.auth.revoke_host_access_token(cookie, token) {
+        Ok(()) => {
+            if state
+                .core
+                .audit
+                .record(
+                    &subject.username,
+                    "filesystem:host",
+                    "filesystem.host.elevation.lock",
+                    true,
+                    "administrator explicitly locked host filesystem elevation",
+                )
+                .is_err()
+            {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "elevation was revoked but its audit record could not be written",
+                )
+                .into_response();
+            }
+            Json(serde_json::json!({"revoked": true})).into_response()
+        }
+        Err(_) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                "filesystem:host",
+                "filesystem.host.elevation.lock",
+                false,
+                "host filesystem elevation revocation rejected",
+            );
+            ApiErrorResponse::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired host filesystem elevation token",
+            )
+            .into_response()
+        }
+    }
+}
+
 const CONTAINER_DEVICE_CHALLENGE_TTL: Duration = Duration::from_secs(120);
 const CONTAINER_DEVICE_GRANT_TTL: Duration = Duration::from_secs(60);
 const CONTAINER_DEVICE_ACCESS_LIMIT: usize = 128;
@@ -6310,7 +6385,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/tokens", post(create_api_token))
         .route(
             "/api/v1/auth/host-access-token",
-            post(create_host_access_token),
+            post(create_host_access_token).delete(revoke_host_access_token),
         )
         .route(
             "/api/v1/auth/host-access-token/challenge",
@@ -9723,6 +9798,75 @@ mod tests {
         assert!(audit.iter().any(|record| {
             record.action == "server.security.host_access_policy.manage" && record.allowed
         }));
+    }
+
+    #[tokio::test]
+    async fn host_elevation_lock_revokes_only_the_current_session_token() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let administrator = core
+            .auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let owner_session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let other_session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let elevation = core
+            .auth
+            .issue_host_access_token(administrator.id, &owner_session.token)
+            .unwrap();
+        let state = ApiState::new(Arc::clone(&core), false, true);
+        let headers_for = |session: &Session| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "cookie",
+                format!("homekhelper_session={}", session.token)
+                    .parse()
+                    .unwrap(),
+            );
+            headers.insert("x-csrf-token", session.csrf_token.parse().unwrap());
+            headers.insert(
+                "x-homekhelper-host-access-token",
+                elevation.token.parse().unwrap(),
+            );
+            headers
+        };
+
+        let mut missing_csrf = headers_for(&owner_session);
+        missing_csrf.remove("x-csrf-token");
+        let rejected_csrf = revoke_host_access_token(State(state.clone()), missing_csrf).await;
+        assert_eq!(rejected_csrf.status(), StatusCode::FORBIDDEN);
+        assert!(
+            core.auth
+                .authenticate_host_access_token(&owner_session.token, &elevation.token)
+                .is_ok()
+        );
+
+        let rejected_session =
+            revoke_host_access_token(State(state.clone()), headers_for(&other_session)).await;
+        assert_eq!(rejected_session.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            core.auth
+                .authenticate_host_access_token(&owner_session.token, &elevation.token)
+                .is_ok(),
+            "a different valid administrator session must not lock another session's token"
+        );
+
+        let locked =
+            revoke_host_access_token(State(state.clone()), headers_for(&owner_session)).await;
+        assert_eq!(locked.status(), StatusCode::OK);
+        assert!(core.auth.authenticate_session(&owner_session.token).is_ok());
+        assert!(
+            core.auth
+                .authenticate_host_access_token(&owner_session.token, &elevation.token)
+                .is_err()
+        );
+        let replay = revoke_host_access_token(State(state), headers_for(&owner_session)).await;
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
