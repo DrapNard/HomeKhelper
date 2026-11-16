@@ -639,6 +639,7 @@ struct CreateUserRequest {
 struct UpdateUserRequest {
     enabled: Option<bool>,
     password: Option<String>,
+    administrator: Option<bool>,
 }
 #[derive(Deserialize)]
 struct CreateGroupRequest {
@@ -3640,6 +3641,7 @@ async fn update_user(
         UserUpdate {
             enabled: request.enabled,
             password: request.password,
+            administrator: request.administrator,
         },
     ) {
         Ok(user) => match record_operation_outcome(

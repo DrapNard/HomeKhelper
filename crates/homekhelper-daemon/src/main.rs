@@ -368,6 +368,7 @@ fn wasm_capabilities(names: &[String]) -> Result<WasmCapabilities> {
         grants.push(match name.as_str() {
             "plugin.state" => WasmCapability::PluginState,
             "notifications" => WasmCapability::Notifications,
+            "logging" => WasmCapability::Logging,
             _ => anyhow::bail!("unknown WASM capability {name}"),
         });
     }
@@ -3599,55 +3600,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn daemon_registers_a_signed_native_c_abi_plugin() {
+    async fn daemon_registers_a_signed_native_v3_c_abi_plugin() {
         let root = temporary_root();
         let id = uuid::Uuid::new_v4();
         let directory = root.join(id.to_string());
         let plugin_directory = directory.join("plugins");
         let payload_directory = plugin_directory.join("payloads");
         fs::create_dir_all(&payload_directory).unwrap();
-        let source_path = payload_directory.join("native.c");
         let payload_path = payload_directory.join("example.native.so");
-        fs::write(
-            &source_path,
-            r#"
-                #include <stddef.h>
-                #include <stdint.h>
-
-                typedef struct { const uint8_t *ptr; size_t len; } AbiString;
-                typedef int32_t (*LifecycleFn)(void);
-                typedef struct { LifecycleFn init; LifecycleFn start; LifecycleFn stop; } Lifecycle;
-                typedef struct {
-                    uint32_t abi_version;
-                    uint32_t struct_size;
-                    AbiString id;
-                    AbiString name;
-                    AbiString version;
-                    Lifecycle lifecycle;
-                } Descriptor;
-
-                static int32_t init(void) { return 0; }
-                static int32_t start(void) { return 0; }
-                static int32_t stop(void) { return 0; }
-                static const uint8_t id[] = "example.native";
-                static const uint8_t name[] = "Example Native";
-                static const uint8_t version[] = "1.0.0";
-                static Descriptor descriptor = {
-                    1, sizeof(Descriptor),
-                    { id, sizeof(id) - 1 },
-                    { name, sizeof(name) - 1 },
-                    { version, sizeof(version) - 1 },
-                    { init, start, stop }
-                };
-
-                __attribute__((visibility("default")))
-                const Descriptor *homekhelper_plugin_descriptor_v1(void) {
-                    return &descriptor;
-                }
-            "#,
-        )
-        .unwrap();
+        let source_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../homekhelper-plugin-runtime/examples/native_echo_v3.c");
+        let include_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../homekhelper-plugin-api/include");
         let compiler = Command::new("cc")
+            .arg("-I")
+            .arg(include_path)
             .args(["-shared", "-fPIC", "-o"])
             .arg(&payload_path)
             .arg(&source_path)
@@ -3658,14 +3625,13 @@ mod tests {
             "compile native plugin fixture: {}",
             String::from_utf8_lossy(&compiler.stderr)
         );
-        fs::remove_file(source_path).unwrap();
         let plugin_manifest_path = plugin_directory.join("example.native.json");
         fs::write(
             &plugin_manifest_path,
             serde_json::json!({
                 "format_version": 1,
-                "id": "example.native",
-                "name": "Example Native",
+                "id": "example.native-v3-echo",
+                "name": "Native V3 Echo",
                 "version": "1.0.0",
                 "kind": "native",
                 "payload": "plugins/payloads/example.native.so",
@@ -3727,7 +3693,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(core.plugins.list().len(), 1);
-        assert_eq!(core.plugins.list()[0].id, "example.native");
+        assert_eq!(core.plugins.list()[0].id, "example.native-v3-echo");
         core.plugins.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();
     }

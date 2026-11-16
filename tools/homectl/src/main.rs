@@ -1347,6 +1347,7 @@ async fn main() -> Result<()> {
                 UserUpdate {
                     enabled: None,
                     password: Some(password),
+                    administrator: None,
                 },
             )?;
             eprintln!(

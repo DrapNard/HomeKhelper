@@ -3,7 +3,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_ha
 use getrandom::fill as random_fill;
 use homekhelper_capabilities::{Capability, CapabilitySet};
 use homekhelper_state::StateStore;
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -86,6 +86,7 @@ pub struct GroupRecord {
 pub struct UserUpdate {
     pub enabled: Option<bool>,
     pub password: Option<String>,
+    pub administrator: Option<bool>,
 }
 
 impl UserRecord {
@@ -502,31 +503,78 @@ impl AuthService {
     }
 
     pub fn update_user(&self, username: &str, update: UserUpdate) -> Result<UserRecord> {
-        if update.enabled.is_none() && update.password.is_none() {
+        if update.enabled.is_none() && update.password.is_none() && update.administrator.is_none() {
             bail!("user update contains no changes")
         }
         let password_changed = update.password.is_some();
-        if let Some(password) = &update.password {
-            validate_password(password)?;
-        }
+        let password_hash = update
+            .password
+            .as_deref()
+            .map(|password| {
+                validate_password(password)?;
+                hash_password(password)
+            })
+            .transpose()?;
         let username = normalize_username(username)?;
-        let mut stored = self.load_user_by_username(&username)?;
-        let will_be_enabled = update.enabled.unwrap_or(stored.user.enabled);
-        if stored.user.roles.contains("administrator") && stored.user.enabled && !will_be_enabled {
-            self.ensure_another_enabled_administrator(stored.user.id)?;
-        }
-        if let Some(enabled) = update.enabled {
-            stored.user.enabled = enabled;
-        }
-        if let Some(password) = update.password {
-            stored.password_hash = hash_password(&password)?;
-        }
-        self.state
-            .put(USERS_NAMESPACE, &username, &serde_json::to_string(&stored)?)?;
-        if update.enabled == Some(false) || password_changed {
-            self.revoke_sessions_for_user(stored.user.id)?;
-        }
-        Ok(stored.user)
+        let user = self.state.transaction(|transaction| {
+            let value: String = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (USERS_NAMESPACE, &username),
+                    |row| row.get(0),
+                )
+                .context("user does not exist")?;
+            let mut stored: StoredUser = serde_json::from_str(&value)?;
+            let was_administrator = stored.user.roles.contains("administrator");
+            let will_be_enabled = update.enabled.unwrap_or(stored.user.enabled);
+            let will_be_administrator = update.administrator.unwrap_or(was_administrator);
+            if stored.user.enabled
+                && was_administrator
+                && (!will_be_enabled || !will_be_administrator)
+            {
+                let mut statement =
+                    transaction.prepare("SELECT value FROM kv WHERE namespace=?1 AND key<>?2")?;
+                let values = statement
+                    .query_map((USERS_NAMESPACE, &username), |row| row.get::<_, String>(0))?;
+                let mut another_enabled_administrator = false;
+                for value in values {
+                    let candidate: StoredUser = serde_json::from_str(&value?)?;
+                    if candidate.user.enabled && candidate.user.roles.contains("administrator") {
+                        another_enabled_administrator = true;
+                        break;
+                    }
+                }
+                if !another_enabled_administrator {
+                    bail!("cannot disable or demote the final enabled administrator")
+                }
+            }
+            if let Some(enabled) = update.enabled {
+                stored.user.enabled = enabled;
+            }
+            if let Some(administrator) = update.administrator {
+                if administrator {
+                    stored.user.roles.insert("administrator".into());
+                } else {
+                    stored.user.roles.remove("administrator");
+                }
+            }
+            if let Some(password_hash) = &password_hash {
+                stored.password_hash = password_hash.clone();
+            }
+            let administrator_changed =
+                was_administrator != stored.user.roles.contains("administrator");
+            let revoke_credentials =
+                update.enabled == Some(false) || password_changed || administrator_changed;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (USERS_NAMESPACE, &username, serde_json::to_string(&stored)?),
+            )?;
+            if revoke_credentials {
+                Self::revoke_user_credentials_in_transaction(transaction, stored.user.id)?;
+            }
+            Ok(stored.user)
+        })?;
+        Ok(user)
     }
 
     /// Issue a one-time browser recovery code for use only after a local root administrator
@@ -928,21 +976,48 @@ impl AuthService {
     }
 
     pub fn revoke_sessions_for_user(&self, user_id: Uuid) -> Result<()> {
-        for (key, value) in self.state.list(SESSIONS_NAMESPACE)? {
-            let session: StoredSession =
-                serde_json::from_str(&value).context("stored session is invalid")?;
-            if session.user_id == user_id {
-                self.state.delete(SESSIONS_NAMESPACE, &key)?;
+        self.state.transaction(|transaction| {
+            Self::revoke_user_credentials_in_transaction(transaction, user_id)
+        })
+    }
+
+    fn revoke_user_credentials_in_transaction(
+        transaction: &Transaction<'_>,
+        user_id: Uuid,
+    ) -> Result<()> {
+        for namespace in [
+            SESSIONS_NAMESPACE,
+            API_TOKENS_NAMESPACE,
+            HOST_ACCESS_TOKENS_NAMESPACE,
+        ] {
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+            let rows = statement.query_map([namespace], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut keys = Vec::new();
+            for row in rows {
+                let (key, value) = row?;
+                let credential_user_id = match namespace {
+                    SESSIONS_NAMESPACE => serde_json::from_str::<StoredSession>(&value)?.user_id,
+                    API_TOKENS_NAMESPACE => serde_json::from_str::<StoredApiToken>(&value)?.user_id,
+                    HOST_ACCESS_TOKENS_NAMESPACE => {
+                        serde_json::from_str::<StoredHostAccessToken>(&value)?.user_id
+                    }
+                    _ => unreachable!(),
+                };
+                if credential_user_id == user_id {
+                    keys.push(key);
+                }
+            }
+            drop(statement);
+            for key in keys {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (namespace, key),
+                )?;
             }
         }
-        for (key, value) in self.state.list(API_TOKENS_NAMESPACE)? {
-            let token: StoredApiToken =
-                serde_json::from_str(&value).context("stored API token is invalid")?;
-            if token.user_id == user_id {
-                self.state.delete(API_TOKENS_NAMESPACE, &key)?;
-            }
-        }
-        self.revoke_host_access_tokens_for_user(user_id)?;
         Ok(())
     }
 
@@ -1014,17 +1089,6 @@ impl AuthService {
             active.sort_unstable();
             for (_, key) in active.into_iter().take(evictions) {
                 self.state.delete(SESSIONS_NAMESPACE, &key)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn revoke_host_access_tokens_for_user(&self, user_id: Uuid) -> Result<()> {
-        for (key, value) in self.state.list(HOST_ACCESS_TOKENS_NAMESPACE)? {
-            let token: StoredHostAccessToken = serde_json::from_str(&value)
-                .context("stored host filesystem elevation token is invalid")?;
-            if token.user_id == user_id {
-                self.state.delete(HOST_ACCESS_TOKENS_NAMESPACE, &key)?;
             }
         }
         Ok(())
@@ -1399,10 +1463,101 @@ mod tests {
             UserUpdate {
                 enabled: None,
                 password: Some("new correct horse battery staple".into()),
+                administrator: None,
             },
         )
         .unwrap();
         assert!(auth.authenticate_api_token(&token.token).is_err());
+    }
+
+    #[test]
+    fn administrator_role_changes_revoke_existing_sessions_and_api_tokens() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let user = auth
+            .create_user(
+                "casey",
+                "Casey",
+                "another correct horse battery staple",
+                false,
+            )
+            .unwrap();
+        let session = auth
+            .authenticate_password("casey", "another correct horse battery staple")
+            .unwrap();
+        let api_token = auth.issue_api_token(user.id).unwrap();
+
+        let promoted = auth
+            .update_user(
+                "casey",
+                UserUpdate {
+                    administrator: Some(true),
+                    ..UserUpdate::default()
+                },
+            )
+            .unwrap();
+        assert!(promoted.roles.contains("administrator"));
+        assert!(auth.authenticate_session(&session.token).is_err());
+        assert!(auth.authenticate_api_token(&api_token.token).is_err());
+
+        let promoted_session = auth
+            .authenticate_password("casey", "another correct horse battery staple")
+            .unwrap();
+        let host_access = auth
+            .issue_host_access_token(user.id, &promoted_session.token)
+            .unwrap();
+        let demoted = auth
+            .update_user(
+                "casey",
+                UserUpdate {
+                    administrator: Some(false),
+                    ..UserUpdate::default()
+                },
+            )
+            .unwrap();
+        assert!(!demoted.roles.contains("administrator"));
+        assert!(auth.authenticate_session(&promoted_session.token).is_err());
+        assert!(
+            auth.authenticate_host_access_token(&promoted_session.token, &host_access.token)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_credential_revocation_rolls_back_administrator_role_change() {
+        let auth = service();
+        let admin = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        auth.state
+            .put(SESSIONS_NAMESPACE, "malformed-session-fixture", "not-json")
+            .unwrap();
+
+        assert!(
+            auth.update_user(
+                "admin",
+                UserUpdate {
+                    administrator: Some(false),
+                    ..UserUpdate::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            auth.load_user_by_username("admin")
+                .unwrap()
+                .user
+                .roles
+                .contains("administrator")
+        );
+        assert_eq!(
+            auth.authenticate_session(&session.token).unwrap().id,
+            admin.id
+        );
     }
 
     #[test]
@@ -1815,6 +1970,7 @@ mod tests {
             UserUpdate {
                 enabled: Some(false),
                 password: None,
+                administrator: None,
             },
         )
         .unwrap();
@@ -1892,6 +2048,7 @@ mod tests {
             UserUpdate {
                 enabled: None,
                 password: Some("new correct horse battery staple".into()),
+                administrator: None,
             },
         )
         .unwrap();
@@ -1908,6 +2065,7 @@ mod tests {
             UserUpdate {
                 enabled: Some(false),
                 password: None,
+                administrator: None,
             },
         )
         .unwrap();
@@ -1924,8 +2082,19 @@ mod tests {
             auth.update_user(
                 "admin",
                 UserUpdate {
+                    administrator: Some(false),
+                    ..UserUpdate::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            auth.update_user(
+                "admin",
+                UserUpdate {
                     enabled: Some(false),
                     password: None,
+                    administrator: None,
                 },
             )
             .is_err()
@@ -1939,6 +2108,7 @@ mod tests {
                 UserUpdate {
                     enabled: Some(false),
                     password: None,
+                    administrator: None,
                 },
             )
             .is_ok()
