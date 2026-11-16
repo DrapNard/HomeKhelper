@@ -57,13 +57,14 @@ WASM plugins receive host functions according to granted capabilities.
 
 ## Frontend rule
 
-Regardless of backend tier, plugin-provided web interfaces use the
-HomeKhelper WASM UI mechanism.
+Regardless of backend tier, plugin-provided web interfaces currently use the shell-owned,
+allowlisted JSON component-tree renderer. A separate plugin-supplied WASM UI runtime is not
+implemented.
 
 ``` text
 Backend
 ├── Compile-time Rust ─┐
-├── Native plugin ─────┼──► frontend.wasm
+├── Native plugin ─────┼──► allowlisted JSON component tree
 └── WASM plugin ───────┘
 ```
 

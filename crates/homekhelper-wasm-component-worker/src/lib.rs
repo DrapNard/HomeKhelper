@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_COMPONENT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_INVOCATION_BYTES: usize = 64 * 1024;
+pub const MAX_UI_TREE_NODES: usize = 256;
+pub const MAX_UI_TREE_DEPTH: usize = 10;
 pub const MAX_FRAME_BYTES: usize = 6 * 1024 * 1024;
 pub const MAX_ERROR_BYTES: usize = 4096;
 pub const WORKER_IDLE_SHUTDOWN_SECS: u64 = 60;
@@ -74,6 +76,391 @@ pub fn parse_request_frame(line: &[u8]) -> Result<Request> {
     let request = serde_json::from_slice(&line[..line.len() - 1])
         .context("parse component worker request")?;
     Ok(request)
+}
+
+/// Reject malformed or over-budget declarative component trees before returning component output
+/// to the API process. The browser repeats this validation before creating DOM nodes.
+pub fn validate_component_tree_result(value: &serde_json::Value) -> Result<()> {
+    let Some(tree) = value.get("component_tree") else {
+        return Ok(());
+    };
+    let mut node_count = 0;
+    validate_ui_node(tree, 0, &mut node_count)
+}
+
+fn validate_ui_node(value: &serde_json::Value, depth: usize, node_count: &mut usize) -> Result<()> {
+    use serde_json::Value;
+
+    *node_count += 1;
+    if *node_count > MAX_UI_TREE_NODES || depth > MAX_UI_TREE_DEPTH {
+        bail!("component tree exceeds its node or depth limit")
+    }
+    let object = value
+        .as_object()
+        .context("component tree node must be an object")?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .context("component tree node has no string type")?;
+    let has_only = |allowed: &[&str]| object.keys().all(|key| allowed.contains(&key.as_str()));
+    let text = |key: &str, maximum: usize, optional: bool| -> Result<()> {
+        match object.get(key) {
+            None if optional => Ok(()),
+            Some(Value::String(value)) if value.len() <= maximum => Ok(()),
+            _ => bail!("component tree `{kind}` has invalid `{key}` text"),
+        }
+    };
+    let children = |key: &str| -> Result<&[Value]> {
+        let Some(value) = object.get(key) else {
+            return Ok(&[]);
+        };
+        // Match the browser sanitizer's `children || []` default for JSON falsy values.
+        if matches!(value, Value::Null | Value::Bool(false))
+            || matches!(value, Value::String(value) if value.is_empty())
+            || value.as_f64() == Some(0.0)
+        {
+            return Ok(&[]);
+        }
+        let list = value
+            .as_array()
+            .with_context(|| format!("component tree `{kind}` has invalid `{key}`"))?;
+        if list.len() > 64 {
+            bail!("component tree `{kind}` has too many children")
+        }
+        Ok(list.as_slice())
+    };
+    let validate_children = |key: &str, node_count: &mut usize| -> Result<()> {
+        for child in children(key)? {
+            validate_ui_node(child, depth + 1, node_count)?;
+        }
+        Ok(())
+    };
+
+    match kind {
+        "text" => {
+            if !has_only(&["type", "text", "tone"]) {
+                bail!("component tree text has unsupported fields")
+            }
+            text("text", 2048, false)?;
+            if object
+                .get("tone")
+                .and_then(Value::as_str)
+                .is_some_and(|tone| !matches!(tone, "body" | "muted" | "title"))
+            {
+                bail!("component tree text tone is invalid")
+            }
+        }
+        "badge" => {
+            if !has_only(&["type", "text", "tone"]) {
+                bail!("component tree badge has unsupported fields")
+            }
+            text("text", 256, false)?;
+            if object
+                .get("tone")
+                .and_then(Value::as_str)
+                .is_some_and(|tone| !matches!(tone, "neutral" | "success" | "warning" | "danger"))
+            {
+                bail!("component tree badge tone is invalid")
+            }
+        }
+        "card" | "stack" => {
+            let allowed = if kind == "card" {
+                &["type", "title", "children"][..]
+            } else {
+                &["type", "direction", "children"][..]
+            };
+            if !has_only(allowed) {
+                bail!("component tree `{kind}` has unsupported fields")
+            }
+            if kind == "card" {
+                text("title", 256, true)?;
+            } else if object
+                .get("direction")
+                .and_then(Value::as_str)
+                .is_some_and(|direction| !matches!(direction, "horizontal" | "vertical"))
+            {
+                bail!("component tree stack direction is invalid")
+            }
+            validate_children("children", node_count)?;
+        }
+        "progress" => {
+            if !has_only(&["type", "label", "value", "max"]) {
+                bail!("component tree progress has unsupported fields")
+            }
+            text("label", 256, true)?;
+            let value = object.get("value").and_then(Value::as_f64);
+            let maximum = match object.get("max") {
+                None => 100.0,
+                Some(Value::Number(number)) => number
+                    .as_f64()
+                    .context("component tree progress max is invalid")?,
+                _ => bail!("component tree progress max is invalid"),
+            };
+            if !value.is_some_and(|value| value.is_finite() && value >= 0.0)
+                || !maximum.is_finite()
+                || maximum <= 0.0
+            {
+                bail!("component tree progress values are invalid")
+            }
+        }
+        "table" => {
+            if !has_only(&["type", "columns", "rows"]) {
+                bail!("component tree table has unsupported fields")
+            }
+            let columns = object
+                .get("columns")
+                .and_then(Value::as_array)
+                .context("component tree table columns are invalid")?;
+            let rows = object
+                .get("rows")
+                .and_then(Value::as_array)
+                .context("component tree table rows are invalid")?;
+            if columns.is_empty() || columns.len() > 12 || rows.len() > 100 {
+                bail!("component tree table dimensions exceed their limits")
+            }
+            for column in columns {
+                if !column.as_str().is_some_and(|value| value.len() <= 128) {
+                    bail!("component tree table heading is invalid")
+                }
+            }
+            for row in rows {
+                let cells = row
+                    .as_array()
+                    .context("component tree table row is invalid")?;
+                if cells.len() != columns.len()
+                    || cells
+                        .iter()
+                        .any(|cell| !cell.as_str().is_some_and(|value| value.len() <= 512))
+                {
+                    bail!("component tree table cell is invalid")
+                }
+            }
+        }
+        "button" => {
+            if !has_only(&["type", "label", "operation", "input"]) {
+                bail!("component tree button has unsupported fields")
+            }
+            text("label", 128, false)?;
+            validate_operation_name(object.get("operation"))?;
+            validate_flat_input(object.get("input").filter(|value| !value.is_null()))?;
+        }
+        "form" => {
+            if !has_only(&["type", "title", "submit_label", "operation", "fields"]) {
+                bail!("component tree form has unsupported fields")
+            }
+            text("title", 256, true)?;
+            text("submit_label", 64, true)?;
+            validate_operation_name(object.get("operation"))?;
+            validate_form_fields(object.get("fields"))?;
+        }
+        "tabs" => {
+            if !has_only(&["type", "items"]) {
+                bail!("component tree tabs have unsupported fields")
+            }
+            let items = object
+                .get("items")
+                .and_then(Value::as_array)
+                .context("component tree tab items are invalid")?;
+            if items.is_empty() || items.len() > 12 {
+                bail!("component tree tab count exceeds its limit")
+            }
+            for item in items {
+                let item = item
+                    .as_object()
+                    .context("component tree tab item is invalid")?;
+                if item
+                    .keys()
+                    .any(|key| !["label", "children"].contains(&key.as_str()))
+                    || !item
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .is_some_and(|label| label.len() <= 128)
+                {
+                    bail!("component tree tab item has invalid fields")
+                }
+                let children = match item.get("children") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => &[][..],
+                    Some(Value::String(value)) if value.is_empty() => &[][..],
+                    Some(value) if value.as_f64() == Some(0.0) => &[][..],
+                    Some(value) => value
+                        .as_array()
+                        .context("component tree tab children are invalid")?
+                        .as_slice(),
+                };
+                if children.len() > 64 {
+                    bail!("component tree tab has too many children")
+                }
+                for child in children {
+                    validate_ui_node(child, depth + 1, node_count)?;
+                }
+            }
+        }
+        _ => bail!("component tree type `{kind}` is unsupported"),
+    }
+    Ok(())
+}
+
+fn validate_operation_name(value: Option<&serde_json::Value>) -> Result<()> {
+    let operation = value
+        .and_then(serde_json::Value::as_str)
+        .context("component tree operation is invalid")?;
+    if operation.is_empty()
+        || operation.len() > 128
+        || !operation
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        bail!("component tree operation is invalid")
+    }
+    Ok(())
+}
+
+fn validate_flat_input(value: Option<&serde_json::Value>) -> Result<()> {
+    use serde_json::Value;
+
+    if value.is_none() {
+        return Ok(());
+    }
+    let object = value
+        .and_then(Value::as_object)
+        .context("component tree operation input must be an object")?;
+    for value in object.values() {
+        let valid = match value {
+            Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_) => true,
+            Value::Array(items) => {
+                items.len() <= 32
+                    && items.iter().all(|item| {
+                        matches!(
+                            item,
+                            Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_)
+                        )
+                    })
+            }
+            Value::Object(_) => false,
+        };
+        if !valid {
+            bail!("component tree operation input must be flat primitive data")
+        }
+    }
+    Ok(())
+}
+
+fn validate_form_fields(value: Option<&serde_json::Value>) -> Result<()> {
+    use serde_json::Value;
+
+    let fields = value
+        .and_then(Value::as_array)
+        .context("component tree form fields are invalid")?;
+    if fields.len() > 24 {
+        bail!("component tree form has too many fields")
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for field in fields {
+        let field = field
+            .as_object()
+            .context("component tree form field is invalid")?;
+        if field
+            .keys()
+            .any(|key| !["name", "label", "type", "value", "options"].contains(&key.as_str()))
+        {
+            bail!("component tree form field has unsupported fields")
+        }
+        let name = field
+            .get("name")
+            .and_then(Value::as_str)
+            .context("component tree form field name is invalid")?;
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            || !names.insert(name)
+        {
+            bail!("component tree form field name is invalid or repeated")
+        }
+        if field
+            .get("label")
+            .is_some_and(|label| !label.is_null() && !label.is_string())
+            || field
+                .get("label")
+                .and_then(Value::as_str)
+                .is_some_and(|label| label.len() > 128)
+        {
+            bail!("component tree form field label is invalid")
+        }
+        let field_type = match field.get("type") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => "text",
+            Some(Value::String(value)) if value.is_empty() => "text",
+            Some(value) if value.as_f64() == Some(0.0) => "text",
+            Some(value) => value
+                .as_str()
+                .context("component tree form field type is invalid")?,
+        };
+        let default_value;
+        let value = match field.get("value") {
+            None | Some(Value::Null) => {
+                default_value = if field_type == "checkbox" {
+                    Value::Bool(false)
+                } else {
+                    Value::String(String::new())
+                };
+                &default_value
+            }
+            Some(value) => value,
+        };
+        match field_type {
+            "text" | "password" => {
+                if !value.as_str().is_some_and(|value| value.len() <= 2048) {
+                    bail!("component tree form text default is invalid")
+                }
+            }
+            "number" if !value.as_f64().is_some_and(f64::is_finite) => {
+                bail!("component tree form number default is invalid")
+            }
+            "checkbox" if !value.is_boolean() => {
+                bail!("component tree form checkbox default is invalid")
+            }
+            "select" => {
+                let selected = value
+                    .as_str()
+                    .context("component tree select default is invalid")?;
+                let options = field
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .context("component tree select options are invalid")?;
+                if options.is_empty() || options.len() > 32 {
+                    bail!("component tree select option count exceeds its limit")
+                }
+                let mut found_selected = false;
+                for option in options {
+                    let option = option
+                        .as_object()
+                        .context("component tree select option is invalid")?;
+                    if option
+                        .keys()
+                        .any(|key| !["label", "value"].contains(&key.as_str()))
+                        || !option
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .is_some_and(|label| label.len() <= 128)
+                    {
+                        bail!("component tree select option is invalid")
+                    }
+                    let option_value = option
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .filter(|value| value.len() <= 128)
+                        .context("component tree select option value is invalid")?;
+                    found_selected |= option_value == selected;
+                }
+                if !found_selected {
+                    bail!("component tree select default is not an option")
+                }
+            }
+            _ => bail!("component tree form field type is unsupported"),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "worker")]
@@ -174,6 +561,7 @@ pub fn execute_component(request: &Request) -> Result<serde_json::Value> {
         serde_json::from_str(&output),
         "component output is not valid JSON",
     )?;
+    validate_component_tree_result(&value)?;
     Ok(value)
 }
 
@@ -332,13 +720,23 @@ async fn read_bounded_line_with_timeout(
 #[cfg(all(test, feature = "worker"))]
 mod tests {
     use super::*;
+    use crate::bindings::homekhelper::guest::host::Host as _;
     use base64::Engine as _;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     const QUERY_RESULT: &str = r#"{"component_tree":{"type":"card","title":"query-result"}}"#;
 
     fn fixture_component_text(pages: u32, body: &str, import_name: &str) -> String {
-        let escaped = QUERY_RESULT.replace('"', "\\\"");
+        fixture_component_text_with_result(pages, body, import_name, QUERY_RESULT)
+    }
+
+    fn fixture_component_text_with_result(
+        pages: u32,
+        body: &str,
+        import_name: &str,
+        result: &str,
+    ) -> String {
+        let escaped = result.replace('"', "\\\"");
         let source = format!(
             r#"(component
               (type $host (instance
@@ -367,7 +765,7 @@ mod tests {
                   (realloc (core func $i "realloc"))
                   string-encoding=utf8))
               (export "run" (func $run)))"#,
-            output_len = QUERY_RESULT.len(),
+            output_len = result.len(),
         );
         source
     }
@@ -375,6 +773,16 @@ mod tests {
     fn fixture_component(pages: u32, body: &str, import_name: &str) -> Vec<u8> {
         wat::parse_str(fixture_component_text(pages, body, import_name))
             .expect("component fixture WAT must parse")
+    }
+
+    fn fixture_component_with_result(result: &str) -> Vec<u8> {
+        wat::parse_str(fixture_component_text_with_result(
+            1,
+            "",
+            "homekhelper:guest/host@1.0.0",
+            result,
+        ))
+        .expect("component fixture WAT must parse")
     }
 
     fn request(component: &[u8], fuel: u64, memory: usize) -> Request {
@@ -528,6 +936,87 @@ mod tests {
             result,
             serde_json::from_str::<serde_json::Value>(QUERY_RESULT).unwrap()
         );
+    }
+
+    #[test]
+    fn component_execution_rejects_invalid_component_tree_before_returning_it() {
+        let fixture = fixture_component_with_result(
+            r#"{"component_tree":{"type":"html","content":"<script>bad()</script>"}}"#,
+        );
+        let error = execute_component(&request(&fixture, 100_000, 64 * 1024)).unwrap_err();
+        assert!(format!("{error:#}").contains("unsupported"));
+    }
+
+    #[test]
+    fn component_tree_host_validator_accepts_supported_data_and_ignores_plain_results() {
+        let result = serde_json::json!({
+            "component_tree": {
+                "type": "card",
+                "title": "Storage",
+                "children": [
+                    {"type":"badge", "text":"Healthy", "tone":"success"},
+                    {"type":"progress", "label":"Usage", "value":40, "max":100},
+                    {"type":"table", "columns":["Name"], "rows":[["data"]]},
+                    {"type":"button", "label":"Refresh", "operation":"refresh_status", "input":{}},
+                    {"type":"form", "title":"Policy", "submit_label":"Save", "operation":"set_policy", "fields":[
+                        {"name":"mode", "label":"Mode", "type":"select", "value":"balanced", "options":[{"label":"Balanced", "value":"balanced"}]}
+                    ]},
+                    {"type":"tabs", "items":[{"label":"Overview", "children":[{"type":"text", "text":"Ready", "tone":"muted"}]}]}
+                ]
+            }
+        });
+        assert!(validate_component_tree_result(&result).is_ok());
+        assert!(validate_component_tree_result(&serde_json::json!({"status":"ok"})).is_ok());
+    }
+
+    #[test]
+    fn component_tree_host_validator_matches_browser_defaults_for_optional_fields() {
+        let result = serde_json::json!({
+            "component_tree": {
+                "type": "card",
+                "children": [
+                    {"type":"button", "label":"Refresh", "operation":"refresh_status"},
+                    {"type":"form", "operation":"set_policy", "fields":[{"name":"enabled"}]},
+                    {"type":"tabs", "items":[{"label":"Overview"}]}
+                ]
+            }
+        });
+        assert!(validate_component_tree_result(&result).is_ok());
+    }
+
+    #[test]
+    fn component_tree_host_validator_rejects_untrusted_shapes_and_excesses() {
+        for result in [
+            serde_json::json!({"component_tree":{"type":"raw_html", "html":"<b>bad</b>"}}),
+            serde_json::json!({"component_tree":{"type":"text", "text":"hello", "html":"<img>"}}),
+            serde_json::json!({"component_tree":{"type":"button", "label":"Run", "operation":"run", "input":{"nested":{"x":1}}}}),
+            serde_json::json!({"component_tree":{"type":"tabs", "items":[]}}),
+        ] {
+            assert!(
+                validate_component_tree_result(&result).is_err(),
+                "accepted {result}"
+            );
+        }
+
+        let too_deep = (0..=MAX_UI_TREE_DEPTH).fold(
+            serde_json::json!({"type":"text", "text":"leaf"}),
+            |child, _| serde_json::json!({"type":"card", "children":[child]}),
+        );
+        assert!(
+            validate_component_tree_result(&serde_json::json!({"component_tree":too_deep}))
+                .is_err()
+        );
+
+        let too_many_nodes = serde_json::json!({
+            "component_tree": {
+                "type":"stack",
+                "children": (0..64).map(|_| serde_json::json!({
+                    "type":"stack",
+                    "children": (0..4).map(|_| serde_json::json!({"type":"text", "text":"x"})).collect::<Vec<_>>()
+                })).collect::<Vec<_>>()
+            }
+        });
+        assert!(validate_component_tree_result(&too_many_nodes).is_err());
     }
 
     #[test]

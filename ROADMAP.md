@@ -123,7 +123,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   group-based visibility, but the current source still needs an authenticated Debian browser run
   that exercises role changes, group/app visibility and file permissions together on one artifact;
   normal-user/mobile usability and accessibility review also remain.
-- **Planned:** component SDK and sandboxed custom WASM UI component trees.
+- **Partial:** no-std guest SDK helpers produce bounded JSON component trees; the shell uses a
+  fixed element whitelist and rechecks bounds. The optional Linux Wasmtime component worker now
+  independently rejects malformed or excessive trees. A typed component-model WIT UI result and
+  packaged custom WASM UI module lifecycle remain unimplemented; there is no arbitrary browser code.
 - **Planned:** complete editor/opener providers: OpenVSCode lifecycle, archive creation and
   media/document viewers using only controlled file handles.
 

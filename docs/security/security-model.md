@@ -56,9 +56,10 @@ convenience APIs.
 
 ## Web UI
 
-Plugin UI code runs through the WASM UI host and should not receive
-unrestricted access to authentication tokens, browser storage, or the
-application DOM.
+Plugins currently return bounded JSON component trees; the shell creates their elements from a
+fixed allowlist using text nodes. There is no plugin browser runtime or DOM access. The optional
+Linux component worker also validates component-tree output; actions still use normal API routes
+and centralized authorization.
 
 ## Central API authorization
 

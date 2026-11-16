@@ -51,8 +51,12 @@ fixed WIT world in
 The worker accepts only `run(string) -> string` and the version, capability-discovery, and
 capability-gated bounded logging imports generated from that WIT. WASI and every other import are
 rejected.
-The worker validates JSON input and output; component-tree results continue through the existing
-shell-owned renderer.
+The worker validates JSON input and output. When output contains `component_tree`, the component
+worker independently checks its shape before returning it: a fixed set of text-only components,
+no unknown keys, at most 256 nodes and ten levels, and bounded text, table, form, tab, and operation
+fields. The browser repeats these checks before rendering. Both checks use data-only JSON; neither
+accepts HTML, CSS, URLs, script, or DOM attributes. This does not add a WIT host service for
+rendering: the component guest returns the tree as part of its bounded JSON operation result.
 
 The daemon does not link Wasmtime or spawn the JIT worker under its own systemd restrictions. A
 single systemd socket-activated worker starts on the first component invocation and exits after 60
@@ -120,6 +124,14 @@ come from the SDK WIT. SDK tests compile both serde types and round-trip them th
 drift. The result record wraps the operation's JSON text; the host still applies its bounded JSON
 parsing and UI component-tree validation to the decoded operation result.
 
+The guest SDK also exposes `Component`, `FormField`, and `TabItem` data types plus
+`encode_component_tree_result`. This helper serializes the allowlisted renderer shape into the
+operation-result envelope and enforces the same 64 KiB output limit. It is a convenience for both
+core-WASM guests and component guests that serialize the shared JSON operation contract; it does
+not change either ABI's call signature or grant UI actions any permission. A rendered button or
+form calls a normal declared operation, and the API checks the caller's current ACL and plugin
+capability on every request.
+
 The generator accepts a deliberately small JSON Schema subset: a closed root object with
 `additionalProperties: false`, primitive string/boolean/integer/number properties, finite string
 enums, and arrays of primitive values. String enums contain 1–32 unique values of at most 128 bytes;
@@ -143,6 +155,13 @@ the bounded core-Wasm byte ABI. Component plugins use the separate fixed WIT wor
 WIT worlds, WASI, and plugin-specific host interfaces are unsupported. Capability checks are
 discovery hints only. The component host provides no plugin-state storage or notifications; its
 only service call is explicitly granted bounded diagnostics.
+
+The safe UI result contract is currently JSON carried by an operation result, not a typed
+component-model WIT export. Both runtimes can transport it: the default core-WASM path uses Wasmi
+and accepts the SDK helper's JSON output; the optional Linux component path uses Wasmtime and
+performs additional independent tree validation in the isolated component worker. Browser
+rendering validates again for both paths. No arbitrary plugin-supplied WASM UI module,
+JavaScript, HTML, CSS, URL, or browser DOM access is supported.
 
 ## Declarative plugin UI results
 

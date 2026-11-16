@@ -118,9 +118,10 @@ The host still controls rendering and styling.
 
 ### Level 3 — Custom WASM UI
 
-Complex plugins may ship a custom WASM UI component.
-
-This is intended for interfaces that cannot reasonably be represented through the declarative/component APIs.
+A standalone custom WASM UI module is planned, but is not implemented. Today, complex plugin
+operations may return a bounded JSON component tree built with the guest SDK. The shell validates
+it against a fixed component allowlist and renders it with HomeKhelper components. Plugins cannot
+provide browser JavaScript, HTML, CSS, URLs, or DOM access.
 
 ## Central design system
 
