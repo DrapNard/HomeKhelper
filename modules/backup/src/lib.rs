@@ -450,6 +450,56 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn sync_and_publish_restore(source: &Path, destination: &Path) -> Result<()> {
+    sync_and_publish_restore_with(source, destination, &mut |entry| {
+        fs::File::open(entry)
+            .with_context(|| {
+                format!(
+                    "open restored backup entry {} for synchronization",
+                    entry.display()
+                )
+            })?
+            .sync_all()
+            .with_context(|| format!("synchronize restored backup entry {}", entry.display()))
+    })
+}
+
+fn sync_and_publish_restore_with(
+    source: &Path,
+    destination: &Path,
+    sync_entry: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    sync_restore_tree_with(source, sync_entry)?;
+    publish_no_replace(source, destination)
+}
+
+fn sync_restore_tree_with(
+    path: &Path,
+    sync_entry: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context("inspect restored backup tree for sync")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("restored backup synchronization root is not a real directory")
+    }
+    for entry in fs::read_dir(path).context("read restored backup tree for sync")? {
+        let entry = entry.context("read restored backup tree entry")?;
+        let child = entry.path();
+        let metadata = fs::symlink_metadata(&child).context("inspect restored backup entry")?;
+        if metadata.file_type().is_symlink() {
+            bail!("restored backup synchronization tree contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            sync_restore_tree_with(&child, sync_entry)?;
+        } else if metadata.is_file() {
+            sync_entry(&child)?;
+        } else {
+            bail!("restored backup synchronization tree contains an unsupported entry")
+        }
+    }
+    sync_entry(path)
+        .with_context(|| format!("synchronize restored backup directory {}", path.display()))
+}
+
 fn restore_target_with_files(
     data_root: &Path,
     files_root: Option<&Path>,
@@ -955,11 +1005,13 @@ fn restore_local_backup_with_files(
         let _ = cleanup_backup_staging(parent, &staging);
         return Err(error).context("verify staged restore before publish");
     }
-    if let Err(error) = publish_no_replace(&staging, &target) {
+    if let Err(error) = sync_and_publish_restore(&staging, &target) {
         let _ = cleanup_backup_staging(parent, &staging);
-        return Err(error).context("atomically publish restored backup without replacement");
+        return Err(error).context("synchronize and publish restored backup without replacement");
     }
-    sync_directory(parent).context("sync restored backup publication")?;
+    sync_directory(parent).context(
+        "restored backup was published, but its parent directory could not be synchronized",
+    )?;
     Ok(serde_json::json!({
         "job_id": job.id,
         "version": version,
@@ -1977,6 +2029,51 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_syncs_data_bottom_up_and_sync_failure_blocks_publication() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-backup-restore-sync-{nonce}"));
+        let deep = root.join("staging/nested/deep");
+        fs::create_dir_all(&deep).unwrap();
+        let staging = root.join("staging");
+        let file = deep.join("settings.db");
+        fs::write(&file, b"durable restore").unwrap();
+
+        let mut synced = Vec::new();
+        sync_restore_tree_with(&staging, &mut |path| {
+            synced.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            synced,
+            vec![
+                file.clone(),
+                deep.clone(),
+                deep.parent().unwrap().to_path_buf(),
+                staging.clone()
+            ]
+        );
+
+        let destination = root.join("published");
+        let mut attempted = Vec::new();
+        let result = sync_and_publish_restore_with(&staging, &destination, &mut |path| {
+            attempted.push(path.to_path_buf());
+            if path == file {
+                bail!("simulated restored-file sync failure")
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempted, vec![file]);
+        assert!(!destination.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
