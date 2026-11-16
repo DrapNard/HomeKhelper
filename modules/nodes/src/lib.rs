@@ -674,9 +674,73 @@ impl NodesPlugin {
     fn upsert_endpoint_advertisement(
         &self,
         advertisement: NodeEndpointAdvertisement,
-    ) -> Result<()> {
-        self.upsert_endpoint_advertisements(vec![advertisement])?;
-        Ok(())
+    ) -> Result<bool> {
+        Ok(self.upsert_endpoint_advertisements(vec![advertisement])? > 0)
+    }
+
+    async fn relay_endpoint_advertisement(
+        &self,
+        advertisement: &NodeEndpointAdvertisement,
+    ) -> Result<serde_json::Value> {
+        let store = self.store()?;
+        let mut targets = Vec::new();
+        for peer in self
+            .peers()?
+            .into_iter()
+            .filter(|peer| !peer.revoked && peer.node_id != advertisement.node_id)
+        {
+            if store
+                .get(TRANSPORT_CONFIG_NAMESPACE, &peer.node_id)?
+                .is_some()
+            {
+                targets.push(peer.node_id);
+            }
+        }
+        let skipped_capacity = targets.len().saturating_sub(MAX_ENDPOINT_PROBES);
+        targets.truncate(MAX_ENDPOINT_PROBES);
+        let payload = serde_json::to_value(advertisement)?;
+        let mut remaining = targets.into_iter();
+        let mut workers = tokio::task::JoinSet::new();
+        for _ in 0..MAX_CONCURRENT_ENDPOINT_PROBES {
+            spawn_endpoint_relay(
+                &mut workers,
+                &mut remaining,
+                store.clone(),
+                self.secrets.clone(),
+                self.transport.clone(),
+                payload.clone(),
+            );
+        }
+
+        let mut results = Vec::new();
+        while let Some(result) = workers.join_next().await {
+            let (node_id, delivered) = result.context("endpoint relay worker terminated")?;
+            results.push(serde_json::json!({
+                "node_id": node_id,
+                "delivered": delivered,
+            }));
+            spawn_endpoint_relay(
+                &mut workers,
+                &mut remaining,
+                store.clone(),
+                self.secrets.clone(),
+                self.transport.clone(),
+                payload.clone(),
+            );
+        }
+        results.sort_by(|left, right| left["node_id"].as_str().cmp(&right["node_id"].as_str()));
+        let delivered = results
+            .iter()
+            .filter(|result| result["delivered"] == true)
+            .count();
+        let complete = skipped_capacity == 0 && delivered == results.len();
+        Ok(serde_json::json!({
+            "attempted": results.len(),
+            "delivered": delivered,
+            "skipped_capacity": skipped_capacity,
+            "complete": complete,
+            "results": results,
+        }))
     }
 
     /// Atomically validate and persist a peer's complete discovery reply. A conflicting revision
@@ -2375,6 +2439,32 @@ fn spawn_endpoint_discovery(
     });
 }
 
+fn spawn_endpoint_relay(
+    workers: &mut tokio::task::JoinSet<(String, bool)>,
+    remaining: &mut std::vec::IntoIter<String>,
+    store: StateStore,
+    secrets: Option<Arc<dyn SecretStore>>,
+    transport: Option<Arc<dyn NodeTransport>>,
+    advertisement: serde_json::Value,
+) {
+    let Some(node_id) = remaining.next() else {
+        return;
+    };
+    workers.spawn(async move {
+        let delivered = send_node_message(
+            store,
+            secrets,
+            transport,
+            node_id.clone(),
+            "publish_endpoint".into(),
+            advertisement,
+        )
+        .await
+        .is_ok();
+        (node_id, delivered)
+    });
+}
+
 fn spawn_endpoint_probe(
     workers: &mut tokio::task::JoinSet<(String, Result<u32>)>,
     remaining: &mut std::vec::IntoIter<String>,
@@ -3454,7 +3544,7 @@ impl Plugin for NodesPlugin {
             PluginOperation {
                 id: "publish_endpoint".into(),
                 title: "Publish signed node endpoint".into(),
-                description: "Accept a peer-signed, short-lived HTTPS endpoint hint with a bounded operator-configured capacity weight; it never grants resource access."
+                description: "Accept a peer-signed, short-lived HTTPS endpoint hint and relay a newly learned revision once across configured enrolled peers; duplicate revisions stop mesh cycles and the hint never grants resource access."
                     .into(),
                 kind: OperationKind::Command,
                 capability: "nodes.endpoints.manage".into(),
@@ -3941,8 +4031,26 @@ impl Plugin for NodesPlugin {
                 let advertisement: NodeEndpointAdvertisement = serde_json::from_value(input)?;
                 let peer = self.peer(&advertisement.node_id)?;
                 validate_advertisement(&advertisement, &peer, now_unix_seconds()?)?;
-                self.upsert_endpoint_advertisement(advertisement.clone())?;
-                Ok(serde_json::to_value(advertisement)?)
+                let imported = self.upsert_endpoint_advertisement(advertisement.clone())?;
+                let mut result = serde_json::to_value(&advertisement)?;
+                if imported {
+                    // A newly accepted signed route is fanned out once to configured peers.
+                    // Recipients deduplicate exact revisions before relaying, which bounds a
+                    // cyclic mesh without trusting an unsigned hop count or weakening identity
+                    // validation.
+                    result["propagation"] =
+                        self.relay_endpoint_advertisement(&advertisement).await?;
+                } else {
+                    result["propagation"] = serde_json::json!({
+                        "attempted": 0,
+                        "delivered": 0,
+                        "skipped_capacity": 0,
+                        "complete": true,
+                        "results": [],
+                        "duplicate": true,
+                    });
+                }
+                Ok(result)
             }
             "select_endpoint" => {
                 let resource = input
@@ -6559,6 +6667,161 @@ mod tests {
             .unwrap();
         assert_eq!(listed.as_array().unwrap().len(), 1);
         assert_eq!(listed[0]["endpoint"], "https://mesh-c.test/photos");
+    }
+
+    #[tokio::test]
+    async fn new_signed_endpoint_is_relayed_across_enrolled_mesh_peers_once() {
+        let transport = Arc::new(RoutedTransport::default());
+        let secrets_a = Arc::new(TestSecrets::default());
+        let secrets_b = Arc::new(TestSecrets::default());
+        let secrets_c = Arc::new(TestSecrets::default());
+        let key_a = SigningKey::from_bytes(&[104; 32]);
+        let key_b = SigningKey::from_bytes(&[105; 32]);
+        let key_c = SigningKey::from_bytes(&[106; 32]);
+        for (secrets, key) in [
+            (&secrets_a, &key_a),
+            (&secrets_b, &key_b),
+            (&secrets_c, &key_c),
+        ] {
+            secrets
+                .put(
+                    IDENTITY_SECRET_NAMESPACE,
+                    IDENTITY_SECRET_KEY,
+                    &key.to_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        let node_a = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            secrets_a.clone(),
+            transport.clone(),
+        ));
+        let node_b = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            secrets_b.clone(),
+            transport.clone(),
+        ));
+        let node_c = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            secrets_c.clone(),
+            transport.clone(),
+        ));
+        for (plugin, node_id) in [
+            (&*node_a, "mesh-a"),
+            (&*node_b, "mesh-b"),
+            (&*node_c, "mesh-c"),
+        ] {
+            plugin
+                .init(PluginContext {
+                    events: EventBus::default(),
+                    state: StateStore::open(":memory:").unwrap(),
+                })
+                .await
+                .unwrap();
+            plugin
+                .invoke(
+                    "configure",
+                    serde_json::json!({
+                        "mode":"mesh",
+                        "local_node_id":node_id,
+                        "master_node_id":null
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        for (plugin, node_id, identity_key) in [
+            (&*node_a, "mesh-b", &key_b),
+            (&*node_b, "mesh-a", &key_a),
+            (&*node_b, "mesh-c", &key_c),
+            (&*node_c, "mesh-a", &key_a),
+            (&*node_c, "mesh-b", &key_b),
+        ] {
+            plugin
+                .invoke(
+                    "upsert_peer",
+                    serde_json::json!({
+                        "node_id":node_id,
+                        "identity_public_key":hex_encode(&identity_key.verifying_key().to_bytes()),
+                        "revoked":false
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let endpoint_a = "https://mesh-a.api.test/";
+        let endpoint_b = "https://mesh-b.api.test/";
+        let endpoint_c = "https://mesh-c.api.test/";
+        transport.add_target(endpoint_a, "token-a", node_a.clone());
+        transport.add_target(endpoint_b, "token-b", node_b.clone());
+        transport.add_target(endpoint_c, "token-c", node_c.clone());
+        for (secrets, key, token) in [
+            (&secrets_a, "mesh-b-token", b"token-b".as_slice()),
+            (&secrets_b, "mesh-c-token", b"token-c".as_slice()),
+            (&secrets_c, "mesh-b-token", b"token-b".as_slice()),
+        ] {
+            secrets
+                .put(TRANSPORT_SECRET_NAMESPACE, key, token)
+                .await
+                .unwrap();
+        }
+        for (plugin, node_id, endpoint, secret_key) in [
+            (&*node_a, "mesh-b", endpoint_b, "mesh-b-token"),
+            (&*node_b, "mesh-c", endpoint_c, "mesh-c-token"),
+            (&*node_c, "mesh-b", endpoint_b, "mesh-b-token"),
+        ] {
+            plugin
+                .invoke(
+                    "configure_transport",
+                    serde_json::json!({
+                        "node_id":node_id,
+                        "endpoint":endpoint,
+                        "credential_secret_key":secret_key
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let publication = node_a
+            .invoke(
+                "publish_endpoint_to_peer",
+                serde_json::json!({
+                    "node_id":"mesh-b",
+                    "resource":"app:photos",
+                    "endpoint":"https://photos.mesh-a.test/",
+                    "latency_millis":8
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(publication["propagation"]["attempted"], 1);
+        assert_eq!(publication["propagation"]["delivered"], 1);
+
+        let advertisement = node_a
+            .endpoint_advertisements("mesh-a")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            node_b.endpoint_advertisements("mesh-a").unwrap(),
+            vec![advertisement.clone()]
+        );
+        assert_eq!(
+            node_c.endpoint_advertisements("mesh-a").unwrap(),
+            vec![advertisement.clone()]
+        );
+
+        let duplicate = node_b
+            .invoke(
+                "publish_endpoint",
+                serde_json::to_value(advertisement).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(duplicate["propagation"]["duplicate"], true);
+        assert_eq!(duplicate["propagation"]["attempted"], 0);
     }
 
     #[tokio::test]

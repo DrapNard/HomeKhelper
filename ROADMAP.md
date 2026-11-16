@@ -203,8 +203,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** Nodes have signed enrollment, HTTPS transport, primary-secondary policy delivery,
   failed-endpoint withdrawal and on-demand mesh discovery. Endpoint affinity now scopes by trusted
   source IP as well as user and app, so separate client networks can choose distinct nearby nodes;
-  affinity affects routing only, never authorization. Continuous discovery and broader conflict
-  resolution remain.
+  affinity affects routing only, never authorization. Newly imported signed endpoint revisions now
+  relay through configured peers, duplicate revisions stop cycles, and equivocation at one sequence
+  is quarantined with its route removed. Continuous discovery and broader conflict resolution
+  remain.
 - **Done:** `tools/nodes_three_vm_e2e.sh` is an opt-in isolated three-node QEMU
   acceptance gate. It provisions a full private three-edge topology through loopback-bound QEMU
   sockets, gives each node a separate disposable QCOW2 Btrfs disk, and cleans all VM artefacts on
