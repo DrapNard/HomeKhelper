@@ -689,27 +689,69 @@ impl NodesPlugin {
             return Ok(0);
         }
 
-        let mut updates = BTreeMap::<String, Vec<NodeEndpointAdvertisement>>::new();
-        let mut identities = BTreeSet::new();
+        let mut grouped = BTreeMap::<(String, String), Vec<NodeEndpointAdvertisement>>::new();
         for advertisement in advertisements {
             validate_node_id(&advertisement.node_id)?;
             validate_resource(&advertisement.resource)?;
-            if !identities.insert((
-                advertisement.node_id.clone(),
-                advertisement.resource.clone(),
-            )) {
-                bail!("peer returned duplicate node endpoint advertisements")
-            }
-            updates
-                .entry(advertisement.node_id.clone())
+            grouped
+                .entry((
+                    advertisement.node_id.clone(),
+                    advertisement.resource.clone(),
+                ))
                 .or_default()
                 .push(advertisement);
+        }
+
+        let mut updates = BTreeMap::<String, Vec<NodeEndpointAdvertisement>>::new();
+        let mut batch_conflicts = BTreeMap::<(String, String), EndpointConflict>::new();
+        for ((node_id, resource), candidates) in grouped {
+            let Some(first) = candidates.first() else {
+                continue;
+            };
+            if candidates.iter().all(|candidate| candidate == first) {
+                updates.entry(node_id).or_default().push(first.clone());
+                continue;
+            }
+
+            if candidates.iter().any(|candidate| candidate.version < 2) {
+                bail!("peer returned duplicate legacy endpoint advertisements")
+            }
+
+            let highest_sequence = candidates
+                .iter()
+                .map(|candidate| candidate.sequence)
+                .max()
+                .expect("non-empty endpoint candidate group");
+            let highest = candidates
+                .iter()
+                .filter(|candidate| candidate.sequence == highest_sequence)
+                .collect::<Vec<_>>();
+            if highest.iter().any(|candidate| *candidate != highest[0]) {
+                batch_conflicts.insert(
+                    (node_id, resource.clone()),
+                    EndpointConflict {
+                        resource,
+                        sequence: highest_sequence,
+                        expires_at_unix_seconds: highest
+                            .iter()
+                            .map(|candidate| candidate.expires_at_unix_seconds)
+                            .max()
+                            .unwrap_or_default(),
+                    },
+                );
+                continue;
+            }
+
+            updates
+                .entry(node_id)
+                .or_default()
+                .push((*highest[0]).clone());
         }
 
         let store = self.store()?;
         let now = now_unix_seconds()?;
         let (imported, quarantined) = store.transaction(|transaction| {
-            let mut conflicts = BTreeMap::<(String, String), EndpointConflict>::new();
+            let mut conflicts = batch_conflicts;
             for (node_id, incoming) in &updates {
                 let value = transaction.query_row(
                     "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '[]')",
@@ -6813,6 +6855,89 @@ mod tests {
             plugin
                 .upsert_endpoint_advertisement(legacy_downgrade)
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_revisions_inside_one_discovery_batch_are_quarantined() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[103; 32]);
+        let peer = NodePeer {
+            node_id: "mesh-peer".into(),
+            identity_public_key: hex_encode(&signing_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        plugin
+            .invoke("upsert_peer", serde_json::to_value(&peer).unwrap())
+            .await
+            .unwrap();
+        let now = now_unix_seconds().unwrap();
+        plugin
+            .upsert_endpoint_advertisement(advertisement_with_sequence(
+                &signing_key,
+                "mesh-peer",
+                "app:photos",
+                "https://mesh-peer.test/photos-v1",
+                5,
+                now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                1,
+            ))
+            .unwrap();
+
+        let first = advertisement_with_sequence(
+            &signing_key,
+            "mesh-peer",
+            "app:photos",
+            "https://mesh-peer.test/photos-v2-a",
+            5,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            2,
+        );
+        let second = advertisement_with_sequence(
+            &signing_key,
+            "mesh-peer",
+            "app:photos",
+            "https://mesh-peer.test/photos-v2-b",
+            5,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            2,
+        );
+        assert!(
+            plugin
+                .upsert_endpoint_advertisements(vec![first, second])
+                .is_err()
+        );
+
+        assert!(
+            plugin
+                .endpoint_advertisements("mesh-peer")
+                .unwrap()
+                .is_empty()
+        );
+        let conflict: EndpointConflict = serde_json::from_str(
+            &state
+                .get(
+                    ENDPOINT_CONFLICTS_NAMESPACE,
+                    &endpoint_conflict_key("mesh-peer", "app:photos"),
+                )
+                .unwrap()
+                .expect("equivocation must leave a quarantine marker"),
+        )
+        .unwrap();
+        assert_eq!(conflict.sequence, 2);
+        assert!(
+            plugin
+                .endpoint_candidates("app:photos", now)
+                .unwrap()
+                .is_empty()
         );
     }
 
