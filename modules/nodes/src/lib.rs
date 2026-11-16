@@ -62,6 +62,7 @@ const MAX_ENDPOINT_SELECTION_EXCLUSIONS: usize = 16;
 const MAX_CONCURRENT_ENDPOINT_PROBES: usize = 8;
 const MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE: usize = 256;
 const MAX_ENDPOINT_ADVERTISEMENTS_PER_DISCOVERY: usize = 4_096;
+const MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES: usize = 8;
 const ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ENROLLMENT_LIFETIME_SECONDS: u64 = 600;
 const MAX_POLICY_SNAPSHOT_LIFETIME_SECONDS: u64 = 300;
@@ -1469,6 +1470,61 @@ impl NodesPlugin {
         }))
     }
 
+    fn known_endpoint_discovery_resources(&self) -> Result<Vec<String>> {
+        let now = now_unix_seconds()?;
+        let mut resources = BTreeSet::new();
+        for peer in self
+            .peers()?
+            .into_iter()
+            .filter(|peer| !peer.revoked)
+            .take(MAX_ENDPOINT_PROBES)
+        {
+            for advertisement in self.endpoint_advertisements(&peer.node_id)? {
+                if advertisement.expires_at_unix_seconds <= now
+                    || validate_advertisement(&advertisement, &peer, now).is_err()
+                    || self.endpoint_revision_is_quarantined(
+                        &peer.node_id,
+                        &advertisement.resource,
+                        advertisement.sequence,
+                        now,
+                    )?
+                {
+                    continue;
+                }
+                resources.insert(advertisement.resource);
+                if resources.len() >= MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES {
+                    return Ok(resources.into_iter().collect());
+                }
+            }
+        }
+        Ok(resources.into_iter().collect())
+    }
+
+    async fn discover_known_endpoint_resources(&self) {
+        let resources = match self.known_endpoint_discovery_resources() {
+            Ok(resources) => resources,
+            Err(error) => {
+                tracing::warn!(%error, "could not enumerate known node endpoint resources after a membership event");
+                return;
+            }
+        };
+        for resource in resources {
+            match self.discover_endpoint_advertisements(&resource).await {
+                Ok(result) if result["complete"] == true => {}
+                Ok(result) => {
+                    tracing::debug!(
+                        resource = %resource,
+                        peers_queried = result["peers_queried"].as_u64().unwrap_or_default(),
+                        "event-driven node endpoint discovery was partial"
+                    );
+                }
+                Err(error) => {
+                    tracing::debug!(%resource, %error, "event-driven node endpoint discovery failed");
+                }
+            }
+        }
+    }
+
     /// Remove one stale hint after the consumer observes a connection failure. This is a
     /// failover signal, not an authorization decision: the next selected endpoint still has to
     /// authorize every request independently.
@@ -1746,8 +1802,15 @@ impl NodesPlugin {
         mut shutdown: tokio::sync::oneshot::Receiver<()>,
     ) {
         let mut pending = self.policy_replication_pending().unwrap_or(false);
+        let mut endpoint_discovery_pending = false;
         let mut retry_seconds = 1_u64;
         loop {
+            if endpoint_discovery_pending {
+                endpoint_discovery_pending = false;
+                self.discover_known_endpoint_resources().await;
+                continue;
+            }
+
             if pending {
                 let synchronized = self
                     .sync_policy_to_secondaries()
@@ -1768,12 +1831,14 @@ impl NodesPlugin {
                         Ok(event) if matches!(event.topic.as_str(), POLICY_CHANGED_TOPIC | NODES_CHANGED_TOPIC) => {
                             if event.topic == NODES_CHANGED_TOPIC {
                                 pending = self.is_local_primary().unwrap_or(true);
+                                endpoint_discovery_pending = true;
                             }
                             retry_seconds = 1;
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             retry_seconds = 1;
+                            endpoint_discovery_pending = true;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -1790,11 +1855,13 @@ impl NodesPlugin {
                         } else {
                             self.policy_replication_pending().unwrap_or(true)
                         };
+                        endpoint_discovery_pending = event.topic == NODES_CHANGED_TOPIC;
                         retry_seconds = 1;
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         pending = self.is_local_primary().unwrap_or(true);
+                        endpoint_discovery_pending = true;
                         retry_seconds = 1;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -6680,6 +6747,72 @@ mod tests {
             .unwrap();
         assert_eq!(listed.as_array().unwrap().len(), 1);
         assert_eq!(listed[0]["endpoint"], "https://mesh-c.test/photos");
+    }
+
+    #[tokio::test]
+    async fn event_discovery_resources_are_fresh_trusted_and_bounded() {
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({"mode":"mesh","local_node_id":"mesh-a","master_node_id":null}),
+            )
+            .await
+            .unwrap();
+
+        let peer_key = SigningKey::from_bytes(&[61; 32]);
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"mesh-b",
+                    "identity_public_key":hex_encode(&peer_key.verifying_key().to_bytes()),
+                    "revoked":false,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let now = now_unix_seconds().unwrap();
+        for index in 0..MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES + 2 {
+            let resource = format!("app:service-{index:02}");
+            plugin
+                .upsert_endpoint_advertisement(advertisement(
+                    &peer_key,
+                    "mesh-b",
+                    &resource,
+                    &format!("https://mesh-b.test/service-{index}"),
+                    1,
+                    now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                ))
+                .unwrap();
+        }
+        plugin
+            .upsert_endpoint_advertisement(advertisement(
+                &peer_key,
+                "mesh-b",
+                "app:expired",
+                "https://mesh-b.test/expired",
+                1,
+                now.saturating_sub(1),
+            ))
+            .unwrap();
+
+        let resources = plugin.known_endpoint_discovery_resources().unwrap();
+        assert_eq!(resources.len(), MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES);
+        assert_eq!(
+            resources.first().map(String::as_str),
+            Some("app:service-00")
+        );
+        assert_eq!(resources.last().map(String::as_str), Some("app:service-07"));
+        assert!(!resources.iter().any(|resource| resource == "app:expired"));
     }
 
     #[tokio::test]
