@@ -24,6 +24,8 @@ extern "C" {
 #define HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V3 UINT32_C(3)
 #define HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG UINT64_C(1)
 #define HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME UINT64_C(2)
+#define HOMEKHELPER_PLUGIN_HOST_CAPABILITY_MASK_V2 \
+    (HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG | HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME)
 #define HOMEKHELPER_PLUGIN_CALLBACK_OK_V1 INT32_C(0)
 #define HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1 (-INT32_C(1))
 #define HOMEKHELPER_PLUGIN_CALLBACK_PANIC_V1 (-INT32_C(127))
@@ -168,6 +170,30 @@ typedef struct homekhelper_plugin_host_functions_v2 {
     homekhelper_plugin_host_log_v1_fn log;
     homekhelper_plugin_host_unix_time_ms_v2_fn unix_time_ms;
 } homekhelper_plugin_host_functions_v2_t;
+
+/* Validate the negotiated table before a C plugin uses any callback. */
+static inline int32_t homekhelper_plugin_host_functions_v2_validate(
+    const homekhelper_plugin_host_functions_v2_t *host) {
+    if (host == NULL || host->abi_version != HOMEKHELPER_PLUGIN_HOST_ABI_V2 ||
+        host->struct_size != (uint32_t)sizeof(*host) ||
+        (host->capabilities & ~HOMEKHELPER_PLUGIN_HOST_CAPABILITY_MASK_V2) != 0 ||
+        (host->capabilities & HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG) == 0 || host->log == NULL ||
+        (((host->capabilities & HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME) != 0) !=
+         (host->unix_time_ms != NULL))) {
+        return HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1;
+    }
+    return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1;
+}
+
+/* Return true only for a known capability present in a valid callback-scoped table. */
+static inline int32_t homekhelper_plugin_host_functions_v2_supports(
+    const homekhelper_plugin_host_functions_v2_t *host, uint64_t capability) {
+    if (homekhelper_plugin_host_functions_v2_validate(host) != HOMEKHELPER_PLUGIN_CALLBACK_OK_V1 ||
+        capability == 0 || (capability & ~HOMEKHELPER_PLUGIN_HOST_CAPABILITY_MASK_V2) != 0) {
+        return 0;
+    }
+    return (host->capabilities & capability) == capability;
+}
 
 static inline homekhelper_plugin_host_functions_v2_t
 homekhelper_plugin_host_functions_v2_make(uint64_t capabilities,

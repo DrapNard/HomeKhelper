@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -34,6 +35,28 @@ def check(command: list[str], label: str) -> None:
     print(f"{label}: passed")
 
 
+def check_host_table_v2_runtime() -> None:
+    with tempfile.TemporaryDirectory(prefix="homekhelper-native-abi-") as directory:
+        executable = Path(directory) / "host-table-v2-test"
+        check(
+            compiler("CC", "cc")
+            + [
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-I",
+                str(INCLUDE),
+                str(TESTS / "native_abi_host_table_v2_test.c"),
+                "-o",
+                str(executable),
+            ],
+            "C11 V2 host-table validation compile",
+        )
+        check([str(executable)], "C11 V2 host-table validation behavior")
+
+
 def main() -> None:
     common = ["-Wall", "-Wextra", "-Werror", "-pedantic", "-fsyntax-only", "-I", str(INCLUDE)]
     check(
@@ -58,6 +81,7 @@ def main() -> None:
         + ["-std=c++17", *common, str(TESTS / "native_abi_header_smoke.cpp")],
         "C++17 ABI header helpers",
     )
+    check_host_table_v2_runtime()
 
 
 if __name__ == "__main__":

@@ -9,11 +9,15 @@ static int32_t invoke_v3(const homekhelper_plugin_host_functions_v2_t *host,
                          homekhelper_plugin_response_v1 *response, uint8_t *output,
                          size_t output_capacity) {
     uint64_t now_ms = 0;
-    if (host == NULL || request == NULL || response == NULL || request->operation.ptr == NULL ||
+    if (homekhelper_plugin_host_functions_v2_validate(host) !=
+            HOMEKHELPER_PLUGIN_CALLBACK_OK_V1 ||
+        request == NULL || response == NULL || request->operation.ptr == NULL ||
         request->operation.len != 4 || memcmp(request->operation.ptr, "echo", 4) != 0 ||
-        (host->capabilities & HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG) == 0 || host->log == NULL ||
-        (host->capabilities & HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME) == 0 ||
-        host->unix_time_ms == NULL || host->unix_time_ms(&now_ms) != 0 || now_ms == 0 ||
+        !homekhelper_plugin_host_functions_v2_supports(
+            host, HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG) ||
+        !homekhelper_plugin_host_functions_v2_supports(
+            host, HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME) ||
+        host->unix_time_ms(&now_ms) != 0 || now_ms == 0 ||
         request->payload.len > output_capacity ||
         (request->payload.len != 0 && (request->payload.ptr == NULL || output == NULL))) {
         return HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1;

@@ -167,5 +167,11 @@ Rust plugin authors can use `RustNativePluginV3`, `NativePluginHostApiV2`, and
 `export_native_plugin_v3!`. The wrapper validates the table and exposes typed capability checks,
 bounded logging and a safe `unix_time_ms()` call. The V3 C fixture is compiled and loaded through
 the digest-verified runtime test, while the header smoke test compiles it as strict C11 and the
-public header helpers as C++17. These additions do not grant filesystem, network, process,
-authorization, or secret access; native code remains trusted and unsandboxed.
+public header helpers as C++17. C plugins can call
+`homekhelper_plugin_host_functions_v2_validate` and
+`homekhelper_plugin_host_functions_v2_supports` before using callbacks. The first checks the exact
+ABI version/size, known capability mask, mandatory logging pointer, and consistency of optional
+time support; the second returns true only for known capabilities in a valid table. A C11 runtime
+fixture covers valid, absent, unknown, and inconsistent capabilities. These additions do not grant
+filesystem, network, process, authorization, or secret access; native code remains trusted and
+unsandboxed.

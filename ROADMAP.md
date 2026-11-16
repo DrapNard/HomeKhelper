@@ -65,8 +65,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ### Remaining
 
-- **Partial:** native ABI has trusted lifecycle support; rich versioned host tables and SDK
-  ergonomics remain.
+- **Partial:** native ABI V3 has a versioned capability table, Rust callback-scoped wrappers, and
+  C table validation helpers for logging/time; further least-privilege host services and an
+  identity/resource authorizer for native callbacks remain.
 - **Partial:** the WASM SDK now exposes bounded, signed-capability `logging` calls in both the
   core Wasmi and component/WIT hosts. The broader WIT guest API and controlled custom UI component
   trees remain incomplete.
