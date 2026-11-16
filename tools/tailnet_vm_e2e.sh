@@ -3,6 +3,8 @@
 # loopback-only Headscale control plane. This never changes host networking or disks.
 set -euo pipefail
 
+readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
 readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
@@ -24,8 +26,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build --locked -p homekhelperd
-install --mode 0755 target/debug/homekhelperd "$artifact_root/homekhelperd"
+if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
+    [[ -d $HOMEKHELPER_SIGNED_CANDIDATE_DIR && ! -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]] || {
+        printf '%s\n' 'signed candidate directory must be a real directory' >&2
+        exit 2
+    }
+    readonly candidate_directory=$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)
+    "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
+    tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
+        -- target/debug/homekhelperd > "$artifact_root/homekhelperd"
+else
+    nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true \
+        cargo build --offline --locked --jobs 1 -p homekhelperd
+    install --mode 0755 "$project_root/target/debug/homekhelperd" \
+        "$artifact_root/homekhelperd"
+fi
+chmod 0755 "$artifact_root/homekhelperd"
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \

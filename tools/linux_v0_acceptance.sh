@@ -244,10 +244,19 @@ run env HOMEKHELPER_RUN_BTRFS_VM_E2E=1 make btrfs-vm-e2e
 run env HOMEKHELPER_RUN_STORAGE_FORMAT_VM_E2E=1 tools/storage_format_vm_e2e.sh
 run env HOMEKHELPER_RUN_LUKS_VM_E2E=1 make luks-vm-e2e
 run env HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E=1 tools/container_btrfs_vm_e2e.sh
+run env HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
+    HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT" \
+    HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
+    HOMEKHELPER_VM_ADMIN_PASSWORD="$HOMEKHELPER_VM_ADMIN_PASSWORD" \
+    make storage-migration-ui-vm-e2e
 run env HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e
 
 run make docker-vm-e2e
 run tools/podman_vm_e2e.sh
+readonly caddy_vm_root="/var/tmp/homekhelper-container-caddy-v0-${UID}-$$-$RANDOM"
+run env HOMEKHELPER_RUN_CONTAINER_CADDY_VM_E2E=1 \
+    HOMEKHELPER_CONTAINER_CADDY_VM_ROOT="$caddy_vm_root" \
+    tools/container_caddy_route_vm_e2e.sh
 run env HOMEKHELPER_BACKUP_VM_E2E=1 tools/backup_vm_e2e.sh
 run env HOMEKHELPER_SFTP_VM_E2E=1 make sftp-vm-e2e
 run env HOMEKHELPER_BACKUP_SMB_VM_E2E=1 make backup-smb-vm-e2e
@@ -262,6 +271,12 @@ run make tailnet-vm-e2e
 run tools/dnsmasq_vm_e2e.sh
 run tools/unbound_vm_e2e.sh
 run tools/caddy_vm_e2e.sh
+run env HOMEKHELPER_RUN_TRAEFIK_VM_E2E=1 \
+    HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
+    HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT" \
+    HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
+    HOMEKHELPER_VM_ADMIN_PASSWORD="$HOMEKHELPER_VM_ADMIN_PASSWORD" \
+    make traefik-vm-e2e
 
 # This final gate provisions and destroys its own separate three-node laboratory; it never shares
 # the single-VM disk above. It is intentionally last because it is the longest and most complete

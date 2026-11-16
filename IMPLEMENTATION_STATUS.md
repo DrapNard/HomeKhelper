@@ -299,6 +299,34 @@ acceptance evidence and artifact hash are recorded at the top of this file.
 
 ## Latest source validation
 
+- On 2026-11-16, the Linux `make release-preflight` passed after the ABI/WIT, storage durability,
+  DNS concurrency, node discovery, plugin builder isolation, UI lifecycle and recovery-key changes.
+  It ran workspace format/Prettier, documentation (50 Markdown files), package/recovery/candidate
+  checks, strict workspace Clippy, all workspace unit/doc tests, the Python acceptance harness
+  (44/44), WebSocket diagnostics (4/4), `cargo audit`, optimized daemon build and enforced resource
+  budgets. Measured daemon startup was 11.22 ms (27.51 ms maximum), RSS 17.97 MiB and compressed
+  web shell 132,896 bytes. Focused UI checks and the real WIT v3 guest execution test also passed.
+  This is host/source preflight only: the new source has not yet been rebuilt as a signed candidate
+  and rerun through the disposable Debian VM acceptance matrix. No macOS tests, host-disk tests,
+  disk formatting or public-network changes were performed.
+- The ABI v3 WIT component worker now executes a real SDK-produced `run-ui` component through
+  `execute_component` and validates the returned renderer tree. `tools/wasm_component_sdk_ui_test.sh`
+  builds the guest in release mode and runs the isolated integration test under the existing 4 MiB
+  component cap. New native ABI V4 invocation decisions are prepared by the central API authorizer,
+  denied before callback dispatch and exposed to the C callback only for that invocation. Focused
+  package tests pass, including native deny-before-callback and signed-generation registration.
+- Btrfs managed-root registration now syncs the mount and metadata directories before publishing
+  its atomic registry. Removable backup/restore publication syncs nested directories bottom-up and
+  the destination parent; focused tests inject sync failures. The Cloudflare provider serializes
+  concurrent record synchronization to prevent duplicate remote records. Node membership/config
+  events now trigger bounded one-shot discovery of fresh signed resources already known from peers;
+  there is still no timer-based polling or discovery of resources never announced by peers.
+- The optional remote builder systemd unit now clears ambient capabilities and caps CPU to one
+  core, memory to 4 GiB and tasks to 64. The signed-candidate packaging check verifies install,
+  recovery and diagnostic artifacts and modes. UI improvements expose observed Compose workload
+  state/repair and make long-press open the Files action menu on touch. `homectl` now holds recovery
+  key buffers in `Zeroizing`. Cargo lockfile advisories for unused optional QUIC crates were fixed
+  by updating `quinn-proto` to 0.11.19 and `quinn-udp` to 0.5.16.
 - `storage.raid` now includes a read-only macOS AppleRAID inventory path, bounded to 128 volumes and
   a 30-second total deadline. Seven focused module tests,
   strict Linux Clippy, Apple-target `cargo check`, Apple-target strict Clippy, documentation checks,

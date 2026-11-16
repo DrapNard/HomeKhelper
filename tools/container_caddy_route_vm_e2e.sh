@@ -104,7 +104,7 @@ if [[ $provisioned != true ]]; then
   exit 1
 fi
 
-nice -n 19 taskset -c 2 env -u HOMEKHELPER_SIGNED_CANDIDATE_DIR \
+nice -n 19 taskset -c 2 env \
   CARGO_BUILD_JOBS=1 HOMEKHELPER_VM_ROOT="$vm_root" \
   HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" tools/install_vm_e2e.sh
 

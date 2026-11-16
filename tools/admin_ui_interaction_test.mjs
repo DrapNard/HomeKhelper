@@ -8,6 +8,8 @@ const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../web/style.css', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
 const browserFlow = readFileSync(new URL('./ui_browser_vm_e2e.py', import.meta.url), 'utf8');
+const browserLauncher = readFileSync(new URL('./ui_vm_e2e.sh', import.meta.url), 'utf8');
+const makefile = readFileSync(new URL('../Makefile', import.meta.url), 'utf8');
 
 class ElementStub {
   constructor(tag = 'div') {
@@ -896,6 +898,11 @@ assert.ok(browserFlow.includes("currentAdminAfterAttempt.roles.includes('adminis
 assert.ok(browserFlow.includes('form.requestSubmit()'));
 assert.ok(browserFlow.includes('edit_file_acl_effect("deny")'));
 assert.ok(browserFlow.includes('edit_file_acl_effect("allow")'));
+assert.ok(makefile.includes('ui-candidate-vm-e2e:'));
+assert.ok(browserLauncher.includes('candidate_artifact.sh" verify'));
+assert.ok(browserLauncher.includes('ui_isolated_vm_e2e.py'));
+assert.ok(browserLauncher.includes('ui_browser_vm_e2e.py'));
+assert.ok(browserLauncher.includes('homekhelper-ui-candidate-*'));
 const stackDecommissionStart = browserFlow.indexOf(
   'const acknowledgeRemoval = decommission?.querySelector(\'input[name="acknowledge"]\')',
 );

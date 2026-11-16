@@ -65,6 +65,35 @@ grep -Fxq 'packaging/homekhelper-release-attest.sh' "$temporary_root/archive.lis
 grep -Fxq 'packaging/homekhelper-diagnostics.sh' "$temporary_root/archive.list"
 grep -Fxq 'packaging/homekhelper-reproducible-archive.sh' "$temporary_root/archive.list"
 grep -Fxq 'packaging/release-inputs.sh' "$temporary_root/archive.list"
+for payload in \
+    packaging/install-debian.sh \
+    packaging/install-verified-debian.sh \
+    packaging/recover-debian-install.sh \
+    packaging/verify-release.sh \
+    packaging/systemd/homekhelperd.service \
+    packaging/systemd/homekhelper-privileged.service; do
+    [[ -f $temporary_root/extracted/$payload && ! -L $temporary_root/extracted/$payload ]] \
+        || { printf 'signed candidate omitted required install/recovery input: %s\n' "$payload" >&2; exit 1; }
+    cmp --silent -- "$fixture/$payload" "$temporary_root/extracted/$payload" \
+        || { printf 'signed candidate changed required install/recovery input: %s\n' "$payload" >&2; exit 1; }
+done
+cmp --silent -- "$fixture/tools/installed_diagnostics.sh" \
+    "$temporary_root/extracted/packaging/homekhelper-diagnostics.sh" \
+    || { printf '%s\n' 'signed candidate diagnostics differ from the release source' >&2; exit 1; }
+for payload in \
+    packaging/install-debian.sh \
+    packaging/install-verified-debian.sh \
+    packaging/recover-debian-install.sh \
+    packaging/homekhelper-diagnostics.sh; do
+    [[ $(stat --format=%a "$temporary_root/extracted/$payload") == 755 ]] \
+        || { printf 'signed candidate executable mode is wrong: %s\n' "$payload" >&2; exit 1; }
+done
+for payload in \
+    packaging/systemd/homekhelperd.service \
+    packaging/systemd/homekhelper-privileged.service; do
+    [[ $(stat --format=%a "$temporary_root/extracted/$payload") == 644 ]] \
+        || { printf 'signed candidate systemd unit mode is wrong: %s\n' "$payload" >&2; exit 1; }
+done
 [[ -f $output/candidate-artifact.pub.pem && -f $output/candidate-artifact.sig ]]
 mv -- "$fixture/target" "$fixture/target-unavailable"
 PATH="$stubs:$PATH" CARGO_TARGET_DIR="$fixture/target" \

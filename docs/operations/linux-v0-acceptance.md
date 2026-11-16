@@ -58,7 +58,7 @@ temporary state database and restores the normal daemon configuration afterwards
 | Signed production installer | Fresh worktree candidate under `/tmp`; ephemeral acceptance signer; signed install health, tamper rejection, failed-upgrade rollback and interrupted-update recovery/diagnostics in a disposable Debian guest | `HOMEKHELPER_RUN_VERIFIED_INSTALL_CANDIDATE_VM_E2E=1 HOMEKHELPER_VM_ROOT=/path/to/disposable-vm make verified-install-candidate-vm-e2e` |
 | Local accounts, sessions, CSRF, ACL deny precedence and trusted request context | Browser/API policy test uses real cookies and proves spoofed source headers cannot grant access | `make policy-vm-e2e` and `make api-e2e` |
 | OIDC baseline | Pinned Keycloak and Kanidm containers exercise HTTPS authorization-code + PKCE browser flows, group mapping and no external-admin elevation | `HOMEKHELPER_RUN_KEYCLOAK_VM_E2E=1 make keycloak-oidc-vm-e2e` and `HOMEKHELPER_RUN_KANIDM_VM_E2E=1 make kanidm-oidc-vm-e2e` |
-| Users, groups, UI customization and mobile/keyboard behavior | Chromium on the disposable Debian guest | `make ui-vm-e2e` |
+| Users, groups, role changes, group/app visibility, file ACLs, customization and mobile/keyboard behavior | Chromium on the disposable Debian guest. The candidate-specific target verifies and hashes the signed daemon, then runs this same browser suite against it in an isolated temporary state directory; it does not duplicate the scenario or use the installed daemon's state. | Installed service: `make ui-vm-e2e`. Fresh signed candidate: `HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm make ui-candidate-vm-e2e` |
 | Passkeys | HTTPS WebAuthn registration and authentication through Chromium's virtual authenticator | `HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e` |
 | Local account recovery | Root-only CLI reset and HTTPS browser reset using a short-lived, one-time root-issued code revoke sessions; browser E2E verifies sign-in with the replacement password | `HOMEKHELPER_RUN_RECOVERY_VM_E2E=1 HOMEKHELPER_VM_ADMIN_PASSWORD='...' make recovery-vm-e2e` and `HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e` |
 | SecretStore fallback, permissions and rotation | Installed daemon account writes and rotates opaque secrets | `make secrets-vm-e2e` |
@@ -70,8 +70,11 @@ temporary state database and restores the normal daemon configuration afterwards
 | SMB / NFS / WebDAV | Real guest services, helper render/validate/reload/rollback paths and unsafe input rejection | `make shares-vm-e2e` and `make webdav-vm-e2e` |
 | Local backup and SFTP | Local versions, retention and non-overwriting restore; plus a real pinned OpenSSH SFTP transfer via session + CSRF | `HOMEKHELPER_BACKUP_VM_E2E=1 tools/backup_vm_e2e.sh` and `HOMEKHELPER_SFTP_VM_E2E=1 make sftp-vm-e2e` |
 | Container runtime boundary | Docker and Podman plan/lifecycle tests; Btrfs managed volume retention, purge confirmation and compression | `make docker-vm-e2e`, `tools/podman_vm_e2e.sh`, `HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E=1 tools/container_btrfs_vm_e2e.sh` |
+| Managed Btrfs volume migration UI | Browser creates and migrates app volumes against the already-installed signed daemon/helper; the gate verifies the candidate before and after, and creates loop-backed images only inside the disposable guest | `HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm HOMEKHELPER_VM_ADMIN_PASSWORD='test password' make storage-migration-ui-vm-e2e` |
 | VPN and DNS providers | WireGuard two-node tunnel, OpenVPN rollback, Tailnet identity and both private DNS adapters | `tools/wireguard_tunnel_vm_e2e.sh`, `tools/openvpn_vm_e2e.sh`, `make tailnet-vm-e2e`, `tools/dnsmasq_vm_e2e.sh`, `tools/unbound_vm_e2e.sh` |
-| Reverse proxy | Caddy typed apply/rollback on a disposable guest; no firewall/NAT/public exposure implication | `tools/caddy_vm_e2e.sh` |
+| Compose, editor and Caddy integration | Chromium exercises app edits and route reconciliation through Docker and Podman, OpenVSCode workspace permissions, and Caddy proxy flow on a fresh loopback-only guest; installer consumes the exact signed candidate | `HOMEKHELPER_RUN_CONTAINER_CADDY_VM_E2E=1 HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_CONTAINER_CADDY_VM_ROOT="/var/tmp/homekhelper-container-caddy-v0-$$" tools/container_caddy_route_vm_e2e.sh` |
+| Reverse proxy helper rollback | Caddy typed apply/validation/rollback on a disposable guest; no firewall/NAT/public exposure implication | `tools/caddy_vm_e2e.sh` |
+| Traefik runtime provider | On the installed signed candidate in the disposable Debian guest, validate static config, apply routes through the privileged helper, probe live HTTPS routing, edit a route, then force a guest-only reload failure and prove byte-for-byte config rollback and route recovery | `HOMEKHELPER_RUN_TRAEFIK_VM_E2E=1 HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm HOMEKHELPER_VM_ADMIN_PASSWORD='test password' make traefik-vm-e2e` |
 
 ## Distributed three-node mandatory matrix
 
@@ -124,9 +127,13 @@ archive digest, source commit, dirty-tree inventory digest, and runtime binary
 digests with Ed25519. It verifies the signature before installing that archive
 in the disposable VM and exports its record directory so every subsequent
 installer (including the multi-VM WireGuard and three-node gates) consumes the
-same archive instead of rebuilding from the worktree. Every later gate verifies
-the manifest signature, archive
-digest, and runtime binary digests; a mismatch fails the matrix. `corec` is
+same archive instead of rebuilding from the worktree. After candidate setup,
+the orchestrator verifies the manifest signature, archive digest and embedded
+runtime binary digests after each successful gate; a mismatch fails the matrix.
+This integrity check proves the recorded archive stayed intact. Each gate that
+executes a release binary must also extract it from that archive or verify the
+installed guest inventory; checking the archive after a gate alone does not prove
+which executable the gate used. `corec` is
 included in the signed installer archive, while later generation gates may
 rebuild the build-time utility to create signed fixtures, so its mutable build
 output is not compared with the installed runtime binary inventory. The
@@ -188,6 +195,7 @@ cannot be advertised as V0-complete until their own real gates pass:
 | TPM2 | VM evidence and a physical TPM2 `systemd-creds --with-key=tpm2` in-memory round trip have passed. The host check never clears or takes TPM ownership. Recovery/export policy still requires its dedicated review. |
 | Cloud backup and removable media | S3-compatible backup passed against a disposable Garage server over private-CA TLS; the removable-media provider has a separate disposable-guest lifecycle test. `backup.smb` has a separate Debian Samba/CIFS gate and is not a credential-mounting provider. Its SHA-256 manifest, verification, managed-Files restore, no-overwrite behavior, tamper rejection and retention passed against the isolated CIFS share. Other cloud providers remain untested. Old SMB backup versions without a manifest remain unverifiable and unrestorable through these operations. |
 | External public ingress | The lab tests an externally-labelled reverse-proxy intent only on private QEMU links. Firewall, NAT, public DNS and Internet exposure are intentionally out of scope. |
+| Traefik runtime | A disposable Debian guest gate now covers signed installed daemon/helper identity, static-config validation, actual file-provider route loading, route updates and helper rollback. Do not claim it passed until the exact candidate's gate appears in its acceptance record. |
 | Package registry / remote builders / custom WASM UI | Signed registry fetch/publish and the safe component-tree renderer have host tests; the systemd socket-activated WIT worker passed a daemon/API guest E2E. Linux now ships an explicitly enabled remote-builder setup flow, hardened loopback service, TLS reverse-proxy example, Ed25519 response-key setup, and opt-in daemon client diagnostics. No external HTTPS deployment or remote builder E2E is claimed; custom UI remains a controlled component tree rather than arbitrary browser code. |
 | macOS | Extra platform work with its own APFS/Keychain/Apple Container evidence. It is not part of Linux V0 acceptance. |
 

@@ -65,13 +65,14 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ### Remaining
 
-- **Partial:** native ABI V3 has a versioned capability table, Rust callback-scoped wrappers, and
-  C table validation helpers for logging/time; further least-privilege host services and an
-  identity/resource authorizer for native callbacks remain.
-- **Partial:** the WASM SDK now exposes bounded, signed-capability `logging` calls in both the
-  core Wasmi and component/WIT hosts. The broader WIT guest API and controlled custom UI component
-  trees remain incomplete.
-- **Planned:** package registry, dependency solver, remote builders and reproducible releases.
+- **Partial:** native callback resource authorization now uses bounded, callback-scoped central
+  authorizer decisions. Further least-privilege host services remain.
+- **Partial:** ABI v3 WIT components can return typed, bounded UI trees and the component worker
+  executes and validates a real `run-ui` component. Packaged custom UI module lifecycle and the
+  broader generated guest API remain.
+- **Partial:** signed package registry, dependency solver and deterministic generation manifests
+  are implemented. A resource-capped optional remote builder client exists; production remote
+  builder deployment and cross-host hermetic reproducibility remain.
 - **Done:** signed, bounded state migrations run transactionally during activation; Btrfs rollback
   restores both generation and migrated state after a failed health gate.
 

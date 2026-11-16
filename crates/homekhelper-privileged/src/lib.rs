@@ -3701,11 +3701,12 @@ pub fn apply_traefik(
     if !file_needs_update(&file)? {
         return Ok(());
     }
-    let temporary = temporary_path(&paths.traefik_dynamic)?;
-    write_file_atomic(&temporary, content.as_bytes())?;
-    let validation = actions.validate_traefik(&temporary);
-    let _ = fs::remove_file(&temporary);
-    validation?;
+    // Traefik's CLI check-config validates its static install configuration; it does not
+    // validate a dynamic routers/services document passed as --configFile. Dynamic YAML here is
+    // generated exclusively from the typed, validated publication fields above. Validate the
+    // administrator-owned static config before publishing the new dynamic document. The real
+    // file-provider load is exercised by the runtime acceptance gate.
+    actions.validate_traefik(&paths.traefik_main)?;
     let backup = backup_file(&paths.traefik_dynamic, &paths.backup_directory)?;
     if let Err(error) = write_file_atomic(&paths.traefik_dynamic, content.as_bytes()) {
         let _ = restore_backups(&[(paths.traefik_dynamic.clone(), backup)]);

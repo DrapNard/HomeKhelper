@@ -28,6 +28,7 @@ chromium_failure_details = browser_harness.chromium_failure_details
 SOURCE = (Path(__file__).parent / "linux_v0_acceptance.sh").read_text()
 VERIFIED_INSTALL_VM = (Path(__file__).parent / "verified_install_vm_e2e.sh").read_text()
 CANDIDATE_GATE = (Path(__file__).parent / "verified_install_candidate_vm_e2e.sh").read_text()
+CANDIDATE_ARTIFACT_TEST = (Path(__file__).parent / "candidate_artifact_test.sh").read_text()
 CONTAINER_UI_GATE = (Path(__file__).parent / "container_ui_vm_e2e.sh").read_text()
 CONTAINER_BROWSER_GATE = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_text()
 PROVISION_VM_GATE = (Path(__file__).parent / "provision_debian13_vm.sh").read_text()
@@ -36,6 +37,11 @@ OPENVSCODE_VM_DRIVER = (Path(__file__).parent / "container_caddy_route_vm_e2e.sh
 OPENVSCODE_BROWSER = (Path(__file__).parent / "openvscode_browser_vm_e2e.py").read_text()
 UI_BROWSER = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_text()
 INSTALL_VM_GATE = (Path(__file__).parent / "install_vm_e2e.sh").read_text()
+TAILNET_GATE = (Path(__file__).parent / "tailnet_vm_e2e.sh").read_text()
+STORAGE_FORMAT_GATE = (Path(__file__).parent / "storage_format_vm_e2e.sh").read_text()
+BACKUP_S3_GATE = (Path(__file__).parent / "backup_s3_garage_vm_e2e.sh").read_text()
+TRAEFIK_GATE = (Path(__file__).parent / "traefik_vm_e2e.sh").read_text()
+PRIVILEGED_LIBRARY = (Path(__file__).parents[1] / "crates/homekhelper-privileged/src/lib.rs").read_text()
 PASSKEY_VM_GATE = (Path(__file__).parent / "passkey_vm_e2e.sh").read_text()
 PASSKEY_BROWSER_GATE = (Path(__file__).parent / "passkey_browser_vm_e2e.py").read_text()
 API_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-api/src/lib.rs").read_text()
@@ -522,6 +528,19 @@ class AcceptanceHarnessTests(unittest.TestCase):
                 evidence,
             )
 
+    def test_candidate_smoke_gate_checks_signed_install_recovery_and_diagnostics_payloads(self) -> None:
+        for relative_path in (
+            "packaging/install-debian.sh",
+            "packaging/install-verified-debian.sh",
+            "packaging/recover-debian-install.sh",
+            "packaging/systemd/homekhelperd.service",
+            "packaging/systemd/homekhelper-privileged.service",
+        ):
+            with self.subTest(relative_path=relative_path):
+                self.assertIn(relative_path, CANDIDATE_ARTIFACT_TEST)
+        self.assertIn("signed candidate diagnostics differ from the release source", CANDIDATE_ARTIFACT_TEST)
+        self.assertIn("candidate_artifact_test.sh", (Path(__file__).parents[1] / "Makefile").read_text())
+
     def test_candidate_evidence_rejects_a_different_source_commit(self) -> None:
         recorder = shell_function(
             "record_candidate_evidence", "\n# The non-mutating candidate checks"
@@ -576,6 +595,50 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('"$release_attester" sign', VERIFIED_INSTALL_VM)
         self.assertIn('diagnostics-pending.log', VERIFIED_INSTALL_VM)
         self.assertIn('"$candidate_directory"', VERIFIED_INSTALL_VM)
+
+    def test_compose_caddy_browser_gate_preserves_the_signed_candidate(self) -> None:
+        self.assertNotIn("env -u HOMEKHELPER_SIGNED_CANDIDATE_DIR", OPENVSCODE_VM_DRIVER)
+        self.assertIn(
+            "tools/container_caddy_route_vm_e2e.sh",
+            SOURCE,
+        )
+        self.assertIn(
+            'HOMEKHELPER_CONTAINER_CADDY_VM_ROOT="$caddy_vm_root"',
+            SOURCE,
+        )
+
+    def test_tailnet_storage_and_s3_vm_gates_consume_the_signed_candidate(self) -> None:
+        for source, executable in (
+            (TAILNET_GATE, "target/debug/homekhelperd"),
+            (STORAGE_FORMAT_GATE, "target/debug/homekhelper-privileged"),
+            (BACKUP_S3_GATE, "target/debug/homekhelperd"),
+        ):
+            with self.subTest(executable=executable):
+                self.assertIn('candidate_artifact.sh" verify "$candidate_directory"', source)
+                self.assertIn(f'-- {executable}', source)
+
+    def test_traefik_runtime_gate_uses_signed_candidate_and_live_guest_provider(self) -> None:
+        self.assertIn('candidate_artifact.sh" verify "$candidate_directory"', TRAEFIK_GATE)
+        self.assertIn('target/debug/homekhelperd', TRAEFIK_GATE)
+        self.assertIn('target/debug/homekhelper-privileged', TRAEFIK_GATE)
+        self.assertIn('installed-artifacts.sha256', TRAEFIK_GATE)
+        self.assertIn("systemd-detect-virt --vm", TRAEFIK_GATE)
+        self.assertIn('api_post \'vpn.reverse-proxy.traefik/operations/apply\'', TRAEFIK_GATE)
+        self.assertIn('probe_route "$original_host"', TRAEFIK_GATE)
+        self.assertIn('probe_route "$edited_host"', TRAEFIK_GATE)
+        self.assertIn('before_rollback=$(sha256sum', TRAEFIK_GATE)
+        self.assertIn('after_rollback=$(sha256sum', TRAEFIK_GATE)
+        self.assertIn('HOMEKHELPER_RUN_TRAEFIK_VM_E2E=1', SOURCE)
+        self.assertIn('make traefik-vm-e2e', SOURCE)
+        self.assertIn('tools/traefik_vm_e2e.sh', (Path(__file__).parents[1] / "Makefile").read_text())
+
+    def test_traefik_helper_validates_static_config_before_dynamic_apply(self) -> None:
+        apply_body = PRIVILEGED_LIBRARY.split("pub fn apply_traefik(", 1)[1].split(
+            "/// Apply only the generated dnsmasq include", 1
+        )[0]
+        self.assertIn('actions.validate_traefik(&paths.traefik_main)?;', apply_body)
+        self.assertNotIn('actions.validate_traefik(&temporary)', apply_body)
+        self.assertIn('"check-config"', PRIVILEGED_SOURCE)
 
     def test_focused_installer_candidate_is_fresh_pinned_and_under_tmp(self) -> None:
         self.assertIn('/tmp/homekhelper-verified-candidate.XXXXXXXX', CANDIDATE_GATE)

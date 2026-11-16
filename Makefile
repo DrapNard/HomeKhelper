@@ -1,4 +1,4 @@
-.PHONY: check test security-audit api-e2e plugins-generation-e2e vm-provision install-vm-e2e verified-install-vm-e2e verified-install-aarch64-qemu-e2e verified-install-candidate-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e storage-roots-vm-e2e storage-mount-vm-e2e storage-migration-vm-e2e luks-vm-e2e generation-vm-e2e buildd-vm-e2e release-upgrade-vm-e2e tpm-vm-e2e tpm-host-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e openvscode-vm-e2e wasm-component-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e sftp-vm-e2e backup-smb-vm-e2e backup-removable-vm-e2e backup-s3-garage-vm-e2e ui-vm-e2e sftp-workspace-ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e recovery-vm-e2e nodes-three-vm-e2e linux-v0-acceptance vm-e2e run daemon ui generation perf format format-check packaging-check docs-check reproducibility-check release-preflight
+.PHONY: check test security-audit api-e2e plugins-generation-e2e vm-provision install-vm-e2e verified-install-vm-e2e verified-install-aarch64-qemu-e2e verified-install-candidate-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e storage-roots-vm-e2e storage-mount-vm-e2e storage-migration-vm-e2e storage-migration-ui-vm-e2e luks-vm-e2e generation-vm-e2e buildd-vm-e2e release-upgrade-vm-e2e tpm-vm-e2e tpm-host-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e openvscode-vm-e2e wasm-component-vm-e2e webdav-vm-e2e shares-vm-e2e secrets-vm-e2e sftp-vm-e2e backup-smb-vm-e2e backup-removable-vm-e2e backup-s3-garage-vm-e2e ui-vm-e2e ui-candidate-vm-e2e sftp-workspace-ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e recovery-vm-e2e nodes-three-vm-e2e traefik-vm-e2e linux-v0-acceptance vm-e2e run daemon ui generation perf format format-check packaging-check docs-check reproducibility-check release-preflight
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -86,6 +86,15 @@ storage-mount-vm-e2e:
 storage-migration-vm-e2e:
 	HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E=1 tools/storage_migration_vm_e2e.sh
 
+# Runs the real Apps editor/API/runtime migration against the installed signed candidate.
+# The test creates two sparse guest-local images and never formats a host device.
+storage-migration-ui-vm-e2e:
+	HOMEKHELPER_RUN_STORAGE_MIGRATION_UI_VM_E2E=1 tools/storage_migration_ui_vm_e2e.sh
+
+# Exercise the installed signed candidate's real Traefik file provider and rollback in Debian.
+traefik-vm-e2e:
+	HOMEKHELPER_RUN_TRAEFIK_VM_E2E=1 tools/traefik_vm_e2e.sh
+
 luks-vm-e2e:
 	HOMEKHELPER_RUN_LUKS_VM_E2E=1 tools/luks_vm_e2e.sh
 
@@ -124,6 +133,11 @@ wasm-component-vm-e2e:
 
 ui-vm-e2e:
 	tools/ui_vm_e2e.sh
+
+# Run the existing authenticated Chromium suite against a verified, fresh candidate daemon in
+# an isolated temporary state directory inside the disposable Debian guest.
+ui-candidate-vm-e2e:
+	HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E=1 tools/ui_vm_e2e.sh
 
 sftp-workspace-ui-vm-e2e:
 	HOMEKHELPER_RUN_SFTP_WORKSPACE_UI_VM_E2E=1 bash tools/sftp_workspace_ui_vm_e2e.sh

@@ -105,12 +105,17 @@ def check_optional_builder_deployment() -> None:
         "Group": "homekhelper-builder",
         "UMask": "0077",
         "NoNewPrivileges": "yes",
+        "CapabilityBoundingSet": "",
+        "AmbientCapabilities": "",
         "PrivateTmp": "yes",
         "PrivateDevices": "yes",
         "ProtectSystem": "strict",
         "ProtectHome": "yes",
         "RestrictNamespaces": "yes",
         "MemoryDenyWriteExecute": "yes",
+        "CPUQuota": "100%",
+        "MemoryMax": "4G",
+        "TasksMax": "64",
         "ExecStart": "/usr/bin/corec builder-serve",
     }
     for key, value in expected.items():
@@ -665,8 +670,12 @@ def check_verified_debian_release_path() -> None:
     if not (ROOT / "tools/candidate_artifact_test.sh").is_file():
         raise RuntimeError("local fake-Cargo candidate artifact regression is missing")
     harness = (ROOT / "tools/linux_v0_acceptance.sh").read_text()
-    if 'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$record_directory"' not in harness:
-        raise RuntimeError("full Linux acceptance must pass its signed candidate into installer E2E")
+    if 'export HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"' not in harness:
+        raise RuntimeError("full Linux acceptance must export its selected signed candidate")
+    if "run make install-vm-e2e" not in harness or \
+        "make verified-install-vm-e2e" not in harness or \
+        'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"' not in harness:
+        raise RuntimeError("full Linux acceptance must pass the selected signed candidate into both installer E2E gates")
 
 
 def check_launchd() -> None:

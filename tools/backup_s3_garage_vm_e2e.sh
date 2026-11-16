@@ -7,8 +7,29 @@ readonly vm_root="${HOMEKHELPER_VM_ROOT:-}"
 readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
-readonly daemon_binary="${HOMEKHELPER_DAEMON_BINARY:-target/debug/homekhelperd}"
+readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly local_stage=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-s3-candidate.XXXXXXXX")
+daemon_binary="${HOMEKHELPER_DAEMON_BINARY:-$project_root/target/debug/homekhelperd}"
+cleanup_local() {
+  [[ -d $local_stage && ! -L $local_stage ]] && rm -rf -- "$local_stage"
+}
+trap cleanup_local EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 [[ -n "$vm_root" ]] || { echo 'HOMEKHELPER_VM_ROOT is required' >&2; exit 2; }
+if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
+  [[ -d $HOMEKHELPER_SIGNED_CANDIDATE_DIR && ! -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]] || {
+    printf '%s\n' 'signed candidate directory must be a real directory' >&2
+    exit 2
+  }
+  readonly candidate_directory=$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)
+  "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
+  daemon_binary="$local_stage/homekhelperd"
+  tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
+    -- target/debug/homekhelperd > "$daemon_binary"
+  chmod 0755 "$daemon_binary"
+fi
 [[ -f "$daemon_binary" ]] || { echo "HomeKhelper daemon binary not found: $daemon_binary" >&2; exit 2; }
 ssh_args=(-F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes
   -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" root@127.0.0.1)
