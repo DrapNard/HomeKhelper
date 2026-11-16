@@ -978,15 +978,22 @@ impl NodesPlugin {
         subject_id: uuid::Uuid,
         now: u64,
     ) -> Result<Option<serde_json::Value>> {
-        self.select_sticky_endpoint_excluding(resource, subject_id, now, &BTreeSet::new())
+        self.select_sticky_endpoint_excluding_for_client(
+            resource,
+            subject_id,
+            now,
+            &BTreeSet::new(),
+            None,
+        )
     }
 
-    fn select_sticky_endpoint_excluding(
+    fn select_sticky_endpoint_excluding_for_client(
         &self,
         resource: &str,
         subject_id: uuid::Uuid,
         now: u64,
         excluded_node_ids: &BTreeSet<String>,
+        source_ip: Option<&str>,
     ) -> Result<Option<serde_json::Value>> {
         validate_app_resource(resource)?;
         let valid_candidates = self
@@ -1000,11 +1007,11 @@ impl NodesPlugin {
             .collect::<Vec<_>>();
         let candidates = latency_eligible_endpoint_candidates(valid_candidates.clone());
         let Some(fallback) = candidates.first().cloned() else {
-            let key = endpoint_affinity_key(subject_id, resource);
+            let key = endpoint_affinity_key_for_client(subject_id, resource, source_ip);
             self.store()?.delete(ENDPOINT_AFFINITY_NAMESPACE, &key)?;
             return Ok(None);
         };
-        let key = endpoint_affinity_key(subject_id, resource);
+        let key = endpoint_affinity_key_for_client(subject_id, resource, source_ip);
         // Existing sessions remain on any still-valid and reachable route even when a new
         // session would fall outside the latency envelope. Only new assignments use the
         // narrower pool; this avoids moving active users just because a measurement shifted.
@@ -1137,7 +1144,15 @@ impl NodesPlugin {
         let probe_sequence = next_endpoint_probe_sequence(&self.store()?)?;
         let mut eligible = Vec::new();
         for peer in self.peers()? {
-            if peer.revoked {
+            // A signed app URL can be discovered through another peer without a direct node
+            // control transport. That leaves the endpoint usable by clients, but unmeasured;
+            // absence of a control channel is not evidence that the app node is unreachable.
+            if peer.revoked
+                || self
+                    .store()?
+                    .get(TRANSPORT_CONFIG_NAMESPACE, &peer.node_id)?
+                    .is_none()
+            {
                 continue;
             }
             let advertisements = self.endpoint_advertisements(&peer.node_id)?;
@@ -1506,6 +1521,111 @@ impl NodesPlugin {
                 serde_json::json!({}),
             ));
         }
+    }
+
+    /// Remove ACL rules and the sequence checkpoint copied from a no-longer-trusted primary.
+    /// The policy engine keeps this ACL replacement atomic and emits its normal revision event.
+    fn clear_replicated_policy(&self, authority_node_id: &str) -> Result<()> {
+        PolicyEngine::new(self.store()?).replace_rules_with_id_prefix("node-policy.", &[])?;
+        self.store()?
+            .delete(POLICY_SYNC_NAMESPACE, authority_node_id)?;
+        Ok(())
+    }
+
+    fn clear_policy_for_removed_authority(&self, node_id: &str) -> Result<()> {
+        if self.configuration()?.is_some_and(|configuration| {
+            configuration.mode == NodeMode::MasterSlave
+                && configuration.master_node_id.as_deref() == Some(node_id)
+                && configuration.local_node_id != node_id
+        }) {
+            self.clear_replicated_policy(node_id)?;
+        }
+        Ok(())
+    }
+
+    fn remove_peer_state(&self, node_id: &str) -> Result<()> {
+        let store = self.store()?;
+        store.transaction(|transaction| {
+            let peer: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                (PEERS_NAMESPACE, node_id),
+                |row| row.get(0),
+            )?;
+            let endpoint_inventory: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                (ENDPOINTS_NAMESPACE, node_id),
+                |row| row.get(0),
+            )?;
+            let mut observation_keys = BTreeSet::new();
+            let mut conflict_keys = BTreeSet::new();
+            if !endpoint_inventory.is_empty() {
+                let advertisements: Vec<NodeEndpointAdvertisement> =
+                    serde_json::from_str(&endpoint_inventory)?;
+                if !peer.is_empty() {
+                    let peer: NodePeer = serde_json::from_str(&peer)?;
+                    for advertisement in &advertisements {
+                        observation_keys.insert(endpoint_observation_key(
+                            node_id,
+                            &peer.identity_public_key,
+                            &advertisement.resource,
+                        ));
+                    }
+                }
+                for advertisement in advertisements {
+                    conflict_keys.insert(endpoint_conflict_key(node_id, &advertisement.resource));
+                }
+            }
+
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (PEERS_NAMESPACE, node_id),
+            )?;
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (ENDPOINTS_NAMESPACE, node_id),
+            )?;
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (TRANSPORT_CONFIG_NAMESPACE, node_id),
+            )?;
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (POLICY_SYNC_NAMESPACE, node_id),
+            )?;
+            for key in observation_keys {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (ENDPOINT_OBSERVATIONS_NAMESPACE, key),
+                )?;
+            }
+
+            for key in conflict_keys {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (ENDPOINT_CONFLICTS_NAMESPACE, key),
+                )?;
+            }
+
+            let affinities = {
+                let mut statement = transaction
+                    .prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+                let rows = statement.query_map([ENDPOINT_AFFINITY_NAMESPACE], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for (key, value) in affinities {
+                if serde_json::from_str::<EndpointAffinity>(&value)
+                    .is_ok_and(|affinity| affinity.node_id == node_id)
+                {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (ENDPOINT_AFFINITY_NAMESPACE, key),
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     async fn automatic_policy_sync_loop(
@@ -2257,6 +2377,27 @@ fn spawn_endpoint_probe(
 fn endpoint_affinity_key(subject_id: uuid::Uuid, resource: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(subject_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(resource.as_bytes());
+    hex_encode(&hasher.finalize())
+}
+
+fn endpoint_affinity_key_for_client(
+    subject_id: uuid::Uuid,
+    resource: &str,
+    source_ip: Option<&str>,
+) -> String {
+    let Some(source_ip) = source_ip
+        .and_then(|value| value.parse::<std::net::IpAddr>().ok())
+        .map(|value| value.to_string())
+    else {
+        return endpoint_affinity_key(subject_id, resource);
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"client-affinity-v1\0");
+    hasher.update(subject_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(source_ip.as_bytes());
     hasher.update([0]);
     hasher.update(resource.as_bytes());
     hex_encode(&hasher.finalize())
@@ -3558,11 +3699,12 @@ impl Plugin for NodesPlugin {
                 self.refresh_endpoint_routes_if_needed(&request.resource)
                     .await?;
                 let selection = self
-                    .select_sticky_endpoint_excluding(
+                    .select_sticky_endpoint_excluding_for_client(
                         &request.resource,
                         context.subject.id,
                         now_unix_seconds()?,
                         &excluded_node_ids,
+                        context.trusted_context().get("source_ip"),
                     )?
                     .context("no valid remote endpoint is available for this application")?;
                 let audience_node_id = selection
@@ -3645,6 +3787,29 @@ impl Plugin for NodesPlugin {
             "configure" => {
                 let configuration: NodeConfiguration = serde_json::from_value(input)?;
                 Self::validate_configuration(&configuration)?;
+                if let Some(previous) = self.configuration()? {
+                    let previous_primary = if previous.mode == NodeMode::MasterSlave
+                        && previous.master_node_id.as_deref()
+                            != Some(previous.local_node_id.as_str())
+                    {
+                        previous.master_node_id.clone()
+                    } else {
+                        None
+                    };
+                    let next_primary = if configuration.mode == NodeMode::MasterSlave
+                        && configuration.master_node_id.as_deref()
+                            != Some(configuration.local_node_id.as_str())
+                    {
+                        configuration.master_node_id.clone()
+                    } else {
+                        None
+                    };
+                    if let Some(previous_primary) = previous_primary
+                        && Some(&previous_primary) != next_primary.as_ref()
+                    {
+                        self.clear_replicated_policy(&previous_primary)?;
+                    }
+                }
                 self.store()?.put(
                     CONFIG_NAMESPACE,
                     CONFIG_KEY,
@@ -3712,6 +3877,7 @@ impl Plugin for NodesPlugin {
                     .get(PEERS_NAMESPACE, id)?
                     .ok_or_else(|| anyhow!("node peer does not exist"))
                     .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
+                self.clear_policy_for_removed_authority(id)?;
                 peer.revoked = true;
                 self.store()?
                     .put(PEERS_NAMESPACE, id, &serde_json::to_string(&peer)?)?;
@@ -3724,7 +3890,8 @@ impl Plugin for NodesPlugin {
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow!("node_id is required"))?;
                 validate_node_id(id)?;
-                self.store()?.delete(PEERS_NAMESPACE, id)?;
+                self.clear_policy_for_removed_authority(id)?;
+                self.remove_peer_state(id)?;
                 self.publish_nodes_changed();
                 Ok(serde_json::json!({"removed": id}))
             }
@@ -3918,7 +4085,7 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use homekhelper_core::{AclEffect, AclSubject};
     use homekhelper_events::EventBus;
-    use homekhelper_plugin_api::InvocationAuthorizer;
+    use homekhelper_plugin_api::{InvocationAuthorizer, TrustedPolicyContext};
     use homekhelper_secrets::SecretBackendKind;
     use std::{collections::BTreeMap, sync::Mutex};
 
@@ -4711,7 +4878,13 @@ mod tests {
         // global node outage. The alternate remains subject to the same eligible endpoint set.
         let excluded = BTreeSet::from(["node-a".to_owned()]);
         let after_transport_failure = restarted_plugin
-            .select_sticky_endpoint_excluding("app:jellyfin", subject_id, now + 2, &excluded)
+            .select_sticky_endpoint_excluding_for_client(
+                "app:jellyfin",
+                subject_id,
+                now + 2,
+                &excluded,
+                None,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(after_transport_failure["node_id"], "node-b");
@@ -5559,11 +5732,12 @@ mod tests {
         let now = now_unix_seconds().unwrap();
         let current_key = SigningKey::from_bytes(&[31; 32]);
         let replacement_key = SigningKey::from_bytes(&[32; 32]);
+        let state = StateStore::open(":memory:").unwrap();
         let plugin = NodesPlugin::default();
         plugin
             .init(PluginContext {
                 events: EventBus::default(),
-                state: StateStore::open(":memory:").unwrap(),
+                state: state.clone(),
             })
             .await
             .unwrap();
@@ -5605,6 +5779,38 @@ mod tests {
             )
             .await
             .unwrap();
+        let old_observation_key = endpoint_observation_key(
+            "secondary",
+            &hex_encode(&current_key.verifying_key().to_bytes()),
+            "app:jellyfin",
+        );
+        state
+            .put(
+                ENDPOINT_OBSERVATIONS_NAMESPACE,
+                &old_observation_key,
+                &serde_json::to_string(&EndpointLatencyObservation {
+                    probe_sequence: 1,
+                    measured_at_unix_seconds: now,
+                    latency_millis: 10,
+                    reachable: true,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                TRANSPORT_CONFIG_NAMESPACE,
+                "secondary",
+                "{\"endpoint\":\"https://secondary.example.test/\"}",
+            )
+            .unwrap();
+        state
+            .put(
+                ENDPOINT_CONFLICTS_NAMESPACE,
+                &endpoint_conflict_key("secondary", "app:jellyfin"),
+                "{}",
+            )
+            .unwrap();
 
         let rebound_request = enrollment_request(&replacement_key, "secondary", now);
         assert!(
@@ -5621,12 +5827,39 @@ mod tests {
             hex_encode(&current_key.verifying_key().to_bytes())
         );
 
-        // Key rotation is an explicit remove/re-enroll flow. Cached hints from the removed
-        // identity remain inert because route selection validates their signatures again.
+        // Key rotation is an explicit remove/re-enroll flow. Removal resets the old endpoint
+        // sequence so a freshly signed advertisement from the new key can start at sequence 1.
         plugin
             .invoke("remove_peer", serde_json::json!({"node_id":"secondary"}))
             .await
             .unwrap();
+        assert!(
+            plugin
+                .endpoint_advertisements("secondary")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state
+                .get(ENDPOINT_OBSERVATIONS_NAMESPACE, &old_observation_key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .get(TRANSPORT_CONFIG_NAMESPACE, "secondary")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .get(
+                    ENDPOINT_CONFLICTS_NAMESPACE,
+                    &endpoint_conflict_key("secondary", "app:jellyfin")
+                )
+                .unwrap()
+                .is_none()
+        );
         plugin
             .invoke(
                 "upsert_peer",
@@ -5638,6 +5871,21 @@ mod tests {
             )
             .await
             .unwrap();
+        let replacement_advertisement = advertisement(
+            &replacement_key,
+            "secondary",
+            "app:jellyfin",
+            "https://secondary-new.example.test/jellyfin",
+            1,
+            now + 60,
+        );
+        plugin
+            .invoke(
+                "publish_endpoint",
+                serde_json::to_value(replacement_advertisement).unwrap(),
+            )
+            .await
+            .unwrap();
         let selected = plugin
             .invoke(
                 "select_endpoint",
@@ -5645,7 +5893,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(selected.is_null());
+        assert_eq!(
+            selected["endpoint"],
+            "https://secondary-new.example.test/jellyfin"
+        );
 
         plugin
             .invoke("revoke_peer", serde_json::json!({"node_id":"secondary"}))
@@ -5767,6 +6018,115 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn app_endpoint_affinity_is_sticky_per_trusted_client_network() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"mesh",
+                    "local_node_id":"entry-node",
+                    "master_node_id":null
+                }),
+            )
+            .await
+            .unwrap();
+
+        let near_key = SigningKey::from_bytes(&[101; 32]);
+        let remote_key = SigningKey::from_bytes(&[102; 32]);
+        let now = now_unix_seconds().unwrap();
+        for (node_id, key, endpoint) in [
+            ("near-node", &near_key, "https://near-node.example.test/app"),
+            (
+                "remote-node",
+                &remote_key,
+                "https://remote-node.example.test/app",
+            ),
+        ] {
+            plugin
+                .invoke(
+                    "upsert_peer",
+                    serde_json::json!({
+                        "node_id":node_id,
+                        "identity_public_key":hex_encode(&key.verifying_key().to_bytes()),
+                        "revoked":false
+                    }),
+                )
+                .await
+                .unwrap();
+            state
+                .put(
+                    TRANSPORT_CONFIG_NAMESPACE,
+                    node_id,
+                    &serde_json::to_string(&NodeTransportConfiguration {
+                        node_id: node_id.into(),
+                        endpoint: format!("https://{node_id}.api.example.test/"),
+                        credential_secret_key: format!("{node_id}-token"),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            plugin
+                .invoke(
+                    "publish_endpoint",
+                    serde_json::to_value(advertisement(
+                        key,
+                        node_id,
+                        "app:jellyfin",
+                        endpoint,
+                        10,
+                        now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut subject = homekhelper_auth::Subject::bootstrap_admin();
+        subject.id = uuid::Uuid::from_u128(0xfeed);
+        subject.username = "alice".into();
+        let select = serde_json::json!({
+            "resource":"app:jellyfin",
+            "excluded_node_ids":[],
+            "issue_handoff":false
+        });
+        let invoke_for_client = |source_ip: &'static str, subject: homekhelper_auth::Subject| {
+            let mut values = BTreeMap::new();
+            values.insert("source_ip".to_owned(), source_ip.to_owned());
+            let context = InvocationContext::with_trusted_context(
+                subject,
+                Arc::new(HandoffAuthorizer { allowed: true }),
+                TrustedPolicyContext::from_verified(values),
+            );
+            plugin.invoke_with_context("select_authorized_app_endpoint", select.clone(), context)
+        };
+
+        let first_client = invoke_for_client("192.0.2.10", subject.clone())
+            .await
+            .unwrap();
+        let second_client = invoke_for_client("198.51.100.20", subject.clone())
+            .await
+            .unwrap();
+        let second_client_again = invoke_for_client("198.51.100.20", subject.clone())
+            .await
+            .unwrap();
+        let first_client_again = invoke_for_client("192.0.2.10", subject).await.unwrap();
+
+        assert_ne!(first_client["node_id"], second_client["node_id"]);
+        assert_eq!(second_client["node_id"], second_client_again["node_id"]);
+        assert_eq!(first_client["node_id"], first_client_again["node_id"]);
     }
 
     #[tokio::test]
@@ -7027,6 +7387,22 @@ mod tests {
                 .iter()
                 .all(|rule| !rule.id.starts_with("node-policy.")
                     || rule.id == replicated_rule_id("primary-next", "replacement-policy"))
+        );
+
+        plugin
+            .invoke("revoke_peer", serde_json::json!({"node_id":"primary-next"}))
+            .await
+            .unwrap();
+        let rules_after_revoke = policy.rules().unwrap();
+        assert!(
+            rules_after_revoke
+                .iter()
+                .any(|rule| rule.id == "local-break-glass")
+        );
+        assert!(
+            rules_after_revoke
+                .iter()
+                .all(|rule| !rule.id.starts_with("node-policy."))
         );
     }
 

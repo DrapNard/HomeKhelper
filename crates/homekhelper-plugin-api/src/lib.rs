@@ -1753,6 +1753,12 @@ impl InvocationContext {
             .can_with_context(resource, action, &self.trusted_policy_context)
             .await
     }
+
+    /// Read immutable request attributes verified by the host, such as the source IP. Plugins
+    /// may use these for request scoping or diagnostics, but callers cannot supply or mutate them.
+    pub fn trusted_context(&self) -> &TrustedPolicyContext {
+        &self.trusted_policy_context
+    }
 }
 
 #[async_trait]
