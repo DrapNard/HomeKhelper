@@ -3216,11 +3216,32 @@ fn install_generation(root: &Path, generation: &Path, trusted: &VerifyingKey) ->
     }
     let destination = root.join(manifest.unsigned.id.to_string());
     if destination.exists() {
-        bail!("generation already installed")
+        let metadata =
+            fs::symlink_metadata(&destination).context("inspect already installed generation")?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("already installed generation is not a real directory")
+        }
+        // A crash after the immutable directory rename but before the trust anchor was written
+        // leaves a valid artifact that older corec versions could never recover. Re-verify and
+        // harden it before completing the missing metadata write; never accept an arbitrary
+        // pre-existing directory merely because its name is a generation UUID.
+        verify_generation(&destination, trusted)?;
+        harden_generation_payload(&destination)?;
+        verify_generation(&destination, trusted)?;
+        persist_trusted_key(root, trusted)?;
+        sync_directory(root)?;
+        return Ok(manifest.unsigned.id);
     }
     let staging = root.join(format!(".{}.installing", manifest.unsigned.id));
     if staging.exists() {
-        bail!("generation installation staging path already exists")
+        let metadata = fs::symlink_metadata(&staging)
+            .context("inspect interrupted generation installation staging path")?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("generation installation staging path is not a real directory")
+        }
+        fs::remove_dir_all(&staging)
+            .context("remove interrupted generation installation staging path")?;
+        sync_directory(root)?;
     }
     let result = (|| -> Result<()> {
         copy_dir(generation, &staging)?;
@@ -5095,6 +5116,44 @@ mod tests {
 
         fs::remove_dir_all(source).unwrap();
         remove_install_root(&install_root);
+    }
+
+    #[test]
+    fn installation_recovers_after_interrupted_metadata_or_staging_steps() {
+        let source = temp_dir("recover-install-source");
+        let install_root = temp_dir("recover-install-root");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("daemon"), b"payload").unwrap();
+        let id = build(&source, &key(), false).unwrap();
+
+        // This is the durable state of a power loss after the generation directory was renamed
+        // but before its trust anchor was published.
+        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
+        fs::remove_file(trusted_key_path(&install_root)).unwrap();
+        assert_eq!(
+            install_generation(&install_root, &source, &key().verifying_key()).unwrap(),
+            id
+        );
+        assert_eq!(
+            stored_trusted_key(&install_root).unwrap().as_bytes(),
+            key().verifying_key().as_bytes()
+        );
+
+        let second_root = temp_dir("recover-staging-root");
+        fs::create_dir_all(&second_root).unwrap();
+        let stale = second_root.join(format!(".{id}.installing"));
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("partial"), b"partial").unwrap();
+        assert_eq!(
+            install_generation(&second_root, &source, &key().verifying_key()).unwrap(),
+            id
+        );
+        assert!(!stale.exists());
+        assert!(second_root.join(id.to_string()).is_dir());
+
+        fs::remove_dir_all(source).unwrap();
+        remove_install_root(&install_root);
+        remove_install_root(&second_root);
     }
 
     #[test]
