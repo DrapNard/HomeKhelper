@@ -13,6 +13,8 @@ use wasmi::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreL
 pub const WASM_GUEST_API_V1: i32 = 1;
 /// Version of the bounded JSON operation ABI.
 pub const WASM_GUEST_INVOCATION_ABI_V2: i32 = 2;
+/// Maximum UTF-8 message length accepted by the optional logging host call.
+pub const WASM_GUEST_MAX_LOG_BYTES: usize = 4096;
 /// Import module reserved for the stable, capability-limited WASM guest API.
 pub const WASM_GUEST_IMPORT_MODULE: &str = "homekhelper";
 /// Import exposed by the guest API to identify the host contract revision.
@@ -44,6 +46,7 @@ pub const WASM_MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
 pub enum WasmCapability {
     PluginState = 1,
     Notifications = 2,
+    Logging = 3,
 }
 
 /// Per-invocation capability grants. Constructing this value does not grant filesystem, network,
@@ -651,6 +654,53 @@ impl WasmRuntime {
                 || -> i32 { WASM_GUEST_INVOCATION_ABI_V2 },
             )
             .context("define WASM invocation ABI version")?;
+        linker
+            .func_wrap(
+                WASM_GUEST_IMPORT_MODULE,
+                "log",
+                |caller: wasmi::Caller<'_, HostState>,
+                 level: i32,
+                 message_pointer: i32,
+                 message_length: i32|
+                 -> i32 {
+                    if !caller.data().capabilities.contains(WasmCapability::Logging)
+                        || !(1..=4).contains(&level)
+                        || message_pointer < 0
+                        || message_length <= 0
+                        || message_length as usize > WASM_GUEST_MAX_LOG_BYTES
+                    {
+                        return -1;
+                    }
+                    let Some(memory) = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
+                    else {
+                        return -1;
+                    };
+                    let mut bytes = vec![0; message_length as usize];
+                    if memory
+                        .read(&caller, message_pointer as usize, &mut bytes)
+                        .is_err()
+                    {
+                        return -1;
+                    }
+                    let Ok(message) = std::str::from_utf8(&bytes) else {
+                        return -1;
+                    };
+                    if message.trim().is_empty() || message.chars().any(char::is_control) {
+                        return -1;
+                    }
+                    match level {
+                        1 => tracing::error!(target: "homekhelper_wasm_plugin", "{message}"),
+                        2 => tracing::warn!(target: "homekhelper_wasm_plugin", "{message}"),
+                        3 => tracing::info!(target: "homekhelper_wasm_plugin", "{message}"),
+                        4 => tracing::debug!(target: "homekhelper_wasm_plugin", "{message}"),
+                        _ => unreachable!(),
+                    }
+                    0
+                },
+            )
+            .context("define capability-gated WASM logging host call")?;
         let instance = linker
             .instantiate(&mut store, &module)
             .context("link WASM module; host imports are not permitted")?
@@ -674,6 +724,98 @@ mod tests {
         runtime
             .invoke(&wasm("(module (func (export \"run\")))"), "run")
             .unwrap();
+    }
+
+    #[test]
+    fn rust_sdk_minimal_guest_example_uses_the_bounded_json_abi() {
+        let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
+        let module = wasm(include_str!(
+            "../../homekhelper-wasm-sdk/examples/minimal_guest.wat"
+        ));
+        let result = runtime
+            .invoke_json_with_capabilities(
+                &module,
+                "run",
+                br#"{"payload":"status"}"#,
+                &WasmCapabilities::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&result).unwrap(),
+            serde_json::json!({"ok": true, "plugin_state_available": false})
+        );
+    }
+
+    #[test]
+    fn bounded_guest_logging_requires_a_grant_and_rejects_invalid_buffers() {
+        let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
+        let module = wasm(
+            r#"(module
+              (import "homekhelper" "log"
+                (func $log (param i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 10) "status-ready")
+              (data (i32.const 100) "{\22logged\22:true}")
+              (data (i32.const 128) "{\22logged\22:false}")
+              (func (export "alloc") (param i32) (result i32) i32.const 32)
+              (func (export "run") (param i32 i32) (result i64)
+                i32.const 3 i32.const 10 i32.const 12 call $log
+                i32.eqz
+                if (result i64)
+                  i64.const 15 i64.const 32 i64.shl i64.const 100 i64.or
+                else
+                  i64.const 16 i64.const 32 i64.shl i64.const 128 i64.or
+                end))"#,
+        );
+        let input = br#"{"payload":"test"}"#;
+        let denied = runtime
+            .invoke_json_with_capabilities(&module, "run", input, &WasmCapabilities::default())
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&denied).unwrap(),
+            serde_json::json!({"logged": false})
+        );
+        let allowed = runtime
+            .invoke_json_with_capabilities(
+                &module,
+                "run",
+                input,
+                &WasmCapabilities::new([WasmCapability::Logging]),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&allowed).unwrap(),
+            serde_json::json!({"logged": true})
+        );
+
+        let oversized = wasm(
+            r#"(module
+              (import "homekhelper" "log" (func $log (param i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 100) "{\22accepted\22:true}")
+              (data (i32.const 128) "{\22accepted\22:false}")
+              (func (export "alloc") (param i32) (result i32) i32.const 32)
+              (func (export "run") (param i32 i32) (result i64)
+                i32.const 3 i32.const 0 i32.const 4097 call $log
+                i32.eqz
+                if (result i64)
+                  i64.const 17 i64.const 32 i64.shl i64.const 100 i64.or
+                else
+                  i64.const 18 i64.const 32 i64.shl i64.const 128 i64.or
+                end))"#,
+        );
+        let rejected = runtime
+            .invoke_json_with_capabilities(
+                &oversized,
+                "run",
+                input,
+                &WasmCapabilities::new([WasmCapability::Logging]),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rejected).unwrap(),
+            serde_json::json!({"accepted": false})
+        );
     }
 
     #[test]

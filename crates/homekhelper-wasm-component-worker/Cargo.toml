@@ -15,6 +15,7 @@ anyhow.workspace = true
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 tokio.workspace = true
 wasmtime = { version = "=50.0.1", default-features = false, features = ["anyhow", "component-model", "cranelift", "runtime", "wat"], optional = true }
 

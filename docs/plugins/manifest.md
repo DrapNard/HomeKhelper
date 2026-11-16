@@ -145,8 +145,9 @@ For `native`, `export`, `invocation_abi_version`, `capabilities`, `fuel`, and
 payloads additionally require the stable HomeKhelper C ABI descriptor and must match the signed
 manifest's id, name, and version. See the [native SDK guide](native-sdk.md) and checked-in C header
 for the exact v1 layout and callback ownership rules. For `wasm`, `export` is required; only the explicit
-`plugin.state` and `notifications` capability names are accepted. No WASI, raw filesystem,
-network, process, or secret capability is available.
+`plugin.state`, `notifications`, and `logging` capability names are accepted. `logging` only
+enables bounded diagnostic messages; no WASI, raw filesystem, network, process, clock, or secret
+capability is available.
 
 `invocation_abi_version` is optional and defaults to legacy ABI `1`, which calls a no-argument
 export and returns a generic completion status. Version `2` enables bounded JSON operation input

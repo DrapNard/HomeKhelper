@@ -615,12 +615,15 @@ mod tests {
         let plugin = NativePluginLoader::load(&library_path, &TrustedDigestVerifier::new(trusted))
             .expect("load a digest-verified V3 C ABI plugin");
         assert_eq!(plugin.metadata().id, "example.native-v3-echo");
+        plugin.init().unwrap();
+        plugin.start().unwrap();
         let mut output = [0_u8; 8];
         let response = plugin
             .invoke_operation("echo", b"pong", &mut output)
             .unwrap();
         assert_eq!(response.status, 0);
         assert_eq!(&output[..response.payload_len], b"pong");
+        plugin.stop().unwrap();
         drop(plugin);
         fs::remove_dir_all(directory).unwrap();
     }

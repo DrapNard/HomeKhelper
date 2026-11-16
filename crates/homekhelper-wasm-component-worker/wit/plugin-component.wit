@@ -5,6 +5,9 @@ package homekhelper:guest@1.0.0;
 interface host {
     host-api-version: func() -> s32;
     capability-granted: func(capability: s32) -> s32;
+    /// Emit bounded diagnostics only when the signed `logging` capability (code 3) is granted.
+    /// Messages must be non-empty UTF-8, at most 4096 bytes, and contain no control characters.
+    log: func(level: u32, message: string) -> s32;
 }
 
 world plugin {

@@ -52,7 +52,8 @@ mod tests {
     use homekhelper_plugin_api::{
         NATIVE_PLUGIN_HOST_ABI_V2, NATIVE_PLUGIN_HOST_CAPABILITY_LOG,
         NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME, NativePluginHostFunctionsV2,
-        NativePluginRequestV1, NativePluginResponseV1, validate_native_plugin_operations_v3,
+        NativePluginRequestV1, NativePluginResponseV1, validate_native_plugin_descriptor_v1,
+        validate_native_plugin_operations_v3,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -128,6 +129,15 @@ mod tests {
             log: Some(capture_log),
             unix_time_ms: Some(capture_unix_time),
         };
+        // SAFETY: generated descriptor metadata and callbacks remain static in this test library.
+        let descriptor =
+            unsafe { validate_native_plugin_descriptor_v1(homekhelper_plugin_descriptor_v1()) }
+                .unwrap();
+        // SAFETY: the SDK macro generated these valid no-argument lifecycle callbacks.
+        unsafe {
+            assert_eq!((descriptor.lifecycle.init.unwrap())(), 0);
+            assert_eq!((descriptor.lifecycle.start.unwrap())(), 0);
+        }
         // SAFETY: this generated table remains valid for the duration of the test callback.
         let operations =
             unsafe { validate_native_plugin_operations_v3(homekhelper_plugin_operations_v3()) }
@@ -151,5 +161,7 @@ mod tests {
         assert_eq!(&output[..response.payload_len], b"pong");
         assert_eq!(HOST_LOG_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(HOST_TIME_CALLS.load(Ordering::SeqCst), 1);
+        // SAFETY: the same generated static lifecycle callback remains valid until test exit.
+        unsafe { assert_eq!((descriptor.lifecycle.stop.unwrap())(), 0) };
     }
 }

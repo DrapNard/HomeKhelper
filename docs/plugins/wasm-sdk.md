@@ -1,6 +1,7 @@
 # WASM guest SDK
 
-`homekhelper-wasm-sdk` is a small `no_std`, allocation-free Rust crate for tier-2 plugin guests.
+`homekhelper-wasm-sdk` is a small `no_std` Rust crate for tier-2 plugin guests. Its basic ABI
+bindings need no allocator; the serde JSON helpers use `alloc` and require a guest allocator.
 The host contract has two parts: stable capability/version discovery imports and the bounded JSON
 operation export ABI.
 
@@ -9,6 +10,7 @@ operation export ABI.
 | `homekhelper.host_api_version` | `() -> i32` | Returns guest contract version `1`. |
 | `homekhelper.capability_granted` | `(i32) -> i32` | Returns `1` only for a recognized capability granted to this invocation. |
 | `homekhelper.invocation_abi_version` | `() -> i32` | Returns the bounded JSON operation ABI version `2`. |
+| `homekhelper.log` | `(level, pointer, length: i32) -> i32` | Writes one UTF-8 diagnostic message only when the signed `logging` grant is present. |
 
 Each operation module exports its linear memory as `memory`, an allocator `alloc(i32) -> i32`,
 and the manifest-selected operation `(i32, i32) -> i64`. The host serializes the operation input
@@ -33,10 +35,12 @@ need structured forms should declare operation schemas through the plugin API ra
 this generic adapter. Set `invocation_abi_version` to `2` in the signed plugin manifest to opt in.
 Omitting it preserves the legacy no-input ABI, so existing v1 guests keep their previous behavior.
 
-Capability IDs are stable within guest API v1: `1` is `PluginState`, and `2` is `Notifications`.
-They are discovery hints only. The host exposes no filesystem, network, subprocess, clock,
-randomness, or secret imports, and a capability check does not authorize an operation at a later
-service boundary.
+Capability IDs are stable within guest API v1: `1` is `PluginState`, `2` is `Notifications`, and
+`3` is `Logging`. The first two remain discovery hints because no corresponding guest service
+calls are exposed yet. Logging is bounded: messages must be non-empty UTF-8, at most 4096 bytes,
+and contain no control characters; the host rechecks the signed per-invocation grant before
+reading guest memory. The host exposes no filesystem, network, subprocess, clock, randomness, or
+secret imports, and capability discovery does not authorize a later service operation.
 
 The source-level WIT contract is in
 [`crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit`](../../crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit).
@@ -44,8 +48,9 @@ The Wasmi adapter accepts **core WebAssembly modules** using the flattened impor
 Component-model binaries use the separate `homekhelper-wasm-component-worker` executable and the
 fixed WIT world in
 [`crates/homekhelper-wasm-component-worker/wit/plugin-component.wit`](../../crates/homekhelper-wasm-component-worker/wit/plugin-component.wit).
-The worker accepts only `run(string) -> string` and the `host-api-version` and
-`capability-granted` imports generated from that WIT. WASI and every other import are rejected.
+The worker accepts only `run(string) -> string` and the version, capability-discovery, and
+capability-gated bounded logging imports generated from that WIT. WASI and every other import are
+rejected.
 The worker validates JSON input and output; component-tree results continue through the existing
 shell-owned renderer.
 
@@ -78,8 +83,13 @@ oversized input, unknown capability and excessive memory, followed by a successf
 The VM E2E builds its worker from cached dependencies and does not download dependencies.
 
 Rust core-Wasm plugins can use the capability bindings directly. `minimal_guest.rs` and
-`minimal_guest.wat` show the capability-query contract; `json_echo_guest.wat` demonstrates the
-flat operation ABI and is executed by the Wasmi runtime tests.
+`minimal_guest.wat` are valid ABI-v2 examples: they export `alloc(i32) -> i32` and
+`run(i32, i32) -> i64`, check both host and invocation versions, and return bounded JSON. The Rust
+example uses a fixed 64 KiB request buffer and a 16 KiB bounded bump allocator for the linked
+no-std serde surface. Its invocation path performs no allocation; incompatible host contracts
+return a JSON error, and guest panics trap immediately instead of spinning until fuel exhaustion.
+`json_echo_guest.wat`
+demonstrates the flat operation ABI and is also exercised by the Wasmi runtime tests.
 
 Guests should export the function named by the plugin manifest (the current adapter uses `run`),
 avoid importing WASI, and keep all external effects behind HomeKhelper host services. WASI and any
@@ -131,8 +141,8 @@ nested lists, enum lists, narrower integer, named record, or otherwise unsupport
 instead of guessing at JSON range semantics. This generator is for
 the bounded core-Wasm byte ABI. Component plugins use the separate fixed WIT world above; arbitrary
 WIT worlds, WASI, and plugin-specific host interfaces are unsupported. Capability checks are
-discovery hints only. The component host provides no plugin-state storage, notifications, or other
-service calls.
+discovery hints only. The component host provides no plugin-state storage or notifications; its
+only service call is explicitly granted bounded diagnostics.
 
 ## Declarative plugin UI results
 

@@ -79,7 +79,31 @@ pub enum Capability {
     PluginState = 1,
     /// Reserved for a future explicit notification host operation.
     Notifications = 2,
+    /// Bounded diagnostic messages. The host still rejects calls unless this grant is active.
+    Logging = 3,
 }
+
+/// Stable diagnostic levels shared with the versioned host logging import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum LogLevel {
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+}
+
+/// A rejected bounded host logging call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostLogError {
+    IncompatibleHost,
+    CapabilityDenied,
+    MessageTooLong,
+    InvalidMessage,
+}
+
+/// Maximum UTF-8 message length for a single host logging call.
+pub const MAX_HOST_LOG_BYTES: usize = 4096;
 
 #[cfg(target_arch = "wasm32")]
 mod host {
@@ -93,6 +117,9 @@ mod host {
 
         #[link_name = "invocation_abi_version"]
         pub(super) fn invocation_abi_version() -> i32;
+
+        #[link_name = "log"]
+        pub(super) fn log(level: i32, message_pointer: i32, message_length: i32) -> i32;
     }
 }
 
@@ -110,6 +137,10 @@ mod host {
 
     pub(super) unsafe fn invocation_abi_version() -> i32 {
         0
+    }
+
+    pub(super) unsafe fn log(_: i32, _: i32, _: i32) -> i32 {
+        -1
     }
 }
 
@@ -152,6 +183,35 @@ pub fn has_capability(capability: Capability) -> bool {
     is_host_compatible() && unsafe { host::capability_granted(capability as i32) == 1 }
 }
 
+/// Send one bounded diagnostic message to HomeKhelper's tracing sink.
+///
+/// This host call requires the signed manifest grant `logging` for every invocation. The
+/// capability query is only a convenience; the host independently enforces the grant and rejects
+/// invalid levels, control characters, empty input, and messages over 4 KiB.
+pub fn log(level: LogLevel, message: &str) -> Result<(), HostLogError> {
+    if !is_host_compatible() {
+        return Err(HostLogError::IncompatibleHost);
+    }
+    if !has_capability(Capability::Logging) {
+        return Err(HostLogError::CapabilityDenied);
+    }
+    if message.is_empty() || message.chars().any(char::is_control) {
+        return Err(HostLogError::InvalidMessage);
+    }
+    if message.len() > MAX_HOST_LOG_BYTES {
+        return Err(HostLogError::MessageTooLong);
+    }
+    let length = i32::try_from(message.len()).map_err(|_| HostLogError::MessageTooLong)?;
+    // SAFETY: the imported callback borrows this UTF-8 message synchronously and the host
+    // validates the capability again before reading the pointer and length.
+    let status = unsafe { host::log(level as i32, message.as_ptr() as usize as i32, length) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(HostLogError::CapabilityDenied)
+    }
+}
+
 #[cfg(test)]
 mod generated_operation_input {
     include!("generated_operation_input.rs");
@@ -177,9 +237,10 @@ mod tests {
     extern crate alloc;
 
     use super::{
-        Capability, GUEST_API_VERSION, INVOCATION_ABI_VERSION, MAX_INVOCATION_BYTES,
-        has_capability, host_api_version, invocation_abi_version, is_host_compatible,
-        is_invocation_abi_compatible, pack_result, unpack_result,
+        Capability, GUEST_API_VERSION, HostLogError, INVOCATION_ABI_VERSION, LogLevel,
+        MAX_HOST_LOG_BYTES, MAX_INVOCATION_BYTES, has_capability, host_api_version,
+        invocation_abi_version, is_host_compatible, is_invocation_abi_compatible, log, pack_result,
+        unpack_result,
     };
 
     #[test]
@@ -189,6 +250,10 @@ mod tests {
         assert!(!is_host_compatible());
         assert!(!is_invocation_abi_compatible());
         assert!(!has_capability(Capability::PluginState));
+        assert_eq!(
+            log(LogLevel::Info, "guest initialized"),
+            Err(HostLogError::IncompatibleHost)
+        );
     }
 
     #[test]
@@ -198,6 +263,8 @@ mod tests {
         assert_eq!(MAX_INVOCATION_BYTES, 64 * 1024);
         assert_eq!(Capability::PluginState as i32, 1);
         assert_eq!(Capability::Notifications as i32, 2);
+        assert_eq!(Capability::Logging as i32, 3);
+        assert_eq!(MAX_HOST_LOG_BYTES, 4096);
     }
 
     #[test]

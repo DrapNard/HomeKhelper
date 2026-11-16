@@ -2223,6 +2223,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "wasmtime",
  "wat",
 ]
@@ -2238,6 +2239,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "wasmi",
  "wat",
 ]

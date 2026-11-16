@@ -14,6 +14,10 @@ interface host {
 
     /// Returns the JSON operation ABI version implemented by this host. Current value: 2.
     invocation-abi-version: func() -> s32;
+
+    /// Write one UTF-8 diagnostic message using the flattened core-module byte-buffer ABI.
+    /// Requires capability code 3 (`logging`); returns zero on acceptance, otherwise nonzero.
+    log: func(level: s32, message-pointer: s32, message-length: s32) -> s32;
 }
 
 /// Typed semantic operation values carried by the versioned JSON byte ABI below.

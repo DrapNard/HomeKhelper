@@ -50,7 +50,7 @@ pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
         || request
             .capabilities
             .iter()
-            .any(|code| !matches!(code, 1 | 2))
+            .any(|code| !matches!(code, 1..=3))
     {
         bail!("component invocation limits are invalid")
     }
@@ -98,6 +98,25 @@ impl bindings::homekhelper::guest::host::Host for HostState {
 
     fn capability_granted(&mut self, capability: i32) -> i32 {
         i32::from(self.capabilities.contains(&capability))
+    }
+
+    fn log(&mut self, level: u32, message: String) -> i32 {
+        if !self.capabilities.contains(&3)
+            || !(1..=4).contains(&level)
+            || message.is_empty()
+            || message.len() > 4096
+            || message.chars().any(char::is_control)
+        {
+            return -1;
+        }
+        match level {
+            1 => tracing::error!(target: "homekhelper_wasm_component", "{message}"),
+            2 => tracing::warn!(target: "homekhelper_wasm_component", "{message}"),
+            3 => tracing::info!(target: "homekhelper_wasm_component", "{message}"),
+            4 => tracing::debug!(target: "homekhelper_wasm_component", "{message}"),
+            _ => unreachable!(),
+        }
+        0
     }
 }
 
@@ -599,8 +618,12 @@ mod tests {
         let component = fixture_component(1, "", "homekhelper:guest/host@1.0.0");
 
         let mut invalid = request(&component, 100_000, 64 * 1024);
-        invalid.capabilities = vec![3];
+        invalid.capabilities = vec![4];
         assert!(decode_request_component(&invalid).is_err());
+
+        let mut logging = request(&component, 100_000, 64 * 1024);
+        logging.capabilities = vec![3];
+        assert!(decode_request_component(&logging).is_ok());
 
         let mut invalid = request(&component, 100_000, 64 * 1024);
         invalid.max_memory_bytes = 32 * 1024;
@@ -617,5 +640,19 @@ mod tests {
         let mut invalid = request(&component, 100_000, 64 * 1024);
         invalid.max_hostcall_fuel = MAX_INVOCATION_BYTES + 1;
         assert!(decode_request_component(&invalid).is_err());
+    }
+
+    #[test]
+    fn component_log_host_call_requires_explicit_grant_and_validates_message() {
+        let mut state = HostState {
+            limits: wasmtime::StoreLimitsBuilder::new().build(),
+            capabilities: std::collections::BTreeSet::new(),
+        };
+        assert_ne!(state.log(3, "backup finished".into()), 0);
+        state.capabilities.insert(3);
+        assert_eq!(state.log(3, "backup finished".into()), 0);
+        assert_ne!(state.log(5, "bad level".into()), 0);
+        assert_ne!(state.log(3, "\nforged record".into()), 0);
+        assert_ne!(state.log(3, "x".repeat(4097)), 0);
     }
 }

@@ -13,6 +13,7 @@ homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 wasmi.workspace = true
 
 [dev-dependencies]
