@@ -134,10 +134,63 @@ await assert.rejects(
   'post-check reports a missing launcher instead of silently accepting an incomplete apply',
 );
 
+const retiredRoute = {
+  id: 'media-old-vpn',
+  app_id: 'media-old',
+  provider_id: 'vpn.reverse-proxy.caddy',
+};
+const removalPlan = {
+  ...plan,
+  nextStack: { ...nextStack, app_ids: ['media-web', 'media-old'] },
+  removalCandidates: [
+    {
+      id: 'media-old',
+      runtimePresent: true,
+      proxyPlan: [{ previous: retiredRoute, next: null }],
+    },
+  ],
+};
+await runtimeContext.verifyComposeReconciliationApplied(
+  removalPlan,
+  async (plugin, operation) => {
+    if (plugin === 'apps.core' && operation === 'list_stacks') return [nextStack];
+    return invoke(plugin, operation);
+  },
+  new Set(['media-old']),
+);
+await assert.rejects(
+  runtimeContext.verifyComposeReconciliationApplied(
+    removalPlan,
+    async (plugin, operation) => {
+      if (plugin === 'apps.core' && operation === 'list_stacks') return [nextStack];
+      if (plugin === 'containers.docker' && operation === 'list') {
+        return {
+          output: JSON.stringify([
+            { Names: ['media-web'], State: 'running' },
+            { Names: ['media-old'], State: 'stopped' },
+          ]),
+        };
+      }
+      return invoke(plugin, operation);
+    },
+    new Set(['media-old']),
+  ),
+  /found removed runtime workload media-old/,
+  'post-check refuses a requested removal that did not actually retire the runtime workload',
+);
+
 const editorStart = source.indexOf('async function renderInstalledStackComposeEditor(');
 const editorEnd = source.indexOf('\nfunction renderComposeImportEditor(', editorStart);
 const editor = source.slice(editorStart, editorEnd);
 assert.ok(editor.includes('await preflightComposeReconciliation(reconciliationPlan, new Set())'));
+assert.ok(!editor.includes('This editor only updates the installed service set'));
+assert.ok(editor.includes('Services omitted from this definition'));
+assert.ok(editor.includes('REMOVE COMPOSE WORKLOADS ${stack.id}'));
+assert.ok(editor.includes('pendingLauncherInputs'));
+assert.ok(
+  editor.includes('{ ...reconciliationPlan.nextStack, app_ids: stack.app_ids }'),
+  'adding a service preserves the installed stack identity while membership is reconciled',
+);
 assert.ok(
   editor.indexOf('confirmed?.checked') < editor.indexOf('await reconcileComposeWorkloads('),
   'the explicit confirmation gates all workload mutation',

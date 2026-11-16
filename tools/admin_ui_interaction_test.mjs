@@ -157,16 +157,19 @@ async function createUserFlow() {
     json: async (url, options = {}) => {
       requests.push([url, options]);
       if (fail) throw Object.assign(new Error('Access denied by policy.'), { status: 403 });
-      return url === '/api/v1/users'
-        ? [{ username: 'casey', groups: [], enabled: true, roles: ['administrator'] }]
-        : {};
+      if (url === '/api/v1/users') {
+        return [{ username: 'casey', groups: [], enabled: true, roles: ['administrator'] }];
+      }
+      if (url === '/api/v1/groups') return [];
+      return {};
     },
     renderServerUsers() {},
+    renderServerGroups() {},
     toast() {},
     errorMessage: (error) => error.message,
   });
   vm.runInContext(
-    `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#create-user-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-create-group"]\')')}\nthis.handler = document.querySelector('#create-user-form').onsubmit;`,
+    `${functionSource('focusAdminError')}\n${asyncFunctionSource('refreshServerDirectory')}\n${assignmentSource("document.querySelector('#create-user-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-create-group"]\')')}\nthis.handler = document.querySelector('#create-user-form').onsubmit;`,
     context,
   );
   const event = { currentTarget: form, preventDefault() {} };
@@ -193,6 +196,7 @@ async function createUserFlow() {
 
 async function userEditDeleteFlow() {
   const requests = [];
+  const confirmations = [];
   let currentUser = {
     username: 'casey',
     display_name: 'Casey',
@@ -207,12 +211,23 @@ async function userEditDeleteFlow() {
   };
   const context = vm.createContext({
     document,
-    window: { confirm: () => true },
+    window: {
+      confirm: (message) => {
+        confirmations.push(message);
+        return true;
+      },
+    },
     serverGroups: [],
+    renderServerGroups() {},
     json: async (url, options = {}) => {
       requests.push([url, options]);
       if (url === '/api/v1/users/casey' && options.method === 'PATCH') {
-        currentUser = { ...currentUser, enabled: JSON.parse(options.body).enabled };
+        const update = JSON.parse(options.body);
+        currentUser = { ...currentUser };
+        if (Object.hasOwn(update, 'enabled')) currentUser.enabled = update.enabled;
+        if (Object.hasOwn(update, 'administrator')) {
+          currentUser.roles = update.administrator ? ['administrator'] : [];
+        }
         return currentUser;
       }
       if (url === '/api/v1/users/casey' && options.method === 'DELETE') {
@@ -220,6 +235,7 @@ async function userEditDeleteFlow() {
         return {};
       }
       if (url === '/api/v1/users') return currentUser ? [currentUser] : [];
+      if (url === '/api/v1/groups') return [];
       throw new Error(`Unexpected API request: ${url}`);
     },
     openMembershipEditor() {},
@@ -228,17 +244,39 @@ async function userEditDeleteFlow() {
     errorMessage: (error) => error.message,
   });
   vm.runInContext(
-    `${functionSource('focusAdminRowAction')}\n${functionSource('focusAdminNamedAction')}\n${functionSource('renderServerUsers')}\nthis.render = renderServerUsers`,
+    `${functionSource('focusAdminRowAction')}\n${functionSource('focusAdminNamedAction')}\n${asyncFunctionSource('refreshServerDirectory')}\n${functionSource('renderServerUsers')}\nthis.render = renderServerUsers`,
     context,
   );
   context.render([currentUser]);
-  const controls = root.children[1].children[1].children;
   assert.equal(root.children[1].attributes.role, 'group');
   assert.match(root.children[1].attributes['aria-label'], /User Casey, casey/);
+  let controls = root.children[1].children[1].children;
+  assert.equal(controls[3].textContent, 'Make administrator');
+  assert.equal(controls[3].attributes['aria-label'], 'Grant administrator role to casey');
+  context.window.confirm = () => false;
+  await controls[3].onclick();
+  assert.equal(requests.length, 0, 'cancelled role promotion does not mutate the account');
+  context.window.confirm = (message) => {
+    confirmations.push(message);
+    return true;
+  };
+  await controls[3].onclick();
+  assert.deepEqual(JSON.parse(requests[0][1].body), { administrator: true });
+  assert.match(confirmations[0], /full administrator access/);
+  controls = root.children[1].children[1].children;
+  assert.equal(controls[3].textContent, 'Remove administrator');
+  assert.equal(controls[3].attributes['aria-label'], 'Remove administrator role from casey');
+  await controls[3].onclick();
+  const demoteRequest = requests.find(([, options]) => options.body === '{"administrator":false}');
+  assert.deepEqual(JSON.parse(demoteRequest[1].body), { administrator: false });
+  controls = root.children[1].children[1].children;
+  assert.equal(controls[3].textContent, 'Make administrator');
   await controls.find((button) => button.textContent === 'Disable').onclick();
-  assert.equal(requests[0][0], '/api/v1/users/casey');
-  assert.equal(requests[0][1].method, 'PATCH');
-  assert.deepEqual(JSON.parse(requests[0][1].body), { enabled: false });
+  const disableRequest = requests.find(([, options]) => options.body === '{"enabled":false}');
+  assert.equal(disableRequest[0], '/api/v1/users/casey');
+  assert.equal(disableRequest[1].method, 'PATCH');
+  assert.deepEqual(JSON.parse(disableRequest[1].body), { enabled: false });
+  controls = root.children[1].children[1].children;
   assert.equal(controls.at(-1).attributes['aria-label'], 'Delete user casey');
   await controls.at(-1).onclick();
   assert.ok(
@@ -253,6 +291,8 @@ async function userEditDeleteFlow() {
 
 async function groupMembershipFlow() {
   const requests = [];
+  let refreshedUsers = [];
+  let refreshedGroups = [];
   const checkbox = { checked: true };
   const dialog = { dataset: { username: 'casey' }, close() {} };
   const form = {};
@@ -273,16 +313,24 @@ async function groupMembershipFlow() {
     document,
     CSS: { escape: (value) => value },
     serverGroups: [{ name: 'family', display_name: 'Family' }],
+    serverUsers: [{ username: 'casey', groups: [] }],
     json: async (url, options = {}) => {
       requests.push([url, options]);
+      if (url === '/api/v1/users') return [{ username: 'casey', groups: ['family'] }];
+      if (url === '/api/v1/groups') return [{ name: 'family', display_name: 'Family' }];
       return [{ username: 'casey', groups: ['family'] }];
     },
-    renderServerUsers() {},
+    renderServerUsers(users) {
+      refreshedUsers = users;
+    },
+    renderServerGroups(groups) {
+      refreshedGroups = groups;
+    },
     toast() {},
     errorMessage: (reason) => reason.message,
   });
   vm.runInContext(
-    `${assignmentSource("document.querySelector('#group-membership-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-manage-group-members"]\')')}\nthis.handler = document.querySelector('#group-membership-form').onsubmit;`,
+    `${asyncFunctionSource('refreshServerDirectory')}\n${assignmentSource("document.querySelector('#group-membership-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-manage-group-members"]\')')}\nthis.handler = document.querySelector('#group-membership-form').onsubmit;`,
     context,
   );
   await context.handler({ preventDefault() {} });
@@ -290,10 +338,14 @@ async function groupMembershipFlow() {
   assert.equal(requests[0][1].method, 'PUT');
   assert.deepEqual(JSON.parse(requests[0][1].body), { groups: ['family'] });
   assert.ok(selectors.some((selector) => selector.includes('name="family"')));
+  assert.deepEqual(context.serverUsers[0].groups, ['family']);
+  assert.deepEqual(refreshedUsers[0].groups, ['family']);
+  assert.deepEqual(refreshedGroups, [{ name: 'family', display_name: 'Family' }]);
 }
 
 async function groupCreateDeleteFlow() {
   const requests = [];
+  let groups = [];
   const form = { values: { name: 'family', display_name: 'Family' } };
   const error = new ElementStub();
   error.hidden = true;
@@ -316,16 +368,25 @@ async function groupCreateDeleteFlow() {
   const createContext = vm.createContext({
     document,
     FormData: FormDataStub,
+    serverUsers: [],
+    serverGroups: [],
     json: async (url, options = {}) => {
       requests.push([url, options]);
-      return [{ name: 'family', display_name: 'Family' }];
+      if (url === '/api/v1/groups' && options.method === 'POST') {
+        groups = [{ name: 'family', display_name: 'Family' }];
+        return groups[0];
+      }
+      if (url === '/api/v1/groups') return groups;
+      if (url === '/api/v1/users') return [];
+      throw new Error(`Unexpected API request: ${url}`);
     },
     renderServerGroups() {},
+    renderServerUsers() {},
     toast() {},
     errorMessage: (reason) => reason.message,
   });
   vm.runInContext(
-    `${assignmentSource("document.querySelector('#create-group-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-membership"]\')')}\nthis.handler = document.querySelector('#create-group-form').onsubmit;`,
+    `${asyncFunctionSource('refreshServerDirectory')}\n${assignmentSource("document.querySelector('#create-group-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-membership"]\')')}\nthis.handler = document.querySelector('#create-group-form').onsubmit;`,
     createContext,
   );
   await createContext.handler({ currentTarget: form, preventDefault() {} });
@@ -333,8 +394,9 @@ async function groupCreateDeleteFlow() {
   assert.equal(requests[0][0], '/api/v1/groups');
   assert.equal(requests[0][1].method, 'POST');
   assert.deepEqual(JSON.parse(requests[0][1].body), { name: 'family', display_name: 'Family' });
+  assert.deepEqual(createContext.serverGroups, [{ name: 'family', display_name: 'Family' }]);
 
-  let groups = [{ name: 'family', display_name: 'Family' }];
+  groups = [{ name: 'family', display_name: 'Family' }];
   const root = new ElementStub();
   const removeContext = vm.createContext({
     document: {
@@ -343,6 +405,7 @@ async function groupCreateDeleteFlow() {
     },
     window: { confirm: () => true },
     serverUsers: [{ username: 'casey', groups: ['family'] }],
+    serverGroups: [{ name: 'family', display_name: 'Family' }],
     json: async (url, options = {}) => {
       requests.push([url, options]);
       if (url === '/api/v1/groups/family' && options.method === 'DELETE') {
@@ -355,11 +418,12 @@ async function groupCreateDeleteFlow() {
     },
     openGroupMembersEditor() {},
     renderServerUsers() {},
+    renderServerGroups() {},
     toast() {},
     errorMessage: (reason) => reason.message,
   });
   vm.runInContext(
-    `${functionSource('focusAdminRowAction')}\n${functionSource('renderServerGroups')}\nthis.render = renderServerGroups`,
+    `${functionSource('focusAdminRowAction')}\n${asyncFunctionSource('refreshServerDirectory')}\n${functionSource('renderServerGroups')}\nthis.render = renderServerGroups`,
     removeContext,
   );
   removeContext.render(groups);
@@ -374,6 +438,8 @@ async function groupCreateDeleteFlow() {
       ([url, options]) => url === '/api/v1/groups/family' && options.method === 'DELETE',
     ),
   );
+  assert.deepEqual(removeContext.serverGroups, []);
+  assert.deepEqual(removeContext.serverUsers[0].groups, []);
   assert.equal(
     root.children[0].children[1].focused,
     true,

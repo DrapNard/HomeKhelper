@@ -79,6 +79,7 @@ class DevTools:
         self.tracked_network_requests: set[str] = set()
         self.capture_navigation_network = False
         self.navigation_events: list[dict[str, object]] = []
+        self.websocket_handshakes: list[dict[str, object]] = []
 
     def _receive(self) -> dict:
         header = self.socket.recv(2)
@@ -139,60 +140,90 @@ class DevTools:
                 "Network.requestWillBeSent",
                 "Network.responseReceived",
                 "Network.loadingFailed",
+                "Network.webSocketCreated",
+                "Network.webSocketHandshakeResponseReceived",
+                "Network.webSocketFrameError",
             }:
-                # Retain only the request path and transport outcome. Never log headers,
-                # cookies, request bodies, or query strings from browser traffic.
-                parameters = response.get("params", {})
-                if isinstance(parameters, dict):
-                    request = parameters.get("request", {})
-                    url = request.get("url", "") if isinstance(request, dict) else ""
-                    parsed = urlsplit(url) if isinstance(url, str) else None
-                    path = parsed.path if parsed else ""
-                    request_id = parameters.get("requestId")
-                    event_method = response["method"]
-                    if self.capture_navigation_network:
-                        navigation_event: dict[str, object] = {
-                            "event": event_method,
-                        }
-                        if event_method == "Network.requestWillBeSent" and isinstance(request, dict):
-                            navigation_url = request.get("url", "")
-                            if isinstance(navigation_url, str):
-                                parsed_url = urlsplit(navigation_url)
-                                navigation_event["host"] = parsed_url.hostname
-                                navigation_event["path"] = parsed_url.path
-                            navigation_event["http_method"] = request.get("method")
-                        response_data = parameters.get("response", {})
-                        if isinstance(response_data, dict):
-                            navigation_event["status"] = response_data.get("status")
-                        for name in ("errorText", "blockedReason", "corsErrorStatus"):
-                            if name in parameters:
-                                navigation_event[name] = parameters[name]
-                        self.navigation_events.append(navigation_event)
-                        if len(self.navigation_events) > 100:
-                            del self.navigation_events[:-100]
-                    if (
-                        event_method == "Network.requestWillBeSent"
-                        and path == "/api/v1/openvscode/sessions"
-                        and isinstance(request_id, str)
-                    ):
-                        self.tracked_network_requests.add(request_id)
-                    if isinstance(request_id, str) and request_id in self.tracked_network_requests:
-                        event: dict[str, object] = {
-                            "event": event_method,
-                            "request_id": request_id,
-                            "path": "/api/v1/openvscode/sessions",
-                        }
-                        if event_method == "Network.requestWillBeSent" and isinstance(request, dict):
-                            event["http_method"] = request.get("method")
-                        response_data = parameters.get("response", {})
-                        if isinstance(response_data, dict):
-                            event["status"] = response_data.get("status")
-                        for name in ("errorText", "blockedReason", "corsErrorStatus"):
-                            if name in parameters:
-                                event[name] = parameters[name]
-                        self.network_events.append(event)
-                        if event_method == "Network.loadingFailed":
-                            self.tracked_network_requests.discard(request_id)
+                self._record_network_event(response)
+
+    def _record_network_event(self, response: dict) -> None:
+        if response.get("method") in {
+            "Network.requestWillBeSent",
+            "Network.responseReceived",
+            "Network.loadingFailed",
+            "Network.webSocketCreated",
+            "Network.webSocketHandshakeResponseReceived",
+            "Network.webSocketFrameError",
+        }:
+            # Retain only the request path and transport outcome. Never log headers,
+            # cookies, request bodies, or query strings from browser traffic.
+            parameters = response.get("params", {})
+            if not isinstance(parameters, dict):
+                return
+            request = parameters.get("request", {})
+            url = request.get("url", "") if isinstance(request, dict) else ""
+            parsed = urlsplit(url) if isinstance(url, str) else None
+            path = parsed.path if parsed else ""
+            request_id = parameters.get("requestId")
+            event_method = response["method"]
+            if self.capture_navigation_network:
+                navigation_event: dict[str, object] = {"event": event_method}
+                if event_method == "Network.webSocketCreated":
+                    websocket_url = parameters.get("url", "")
+                    if isinstance(websocket_url, str):
+                        parsed_url = urlsplit(websocket_url)
+                        navigation_event["host"] = parsed_url.hostname
+                        navigation_event["path"] = parsed_url.path
+                if event_method == "Network.webSocketHandshakeResponseReceived":
+                    response_data = parameters.get("response", {})
+                    if isinstance(response_data, dict):
+                        navigation_event["status"] = response_data.get("status")
+                        self.websocket_handshakes.append({"status": response_data.get("status")})
+                        if len(self.websocket_handshakes) > 20:
+                            del self.websocket_handshakes[:-20]
+                if event_method == "Network.webSocketFrameError":
+                    response_data = parameters.get("response", {})
+                    if isinstance(response_data, dict):
+                        navigation_event["error"] = response_data.get("errorMessage")
+                if event_method == "Network.requestWillBeSent" and isinstance(request, dict):
+                    navigation_url = request.get("url", "")
+                    if isinstance(navigation_url, str):
+                        parsed_url = urlsplit(navigation_url)
+                        navigation_event["host"] = parsed_url.hostname
+                        navigation_event["path"] = parsed_url.path
+                    navigation_event["http_method"] = request.get("method")
+                response_data = parameters.get("response", {})
+                if isinstance(response_data, dict):
+                    navigation_event["status"] = response_data.get("status")
+                for name in ("errorText", "blockedReason", "corsErrorStatus"):
+                    if name in parameters:
+                        navigation_event[name] = parameters[name]
+                self.navigation_events.append(navigation_event)
+                if len(self.navigation_events) > 100:
+                    del self.navigation_events[:-100]
+            if (
+                event_method == "Network.requestWillBeSent"
+                and path == "/api/v1/openvscode/sessions"
+                and isinstance(request_id, str)
+            ):
+                self.tracked_network_requests.add(request_id)
+            if isinstance(request_id, str) and request_id in self.tracked_network_requests:
+                event: dict[str, object] = {
+                    "event": event_method,
+                    "request_id": request_id,
+                    "path": "/api/v1/openvscode/sessions",
+                }
+                if event_method == "Network.requestWillBeSent" and isinstance(request, dict):
+                    event["http_method"] = request.get("method")
+                response_data = parameters.get("response", {})
+                if isinstance(response_data, dict):
+                    event["status"] = response_data.get("status")
+                for name in ("errorText", "blockedReason", "corsErrorStatus"):
+                    if name in parameters:
+                        event[name] = parameters[name]
+                self.network_events.append(event)
+                if event_method == "Network.loadingFailed":
+                    self.tracked_network_requests.discard(request_id)
 
     def close(self) -> None:
         self.socket.close()
@@ -474,13 +505,22 @@ def navigate_browser(
         raise RuntimeError(f"Chromium navigation failed: {error}; {details}") from error
 
 
-def evaluate(devtools: DevTools, expression: str) -> str:
-    result = devtools.command(
-        "Runtime.evaluate",
-        expression=expression,
-        awaitPromise=True,
-        returnByValue=True,
-    )
+def evaluate(devtools: DevTools, expression: str, *, timeout: float | None = None) -> str:
+    previous_timeout = devtools.socket.gettimeout()
+    if timeout is not None:
+        devtools.socket.settimeout(timeout)
+    try:
+        result = devtools.command(
+            "Runtime.evaluate",
+            expression=expression,
+            awaitPromise=True,
+            returnByValue=True,
+        )
+    except TimeoutError as error:
+        raise RuntimeError("DevTools Runtime.evaluate timed out") from error
+    finally:
+        if timeout is not None:
+            devtools.socket.settimeout(previous_timeout)
     if "exceptionDetails" in result:
         details = result["exceptionDetails"]
         exception = details.get("exception", {})
@@ -946,6 +986,27 @@ def main() -> None:
                       () => [...document.querySelectorAll('#server-users .setting-row')]
                         .some(row => row.textContent.includes('browser-e2e-user')),
                       'Created user',
+                    );
+                    const browserUserRow = () => [...document.querySelectorAll('#server-users .setting-row')]
+                      .find(row => row.dataset.username === 'browser-e2e-user');
+                    window.confirm = () => true;
+                    let administratorButton = [...browserUserRow().querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Make administrator');
+                    if (!administratorButton) throw new Error('Administrator promotion action did not render');
+                    administratorButton.click();
+                    await waitFor(
+                      () => [...(browserUserRow()?.querySelectorAll('button') || [])]
+                        .some(button => button.textContent.trim() === 'Remove administrator'),
+                      'Promoted administrator role',
+                    );
+                    administratorButton = [...browserUserRow().querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Remove administrator');
+                    if (!administratorButton) throw new Error('Administrator demotion action did not render');
+                    administratorButton.click();
+                    await waitFor(
+                      () => [...(browserUserRow()?.querySelectorAll('button') || [])]
+                        .some(button => button.textContent.trim() === 'Make administrator'),
+                      'Demoted administrator role',
                     );
                     const resetPassword = [...document.querySelectorAll('#server-users .setting-row')]
                       .find(row => row.textContent.includes('browser-e2e-user'))
@@ -2744,12 +2805,28 @@ def main() -> None:
                           const beforeRollbackId = String(beforeRollbackWorkload?.ID || beforeRollbackWorkload?.Id || beforeRollbackWorkload?.id || '');
                           const beforeRollbackRunning = /^(?:up(?:\\s|$)|running(?:\\s|$))/i
                             .test(String(beforeRollbackWorkload?.State || beforeRollbackWorkload?.state || '').trim());
-                          const rollbackButton = [...document.querySelectorAll('#plugin-page .app-manager-card')]
-                            .filter(card => card.textContent.includes('Browser UI container E2E'))
-                            .flatMap(card => [...card.querySelectorAll('button')])
-                            .find(button => button.textContent.trim() === 'Update image');
+                          let rollbackButton = null;
+                          for (let attempt = 0; attempt < 100; attempt += 1) {{
+                            rollbackButton = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                              .filter(card => card.textContent.includes('Browser UI container E2E'))
+                              .flatMap(card => [...card.querySelectorAll('button')])
+                              .find(button => button.textContent.trim() === 'Update image');
+                            if (rollbackButton && !rollbackButton.disabled) break;
+                            await delay(50);
+                          }}
                           if (!beforeRollbackId || !rollbackButton || rollbackButton.disabled) {{
-                            throw new Error('Could not prepare the live replacement-failure rollback scenario');
+                            throw new Error(`Could not prepare live replacement-failure rollback: ${{JSON.stringify({{
+                              beforeRollbackId,
+                              beforeRollbackRunning,
+                              rollbackButtonFound: Boolean(rollbackButton),
+                              rollbackButtonDisabled: rollbackButton?.disabled ?? null,
+                              pluginPageText: document.querySelector('#plugin-page')?.innerText.slice(0, 1200) ?? null,
+                              matchingCards: [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                                .filter(card => card.textContent.includes('Browser UI container E2E'))
+                                .map(card => ({{text: card.innerText.slice(0, 500), buttons: [...card.querySelectorAll('button')]
+                                  .map(button => ({{text: button.textContent.trim(), disabled: button.disabled}}))}})),
+                              runtimeRows: beforeRollbackRows,
+                            }})}}`);
                           }}
                           window.confirm = () => true;
                           rollbackButton.click();

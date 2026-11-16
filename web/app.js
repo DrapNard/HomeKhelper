@@ -2712,7 +2712,7 @@ function renderServerUsers(users) {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ enabled: !user.enabled }),
         });
-        renderServerUsers(await json('/api/v1/users'));
+        await refreshServerDirectory();
         focusAdminNamedAction(
           root,
           'username',
@@ -2722,6 +2722,39 @@ function renderServerUsers(users) {
         toast(user.enabled ? 'User disabled' : 'User enabled');
       } catch (error) {
         toast(errorMessage(error, 'The user could not be updated.'));
+      }
+    };
+    const administrator = user.roles.includes('administrator');
+    const administratorRole = document.createElement('button');
+    administratorRole.className = 'ui-button ui-button--ghost';
+    administratorRole.type = 'button';
+    administratorRole.textContent = administrator ? 'Remove administrator' : 'Make administrator';
+    administratorRole.setAttribute(
+      'aria-label',
+      `${administrator ? 'Remove administrator role from' : 'Grant administrator role to'} ${user.username}`,
+    );
+    administratorRole.onclick = async () => {
+      const nextAdministrator = !administrator;
+      const message = nextAdministrator
+        ? `Grant ${user.username} full administrator access to HomeKhelper?`
+        : `Remove administrator access from ${user.username}?`;
+      if (!window.confirm(message)) return;
+      try {
+        await json(`/api/v1/users/${encodeURIComponent(user.username)}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ administrator: nextAdministrator }),
+        });
+        await refreshServerDirectory();
+        focusAdminNamedAction(
+          root,
+          'username',
+          user.username,
+          `${nextAdministrator ? 'Remove administrator role from' : 'Grant administrator role to'} ${user.username}`,
+        );
+        toast(nextAdministrator ? 'Administrator access granted' : 'Administrator access removed');
+      } catch (error) {
+        toast(errorMessage(error, 'The administrator role could not be changed.'));
       }
     };
     const remove = document.createElement('button');
@@ -2737,14 +2770,14 @@ function renderServerUsers(users) {
       try {
         const rowIndex = [...root.querySelectorAll('.setting-row')].indexOf(row);
         await json(`/api/v1/users/${encodeURIComponent(user.username)}`, { method: 'DELETE' });
-        renderServerUsers(await json('/api/v1/users'));
+        await refreshServerDirectory();
         focusAdminRowAction(root, rowIndex);
         toast('User deleted');
       } catch (error) {
         toast(errorMessage(error, 'The user could not be deleted.'));
       }
     };
-    actions.append(membership, password, enabled, remove);
+    actions.append(membership, password, enabled, administratorRole, remove);
     row.append(details, actions);
     root.append(row);
   }
@@ -2893,9 +2926,8 @@ function renderServerGroups(groups) {
       try {
         const rowIndex = [...root.querySelectorAll('.setting-row')].indexOf(row);
         await json(`/api/v1/groups/${encodeURIComponent(group.name)}`, { method: 'DELETE' });
-        renderServerGroups(await json('/api/v1/groups'));
+        await refreshServerDirectory();
         focusAdminRowAction(root, rowIndex);
-        renderServerUsers(await json('/api/v1/users'));
         toast('Group deleted');
       } catch (error) {
         toast(errorMessage(error, 'The group could not be deleted.'));
@@ -2939,6 +2971,15 @@ function openGroupMembersEditor(group) {
   }
   dialog.dataset.group = group.name;
   dialog.showModal();
+}
+
+async function refreshServerDirectory() {
+  const [users, groups] = await Promise.all([json('/api/v1/users'), json('/api/v1/groups')]);
+  serverUsers = users;
+  serverGroups = groups;
+  renderServerUsers(users);
+  renderServerGroups(groups);
+  return { users, groups };
 }
 
 function subjectLabel(subject) {
@@ -3245,9 +3286,7 @@ document.querySelector('#create-user-form').onsubmit = async (event) => {
       }),
     });
     document.querySelector('#create-user-dialog').close();
-    const users = await json('/api/v1/users');
-    serverUsers = users;
-    renderServerUsers(users);
+    await refreshServerDirectory();
     toast('User created');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The user could not be created.');
@@ -3274,9 +3313,7 @@ document.querySelector('#create-group-form').onsubmit = async (event) => {
       }),
     });
     document.querySelector('#create-group-dialog').close();
-    const groups = await json('/api/v1/groups');
-    serverGroups = groups;
-    renderServerGroups(groups);
+    await refreshServerDirectory();
     toast('Group created');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The group could not be created.');
@@ -3308,8 +3345,7 @@ document.querySelector('#group-membership-form').onsubmit = async (event) => {
       body: JSON.stringify({ groups }),
     });
     dialog.close();
-    const users = await json('/api/v1/users');
-    renderServerUsers(users);
+    await refreshServerDirectory();
     toast('Group membership saved');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'Group membership could not be saved.');
@@ -3347,11 +3383,7 @@ document.querySelector('#manage-group-members-form').onsubmit = async (event) =>
         });
       }),
     );
-    const [users, groups] = await Promise.all([json('/api/v1/users'), json('/api/v1/groups')]);
-    serverUsers = users;
-    serverGroups = groups;
-    renderServerUsers(users);
-    renderServerGroups(groups);
+    await refreshServerDirectory();
     dialog.close();
     toast(changes.length ? 'Group members saved' : 'No membership changes');
   } catch (reason) {
@@ -9421,7 +9453,11 @@ async function preflightComposeReconciliation(
   return { existingNetworks, missingNetworks };
 }
 
-async function verifyComposeReconciliationApplied(plan, invoke = pluginOperation) {
+async function verifyComposeReconciliationApplied(
+  plan,
+  invoke = pluginOperation,
+  selectedRemovals = new Set(),
+) {
   const runtimePlugin = runtimePluginId(plan.runtime);
   const [catalog, apps, stacks, inventory, networkInventory] = await Promise.all([
     invoke('apps.core', 'list_catalog', {}),
@@ -9437,6 +9473,7 @@ async function verifyComposeReconciliationApplied(plan, invoke = pluginOperation
   }
   const containerNames = new Set(parseRuntimeContainerNames(inventory));
   const networkNames = new Set(parseRuntimeNetworkNamesStrict(networkInventory));
+  const removalCandidates = Array.isArray(plan.removalCandidates) ? plan.removalCandidates : [];
   for (const item of plan.actions) {
     const currentCatalog = catalog.find((entry) => entry?.id === item.id);
     if (JSON.stringify(currentCatalog) !== JSON.stringify(item.next)) {
@@ -9458,21 +9495,44 @@ async function verifyComposeReconciliationApplied(plan, invoke = pluginOperation
       }
     }
   }
-  if (plan.nextStack && !stacks.some((stack) => stackMatches(stack, plan.nextStack))) {
-    throw new Error(`Compose post-check could not verify stack ${plan.nextStack.id}.`);
+  const expectedStack = composeStackAfterSelectedRemovals(plan.nextStack, selectedRemovals);
+  if (expectedStack && !stacks.some((stack) => stackMatches(stack, expectedStack))) {
+    throw new Error(`Compose post-check could not verify stack ${expectedStack.id}.`);
   }
-  const routePlans = plan.actions.flatMap((item) => [
-    ...(item.proxyPlan || []).map((route) => ({
-      id: route.next?.id || route.previous?.id,
-      next: route.next,
-    })),
-    ...(item.proxyCreatePlan || []).map((publication) => ({
-      id: publication.id,
-      next: item.proxyExposurePlan?.some((exposure) => exposure.publication_id === publication.id)
-        ? { ...publication, mode: 'external_tls' }
-        : publication,
-    })),
-  ]);
+  for (const candidate of removalCandidates.filter((item) => selectedRemovals.has(item.id))) {
+    if (catalog.some((entry) => entry?.id === candidate.id)) {
+      throw new Error(`Compose post-check found removed catalog workload ${candidate.id}.`);
+    }
+    if (apps.some((app) => app?.id === candidate.id)) {
+      throw new Error(`Compose post-check found removed launcher ${candidate.id}.`);
+    }
+    if (containerNames.has(candidate.id)) {
+      throw new Error(`Compose post-check found removed runtime workload ${candidate.id}.`);
+    }
+  }
+  const routePlans = plan.actions
+    .flatMap((item) => [
+      ...(item.proxyPlan || []).map((route) => ({
+        id: route.next?.id || route.previous?.id,
+        next: route.next,
+      })),
+      ...(item.proxyCreatePlan || []).map((publication) => ({
+        id: publication.id,
+        next: item.proxyExposurePlan?.some((exposure) => exposure.publication_id === publication.id)
+          ? { ...publication, mode: 'external_tls' }
+          : publication,
+      })),
+    ])
+    .concat(
+      removalCandidates
+        .filter((item) => selectedRemovals.has(item.id))
+        .flatMap((item) =>
+          (item.proxyPlan || []).map((route) => ({
+            id: route.previous?.id || route.next?.id,
+            next: null,
+          })),
+        ),
+    );
   if (routePlans.length) {
     const routes = await invoke('vpn.reverse-proxy', 'list', {});
     if (!Array.isArray(routes))
@@ -9490,6 +9550,14 @@ async function verifyComposeReconciliationApplied(plan, invoke = pluginOperation
     }
   }
   return { catalog, apps, stacks, inventory, networkNames: [...networkNames] };
+}
+
+function composeStackAfterSelectedRemovals(stack, selectedRemovals) {
+  if (!stack || !selectedRemovals.size) return stack;
+  return {
+    ...stack,
+    app_ids: stack.app_ids.filter((id) => !selectedRemovals.has(id)),
+  };
 }
 
 async function reconcileComposeWorkloads(
@@ -9517,13 +9585,7 @@ async function reconcileComposeWorkloads(
   const createdNetworks = [];
   const applied = [];
   let stackWriteAttempted = false;
-  let nextStack = plan.nextStack;
-  if (nextStack && selectedRemovals.size) {
-    nextStack = {
-      ...nextStack,
-      app_ids: nextStack.app_ids.filter((id) => !selectedRemovals.has(id)),
-    };
-  }
+  const nextStack = composeStackAfterSelectedRemovals(plan.nextStack, selectedRemovals);
   try {
     const knownNetworks = new Set(existingNetworks);
     for (const id of missingNetworks) {
@@ -10091,7 +10153,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
   const help = document.createElement('p');
   help.className = 'workspace-intro';
   help.textContent =
-    'Edit the installed Docker or Podman service definitions, preview the changes, then confirm them. This editor keeps the current service set; use Import Compose to add or remove services. Omitted managed volumes are retained and are never purged here.';
+    'Edit installed Docker or Podman service definitions, add services, or explicitly retire omitted services. Preview and confirm every change. Omitted managed volumes are retained and are never purged here.';
   const form = document.createElement('form');
   form.className = 'manager-form';
   const documentField = managerTextField(
@@ -10118,6 +10180,8 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
   preview.hidden = true;
   let reconciliationPlan = null;
   let pendingProxyConfigurations = new Map();
+  let pendingLauncherInputs = new Map();
+  let pendingRemovalInputs = [];
   let pendingDefinitionChanges = 0;
   let requiresNetworkConfirmation = false;
   let requiresVolumeConfirmation = false;
@@ -10147,12 +10211,6 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
         prefix: stack.id,
         document: source,
       });
-      const desiredIds = entries.map((entry) => entry.id).sort();
-      if (JSON.stringify(desiredIds) !== JSON.stringify([...stack.app_ids].sort())) {
-        throw new Error(
-          'This editor only updates the installed service set. Use Import Compose to add or remove a service.',
-        );
-      }
       const runtimePlugin = runtimePluginId(stack.runtime);
       const [catalog, apps, stacks, inventory, networks, proxyRoutes] = await Promise.all([
         pluginOperation('apps.core', 'list_catalog', {}),
@@ -10198,8 +10256,11 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
         stack.id,
         networks,
       );
-      if (!reconciliationPlan.nextStack || !stackMatches(reconciliationPlan.nextStack, stack)) {
-        throw new Error('The Compose definition no longer matches the installed stack membership.');
+      if (
+        !reconciliationPlan.nextStack ||
+        !stackMatches({ ...reconciliationPlan.nextStack, app_ids: stack.app_ids }, stack)
+      ) {
+        throw new Error('The Compose definition no longer matches the installed stack identity.');
       }
       // Provider, ACL, image, network, managed-volume, and proxy checks are read-only here.
       // Reconciliation repeats them immediately before the actual mutation after confirmation.
@@ -10216,6 +10277,8 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
       requiresNetworkConfirmation = false;
       requiresVolumeConfirmation = false;
       pendingProxyConfigurations = new Map();
+      pendingLauncherInputs = new Map();
+      pendingRemovalInputs = [];
       const proxyEditors = new Map();
       for (const item of reconciliationPlan.actions) {
         const row = document.createElement('article');
@@ -10243,6 +10306,15 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
           requiresVolumeConfirmation = true;
         }
         row.append(heading, detail);
+        if (item.action === 'create' && !item.app) {
+          const launcher = managerTextField('Launcher URL', `launcher-${item.id}`, '', {
+            required: true,
+            type: 'url',
+            placeholder: 'https://service.example',
+          });
+          row.append(launcher);
+          pendingLauncherInputs.set(item.id, launcher.querySelector('input'));
+        }
         const currentRoutes = (proxyRoutes || []).filter((route) => route?.app_id === item.id);
         if (currentRoutes.length) {
           const routeNote = document.createElement('p');
@@ -10258,7 +10330,8 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
             proxyEditor.enabled.addEventListener('change', () => {
               apply.disabled =
                 pendingDefinitionChanges === 0 &&
-                ![...proxyEditors.values()].some((candidate) => candidate.enabled.checked);
+                ![...proxyEditors.values()].some((candidate) => candidate.enabled.checked) &&
+                !pendingRemovalInputs.some((input) => input.checked);
             });
           }
         }
@@ -10269,6 +10342,42 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
         : proxyEditors.size
           ? 'No workload definitions changed. Select a reverse-proxy publication below to add one.'
           : 'No workload changes were found. Nothing will be applied.';
+      if (reconciliationPlan.removalCandidates.length) {
+        const removalTitle = document.createElement('h3');
+        removalTitle.textContent = 'Services omitted from this definition';
+        const removalNotice = document.createElement('p');
+        removalNotice.className = 'hint';
+        removalNotice.textContent =
+          'Omitted services stay installed unless selected here. Removing one stops and removes its workload, launcher, catalog entry, stack membership, and proxy routes; managed volume data is retained.';
+        preview.append(removalTitle, removalNotice);
+        for (const candidate of reconciliationPlan.removalCandidates) {
+          const label = document.createElement('label');
+          label.className = 'field-label checkbox-field';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.dataset.composeRemoval = candidate.id;
+          checkbox.addEventListener('change', () => {
+            apply.disabled =
+              pendingDefinitionChanges === 0 &&
+              ![...proxyEditors.values()].some((item) => item.enabled.checked) &&
+              !pendingRemovalInputs.some((input) => input.checked);
+          });
+          pendingRemovalInputs.push(checkbox);
+          label.append(
+            checkbox,
+            document.createTextNode(
+              ` Remove ${candidate.id}${candidate.orphan ? ' (out of sync)' : candidate.state ? ` (${candidate.state})` : ' (catalog only)'}`,
+            ),
+          );
+          preview.append(label);
+        }
+        preview.append(
+          managerTextField('Confirm selected removals', 'removal-confirmation', '', {
+            placeholder: `REMOVE COMPOSE WORKLOADS ${stack.id}`,
+            autocomplete: 'off',
+          }),
+        );
+      }
       const migrations = reconciliationPlan.actions.flatMap((item) => {
         const nextVolumes = new Map(
           (item.next?.package?.deployment?.volumes || []).map((volume) => [volume.name, volume]),
@@ -10327,7 +10436,8 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
       preview.append(retention);
       apply.disabled =
         changed.length === 0 &&
-        ![...proxyEditors.values()].some((candidate) => candidate.enabled.checked);
+        ![...proxyEditors.values()].some((candidate) => candidate.enabled.checked) &&
+        !pendingRemovalInputs.some((input) => input.checked);
       pendingProxyConfigurations = proxyEditors;
       preview.hidden = false;
     } catch (error) {
@@ -10347,13 +10457,21 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
     const confirmation = preview.querySelector('[name="apply-confirmation"]');
     const networkConfirmation = preview.querySelector('[name="network-confirmation"]');
     const volumeConfirmation = preview.querySelector('[name="volume-confirmation"]');
+    const selectedRemovals = new Set(
+      pendingRemovalInputs
+        .filter((input) => input.checked)
+        .map((input) => input.dataset.composeRemoval),
+    );
+    const removalConfirmation = preview.querySelector('[name="removal-confirmation"]');
     if (
       !confirmed?.checked ||
       confirmation?.value.trim() !== `APPLY COMPOSE STACK ${stack.id}` ||
       (requiresNetworkConfirmation &&
         networkConfirmation?.value.trim() !== `CHANGE STACK NETWORKS ${stack.id}`) ||
       (requiresVolumeConfirmation &&
-        volumeConfirmation?.value.trim() !== `APPLY STACK VOLUMES ${stack.id}`)
+        volumeConfirmation?.value.trim() !== `APPLY STACK VOLUMES ${stack.id}`) ||
+      (selectedRemovals.size &&
+        removalConfirmation?.value.trim() !== `REMOVE COMPOSE WORKLOADS ${stack.id}`)
     ) {
       feedback.textContent =
         'Review the changes and enter every required stack confirmation before applying.';
@@ -10364,17 +10482,25 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
     previewButton.disabled = true;
     feedback.hidden = true;
     try {
+      const launcherUrls = new Map();
+      for (const [id, input] of pendingLauncherInputs) {
+        launcherUrls.set(id, input?.value.trim() || '');
+      }
       const proxyConfigurations = new Map(
         [...pendingProxyConfigurations].map(([id, proxyEditor]) => [id, proxyEditor.read()]),
       );
       await reconcileComposeWorkloads(
         reconciliationPlan,
-        new Map(),
-        new Set(),
-        '',
+        launcherUrls,
+        selectedRemovals,
+        removalConfirmation?.value.trim() || '',
         proxyConfigurations,
       );
-      await verifyComposeReconciliationApplied(reconciliationPlan);
+      await verifyComposeReconciliationApplied(
+        reconciliationPlan,
+        pluginOperation,
+        selectedRemovals,
+      );
       toast(`Compose stack ${stack.name} updated and verified.`);
       await renderAppsManager(root);
       await refresh();
