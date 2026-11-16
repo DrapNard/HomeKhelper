@@ -67,8 +67,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 - **Partial:** native ABI has trusted lifecycle support; rich versioned host tables and SDK
   ergonomics remain.
-- **Partial:** WASM runtime is secure/lazy, but WIT guest SDK and controlled custom UI component
-  trees are incomplete.
+- **Partial:** the WASM SDK now exposes bounded, signed-capability `logging` calls in both the
+  core Wasmi and component/WIT hosts. The broader WIT guest API and controlled custom UI component
+  trees remain incomplete.
 - **Planned:** package registry, dependency solver, remote builders and reproducible releases.
 - **Done:** signed, bounded state migrations run transactionally during activation; Btrfs rollback
   restores both generation and migrated state after a failed health gate.
@@ -113,10 +114,15 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 - **Partial:** Compose import is atomic, project networks are isolated, unsafe shared volumes are
   refused, reviewed catalog bundles can be imported, and lifecycle integrity prevents deleting
-  catalog or launcher entries still referenced by a stack. Full graphical lifecycle UX remains.
-- **Partial:** users/groups/admin UI supports group membership, seeded resource-access ACLs,
-  administrator password resets/session revocation and Apps/Network settings. Full end-to-end
-  visibility and filesystem-permission usability testing remains.
+  catalog or launcher entries still referenced by a stack. The installed-stack editor now adds and
+  explicitly retires services, confirms removals, retains volumes, reconciles proxy routes and
+  verifies catalog/runtime/stack state. Broader deployment, update and recovery UX remains.
+- **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
+  administrator password resets/session revocation, role promotion/demotion with final-admin
+  protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and
+  group-based visibility, but the current source still needs an authenticated Debian browser run
+  that exercises role changes, group/app visibility and file permissions together on one artifact;
+  normal-user/mobile usability and accessibility review also remain.
 - **Planned:** component SDK and sandboxed custom WASM UI component trees.
 - **Planned:** complete editor/opener providers: OpenVSCode lifecycle, archive creation and
   media/document viewers using only controlled file handles.
@@ -146,7 +152,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** Samba accounts are provisioned from SecretStore references and `allowed_users` is
   validated by both core and helper. VM coverage verifies secret provisioning and rejects missing
   identities; broader administration UX and failure coverage remain.
-- **Partial:** SFTP has a hardened OpenSSH vertical path and a live isolated-server integration
+- **Partial:** SMB backup publication now syncs staged directories bottom-up and the destination
+  parent before retention; failures skip retention, with ordering and failure-injection tests.
+  SFTP has a hardened OpenSSH vertical path and a live isolated-server integration
   test. `backup.smb` is a separate provider for already privileged-provisioned CIFS mounts: it
   never mounts or receives SMB credentials, verifies an active CIFS mount before copying, confines
   destinations beneath a fixed mount root and publishes version directories atomically. Its
@@ -189,8 +197,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Done:** dnsmasq and Unbound optional providers apply compatible DNS/filter intent; blocklist
   sources are bounded, cached and scheduler-compatible.
 - **Partial:** Nodes have signed enrollment, HTTPS transport, primary-secondary policy delivery,
-  failed-endpoint withdrawal and on-demand mesh discovery. Continuous distributed discovery,
-  conflict resolution and real multi-host forwarding remain.
+  failed-endpoint withdrawal and on-demand mesh discovery. Endpoint affinity now scopes by trusted
+  source IP as well as user and app, so separate client networks can choose distinct nearby nodes;
+  affinity affects routing only, never authorization. Continuous discovery and broader conflict
+  resolution remain.
 - **Done:** `tools/nodes_three_vm_e2e.sh` is an opt-in isolated three-node QEMU
   acceptance gate. It provisions a full private three-edge topology through loopback-bound QEMU
   sockets, gives each node a separate disposable QCOW2 Btrfs disk, and cleans all VM artefacts on

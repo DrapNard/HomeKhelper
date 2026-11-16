@@ -325,7 +325,9 @@ def main() -> None:
         devtools.capture_navigation_network = True
         navigation = devtools.command("Page.navigate", url=launch_url)
         editor = None
-        for _ in range(120):
+        last_evaluation_error = None
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
             try:
                 editor = json.loads(
                     evaluate(
@@ -336,12 +338,16 @@ def main() -> None:
                           search: location.search,
                           workbench: Boolean(document.querySelector('.monaco-workbench')),
                           openWebSockets: window.__hkOpenWebSockets || 0})""",
+                        timeout=5,
                     )
                 )
-                if editor["workbench"] and editor["openWebSockets"] > 0:
+                if editor["workbench"] and any(
+                    handshake.get("status") == 101
+                    for handshake in devtools.websocket_handshakes
+                ):
                     break
-            except (json.JSONDecodeError, RuntimeError):
-                pass
+            except (json.JSONDecodeError, RuntimeError) as error:
+                last_evaluation_error = str(error)
             time.sleep(1)
         expected_origin = session["origin"]
         if (
@@ -349,11 +355,16 @@ def main() -> None:
             or editor["origin"] != expected_origin
             or editor["search"]
             or not editor["workbench"]
-            or editor["openWebSockets"] <= 0
+            or not any(
+                handshake.get("status") == 101
+                for handshake in devtools.websocket_handshakes
+            )
         ):
             raise RuntimeError(
                 "isolated editor browser round trip failed: "
                 f"state={editor}; navigate_error={navigation.get('errorText')}; "
+                f"last_evaluation_error={last_evaluation_error}; "
+                f"websocket_handshakes={devtools.websocket_handshakes}; "
                 f"sanitized_network_events={json.dumps(devtools.navigation_events, sort_keys=True)}"
             )
         cookies = devtools.command("Network.getAllCookies").get("cookies", [])
