@@ -55,9 +55,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** browser-delivered account recovery is implemented with a one-use challenge, CSRF,
   throttling and session/token revocation. API/auth/UI tests cover the flow, including fail-closed
   audit errors; a complete authenticated-browser run against the Debian release VM remains.
-- **Partial:** elevation tokens are session-bound, bounded and revoked with their session. A
-  unified step-up policy with configurable 2FA for sensitive actions and broader TLS-proxy,
-  rate-limit and session deployment testing remain.
+- **Done:** the administrator-configurable host step-up policy sets a 30–900 second lifetime and
+  optional required passkey verification. Elevated plugin mutations and host-file access use this
+  policy; device grants are app/plan/user/session scoped and cannot outlive its configured TTL.
+  Elevation is revoked with its browser session. Broader TLS-proxy, rate-limit and session
+  deployment testing remains.
 
 ## Phase 2 — plugin and generation trust
 
@@ -82,11 +84,14 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   executes and validates a real `run-ui` component. Signed WASM packages now carry bounded,
   data-only UI contributions through install/enable/disable/remove. The SDK includes bounded JSON
   state helpers and a fail-closed `has_capability` helper through generated WIT bindings; the
-  worker rejects duplicate capability grants. The component SDK also wraps bounded logging and
-  typed JSON state. More generated guest host bindings and broader package/runtime coverage remain.
+  worker rejects duplicate capability grants. The flattened WIT guest interface now declares the
+  bounded state get/set/delete imports already supplied by the SDK and runtime. The component SDK
+  also wraps bounded logging and typed JSON state. More generated guest host bindings and broader
+  package/runtime coverage remain.
 - **Partial:** signed package registry, dependency solver and deterministic generation manifests
-  are implemented. A resource-capped optional remote builder client exists; production remote
-  builder deployment and cross-host hermetic reproducibility remain.
+  are implemented. A resource-capped optional remote builder client exists, and Linux diagnostics
+  now check the optional service's loopback health/capacity. Production remote builder deployment
+  and cross-host hermetic reproducibility remain.
 - **Done:** signed, bounded state migrations run transactionally during activation; Btrfs rollback
   restores both generation and migrated state after a failed health gate.
 
