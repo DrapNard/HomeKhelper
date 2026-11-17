@@ -50,7 +50,22 @@ Application endpoint failover is a separate mechanism: an unreachable advertised
 be withdrawn and another authorized route selected, but this does not transfer primary authority.
 If the primary is permanently lost, the cluster remains fail-closed for policy administration;
 automatic leadership transfer and conflict resolution between competing primaries are not yet
-implemented.
+implemented. The `nodes.primary-secondary` status response reports this explicitly with
+`leadership.authority_model = fixed_primary`, `automatic_transfer = false`, and
+`transfer_state = blocked_no_fencing_provider`; quorum and fencing are marked unavailable. The
+status also identifies the `PrimaryFencingProvider` contract, says manual transfer must be
+fencing-first, and requires every configured member to acknowledge the transition. Recovery is to
+restore the configured primary. A future transfer must include an independently enforced quorum
+and persistent fencing mechanism; SQLite state on individual nodes cannot prevent a partitioned
+former primary from continuing to act as an authority.
+
+`homekhelper-module-nodes` defines the typed request/receipt and `PrimaryFencingProvider` adapter
+contract. A provider must fence the old primary persistently across provider/host reboot, verify a
+receipt bound to cluster, old/new primary, monotonic epoch and one-use operation ID (`validate`
+and `validate_binding` enforce the common fields), and block a fenced node before it may act as
+policy authority. The contract is not wired to a concrete provider or the core policy enforcement
+path yet, so the API reports transfer unsupported and accepts no manual assertion that a machine
+is powered off. There is no quorum implementation today.
 
 ## Same-origin HTTP and WebSocket application proxy
 

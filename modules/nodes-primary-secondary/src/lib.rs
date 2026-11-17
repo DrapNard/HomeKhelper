@@ -17,6 +17,25 @@ pub struct NodesPrimarySecondaryPlugin {
 }
 
 impl NodesPrimarySecondaryPlugin {
+    /// Leadership is deliberately fixed until the cluster has a real, independently enforced
+    /// fencing provider. Local SQLite state cannot safely arbitrate authority after a partition:
+    /// two isolated nodes could otherwise both believe they are the primary.
+    fn leadership_status() -> serde_json::Value {
+        serde_json::json!({
+            "authority_model": "fixed_primary",
+            "automatic_transfer": false,
+            "manual_fencing_first": true,
+            "transfer_supported": false,
+            "transfer_state": "blocked_no_fencing_provider",
+            "fencing_provider_contract": "PrimaryFencingProvider",
+            "requires_all_member_acknowledgements": true,
+            "quorum": "unavailable",
+            "fencing": "unavailable",
+            "recovery": "restore_configured_primary",
+            "reason": "leadership transfer is disabled until quorum and external fencing are available"
+        })
+    }
+
     fn status(&self) -> Result<serde_json::Value> {
         let state = self
             .state
@@ -25,15 +44,25 @@ impl NodesPrimarySecondaryPlugin {
             .clone()
             .ok_or_else(|| anyhow!("primary-secondary provider is not initialized"))?;
         match configured_mode(&state)? {
-            Some(configuration) if configuration.mode == NodeMode::MasterSlave => Ok(
-                serde_json::json!({"configured":true,"mode":"primary_secondary","local_node_id":configuration.local_node_id,"primary_node_id":configuration.master_node_id}),
-            ),
-            Some(_) => Ok(
-                serde_json::json!({"configured":false,"reason":"nodes.core is configured for mesh mode"}),
-            ),
-            None => Ok(
-                serde_json::json!({"configured":false,"reason":"nodes.core has no configuration"}),
-            ),
+            Some(configuration) if configuration.mode == NodeMode::MasterSlave => {
+                Ok(serde_json::json!({
+                    "configured": true,
+                    "mode": "primary_secondary",
+                    "local_node_id": configuration.local_node_id,
+                    "primary_node_id": configuration.master_node_id,
+                    "leadership": Self::leadership_status()
+                }))
+            }
+            Some(_) => Ok(serde_json::json!({
+                "configured": false,
+                "reason": "nodes.core is configured for mesh mode",
+                "leadership": Self::leadership_status()
+            })),
+            None => Ok(serde_json::json!({
+                "configured": false,
+                "reason": "nodes.core has no configuration",
+                "leadership": Self::leadership_status()
+            })),
         }
     }
 }
@@ -65,7 +94,14 @@ impl Plugin for NodesPrimarySecondaryPlugin {
         }]
     }
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![PluginOperation { id:"status".into(), title:"Primary-secondary status".into(), description:"Show whether nodes.core has one explicit primary policy authority. VPN transport is supplied separately.".into(), kind:OperationKind::Query, capability:"nodes.view".into(), input_example:serde_json::json!({}) }]
+        vec![PluginOperation {
+            id: "status".into(),
+            title: "Primary-secondary status".into(),
+            description: "Show the fixed policy authority and failover readiness. Leadership transfer remains blocked until a fencing provider, quorum, and member acknowledgements are available.".into(),
+            kind: OperationKind::Query,
+            capability: "nodes.view".into(),
+            input_example: serde_json::json!({}),
+        }]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         if operation == "status" && input == &serde_json::json!({}) {
@@ -129,5 +165,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status["primary_node_id"], "node-a");
+        assert_eq!(status["leadership"]["authority_model"], "fixed_primary");
+        assert_eq!(status["leadership"]["automatic_transfer"], false);
+        assert_eq!(status["leadership"]["manual_fencing_first"], true);
+        assert_eq!(status["leadership"]["transfer_supported"], false);
+        assert_eq!(
+            status["leadership"]["transfer_state"],
+            "blocked_no_fencing_provider"
+        );
+        assert_eq!(
+            status["leadership"]["fencing_provider_contract"],
+            "PrimaryFencingProvider"
+        );
+        assert_eq!(
+            status["leadership"]["requires_all_member_acknowledgements"],
+            true
+        );
+        assert_eq!(status["leadership"]["quorum"], "unavailable");
+        assert_eq!(status["leadership"]["fencing"], "unavailable");
+        assert_eq!(
+            status["leadership"]["recovery"],
+            "restore_configured_primary"
+        );
     }
 }
