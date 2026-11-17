@@ -8555,25 +8555,15 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
             }
         };
         if let Err(sync_error) = sync_directory(&target_container) {
-            match fs::rename(&target, &received_snapshot) {
-                Ok(()) => {
-                    let error = sync_error.context("sync published managed volume directory");
-                    return Err(with_copy_cleanup(
-                        error,
-                        &source_snapshot,
-                        &received_snapshot,
-                        (!target_container_preexisting)
-                            .then_some((&target_container, &target_root)),
-                        true,
-                    ));
-                }
-                Err(rollback_error) => {
-                    bail!(
-                        "managed volume was published at {} but could not be synced or staged for cleanup (sync: {sync_error}; rollback: {rollback_error}); the original source remains intact",
-                        target.display()
-                    )
-                }
-            }
+            return Err(rollback_failed_copy_publication(
+                sync_error,
+                &target,
+                &source_snapshot,
+                &received_snapshot,
+                (!target_container_preexisting).then_some((&target_container, &target_root)),
+                true,
+                delete_managed_subvolume,
+            ));
         }
         Ok(target_subvolume_uuid)
     })
@@ -9598,9 +9588,27 @@ fn with_copy_cleanup(
     newly_created_container_root: Option<(&Path, &Path)>,
     container_root_is_btrfs: bool,
 ) -> anyhow::Error {
+    with_copy_cleanup_using(
+        error,
+        source_snapshot,
+        received_snapshot,
+        newly_created_container_root,
+        container_root_is_btrfs,
+        delete_managed_subvolume,
+    )
+}
+
+fn with_copy_cleanup_using(
+    error: anyhow::Error,
+    source_snapshot: &Path,
+    received_snapshot: &Path,
+    newly_created_container_root: Option<(&Path, &Path)>,
+    container_root_is_btrfs: bool,
+    mut delete_subvolume: impl FnMut(&Path) -> Result<()>,
+) -> anyhow::Error {
     let mut cleanup_errors = Vec::new();
     for path in [source_snapshot, received_snapshot] {
-        if let Err(cleanup_error) = delete_managed_subvolume(path) {
+        if let Err(cleanup_error) = delete_subvolume(path) {
             cleanup_errors.push(format!("{}: {cleanup_error}", path.display()));
         }
     }
@@ -9621,6 +9629,31 @@ fn with_copy_cleanup(
             "temporary Btrfs migration state needs recovery: {}",
             cleanup_errors.join("; ")
         ))
+    }
+}
+
+fn rollback_failed_copy_publication(
+    sync_error: anyhow::Error,
+    published_target: &Path,
+    source_snapshot: &Path,
+    received_snapshot: &Path,
+    newly_created_container_root: Option<(&Path, &Path)>,
+    container_root_is_btrfs: bool,
+    delete_subvolume: impl FnMut(&Path) -> Result<()>,
+) -> anyhow::Error {
+    match fs::rename(published_target, received_snapshot) {
+        Ok(()) => with_copy_cleanup_using(
+            sync_error.context("sync published managed volume directory"),
+            source_snapshot,
+            received_snapshot,
+            newly_created_container_root,
+            container_root_is_btrfs,
+            delete_subvolume,
+        ),
+        Err(rollback_error) => anyhow::anyhow!(
+            "managed volume was published at {} but could not be synced or staged for cleanup (sync: {sync_error}; rollback: {rollback_error}); the original source remains intact",
+            published_target.display()
+        ),
     }
 }
 
@@ -12997,6 +13030,52 @@ mod tests {
             false,
         );
         assert!(existing_container.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_published_copy_sync_restores_source_and_removes_only_its_target() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-copy-publish-sync-failure-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("source/media-app/config");
+        let target_container = root.join("target/media-app");
+        let target = target_container.join("config");
+        let received =
+            target_container.join("homekhelper-copy-123e4567-e89b-42d3-a456-426614174000");
+        let source_snapshot =
+            root.join("source/media-app/homekhelper-copy-123e4567-e89b-42d3-a456-426614174000");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("keep"), "original source data").unwrap();
+        fs::write(target.join("copied"), "received destination data").unwrap();
+
+        let error = rollback_failed_copy_publication(
+            anyhow::anyhow!("injected directory sync failure"),
+            &target,
+            &source_snapshot,
+            &received,
+            None,
+            true,
+            |path| match fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            },
+        );
+
+        assert!(format!("{error:#}").contains("injected directory sync failure"));
+        assert_eq!(
+            fs::read_to_string(source.join("keep")).unwrap(),
+            "original source data"
+        );
+        assert!(!target.exists());
+        assert!(!received.exists());
+        assert!(target_container.is_dir());
         fs::remove_dir_all(root).unwrap();
     }
 
