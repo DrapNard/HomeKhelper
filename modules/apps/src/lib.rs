@@ -5,7 +5,7 @@ use homekhelper_plugin_api::{
     PluginTier, UiContribution,
 };
 use homekhelper_state::StateStore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::RwLock,
@@ -892,6 +892,28 @@ impl AppsPlugin {
         Ok(stacks)
     }
 
+    /// Validate stack references and persist the metadata in one SQLite transaction.
+    ///
+    /// Reading launchers/catalog entries before the write allowed a concurrent workload
+    /// retirement to remove a member after validation but before the stack was saved. Loading
+    /// both namespaces while holding the state transaction lock makes the reference check and
+    /// write one coherent transition.
+    fn upsert_stack(&self, stack: &AppStack) -> Result<()> {
+        Self::validate_stack(stack)?;
+        let serialized = serde_json::to_string(stack)?;
+        self.store()?.transaction(|transaction| {
+            let apps = read_transaction_namespace::<App>(transaction, APPS_NAMESPACE)?;
+            let catalog =
+                read_transaction_namespace::<AppCatalogEntry>(transaction, CATALOG_NAMESPACE)?;
+            Self::validate_stack_members(stack, &apps, &catalog)?;
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (STACKS_NAMESPACE, &stack.id, &serialized),
+            )?;
+            Ok(())
+        })
+    }
+
     /// Atomically detach one already-stopped/removed runtime workload from every persisted stack
     /// and remove its launcher record. Runtime and optional volume teardown are performed by the
     /// selected provider before this metadata-only transaction.
@@ -1072,6 +1094,19 @@ impl AppsPlugin {
         }
         Ok(())
     }
+}
+
+fn read_transaction_namespace<T>(
+    transaction: &rusqlite::Transaction<'_>,
+    namespace: &str,
+) -> Result<Vec<T>>
+where
+    T: DeserializeOwned,
+{
+    let mut statement =
+        transaction.prepare("SELECT value FROM kv WHERE namespace=?1 ORDER BY key")?;
+    let rows = statement.query_map([namespace], |row| row.get::<_, String>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 
 fn validate_app_package(package: &AppPackage) -> Result<()> {
@@ -1657,10 +1692,7 @@ impl Plugin for AppsPlugin {
             "list_stacks" => Ok(serde_json::to_value(self.stacks()?)?),
             "upsert_stack" => {
                 let stack: AppStack = serde_json::from_value(input)?;
-                Self::validate_stack(&stack)?;
-                Self::validate_stack_members(&stack, &self.list()?, &self.catalog()?)?;
-                self.store()?
-                    .put(STACKS_NAMESPACE, &stack.id, &serde_json::to_string(&stack)?)?;
+                self.upsert_stack(&stack)?;
                 Ok(serde_json::to_value(stack)?)
             }
             "remove_stack" => {
@@ -2229,6 +2261,57 @@ mod tests {
         let mut invalid_network = stack;
         invalid_network.network = "../host".into();
         assert!(AppsPlugin::validate_stack(&invalid_network).is_err());
+    }
+
+    #[test]
+    fn stack_membership_validation_and_write_share_one_state_transaction() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let app = app("https://media.example");
+        let catalog = catalog_entry_with_volumes(Vec::new());
+        store
+            .put(
+                APPS_NAMESPACE,
+                &app.id,
+                &serde_json::to_string(&app).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                CATALOG_NAMESPACE,
+                &catalog.id,
+                &serde_json::to_string(&catalog).unwrap(),
+            )
+            .unwrap();
+        let stack = AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: "media".into(),
+            name: "Media".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["jellyfin".into()],
+            network: "media-private".into(),
+            enabled: true,
+        };
+
+        ready(plugin.invoke("upsert_stack", serde_json::to_value(&stack).unwrap())).unwrap();
+        assert_eq!(
+            store.get(STACKS_NAMESPACE, "media").unwrap().unwrap(),
+            serde_json::to_string(&stack).unwrap(),
+        );
+
+        plugin.retire_workload_metadata("jellyfin").unwrap();
+        let mut stale_stack = stack;
+        stale_stack.name = "Stale media".into();
+        assert!(
+            ready(plugin.invoke("upsert_stack", serde_json::to_value(stale_stack).unwrap()))
+                .is_err()
+        );
+        assert!(
+            store.get(STACKS_NAMESPACE, "media").unwrap().is_none(),
+            "a failed stale-membership write does not resurrect a stack after workload retirement"
+        );
     }
 
     #[test]

@@ -12380,6 +12380,11 @@ function mergeVisibleStackMembership(existingStack, selectedAppIds, eligibleAppI
   return [...retained, ...selected.filter((id) => !previousIds.has(id))];
 }
 
+function syncVisibleStackSelection(selectedAppIds, visibleAppIds, selectedVisibleAppIds) {
+  for (const id of visibleAppIds) selectedAppIds.delete(id);
+  for (const id of selectedVisibleAppIds) selectedAppIds.add(id);
+}
+
 function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack = null) {
   root.replaceChildren();
   const editor = document.createElement('section');
@@ -12440,7 +12445,14 @@ function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack
   appIds.disabled = existingStack?.runtime === 'apple_container';
   const appsById = new Map(apps.map((app) => [app.id, app]));
   let eligibleAppIds = new Set();
+  const selectedAppIds = new Set(existingStack?.app_ids || []);
+  let visibleAppIds = new Set();
   const updateEligibleApps = () => {
+    syncVisibleStackSelection(
+      selectedAppIds,
+      visibleAppIds,
+      [...appIds.selectedOptions].map((option) => option.value),
+    );
     appIds.replaceChildren();
     const stackNetwork = String(form.elements.network?.value || '').trim();
     const eligible = catalog.filter(
@@ -12456,12 +12468,19 @@ function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack
       const option = document.createElement('option');
       option.value = entry.id;
       option.textContent = appsById.get(entry.id).name;
-      option.selected = existingStack?.app_ids.includes(entry.id) || false;
+      option.selected = selectedAppIds.has(entry.id);
       appIds.append(option);
     }
+    visibleAppIds = eligibleAppIds;
     appIds.required = eligible.length > 0;
     appIds.disabled = existingStack?.runtime === 'apple_container' || eligible.length === 0;
   };
+  appIds.onchange = () =>
+    syncVisibleStackSelection(
+      selectedAppIds,
+      visibleAppIds,
+      [...appIds.selectedOptions].map((option) => option.value),
+    );
   runtime.onchange = updateEligibleApps;
   form.elements.network.oninput = updateEligibleApps;
   updateEligibleApps();

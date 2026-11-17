@@ -5,6 +5,40 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const selectionStart = source.indexOf('function syncVisibleStackSelection(');
+const selectionEnd = source.indexOf('\nfunction renderStackEditor(', selectionStart);
+assert.ok(
+  selectionStart >= 0 && selectionEnd > selectionStart,
+  'stack selection helper is present',
+);
+const selectionContext = vm.createContext({});
+vm.runInContext(source.slice(selectionStart, selectionEnd), selectionContext);
+const selectedApps = new Set(['visible-app', 'hidden-app']);
+selectionContext.syncVisibleStackSelection(selectedApps, new Set(['visible-app']), ['visible-app']);
+assert.deepEqual(
+  [...selectedApps].sort(),
+  ['hidden-app', 'visible-app'],
+  'editing a visible selection preserves members hidden by a changing filter',
+);
+selectionContext.syncVisibleStackSelection(selectedApps, new Set(['visible-app']), []);
+assert.deepEqual(
+  [...selectedApps],
+  ['hidden-app'],
+  'deselecting an app removes it from retained selection state',
+);
+selectionContext.syncVisibleStackSelection(selectedApps, new Set(['hidden-app']), ['hidden-app']);
+assert.deepEqual(
+  [...selectedApps],
+  ['hidden-app'],
+  'a selection is restored when the app becomes visible again',
+);
+const stackEditorStart = source.indexOf('function renderStackEditor(');
+const stackEditorEnd = source.indexOf('\nfunction managerHeading(', stackEditorStart);
+const stackEditor = source.slice(stackEditorStart, stackEditorEnd);
+assert.ok(stackEditor.includes('const selectedAppIds = new Set(existingStack?.app_ids || []);'));
+assert.ok(stackEditor.includes('appIds.onchange = () =>'));
+assert.ok(stackEditor.includes('option.selected = selectedAppIds.has(entry.id);'));
+
 const preflightStart = source.indexOf('async function preflightStackDecommission(');
 const preflightEnd = source.indexOf('\nfunction planStackManagedVolumePurge(', preflightStart);
 assert.ok(preflightStart >= 0 && preflightEnd > preflightStart, 'preflight helper is present');
