@@ -4012,7 +4012,15 @@ fn issue_container_device_grant(
     device_plan_hash: &str,
 ) -> anyhow::Result<(String, u64)> {
     let token = uuid::Uuid::new_v4().to_string();
-    let expires_at_unix = current_unix().saturating_add(CONTAINER_DEVICE_GRANT_TTL.as_secs());
+    // Device grants are already much shorter-lived than the general host elevation. Keep that
+    // stricter cap, while respecting an administrator-configured shorter step-up lifetime too.
+    // The grant remains additionally sealed to the exact app, device plan, user, and session.
+    let lifetime_seconds = state
+        .current_host_access_policy()?
+        .lifetime_seconds()
+        .min(CONTAINER_DEVICE_GRANT_TTL.as_secs());
+    let lifetime = Duration::from_secs(lifetime_seconds);
+    let expires_at_unix = current_unix().saturating_add(lifetime_seconds);
     let mut access = state
         .container_device_access
         .lock()
@@ -4028,7 +4036,7 @@ fn issue_container_device_grant(
             session_hash: session_hash.to_owned(),
             app_id: app_id.to_owned(),
             device_plan_hash: device_plan_hash.to_owned(),
-            expires_at: Instant::now() + CONTAINER_DEVICE_GRANT_TTL,
+            expires_at: Instant::now() + lifetime,
         },
     );
     Ok((token, expires_at_unix))
@@ -13213,6 +13221,48 @@ mod tests {
         )
         .await;
         assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn device_grant_lifetime_obeys_the_shared_admin_step_up_policy() {
+        let core = Arc::new(Core::new(
+            homekhelper_state::StateStore::open(":memory:").unwrap(),
+        ));
+        let state = ApiState::new(core, false, true).with_host_access_policy(
+            HostAccessPolicy::new(30, SecondFactorRequirement::Required).unwrap(),
+        );
+        let subject = Subject::bootstrap_admin();
+        let cookie = "browser-session";
+        let devices = [ScopedContainerDevice {
+            host_path: "/dev/dri/renderD128".into(),
+            read_only: true,
+        }];
+        let now = current_unix();
+        let (token, expires_at_unix) = issue_container_device_grant(
+            &state,
+            &subject,
+            &secret_digest(cookie.as_bytes()),
+            "jellyfin",
+            &container_device_plan_hash("jellyfin", &devices).unwrap().1,
+        )
+        .unwrap();
+
+        assert!(expires_at_unix > now);
+        assert!(
+            expires_at_unix <= now + 30,
+            "the scoped device grant must not outlive the configured elevation window"
+        );
+        let issued_at = Instant::now();
+        let access = state.container_device_access.lock().unwrap();
+        let stored = access
+            .grants
+            .get(&secret_digest(token.as_bytes()))
+            .expect("issued one-shot grant remains stored until used");
+        assert!(stored.expires_at > issued_at);
+        assert!(
+            stored.expires_at <= issued_at + Duration::from_secs(30),
+            "the server-side expiry used by validation must honor the same configured window"
+        );
     }
 
     #[test]
