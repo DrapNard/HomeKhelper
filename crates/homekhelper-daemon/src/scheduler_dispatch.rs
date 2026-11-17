@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use homekhelper_auth::{Subject, UserRecord};
-use homekhelper_core::{Core, ScheduledJob};
+use homekhelper_core::{Core, ScheduledJob, ScheduledJobStatus};
 use homekhelper_plugin_api::{
     InvocationAuthorizationDecision, InvocationContext, OperationKind, ScheduledPluginOperation,
 };
@@ -26,11 +26,72 @@ pub async fn run(core: Arc<Core>) -> Result<()> {
     }
 }
 
+pub fn recover_abandoned(core: &Core) -> Result<()> {
+    for job in core.scheduler.running_jobs()? {
+        let resource = serde_json::from_value::<ScheduledPluginOperation>(job.payload.clone())
+            .map(|payload| payload.resource)
+            .unwrap_or_else(|_| "scheduler".into());
+        // Audit first. If this write fails, startup stops and the job remains running so the next
+        // startup can make the interruption durable before terminalizing it.
+        core.audit.record(
+            &job.owner,
+            &resource,
+            "scheduler.interrupted",
+            false,
+            "daemon restarted while the job was running; the operation will not be replayed",
+        )?;
+        core.scheduler.mark_interrupted(&job.id, unix_now())?;
+    }
+    Ok(())
+}
+
 async fn dispatch_one(core: &Arc<Core>, job: ScheduledJob) -> Result<()> {
     dispatch_one_with_timeout(core, job, SCHEDULED_PLUGIN_OPERATION_TIMEOUT).await
 }
 
 async fn dispatch_one_with_timeout(
+    core: &Arc<Core>,
+    job: ScheduledJob,
+    operation_timeout: Duration,
+) -> Result<()> {
+    anyhow::ensure!(
+        job.status == ScheduledJobStatus::Running
+            && core.scheduler.jobs()?.iter().any(|stored| stored == &job),
+        "scheduled operation must be durably claimed before dispatch"
+    );
+    let job_id = job.id.clone();
+    let owner = job.owner.clone();
+    let resource = serde_json::from_value::<ScheduledPluginOperation>(job.payload.clone())
+        .map(|payload| payload.resource)
+        .unwrap_or_else(|_| "scheduler".into());
+    let execution = dispatch_one_inner_with_timeout(core, job, operation_timeout).await;
+    let succeeded = execution.is_ok();
+    // Keep a durable audit record before the terminal state transition. If audit is unavailable,
+    // leave the job running so startup recovery records it as interrupted; never retry it.
+    core.audit.record(
+        &owner,
+        &resource,
+        "scheduler.terminal",
+        succeeded,
+        if succeeded {
+            "scheduled operation reached a terminal success state"
+        } else {
+            "scheduled operation reached a terminal failure state; no retry will be attempted"
+        },
+    )?;
+    core.scheduler.finish(
+        &job_id,
+        if succeeded {
+            ScheduledJobStatus::Succeeded
+        } else {
+            ScheduledJobStatus::Failed
+        },
+        unix_now(),
+    )?;
+    execution
+}
+
+async fn dispatch_one_inner_with_timeout(
     core: &Arc<Core>,
     job: ScheduledJob,
     operation_timeout: Duration,
@@ -377,11 +438,11 @@ mod tests {
                 effect: homekhelper_core::AclEffect::Allow,
             })
             .unwrap();
-        let job = ScheduledJob {
-            id: Uuid::new_v4().to_string(),
-            owner: user.id.to_string(),
-            run_at_unix: 1,
-            payload: serde_json::to_value(ScheduledPluginOperation {
+        let job = ScheduledJob::pending(
+            Uuid::new_v4().to_string(),
+            user.id.to_string(),
+            1,
+            serde_json::to_value(ScheduledPluginOperation {
                 version: ScheduledPluginOperation::VERSION,
                 plugin_id: "scheduler.test".into(),
                 operation_id: "run".into(),
@@ -390,7 +451,7 @@ mod tests {
                 input: json!({"self_reschedule": true}),
             })
             .unwrap(),
-        };
+        );
         core.scheduler.schedule(job.clone()).unwrap();
         let claimed = core.scheduler.claim_due(1).unwrap();
         assert_eq!(claimed.len(), 1);
@@ -400,10 +461,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let next_run = core.scheduler.jobs().unwrap();
-        assert_eq!(next_run.len(), 1);
-        assert_eq!(next_run[0].owner, user.id.to_string());
-        assert!(next_run[0].run_at_unix > unix_now());
+        let jobs = core.scheduler.jobs().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].status, ScheduledJobStatus::Succeeded);
+        let next_run = jobs
+            .iter()
+            .find(|job| job.status == ScheduledJobStatus::Pending)
+            .unwrap();
+        assert_eq!(next_run.owner, user.id.to_string());
+        assert!(next_run.run_at_unix > unix_now());
 
         core.policy
             .upsert_rule(&homekhelper_core::AclRule {
@@ -424,6 +490,13 @@ mod tests {
                 .is_err()
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            core.scheduler
+                .jobs()
+                .unwrap()
+                .iter()
+                .any(|job| job.status == ScheduledJobStatus::Failed)
+        );
         assert!(
             core.audit
                 .list(10)
@@ -447,11 +520,11 @@ mod tests {
         );
 
         core.policy.remove_rule("scheduler-deny").unwrap();
-        let timeout_job = ScheduledJob {
-            id: Uuid::new_v4().to_string(),
-            owner: user.id.to_string(),
-            run_at_unix: 1,
-            payload: serde_json::to_value(ScheduledPluginOperation {
+        let timeout_job = ScheduledJob::pending(
+            Uuid::new_v4().to_string(),
+            user.id.to_string(),
+            1,
+            serde_json::to_value(ScheduledPluginOperation {
                 version: ScheduledPluginOperation::VERSION,
                 plugin_id: "scheduler.test".into(),
                 operation_id: "run".into(),
@@ -460,7 +533,8 @@ mod tests {
                 input: json!({"slow": true}),
             })
             .unwrap(),
-        };
+        );
+        let timeout_job_id = timeout_job.id.clone();
         core.scheduler.schedule(timeout_job).unwrap();
         let claimed_timeout = core.scheduler.claim_due(1).unwrap();
         assert_eq!(claimed_timeout.len(), 1);
@@ -470,7 +544,16 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(core.scheduler.jobs().unwrap().is_empty());
+        assert_eq!(
+            core.scheduler
+                .jobs()
+                .unwrap()
+                .into_iter()
+                .find(|job| job.id == timeout_job_id)
+                .unwrap()
+                .status,
+            ScheduledJobStatus::Failed
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(core.audit.list(10).unwrap().iter().any(|record| {
             record.action == "scheduler.result"
@@ -479,5 +562,40 @@ mod tests {
         }));
         core.plugins.shutdown().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_recovery_audits_and_marks_abandoned_jobs_interrupted() {
+        let core = Core::new(StateStore::open(":memory:").unwrap());
+        let job = ScheduledJob::pending(
+            Uuid::new_v4().to_string(),
+            "abandoned-owner",
+            1,
+            serde_json::to_value(ScheduledPluginOperation {
+                version: ScheduledPluginOperation::VERSION,
+                plugin_id: "scheduler.test".into(),
+                operation_id: "run".into(),
+                resource: "plugin:scheduler.test".into(),
+                capability: "scheduler.test.run".into(),
+                input: json!({}),
+            })
+            .unwrap(),
+        );
+        core.scheduler.schedule(job.clone()).unwrap();
+        assert_eq!(core.scheduler.claim_due(1).unwrap().len(), 1);
+
+        recover_abandoned(&core).unwrap();
+
+        let recovered = core.scheduler.jobs().unwrap().pop().unwrap();
+        assert_eq!(recovered.id, job.id);
+        assert_eq!(recovered.status, ScheduledJobStatus::Interrupted);
+        assert!(core.scheduler.claim_due(u64::MAX).unwrap().is_empty());
+        assert!(
+            core.audit
+                .list(10)
+                .unwrap()
+                .iter()
+                .any(|record| { record.action == "scheduler.interrupted" && !record.allowed })
+        );
     }
 }

@@ -254,9 +254,21 @@ fn current_unix() -> u64 {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledJobStatus {
+    #[default]
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+}
+
 /// A durable, one-shot job owned by a core service or plugin. Recurrence is intentionally not
 /// represented here: it needs explicit missed-run and time-zone semantics rather than a hidden
-/// periodic polling loop.
+/// periodic polling loop. Jobs persist their state so a daemon restart cannot silently lose a
+/// claimed command or replay an operation with uncertain side effects.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ScheduledJob {
     pub id: String,
@@ -264,11 +276,37 @@ pub struct ScheduledJob {
     pub run_at_unix: u64,
     #[serde(default)]
     pub payload: serde_json::Value,
+    #[serde(default)]
+    pub status: ScheduledJobStatus,
+    #[serde(default)]
+    pub started_at_unix: Option<u64>,
+    #[serde(default)]
+    pub finished_at_unix: Option<u64>,
+}
+
+impl ScheduledJob {
+    pub fn pending(
+        id: impl Into<String>,
+        owner: impl Into<String>,
+        run_at_unix: u64,
+        payload: serde_json::Value,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            owner: owner.into(),
+            run_at_unix,
+            payload,
+            status: ScheduledJobStatus::Pending,
+            started_at_unix: None,
+            finished_at_unix: None,
+        }
+    }
 }
 
 /// Persistent, event-driven scheduling primitive. It starts no task or thread itself; a service
-/// that owns executable jobs calls `wait_for_due` and then atomically `claim_due`. Consequently an
-/// installation with no scheduled work has no wake-up loop or runtime CPU cost.
+/// that owns executable jobs calls `wait_for_due` and then atomically `claim_due`. Claimed jobs
+/// remain durable in `running` state until the executor calls `finish`; abandoned running jobs
+/// can be marked `interrupted` during startup and are never replayed automatically.
 #[derive(Clone)]
 pub struct Scheduler {
     state: StateStore,
@@ -285,24 +323,92 @@ impl Scheduler {
 
     pub fn schedule(&self, job: ScheduledJob) -> Result<()> {
         validate_scheduled_job(&job)?;
-        let existing = self.state.get(SCHEDULED_JOBS_NAMESPACE, &job.id)?;
-        if existing.is_none()
-            && self.state.list(SCHEDULED_JOBS_NAMESPACE)?.len() >= MAX_SCHEDULED_JOBS
-        {
-            anyhow::bail!("scheduled job limit reached")
-        }
-        self.state.put(
-            SCHEDULED_JOBS_NAMESPACE,
-            &job.id,
-            &serde_json::to_string(&job)?,
-        )?;
+        anyhow::ensure!(
+            job.status == ScheduledJobStatus::Pending,
+            "new scheduled jobs must start pending"
+        );
+        self.state.transaction(|transaction| {
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+            let rows = statement.query_map([SCHEDULED_JOBS_NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut count = 0_usize;
+            let mut terminal = Vec::new();
+            for row in rows {
+                let (key, value) = row?;
+                if key == job.id {
+                    anyhow::bail!("scheduled job identifier already exists")
+                }
+                let stored: ScheduledJob = serde_json::from_str(&value)?;
+                if stored.id != key {
+                    anyhow::bail!("scheduled job state key does not match its identifier")
+                }
+                validate_scheduled_job(&stored)?;
+                count += 1;
+                if matches!(
+                    stored.status,
+                    ScheduledJobStatus::Succeeded
+                        | ScheduledJobStatus::Failed
+                        | ScheduledJobStatus::Interrupted
+                ) {
+                    terminal.push((stored.finished_at_unix.unwrap_or_default(), key));
+                }
+            }
+            drop(statement);
+            terminal.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+            for (_, key) in terminal {
+                if count < MAX_SCHEDULED_JOBS {
+                    break;
+                }
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (SCHEDULED_JOBS_NAMESPACE, key),
+                )?;
+                count -= 1;
+            }
+            if count >= MAX_SCHEDULED_JOBS {
+                anyhow::bail!("scheduled job limit reached")
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (
+                    SCHEDULED_JOBS_NAMESPACE,
+                    &job.id,
+                    serde_json::to_string(&job)?,
+                ),
+            )?;
+            Ok(())
+        })?;
         self.changed.notify_one();
         Ok(())
     }
 
     pub fn cancel(&self, id: &str) -> Result<()> {
         validate_scheduled_identifier("scheduled job id", id)?;
-        self.state.delete(SCHEDULED_JOBS_NAMESPACE, id)?;
+        self.state.transaction(|transaction| {
+            let stored: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (SCHEDULED_JOBS_NAMESPACE, id),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(stored) = stored else {
+                return Ok(());
+            };
+            let job: ScheduledJob = serde_json::from_str(&stored)?;
+            validate_scheduled_job(&job)?;
+            anyhow::ensure!(
+                job.status == ScheduledJobStatus::Pending,
+                "only pending scheduled jobs can be cancelled"
+            );
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (SCHEDULED_JOBS_NAMESPACE, id),
+            )?;
+            Ok(())
+        })?;
         self.changed.notify_one();
         Ok(())
     }
@@ -312,7 +418,14 @@ impl Scheduler {
             .state
             .list(SCHEDULED_JOBS_NAMESPACE)?
             .into_iter()
-            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .map(|(key, value)| {
+                let job: ScheduledJob = serde_json::from_str(&value)?;
+                if job.id != key {
+                    anyhow::bail!("scheduled job state key does not match its identifier")
+                }
+                validate_scheduled_job(&job)?;
+                Ok(job)
+            })
             .collect::<Result<Vec<ScheduledJob>>>()?;
         jobs.sort_by(|left, right| {
             left.run_at_unix
@@ -322,10 +435,10 @@ impl Scheduler {
         Ok(jobs)
     }
 
-    /// Remove and return every job due at `now_unix` in one SQLite transaction. A second worker
-    /// therefore cannot execute the same persisted job after the first worker has claimed it.
+    /// Atomically transition every due pending job to `running` and return it. Running state is
+    /// persisted before plugin code executes; a second worker cannot claim the same job.
     pub fn claim_due(&self, now_unix: u64) -> Result<Vec<ScheduledJob>> {
-        self.state.transaction(|transaction| {
+        let due = self.state.transaction(|transaction| {
             let mut statement =
                 transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
             let rows = statement.query_map([SCHEDULED_JOBS_NAMESPACE], |row| {
@@ -339,15 +452,24 @@ impl Scheduler {
                     anyhow::bail!("scheduled job state key does not match its identifier")
                 }
                 validate_scheduled_job(&job)?;
-                if job.run_at_unix <= now_unix {
-                    due.push(job);
+                if job.status == ScheduledJobStatus::Pending && job.run_at_unix <= now_unix {
+                    let mut running = job;
+                    running.status = ScheduledJobStatus::Running;
+                    running.started_at_unix = Some(now_unix);
+                    running.finished_at_unix = None;
+                    validate_scheduled_job(&running)?;
+                    due.push(running);
                 }
             }
             drop(statement);
             for job in &due {
                 transaction.execute(
-                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
-                    (SCHEDULED_JOBS_NAMESPACE, &job.id),
+                    "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                    (
+                        SCHEDULED_JOBS_NAMESPACE,
+                        &job.id,
+                        serde_json::to_string(job)?,
+                    ),
                 )?;
             }
             due.sort_by(|left, right| {
@@ -356,7 +478,96 @@ impl Scheduler {
                     .then_with(|| left.id.cmp(&right.id))
             });
             Ok(due)
-        })
+        })?;
+        if !due.is_empty() {
+            self.changed.notify_one();
+        }
+        Ok(due)
+    }
+
+    /// Persist a terminal result for a job that is currently running. Jobs are not retried after
+    /// either terminal outcome; a caller that crashes before this transition leaves a recoverable
+    /// running record which startup marks interrupted.
+    pub fn finish(
+        &self,
+        id: &str,
+        status: ScheduledJobStatus,
+        finished_at_unix: u64,
+    ) -> Result<ScheduledJob> {
+        anyhow::ensure!(
+            matches!(
+                status,
+                ScheduledJobStatus::Succeeded | ScheduledJobStatus::Failed
+            ),
+            "scheduled job finish state must be succeeded or failed"
+        );
+        validate_scheduled_identifier("scheduled job id", id)?;
+        let job = self.state.transaction(|transaction| {
+            let stored: String = transaction.query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (SCHEDULED_JOBS_NAMESPACE, id),
+                |row| row.get(0),
+            )?;
+            let mut job: ScheduledJob = serde_json::from_str(&stored)?;
+            if job.id != id {
+                anyhow::bail!("scheduled job state key does not match its identifier")
+            }
+            validate_scheduled_job(&job)?;
+            anyhow::ensure!(
+                job.status == ScheduledJobStatus::Running,
+                "only running scheduled jobs can be finished"
+            );
+            job.status = status;
+            job.finished_at_unix = Some(finished_at_unix);
+            validate_scheduled_job(&job)?;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (SCHEDULED_JOBS_NAMESPACE, id, serde_json::to_string(&job)?),
+            )?;
+            Ok(job)
+        })?;
+        self.changed.notify_one();
+        Ok(job)
+    }
+
+    pub fn running_jobs(&self) -> Result<Vec<ScheduledJob>> {
+        Ok(self
+            .jobs()?
+            .into_iter()
+            .filter(|job| job.status == ScheduledJobStatus::Running)
+            .collect())
+    }
+
+    /// Mark one abandoned running job interrupted after its startup audit record has been stored.
+    /// This state is terminal and is never eligible for `claim_due`.
+    pub fn mark_interrupted(&self, id: &str, finished_at_unix: u64) -> Result<ScheduledJob> {
+        validate_scheduled_identifier("scheduled job id", id)?;
+        let job = self.state.transaction(|transaction| {
+            let stored: String = transaction.query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (SCHEDULED_JOBS_NAMESPACE, id),
+                |row| row.get(0),
+            )?;
+            let mut job: ScheduledJob = serde_json::from_str(&stored)?;
+            if job.id != id {
+                anyhow::bail!("scheduled job state key does not match its identifier")
+            }
+            validate_scheduled_job(&job)?;
+            anyhow::ensure!(
+                job.status == ScheduledJobStatus::Running,
+                "only running scheduled jobs can be marked interrupted"
+            );
+            job.status = ScheduledJobStatus::Interrupted;
+            job.finished_at_unix = Some(finished_at_unix);
+            validate_scheduled_job(&job)?;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (SCHEDULED_JOBS_NAMESPACE, id, serde_json::to_string(&job)?),
+            )?;
+            Ok(job)
+        })?;
+        self.changed.notify_one();
+        Ok(job)
     }
 
     /// Sleep only until the earliest pending job, or wake immediately when schedule/cancel
@@ -366,7 +577,12 @@ impl Scheduler {
             // Create the waiter before reading state so an update between the read and await
             // leaves a Notify permit and cannot strand the scheduler.
             let changed = self.changed.notified();
-            let next_due = self.jobs()?.first().map(|job| job.run_at_unix);
+            let next_due = self
+                .jobs()?
+                .into_iter()
+                .filter(|job| job.status == ScheduledJobStatus::Pending)
+                .map(|job| job.run_at_unix)
+                .min();
             let now = current_unix();
             match next_due {
                 Some(run_at) if run_at <= now => return Ok(()),
@@ -400,6 +616,22 @@ fn validate_scheduled_job(job: &ScheduledJob) -> Result<()> {
     validate_scheduled_identifier("scheduled job owner", &job.owner)?;
     if serde_json::to_vec(&job.payload)?.len() > MAX_SCHEDULED_JOB_PAYLOAD_BYTES {
         anyhow::bail!("scheduled job payload exceeds its bound")
+    }
+    let timestamps_valid = match job.status {
+        ScheduledJobStatus::Pending => {
+            job.started_at_unix.is_none() && job.finished_at_unix.is_none()
+        }
+        ScheduledJobStatus::Running => {
+            job.started_at_unix.is_some() && job.finished_at_unix.is_none()
+        }
+        ScheduledJobStatus::Succeeded
+        | ScheduledJobStatus::Failed
+        | ScheduledJobStatus::Interrupted => {
+            job.started_at_unix.is_some() && job.finished_at_unix.is_some()
+        }
+    };
+    if !timestamps_valid {
+        anyhow::bail!("scheduled job lifecycle timestamps do not match its state")
     }
     Ok(())
 }
@@ -2695,20 +2927,20 @@ mod tests {
         let state = StateStore::open(":memory:").unwrap();
         let scheduler = Scheduler::new(state.clone());
         scheduler
-            .schedule(ScheduledJob {
-                id: "later".into(),
-                owner: "backup.core".into(),
-                run_at_unix: 200,
-                payload: serde_json::json!({"destination":"usb"}),
-            })
+            .schedule(ScheduledJob::pending(
+                "later",
+                "backup.core",
+                200,
+                serde_json::json!({"destination":"usb"}),
+            ))
             .unwrap();
         scheduler
-            .schedule(ScheduledJob {
-                id: "first".into(),
-                owner: "backup.core".into(),
-                run_at_unix: 100,
-                payload: serde_json::Value::Null,
-            })
+            .schedule(ScheduledJob::pending(
+                "first",
+                "backup.core",
+                100,
+                serde_json::Value::Null,
+            ))
             .unwrap();
         let reloaded = Scheduler::new(state);
         assert_eq!(
@@ -2730,7 +2962,79 @@ mod tests {
             ["first"]
         );
         assert!(reloaded.claim_due(100).unwrap().is_empty());
-        assert_eq!(reloaded.jobs().unwrap()[0].id, "later");
+        assert_eq!(reloaded.jobs().unwrap()[0].id, "first");
+        assert_eq!(
+            reloaded.jobs().unwrap()[0].status,
+            ScheduledJobStatus::Running
+        );
+        assert_eq!(reloaded.jobs().unwrap()[1].id, "later");
+        reloaded
+            .finish("first", ScheduledJobStatus::Succeeded, 150)
+            .unwrap();
+        assert_eq!(
+            reloaded.jobs().unwrap()[0].status,
+            ScheduledJobStatus::Succeeded
+        );
+    }
+
+    #[test]
+    fn scheduler_restart_marks_abandoned_work_interrupted_without_replay() {
+        let root =
+            std::env::temp_dir().join(format!("homekhelper-scheduler-restart-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("state.sqlite");
+        let state = StateStore::open(&database).unwrap();
+        let scheduler = Scheduler::new(state.clone());
+        scheduler
+            .schedule(ScheduledJob::pending(
+                "restart-job",
+                "user-id",
+                10,
+                serde_json::Value::Null,
+            ))
+            .unwrap();
+        assert_eq!(scheduler.claim_due(10).unwrap().len(), 1);
+
+        drop(scheduler);
+        drop(state);
+
+        let restarted_state = StateStore::open(&database).unwrap();
+        let restarted = Scheduler::new(restarted_state.clone());
+        let running = restarted.running_jobs().unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].status, ScheduledJobStatus::Running);
+        restarted.mark_interrupted("restart-job", 20).unwrap();
+
+        drop(restarted);
+        drop(restarted_state);
+
+        let recovered_state = StateStore::open(&database).unwrap();
+        let recovered = Scheduler::new(recovered_state);
+        let job = recovered.jobs().unwrap().pop().unwrap();
+        assert_eq!(job.status, ScheduledJobStatus::Interrupted);
+        assert_eq!(job.started_at_unix, Some(10));
+        assert_eq!(job.finished_at_unix, Some(20));
+        assert!(recovered.claim_due(u64::MAX).unwrap().is_empty());
+        drop(recovered);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scheduler_migrates_jobs_without_lifecycle_fields_to_pending() {
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                SCHEDULED_JOBS_NAMESPACE,
+                "legacy-job",
+                r#"{"id":"legacy-job","owner":"backup.core","run_at_unix":5,"payload":null}"#,
+            )
+            .unwrap();
+        let scheduler = Scheduler::new(state);
+        let legacy = scheduler.jobs().unwrap().pop().unwrap();
+        assert_eq!(legacy.status, ScheduledJobStatus::Pending);
+        assert_eq!(legacy.started_at_unix, None);
+        assert_eq!(legacy.finished_at_unix, None);
+        assert_eq!(scheduler.claim_due(5).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -2740,12 +3044,12 @@ mod tests {
         let task = tokio::spawn(async move { waiter.wait_for_due().await });
         tokio::task::yield_now().await;
         scheduler
-            .schedule(ScheduledJob {
-                id: "immediate".into(),
-                owner: "test.core".into(),
-                run_at_unix: current_unix(),
-                payload: serde_json::Value::Null,
-            })
+            .schedule(ScheduledJob::pending(
+                "immediate",
+                "test.core",
+                current_unix(),
+                serde_json::Value::Null,
+            ))
             .unwrap();
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -2764,6 +3068,9 @@ mod tests {
                     owner: "test.core".into(),
                     run_at_unix: 1,
                     payload: serde_json::Value::Null,
+                    status: ScheduledJobStatus::Pending,
+                    started_at_unix: None,
+                    finished_at_unix: None,
                 })
                 .is_err()
         );
@@ -2774,6 +3081,9 @@ mod tests {
                     owner: "test.core".into(),
                     run_at_unix: 1,
                     payload: serde_json::Value::String("x".repeat(MAX_SCHEDULED_JOB_PAYLOAD_BYTES)),
+                    status: ScheduledJobStatus::Pending,
+                    started_at_unix: None,
+                    finished_at_unix: None,
                 })
                 .is_err()
         );

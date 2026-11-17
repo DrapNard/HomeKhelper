@@ -567,6 +567,11 @@ fn validate_plugin_install_generation(
     expected_generation_id: uuid::Uuid,
     staged_directory: &Path,
 ) -> Result<()> {
+    if expected_generation_id.is_nil()
+        || base.is_some_and(|base| base.manifest.unsigned.id == expected_generation_id)
+    {
+        anyhow::bail!("plugin install must produce a distinct non-nil generation ID")
+    }
     let requirement = semver::VersionReq::parse(version_requirement)
         .context("plugin install version requirement is invalid")?;
     let manifest_path = staged_directory.join("generation.json");
@@ -2075,6 +2080,7 @@ async fn main() -> Result<()> {
     )?;
     let state_store = StateStore::open(&config.state_path)?;
     let core = Arc::new(Core::new(state_store.clone()));
+    scheduler_dispatch::recover_abandoned(&core)?;
     let external_plugins = match generation {
         Some(generation) => Some(Arc::new(GenerationPluginController::new(
             Arc::clone(&core),
@@ -3106,6 +3112,27 @@ mod tests {
                 &candidate.directory,
             )
             .is_ok()
+        );
+
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^1",
+                base.manifest.unsigned.id,
+                &candidate.directory,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^1",
+                uuid::Uuid::nil(),
+                &candidate.directory,
+            )
+            .is_err()
         );
 
         let missing_requested = signed_generation_fixture(

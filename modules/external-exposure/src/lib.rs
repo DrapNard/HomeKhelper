@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use homekhelper_module_reverse_proxy::{ExposureMode, Publication, load_publications};
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
-    PluginOperationScheduleRequest, PluginTier, UiContribution,
+    PluginOperationScheduleRequest, PluginTier, ScheduledPluginOperationStatus, UiContribution,
 };
 use homekhelper_privileged::{ExternalFirewallBinding, PrivilegedRequest, PrivilegedResponse};
 use homekhelper_state::StateStore;
@@ -1068,14 +1068,29 @@ impl ExternalExposurePlugin {
             {
                 continue;
             }
-            if !context
-                .scheduled_plugin_operation_pending(&consent.scheduled_job_id)
-                .await?
-            {
-                self.mark_auto_renew_attention(
-                    &status.exposure_id,
-                    "Scheduled PCP renewal did not complete; reconcile the lease and re-enable consent",
-                )?;
+            let job_status = context
+                .scheduled_plugin_operation_status(&consent.scheduled_job_id)
+                .await?;
+            let attention = match job_status {
+                Some(
+                    ScheduledPluginOperationStatus::Pending
+                    | ScheduledPluginOperationStatus::Running,
+                ) => None,
+                Some(ScheduledPluginOperationStatus::Failed) => {
+                    Some("Scheduled PCP renewal failed; reconcile the lease and re-enable consent")
+                }
+                Some(ScheduledPluginOperationStatus::Interrupted) => Some(
+                    "Scheduled PCP renewal was interrupted; reconcile the lease and re-enable consent",
+                ),
+                Some(ScheduledPluginOperationStatus::Succeeded) => Some(
+                    "Scheduled PCP renewal completed without updating its consent; reconcile and re-enable",
+                ),
+                None => Some(
+                    "Scheduled PCP renewal is missing; reconcile the lease and re-enable consent",
+                ),
+            };
+            if let Some(reason) = attention {
+                self.mark_auto_renew_attention(&status.exposure_id, reason)?;
             }
         }
         let mut plan = self.plan()?;
@@ -1737,7 +1752,7 @@ mod tests {
     #[derive(Default)]
     struct LoopbackScheduler {
         jobs: Mutex<Vec<PluginOperationScheduleRequest>>,
-        pending: Mutex<std::collections::BTreeSet<String>>,
+        statuses: Mutex<std::collections::BTreeMap<String, ScheduledPluginOperationStatus>>,
     }
 
     #[async_trait]
@@ -1753,17 +1768,23 @@ mod tests {
             let mut jobs = self.jobs.lock().unwrap();
             let job_id = format!("loopback-job-{}", jobs.len() + 1);
             jobs.push(request);
-            self.pending.lock().unwrap().insert(job_id.clone());
+            self.statuses
+                .lock()
+                .unwrap()
+                .insert(job_id.clone(), ScheduledPluginOperationStatus::Pending);
             Ok(job_id)
         }
 
         async fn cancel_scheduled_plugin_operation(&self, job_id: &str) -> Result<()> {
-            self.pending.lock().unwrap().remove(job_id);
+            self.statuses.lock().unwrap().remove(job_id);
             Ok(())
         }
 
-        async fn scheduled_plugin_operation_pending(&self, job_id: &str) -> Result<bool> {
-            Ok(self.pending.lock().unwrap().contains(job_id))
+        async fn scheduled_plugin_operation_status(
+            &self,
+            job_id: &str,
+        ) -> Result<Option<ScheduledPluginOperationStatus>> {
+            Ok(self.statuses.lock().unwrap().get(job_id).cloned())
         }
     }
 
@@ -2352,11 +2373,18 @@ mod tests {
         );
         assert!(first_job.run_at_unix > unix_time_seconds());
 
-        scheduler.pending.lock().unwrap().remove("loopback-job-1");
+        scheduler.statuses.lock().unwrap().insert(
+            "loopback-job-1".into(),
+            ScheduledPluginOperationStatus::Running,
+        );
         plugin
             .invoke_with_context("renew_pcp", first_job.input, context.clone())
             .await
             .unwrap();
+        scheduler.statuses.lock().unwrap().insert(
+            "loopback-job-1".into(),
+            ScheduledPluginOperationStatus::Succeeded,
+        );
 
         assert_eq!(
             nat.renewals.lock().unwrap().as_slice(),
@@ -2394,7 +2422,65 @@ mod tests {
         consent.scheduled_at_unix = unix_time_seconds()
             .saturating_sub(PCP_RENEWAL_COMPLETION_GRACE_SECONDS.saturating_add(1));
         plugin.save_auto_renew_consent("photos", &consent).unwrap();
-        scheduler.pending.lock().unwrap().remove("loopback-job-2");
+        scheduler.statuses.lock().unwrap().insert(
+            "loopback-job-2".into(),
+            ScheduledPluginOperationStatus::Pending,
+        );
+        let plan = plugin
+            .invoke_with_context(
+                "plan",
+                serde_json::json!({}),
+                InvocationContext::new(Subject::bootstrap_admin(), scheduler.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan["pcp_auto_renewals"][0]["state"], "scheduled");
+
+        scheduler.statuses.lock().unwrap().insert(
+            "loopback-job-2".into(),
+            ScheduledPluginOperationStatus::Running,
+        );
+        let plan = plugin
+            .invoke_with_context(
+                "plan",
+                serde_json::json!({}),
+                InvocationContext::new(Subject::bootstrap_admin(), scheduler.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan["pcp_auto_renewals"][0]["state"], "scheduled");
+
+        scheduler.statuses.lock().unwrap().insert(
+            "loopback-job-2".into(),
+            ScheduledPluginOperationStatus::Failed,
+        );
+        let plan = plugin
+            .invoke_with_context(
+                "plan",
+                serde_json::json!({}),
+                InvocationContext::new(Subject::bootstrap_admin(), scheduler.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan["pcp_auto_renewals"][0]["state"], "needs_attention");
+        assert!(
+            plan["pcp_auto_renewals"][0]["attention"]
+                .as_str()
+                .unwrap()
+                .contains("failed")
+        );
+
+        let mut consent = plugin.auto_renew_consent("photos").unwrap().unwrap();
+        consent.state = PcpAutoRenewalState::Scheduled;
+        consent.attention = None;
+        consent.scheduled_job_id = "loopback-job-2".into();
+        consent.scheduled_at_unix = unix_time_seconds()
+            .saturating_sub(PCP_RENEWAL_COMPLETION_GRACE_SECONDS.saturating_add(1));
+        plugin.save_auto_renew_consent("photos", &consent).unwrap();
+        scheduler.statuses.lock().unwrap().insert(
+            "loopback-job-2".into(),
+            ScheduledPluginOperationStatus::Interrupted,
+        );
         let plan = plugin
             .invoke_with_context(
                 "plan",
@@ -2408,7 +2494,7 @@ mod tests {
             plan["pcp_auto_renewals"][0]["attention"]
                 .as_str()
                 .unwrap()
-                .contains("did not complete")
+                .contains("interrupted")
         );
     }
 

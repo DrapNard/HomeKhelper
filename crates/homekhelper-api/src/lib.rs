@@ -18,7 +18,7 @@ use homekhelper_auth::{
     AuthService, BrowserSession, HostAccessPolicy, HostAccessToken, SecondFactorRequirement,
     Session, Subject, UserUpdate,
 };
-use homekhelper_core::{AclRule, Core, PolicyRequest, ScheduledJob};
+use homekhelper_core::{AclRule, Core, PolicyRequest, ScheduledJob, ScheduledJobStatus};
 use homekhelper_oidc::{OidcHttpClient, OidcProviderConfig, OidcService};
 use homekhelper_oidc_provider::{
     AuthorizationRequest as ProviderAuthorizationRequest, OidcProviderService, RegisterClient,
@@ -28,7 +28,7 @@ use homekhelper_plugin_api::{
     FileOpenAccess, FileOpenTarget, InvocationAuthorizationDecision,
     InvocationAuthorizationRequest, InvocationAuthorizer, InvocationContext,
     MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, PluginOperationScheduleRequest,
-    ScheduledPluginOperation, TrustedPolicyContext, UiContribution,
+    ScheduledPluginOperation, ScheduledPluginOperationStatus, TrustedPolicyContext, UiContribution,
 };
 use homekhelper_webauthn::PasskeyService;
 use serde::{Deserialize, Serialize};
@@ -617,7 +617,13 @@ impl InvocationAuthorizer for ApiInvocationAuthorizer {
             .scheduler
             .jobs()?
             .iter()
-            .filter(|job| job.owner == owner)
+            .filter(|job| {
+                job.owner == owner
+                    && matches!(
+                        job.status,
+                        ScheduledJobStatus::Pending | ScheduledJobStatus::Running
+                    )
+            })
             .count();
         anyhow::ensure!(
             owner_jobs < MAX_SCHEDULED_JOBS_PER_USER,
@@ -632,12 +638,12 @@ impl InvocationAuthorizer for ApiInvocationAuthorizer {
             capability: operation.capability,
             input: request.input,
         };
-        let job = ScheduledJob {
-            id: id.clone(),
+        let job = ScheduledJob::pending(
+            id.clone(),
             owner,
-            run_at_unix: request.run_at_unix,
-            payload: serde_json::to_value(payload)?,
-        };
+            request.run_at_unix,
+            serde_json::to_value(payload)?,
+        );
         self.core.audit.record(
             &subject.username,
             &resource,
@@ -712,7 +718,10 @@ impl InvocationAuthorizer for ApiInvocationAuthorizer {
         Ok(())
     }
 
-    async fn scheduled_plugin_operation_pending(&self, job_id: &str) -> anyhow::Result<bool> {
+    async fn scheduled_plugin_operation_status(
+        &self,
+        job_id: &str,
+    ) -> anyhow::Result<Option<ScheduledPluginOperationStatus>> {
         let user = self.core.auth.user_by_id(self.subject.id)?;
         anyhow::ensure!(
             user.enabled,
@@ -732,7 +741,7 @@ impl InvocationAuthorizer for ApiInvocationAuthorizer {
             .into_iter()
             .find(|job| job.id == job_id)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         anyhow::ensure!(
             job.owner == user.id.to_string(),
@@ -743,7 +752,14 @@ impl InvocationAuthorizer for ApiInvocationAuthorizer {
             payload.version == ScheduledPluginOperation::VERSION,
             "scheduled job payload version is unsupported"
         );
-        Ok(true)
+        let status = match job.status {
+            ScheduledJobStatus::Pending => ScheduledPluginOperationStatus::Pending,
+            ScheduledJobStatus::Running => ScheduledPluginOperationStatus::Running,
+            ScheduledJobStatus::Succeeded => ScheduledPluginOperationStatus::Succeeded,
+            ScheduledJobStatus::Failed => ScheduledPluginOperationStatus::Failed,
+            ScheduledJobStatus::Interrupted => ScheduledPluginOperationStatus::Interrupted,
+        };
+        Ok(Some(status))
     }
 }
 
@@ -7989,15 +8005,16 @@ mod tests {
             .schedule_plugin_operation(scheduler_request("scheduler.test", "run", future))
             .await
             .unwrap();
-        assert!(
+        assert_eq!(
             owner_api
-                .scheduled_plugin_operation_pending(&job_id)
+                .scheduled_plugin_operation_status(&job_id)
                 .await
-                .unwrap()
+                .unwrap(),
+            Some(ScheduledPluginOperationStatus::Pending)
         );
         assert!(
             other_api
-                .scheduled_plugin_operation_pending(&job_id)
+                .scheduled_plugin_operation_status(&job_id)
                 .await
                 .is_err()
         );
@@ -8017,11 +8034,29 @@ mod tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, job_id);
         assert!(core.scheduler.claim_due(future).unwrap().is_empty());
-        assert!(
-            !owner_api
-                .scheduled_plugin_operation_pending(&job_id)
+        assert_eq!(
+            owner_api
+                .scheduled_plugin_operation_status(&job_id)
                 .await
-                .unwrap()
+                .unwrap(),
+            Some(ScheduledPluginOperationStatus::Running)
+        );
+        core.scheduler
+            .finish(&job_id, ScheduledJobStatus::Succeeded, future + 1)
+            .unwrap();
+        assert_eq!(
+            owner_api
+                .scheduled_plugin_operation_status(&job_id)
+                .await
+                .unwrap(),
+            Some(ScheduledPluginOperationStatus::Succeeded)
+        );
+        assert_eq!(
+            owner_api
+                .scheduled_plugin_operation_status("missing-job")
+                .await
+                .unwrap(),
+            None
         );
         core.plugins.shutdown().await.unwrap();
     }
@@ -8092,11 +8127,11 @@ mod tests {
 
         let id = uuid::Uuid::new_v4().to_string();
         core.scheduler
-            .schedule(ScheduledJob {
-                id: id.clone(),
-                owner: owner.id.to_string(),
-                run_at_unix: scheduler_now_unix() + 60,
-                payload: serde_json::to_value(ScheduledPluginOperation {
+            .schedule(ScheduledJob::pending(
+                id.clone(),
+                owner.id.to_string(),
+                scheduler_now_unix() + 60,
+                serde_json::to_value(ScheduledPluginOperation {
                     version: ScheduledPluginOperation::VERSION,
                     plugin_id: "scheduler.test".into(),
                     operation_id: "run".into(),
@@ -8105,7 +8140,7 @@ mod tests {
                     input: serde_json::json!({}),
                 })
                 .unwrap(),
-            })
+            ))
             .unwrap();
         assert!(
             authorizer

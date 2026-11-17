@@ -2181,9 +2181,12 @@ pub trait InvocationAuthorizer: Send + Sync {
         Err(anyhow!("scheduled plugin operations are unavailable"))
     }
 
-    /// Return whether a pending operation belongs to the current user. The result intentionally
-    /// exposes only presence, never another user's identifier or job payload.
-    async fn scheduled_plugin_operation_pending(&self, _job_id: &str) -> Result<bool> {
+    /// Return the state of an operation owned by the current user. The result intentionally
+    /// exposes only lifecycle state, never another user's identifier or job payload.
+    async fn scheduled_plugin_operation_status(
+        &self,
+        _job_id: &str,
+    ) -> Result<Option<ScheduledPluginOperationStatus>> {
         Err(anyhow!("scheduled plugin operation status is unavailable"))
     }
 
@@ -2228,6 +2231,16 @@ pub struct ScheduledPluginOperation {
 
 impl ScheduledPluginOperation {
     pub const VERSION: u32 = 1;
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledPluginOperationStatus {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
 }
 
 /// A nested resource check requested by a plugin before its operation executes. The API resolves
@@ -2405,9 +2418,12 @@ impl InvocationContext {
             .await
     }
 
-    pub async fn scheduled_plugin_operation_pending(&self, job_id: &str) -> Result<bool> {
+    pub async fn scheduled_plugin_operation_status(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<ScheduledPluginOperationStatus>> {
         self.authorizer
-            .scheduled_plugin_operation_pending(job_id)
+            .scheduled_plugin_operation_status(job_id)
             .await
     }
 
