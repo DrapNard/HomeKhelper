@@ -2,7 +2,7 @@
 //!
 //! This is deliberately a parser for a small source subset, not a WebAssembly component parser.
 //! It extracts named WIT records composed of primitive fields, optional fields, lists of
-//! primitives or simple WIT enums, and references to simple WIT enums.
+//! primitives or simple WIT enums, and bounded acyclic references to named WIT records.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -16,28 +16,62 @@ pub fn generate_record(wit: &str, requested: &str) -> Result<(String, Vec<u8>)> 
     let tokens = tokenize(wit)?;
     let requested = normalize_type_name(requested)?;
     let enums = parse_enums(&tokens)?;
-    let records = parse_records(&tokens, &enums)?;
-    let mut selected = None;
-    for record in records {
-        if normalize_type_name(&record.name)? == requested {
-            selected = Some(record);
-            break;
-        }
+    let record_names = parse_record_names(&tokens)?;
+    if record_names.iter().any(|name| enums.contains_key(name)) {
+        bail!("WIT enum and record names must be unique")
     }
-    let record = selected.with_context(|| format!("WIT record {requested:?} was not found"))?;
+    let records = parse_records(&tokens, &enums, &record_names)?;
+    let records: BTreeMap<_, _> = records
+        .into_iter()
+        .map(|record| (record.name.clone(), record))
+        .collect();
+    let mut matching_records = records.values().filter(|record| {
+        normalize_type_name(&record.name).is_ok_and(|normalized| normalized == requested)
+    });
+    let record = matching_records
+        .next()
+        .with_context(|| format!("WIT record {requested:?} was not found"))?;
+    if matching_records.next().is_some() {
+        bail!("WIT record selector {requested:?} is ambiguous after normalization")
+    }
+    let schema = record_schema(&record.name, &records, &mut BTreeSet::new(), 0)?;
+    let schema_bytes = serde_json::to_vec_pretty(&schema)?;
+    let source = super::schema_bindings::generate_rust_value(&schema)?;
+    Ok((source, schema_bytes))
+}
+
+fn record_schema(
+    name: &str,
+    records: &BTreeMap<String, WitRecord>,
+    visiting: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<Value> {
+    if depth > 8 {
+        bail!("nested WIT records exceed the supported depth")
+    }
+    if !visiting.insert(name.to_owned()) {
+        bail!("recursive WIT record references are not supported")
+    }
+    let record = records
+        .get(name)
+        .with_context(|| format!("referenced WIT record {name:?} was not found"))?;
     let mut properties = Map::new();
     let mut required = Vec::new();
-    for (field, ty) in record.fields {
+    for (field, ty) in &record.fields {
         let (field_type, is_required) = match ty {
-            ValueType::Optional(inner) => (*inner, false),
+            ValueType::Optional(inner) => (inner.as_ref(), false),
             field_type => (field_type, true),
         };
-        properties.insert(field.clone(), value_type_schema(&field_type));
+        properties.insert(
+            field.clone(),
+            value_type_schema(field_type, records, visiting, depth)?,
+        );
         if is_required {
-            required.push(Value::String(field));
+            required.push(Value::String(field.clone()));
         }
     }
-    let schema = json!({
+    visiting.remove(name);
+    Ok(json!({
         // Keep the WIT spelling as the schema title. The shared Rust generator performs the
         // kebab-case to CamelCase conversion once; pre-normalizing here would collapse word
         // boundaries (for example, `operation-input` into `Operationinput`).
@@ -46,10 +80,7 @@ pub fn generate_record(wit: &str, requested: &str) -> Result<(String, Vec<u8>)> 
         "additionalProperties": false,
         "required": required,
         "properties": properties,
-    });
-    let schema_bytes = serde_json::to_vec_pretty(&schema)?;
-    let source = super::schema_bindings::generate_rust_value(&schema)?;
-    Ok((source, schema_bytes))
+    }))
 }
 
 /// Create both outputs without replacing existing paths. If the second publication fails, remove
@@ -126,6 +157,7 @@ fn parse_enums(tokens: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
 fn parse_records(
     tokens: &[String],
     enums: &BTreeMap<String, Vec<String>>,
+    record_names: &BTreeSet<String>,
 ) -> Result<Vec<WitRecord>> {
     let mut records = Vec::new();
     let mut seen_records = BTreeSet::new();
@@ -161,7 +193,7 @@ fn parse_records(
             if tokens.get(cursor + 1).map(String::as_str) != Some(":") {
                 bail!("WIT field {field:?} in {name:?} is missing its type")
             }
-            let (field_type, next) = parse_field_type(tokens, cursor + 2, enums)?;
+            let (field_type, next) = parse_field_type(tokens, cursor + 2, enums, record_names)?;
             fields.push((field, field_type));
             cursor = next;
             if tokens.get(cursor).map(String::as_str) == Some(",") {
@@ -179,6 +211,29 @@ fn parse_records(
     Ok(records)
 }
 
+fn parse_record_names(tokens: &[String]) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    let mut cursor = 0;
+    while cursor < tokens.len() {
+        if tokens[cursor] == "record" {
+            let name = tokens
+                .get(cursor + 1)
+                .context("WIT record is missing its name")?
+                .clone();
+            validate_wit_identifier(&name)?;
+            if tokens.get(cursor + 2).map(String::as_str) != Some("{") {
+                bail!("WIT record {name:?} must use a field block")
+            }
+            names.insert(name);
+        }
+        cursor += 1;
+    }
+    if names.len() > 128 {
+        bail!("WIT source declares too many records")
+    }
+    Ok(names)
+}
+
 #[derive(Clone, Debug)]
 enum ValueType {
     String,
@@ -186,6 +241,7 @@ enum ValueType {
     Integer,
     Number,
     Enum(Vec<String>),
+    Record(String),
     Array(Box<ValueType>),
     Optional(Box<ValueType>),
 }
@@ -198,21 +254,28 @@ impl ValueType {
             Self::Integer => "integer",
             Self::Number => "number",
             Self::Enum(_) => "string",
+            Self::Record(_) => "object",
             Self::Array(_) => "array",
             Self::Optional(_) => unreachable!("optional fields are represented by omission"),
         }
     }
 }
 
-fn value_type_schema(ty: &ValueType) -> Value {
+fn value_type_schema(
+    ty: &ValueType,
+    records: &BTreeMap<String, WitRecord>,
+    visiting: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<Value> {
     match ty {
-        ValueType::Array(item) => json!({
+        ValueType::Array(item) => Ok(json!({
             "type": "array",
-            "items": value_type_schema(item),
-        }),
+            "items": value_type_schema(item, records, visiting, depth + 1)?,
+        })),
         ValueType::Optional(_) => unreachable!("optional fields are represented by omission"),
-        ValueType::Enum(values) => json!({"type": "string", "enum": values}),
-        primitive => json!({"type": primitive.json_schema_name()}),
+        ValueType::Enum(values) => Ok(json!({"type": "string", "enum": values})),
+        ValueType::Record(name) => record_schema(name, records, visiting, depth + 1),
+        primitive => Ok(json!({"type": primitive.json_schema_name()})),
     }
 }
 
@@ -220,6 +283,7 @@ fn parse_field_type(
     tokens: &[String],
     cursor: usize,
     enums: &BTreeMap<String, Vec<String>>,
+    record_names: &BTreeSet<String>,
 ) -> Result<(ValueType, usize)> {
     let token = tokens.get(cursor).context("WIT field type is missing")?;
     let primitive = match token.as_str() {
@@ -237,13 +301,19 @@ fn parse_field_type(
     if let Some(values) = enums.get(token) {
         return Ok((ValueType::Enum(values.clone()), cursor + 1));
     }
+    if record_names.contains(token) {
+        return Ok((ValueType::Record(token.clone()), cursor + 1));
+    }
     if token == "list" {
         if tokens.get(cursor + 1).map(String::as_str) != Some("<") {
             bail!("WIT list field must use list<primitive-or-enum>")
         }
-        let (item, next) = parse_field_type(tokens, cursor + 2, enums)?;
-        if matches!(item, ValueType::Array(_) | ValueType::Optional(_)) {
-            bail!("nested WIT lists are not supported in generated operation schemas")
+        let (item, next) = parse_field_type(tokens, cursor + 2, enums, record_names)?;
+        if matches!(
+            item,
+            ValueType::Array(_) | ValueType::Optional(_) | ValueType::Record(_)
+        ) {
+            bail!("nested WIT lists and lists of records are not supported")
         }
         if tokens.get(next).map(String::as_str) != Some(">") {
             bail!("WIT list field is missing its closing angle bracket")
@@ -252,9 +322,9 @@ fn parse_field_type(
     }
     if token == "option" {
         if tokens.get(cursor + 1).map(String::as_str) != Some("<") {
-            bail!("WIT option field must use option<primitive-or-list>")
+            bail!("WIT option field must use option<supported-type>")
         }
-        let (inner, next) = parse_field_type(tokens, cursor + 2, enums)?;
+        let (inner, next) = parse_field_type(tokens, cursor + 2, enums, record_names)?;
         if matches!(inner, ValueType::Optional(_)) {
             bail!("nested WIT options are not supported in generated operation schemas")
         }
@@ -498,6 +568,66 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn generates_bounded_nested_named_wit_records_for_guest_and_host() {
+        let wit = "package x:y; interface i { enum transport { tcp, udp, } record endpoint { host: string, port: option<s64>, transport: transport, } record operation-input { endpoint: endpoint, backup-endpoint: option<endpoint>, } }";
+        let (rust, schema) = generate_record(wit, "operation-input").unwrap();
+        assert!(rust.contains("pub struct Endpoint {"));
+        assert!(rust.contains("pub struct BackupEndpoint {"));
+        assert!(rust.contains("pub enum EndpointTransport {"));
+        assert!(rust.contains("pub endpoint: Endpoint"));
+        assert!(rust.contains("pub backup_endpoint: Option<BackupEndpoint>"));
+        let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+        assert_eq!(schema["properties"]["endpoint"]["type"], "object");
+        assert_eq!(
+            schema["properties"]["endpoint"]["required"],
+            serde_json::json!(["host", "transport"])
+        );
+        assert_eq!(
+            schema["properties"]["endpoint"]["properties"]["transport"]["enum"],
+            serde_json::json!(["tcp", "udp"])
+        );
+        assert!(homekhelper_plugin_api::validate_operation_input_schema(&schema).is_ok());
+        homekhelper_plugin_api::validate_operation_input(
+            &schema,
+            &serde_json::json!({
+                "endpoint": {"host": "server.local", "transport": "tcp", "port": 443},
+                "backup-endpoint": {"host": "backup.local", "transport": "udp"}
+            }),
+        )
+        .unwrap();
+        assert!(
+            homekhelper_plugin_api::validate_operation_input(
+                &schema,
+                &serde_json::json!({"endpoint":{"host":"server.local","transport":"icmp"}})
+            )
+            .is_err()
+        );
+        assert!(
+            homekhelper_plugin_api::validate_operation_input(
+                &schema,
+                &serde_json::json!({"endpoint":{"host":"server.local","transport":"tcp","extra":1}})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_recursive_and_excessively_deep_named_wit_records() {
+        let recursive =
+            "package x:y; interface i { record recursive { child: option<recursive>, } }";
+        assert!(generate_record(recursive, "recursive").is_err());
+
+        let deep = "package x:y; interface i { record a { child: b, } record b { child: c, } record c { child: d, } record d { child: e, } record e { child: f, } record f { child: g, } record g { child: h, } record h { child: i, } record i { child: j, } record j { value: string, } }";
+        assert!(generate_record(deep, "a").is_err());
+    }
+
+    #[test]
+    fn rejects_ambiguous_record_selectors_after_normalization() {
+        let wit = "package x:y; interface i { record input-data { value: string, } record inputdata { value: string, } }";
+        assert!(generate_record(wit, "input-data").is_err());
     }
 
     #[test]

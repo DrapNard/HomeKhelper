@@ -158,6 +158,10 @@ enum Command {
         bootstrap_base_generation_id: Option<Uuid>,
         #[arg(long, env = "HOMEKHELPER_BUILDER_REGISTRY_URL")]
         registry_url: String,
+        /// Additional PEM trust anchor for a private HTTPS registry. The default WebPKI roots
+        /// remain enabled and hostname validation is never disabled.
+        #[arg(long, env = "HOMEKHELPER_BUILDER_REGISTRY_CA_CERTIFICATE")]
+        registry_ca_certificate: Option<PathBuf>,
         #[arg(long = "registry-public-key", env = "HOMEKHELPER_BUILDER_REGISTRY_PUBLIC_KEYS", value_delimiter = ',', required = true, action = clap::ArgAction::Append)]
         registry_public_keys: Vec<PathBuf>,
         #[arg(long, env = "HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY")]
@@ -630,6 +634,29 @@ fn validate_registry_url(value: &str, allow_insecure_loopback: bool) -> Result<U
         bail!("plugin registries require HTTPS; HTTP is allowed only for explicit loopback tests")
     }
     Ok(url)
+}
+
+fn load_registry_ca_certificate(path: &Path) -> Result<reqwest::Certificate> {
+    if !path.is_absolute() {
+        bail!("private registry CA certificate path must be absolute")
+    }
+    let metadata = fs::symlink_metadata(path).context("inspect private registry CA certificate")?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() == 0
+        || metadata.len() > 1024 * 1024
+    {
+        bail!("private registry CA certificate must be a bounded regular PEM file")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != 0 || metadata.permissions().mode() & 0o022 != 0 {
+            bail!("private registry CA certificate must be root-owned and not group/world-writable")
+        }
+    }
+    reqwest::Certificate::from_pem(&fs::read(path)?)
+        .context("parse private registry CA certificate PEM")
 }
 
 fn registry_resource_url(index_url: &Url, relative_path: &str) -> Result<Url> {
@@ -1124,6 +1151,7 @@ async fn fetch_registry_closure(
     version_requirement: &str,
     output: &Path,
     allow_insecure_loopback: bool,
+    registry_ca_certificate: Option<&Path>,
 ) -> Result<()> {
     let index_url = validate_registry_url(index_url, allow_insecure_loopback)?;
     validate_plugin_id(plugin_id)?;
@@ -1136,10 +1164,14 @@ async fn fetch_registry_closure(
         .iter()
         .map(|path| verifying_key(path))
         .collect::<Result<Vec<_>>>()?;
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(path) = registry_ca_certificate {
+        client_builder = client_builder.add_root_certificate(load_registry_ca_certificate(path)?);
+    }
+    let client = client_builder
         .build()
         .context("build signed plugin registry client")?;
     let registry_bytes = response_bytes_bounded(
@@ -3497,6 +3529,7 @@ fn main() -> Result<()> {
                     &version,
                     &output,
                     allow_insecure_loopback,
+                    None,
                 ))?;
         }
         Command::RegistryPublish {
@@ -3514,6 +3547,7 @@ fn main() -> Result<()> {
             auth_token_file,
             bootstrap_base_generation_id,
             registry_url,
+            registry_ca_certificate,
             registry_public_keys,
             generation_signing_key,
             response_signing_key,
@@ -3525,6 +3559,7 @@ fn main() -> Result<()> {
                 auth_token_file,
                 bootstrap_base_generation_id,
                 registry_url,
+                registry_ca_certificate,
                 registry_public_keys,
                 generation_signing_key,
                 response_signing_key,
@@ -4094,6 +4129,7 @@ mod tests {
             "^2.0",
             &output,
             true,
+            None,
         )
         .await
         .unwrap();

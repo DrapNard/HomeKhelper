@@ -39,6 +39,7 @@ pub(super) struct BuilderConfig {
     pub auth_token_file: PathBuf,
     pub bootstrap_base_generation_id: Option<Uuid>,
     pub registry_url: String,
+    pub registry_ca_certificate: Option<PathBuf>,
     pub registry_public_keys: Vec<PathBuf>,
     pub generation_signing_key: PathBuf,
     pub response_signing_key: PathBuf,
@@ -319,6 +320,9 @@ pub(super) fn serve(config: BuilderConfig) -> Result<()> {
         bail!("at least one signed registry key is required")
     }
     validate_registry_url(&config.registry_url, false)?;
+    if let Some(path) = config.registry_ca_certificate.as_deref() {
+        super::load_registry_ca_certificate(path)?;
+    }
     let state_metadata =
         fs::symlink_metadata(&config.state_directory).context("inspect builder state directory")?;
     if !state_metadata.is_dir() || state_metadata.file_type().is_symlink() {
@@ -895,6 +899,7 @@ async fn build_from_base(
                 version_requirement,
                 &closure,
                 false,
+                state.config.registry_ca_certificate.as_deref(),
             )
             .await?;
             Some(closure)
@@ -1447,6 +1452,7 @@ mod tests {
                 auth_token_file: state_dir.join("auth.token"),
                 bootstrap_base_generation_id: None,
                 registry_url: "https://registry.invalid/index.json".into(),
+                registry_ca_certificate: None,
                 registry_public_keys: Vec::new(),
                 generation_signing_key: state_dir.join("generation.key"),
                 response_signing_key: state_dir.join("response.key"),
@@ -1509,6 +1515,7 @@ mod tests {
                 auth_token_file: state_dir.join("private.token"),
                 bootstrap_base_generation_id: None,
                 registry_url: "https://registry.invalid/index.json".into(),
+                registry_ca_certificate: None,
                 registry_public_keys: Vec::new(),
                 generation_signing_key: state_dir.join("private-generation.key"),
                 response_signing_key: state_dir.join("private-response.key"),
@@ -1634,6 +1641,7 @@ mod tests {
                         auth_token_file: state.join("auth.token"),
                         bootstrap_base_generation_id: None,
                         registry_url: "https://registry.invalid/index.json".into(),
+                        registry_ca_certificate: None,
                         registry_public_keys: Vec::new(),
                         generation_signing_key: state.join("generation.key"),
                         response_signing_key: state.join("response.key"),
