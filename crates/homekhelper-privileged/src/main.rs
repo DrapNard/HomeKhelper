@@ -2238,6 +2238,25 @@ fn samba_account_exists_in_listing(
     }))
 }
 
+/// Check every backing Unix identity before changing any Samba passdb entry. The privileged
+/// protocol accepts bounded batches, so discovering a missing later user must not leave earlier
+/// accounts half-provisioned.
+fn apply_samba_accounts_with_preflight(
+    accounts: &[SambaAccountApply],
+    mut unix_user_exists: impl FnMut(&str) -> Result<bool>,
+    mut apply_account: impl FnMut(&SambaAccountApply) -> Result<()>,
+) -> Result<()> {
+    for account in accounts {
+        if !unix_user_exists(&account.username)? {
+            bail!("local account {} does not exist", account.username)
+        }
+    }
+    for account in accounts {
+        apply_account(account)?;
+    }
+    Ok(())
+}
+
 impl SystemActions for LinuxActions {
     fn encrypt_tpm_credential(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         if plaintext.len() > homekhelper_privileged::MAX_TPM_CREDENTIAL_BYTES {
@@ -2289,65 +2308,68 @@ impl SystemActions for LinuxActions {
     }
 
     fn apply_samba_accounts(&self, accounts: &[SambaAccountApply]) -> Result<()> {
-        for account in accounts {
-            // `smbpasswd -a` requires a pre-existing Unix account. Check it explicitly so this
-            // narrow API cannot become an unexpected host-account provisioning mechanism.
-            let mut lookup = system_command("/usr/bin/getent")
-                .args(["passwd", &account.username])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("start local account lookup for Samba provisioning")?;
-            let exists = wait_for_child_with_timeout(
-                &mut lookup,
-                SAMBA_ACCOUNT_COMMAND_TIMEOUT,
-                "local account lookup for Samba provisioning",
-            )?;
-            if !exists.success() {
-                bail!("local account {} does not exist", account.username)
-            }
-
-            let mut child = system_command("/usr/bin/smbpasswd")
-                .args(["-a", "-s", &account.username])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("start Samba account provisioning")?;
-            let Some(mut stdin) = child.stdin.take() else {
-                let _ = wait_for_child_with_timeout(
+        apply_samba_accounts_with_preflight(
+            accounts,
+            |username| {
+                // `smbpasswd -a` requires a pre-existing Unix account. Check every requested
+                // account before the first passdb mutation so a later missing user cannot make
+                // this batch partially provisioned.
+                let mut lookup = system_command("/usr/bin/getent")
+                    .args(["passwd", username])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("start local account lookup for Samba provisioning")?;
+                let status = wait_for_child_with_timeout(
+                    &mut lookup,
+                    SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+                    "local account lookup for Samba provisioning",
+                )?;
+                Ok(status.success())
+            },
+            |account| {
+                let mut child = system_command("/usr/bin/smbpasswd")
+                    .args(["-a", "-s", &account.username])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("start Samba account provisioning")?;
+                let Some(mut stdin) = child.stdin.take() else {
+                    let _ = wait_for_child_with_timeout(
+                        &mut child,
+                        Duration::ZERO,
+                        "clean up Samba provisioning without password input",
+                    );
+                    bail!("open Samba password input")
+                };
+                // smbpasswd reads the password twice. It is never passed through argv, a file,
+                // or a log, and the child is waited on before this transient buffer is dropped.
+                let password_write = stdin
+                    .write_all(account.password.as_bytes())
+                    .and_then(|()| stdin.write_all(b"\n"))
+                    .and_then(|()| stdin.write_all(account.password.as_bytes()))
+                    .and_then(|()| stdin.write_all(b"\n"));
+                drop(stdin);
+                if let Err(error) = password_write {
+                    let _ = wait_for_child_with_timeout(
+                        &mut child,
+                        Duration::ZERO,
+                        "clean up Samba provisioning after password input failed",
+                    );
+                    return Err(error).context("write Samba password input");
+                }
+                let status = wait_for_child_with_timeout(
                     &mut child,
-                    Duration::ZERO,
-                    "clean up Samba provisioning without password input",
-                );
-                bail!("open Samba password input")
-            };
-            // smbpasswd reads the password twice. It is never passed through argv, a file, or a
-            // log, and the child is waited on before this transient buffer is dropped.
-            let password_write = stdin
-                .write_all(account.password.as_bytes())
-                .and_then(|()| stdin.write_all(b"\n"))
-                .and_then(|()| stdin.write_all(account.password.as_bytes()))
-                .and_then(|()| stdin.write_all(b"\n"));
-            drop(stdin);
-            if let Err(error) = password_write {
-                let _ = wait_for_child_with_timeout(
-                    &mut child,
-                    Duration::ZERO,
-                    "clean up Samba provisioning after password input failed",
-                );
-                return Err(error).context("write Samba password input");
-            }
-            let status = wait_for_child_with_timeout(
-                &mut child,
-                SAMBA_ACCOUNT_COMMAND_TIMEOUT,
-                "Samba account provisioning",
-            )?;
-            if !status.success() {
-                bail!("Samba account provisioning failed")
-            }
-        }
-        Ok(())
+                    SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+                    "Samba account provisioning",
+                )?;
+                if !status.success() {
+                    bail!("Samba account provisioning failed")
+                }
+                Ok(())
+            },
+        )
     }
 
     fn remove_samba_accounts(&self, usernames: &[String]) -> Result<()> {
@@ -8869,6 +8891,70 @@ mod tests {
             exceeded: true,
         };
         assert!(samba_account_exists_in_listing(true, &truncated, "family").is_err());
+    }
+
+    #[test]
+    fn samba_account_batch_checks_every_unix_user_before_mutating_passdb() {
+        let accounts = vec![
+            SambaAccountApply {
+                username: "family".into(),
+                password: "one-secret".into(),
+            },
+            SambaAccountApply {
+                username: "guest".into(),
+                password: "another-secret".into(),
+            },
+        ];
+        let mut checked = Vec::new();
+        let mut applied = Vec::new();
+
+        let result = apply_samba_accounts_with_preflight(
+            &accounts,
+            |username| {
+                checked.push(username.to_owned());
+                Ok(username == "family")
+            },
+            |account| {
+                applied.push(account.username.clone());
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(checked, ["family", "guest"]);
+        assert!(applied.is_empty());
+    }
+
+    #[test]
+    fn samba_account_batch_applies_only_after_all_unix_users_are_present() {
+        let accounts = vec![
+            SambaAccountApply {
+                username: "family".into(),
+                password: "one-secret".into(),
+            },
+            SambaAccountApply {
+                username: "guest".into(),
+                password: "another-secret".into(),
+            },
+        ];
+        let mut checked = Vec::new();
+        let mut applied = Vec::new();
+
+        apply_samba_accounts_with_preflight(
+            &accounts,
+            |username| {
+                checked.push(username.to_owned());
+                Ok(true)
+            },
+            |account| {
+                applied.push(account.username.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(checked, ["family", "guest"]);
+        assert_eq!(applied, ["family", "guest"]);
     }
 
     #[test]
