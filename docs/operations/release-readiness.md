@@ -308,8 +308,10 @@ After installation, run the packaged read-only diagnostic check first. It verifi
 binary and systemd-unit digests against the root-owned inventory written by the installer, then
 reports service state and the API's OS/architecture health summary. When the optional remote
 builder client is configured, it also checks the HTTPS endpoint entry, required key/token files,
-ownership, and restrictive token/configuration modes without displaying their contents. It does not
-collect logs, credentials, cookies, or configuration values:
+ownership, and restrictive token/configuration modes without displaying their contents. An active
+optional builder service is also checked through its configured loopback-only `/healthz` endpoint;
+the diagnostic rejects a public bind, unhealthy HTTP response, or full cache. It does not collect
+logs, credentials, cookies, or configuration values:
 
 ```bash
 packaging/homekhelper-diagnostics.sh

@@ -144,6 +144,85 @@ verify_builder_client_install() {
     printf '%s\n' 'optional remote builder client: configured (credential metadata verified)'
 }
 
+builder_health_url() {
+    local root=$1
+    local environment_directory="${root%/}/etc/homekhelper-builder"
+    local environment_file="$environment_directory/builder.env"
+    local bind='127.0.0.1:9444'
+    local metadata
+
+    if [[ -e $environment_directory || -L $environment_directory ]]; then
+        [[ -d $environment_directory && ! -L $environment_directory ]] \
+            || fail 'optional remote builder environment directory is unsafe'
+    fi
+    if [[ -e $environment_file || -L $environment_file ]]; then
+        [[ -f $environment_file && ! -L $environment_file ]] \
+            || fail 'optional remote builder environment file is missing or unsafe'
+        metadata=$(stat --format '%u:%a' "$environment_file") \
+            || fail 'cannot inspect optional remote builder environment file'
+        [[ $metadata == 0:600 ]] \
+            || fail 'optional remote builder environment file must be root-owned mode 0600'
+        bind=$(python3 - "$environment_file" <<'PY' \
+            || fail 'optional remote builder bind configuration is invalid'
+from pathlib import Path
+import re
+import sys
+
+lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+values = [line.split("=", 1)[1] for line in lines if line.startswith("HOMEKHELPER_BUILDER_BIND=")]
+if len(values) > 1:
+    raise SystemExit(1)
+bind = values[0] if values else "127.0.0.1:9444"
+match = re.fullmatch(r"(127\.0\.0\.1|\[::1\]):([0-9]{1,5})", bind)
+if match is None or not 1 <= int(match.group(2)) <= 65535:
+    raise SystemExit(1)
+print(bind)
+PY
+        )
+    fi
+
+    case "$bind" in
+        127.0.0.1:*) printf 'http://%s/healthz\n' "$bind" ;;
+        '[::1]:'*) printf 'http://%s/healthz\n' "$bind" ;;
+        *) fail 'optional remote builder must use a loopback health endpoint' ;;
+    esac
+}
+
+verify_builder_service_health() {
+    local root=$1
+    local endpoint response health http_status status
+    endpoint=$(builder_health_url "$root")
+    response=$(curl --silent --show-error --connect-timeout 1 --max-time 3 \
+        --write-out $'\n%{http_code}' "$endpoint") \
+        || fail 'optional remote builder service is active but its loopback health endpoint is unavailable'
+    http_status=${response##*$'\n'}
+    health=${response%$'\n'*}
+    [[ $http_status =~ ^[0-9]{3}$ ]] \
+        || fail 'optional remote builder health endpoint returned an invalid HTTP status'
+    status=$(printf '%s' "$health" | python3 -c '
+import json, sys
+try:
+    payload = json.load(sys.stdin)
+except (ValueError, TypeError):
+    raise SystemExit(1)
+status = payload.get("status") if isinstance(payload, dict) else None
+if status not in {"ready", "near_limit", "full"}:
+    raise SystemExit(1)
+print(status)
+') || fail 'optional remote builder health response is invalid'
+    case "$status" in
+        ready)
+            [[ $http_status == 2?? ]] || fail "optional remote builder health returned HTTP $http_status"
+            printf '%s\n' 'optional remote builder health: ready'
+            ;;
+        near_limit)
+            [[ $http_status == 2?? ]] || fail "optional remote builder health returned HTTP $http_status"
+            printf '%s\n' 'optional remote builder health: near cache limit'
+            ;;
+        full) fail 'optional remote builder cache is full; inspect builder capacity before retrying' ;;
+    esac
+}
+
 case "$platform" in
     Linux)
         diagnostics_root=${HOMEKHELPER_DIAGNOSTICS_ROOT:-/}
@@ -165,6 +244,7 @@ case "$platform" in
         done
         if systemctl is-active --quiet homekhelper-builder.service; then
             printf '%s\n' 'optional remote builder service: active'
+            verify_builder_service_health "$diagnostics_root"
         elif systemctl is-enabled --quiet homekhelper-builder.service 2>/dev/null; then
             fail 'optional remote builder service is enabled but inactive; inspect its journal locally'
         else

@@ -63,6 +63,17 @@ esac
 STUB
 cat > "$stubs/curl" <<'STUB'
 #!/usr/bin/env bash
+url=${!#}
+if [[ $url == */healthz ]]; then
+    if [[ -n ${TEST_CURL_LOG:-} ]]; then printf '%s\n' "$url" >> "$TEST_CURL_LOG"; fi
+    if [[ ${TEST_BUILDER_HEALTH+x} ]]; then
+        printf '%s\n' "$TEST_BUILDER_HEALTH"
+    else
+        printf '%s\n' '{"status":"ready"}'
+    fi
+    printf '%s\n' "${TEST_BUILDER_HTTP_STATUS:-200}"
+    exit
+fi
 printf '%s\n' "${TEST_HEALTH:-{\"status\":\"ok\",\"platform\":{\"os\":\"linux\",\"architecture\":\"x86_64\",\"support_level\":\"experimental\"}}}"
 STUB
 chmod 0755 "$stubs"/*
@@ -91,6 +102,8 @@ if [[ "$1" == --format && "$2" == %u:%g:%a ]]; then
     owner_group=0:0
     if [[ -n $TEST_INSTALLED_OWNER_GROUP ]]; then owner_group=$TEST_INSTALLED_OWNER_GROUP; fi
     printf '%s:%s\n' "$owner_group" "$mode"
+elif [[ "$1" == --format && "$2" == %u:%a && $3 == */builder.env ]]; then
+    printf '%s\n' "${TEST_BUILDER_ENV_METADATA:-0:600}"
 else
     exec /usr/bin/stat "$@"
 fi
@@ -115,6 +128,52 @@ mv -- "$temporary_directory/homekhelper-luks-boot@.service" "$luks_unit"
 TEST_BUILDER_STATE=active HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-active.out"
 grep -Fxq 'optional remote builder service: active' "$temporary_directory/builder-active.out"
+grep -Fxq 'optional remote builder health: ready' "$temporary_directory/builder-active.out"
+TEST_BUILDER_STATE=active TEST_BUILDER_HEALTH='{"status":"near_limit"}' \
+    HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-near-limit.out"
+grep -Fxq 'optional remote builder health: near cache limit' \
+    "$temporary_directory/builder-near-limit.out"
+if TEST_BUILDER_STATE=active TEST_BUILDER_HEALTH='{"status":"full"}' \
+    TEST_BUILDER_HTTP_STATUS=503 \
+    HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-full.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted a full remote builder cache' >&2
+    exit 1
+fi
+grep -Fq 'optional remote builder cache is full' "$temporary_directory/builder-full.out"
+if TEST_BUILDER_STATE=active TEST_BUILDER_HEALTH='not json' \
+    HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-invalid-json.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted an invalid remote builder health response' >&2
+    exit 1
+fi
+if TEST_BUILDER_STATE=active TEST_BUILDER_HTTP_STATUS=503 \
+    HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-http-error.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted an HTTP failure with a ready response body' >&2
+    exit 1
+fi
+grep -Fq 'optional remote builder health returned HTTP 503' \
+    "$temporary_directory/builder-http-error.out"
+install -d "$diagnostics_root/etc/homekhelper-builder"
+printf '%s\n' 'HOMEKHELPER_BUILDER_BIND=[::1]:19444' \
+    > "$diagnostics_root/etc/homekhelper-builder/builder.env"
+chmod 0600 "$diagnostics_root/etc/homekhelper-builder/builder.env"
+TEST_BUILDER_STATE=active TEST_CURL_LOG="$temporary_directory/builder-curl.log" \
+    HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-custom-bind.out"
+grep -Fxq 'http://[::1]:19444/healthz' "$temporary_directory/builder-curl.log"
+printf '%s\n' 'HOMEKHELPER_BUILDER_BIND=0.0.0.0:19444' \
+    > "$diagnostics_root/etc/homekhelper-builder/builder.env"
+if TEST_BUILDER_STATE=active HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-public-bind.out" 2>&1; then
+    printf '%s\n' 'diagnostics probed a non-loopback builder endpoint' >&2
+    exit 1
+fi
+grep -Fq 'optional remote builder bind configuration is invalid' \
+    "$temporary_directory/builder-public-bind.out"
+rm -rf -- "$diagnostics_root/etc/homekhelper-builder"
 if TEST_BUILDER_STATE=enabled HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-enabled-inactive.out" 2>&1; then
     printf '%s\n' 'diagnostics accepted an enabled but inactive optional builder service' >&2
