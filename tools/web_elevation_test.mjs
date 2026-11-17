@@ -137,6 +137,10 @@ const workloadRemovalUi = source.slice(
   source.indexOf('function renderStackWorkloadRemovalEditor('),
   source.indexOf('function renderContainerLogs('),
 );
+const composeImportUi = source.slice(
+  source.indexOf('function renderComposeImportEditor('),
+  source.indexOf('function renderCatalogImportEditor('),
+);
 const managedVolumePurgeUi = source.slice(
   source.indexOf('async function purgeDeclaredManagedVolumes('),
   source.indexOf('function renderStackWorkloadRemovalEditor('),
@@ -201,6 +205,14 @@ assert.ok(
   workloadRemovalUi.indexOf('removeAppProxyRoutePlan(proxyRemovalPlan)') <
     workloadRemovalUi.indexOf('removeRuntimeWorkloadWithCompensation('),
   'proxy routes must be removed before the workload is stopped',
+);
+assert.ok(
+  composeImportUi.includes("pluginOperation('vpn.reverse-proxy', 'list', {})") &&
+    composeImportUi.includes("if (item.action === 'create' && !item.app)") &&
+    composeImportUi.includes('const currentRoutes = (proxyRoutes || []).filter') &&
+    composeImportUi.includes('const proxyEditor = renderComposeProxyFields(item)') &&
+    composeImportUi.includes('if (proxyEditor) proxyConfigurations.set(item.id, proxyEditor.read())'),
+  'Compose reconciliation preview must let existing services without routes create an authorized route, while retaining existing routes',
 );
 assert.ok(download.includes("fileOperation('read_chunk'"));
 assert.ok(managedMedia.includes("fileOperation('read_chunk'"));

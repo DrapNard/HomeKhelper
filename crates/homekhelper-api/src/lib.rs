@@ -2990,34 +2990,28 @@ async fn create_host_access_challenge(
     headers: HeaderMap,
     Json(request): Json<HostAccessChallengeRequest>,
 ) -> Response {
+    let subject = match authorize_mutating(
+        &state,
+        &headers,
+        "filesystem:host",
+        "filesystem.host.elevate",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
     let cookie = match browser_session_cookie(&headers) {
         Ok(cookie) => cookie,
         Err(error) => return error.into_response(),
     };
-    let csrf = match headers
-        .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok())
-    {
-        Some(csrf) => csrf,
-        None => {
-            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required")
-                .into_response();
-        }
-    };
-    let subject = match state.core.auth.authenticate_browser_session(cookie, csrf) {
-        Ok(subject) => subject,
-        Err(_) => {
-            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
-                .into_response();
-        }
-    };
     if !subject.roles.contains("administrator") {
-        let _ = state.core.audit.record(
-            &subject.username,
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
             "filesystem:host",
             "filesystem.host.elevate",
             false,
-            "host filesystem elevation requires administrator role",
         );
         return ApiErrorResponse::new(
             StatusCode::FORBIDDEN,
@@ -3026,6 +3020,13 @@ async fn create_host_access_challenge(
         .into_response();
     }
     if !state.login_throttle.allows(&subject.username) {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "filesystem:host",
+            "filesystem.host.elevate",
+            false,
+        );
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [("retry-after", LOGIN_THROTTLE_DELAY.as_secs().to_string())],
@@ -3172,42 +3173,74 @@ async fn create_host_access_token(
     headers: HeaderMap,
     Json(request): Json<PasskeyLoginFinishRequest>,
 ) -> Response {
-    let Some(passkeys) = &state.passkeys else {
-        return ApiErrorResponse::new(
-            StatusCode::PRECONDITION_FAILED,
-            "WebAuthn elevation is not configured",
-        )
-        .into_response();
+    let subject = match authorize_mutating(
+        &state,
+        &headers,
+        "filesystem:host",
+        "filesystem.host.elevate",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
     };
     let cookie = match browser_session_cookie(&headers) {
         Ok(cookie) => cookie,
         Err(error) => return error.into_response(),
     };
-    let csrf = match headers
-        .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok())
-    {
-        Some(csrf) => csrf,
-        None => {
-            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required")
-                .into_response();
-        }
-    };
-    let subject = match state.core.auth.authenticate_browser_session(cookie, csrf) {
-        Ok(subject) => subject,
-        Err(_) => {
-            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
-                .into_response();
-        }
-    };
     if !subject.roles.contains("administrator") {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "filesystem:host",
+            "filesystem.host.elevate",
+            false,
+        );
         return ApiErrorResponse::new(
             StatusCode::FORBIDDEN,
             "host filesystem elevation requires administrator role",
         )
         .into_response();
     }
+    if !state.login_throttle.allows(&subject.username) {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "filesystem:host",
+            "filesystem.host.elevate",
+            false,
+        );
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", LOGIN_THROTTLE_DELAY.as_secs().to_string())],
+            Json(ApiError {
+                error: "too many failed elevation attempts; retry later".into(),
+            }),
+        )
+            .into_response();
+    }
+    let Some(passkeys) = &state.passkeys else {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "filesystem:host",
+            "filesystem.host.elevate",
+            false,
+        );
+        return ApiErrorResponse::new(
+            StatusCode::PRECONDITION_FAILED,
+            "WebAuthn elevation is not configured",
+        )
+        .into_response();
+    };
     if is_scoped_container_ceremony(&state, &request.ceremony_id) {
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "filesystem:host",
+            "filesystem.host.elevate",
+            false,
+        );
         return ApiErrorResponse::new(
             StatusCode::FORBIDDEN,
             "this passkey ceremony is bound to container device access and cannot issue a general host-access token",
@@ -3267,26 +3300,31 @@ async fn create_host_access_token(
 /// Locks host filesystem access without ending the authenticated browser session. The elevation
 /// token is accepted only from its owning administrator session and is never returned by this API.
 async fn revoke_host_access_token(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let subject = match authorize_mutating(
+        &state,
+        &headers,
+        "filesystem:host",
+        "filesystem.host.elevation.lock",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
     let cookie = match browser_session_cookie(&headers) {
         Ok(cookie) => cookie,
         Err(error) => return error.into_response(),
     };
-    let Some(csrf) = csrf_header(&headers) else {
-        return ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required").into_response();
-    };
-    let subject = match state.core.auth.authenticate_browser_session(cookie, csrf) {
-        Ok(subject) => subject,
-        Err(_) => {
-            return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "invalid or expired session")
-                .into_response();
-        }
-    };
     if !subject.roles.contains("administrator") {
-        return ApiErrorResponse::new(
-            StatusCode::FORBIDDEN,
-            "host filesystem elevation requires administrator role",
-        )
-        .into_response();
+        let _ = record_operation_outcome(
+            &state,
+            &subject,
+            "filesystem:host",
+            "filesystem.host.elevation.lock",
+            false,
+        );
+        return ApiErrorResponse::new(StatusCode::FORBIDDEN, "administrator role required")
+            .into_response();
     }
     let Some(token) = headers
         .get("x-homekhelper-host-access-token")
@@ -10379,6 +10417,93 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn host_elevation_issue_and_lock_obey_central_acl_and_audit_denials() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let administrator = core
+            .auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "deny-host-elevation-issue".into(),
+                priority: 200,
+                subject: homekhelper_core::AclSubject::User("admin".into()),
+                resource: "filesystem:host".into(),
+                action: "filesystem.host.elevate".into(),
+                effect: homekhelper_core::AclEffect::Deny,
+            })
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "deny-host-elevation-lock".into(),
+                priority: 200,
+                subject: homekhelper_core::AclSubject::User("admin".into()),
+                resource: "filesystem:host".into(),
+                action: "filesystem.host.elevation.lock".into(),
+                effect: homekhelper_core::AclEffect::Deny,
+            })
+            .unwrap();
+        let state = ApiState::new(Arc::clone(&core), false, true);
+        let headers_for = |extra_token: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "cookie",
+                format!("homekhelper_session={}", session.token)
+                    .parse()
+                    .unwrap(),
+            );
+            headers.insert("x-csrf-token", session.csrf_token.parse().unwrap());
+            if let Some(token) = extra_token {
+                headers.insert("x-homekhelper-host-access-token", token.parse().unwrap());
+            }
+            headers
+        };
+
+        let issue = create_host_access_challenge(
+            State(state.clone()),
+            headers_for(None),
+            Json(HostAccessChallengeRequest {
+                password: "correct horse battery staple".into(),
+            }),
+        )
+        .await;
+        assert_eq!(issue.status(), StatusCode::FORBIDDEN);
+        assert!(
+            core.state
+                .list("auth.host-access-tokens")
+                .unwrap()
+                .is_empty()
+        );
+
+        let existing = core
+            .auth
+            .issue_host_access_token(administrator.id, &session.token)
+            .unwrap();
+        let lock = revoke_host_access_token(State(state), headers_for(Some(&existing.token))).await;
+        assert_eq!(lock.status(), StatusCode::FORBIDDEN);
+        assert!(
+            core.auth
+                .authenticate_host_access_token(&session.token, &existing.token)
+                .is_ok(),
+            "ACL denial must not revoke a token as a side effect"
+        );
+
+        let audit = core.audit.list(100).unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|record| { record.action == "filesystem.host.elevate" && !record.allowed })
+        );
+        assert!(audit.iter().any(|record| {
+            record.action == "filesystem.host.elevation.lock" && !record.allowed
+        }));
     }
 
     #[tokio::test]
