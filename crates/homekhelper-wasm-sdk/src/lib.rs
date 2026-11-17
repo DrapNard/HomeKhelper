@@ -301,11 +301,24 @@ pub fn state_get(key: &str, output: &mut [u8]) -> Result<Option<usize>, HostStat
             output_capacity,
         )
     };
+    decode_state_get_result(result, output.len())
+}
+
+fn decode_state_get_result(
+    result: i32,
+    output_capacity: usize,
+) -> Result<Option<usize>, HostStateError> {
     match result {
         -1 => Err(HostStateError::CapabilityDenied),
         -2 => Ok(None),
         -3 => Err(HostStateError::BufferTooSmall),
-        length if length >= 0 => Ok(Some(length as usize)),
+        length if length >= 0 => {
+            let length = length as usize;
+            if length > output_capacity {
+                return Err(HostStateError::HostFailure);
+            }
+            Ok(Some(length))
+        }
         _ => Err(HostStateError::HostFailure),
     }
 }
@@ -443,9 +456,9 @@ mod tests {
     use super::{
         Capability, GUEST_API_VERSION, HostLogError, HostStateError, INVOCATION_ABI_VERSION,
         LogLevel, MAX_HOST_LOG_BYTES, MAX_INVOCATION_BYTES, MAX_PLUGIN_STATE_VALUE_BYTES,
-        decode_plugin_state_json, encode_plugin_state_json, has_capability, host_api_version,
-        invocation_abi_version, is_host_compatible, is_invocation_abi_compatible, log, pack_result,
-        unpack_result,
+        decode_plugin_state_json, decode_state_get_result, encode_plugin_state_json,
+        has_capability, host_api_version, invocation_abi_version, is_host_compatible,
+        is_invocation_abi_compatible, log, pack_result, unpack_result,
     };
 
     #[test]
@@ -458,6 +471,20 @@ mod tests {
         assert_eq!(
             log(LogLevel::Info, "guest initialized"),
             Err(HostLogError::IncompatibleHost)
+        );
+    }
+
+    #[test]
+    fn state_get_rejects_host_lengths_larger_than_the_guest_buffer() {
+        assert_eq!(
+            decode_state_get_result(5, 4),
+            Err(HostStateError::HostFailure)
+        );
+        assert_eq!(decode_state_get_result(4, 4), Ok(Some(4)));
+        assert_eq!(decode_state_get_result(-2, 4), Ok(None));
+        assert_eq!(
+            decode_state_get_result(-3, 4),
+            Err(HostStateError::BufferTooSmall)
         );
     }
 
