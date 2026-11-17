@@ -86,6 +86,286 @@ def office_docx_fixture_base64() -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
+def compose_browser_expression(
+    *,
+    stage: str,
+    prefix: str,
+    service: str,
+    image: str,
+    host_port: int,
+    runtime: str,
+    publish_proxy: bool = False,
+    remove_service: str | None = None,
+) -> str:
+    """Build one browser step for the signed-candidate Compose acceptance flow."""
+    parameters = {
+        "stage": stage,
+        "prefix": prefix,
+        "service": service,
+        "image": image,
+        "hostPort": host_port,
+        "runtime": runtime,
+        "publishProxy": publish_proxy,
+        "removeService": remove_service,
+    }
+    encoded = json.dumps(parameters)
+    return f"""(async () => {{
+      const test = {encoded};
+      const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const csrf = sessionStorage.getItem('homekhelper.csrf');
+      const request = (url, options = {{}}) => fetch(url, {{
+        ...options, credentials: 'same-origin',
+        headers: {{'x-csrf-token': csrf, ...(options.headers || {{}})}}
+      }});
+      const appId = `${{test.prefix}}-${{test.service}}`;
+      const root = document.querySelector('#plugin-page');
+      const waitFor = async (predicate, label) => {{
+        for (let attempt = 0; attempt < 120; attempt += 1) {{
+          const value = await predicate();
+          if (value) return value;
+          await delay(100);
+        }}
+        throw new Error(`Timed out waiting for ${{label}}`);
+      }};
+      const chooseCompose = async () => {{
+        const button = [...document.querySelectorAll('#plugin-page button')]
+          .find(candidate => candidate.textContent.trim() === 'Import Compose');
+        if (!button) throw new Error('Compose import action did not render');
+        button.click();
+        await waitFor(() => root.querySelector('input[type="file"]'), 'Compose file input');
+        const form = root.querySelector('form.manager-form');
+        const chooser = form.querySelector('input[type="file"]');
+        const runtime = form.querySelector('[name="runtime"]');
+        const prefix = form.querySelector('[name="prefix"]');
+        if (!runtime || !prefix) throw new Error('Compose import fields did not render');
+        runtime.value = test.runtime;
+        runtime.dispatchEvent(new Event('change', {{bubbles: true}}));
+        prefix.value = test.prefix;
+        prefix.dispatchEvent(new Event('input', {{bubbles: true}}));
+        const documentText = `services:\n  ${{test.service}}:\n    image: ${{test.image}}\n    ports:\n      - "${{test.hostPort}}:80"\n    networks:\n      - private\nnetworks:\n  private: {{}}\n`;
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([documentText], 'homekhelper-compose-e2e.yaml', {{type: 'text/yaml'}}));
+        chooser.files = transfer.files;
+        chooser.dispatchEvent(new Event('change', {{bubbles: true}}));
+        return form;
+      }};
+      const appsNavigation = [...document.querySelectorAll('#nav button')]
+        .find(button => button.getAttribute('aria-label') === 'Apps');
+      if (!appsNavigation) throw new Error('Apps navigation did not render');
+      appsNavigation.click();
+      await delay(250);
+
+      if (test.stage === 'import') {{
+        const form = await chooseCompose();
+        const submit = [...form.querySelectorAll('button')]
+          .find(button => button.textContent.trim() === 'Import catalog entries');
+        if (!submit) throw new Error('Compose catalog import button did not render');
+        form.requestSubmit(submit);
+        const catalog = await waitFor(async () => {{
+          const response = await request('/api/v1/plugins/apps.core/operations/list_catalog', {{
+            method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+          }});
+          if (!response.ok) return null;
+          return (await response.json()).find(entry => entry.id === appId);
+        }}, 'imported Compose catalog entry');
+        const apps = await request('/api/v1/plugins/apps.core/operations/list', {{
+          method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+        }});
+        const runtime = await request(`/api/v1/plugins/containers.${{test.runtime}}/operations/list`, {{
+          method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+        }});
+        return JSON.stringify({{catalogImported: Boolean(catalog), launcherAbsent: apps.ok
+          && !(await apps.json()).some(app => app.id === appId), runtimeInspectable: runtime.ok}});
+      }}
+
+      const form = await chooseCompose();
+      const previewButton = [...form.querySelectorAll('button')]
+        .find(button => button.textContent.trim() === 'Preview reconciliation');
+      if (!previewButton) throw new Error('Compose reconciliation preview button did not render');
+      previewButton.click();
+      const applyButton = await waitFor(() => {{
+        const feedback = form.querySelector('.ui-alert--danger:not([hidden])');
+        if (feedback) throw new Error(feedback.textContent.trim());
+        return [...form.querySelectorAll('button')]
+          .find(button => button.textContent.trim() === 'Apply reconciliation' && !button.disabled);
+      }}, 'Compose reconciliation preview');
+      if (test.publishProxy) {{
+        const fieldset = [...form.querySelectorAll('fieldset')]
+          .find(candidate => candidate.querySelector('legend')?.textContent.trim() === 'Reverse proxy');
+        if (!fieldset) throw new Error('Compose reverse-proxy controls did not render');
+        const enabled = fieldset.querySelector('input[type="checkbox"]');
+        const selects = [...fieldset.querySelectorAll('select')];
+        if (!enabled || selects.length < 3) throw new Error('Compose proxy controls are incomplete');
+        enabled.checked = true;
+        enabled.dispatchEvent(new Event('change', {{bubbles: true}}));
+        selects[0].value = String(test.hostPort);
+        selects[1].value = 'vpn.reverse-proxy.caddy';
+        selects[2].value = 'vpn';
+        const hostname = fieldset.querySelector('[name="proxy-hostname"]');
+        const bind = fieldset.querySelector('[name="proxy-vpn-bind"]');
+        if (!hostname || !bind) throw new Error('Compose proxy hostname or VPN bind field is missing');
+        hostname.value = 'compose-candidate-e2e.homekhelper.test';
+        bind.value = '127.0.0.1';
+      }}
+      if (test.stage === 'remove') {{
+        const removal = form.querySelector(`[data-compose-removal="${{CSS.escape(test.removeService)}}"]`);
+        if (!removal) throw new Error(`Compose removal candidate ${{test.removeService}} did not render`);
+        removal.checked = true;
+        removal.dispatchEvent(new Event('change', {{bubbles: true}}));
+        const confirmation = form.querySelector('[name="removal-confirmation"]');
+        if (!confirmation) throw new Error('Compose removal confirmation did not render');
+        confirmation.value = `REMOVE COMPOSE WORKLOADS ${{test.prefix}}`;
+      }} else if (test.stage === 'deploy' || test.stage === 'remove') {{
+        const launcher = form.querySelector(`[name="launcher-${{CSS.escape(appId)}}"]`);
+        if (!launcher) throw new Error('Compose deployment launcher URL did not render');
+        launcher.value = test.stage === 'deploy'
+          ? 'https://compose-candidate-e2e.homekhelper.test/'
+          : 'https://compose-replacement.invalid/';
+      }}
+      applyButton.click();
+      const finalState = await waitFor(async () => {{
+        const feedback = form.querySelector('.ui-alert--danger:not([hidden])');
+        if (feedback) throw new Error(feedback.textContent.trim());
+        const [catalogResponse, appResponse, stackResponse, routeResponse, runtimeResponse] = await Promise.all([
+          request('/api/v1/plugins/apps.core/operations/list_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+          request('/api/v1/plugins/apps.core/operations/list', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+          request('/api/v1/plugins/apps.core/operations/list_stacks', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+          request('/api/v1/plugins/vpn.reverse-proxy/operations/list', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+          request(`/api/v1/plugins/containers.${{test.runtime}}/operations/list`, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+        ]);
+        if ([catalogResponse, appResponse, stackResponse, routeResponse, runtimeResponse].some(response => !response.ok)) return null;
+        const [catalog, apps, stacks, routes, runtimeResult] = await Promise.all([
+          catalogResponse.json(), appResponse.json(), stackResponse.json(), routeResponse.json(), runtimeResponse.json()
+        ]);
+        const app = catalog.find(entry => entry.id === appId);
+        const launcher = apps.find(entry => entry.id === appId);
+        const stack = stacks.find(entry => entry.id === test.prefix);
+        const route = routes.find(entry => entry.app_id === appId);
+        const runtimeOutput = String(runtimeResult.output || '');
+        const runtimePresent = runtimeOutput.split('\\n').filter(Boolean).some(line => {{
+          try {{ const record = JSON.parse(line); return String(record.Names || record.names || record.Name || record.name || '').includes(appId); }}
+          catch {{ return false; }}
+        }});
+        if (test.stage === 'remove') {{
+          if (catalog.some(entry => entry.id === test.removeService)
+            || apps.some(entry => entry.id === test.removeService)
+            || runtimeOutput.includes(test.removeService)
+            || routes.some(entry => entry.app_id === test.removeService)) return null;
+        }} else if (!app || !launcher || !stack || !runtimePresent) return null;
+        if (test.stage === 'deploy' && (!route || route.upstream_port !== test.hostPort)) return null;
+        if (test.stage === 'update' && (!route || route.upstream_port !== test.hostPort
+          || app.package?.image !== test.image)) return null;
+        if (test.stage === 'remove' && routes.some(entry => entry.app_id === test.removeService)) return null;
+        return {{catalogImage: app?.package?.image || null, launcher: launcher?.url || null,
+          stackMembers: stack?.app_ids || [], routeId: route?.id || null,
+          routePort: route?.upstream_port || null, runtimePresent, removed: test.stage === 'remove'}};
+      }}, `Compose ${{test.stage}} final state`);
+      return JSON.stringify(finalState);
+    }})()"""
+
+
+def cleanup_compose_browser_expression(prefix: str, runtime: str) -> str:
+    parameters = json.dumps({"prefix": prefix, "runtime": runtime})
+    return f"""(async () => {{
+      const test = {parameters};
+      const csrf = sessionStorage.getItem('homekhelper.csrf');
+      const request = (url, options = {{}}) => fetch(url, {{
+        ...options, credentials: 'same-origin',
+        headers: {{'x-csrf-token': csrf, ...(options.headers || {{}})}}
+      }});
+      const post = (plugin, operation, body) => request(
+        `/api/v1/plugins/${{plugin}}/operations/${{operation}}`,
+        {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify(body)}}
+      );
+      const appIds = [`${{test.prefix}}-web`, `${{test.prefix}}-replacement`];
+      const plugin = `containers.${{test.runtime}}`;
+      const failures = [];
+      const [routeResponse, appResponse, catalogResponse, stackResponse, runtimeResponse] = await Promise.all([
+        post('vpn.reverse-proxy', 'list', {{}}), post('apps.core', 'list', {{}}),
+        post('apps.core', 'list_catalog', {{}}), post('apps.core', 'list_stacks', {{}}),
+        post(plugin, 'list', {{}})
+      ]);
+      if (!routeResponse.ok || !appResponse.ok || !catalogResponse.ok || !stackResponse.ok || !runtimeResponse.ok) {{
+        return JSON.stringify({{clean: false, failures: ['could not inspect Compose fixtures']}});
+      }}
+      const [routes, apps, catalog, stacks, runtimeResult] = await Promise.all([
+        routeResponse.json(), appResponse.json(), catalogResponse.json(), stackResponse.json(), runtimeResponse.json()
+      ]);
+      for (const route of routes.filter(entry => appIds.includes(entry?.app_id))) {{
+        const result = await post('vpn.reverse-proxy', 'remove', {{id: route.id}});
+        if (!result.ok) failures.push(`route ${{route.id}}`);
+      }}
+      if (routes.some(entry => appIds.includes(entry?.app_id))) {{
+        const applied = await post('vpn.reverse-proxy.caddy', 'apply', {{}});
+        if (!applied.ok) failures.push('Caddy apply');
+      }}
+      const runtimeOutput = String(runtimeResult.output || '');
+      for (const id of appIds) {{
+        const present = runtimeOutput.split('\\n').filter(Boolean).some(line => {{
+          try {{ const record = JSON.parse(line); return String(record.Names || record.names || record.Name || record.name || '').includes(id); }}
+          catch {{ return false; }}
+        }});
+        if (present) {{
+          if (!(await post(plugin, 'stop', {{id}})).ok) failures.push(`stop ${{id}}`);
+          if (!(await post(plugin, 'remove', {{id}})).ok) failures.push(`remove runtime ${{id}}`);
+        }}
+        if (apps.some(app => app.id === id)) {{
+          if (!(await post('apps.core', 'retire_workload', {{id}})).ok) failures.push(`retire launcher ${{id}}`);
+        }}
+        if (catalog.some(entry => entry.id === id)) {{
+          if (!(await post('apps.core', 'remove_catalog', {{id}})).ok) failures.push(`remove catalog ${{id}}`);
+        }}
+      }}
+      if (stacks.some(stack => stack.id === test.prefix)) {{
+        if (!(await post('apps.core', 'remove_stack', {{id: test.prefix}})).ok) failures.push('remove stack');
+      }}
+      const networksResponse = await post(plugin, 'list_networks', {{}});
+      if (!networksResponse.ok) failures.push('inspect networks');
+      else {{
+        const networkOutput = String((await networksResponse.json()).output || '');
+        const networkExists = networkOutput.split('\\n').filter(Boolean).some(line => {{
+          try {{ const record = JSON.parse(line); return (record.Name || record.name) === `${{test.prefix}}-private`; }} catch {{ return false; }}
+        }});
+        if (networkExists && !(await post(plugin, 'remove_network', {{id: `${{test.prefix}}-private`}})).ok) {{
+          failures.push('remove managed network');
+        }}
+      }}
+      return JSON.stringify({{clean: failures.length === 0, failures}});
+    }})()"""
+
+
+def verify_compose_caddy_route(hostname: str, port: int) -> None:
+    include = Path("/etc/caddy/Caddyfile.d/homekhelper.caddy")
+    last_error = "Caddy did not publish the Compose route"
+    for _ in range(30):
+        try:
+            configuration = include.read_text(encoding="utf-8")
+            if hostname in configuration and f"reverse_proxy 127.0.0.1:{port}" in configuration:
+                response = subprocess.run(
+                    [
+                        "curl",
+                        "--fail",
+                        "--silent",
+                        "--show-error",
+                        "--insecure",
+                        "--resolve",
+                        f"{hostname}:443:127.0.0.1",
+                        f"https://{hostname}/",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if response.returncode == 0 and "Welcome to nginx!" in response.stdout:
+                    return
+                last_error = response.stderr.strip() or response.stdout.strip() or last_error
+        except (OSError, subprocess.TimeoutExpired) as error:
+            last_error = str(error)
+        time.sleep(1)
+    raise RuntimeError(f"live Caddy Compose route check failed for port {port}: {last_error}")
+
+
 class DevTools:
     def __init__(self, websocket_url: str, connect_timeout: float = 10) -> None:
         _, _, authority_and_path = websocket_url.partition("ws://")
@@ -904,6 +1184,21 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
                       method: 'POST', headers: {'content-type': 'application/json', 'x-csrf-token': sessionStorage.getItem('__homekhelperTestCsrf')},
                       body: JSON.stringify({id: 'browser-e2e-access', name: 'Attempted mutation', url: 'https://example.invalid', enabled: true})
                     });
+                    const selfPromotion = await fetch('/api/v1/users/browser-e2e-user', {
+                      method: 'PATCH',
+                      headers: {'content-type': 'application/json', 'x-csrf-token': sessionStorage.getItem('__homekhelperTestCsrf')},
+                      body: JSON.stringify({administrator: true})
+                    });
+                    const selfAclGrant = await fetch('/api/v1/policy/rules', {
+                      method: 'POST',
+                      headers: {'content-type': 'application/json', 'x-csrf-token': sessionStorage.getItem('__homekhelperTestCsrf')},
+                      body: JSON.stringify({
+                        id: 'browser-e2e-self-escalation', priority: 200,
+                        subject: {user: 'browser-e2e-user'}, resource: 'file:/browser-e2e-private.txt',
+                        action: 'files.read', effect: 'allow'
+                      })
+                    });
+                    const currentSession = await fetch('/api/v1/auth/session').then(response => response.json());
                     const names = [...document.querySelectorAll('#apps .app-name')]
                       .map(node => node.textContent.trim());
                     return JSON.stringify({
@@ -918,6 +1213,9 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
                       fileWrite: fileWrite.status,
                       users: users.status,
                       mutation: mutation.status,
+                      selfPromotion: selfPromotion.status,
+                      selfAclGrant: selfAclGrant.status,
+                      remainsNonAdmin: !currentSession.subject?.roles?.includes('administrator'),
                       addHidden: document.querySelector('[data-action="add-app"]').hidden
                     });
                 })()""",
@@ -935,6 +1233,9 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
             "fileWrite": 403,
             "users": 403,
             "mutation": 403,
+            "selfPromotion": 403,
+            "selfAclGrant": 403,
+            "remainsNonAdmin": True,
             "addHidden": True,
         }
         if result != expected:
@@ -1809,10 +2110,13 @@ def main() -> None:
                       firewallDisabled: firewallDisabledBeforeFixture,
                       firewallDenial: firewallDenialBeforeFixture,
                       manualNatDns: text.includes('Router port forwards · configure manually')
-                        && text.includes('router forwarding stays manual when PCP is not enabled'),
+                        && text.includes('IPv6 never uses NAT or PCP'),
                       noRawFirewallControls: !root.querySelector('textarea')
                         && [...root.querySelectorAll('input[type="text"]')]
-                          .every(input => input.getAttribute('aria-label') === 'Public IPv4 address'),
+                          .every(input => [
+                            'Public IPv4 or IPv6 address',
+                            'VPN fallback address for IPv6',
+                          ].includes(input.getAttribute('aria-label'))),
                       explicitConfirmation: confirmations.length === 2
                         && confirmations[0].includes('private TCP 443')
                         && confirmations[1].includes('only HomeKhelper-managed'),
@@ -2767,8 +3071,10 @@ def main() -> None:
                       (rule.subject?.user === 'browser-e2e-user'
                         && (rule.resource === 'plugin:files.core' || rule.resource === 'file:/'
                           || rule.resource === 'file:/browser-e2e-acl-note.txt'
+                          || rule.resource === 'file:/browser-e2e-private.txt'
                           || rule.resource === 'plugin:apps.core'
                           || rule.resource === 'app:browser-e2e-user-access'))
+                      || rule.id === 'browser-e2e-self-escalation'
                       || (rule.subject?.group === 'browser-e2e-group'
                         && (rule.resource === 'app:browser-e2e-access' || rule.resource === 'plugin:apps.core')))
                       .concat(rules.filter(rule => rule.id === 'browser-e2e-folder-group-read'));
@@ -3482,6 +3788,126 @@ def main() -> None:
             }
             if container_flow != expected_container_flow:
                 raise RuntimeError(f"container browser flow failed: {container_flow}")
+            if CONTAINER_RUNTIME in {"docker", "podman"}:
+                compose_prefix = "browser-compose-candidate-e2e"
+                compose_web_id = f"{compose_prefix}-web"
+                compose_hostname = "compose-candidate-e2e.homekhelper.test"
+                compose_imported = False
+                try:
+                    stale_cleanup = json.loads(
+                        evaluate(
+                            devtools,
+                            cleanup_compose_browser_expression(compose_prefix, CONTAINER_RUNTIME),
+                        )
+                    )
+                    if not stale_cleanup["clean"]:
+                        raise RuntimeError(f"stale Compose fixture cleanup failed: {stale_cleanup}")
+
+                    compose_imported = True
+                    imported = json.loads(
+                        evaluate(
+                            devtools,
+                            compose_browser_expression(
+                                stage="import",
+                                prefix=compose_prefix,
+                                service="web",
+                                image=CONTAINER_IMAGE,
+                                host_port=28483,
+                                runtime=CONTAINER_RUNTIME,
+                            ),
+                        )
+                    )
+                    if imported != {
+                        "catalogImported": True,
+                        "launcherAbsent": True,
+                        "runtimeInspectable": True,
+                    }:
+                        raise RuntimeError(f"Compose catalog import did not remain non-deploying: {imported}")
+
+                    deployed = json.loads(
+                        evaluate(
+                            devtools,
+                            compose_browser_expression(
+                                stage="deploy",
+                                prefix=compose_prefix,
+                                service="web",
+                                image=CONTAINER_IMAGE,
+                                host_port=28483,
+                                runtime=CONTAINER_RUNTIME,
+                                publish_proxy=True,
+                            ),
+                        )
+                    )
+                    if (
+                        deployed["catalogImage"] != CONTAINER_IMAGE
+                        or deployed["launcher"] != "https://compose-candidate-e2e.homekhelper.test/"
+                        or deployed["routeId"] != f"{compose_web_id}-vpn"
+                        or deployed["routePort"] != 28483
+                        or not deployed["runtimePresent"]
+                        or compose_web_id not in deployed["stackMembers"]
+                    ):
+                        raise RuntimeError(f"Compose import-to-deploy state mismatch: {deployed}")
+                    verify_compose_caddy_route(compose_hostname, 28483)
+
+                    updated_image = CONTAINER_UPDATE_IMAGE or CONTAINER_IMAGE
+                    updated = json.loads(
+                        evaluate(
+                            devtools,
+                            compose_browser_expression(
+                                stage="update",
+                                prefix=compose_prefix,
+                                service="web",
+                                image=updated_image,
+                                host_port=28484,
+                                runtime=CONTAINER_RUNTIME,
+                            ),
+                        )
+                    )
+                    if updated["catalogImage"] != updated_image or updated["routePort"] != 28484:
+                        raise RuntimeError(f"Compose image/port update did not reconcile: {updated}")
+                    verify_compose_caddy_route(compose_hostname, 28484)
+
+                    removed = json.loads(
+                        evaluate(
+                            devtools,
+                            compose_browser_expression(
+                                stage="remove",
+                                prefix=compose_prefix,
+                                service="replacement",
+                                image=CONTAINER_IMAGE,
+                                host_port=28485,
+                                runtime=CONTAINER_RUNTIME,
+                                remove_service=compose_web_id,
+                            ),
+                        )
+                    )
+                    if not removed["removed"] or compose_web_id in removed["stackMembers"]:
+                        raise RuntimeError(f"Compose removal retained a workload or stack member: {removed}")
+                    route_config = Path("/etc/caddy/Caddyfile.d/homekhelper.caddy").read_text(
+                        encoding="utf-8"
+                    )
+                    if compose_hostname in route_config:
+                        raise RuntimeError("Compose removal left its Caddy route installed")
+                    print(
+                        "Signed-candidate Compose import, deploy, image/port update, live Caddy routing, and service removal passed.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                finally:
+                    if compose_imported:
+                        cleanup = json.loads(
+                            evaluate(
+                                devtools,
+                                cleanup_compose_browser_expression(compose_prefix, CONTAINER_RUNTIME),
+                            )
+                        )
+                        if not cleanup["clean"]:
+                            raise RuntimeError(f"Compose browser fixture cleanup failed: {cleanup}")
+                        remaining_config = Path("/etc/caddy/Caddyfile.d/homekhelper.caddy").read_text(
+                            encoding="utf-8"
+                        )
+                        if compose_hostname in remaining_config:
+                            raise RuntimeError("Compose cleanup left its Caddy route installed")
         print("Browser UI VM integration test passed.")
     finally:
         if devtools is not None:

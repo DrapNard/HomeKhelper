@@ -40,6 +40,20 @@ archive_entries+=(
 tar --extract --file "$archive" --directory "$source_a"
 tar --extract --file "$archive" --directory "$source_b"
 
+# Repacking each extraction with the same canonical archive rules proves that
+# both workspaces still represent the exact deterministic source input. This
+# catches extraction/copy corruption before spending time on either build.
+for workspace in "$source_a" "$source_b"; do
+    extracted_archive="$temporary_root/$(basename -- "$workspace").tar"
+    "$source_root/tools/reproducible_archive.sh" \
+        "$workspace" "$extracted_archive" "${archive_entries[@]}"
+    if ! cmp --silent -- "$archive" "$extracted_archive"; then
+        printf 'source extraction differs from the deterministic archive: %s\n' \
+            "$workspace" >&2
+        exit 1
+    fi
+done
+
 if [[ -n $remote_target ]]; then
     readonly source_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
     readonly local_rustc=$(cd -- "$source_a" && rustc --version)
@@ -182,6 +196,22 @@ actual_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
 [[ $(rustc -vV | sed -n 's/^host: //p') == "$expected_host" ]]
 mkdir -m 0700 -- "$workspace" "$target"
 tar --extract --file "$archive" --directory "$workspace"
+archive_entries=(.cargo .github crates modules packaging tools web)
+if [[ -d $workspace/data && ! -L $workspace/data ]]; then
+    archive_entries+=(data)
+fi
+archive_entries+=(
+    .editorconfig Cargo.lock Cargo.toml Makefile package-lock.json package.json
+    rust-toolchain.toml rustfmt.toml
+)
+"$workspace/tools/reproducible_archive.sh" \
+    "$workspace" "$temporary_root/extracted-source.tar" "${archive_entries[@]}"
+actual_extracted_archive_sha256=$(sha256sum -- "$temporary_root/extracted-source.tar" | cut -d ' ' -f1)
+if [[ $actual_extracted_archive_sha256 != "$expected_archive_sha256" ]]; then
+    printf '%s\n' \
+        'remote source extraction differs from the verified deterministic archive' >&2
+    exit 1
+fi
 (
     cd -- "$workspace"
     if ! cargo fetch --offline --locked; then

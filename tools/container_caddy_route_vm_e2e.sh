@@ -136,6 +136,14 @@ fi
 
 cleanup() {
   local status=$? guest_pid command_line
+  if ! tools/candidate_artifact.sh verify "$candidate_directory_absolute" >/dev/null; then
+    printf '%s\n' 'The signed candidate changed or failed verification during the Compose/Caddy gate.' >&2
+    status=1
+  fi
+  if [[ $(git -C "$root_directory" rev-parse HEAD) != "$candidate_commit" ]]; then
+    printf '%s\n' 'The checkout commit changed during the signed Compose/Caddy gate.' >&2
+    status=1
+  fi
   if (( status != 0 )) && [[ $keep_failed_vm == 1 && -s $vm_root/qemu.pid ]]; then
     printf 'Preserving failed disposable VM at %s (SSH port %s) for diagnosis.\n' \
       "$vm_root" "$vm_ssh_port" >&2

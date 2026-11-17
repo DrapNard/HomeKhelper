@@ -724,6 +724,19 @@ class AcceptanceHarnessTests(unittest.TestCase):
             'HOMEKHELPER_CONTAINER_CADDY_VM_ROOT="$caddy_vm_root"',
             SOURCE,
         )
+        self.assertIn('candidate_artifact.sh verify "$candidate_directory_absolute"', OPENVSCODE_VM_DRIVER)
+        self.assertIn('tools/install_vm_e2e.sh', OPENVSCODE_VM_DRIVER)
+        self.assertIn('daemon_source_sha256 == "$daemon_artifact_sha256"', INSTALL_VM_GATE)
+        self.assertIn('running_daemon_sha256 == "$expected_daemon_sha256"', INSTALL_VM_GATE)
+        self.assertIn('def compose_browser_expression(', UI_BROWSER)
+        self.assertIn("stage=\"import\"", UI_BROWSER)
+        self.assertIn("stage=\"deploy\"", UI_BROWSER)
+        self.assertIn("stage=\"update\"", UI_BROWSER)
+        self.assertIn("stage=\"remove\"", UI_BROWSER)
+        self.assertIn("test.stage === 'deploy' || test.stage === 'remove'", UI_BROWSER)
+        self.assertIn("test.stage === 'remove' && routes.some", UI_BROWSER)
+        self.assertIn("verify_compose_caddy_route(compose_hostname, 28483)", UI_BROWSER)
+        self.assertIn("verify_compose_caddy_route(compose_hostname, 28484)", UI_BROWSER)
 
     def test_tailnet_storage_and_s3_vm_gates_consume_the_signed_candidate(self) -> None:
         for source, executable in (

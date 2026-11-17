@@ -29,6 +29,9 @@ def main() -> None:
     rotated_key = os.environ.get(
         "HOMEKHELPER_SAMBA_UI_ROTATED_SECRET_KEY", "hk-ui-e2e-password-next"
     )
+    missing_account = os.environ.get(
+        "HOMEKHELPER_SAMBA_UI_MISSING_USERNAME", "hk-ui-e2e-missing"
+    )
 
     reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     reservation.bind(("127.0.0.1", 0))
@@ -72,6 +75,8 @@ def main() -> None:
                       throw new Error(`administrator login returned ${{login.status}}`);
                     }}
                     sessionStorage.setItem('homekhelper.csrf', session.csrf_token);
+                    const confirmations = [];
+                    window.confirm = message => {{ confirmations.push(message); return true; }};
                     await selectPluginPage('shares.core', 'Shares');
                     const createForm = await waitFor(
                       () => [...document.querySelectorAll('#plugin-page form')]
@@ -95,6 +100,45 @@ def main() -> None:
                       'successful SecretStore-backed Samba provisioning',
                     );
 
+                    const missingForm = await waitFor(
+                      () => [...document.querySelectorAll('#plugin-page form')]
+                        .find(form => form.elements.username && form.elements.password_secret_key),
+                      'Samba account plan form for a missing local identity',
+                    );
+                    missingForm.elements.username.value = {json.dumps(missing_account)};
+                    missingForm.elements.password_secret_key.value = {json.dumps(initial_key)};
+                    missingForm.requestSubmit();
+                    const findMissingAccountCard = () => [...document.querySelectorAll('#plugin-page strong')]
+                      .find(node => node.textContent.trim() === {json.dumps(missing_account)})
+                      ?.closest('article.app-manager-card');
+                    const missingCard = await waitFor(findMissingAccountCard, 'missing-identity Samba account plan');
+                    const missingProvision = [...missingCard.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Create or apply password');
+                    if (!missingProvision) throw new Error('missing-identity provisioning action is missing');
+                    missingProvision.click();
+                    const missingIdentityError = await waitFor(
+                      () => {{
+                        const message = document.querySelector('#toast')?.textContent.trim() || '';
+                        return message.includes('does not exist') ? message : null;
+                      }},
+                      'visible refusal for a missing local Samba identity',
+                    );
+                    const missingPlanList = await fetch('/api/v1/plugins/shares.core/operations/list_samba_accounts', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json', 'x-csrf-token': session.csrf_token}},
+                      body: '{{}}',
+                    }});
+                    const missingPlans = missingPlanList.ok ? await missingPlanList.json() : [];
+                    if (missingPlanList.status !== 200 || !missingPlans.some(plan => plan.username === {json.dumps(missing_account)})) {{
+                      throw new Error('failed provisioning discarded the missing-identity account plan');
+                    }}
+                    const removeMissing = [...missingCard.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Remove Samba login');
+                    if (!removeMissing) throw new Error('missing-identity account removal action is missing');
+                    removeMissing.click();
+                    await waitFor(() => !findMissingAccountCard(), 'missing-identity account plan removal');
+                    card = await waitFor(findAccountCard, 'primary Samba account after missing-identity cleanup');
+
                     const changeReference = [...card.querySelectorAll('button')]
                       .find(button => button.textContent.trim() === 'Change password reference');
                     if (!changeReference) throw new Error('reference edit action is missing');
@@ -113,11 +157,6 @@ def main() -> None:
 
                     const disableConfirmation = `Disable ${{{json.dumps(account)}}}'s Samba login? Their local account and files will remain.`;
                     const removeConfirmation = `Remove ${{{json.dumps(account)}}} from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.`;
-                    const confirmations = [];
-                    window.confirm = message => {{
-                      confirmations.push(message);
-                      return message === disableConfirmation || message === removeConfirmation;
-                    }};
                     const disable = [...card.querySelectorAll('button')]
                       .find(button => button.textContent.trim() === 'Disable login');
                     if (!disable) throw new Error('Samba account disable action is missing');
@@ -174,9 +213,11 @@ def main() -> None:
                       login: login.status,
                       createVisible: true,
                       provisionedViaUi: true,
+                      missingIdentityRefusedViaUi: missingIdentityError.includes('does not exist'),
+                      failedPlanPreservedThenRemoved: !plans.some(plan => plan.username === {json.dumps(missing_account)}),
                       rotatedReferenceVisible: true,
-                      enableDisableConfirmed: confirmations.length === 1 && confirmations[0] === disableConfirmation,
-                      removalConfirmationMatched: confirmations.length === 2 && confirmations[1] === removeConfirmation,
+                      enableDisableConfirmed: confirmations.includes(disableConfirmation),
+                      removalConfirmationMatched: confirmations.includes(removeConfirmation),
                       removedFromApi: listed.status === 200 && !plans.some(plan => plan.username === {json.dumps(account)}),
                     }});
                 }})()""",
@@ -187,6 +228,8 @@ def main() -> None:
             "login": 200,
             "createVisible": True,
             "provisionedViaUi": True,
+            "missingIdentityRefusedViaUi": True,
+            "failedPlanPreservedThenRemoved": True,
             "rotatedReferenceVisible": True,
             "enableDisableConfirmed": True,
             "removalConfirmationMatched": True,

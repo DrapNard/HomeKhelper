@@ -62,6 +62,7 @@ smb_secret_key='hkh-e2e-password'
 smb_rotated_secret_key='hkh-e2e-password-rotated'
 smb_rotated_password=''
 smb_ui_user='hkh-ui-e2e'
+smb_ui_missing_user='hkh-ui-e2e-missing'
 smb_ui_secret_key='hkh-ui-e2e-password'
 smb_ui_rotated_secret_key='hkh-ui-e2e-password-next'
 smb_ui_user_created=false
@@ -93,6 +94,7 @@ cleanup() {
   if [ "\$run_samba_browser_e2e" = 1 ] && [ "\$smb_ui_user_created" = true ]; then
     if [ -n "\$csrf" ]; then
       curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_ui_user\",\"confirmation\":\"remove-samba-account:\$smb_ui_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account || true
+      curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_ui_missing_user\",\"confirmation\":\"remove-samba-account:\$smb_ui_missing_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account || true
     fi
     smbpasswd -x "\$smb_ui_user" >/dev/null 2>&1 || true
     userdel "\$smb_ui_user" >/dev/null 2>&1 || true
@@ -438,6 +440,8 @@ if [ "\$run_samba_browser_e2e" = 1 ]; then
     exit 1
   }
   ! id --user "\$smb_ui_user" >/dev/null 2>&1
+  ! id --user "\$smb_ui_missing_user" >/dev/null 2>&1
+  ! pdbedit -L -u "\$smb_ui_missing_user" >/dev/null 2>&1
   test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_ui_secret_key.secret"
   test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_ui_rotated_secret_key.secret"
   useradd --system --groups homekhelper --home-dir /nonexistent --shell /usr/sbin/nologin "\$smb_ui_user"
@@ -450,14 +454,18 @@ if [ "\$run_samba_browser_e2e" = 1 ]; then
     HOMEKHELPER_UI_USERNAME='integration-admin' \
     HOMEKHELPER_UI_PASSWORD="\$admin_password" \
     HOMEKHELPER_SAMBA_UI_USERNAME="\$smb_ui_user" \
+    HOMEKHELPER_SAMBA_UI_MISSING_USERNAME="\$smb_ui_missing_user" \
     HOMEKHELPER_SAMBA_UI_SECRET_KEY="\$smb_ui_secret_key" \
     HOMEKHELPER_SAMBA_UI_ROTATED_SECRET_KEY="\$smb_ui_rotated_secret_key" \
     PYTHONPATH="\$remote_browser_dir" /usr/bin/python3 "\$remote_browser_dir/samba_account_browser_e2e.py"
   ! pdbedit -L | grep --fixed-strings --quiet "\$smb_ui_user:"
+  ! pdbedit -L | grep --fixed-strings --quiet "\$smb_ui_missing_user:"
   id --user "\$smb_ui_user" >/dev/null
+  ! id --user "\$smb_ui_missing_user" >/dev/null 2>&1
   browser_account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
   ! printf '%s' "\$browser_account_list" | grep --fixed-strings --quiet "\$smb_ui_user"
-  printf '%s\n' 'Chromium UI created a Samba account plan, rotated its SecretStore reference, disabled and re-enabled the login, then removed the Samba identity while preserving its Unix user.'
+  ! printf '%s' "\$browser_account_list" | grep --fixed-strings --quiet "\$smb_ui_missing_user"
+  printf '%s\n' 'Chromium UI provisioned and rotated a Samba account, rejected a missing local identity while retaining its plan, then removed both plans without creating the missing Unix/passdb identity.'
 fi
 unset admin_password
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$nfs_id\",\"name\":\"Integration NFS E2E\",\"path\":\"\$nfs_id\",\"protocol\":\"nfs\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert

@@ -74,7 +74,7 @@ readonly override_file="$override_directory/${runtime}-ui-e2e.conf"
 readonly image='docker.io/library/nginx:1.27.2-alpine'
 readonly update_image='docker.io/library/nginx:1.27.3-alpine'
 readonly cookie_password="${HOMEKHELPER_E2E_PASSWORD:?missing test administrator password}"
-for port in 28480 28481 28482; do
+for port in 28480 28481 28482 28483 28484 28485; do
   if ss -Hltn "sport = :$port" | grep --quiet .; then
     printf 'Refusing to use guest TCP port %s for the isolated deployment-edit test.\n' "$port" >&2
     exit 1
