@@ -120,6 +120,14 @@ const worker=new Worker(URL.createObjectURL(new Blob([
                 close_payload = (1000).to_bytes(2, "big") + close_reason
                 self.wfile.write(bytes((0x88, len(close_payload))) + close_payload)
                 self.wfile.flush()
+                # Complete the RFC 6455 close handshake. Closing the TCP socket immediately
+                # after sending the server close frame makes Chromium report code 1006 on
+                # slower runners even though it observed the preceding 101 upgrade.
+                self.connection.settimeout(3)
+                try:
+                    self.connection.recv(1024)
+                except (OSError, TimeoutError):
+                    pass
                 return
             # Keep iframe/worker channels live for the assertion. Their sockets
             # need no application data: handshake and open state are the proof.

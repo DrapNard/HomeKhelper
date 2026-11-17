@@ -4,6 +4,38 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Focused completion follow-up — 2026-11-17
 
+- A durable Linux generation-activation journal is now written before stopping the daemon. The
+  systemd pre-start recovery command verifies signed generations, restores prior generation/state
+  pointers, and restores the Btrfs snapshot when one was recorded. All 82 `corec` tests pass,
+  including recovery of an interrupted pointer transition without Btrfs. The new SIGKILL+Btrfs VM
+  scenario is prepared but was not run: no disposable VM was active and the harness requires 8 GiB
+  free while the host had 7.7 GiB.
+- Removable backup discovery now follows sysfs `slaves` through dm-crypt devices and accepts a
+  mapped device only when every physical backing disk is removable. Mixed removable/fixed backing,
+  loops, cycles, and overlarge graphs fail closed. The targeted removable, shares, nodes, DNS and
+  privileged suites passed (13, 17, 60, 92 and 94 tests respectively).
+- The managed files elevation issue/finalize/lock API now applies the central mutation ACL, CSRF,
+  audit and account throttle consistently. An ACL-denial regression confirms a refused lock does
+  not revoke the existing token. WebAuthn/passkey remains the configured second factor; required
+  elevation fails closed without a verifier.
+- Rust native ABI v4 now has an SDK trait and export macro for callback-scoped, pre-evaluated
+  authorization decisions. Its integration test covers allow, deny, missing decisions, and bounded
+  output. Targeted API, SDK and nodes suites pass: 71, 25 + 1, 1, 61 and 2 tests respectively;
+  strict targeted Clippy passes.
+- The admin ACL editor now reconciles saved app/workspace rules after a lost response; Compose
+  import exposes reverse-proxy configuration for existing services without a route; and backup
+  restore now has a failure-then-retry UI regression. The full `npm run check` passes, including
+  Prettier, UI interaction and Chromium component-tree checks.
+- The local Chromium OpenVSCode gateway smoke test confirms `/page`, iframe and worker WebSocket
+  handshakes, and clean page closure. This is a protocol fixture, not the production Gitpod image,
+  HomeKhelper authentication and Caddy HTTPS journey.
+- Primary crash failover remains intentionally disabled. The coordinator now rejects transfer
+  before contacting quorum/fencing adapters unless durable cluster activation is supported; there
+  is still no concrete quorum/fencing provider. Graceful handover remains repairable but has a
+  documented crash window.
+- Current-source GitHub Actions could not validate the pushed revision: GitHub annotations say
+  jobs were not started due to account billing/spending limits. This is an external blocker, not a
+  passing CI run. Local checks for the affected code passed as noted above.
 - The production Linux LUKS boot-unlock path now passes the full disposable TPM lifecycle:
   provision, reboot and mount, rotate to a new SecretStore key reference, reboot and mount again,
   revoke, then confirm the next boot leaves the mapper closed. The guest used fresh swtpm state and

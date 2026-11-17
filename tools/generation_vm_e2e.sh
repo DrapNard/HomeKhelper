@@ -8,22 +8,74 @@ set -euo pipefail
     exit 2
 }
 
-readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
+: "${HOMEKHELPER_VM_ROOT:?set to the root of the already-running disposable Debian 13 QEMU VM}"
+readonly vm_root=$(realpath -- "$HOMEKHELPER_VM_ROOT")
 readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly btrfs_device="${HOMEKHELPER_BTRFS_VM_DEVICE:?set to the dedicated disposable VM disk}"
+readonly remote_root='/tmp/homekhelper-generation-e2e'
+
+[[ $btrfs_device == /dev/vdb ]] || {
+    printf '%s\n' 'refusing disk operations unless HOMEKHELPER_BTRFS_VM_DEVICE is the provisioned guest-only /dev/vdb' >&2
+    exit 2
+}
+[[ -f $vm_root/qemu.pid && -f $vm_root/btrfs-test.qcow2 && -f $vm_root/homekhelper-debian13.qcow2 ]] || {
+    printf '%s\n' 'refusing disk operations: VM root must contain the running disposable guest and its dedicated Btrfs QCOW2' >&2
+    exit 2
+}
+readonly qemu_pid=$(cat "$vm_root/qemu.pid")
+[[ $qemu_pid =~ ^[0-9]+$ ]] && kill -0 "$qemu_pid" 2>/dev/null || {
+    printf '%s\n' 'refusing to test: the disposable Debian VM is not running' >&2
+    exit 2
+}
+readonly qemu_exe=$(readlink -f "/proc/$qemu_pid/exe" 2>/dev/null || true)
+[[ $qemu_exe == */qemu-system-* ]] || {
+    printf '%s\n' 'refusing disk operations: VM pid is not a QEMU system process' >&2
+    exit 2
+}
+python3 - "$qemu_pid" "$vm_root" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+pid, vm_root = sys.argv[1], os.path.realpath(sys.argv[2])
+argv = open(f"/proc/{pid}/cmdline", "rb").read().decode().rstrip("\0").split("\0")
+drives = [argv[index + 1] for index, value in enumerate(argv[:-1]) if value == "-drive"]
+expected = {
+    os.path.realpath(os.path.join(vm_root, "homekhelper-debian13.qcow2")),
+    os.path.realpath(os.path.join(vm_root, "btrfs-test.qcow2")),
+}
+actual = set()
+for drive in drives:
+    fields = dict(part.split("=", 1) for part in drive.split(",") if "=" in part)
+    if fields.get("format") != "qcow2" or "file" not in fields:
+        raise SystemExit("refusing disk operations: QEMU has a non-QCOW or implicit block drive")
+    actual.add(os.path.realpath(fields["file"]))
+if len(drives) != 2 or actual != expected:
+    raise SystemExit("refusing disk operations: QEMU must attach exactly the disposable system and Btrfs QCOW2 images")
+
+image_path = os.path.join(vm_root, "btrfs-test.qcow2")
+image = json.loads(subprocess.check_output(["qemu-img", "info", "--output=json", image_path]))
+if image.get("format") != "qcow2" or image.get("backing-filename"):
+    raise SystemExit("refusing disk operations: Btrfs test disk must be a standalone QCOW2")
+PY
+readonly available_kib=$(df -Pk "$PWD" | awk 'NR == 2 { print $4 }')
+[[ $available_kib =~ ^[0-9]+$ ]] && ((available_kib >= 8 * 1024 * 1024)) || {
+    printf '%s\n' 'refusing test: at least 8 GiB free space is required for build artifacts and disposable VM writes' >&2
+    exit 2
+}
+[[ -r $ssh_key && -r $ssh_known_hosts ]] || {
+    printf '%s\n' 'refusing test: VM SSH key and pinned known-hosts file are required' >&2
+    exit 2
+}
+
 readonly artifact_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-generation-artifacts.XXXXXX")
 readonly release_archive="${artifact_root}.tar.gz"
 readonly release_checksum="${release_archive}.sha256"
-readonly remote_root='/tmp/homekhelper-generation-e2e'
-
-[[ $btrfs_device =~ ^/dev/[A-Za-z0-9._-]+$ ]] || {
-    printf '%s\n' 'HOMEKHELPER_BTRFS_VM_DEVICE must be a simple /dev device path' >&2
-    exit 2
-}
 
 cleanup() {
     rm -rf -- "$artifact_root" "$release_archive" "$release_checksum"
@@ -33,8 +85,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build --release --locked -p homekhelperd
-cargo build --locked -p corec
+CARGO_BUILD_JOBS=1 cargo build --release --locked -p homekhelperd
+CARGO_BUILD_JOBS=1 cargo build --locked -p corec
 install --directory --mode 0755 "$artifact_root/target/release" "$artifact_root/web"
 install --mode 0755 target/release/homekhelperd "$artifact_root/target/release/homekhelperd"
 install --mode 0755 target/debug/corec "$artifact_root/corec"
@@ -172,6 +224,7 @@ printf '%s\n' 'verified and unpacked immutable release archive without source or
 command -v btrfs >/dev/null
 test "$(lsblk --nodeps --noheadings --output TYPE "$device" | tr -d '[:space:]')" = disk
 test -z "$(lsblk --noheadings --output MOUNTPOINT "$device" | tr -d '[:space:]')"
+test "$(blkid --output value --match-tag TYPE "$device")" = btrfs
 root_source=$(findmnt --noheadings --output SOURCE --target / | tr -d '[:space:]')
 root_disk=$(lsblk --noheadings --output PKNAME "$root_source" | tr -d '[:space:]')
 test "$(basename "$device")" != "$root_disk"
@@ -199,6 +252,7 @@ Environment=HOMEKHELPER_STATE_PATH=$state_subvolume/homekhelper.db HOMEKHELPER_M
 # namespace and turns the first activation into a misleading EACCES failure.
 ReadWritePaths=$mount_root
 ExecStartPre=
+ExecStartPre=+$artifacts/corec recover-systemd-activation --root $generation_root --state-subvolume $state_subvolume --managed-parent $mount_root --snapshot-dir snapshots
 ExecStartPre=+/usr/bin/homekhelper-generation-resolver --generation-root $generation_root
 ExecStart=
 ExecStart=/usr/bin/homekhelper-generation-resolver --generation-root $generation_root --execute
@@ -293,6 +347,78 @@ for _ in $(seq 1 30); do
 done
 curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
 printf '%s\n' 'rolled back failed generation and restored the healthy generation'
+
+# Exercise boot-time recovery from a hard interruption after the candidate pointer has switched
+# and its real Btrfs snapshot is journaled, but before corec can perform its health-gate rollback.
+crash_log="$artifacts/abrupt-activation.log"
+"$artifacts/corec" activate-systemd "$second_id" --root "$generation_root" \
+  --state-subvolume "$state_subvolume" --managed-parent "$mount_root" \
+  --snapshot-dir snapshots --health-url http://127.0.0.1:19081/api/v1/health \
+  --recovery-health-url http://127.0.0.1:9080/api/v1/health >"$crash_log" 2>&1 &
+activation_pid=$!
+crash_checkpoint=false
+for _ in $(seq 1 200); do
+  if [ "$(cat "$generation_root/current" 2>/dev/null || true)" = "$second_id" ] && \
+     [ -s "$generation_root/activation-recovery.json" ]; then
+    python3 - "$generation_root/activation-recovery.json" "$second_id" <<'PY'
+import json
+import sys
+
+journal = json.load(open(sys.argv[1], encoding="utf-8"))
+assert journal["target"] == sys.argv[2]
+assert journal["snapshot"] is not None and journal["snapshot"]["readonly"] is True
+PY
+    kill -0 "$activation_pid" 2>/dev/null || {
+      cat "$crash_log" >&2
+      printf '%s\n' 'corec exited before the abrupt-interruption checkpoint' >&2
+      exit 1
+    }
+    kill -KILL "$activation_pid"
+    wait "$activation_pid" 2>/dev/null || true
+    crash_checkpoint=true
+    break
+  fi
+  kill -0 "$activation_pid" 2>/dev/null || {
+    cat "$crash_log" >&2
+    printf '%s\n' 'activation exited before its durable snapshot checkpoint' >&2
+    exit 1
+  }
+  sleep 0.1
+done
+[ "$crash_checkpoint" = true ] || {
+  kill -KILL "$activation_pid" 2>/dev/null || true
+  wait "$activation_pid" 2>/dev/null || true
+  cat "$crash_log" >&2
+  printf '%s\n' 'timed out waiting for the journaled Btrfs snapshot checkpoint' >&2
+  exit 1
+}
+systemctl stop homekhelperd.service
+systemctl reset-failed homekhelperd.service
+systemctl start homekhelperd.service
+systemctl is-active --quiet homekhelperd.service
+for _ in $(seq 1 30); do
+  if curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null; then
+    break
+  fi
+  sleep 1
+done
+curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
+test "$(cat "$generation_root/current")" = "$first_id"
+test ! -e "$generation_root/previous"
+test ! -e "$generation_root/activation-recovery.json"
+python3 - "$state_subvolume/homekhelper.db" <<'PY'
+import sqlite3
+import sys
+
+connection = sqlite3.connect(sys.argv[1])
+assert connection.execute(
+    "SELECT value FROM kv WHERE namespace='generation-e2e' AND key='first'"
+).fetchone() == ('committed',)
+assert connection.execute(
+    "SELECT value FROM kv WHERE namespace='generation-e2e' AND key='second'"
+).fetchone() is None
+PY
+printf '%s\n' 'recovered the interrupted activation from its Btrfs snapshot during systemd startup'
 REMOTE
 
 printf '%s\n' 'Signed generation activation and rollback VM integration test passed.'
