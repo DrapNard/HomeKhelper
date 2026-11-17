@@ -5868,6 +5868,7 @@ mod tests {
         targets: Mutex<BTreeMap<String, Arc<NodesPlugin>>>,
         credentials: Mutex<BTreeMap<String, String>>,
         failures: Mutex<BTreeSet<(String, String)>>,
+        unavailable_operations: Mutex<BTreeSet<(String, String)>>,
         policy_mutations: Mutex<BTreeMap<String, (StateStore, AclRule)>>,
         membership_mutations: Mutex<BTreeMap<String, (StateStore, NodePeer)>>,
     }
@@ -5890,6 +5891,20 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert((endpoint.into(), operation.into()));
+        }
+
+        fn fail_always(&self, endpoint: &str, operation: &str) {
+            self.unavailable_operations
+                .lock()
+                .unwrap()
+                .insert((endpoint.into(), operation.into()));
+        }
+
+        fn restore_operation(&self, endpoint: &str, operation: &str) {
+            self.unavailable_operations
+                .lock()
+                .unwrap()
+                .remove(&(endpoint.into(), operation.into()));
         }
 
         fn mutate_policy_after_prepare_once(
@@ -6028,6 +6043,14 @@ mod tests {
                 .context("in-process peer credential is not configured")?;
             if bearer_token != expected {
                 bail!("in-process peer credential was rejected")
+            }
+            if self
+                .unavailable_operations
+                .lock()
+                .unwrap()
+                .contains(&(key.clone(), operation.to_owned()))
+            {
+                bail!("in-process peer operation is unavailable")
             }
             if self
                 .failures
@@ -11180,6 +11203,7 @@ mod tests {
             .map(|_| StateStore::open(":memory:").unwrap())
             .collect();
         let mut plugins = Vec::new();
+        let mut node_secrets = Vec::new();
         let mut credentials = Vec::new();
 
         for (index, node_id) in node_ids.iter().enumerate() {
@@ -11196,6 +11220,7 @@ mod tests {
                 secrets.clone(),
                 router.clone(),
             ));
+            node_secrets.push(secrets.clone());
             *plugin.state.write().unwrap() = Some(states[index].clone());
             states[index]
                 .put(
@@ -11561,5 +11586,74 @@ mod tests {
                 .unwrap()["complete"],
             true
         );
+
+        // If the primary dies after its durable local commit but before propagating any peer
+        // commit, prepared peers must remain fail-closed. Restoring the same durable primary
+        // state is sufficient to repair the handover; the prepared target cannot elect itself.
+        router.fail_always("https://node-a.example.test/", "commit_graceful_handover");
+        router.fail_always("https://node-c.example.test/", "commit_graceful_handover");
+        let interrupted = plugins[1]
+            .invoke(
+                "start_graceful_handover",
+                serde_json::json!({"replacement_primary_id":"node-c"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(interrupted["committed"], true);
+        assert_eq!(interrupted["complete"], false);
+        assert_eq!(
+            configured_mode(&states[1])
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("node-c")
+        );
+        assert_eq!(
+            configured_mode(&states[2])
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("node-b"),
+            "a prepared target must not activate without the commit certificate"
+        );
+        assert!(
+            plugins[2]
+                .invoke("repair_graceful_handover", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+
+        router.restore_operation("https://node-a.example.test/", "commit_graceful_handover");
+        router.restore_operation("https://node-c.example.test/", "commit_graceful_handover");
+        let restarted_primary = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            node_secrets[1].clone(),
+            router.clone(),
+        ));
+        *restarted_primary.state.write().unwrap() = Some(states[1].clone());
+        router.add_target(
+            "https://node-b.example.test/",
+            "token-node-b",
+            restarted_primary.clone(),
+        );
+        let previous_primary = std::mem::replace(&mut plugins[1], restarted_primary.clone());
+        drop(previous_primary);
+        let recovery = restarted_primary
+            .invoke("repair_graceful_handover", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(recovery["complete"], true);
+        for state in &states {
+            let config = configured_mode(state).unwrap().unwrap();
+            assert_eq!(config.master_node_id.as_deref(), Some("node-c"));
+            assert_eq!(
+                state
+                    .get("nodes.primary-handover", "epoch")
+                    .unwrap()
+                    .as_deref(),
+                Some("2")
+            );
+        }
     }
 }
