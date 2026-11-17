@@ -2,6 +2,38 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Focused completion follow-up — 2026-11-17
+
+- The production Linux LUKS boot-unlock path now passes the full disposable TPM lifecycle:
+  provision, reboot and mount, rotate to a new SecretStore key reference, reboot and mount again,
+  revoke, then confirm the next boot leaves the mapper closed. The guest used fresh swtpm state and
+  a loop device created inside Debian; it had no external network. The successful run removed its
+  temporary VM. `make luks-boot-unlock-vm-e2e` now exposes this gate.
+- User and group display names can be edited end to end while their stable usernames/group IDs
+  remain unchanged. The API requires admin authorization and CSRF and records audit events. The
+  auth/API suites (28 + 70 tests) and admin UI interaction test passed.
+- SMB, removable, S3 and SFTP backup data operations now share a fail-fast per-provider gate so
+  overlapping transfers, verification, restore, retention and staging recovery cannot race. The
+  six backup crate suites passed with one Cargo job, including loopback S3 integration tests.
+- OpenVSCode failure diagnostics now include bounded, redacted helper/container state. Its focused
+  redaction test passes, but the browser-to-editor guest E2E remains unverified because no offline
+  VM with the pinned OCI images and signed candidate is prepared.
+- On the current Linux worktree, `make test` and `make check` pass with Cargo limited to one job
+  and CPU work pinned to one logical core. This includes all workspace unit/doc tests, 53 acceptance
+  harness tests, four nodes WebSocket diagnostic tests, strict workspace Clippy including the
+  undocumented-unsafe lint, formatting, Prettier, docs, packaging, and UI checks. The full
+  candidate-wide signed VM matrix has not been rerun on this source state.
+- The synchronous nodes authority guard is wired into Linux daemon policy writes and primary
+  snapshot replication. Tests reject stale epochs, missing authority evidence, partial providers,
+  and fenced primaries. Leadership transfer remains disabled: no concrete quorum/fencing provider
+  or transfer coordinator is registered. Cross-host reproducible builds and the Linux ARM64
+  signed-install gate also remain unverified in this environment. macOS work/tests are intentionally
+  off for this pass.
+- The SecretStore recovery VM script now exercises recovery-key rotation and restoring into a
+  second TPM-wrapped store, but that extended recovery scenario has not yet run. OpenVSCode's
+  diagnostic test passes; its guest browser WebSocket observation is still unverified because a
+  prepared offline image/candidate is unavailable.
+
 ## Focused Linux completion pass — 2026-11-17
 
 - Compose import/export now preserves private TCP/UDP ports separately from explicitly published
