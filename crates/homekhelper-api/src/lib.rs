@@ -9724,6 +9724,319 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn localhost_https_proxy_covers_secure_cookie_origin_csrf_and_throttle() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        core.auth
+            .create_user("viewer", "Viewer", "viewer password is long enough", false)
+            .unwrap();
+        let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "audit-view-from-verified-proxy-address".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::Context {
+                    key: "source_ip".into(),
+                    value: "203.0.113.44".into(),
+                },
+                resource: "audit".into(),
+                action: "audit.view".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let trusted_state =
+            ApiState::new(Arc::clone(&core), false, true).with_trusted_proxy_ips(vec![loopback]);
+        let trusted_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trusted_address = trusted_listener.local_addr().unwrap();
+        let trusted_server = tokio::spawn(async move {
+            axum::serve(
+                trusted_listener,
+                router(trusted_state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let direct_core = Arc::clone(&core);
+        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_address = direct_listener.local_addr().unwrap();
+        let direct_server = tokio::spawn(async move {
+            axum::serve(
+                direct_listener,
+                router(ApiState::new(direct_core, false, true))
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let add_proxy_headers =
+            |builder: reqwest::RequestBuilder, origin: &str, source_ip: &str| {
+                builder
+                    .header(axum::http::header::HOST, "dashboard.homekhelper.test")
+                    .header(axum::http::header::ORIGIN, origin)
+                    .header("sec-fetch-site", "same-origin")
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-for", source_ip)
+            };
+
+        let admin_login = add_proxy_headers(
+            client
+                .post(format!("http://{trusted_address}/api/v1/auth/login"))
+                .json(&serde_json::json!({
+                    "username":"admin",
+                    "password":"correct horse battery staple"
+                })),
+            "https://dashboard.homekhelper.test",
+            "203.0.113.44",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(admin_login.status(), StatusCode::OK);
+        assert!(
+            admin_login
+                .headers()
+                .get("strict-transport-security")
+                .is_some()
+        );
+        let admin_set_cookie = admin_login
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(admin_set_cookie.contains("HttpOnly"));
+        assert!(admin_set_cookie.contains("SameSite=Strict"));
+        assert!(admin_set_cookie.ends_with("; Secure"));
+        let admin_cookie = admin_set_cookie.split(';').next().unwrap().to_owned();
+        let admin_csrf = admin_login.json::<serde_json::Value>().await.unwrap()["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let preferences = serde_json::to_value(UiPreferences::default()).unwrap();
+        let missing_session_csrf = client
+            .put(format!("http://{trusted_address}/api/v1/ui/preferences"))
+            .header(axum::http::header::HOST, "dashboard.homekhelper.test")
+            .header(axum::http::header::COOKIE, admin_cookie.as_str())
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "203.0.113.44")
+            .json(&preferences)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_session_csrf.status(), StatusCode::FORBIDDEN);
+        let valid_session_csrf = client
+            .put(format!("http://{trusted_address}/api/v1/ui/preferences"))
+            .header(axum::http::header::HOST, "dashboard.homekhelper.test")
+            .header(axum::http::header::COOKIE, admin_cookie.as_str())
+            .header("x-csrf-token", admin_csrf.as_str())
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "203.0.113.44")
+            .json(&preferences)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(valid_session_csrf.status(), StatusCode::OK);
+
+        let viewer_login = add_proxy_headers(
+            client
+                .post(format!("http://{trusted_address}/api/v1/auth/login"))
+                .json(&serde_json::json!({
+                    "username":"viewer",
+                    "password":"viewer password is long enough"
+                })),
+            "https://dashboard.homekhelper.test",
+            "203.0.113.44",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(viewer_login.status(), StatusCode::OK);
+        let viewer_set_cookie = viewer_login
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(viewer_set_cookie.ends_with("; Secure"));
+        let viewer_cookie = viewer_set_cookie.split(';').next().unwrap().to_owned();
+        let _viewer_session = viewer_login.json::<serde_json::Value>().await.unwrap();
+
+        let trusted_audit_read = client
+            .get(format!("http://{trusted_address}/api/v1/audit"))
+            .header(axum::http::header::HOST, "dashboard.homekhelper.test")
+            .header(axum::http::header::COOKIE, viewer_cookie.as_str())
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "203.0.113.44")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trusted_audit_read.status(), StatusCode::OK);
+        let untrusted_audit_read = client
+            .get(format!("http://{direct_address}/api/v1/audit"))
+            .header(axum::http::header::HOST, "dashboard.homekhelper.test")
+            .header(axum::http::header::COOKIE, viewer_cookie.as_str())
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "203.0.113.44")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(untrusted_audit_read.status(), StatusCode::FORBIDDEN);
+
+        let hostile_challenge = add_proxy_headers(
+            client
+                .post(format!(
+                    "http://{trusted_address}/api/v1/auth/recovery/challenge"
+                ))
+                .json(&serde_json::json!({
+                    "username":"admin",
+                    "recovery_code":recovery_code
+                })),
+            "https://attacker.test",
+            "203.0.113.44",
+        )
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(hostile_challenge.status(), StatusCode::FORBIDDEN);
+
+        let challenge = add_proxy_headers(
+            client
+                .post(format!(
+                    "http://{trusted_address}/api/v1/auth/recovery/challenge"
+                ))
+                .json(&serde_json::json!({
+                    "username":"admin",
+                    "recovery_code":recovery_code
+                })),
+            "https://dashboard.homekhelper.test",
+            "203.0.113.44",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(challenge.status(), StatusCode::OK);
+        let recovery_set_cookie = challenge
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(recovery_set_cookie.contains("HttpOnly"));
+        assert!(recovery_set_cookie.contains("SameSite=Strict"));
+        assert!(recovery_set_cookie.ends_with("; Secure"));
+        let recovery_cookie = recovery_set_cookie.split(';').next().unwrap().to_owned();
+        let recovery_csrf = challenge.json::<serde_json::Value>().await.unwrap()["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let recovery_payload = serde_json::json!({
+            "username":"admin",
+            "recovery_code":recovery_code,
+            "new_password":"replacement password is long enough"
+        });
+        let cross_origin_recovery = add_proxy_headers(
+            client
+                .post(format!(
+                    "http://{trusted_address}/api/v1/auth/recovery/password"
+                ))
+                .header(axum::http::header::COOKIE, recovery_cookie.as_str())
+                .header("x-csrf-token", recovery_csrf.as_str())
+                .json(&recovery_payload),
+            "https://attacker.test",
+            "203.0.113.44",
+        )
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(cross_origin_recovery.status(), StatusCode::FORBIDDEN);
+
+        let missing_csrf = add_proxy_headers(
+            client
+                .post(format!(
+                    "http://{trusted_address}/api/v1/auth/recovery/password"
+                ))
+                .header(axum::http::header::COOKIE, recovery_cookie.as_str())
+                .json(&recovery_payload),
+            "https://dashboard.homekhelper.test",
+            "203.0.113.44",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+        // The daemon's explicit external-TLS configuration controls its scheme and Secure
+        // cookies. A forwarded proto value cannot downgrade a valid HTTPS origin.
+        let mut downgraded_forwarder = add_proxy_headers(
+            client
+                .post(format!(
+                    "http://{trusted_address}/api/v1/auth/recovery/password"
+                ))
+                .header(axum::http::header::COOKIE, recovery_cookie.as_str())
+                .header("x-csrf-token", recovery_csrf.as_str())
+                .json(&recovery_payload),
+            "https://dashboard.homekhelper.test",
+            "203.0.113.44",
+        );
+        downgraded_forwarder = downgraded_forwarder.header("x-forwarded-proto", "http");
+        let recovered = downgraded_forwarder.send().await.unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            let failed = add_proxy_headers(
+                client
+                    .post(format!(
+                        "http://{trusted_address}/api/v1/auth/recovery/challenge"
+                    ))
+                    .json(&serde_json::json!({
+                        "username":"admin",
+                        "recovery_code":"not-a-valid-recovery-code"
+                    })),
+                "https://dashboard.homekhelper.test",
+                "203.0.113.44",
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+        }
+        let throttled = add_proxy_headers(
+            client
+                .post(format!(
+                    "http://{trusted_address}/api/v1/auth/recovery/challenge"
+                ))
+                .json(&serde_json::json!({
+                    "username":"admin",
+                    "recovery_code":"not-a-valid-recovery-code"
+                })),
+            "https://dashboard.homekhelper.test",
+            "203.0.113.44",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(throttled.headers().get("retry-after").unwrap(), "30");
+
+        trusted_server.abort();
+        direct_server.abort();
+    }
+
+    #[tokio::test]
     async fn browser_recovery_rejects_missing_or_ambiguous_origin_without_consuming_code() {
         let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
         core.auth
