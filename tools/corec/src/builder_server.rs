@@ -902,6 +902,16 @@ async fn build_from_base(
     plugin_id: &str,
     version: Option<&str>,
 ) -> Result<(Uuid, Vec<GenerationFile>)> {
+    build_from_base_with_registry_transport(state, base_id, plugin_id, version, false).await
+}
+
+async fn build_from_base_with_registry_transport(
+    state: &BuilderState,
+    base_id: Uuid,
+    plugin_id: &str,
+    version: Option<&str>,
+    allow_insecure_loopback: bool,
+) -> Result<(Uuid, Vec<GenerationFile>)> {
     let base = state.config.base_cache.join(base_id.to_string());
     let base_meta =
         fs::symlink_metadata(&base).context("requested base generation is not cached")?;
@@ -932,7 +942,7 @@ async fn build_from_base(
                 plugin_id,
                 version_requirement,
                 &closure,
-                false,
+                allow_insecure_loopback,
                 state.config.registry_ca_certificate.as_deref(),
             )
             .await?;
@@ -1382,6 +1392,241 @@ fn persist_idempotent_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn native_plugin_source(
+        id: &str,
+        version: &str,
+        payload: &str,
+        dependencies: BTreeMap<String, String>,
+    ) -> ExternalPluginSource {
+        ExternalPluginSource {
+            format_version: 1,
+            plugin_api_version: EXTERNAL_PLUGIN_API_VERSION,
+            id: id.into(),
+            name: id.into(),
+            version: version.into(),
+            kind: ExternalPluginKind::Native,
+            payload: PathBuf::from(payload),
+            export: None,
+            invocation_abi_version: None,
+            input_schema: None,
+            capabilities: Vec::new(),
+            fuel: None,
+            max_memory_bytes: None,
+            dependencies,
+            ui: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_registry_install_builds_verified_generation_with_dependency_closure() {
+        let root = std::env::temp_dir().join(format!("corec-builder-install-{}", Uuid::new_v4()));
+        let base_cache = root.join("base-cache");
+        let state_directory = root.join("state");
+        let registry_root = root.join("registry");
+        fs::create_dir_all(&base_cache).unwrap();
+        fs::create_dir_all(&state_directory).unwrap();
+
+        let generation_key = Arc::new(SigningKey::from_bytes(&[21; 32]));
+        let registry_key = SigningKey::from_bytes(&[22; 32]);
+        let base = root.join("base-generation");
+        fs::create_dir_all(base.join("bin")).unwrap();
+        fs::create_dir_all(base.join("web")).unwrap();
+        fs::create_dir_all(base.join("plugins/payloads")).unwrap();
+        fs::write(base.join("bin/homekhelperd"), b"daemon fixture").unwrap();
+        fs::write(base.join("web/index.html"), b"web fixture").unwrap();
+        fs::write(base.join("plugins/payloads/demo.plugin.wasm"), b"old demo").unwrap();
+        fs::write(
+            base.join("plugins/payloads/keep.plugin.wasm"),
+            b"keep payload",
+        )
+        .unwrap();
+        let old_demo = native_plugin_source(
+            "demo.plugin",
+            "1.0.0",
+            "plugins/payloads/demo.plugin.wasm",
+            BTreeMap::new(),
+        );
+        let keep = native_plugin_source(
+            "keep.plugin",
+            "3.2.1",
+            "plugins/payloads/keep.plugin.wasm",
+            BTreeMap::new(),
+        );
+        fs::write(
+            base.join("plugins/demo.plugin.json"),
+            serde_json::to_vec_pretty(&old_demo).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            base.join("plugins/keep.plugin.json"),
+            serde_json::to_vec_pretty(&keep).unwrap(),
+        )
+        .unwrap();
+        let base_id = build(&base, &generation_key, false).unwrap();
+        fs::rename(&base, base_cache.join(base_id.to_string())).unwrap();
+
+        let sources = root.join("sources");
+        fs::create_dir_all(sources.join("demo")).unwrap();
+        fs::create_dir_all(sources.join("shared")).unwrap();
+        fs::write(sources.join("demo/payload.bin"), b"demo v2 payload").unwrap();
+        fs::write(sources.join("shared/payload.bin"), b"shared v2 payload").unwrap();
+        let mut demo_dependencies = BTreeMap::new();
+        demo_dependencies.insert("shared.lib".into(), "^2.0".into());
+        let demo_manifest = sources.join("demo/plugin.json");
+        let shared_manifest = sources.join("shared/plugin.json");
+        fs::write(
+            &demo_manifest,
+            serde_json::to_vec_pretty(&native_plugin_source(
+                "demo.plugin",
+                "2.0.0",
+                "payload.bin",
+                demo_dependencies,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &shared_manifest,
+            serde_json::to_vec_pretty(&native_plugin_source(
+                "shared.lib",
+                "2.4.0",
+                "payload.bin",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        publish_plugin_registry(
+            &[demo_manifest, shared_manifest],
+            &registry_key,
+            &registry_root,
+            600,
+        )
+        .unwrap();
+        let signed_index = fs::read(registry_root.join("index.json")).unwrap();
+        let index: SignedPluginRegistry = serde_json::from_slice(&signed_index).unwrap();
+        let mut responses = BTreeMap::from([("/registry/index.json".to_owned(), signed_index)]);
+        for package in index.unsigned.packages {
+            responses.insert(
+                format!("/registry/{}", package.manifest_path),
+                fs::read(registry_root.join(package.manifest_path)).unwrap(),
+            );
+            responses.insert(
+                format!("/registry/{}", package.payload_path),
+                fs::read(registry_root.join(package.payload_path)).unwrap(),
+            );
+        }
+        let response_count = responses.len();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..response_count {
+                let (mut socket, peer) = listener.accept().await.unwrap();
+                assert!(peer.ip().is_loopback());
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert!(count > 0 && request.len() + count <= 8192);
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                let line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                let path = line.split_ascii_whitespace().nth(1).unwrap();
+                let body = responses.get(path).expect("unexpected registry request");
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+        });
+
+        let registry_public_key = root.join("registry.pub");
+        fs::write(
+            &registry_public_key,
+            registry_key.verifying_key().as_bytes(),
+        )
+        .unwrap();
+        let state = BuilderState {
+            config: BuilderConfig {
+                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+                base_cache,
+                state_directory,
+                auth_token_file: root.join("auth.token"),
+                bootstrap_base_generation_id: None,
+                registry_url: format!("http://{address}/registry/index.json"),
+                registry_ca_certificate: None,
+                registry_public_keys: vec![registry_public_key],
+                generation_signing_key: root.join("generation.key"),
+                response_signing_key: root.join("response.key"),
+            },
+            gate: Arc::new(Semaphore::new(1)),
+            generation_key: Arc::clone(&generation_key),
+            response_key: Arc::new(SigningKey::from_bytes(&[23; 32])),
+            auth_token: Arc::from(TEST_BUILDER_TOKEN.as_bytes()),
+        };
+
+        let (generation_id, files) = build_from_base_with_registry_transport(
+            &state,
+            base_id,
+            "demo.plugin",
+            Some("^2.0"),
+            true,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        let output = root.join("verify-output");
+        fs::create_dir(&output).unwrap();
+        for file in files {
+            let path = output.join(file.path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, file.contents).unwrap();
+        }
+        assert_eq!(
+            verify_artifact(&output, &generation_key.verifying_key()).unwrap(),
+            generation_id
+        );
+        let manifest = verify_generation(&output, &generation_key.verifying_key()).unwrap();
+        assert_eq!(manifest.unsigned.id, generation_id);
+        assert_eq!(
+            fs::read(output.join("bin/homekhelperd")).unwrap(),
+            b"daemon fixture"
+        );
+        assert_eq!(
+            fs::read(output.join("web/index.html")).unwrap(),
+            b"web fixture"
+        );
+        assert_eq!(
+            fs::read(output.join("plugins/payloads/keep.plugin.wasm")).unwrap(),
+            b"keep payload"
+        );
+        assert!(!output.join("plugins/payloads/demo.plugin.wasm").exists());
+        let installed_demo: ExternalPluginSource =
+            serde_json::from_slice(&fs::read(output.join("plugins/demo.plugin.json")).unwrap())
+                .unwrap();
+        let installed_shared: ExternalPluginSource =
+            serde_json::from_slice(&fs::read(output.join("plugins/shared.lib.json")).unwrap())
+                .unwrap();
+        let old_retained: ExternalPluginSource =
+            serde_json::from_slice(&fs::read(output.join("plugins/keep.plugin.json")).unwrap())
+                .unwrap();
+        assert_eq!(installed_demo.version, "2.0.0");
+        assert_eq!(installed_demo.dependencies["shared.lib"], "^2.0");
+        assert_eq!(installed_shared.version, "2.4.0");
+        assert_eq!(old_retained.version, "3.2.1");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn protocol_request_bootstrap_base_is_resolved_and_targets_are_valid() {
