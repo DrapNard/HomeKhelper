@@ -1,11 +1,13 @@
 pub use homekhelper_capabilities::{Capability, CapabilitySet};
 pub use homekhelper_events::{Event, EventBus};
 pub use homekhelper_plugin_api::{
-    NativePluginHostApi, NativePluginHostApiV2, NativePluginLogLevel, NativePluginOutputV1,
-    RustNativePluginV2, RustNativePluginV3,
+    NativePluginHostApi, NativePluginHostApiV2, NativePluginHostApiV3, NativePluginLogLevel,
+    NativePluginOutputV1, RustNativePluginV2, RustNativePluginV3, RustNativePluginV4,
 };
 pub use homekhelper_plugin_api::{Plugin, PluginContext, PluginMetadata, PluginTier};
-pub use homekhelper_plugin_api::{export_native_plugin_v2, export_native_plugin_v3};
+pub use homekhelper_plugin_api::{
+    export_native_plugin_v2, export_native_plugin_v3, export_native_plugin_v4,
+};
 
 pub mod ui {
     #[derive(Clone, Debug)]

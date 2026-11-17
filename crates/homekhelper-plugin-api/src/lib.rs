@@ -807,6 +807,36 @@ pub trait RustNativePluginV3: 'static {
     ) -> NativePluginOutputV1;
 }
 
+/// Safe Rust implementation surface for native ABI v4 plugins using callback-scoped ACL results.
+///
+/// The host precomputes each authorization decision through HomeKhelper's central authorizer and
+/// supplies an immutable table for this one operation. `NativePluginHostApiV3::can` only queries
+/// those results; it cannot request another decision or authorize later work.
+pub trait RustNativePluginV4: 'static {
+    const ID: &'static str;
+    const NAME: &'static str;
+    const VERSION: &'static str;
+
+    fn init() -> i32 {
+        0
+    }
+
+    fn start() -> i32 {
+        0
+    }
+
+    fn stop() -> i32 {
+        0
+    }
+
+    fn invoke(
+        host: &NativePluginHostApiV3<'_>,
+        operation: &str,
+        payload: &[u8],
+        output: &mut [u8],
+    ) -> NativePluginOutputV1;
+}
+
 /// Export a native V2 plugin with a safe Rust implementation and C-compatible tables.
 ///
 /// Invoke this macro once at the library root. The type must implement [`RustNativePluginV2`].
@@ -1070,6 +1100,147 @@ macro_rules! export_native_plugin_v3 {
         pub extern "C" fn homekhelper_plugin_operations_v3()
         -> *const $crate::NativePluginOperationsV3 {
             &HOMEKHELPER_NATIVE_OPERATIONS_V3
+        }
+    };
+}
+
+/// Export a native V4 plugin through the safe Rust host adapter.
+///
+/// The callback receives only the immutable, callback-scoped authorization decisions already
+/// evaluated by HomeKhelper. ABI structures remain C-compatible and no Rust allocation crosses
+/// the boundary. Native plugins remain trusted, unsandboxed code.
+#[macro_export]
+macro_rules! export_native_plugin_v4 {
+    ($plugin:ty) => {
+        struct __HomekhelperNativeDescriptorV4Sync($crate::NativePluginDescriptorV1);
+        // SAFETY: the descriptor is immutable static metadata and function pointers only.
+        unsafe impl ::std::marker::Sync for __HomekhelperNativeDescriptorV4Sync {}
+        static HOMEKHELPER_NATIVE_DESCRIPTOR_V4: __HomekhelperNativeDescriptorV4Sync =
+            __HomekhelperNativeDescriptorV4Sync($crate::NativePluginDescriptorV1 {
+                abi_version: $crate::NATIVE_PLUGIN_ABI_V1,
+                struct_size: ::std::mem::size_of::<$crate::NativePluginDescriptorV1>() as u32,
+                id: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV4>::ID,
+                ),
+                name: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV4>::NAME,
+                ),
+                version: $crate::NativeAbiString::from_static(
+                    <$plugin as $crate::RustNativePluginV4>::VERSION,
+                ),
+                lifecycle: $crate::NativePluginLifecycleV1 {
+                    init: Some(__homekhelper_native_init_v4),
+                    start: Some(__homekhelper_native_start_v4),
+                    stop: Some(__homekhelper_native_stop_v4),
+                },
+            });
+
+        static HOMEKHELPER_NATIVE_OPERATIONS_V4: $crate::NativePluginOperationsV4 =
+            $crate::NativePluginOperationsV4 {
+                abi_version: $crate::NATIVE_PLUGIN_OPERATIONS_ABI_V4,
+                struct_size: ::std::mem::size_of::<$crate::NativePluginOperationsV4>() as u32,
+                invoke: Some(__homekhelper_native_invoke_v4),
+            };
+
+        unsafe extern "C" fn __homekhelper_native_init_v4() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV4>::init())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+
+        unsafe extern "C" fn __homekhelper_native_start_v4() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV4>::start())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+
+        unsafe extern "C" fn __homekhelper_native_stop_v4() -> i32 {
+            ::std::panic::catch_unwind(|| <$plugin as $crate::RustNativePluginV4>::stop())
+                .unwrap_or($crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1)
+        }
+
+        unsafe extern "C" fn __homekhelper_native_invoke_v4(
+            host: *const $crate::NativePluginHostFunctionsV3,
+            request: *const $crate::NativePluginRequestV1,
+            response: *mut $crate::NativePluginResponseV1,
+            output: *mut u8,
+            output_capacity: usize,
+        ) -> i32 {
+            if host.is_null()
+                || request.is_null()
+                || response.is_null()
+                || output_capacity > $crate::MAX_NATIVE_PLUGIN_OPERATION_BYTES
+            {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            // SAFETY: the trusted host keeps the callback-scoped policy table, request, response,
+            // and output readable/writable until this synchronous call returns. The wrapper
+            // validates ABI versions, table sizes, decision strings, and all request bounds.
+            let Ok(host_api) = (unsafe { $crate::NativePluginHostApiV3::from_abi(&*host) }) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            };
+            let request = unsafe { &*request };
+            let response = unsafe { &mut *response };
+            if request.struct_size != ::std::mem::size_of::<$crate::NativePluginRequestV1>() as u32
+                || response.struct_size
+                    != ::std::mem::size_of::<$crate::NativePluginResponseV1>() as u32
+                || request.operation.ptr.is_null()
+                || request.operation.len == 0
+                || request.operation.len > 1024
+                || request.payload.len > $crate::MAX_NATIVE_PLUGIN_OPERATION_BYTES
+                || (request.payload.len != 0 && request.payload.ptr.is_null())
+                || (output_capacity != 0 && output.is_null())
+            {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            // SAFETY: validated ABI request guarantees a readable operation buffer of bounded
+            // nonzero length for the duration of this callback.
+            let operation_bytes = unsafe {
+                ::std::slice::from_raw_parts(request.operation.ptr, request.operation.len)
+            };
+            let Ok(operation) = ::std::str::from_utf8(operation_bytes) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            };
+            if !operation.is_ascii() {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            let payload: &[u8] = if request.payload.len == 0 {
+                &[]
+            } else {
+                // SAFETY: the host contract guarantees the validated non-null payload remains
+                // readable until the operation callback returns.
+                unsafe { ::std::slice::from_raw_parts(request.payload.ptr, request.payload.len) }
+            };
+            let output: &mut [u8] = if output_capacity == 0 {
+                &mut []
+            } else {
+                // SAFETY: the host contract guarantees this output range is writable for the
+                // callback duration, and its size was capped above.
+                unsafe { ::std::slice::from_raw_parts_mut(output, output_capacity) }
+            };
+            let Ok(result) = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                <$plugin as $crate::RustNativePluginV4>::invoke(
+                    &host_api, operation, payload, output,
+                )
+            })) else {
+                return $crate::NATIVE_PLUGIN_CALLBACK_PANIC_V1;
+            };
+            if result.payload_len > output_capacity {
+                return $crate::NATIVE_PLUGIN_CALLBACK_ERROR_V1;
+            }
+            response.status = result.status;
+            response.payload_len = result.payload_len;
+            0
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn homekhelper_plugin_descriptor_v1()
+        -> *const $crate::NativePluginDescriptorV1 {
+            &HOMEKHELPER_NATIVE_DESCRIPTOR_V4.0
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn homekhelper_plugin_operations_v4()
+        -> *const $crate::NativePluginOperationsV4 {
+            &HOMEKHELPER_NATIVE_OPERATIONS_V4
         }
     };
 }
