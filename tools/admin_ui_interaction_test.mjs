@@ -1178,6 +1178,139 @@ async function adminUserGroupAppFileAclJourney() {
   );
 }
 
+async function singleSessionGroupAppFilePermissionJourney() {
+  const state = {
+    users: [
+      {
+        id: 'user-casey',
+        username: 'casey',
+        display_name: 'Casey',
+        enabled: true,
+        groups: [],
+        roles: [],
+      },
+    ],
+    groups: [{ name: 'family', display_name: 'Family' }],
+    rules: [],
+  };
+  const sessionId = 'single-admin-browser-session';
+  const requests = [];
+  const elements = new Map();
+  const clone = (value) => structuredClone(value);
+  const api = async (url, options = {}) => {
+    requests.push([sessionId, url, options.method || 'GET']);
+    const body = options.body ? JSON.parse(options.body) : {};
+    if (url === '/api/v1/users') return clone(state.users);
+    if (url === '/api/v1/groups') return clone(state.groups);
+    if (url === '/api/v1/users/casey/groups' && options.method === 'PUT') {
+      state.users[0].groups = [...body.groups];
+      return clone(state.users[0]);
+    }
+    if (url === '/api/v1/policy/rules' && options.method === 'POST') {
+      const index = state.rules.findIndex((rule) => rule.id === body.id);
+      if (index < 0) state.rules.push(body);
+      else state.rules[index] = body;
+      return clone(body);
+    }
+    if (url === '/api/v1/policy/rules') return clone(state.rules);
+    throw new Error(`Unexpected single-session API request: ${options.method || 'GET'} ${url}`);
+  };
+  const context = vm.createContext({
+    document: {
+      querySelector: (selector) => elements.get(selector) || new ElementStub(),
+      querySelectorAll: () => [],
+    },
+    CSS: { escape: (value) => value },
+    FormData: FormDataStub,
+    json: api,
+    serverUsers: clone(state.users),
+    serverGroups: clone(state.groups),
+    renderServerUsers() {},
+    renderServerGroups() {},
+    renderAclRules() {},
+    focusAdminError() {},
+    subjectLabel: (subject) => `${Object.keys(subject)[0]}:${Object.values(subject)[0]}`,
+    toast() {},
+    errorMessage: (error) => error.message,
+  });
+  const membershipDialog = { dataset: { username: 'casey' }, close() {} };
+  const membershipError = new ElementStub();
+  const membershipForm = {};
+  const membershipCheckbox = { checked: true };
+  elements.set('#group-membership-dialog', membershipDialog);
+  elements.set('#group-membership-error', membershipError);
+  elements.set('#group-membership-form', membershipForm);
+  elements.set('#group-membership-options input[name="family"]', membershipCheckbox);
+  vm.runInContext(
+    `${asyncFunctionSource('refreshServerDirectory')}\n${assignmentSource("document.querySelector('#group-membership-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-manage-group-members"]\')')}\nthis.submitMembership = document.querySelector('#group-membership-form').onsubmit;`,
+    context,
+  );
+
+  await context.submitMembership({ currentTarget: membershipForm, preventDefault() {} });
+  assert.deepEqual(state.users[0].groups, ['family']);
+
+  const aclError = new ElementStub();
+  const aclForm = {
+    dataset: { ensureAppsWorkspace: 'true' },
+    values: {
+      id: 'family-media-view',
+      priority: '100',
+      subject_kind: 'group',
+      subject_value: 'family',
+      subject_key: '',
+      resource: 'app:media',
+      action: 'app.view',
+      effect: 'allow',
+    },
+  };
+  elements.set('#create-acl-rule-form', aclForm);
+  elements.set('#create-acl-rule-error', aclError);
+  elements.set('#create-acl-rule-dialog', { close() {} });
+  vm.runInContext(
+    `${assignmentSource("document.querySelector('#create-acl-rule-form').onsubmit", 'function selectView(')}\nthis.submitRule = document.querySelector('#create-acl-rule-form').onsubmit;`,
+    context,
+  );
+  await context.submitRule({ currentTarget: aclForm, preventDefault() {} });
+  aclForm.dataset.ensureAppsWorkspace = '';
+  Object.assign(aclForm.values, {
+    id: 'family-private-files-read',
+    resource: 'file:/shared/private',
+    action: 'files.read',
+  });
+  await context.submitRule({ currentTarget: aclForm, preventDefault() {} });
+
+  const appRule = state.rules.find(
+    (rule) => rule.resource === 'app:media' && rule.action === 'app.view',
+  );
+  const fileRule = state.rules.find(
+    (rule) => rule.resource === 'file:/shared/private' && rule.action === 'files.read',
+  );
+  assert.equal(appRule.subject.group, 'family', 'app visibility is granted to the selected group');
+  assert.equal(fileRule.subject.group, 'family', 'file access is granted to the same group');
+  assert.ok(state.users[0].groups.includes(appRule.subject.group));
+  assert.ok(state.users[0].groups.includes(fileRule.subject.group));
+  assert.ok(
+    state.rules.some(
+      (rule) => rule.resource === 'plugin:apps.core' && rule.action === 'plugin.view',
+    ),
+    'opening Apps workspace is included with app visibility',
+  );
+  assert.deepEqual(
+    [...new Set(requests.map(([requestSession]) => requestSession))],
+    [sessionId],
+    'group membership and app/file ACL changes share one authenticated API session',
+  );
+  assert.ok(
+    requests.some(([, url, method]) => url === '/api/v1/users/casey/groups' && method === 'PUT'),
+  );
+  assert.equal(
+    requests.filter(([, url, method]) => url === '/api/v1/policy/rules' && method === 'POST')
+      .length,
+    3,
+    'the app, Apps workspace, and file permission rules are all persisted in the same session',
+  );
+}
+
 async function aclTrustedSubjectFlow() {
   const submit = assignmentSource(
     "document.querySelector('#create-acl-rule-form').onsubmit",
@@ -1510,6 +1643,7 @@ await aclPriorityDenyFlow();
 await appGrantPartialFailureReloadsAndCanRetry();
 await aclGrantResponseLossIsVerifiedFromServer();
 await adminUserGroupAppFileAclJourney();
+await singleSessionGroupAppFilePermissionJourney();
 await aclTrustedSubjectFlow();
 await aclRuleEditFlow();
 await filePermissionRulesHaveIndependentIds();

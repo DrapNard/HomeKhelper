@@ -10340,7 +10340,7 @@ function planComposeWorkloadChanges(
         ...stack,
         app_ids: [...new Set([...stack.app_ids, ...entries.map((entry) => entry.id)])],
       }
-    : null;
+    : composeStackManifest(prefix, runtime, entries);
   const removalIds = new Set([
     ...catalog
       .filter((entry) => entry.runtime === runtime && entry.id.startsWith(`${prefix}-`))
@@ -10850,6 +10850,65 @@ function composeStackAfterSelectedRemovals(stack, selectedRemovals) {
   };
 }
 
+function composeStackManifest(prefix, runtime, entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const serviceNetworks = entries.map(
+    (entry) =>
+      new Set(
+        (entry.package?.deployment?.networks || [])
+          .map((network) => network?.name)
+          .filter((name) => typeof name === 'string' && name.length > 0),
+      ),
+  );
+  const sharedNetwork = [...serviceNetworks[0]]
+    .filter((network) => serviceNetworks.every((networks) => networks.has(network)))
+    .sort((left, right) => left.localeCompare(right))[0];
+  // AppStack has one shared network. Do not silently connect otherwise isolated Compose
+  // services merely to make them fit this model.
+  if (!sharedNetwork) return null;
+  return {
+    manifest_version: 1,
+    id: prefix,
+    name: prefix,
+    runtime,
+    app_ids: [...new Set(entries.map((entry) => entry.id))],
+    network: sharedNetwork,
+    enabled: true,
+  };
+}
+
+async function compensateComposeStackWrite(plan, operation = pluginOperation) {
+  if (!plan.nextStack) return;
+  const currentStacks = await operation('apps.core', 'list_stacks', {});
+  if (!Array.isArray(currentStacks)) {
+    throw new Error('Stack inventory is malformed during Compose rollback.');
+  }
+  const currentStack = currentStacks.find((item) => item?.id === plan.nextStack.id);
+  if (plan.previousStack) {
+    if (stackMatches(currentStack, plan.previousStack)) return;
+    if (!stackMatches(currentStack, plan.nextStack)) {
+      throw new Error('Stack metadata changed concurrently and was left untouched.');
+    }
+    await operation('apps.core', 'upsert_stack', plan.previousStack);
+    return;
+  }
+  if (!currentStack) return;
+  if (!stackMatches(currentStack, plan.nextStack)) {
+    throw new Error('New stack metadata changed concurrently and was left untouched.');
+  }
+  try {
+    await operation('apps.core', 'remove_stack', { id: plan.nextStack.id });
+  } catch (error) {
+    const afterRollback = await operation('apps.core', 'list_stacks', {});
+    if (
+      !Array.isArray(afterRollback) ||
+      afterRollback.some((item) => item?.id === plan.nextStack.id)
+    ) {
+      throw error;
+    }
+  }
+}
+
 async function reconcileComposeWorkloads(
   plan,
   launcherUrls,
@@ -11028,12 +11087,12 @@ async function reconcileComposeWorkloads(
         );
       }
     }
-    if (stackWriteAttempted && plan.previousStack) {
+    if (stackWriteAttempted) {
       try {
-        await pluginOperation('apps.core', 'upsert_stack', plan.previousStack);
+        await compensateComposeStackWrite(plan, pluginOperation);
       } catch (rollbackError) {
         rollbackErrors.push(
-          `stack ${plan.previousStack.id}: ${errorMessage(rollbackError, 'restore failed')}`,
+          `stack ${plan.nextStack?.id || plan.previousStack?.id}: ${errorMessage(rollbackError, 'restore failed')}`,
         );
       }
     }
@@ -11983,6 +12042,18 @@ function renderComposeImportEditor(root) {
       summary.textContent =
         'Review the full service diff. Omitted services stay installed unless you select them below. Volumes omitted from YAML are retained; this action never purges volume data.';
       preview.append(summary);
+      if (reconciliationPlan.nextStack && !reconciliationPlan.previousStack) {
+        const stackNotice = document.createElement('p');
+        stackNotice.className = 'hint';
+        stackNotice.textContent = `Applying this Compose project will create the managed stack ${reconciliationPlan.nextStack.name} on shared network ${reconciliationPlan.nextStack.network}.`;
+        preview.append(stackNotice);
+      } else if (!reconciliationPlan.nextStack && !reconciliationPlan.previousStack) {
+        const stackNotice = document.createElement('p');
+        stackNotice.className = 'ui-alert ui-alert--warning';
+        stackNotice.textContent =
+          'These services do not share one declared network, so HomeKhelper cannot represent this project as a managed stack without changing its network isolation. Workloads can still be reconciled individually.';
+        preview.append(stackNotice);
+      }
       const proxyEditors = new Map();
       for (const item of reconciliationPlan.actions) {
         const row = document.createElement('div');

@@ -471,6 +471,13 @@ assert.ok(
   ) < reconcile.indexOf('return {'),
   'the shared reconciliation path returns success only after runtime and provider verification',
 );
+assert.ok(
+  reconcile.indexOf("pluginOperation('apps.core', 'upsert_stack', nextStack)") <
+    reconcile.indexOf(
+      'await verifyComposeReconciliationApplied(plan, pluginOperation, selectedRemovals)',
+    ),
+  'the first Compose deploy persists its stack metadata before final-state verification',
+);
 assert.ok(editor.includes('This editor never purges volume data'));
 assert.ok(editor.includes('Omitted managed volumes are retained'));
 assert.ok(source.includes("deploymentEditorControl('Owner UID (new volume)'"));
@@ -489,6 +496,21 @@ assert.ok(preflight.includes('proxyConfigurations.get(item.id)'));
 assert.ok(preflight.includes('publication?.app_id === item.id'));
 assert.ok(preflight.includes("'preflight_upsert', publication"));
 assert.ok(preflight.includes("'preflight_apply', {}"));
+const composeReconcileStart = source.indexOf('async function reconcileComposeWorkloads(');
+const composeReconcileEnd = source.indexOf(
+  '\nasync function removeComposeProxyPublications(',
+  composeReconcileStart,
+);
+const composeReconcile = source.slice(composeReconcileStart, composeReconcileEnd);
+assert.ok(composeReconcile.includes('await compensateComposeStackWrite(plan, pluginOperation)'));
+const composeImportStart = source.indexOf('function renderComposeImportEditor(');
+const composeImportEnd = source.indexOf(
+  '\nfunction renderCatalogImportEditor(',
+  composeImportStart,
+);
+const composeImport = source.slice(composeImportStart, composeImportEnd);
+assert.ok(composeImport.includes('will create the managed stack'));
+assert.ok(composeImport.includes('do not share one declared network'));
 
 const applyProxyStart = source.indexOf('async function applyComposeProxyPlan(');
 const applyProxyEnd = source.indexOf('\nasync function createComposeWorkload(', applyProxyStart);
@@ -628,6 +650,131 @@ assert.deepEqual(
 );
 assert.equal(updateProviderApplies, 2);
 assert.ok(!updateProxyEvents.some((event) => event.startsWith('storage.core/')));
+
+const composePlanStart = source.indexOf('function planComposeWorkloadChanges(');
+const composePlanEnd = source.indexOf(
+  '\nasync function preflightComposeReconciliation(',
+  composePlanStart,
+);
+const composeManifestStart = source.indexOf('function composeStackManifest(');
+const composeManifestEnd = source.indexOf(
+  '\nasync function reconcileComposeWorkloads(',
+  composeManifestStart,
+);
+assert.ok(
+  composePlanStart >= 0 &&
+    composePlanEnd > composePlanStart &&
+    composeManifestStart >= 0 &&
+    composeManifestEnd > composeManifestStart &&
+    composeEntryStart >= 0 &&
+    composeEntryEnd > composeEntryStart,
+);
+vm.runInContext(
+  source.slice(composeEntryStart, composeEntryEnd) +
+    '\n' +
+    source.slice(composeManifestStart, composeManifestEnd) +
+    '\n' +
+    source.slice(composePlanStart, composePlanEnd),
+  runtimeContext,
+);
+const sharedComposeNetwork = { name: 'media-default', exposure: 'internal' };
+const firstDeployEntries = ['media-db', 'media-web'].map((id) => ({
+  manifest_version: 1,
+  id,
+  name: id,
+  runtime: 'docker',
+  package: {
+    image: `example.invalid/${id}@sha256:${'b'.repeat(64)}`,
+    deployment: { networks: [sharedComposeNetwork], volumes: [] },
+  },
+}));
+const firstDeployPlan = runtimeContext.planComposeWorkloadChanges(
+  firstDeployEntries,
+  'docker',
+  [],
+  [],
+  { output: '[]' },
+  [],
+  'media',
+  { output: JSON.stringify([{ Name: 'media-default' }]) },
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(firstDeployPlan.nextStack)),
+  {
+    manifest_version: 1,
+    id: 'media',
+    name: 'media',
+    runtime: 'docker',
+    app_ids: ['media-db', 'media-web'],
+    network: 'media-default',
+    enabled: true,
+  },
+  'first Compose deployment creates managed stack metadata when all services already share a network',
+);
+const separatedNetworkPlan = runtimeContext.planComposeWorkloadChanges(
+  firstDeployEntries.map((entry, index) => ({
+    ...entry,
+    package: {
+      ...entry.package,
+      deployment: { networks: [{ name: index === 0 ? 'media-db-only' : 'media-web-only' }] },
+    },
+  })),
+  'docker',
+  [],
+  [],
+  { output: '[]' },
+  [],
+  'media',
+  { output: '[]' },
+);
+assert.equal(
+  separatedNetworkPlan.nextStack,
+  null,
+  'Compose import does not silently bridge services that have no common declared network',
+);
+
+const stackCompensationStart = source.indexOf('async function compensateComposeStackWrite(');
+const stackCompensationEnd = source.indexOf(
+  '\nasync function reconcileComposeWorkloads(',
+  stackCompensationStart,
+);
+assert.ok(stackCompensationStart >= 0 && stackCompensationEnd > stackCompensationStart);
+const stacksAfterCompose = [firstDeployPlan.nextStack];
+const stackCompensationEvents = [];
+const stackCompensationContext = vm.createContext({
+  pluginOperation: async () => {
+    throw new Error('default plugin operation must not be used');
+  },
+  stackMatches: runtimeContext.stackMatches,
+});
+vm.runInContext(
+  source.slice(stackCompensationStart, stackCompensationEnd),
+  stackCompensationContext,
+);
+await stackCompensationContext.compensateComposeStackWrite(
+  firstDeployPlan,
+  async (plugin, operation, input) => {
+    stackCompensationEvents.push(`${plugin}/${operation}`);
+    if (plugin === 'apps.core' && operation === 'list_stacks') return stacksAfterCompose;
+    if (plugin === 'apps.core' && operation === 'remove_stack') {
+      for (let index = stacksAfterCompose.length - 1; index >= 0; index -= 1) {
+        if (stacksAfterCompose[index].id === input.id) stacksAfterCompose.splice(index, 1);
+      }
+      throw new Error('stack delete response lost after commit');
+    }
+    throw new Error(`Unexpected stack compensation operation ${plugin}/${operation}`);
+  },
+);
+assert.deepEqual(stackCompensationEvents, [
+  'apps.core/list_stacks',
+  'apps.core/remove_stack',
+  'apps.core/list_stacks',
+]);
+assert.deepEqual(
+  stacksAfterCompose,
+  [],
+  'rollback confirms a lost stack-removal response by reading state back',
+);
 
 const managedMigrationsStart = source.indexOf('function managedVolumeRootMigrations(');
 const updateWorkloadStart = source.indexOf('async function updateCatalogWorkloadWithRollback(');
