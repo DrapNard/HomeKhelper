@@ -43,6 +43,23 @@ exist, so the returned mount selection is advisory and does not resolve symlinks
 filesystem mutation must use the relevant storage provider, enforce ACLs, and validate
 symlink and mount boundaries again immediately before applying the operation.
 
+### Linux managed filesystem mounts
+
+`storage.core` mount records keep the block device identity reported by `lsblk` (source path,
+filesystem UUID and type, and block-device major:minor) separately from the live mount reported by
+systemd and `/proc/1/mountinfo`. The helper rechecks the UUID, filesystem, source, and block-device
+major:minor through the UUID link, and independently checks the exact systemd mount target, source,
+type, options, and transient unit. A mountinfo major:minor is a kernel mount identity, not a block
+device identity; Btrfs may report values such as `0:55` while `lsblk` reports the backing loop or
+disk device as `7:0`, and the mountinfo value may change after a remount.
+
+Older root-owned records containing only `device_major_minor` remain readable. That legacy value is
+retained only as mountinfo diagnostic data and is never reinterpreted as a block-device identity.
+An active legacy mount can still be inspected and safely unmounted through its recorded systemd
+unit; an inactive legacy record cannot be auto-recovered because its original block identity was
+not saved. Unmount and remount that filesystem through `storage.core` to write a record with the
+separate block identity before relying on boot-time recovery.
+
 ## Managed container workload roots on Linux
 
 When the privileged helper is configured, `storage.core` also exposes

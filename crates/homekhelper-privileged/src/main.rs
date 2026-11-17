@@ -95,7 +95,15 @@ struct StorageMountRecord {
     mount_path: PathBuf,
     device_source: PathBuf,
     description: String,
-    device_major_minor: String,
+    /// Legacy mountinfo identity retained for registry compatibility and diagnostics only.
+    #[serde(
+        default,
+        alias = "device_major_minor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    legacy_mount_major_minor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_device_major_minor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3701,7 +3709,14 @@ fn validate_storage_mount_record(
         || record.mount_path != mount_root.join(registry_id)
         || !valid_systemd_device_source(&record.device_source)
         || record.description != storage_mount_description(registry_id)
-        || !valid_major_minor(&record.device_major_minor)
+        || record
+            .legacy_mount_major_minor
+            .as_deref()
+            .is_some_and(|identity| !valid_major_minor(identity))
+        || record
+            .block_device_major_minor
+            .as_deref()
+            .is_some_and(|identity| !valid_major_minor(identity))
     {
         bail!("storage mount registry entry is inconsistent")
     }
@@ -3901,7 +3916,7 @@ fn valid_major_minor(value: &str) -> bool {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HostMountInfo {
-    device_major_minor: String,
+    mount_major_minor: String,
     mount_path: PathBuf,
     filesystem_type: String,
     source: String,
@@ -3919,7 +3934,7 @@ fn parse_host_mountinfo(input: &str) -> Vec<HostMountInfo> {
                 return None;
             }
             Some(HostMountInfo {
-                device_major_minor: before[2].to_owned(),
+                mount_major_minor: before[2].to_owned(),
                 mount_path: PathBuf::from(unescape_mount_field(before[4])),
                 filesystem_type: after[0].to_owned(),
                 source: unescape_mount_field(after[1]),
@@ -4162,7 +4177,16 @@ fn storage_blkid_filesystem_type(filesystem: &ManagedStorageFilesystem) -> &'sta
 }
 
 #[cfg(target_os = "linux")]
-fn parse_storage_block_identity(output: &[u8], record: &StorageMountRecord) -> Result<()> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StorageBlockIdentity {
+    source: PathBuf,
+    major_minor: String,
+    filesystem_type: String,
+    filesystem_uuid: String,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_storage_block_identity(output: &[u8]) -> Result<StorageBlockIdentity> {
     if output.len() > 4096 {
         bail!("storage device identity output exceeds its limit")
     }
@@ -4176,11 +4200,11 @@ fn parse_storage_block_identity(output: &[u8], record: &StorageMountRecord) -> R
         bail!("storage UUID did not resolve to exactly one block device")
     }
     let device = &devices[0];
-    let path = device
+    let source = device
         .get("name")
         .and_then(serde_json::Value::as_str)
         .context("storage identity omitted the device path")?;
-    let identity = device
+    let major_minor = device
         .get("maj:min")
         .and_then(serde_json::Value::as_str)
         .context("storage identity omitted the device number")?;
@@ -4192,19 +4216,54 @@ fn parse_storage_block_identity(output: &[u8], record: &StorageMountRecord) -> R
         .get("uuid")
         .and_then(serde_json::Value::as_str)
         .context("storage identity omitted its filesystem UUID")?;
-    if path != record.device_source.to_string_lossy()
-        || identity != record.device_major_minor
-        || filesystem_uuid != record.filesystem_uuid
-        || filesystem_type != storage_blkid_filesystem_type(&record.filesystem)
+    let source = PathBuf::from(source);
+    if !valid_systemd_device_source(&source) || !valid_major_minor(major_minor) {
+        bail!("storage block identity contains an invalid source or device number")
+    }
+    Ok(StorageBlockIdentity {
+        source,
+        major_minor: major_minor.to_owned(),
+        filesystem_type: filesystem_type.to_owned(),
+        filesystem_uuid: filesystem_uuid.to_owned(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn validate_storage_block_identity(
+    identity: &StorageBlockIdentity,
+    record: &StorageMountRecord,
+) -> Result<()> {
+    let Some(expected_major_minor) = record.block_device_major_minor.as_deref() else {
+        bail!("legacy storage mount record has no block-device identity; unmount and remount it")
+    };
+    if identity.source != record.device_source
+        || identity.major_minor != expected_major_minor
+        || identity.filesystem_uuid != record.filesystem_uuid
+        || identity.filesystem_type != storage_blkid_filesystem_type(&record.filesystem)
     {
-        bail!("storage UUID, filesystem, or device identity changed since registration")
+        bail!("storage UUID, filesystem, or block-device identity changed since registration")
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn verify_recorded_storage_device(record: &StorageMountRecord) -> Result<()> {
-    let uuid_path = format!("/dev/disk/by-uuid/{}", record.filesystem_uuid);
+fn host_mount_matches_storage_record(mount: &HostMountInfo, record: &StorageMountRecord) -> bool {
+    mount.mount_path == record.mount_path
+        && mount.filesystem_type == record.filesystem.systemd_type()
+        && mount.source == record.device_source.to_string_lossy()
+}
+
+#[cfg(target_os = "linux")]
+fn storage_block_identity_for_uuid(filesystem_uuid: &str) -> Result<StorageBlockIdentity> {
+    if filesystem_uuid.is_empty()
+        || filesystem_uuid.len() > 64
+        || !filesystem_uuid
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        bail!("storage UUID for block identity query is invalid")
+    }
+    let uuid_path = format!("/dev/disk/by-uuid/{filesystem_uuid}");
     let unit = format!(
         "homekhelper-storage-verify-{}.service",
         uuid::Uuid::new_v4()
@@ -4239,11 +4298,17 @@ fn verify_recorded_storage_device(record: &StorageMountRecord) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
-        .context("query host block identity for the recorded filesystem UUID")?;
+        .context("query host block identity for the filesystem UUID")?;
     if !output.status.success() {
-        bail!("recorded storage UUID is missing or could not be inspected")
+        bail!("storage UUID is missing or could not be inspected")
     }
-    parse_storage_block_identity(&output.stdout, record)
+    parse_storage_block_identity(&output.stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_recorded_storage_device(record: &StorageMountRecord) -> Result<()> {
+    let identity = storage_block_identity_for_uuid(&record.filesystem_uuid)?;
+    validate_storage_block_identity(&identity, record)
 }
 
 #[cfg(target_os = "linux")]
@@ -4312,11 +4377,14 @@ fn verify_homekhelper_storage_mount(record: &StorageMountRecord) -> Result<bool>
     let host_mount = host_mount_at(&record.mount_path)?.ok_or_else(|| {
         anyhow::anyhow!("systemd reports the mount active but the host mount table does not")
     })?;
-    if host_mount.device_major_minor != record.device_major_minor
-        || host_mount.filesystem_type != record.filesystem.systemd_type()
-        || host_mount.source != record.device_source.to_string_lossy()
-    {
+    if !host_mount_matches_storage_record(&host_mount, record) {
         bail!("host mount identity no longer matches the HomeKhelper record")
+    }
+    // The mountinfo major:minor describes the mounted filesystem's current kernel identity. It
+    // can differ from the underlying block device, and Btrfs can assign a new value on remount.
+    // Validate the stable block identity separately through lsblk + UUID for current records.
+    if record.block_device_major_minor.is_some() {
+        verify_recorded_storage_device(record)?;
     }
     Ok(true)
 }
@@ -4459,6 +4527,7 @@ fn mount_managed_storage(command: &StorageMountCommand) -> Result<PathBuf> {
             {
                 bail!("host mount source does not match the systemd mount source")
             }
+            let block_device = storage_block_identity_for_uuid(&command.filesystem_uuid)?;
             let record = StorageMountRecord {
                 id: command.id.clone(),
                 filesystem_uuid: command.filesystem_uuid.clone(),
@@ -4466,7 +4535,8 @@ fn mount_managed_storage(command: &StorageMountCommand) -> Result<PathBuf> {
                 mount_path: target.clone(),
                 device_source,
                 description,
-                device_major_minor: host_mount.device_major_minor,
+                legacy_mount_major_minor: None,
+                block_device_major_minor: Some(block_device.major_minor),
             };
             // Verify all transient unit properties and PID 1 mount identity before writing the
             // root-owned ownership record. This prevents later unmounts from trusting daemon state.
@@ -4540,10 +4610,13 @@ fn recover_managed_storage_mount(
             .ok_or_else(|| anyhow::anyhow!("storage mount has no persistent HomeKhelper record"))?;
         validate_storage_mount_record(&command.id, record, Path::new(STORAGE_MOUNT_ROOT))?;
 
-        verify_recorded_storage_device(record)?;
         if verify_homekhelper_storage_mount(record)? {
             return Ok((record.mount_path.clone(), true));
         }
+        // A missing legacy block identity is not inferred from the old mountinfo major:minor.
+        // Only active legacy mounts can be returned above; inactive ones must be unmounted and
+        // remounted to create a record with a verified lsblk identity.
+        verify_recorded_storage_device(record)?;
 
         // A stale root-owned record is not permission to cover an arbitrary directory or mount.
         // Recovery is allowed only when the exact fixed target is presently unoccupied.
@@ -4584,7 +4657,6 @@ fn recover_managed_storage_mount(
         loop {
             match verify_homekhelper_storage_mount(record) {
                 Ok(true) => {
-                    verify_recorded_storage_device(record)?;
                     return Ok((record.mount_path.clone(), false));
                 }
                 Ok(false) => {}
@@ -9527,13 +9599,13 @@ mod tests {
              malformed mountinfo line\n",
         );
         assert_eq!(mounts.len(), 2);
-        assert_eq!(mounts[0].device_major_minor, "8:17");
+        assert_eq!(mounts[0].mount_major_minor, "8:17");
         assert_eq!(
             mounts[0].mount_path,
             Path::new("/mnt/homekhelper/storage/media disk")
         );
         assert_eq!(mounts[0].filesystem_type, "ext4");
-        assert_eq!(mounts[1].device_major_minor, "8:18");
+        assert_eq!(mounts[1].mount_major_minor, "8:18");
         assert_eq!(mounts[1].filesystem_type, "btrfs");
     }
 
@@ -9570,7 +9642,7 @@ mod tests {
         locked.id = "encrypted-closed".into();
         locked.filesystem_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into();
         locked.device_source = PathBuf::from("/dev/mapper/hk-locked");
-        locked.device_major_minor = "253:2".into();
+        locked.block_device_major_minor = Some("253:2".into());
         locked.mount_path = root.join("encrypted-closed");
         locked.description = storage_mount_description("encrypted-closed");
 
@@ -9619,7 +9691,8 @@ mod tests {
             mount_path: PathBuf::from("/mnt/homekhelper/storage/test-disk"),
             device_source: PathBuf::from("/dev/loop0"),
             description: storage_mount_description("test-disk"),
-            device_major_minor: "7:0".into(),
+            legacy_mount_major_minor: None,
+            block_device_major_minor: Some("7:0".into()),
         }
     }
 
@@ -9659,7 +9732,8 @@ mod tests {
             "fstype":"ext4",
             "uuid":"12345678-abcd-90ef-1234-567890abcdef"
         }]});
-        parse_storage_block_identity(&serde_json::to_vec(&valid).unwrap(), &record).unwrap();
+        let identity = parse_storage_block_identity(&serde_json::to_vec(&valid).unwrap()).unwrap();
+        validate_storage_block_identity(&identity, &record).unwrap();
 
         for (field, value) in [
             ("uuid", "aaaaaaaa-abcd-90ef-1234-567890abcdef"),
@@ -9669,14 +9743,109 @@ mod tests {
         ] {
             let mut changed = valid.clone();
             changed["blockdevices"][0][field] = serde_json::json!(value);
+            let changed_identity =
+                parse_storage_block_identity(&serde_json::to_vec(&changed).unwrap());
             assert!(
-                parse_storage_block_identity(&serde_json::to_vec(&changed).unwrap(), &record)
+                changed_identity
+                    .and_then(|identity| validate_storage_block_identity(&identity, &record))
                     .is_err(),
                 "changed {field} must reject recovery"
             );
         }
-        assert!(parse_storage_block_identity(b"{\"blockdevices\":[]}", &record).is_err());
-        assert!(parse_storage_block_identity(b"not-json", &record).is_err());
+        assert!(parse_storage_block_identity(b"{\"blockdevices\":[]}").is_err());
+        assert!(parse_storage_block_identity(b"not-json").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn storage_mount_and_block_device_numbers_are_kept_in_separate_spaces() {
+        let mut btrfs_record = storage_mount_test_record();
+        btrfs_record.filesystem = ManagedStorageFilesystem::Btrfs;
+        btrfs_record.block_device_major_minor = Some("7:0".into());
+
+        let btrfs_mount = parse_host_mountinfo(
+            "71 33 0:55 / /mnt/homekhelper/storage/test-disk rw,nosuid,nodev,noexec - btrfs /dev/loop0 rw\n",
+        );
+        assert_eq!(btrfs_mount.len(), 1);
+        assert_eq!(btrfs_mount[0].mount_major_minor, "0:55");
+        assert_eq!(btrfs_mount[0].source, "/dev/loop0");
+        assert!(host_mount_matches_storage_record(
+            &btrfs_mount[0],
+            &btrfs_record
+        ));
+
+        let btrfs_block = serde_json::json!({"blockdevices":[{
+            "name":"/dev/loop0",
+            "maj:min":"7:0",
+            "fstype":"btrfs",
+            "uuid":"12345678-abcd-90ef-1234-567890abcdef"
+        }]});
+        let block_identity =
+            parse_storage_block_identity(&serde_json::to_vec(&btrfs_block).unwrap()).unwrap();
+        validate_storage_block_identity(&block_identity, &btrfs_record).unwrap();
+        assert_ne!(
+            btrfs_mount[0].mount_major_minor, block_identity.major_minor,
+            "Btrfs mountinfo and block-device ids belong to distinct identity spaces"
+        );
+        let remounted_btrfs = parse_host_mountinfo(
+            "71 33 0:73 / /mnt/homekhelper/storage/test-disk rw,nosuid,nodev,noexec - btrfs /dev/loop0 rw\n",
+        );
+        assert_eq!(remounted_btrfs.len(), 1);
+        assert!(host_mount_matches_storage_record(
+            &remounted_btrfs[0],
+            &btrfs_record
+        ));
+        validate_storage_block_identity(&block_identity, &btrfs_record).unwrap();
+
+        let mut ext4_record = storage_mount_test_record();
+        ext4_record.block_device_major_minor = Some("8:17".into());
+        let ext4_block = serde_json::json!({"blockdevices":[{
+            "name":"/dev/loop0",
+            "maj:min":"8:17",
+            "fstype":"ext4",
+            "uuid":"12345678-abcd-90ef-1234-567890abcdef"
+        }]});
+        let block_identity =
+            parse_storage_block_identity(&serde_json::to_vec(&ext4_block).unwrap()).unwrap();
+        validate_storage_block_identity(&block_identity, &ext4_record).unwrap();
+        let ext4_mount = parse_host_mountinfo(
+            "71 33 8:17 / /mnt/homekhelper/storage/test-disk rw,nosuid,nodev,noexec - ext4 /dev/loop0 rw\n",
+        );
+        assert_eq!(ext4_mount.len(), 1);
+        assert_eq!(ext4_mount[0].mount_major_minor, block_identity.major_minor);
+        assert!(host_mount_matches_storage_record(
+            &ext4_mount[0],
+            &ext4_record
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_storage_mount_registry_records_remain_readable_but_fail_closed_for_recovery() {
+        let mut legacy = serde_json::to_value(storage_mount_test_record()).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        object.remove("legacy_mount_major_minor");
+        object.remove("block_device_major_minor");
+        object.insert("device_major_minor".into(), serde_json::json!("0:55"));
+
+        let record: StorageMountRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(record.legacy_mount_major_minor.as_deref(), Some("0:55"));
+        assert_eq!(record.block_device_major_minor, None);
+        validate_storage_mount_record(&record.id, &record, Path::new("/mnt/homekhelper/storage"))
+            .unwrap();
+        let identity = StorageBlockIdentity {
+            source: PathBuf::from("/dev/loop0"),
+            major_minor: "7:0".into(),
+            filesystem_type: "ext4".into(),
+            filesystem_uuid: record.filesystem_uuid.clone(),
+        };
+        let error = validate_storage_block_identity(&identity, &record).unwrap_err();
+        assert!(format!("{error:#}").contains("unmount and remount"));
+
+        let current = serde_json::to_value(storage_mount_test_record()).unwrap();
+        assert!(current.get("block_device_major_minor").is_some());
+        assert!(current.get("legacy_mount_major_minor").is_none());
+        assert!(current.get("device_major_minor").is_none());
     }
 
     #[test]
@@ -9743,7 +9912,7 @@ mod tests {
         let target = PathBuf::from("/mnt/homekhelper/storage/test-disk");
         assert!(ensure_storage_recovery_target_unoccupied(&target, None).is_ok());
         let occupied = HostMountInfo {
-            device_major_minor: "7:0".into(),
+            mount_major_minor: "7:0".into(),
             mount_path: target.clone(),
             filesystem_type: "ext4".into(),
             source: "/dev/loop0".into(),
