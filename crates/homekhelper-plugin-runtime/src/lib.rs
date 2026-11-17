@@ -660,7 +660,21 @@ impl Plugin for NativePluginAdapter {
             bail!("native plugin JSON input exceeds the ABI limit")
         }
         let decisions = context.authorized_decisions();
-        let host_capabilities = contract.host_capabilities.clone();
+        // A signed manifest may request optional host services, but the request itself is not
+        // an ACL grant. Ask the same central authorizer used for the operation before exposing
+        // each service pointer to native code. A denial simply withholds that optional service;
+        // an unavailable policy provider aborts the invocation.
+        let plugin_resource = format!("plugin:{}", self.plugin.descriptor.id);
+        let mut host_capabilities = Vec::with_capacity(contract.host_capabilities.len());
+        for capability in &contract.host_capabilities {
+            let action = match capability {
+                NativePluginHostCapability::Log => "plugin.host.log",
+                NativePluginHostCapability::UnixTime => "plugin.host.unix_time",
+            };
+            if context.can(&plugin_resource, action).await? {
+                host_capabilities.push(*capability);
+            }
+        }
         let plugin = self.plugin.clone();
         let operation = operation.to_owned();
         let invocation_permit = self
@@ -1228,7 +1242,57 @@ mod tests {
             .unwrap();
         assert_eq!(
             logged_response,
+            serde_json::json!({"allowed":true,"missing":false,"logged":false})
+        );
+
+        let granted_log_context = InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            std::sync::Arc::new(AllowNativeLogAuthorizer),
+        )
+        .with_authorized_decisions([
+            InvocationAuthorizationDecision {
+                resource: "app:worker".into(),
+                action: "app.open".into(),
+                allowed: true,
+            },
+            InvocationAuthorizationDecision {
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                allowed: true,
+            },
+        ])
+        .unwrap();
+        let granted_log_response = adapter
+            .invoke_with_context("check-log", input.clone(), granted_log_context)
+            .await
+            .unwrap();
+        assert_eq!(
+            granted_log_response,
             serde_json::json!({"allowed":true,"missing":false,"logged":true})
+        );
+
+        let unavailable_policy_context = InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            std::sync::Arc::new(UnavailableNativeHostAuthorizer),
+        )
+        .with_authorized_decisions([
+            InvocationAuthorizationDecision {
+                resource: "app:worker".into(),
+                action: "app.open".into(),
+                allowed: true,
+            },
+            InvocationAuthorizationDecision {
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                allowed: true,
+            },
+        ])
+        .unwrap();
+        assert!(
+            adapter
+                .invoke_with_context("check-log", input.clone(), unavailable_policy_context)
+                .await
+                .is_err()
         );
 
         let missing_decision = InvocationContext::new(
@@ -1257,6 +1321,24 @@ mod tests {
     impl homekhelper_plugin_api::InvocationAuthorizer for DenyUnpreparedAuthorizer {
         async fn can(&self, _resource: &str, _action: &str) -> Result<bool> {
             Ok(false)
+        }
+    }
+
+    struct AllowNativeLogAuthorizer;
+
+    #[async_trait]
+    impl homekhelper_plugin_api::InvocationAuthorizer for AllowNativeLogAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(resource == "plugin:example.native-v4-policy" && action == "plugin.host.log")
+        }
+    }
+
+    struct UnavailableNativeHostAuthorizer;
+
+    #[async_trait]
+    impl homekhelper_plugin_api::InvocationAuthorizer for UnavailableNativeHostAuthorizer {
+        async fn can(&self, _resource: &str, _action: &str) -> Result<bool> {
+            Err(anyhow::anyhow!("central policy is unavailable"))
         }
     }
 }
