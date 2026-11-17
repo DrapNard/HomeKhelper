@@ -1037,4 +1037,65 @@ mod tests {
         assert_eq!(body["proxied"], false);
         assert_eq!(body["comment"], "homekhelper-managed:home");
     }
+
+    #[tokio::test]
+    async fn http_adapter_refuses_to_mutate_records_without_its_ownership_marker() {
+        for mutation in ["update", "delete"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    assert_ne!(read, 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    assert!(request.len() <= MAX_RESPONSE_BYTES);
+                }
+                let response = r#"{"success":true,"result":{"id":"0123456789abcdef0123456789abcdef","comment":"owned-by-another-actor"}}"#;
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response.len(),
+                            response
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let api = HttpCloudflareApi::with_test_origin(format!("http://{address}"));
+            let result = if mutation == "update" {
+                api.update(
+                    "fixture-token",
+                    "0123456789abcdef0123456789abcdef",
+                    "fedcba9876543210fedcba9876543210",
+                    "homekhelper-managed:home",
+                    &record("home"),
+                )
+                .await
+            } else {
+                api.delete(
+                    "fixture-token",
+                    "0123456789abcdef0123456789abcdef",
+                    "fedcba9876543210fedcba9876543210",
+                    "homekhelper-managed:home",
+                )
+                .await
+            };
+            assert!(
+                result.is_err(),
+                "{mutation} accepted a foreign owner marker"
+            );
+            let request = server.await.unwrap();
+            let first_line = request.lines().next().unwrap_or_default();
+            assert!(
+                first_line.starts_with("GET /zones/0123456789abcdef0123456789abcdef/dns_records/fedcba9876543210fedcba9876543210 HTTP/1.1"),
+                "{mutation} should stop after the ownership lookup, got {first_line:?}"
+            );
+        }
+    }
 }
