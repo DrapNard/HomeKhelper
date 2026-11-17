@@ -266,9 +266,14 @@ HOMEKHELPER_RUN_TPM_VM_E2E=1 \
 make tpm-vm-e2e
 ```
 
-The TPM test encrypts a fresh temporary credential with `systemd-creds --with-key=tpm2`, proves
-the ciphertext contains no plaintext, and validates decryption. It does not expose the generated
-secret in output.
+The TPM test first probes a loopback-only guest with a `systemd-creds --with-key=tpm2` round trip,
+before installing a candidate or changing SecretStore state. The recovery gate requires the TPM
+implementation to support the AES-128-CFB mode used by systemd's TPM credential backend. Some
+`swtpm`/libtpms versions expose TPM2 but do not support that mode; the test then stops with an
+explicit prerequisite error and does not fall back to host encryption or plaintext. With a
+compatible guest TPM, it encrypts fresh temporary credentials, validates recovery export/import
+and dual-wrapper rotation, and never exposes generated secrets in output. It does not modify the
+host TPM.
 
 ### Signed generation activation and rollback
 

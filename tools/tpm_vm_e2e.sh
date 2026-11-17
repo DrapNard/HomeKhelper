@@ -17,6 +17,15 @@ readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly remote_homectl="/tmp/homekhelper-homectl-tpm-e2e-${$}"
 readonly install_candidate="${HOMEKHELPER_TPM_INSTALL_CANDIDATE:-0}"
 readonly source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+readonly ssh_target_host="${ssh_target##*@}"
+
+case "$ssh_target_host" in
+    localhost | 127.* | ::1 | \[::1\]) ;;
+    *)
+        printf '%s\n' 'The TPM E2E accepts only a loopback SSH target; refusing to access a host or external TPM.' >&2
+        exit 2
+        ;;
+esac
 
 [[ $install_candidate == 0 || $install_candidate == 1 ]] || {
     printf '%s\n' 'HOMEKHELPER_TPM_INSTALL_CANDIDATE must be 0 or 1' >&2
@@ -32,6 +41,16 @@ guest_has_tpm() {
     ssh_vm 'test -c /dev/tpm0 && test -c /dev/tpmrm0 && command -v systemd-creds >/dev/null'
 }
 
+guest_tpm_credentials_work() {
+    ssh_vm 'bash -s' <<'REMOTE'
+set -euo pipefail
+printf '%s' 'HomeKhelper disposable TPM preflight' \
+  | systemd-creds encrypt --with-key=tpm2 --name=homekhelper-vm-tpm-preflight - - \
+  | systemd-creds decrypt - - \
+  | cmp - <(printf '%s' 'HomeKhelper disposable TPM preflight')
+REMOTE
+}
+
 guest_has_privileged_services() {
     ssh_vm 'test "$(systemctl show homekhelperd.service --property=PrivateDevices --value)" = yes \
         && test "$(systemctl show homekhelper-privileged.service --property=User --value)" = root \
@@ -45,6 +64,16 @@ guest_has_tpm || {
     printf '%s\n' 'Start the existing disposable guest with its existing swtpm state attached; this test will not provision or reset a TPM.' >&2
     exit 1
 }
+
+if ! guest_tpm_credentials_work; then
+    cat >&2 <<'EOF'
+The guest exposes TPM device nodes, but systemd-creds cannot complete a TPM2 credential
+round trip. The recovery E2E requires a TPM implementation with the AES-128-CFB support
+used by this systemd credential backend. No host-encrypted or plaintext fallback is used.
+This check runs before candidate installation or SecretStore changes.
+EOF
+    exit 1
+fi
 
 if ! guest_has_privileged_services; then
     if [[ $install_candidate != 1 ]]; then
