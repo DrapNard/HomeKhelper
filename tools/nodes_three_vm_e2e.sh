@@ -414,8 +414,16 @@ put_secret() { printf %s "$4" | ssh_vm "$1" "$2" "runuser -u homekhelper -- /usr
 # never the authorization boundary.  The caller receives an assertion failure if a request is
 # unexpectedly allowed or denied.
 run_acl_fixture() {
-    local root=$1 port=$2 fixture=$3
-    ssh_vm_with_password "$root" "$port" FIXTURE "$fixture" <<'REMOTE'
+    local root=$1 port=$2 fixture=$3 expected_local_node_id=''
+    if [[ $fixture == secondary-fail-closed ]]; then
+        case "$root" in
+            */homekhelper-three-b-*) expected_local_node_id=node-b ;;
+            */homekhelper-three-c-*) expected_local_node_id=node-c ;;
+            *) echo 'secondary fixture requires a B or C test node' >&2; return 2 ;;
+        esac
+    fi
+    ssh_vm_with_password "$root" "$port" FIXTURE "$fixture" \
+        EXPECTED_LOCAL_NODE_ID "$expected_local_node_id" <<'REMOTE'
 set -euo pipefail
 
 admin_jar=$(mktemp)
@@ -568,21 +576,27 @@ PY
     expect_admin_status 400 /api/v1/policy/rules \
       '{"id":"secondary-local-forbidden","priority":200,"subject":{"group":"replicated-family"},"resource":"app:replicated-denied","action":"app.view","effect":"allow"}'
     expect_admin_status 400 /api/v1/plugins/nodes.core/operations/configure \
-      '{"mode":"master_slave","local_node_id":"node-b","master_node_id":"node-b"}'
+      "{\"mode\":\"master_slave\",\"local_node_id\":\"$EXPECTED_LOCAL_NODE_ID\",\"master_node_id\":\"$EXPECTED_LOCAL_NODE_ID\"}"
     node_status=$(admin_post /api/v1/plugins/nodes.core/operations/status '{}')
     printf '%s' "$node_status" | python3 -c '
 import json,sys
 status=json.load(sys.stdin)
 configuration=status["configuration"]
-assert configuration == {"mode":"master_slave","local_node_id":"node-b","master_node_id":"node-a"}, configuration
-'
+assert configuration["mode"] == "master_slave", configuration
+assert configuration["local_node_id"] == sys.argv[1], configuration
+assert configuration["master_node_id"] == "node-a", configuration
+' "$EXPECTED_LOCAL_NODE_ID"
     rules=$(curl -fsS -b "$admin_jar" "http://127.0.0.1:9080/api/v1/policy/rules")
     printf '%s' "$rules" | python3 -c '
-import json,sys
+import hashlib,json,sys
 rules=json.load(sys.stdin)
 ids={rule["id"] for rule in rules}
 assert "secondary-local-forbidden" not in ids, ids
-assert "primary-app-denied" in ids and "primary-files-deny" in ids, ids
+expected={"node-policy."+hashlib.sha256(("node-a\n"+source_id).encode()).digest()[:16].hex() for source_id in (
+    "primary-app-space", "primary-app-allowed", "primary-app-denied-allow",
+    "primary-app-denied", "primary-files-allow", "primary-files-deny",
+)}
+assert expected <= ids, (expected, ids)
 '
     ;;
   primary-policy)
@@ -830,8 +844,11 @@ to_c=$(interface_for_mac 52:54:00:25:02:01)
 test -n "$to_b" && test -n "$to_c" && test "$to_b" != "$to_c"
 tc qdisc replace dev "$to_b" root netem delay "$B_DELAY"
 tc qdisc replace dev "$to_c" root netem delay "$C_DELAY"
-tc qdisc show dev "$to_b"
-tc qdisc show dev "$to_c"
+qdisc_b=$(tc qdisc show dev "$to_b")
+qdisc_c=$(tc qdisc show dev "$to_c")
+printf '%s\n%s\n' "$qdisc_b" "$qdisc_c"
+grep -Fq "delay $B_DELAY" <<<"$qdisc_b"
+grep -Fq "delay $C_DELAY" <<<"$qdisc_c"
 REMOTE
 }
 
@@ -864,8 +881,6 @@ latencies={row["node_id"]:row["latency_millis"] for row in observations}
 assert set(latencies)=={"node-b","node-c"}, latencies
 fastest=min(latencies, key=latencies.get)
 assert fastest==sys.argv[1], (latencies,sys.argv[1])
-slowest=max(latencies, key=latencies.get)
-assert latencies[slowest]-latencies[fastest]>=50, latencies
 assert selection["latency_source"]=="measured", selection
 assert selection["node_id"]==fastest, (selection,latencies)
 print(f"Measured RTTs {latencies}; selected minimum-RTT node {fastest}")

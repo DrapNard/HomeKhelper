@@ -191,12 +191,14 @@ cpu2 "$candidate_packaging/homekhelper-reproducible-archive.sh" \
 readonly upgrade_package_name="homekhelper-$upgrade_version-linux-x86_64"
 readonly upgrade_stage="$temporary_root/upgrade-stage"
 mkdir -- "$upgrade_stage"
-cp -a -- "$package_root" "$upgrade_stage/$upgrade_package_name"
+cp -al -- "$package_root" "$upgrade_stage/$upgrade_package_name"
 {
     printf 'format homekhelper-release-package-v1\n'
     printf 'version %s\ntarget linux-x86_64\ncommit %s\ntag v%s' \
         "$upgrade_version" "$source_commit" "$upgrade_version"
-} > "$upgrade_stage/$upgrade_package_name/RELEASE-METADATA.txt"
+} > "$upgrade_stage/RELEASE-METADATA.txt"
+mv -fT -- "$upgrade_stage/RELEASE-METADATA.txt" \
+    "$upgrade_stage/$upgrade_package_name/RELEASE-METADATA.txt"
 cmp --silent -- "$package_root/ARTIFACTS.sha256" \
     "$upgrade_stage/$upgrade_package_name/ARTIFACTS.sha256"
 cpu2 "$candidate_packaging/homekhelper-reproducible-archive.sh" \

@@ -8,7 +8,7 @@ remote_temporary_root=''
 
 cleanup() {
     if [[ -n $remote_target && $remote_temporary_root =~ ^/tmp/homekhelper-reproducible-build\.[A-Za-z0-9]+$ ]]; then
-        ssh -o BatchMode=yes "$remote_target" \
+        ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
             "python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1])' '$remote_temporary_root'" \
             >/dev/null 2>&1 || true
     fi
@@ -83,19 +83,32 @@ readonly source_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
 readonly local_rustc=$(rustc --version)
 readonly local_cargo=$(cargo --version)
 readonly local_host=$(rustc -vV | sed -n 's/^host: //p')
+readonly local_machine_id=$(cat /etc/machine-id 2>/dev/null || true)
 readonly local_rustc_b64=$(printf '%s' "$local_rustc" | base64 | tr -d '\n')
 readonly local_cargo_b64=$(printf '%s' "$local_cargo" | base64 | tr -d '\n')
 [[ $source_archive_sha256 =~ ^[a-f0-9]{64}$ && -n $local_host ]]
+if [[ ! $local_machine_id =~ ^[a-f0-9]{32}$ ]]; then
+    printf '%s\n' 'cannot verify a distinct remote machine: local /etc/machine-id is unavailable or invalid' >&2
+    exit 1
+fi
 
-remote_temporary_root=$(ssh -o BatchMode=yes "$remote_target" \
+remote_machine_id=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
+    'cat /etc/machine-id')
+if [[ ! $remote_machine_id =~ ^[a-f0-9]{32}$ || $remote_machine_id == "$local_machine_id" ]]; then
+    printf '%s\n' 'cross-host reproducibility NOT VERIFIED; SSH target does not identify a distinct Linux machine' >&2
+    exit 1
+fi
+
+remote_temporary_root=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
     'mktemp -d /tmp/homekhelper-reproducible-build.XXXXXXXX')
 if [[ ! $remote_temporary_root =~ ^/tmp/homekhelper-reproducible-build\.[A-Za-z0-9]+$ ]]; then
     printf 'remote host returned an unsafe temporary path: %s\n' "$remote_temporary_root" >&2
     exit 1
 fi
-scp -o BatchMode=yes -- "$archive" "$remote_target:$remote_temporary_root/source.tar"
+scp -o BatchMode=yes -o StrictHostKeyChecking=yes -- \
+    "$archive" "$remote_target:$remote_temporary_root/source.tar"
 
-remote_hashes=$(ssh -o BatchMode=yes "$remote_target" bash -s -- \
+remote_hashes=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" bash -s -- \
     "$remote_temporary_root" "$source_archive_sha256" \
     "$local_rustc_b64" "$local_cargo_b64" "$local_host" <<'REMOTE_BUILD'
 set -euo pipefail

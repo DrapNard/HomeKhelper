@@ -132,11 +132,34 @@ if ! grep --fixed-strings --quiet "\$samba_include" "\$samba_main"; then
 fi
 bootstrap_payload=\$(printf '%s' "\$admin_password" | python3 -c 'import json,sys; print(json.dumps({"username":"integration-admin","display_name":"Integration Administrator","password":sys.stdin.read()}))')
 login_payload=\$(printf '%s' "\$admin_password" | python3 -c 'import json,sys; print(json.dumps({"username":"integration-admin","password":sys.stdin.read()}))')
+login_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --header 'content-type: application/json' --data "\$login_payload" http://127.0.0.1:9080/api/v1/auth/login)
+if [ "\$login_status" != 200 ]; then
+  test "\$login_status" = 401 || {
+    printf 'Initial integration-admin login returned unexpected HTTP %s.\n' "\$login_status" >&2
+    exit 1
+  }
+  bootstrap_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --header 'content-type: application/json' --data "\$bootstrap_payload" http://127.0.0.1:9080/api/v1/auth/bootstrap)
+  if [ "\$bootstrap_status" = 201 ]; then
+    printf '%s\n' 'Disposable integration administrator bootstrapped.'
+  elif [ "\$bootstrap_status" = 400 ]; then
+    # Reused disposable guests may already have a different test password. Reset only this
+    # named integration account through the root-only local recovery CLI; never clear the DB.
+    if ! printf '%s' "\$admin_password" | /usr/bin/homectl recovery reset-password integration-admin --state-path /var/lib/homekhelper/homekhelper.db --i-understand-this-resets-local-access >/dev/null; then
+      printf '%s\n' 'Bootstrap was already closed and local integration-admin recovery failed.' >&2
+      exit 1
+    fi
+    printf '%s\n' 'Existing integration administrator password reset inside disposable VM.'
+  else
+    printf 'Integration-admin bootstrap returned unexpected HTTP %s.\n' "\$bootstrap_status" >&2
+    exit 1
+  fi
+  login_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --header 'content-type: application/json' --data "\$login_payload" http://127.0.0.1:9080/api/v1/auth/login)
+  test "\$login_status" = 200 || {
+    printf 'Integration-admin login after setup returned HTTP %s.\n' "\$login_status" >&2
+    exit 1
+  }
+fi
 unset admin_password
-bootstrap_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --header 'content-type: application/json' --data "\$bootstrap_payload" http://127.0.0.1:9080/api/v1/auth/bootstrap)
-# Bootstrap deliberately returns a generic rejection once local authentication is initialized,
-# rather than exposing account state. A later login still verifies the known test credentials.
-test "\$bootstrap_status" = 201 || test "\$bootstrap_status" = 400
 login=\$(curl -q --fail --silent --show-error --cookie-jar "\$jar" --header 'content-type: application/json' --data "\$login_payload" http://127.0.0.1:9080/api/v1/auth/login)
 unset bootstrap_payload login_payload
 csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
@@ -229,7 +252,7 @@ test "\$provision_failure_status" = 400
 python3 - "\$smb_response_file" <<'PY'
 import json, sys
 error = json.load(open(sys.argv[1], encoding='utf-8'))['error']
-assert 'Samba account provisioning failed' in error, error
+assert 'privileged Samba account apply rejected' in error, error
 PY
 ! pdbedit -L | grep --fixed-strings --quiet "\$smb_user:"
 account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
@@ -263,6 +286,7 @@ test "\$testparm_failure_status" = 400
 python3 - "\$smb_response_file" <<'PY'
 import json,sys
 error = json.load(open(sys.argv[1], encoding='utf-8'))['error']
+assert 'privileged share apply rejected' in error, error
 assert 'Samba configuration validation failed' in error, error
 PY
 rm -f -- "\$testparm_failure_marker"
@@ -342,6 +366,7 @@ test "\$pdbedit_failure_status" = 400
 python3 - "\$smb_response_file" <<'PY'
 import json, sys
 error = json.load(open(sys.argv[1], encoding='utf-8'))['error']
+assert 'privileged Samba account removal rejected' in error, error
 assert 'Samba passdb listing failed' in error, error
 PY
 account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)

@@ -8,6 +8,9 @@ usage() {
 Usage: HOMEKHELPER_RUN_VERIFIED_INSTALL_AARCH64_QEMU_E2E=1 \
   HOMEKHELPER_AARCH64_VM_BASE_QCOW2=/path/debian13-arm64.qcow2 \
   HOMEKHELPER_AARCH64_ARTIFACT_DIRECTORY=/path/native-arm64-artifacts \
+  HOMEKHELPER_AARCH64_BUILD_ATTESTATION=/path/build-attestation.json \
+  HOMEKHELPER_AARCH64_BUILD_SIGNATURE=/path/build-attestation.sig \
+  HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY=/trusted/path/build-attestation.pub.pem \
   HOMEKHELPER_AARCH64_VM_SSH_KEY=/path/root-ssh-key \
   tools/verified_install_aarch64_qemu_e2e.sh
 
@@ -15,6 +18,11 @@ The prepared Debian 13 ARM64 QCOW2 must permit root SSH and already contain syst
 curl, setfacl and openssh-server. The runner boots a temporary QCOW2 overlay, uses
 single-vCPU QEMU TCG and restricts guest networking to an SSH forward on 127.0.0.1.
 It never writes to the supplied base image or formats a disk.
+
+The artifact directory must be accompanied by a detached Ed25519 build attestation and signature.
+The public key must be provisioned independently and stored outside the artifact directory. The
+signed statement binds the exact executable digests, clean source commit, Cargo.lock, toolchain,
+native ARM64 target and release profile; an artifact directory alone is never accepted.
 
 For Btrfs qualification, also supply HOMEKHELPER_AARCH64_BTRFS_BASE_QCOW2 pointing to
 a separate, prepared Debian 13 ARM64 QCOW2 with /var/lib on Btrfs. Its image must have
@@ -32,6 +40,12 @@ if [[ $# -gt 0 && $1 == --help ]]; then usage; exit 0; fi
     || fail 'set HOMEKHELPER_AARCH64_VM_BASE_QCOW2'
 [[ -n $HOMEKHELPER_AARCH64_ARTIFACT_DIRECTORY ]] \
     || fail 'set HOMEKHELPER_AARCH64_ARTIFACT_DIRECTORY'
+[[ -n ${HOMEKHELPER_AARCH64_BUILD_ATTESTATION:-} ]] \
+    || fail 'set HOMEKHELPER_AARCH64_BUILD_ATTESTATION'
+[[ -n ${HOMEKHELPER_AARCH64_BUILD_SIGNATURE:-} ]] \
+    || fail 'set HOMEKHELPER_AARCH64_BUILD_SIGNATURE'
+[[ -n ${HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY:-} ]] \
+    || fail 'set HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY to an independently trusted key'
 [[ -n $HOMEKHELPER_AARCH64_VM_SSH_KEY ]] || fail 'set HOMEKHELPER_AARCH64_VM_SSH_KEY'
 [[ -f $HOMEKHELPER_AARCH64_VM_BASE_QCOW2 && ! -L $HOMEKHELPER_AARCH64_VM_BASE_QCOW2 ]] \
     || fail 'base image must be a regular non-symlink file'
@@ -39,6 +53,11 @@ if [[ $# -gt 0 && $1 == --help ]]; then usage; exit 0; fi
     || fail 'artifact directory must be a real non-symlink directory'
 [[ -f $HOMEKHELPER_AARCH64_VM_SSH_KEY && ! -L $HOMEKHELPER_AARCH64_VM_SSH_KEY ]] \
     || fail 'SSH key must be a regular non-symlink file'
+for input in "$HOMEKHELPER_AARCH64_BUILD_ATTESTATION" \
+    "$HOMEKHELPER_AARCH64_BUILD_SIGNATURE" "$HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY"; do
+    [[ -f $input && ! -L $input ]] \
+        || fail "build provenance input must be a regular non-symlink file: $input"
+done
 
 readonly source_root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 readonly base_image=$(realpath --canonicalize-existing -- "$HOMEKHELPER_AARCH64_VM_BASE_QCOW2")
@@ -55,6 +74,8 @@ btrfs_image=$HOMEKHELPER_AARCH64_BTRFS_BASE_QCOW2
 [[ -n $memory_mib ]] || memory_mib=4096
 version=0.0.0-arm64-e2e.$(date -u +%Y%m%d%H%M%S)
 source_commit=$(git -C "$source_root" rev-parse HEAD)
+[[ -z $(git -C "$source_root" status --porcelain=v1 --untracked-files=all) ]] \
+    || fail 'source checkout must be clean so the attested commit identifies the exact source'
 temporary_root=$(mktemp -d /tmp/homekhelper-arm64-install.XXXXXXXX)
 remote_root=/tmp/homekhelper-arm64-install-e2e-$RANDOM-$$
 known_hosts=$temporary_root/known_hosts
@@ -107,8 +128,9 @@ if [[ -n $btrfs_image ]]; then
         || fail 'Btrfs qualification image must not itself have a backing image'
 fi
 
-for binary in homekhelperd homekhelper-privileged homekhelper-webdav \
-    homekhelper-generation-resolver homekhelper-buildd homectl corec; do
+arm64_binaries=(homekhelperd homekhelper-privileged homekhelper-webdav \
+    homekhelper-generation-resolver homekhelper-buildd homectl corec)
+for binary in "${arm64_binaries[@]}"; do
     candidate=$artifact_directory/$binary
     [[ -f $candidate && ! -L $candidate && -x $candidate ]] \
         || fail "missing executable artifact: $binary"
@@ -125,8 +147,19 @@ if [[ -e $artifact_directory/homekhelper-wasm-component-worker \
     description=$(file -b -- "$candidate")
     [[ $description == *ELF* && $description == *aarch64* ]] \
         || fail "optional component worker is not an AArch64 ELF executable: $description"
+    arm64_binaries+=(homekhelper-wasm-component-worker)
     optional_worker=1
 fi
+attestation_arguments=()
+for binary in "${arm64_binaries[@]}"; do
+    attestation_arguments+=(--binary "$binary")
+done
+python3 "$source_root/tools/verify_aarch64_build_attestation.py" \
+    --attestation "$HOMEKHELPER_AARCH64_BUILD_ATTESTATION" \
+    --signature "$HOMEKHELPER_AARCH64_BUILD_SIGNATURE" \
+    --public-key "$HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY" \
+    --source-root "$source_root" --source-commit "$source_commit" \
+    --artifact-dir "$artifact_directory" "${attestation_arguments[@]}"
 
 package_name=homekhelper-$version-linux-aarch64
 package_root=$temporary_root/stage/$package_name

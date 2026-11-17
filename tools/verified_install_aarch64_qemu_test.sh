@@ -10,6 +10,8 @@ trap 'rm -rf -- "$temporary_directory"' EXIT
 "$runner" --help > "$temporary_directory/help.txt"
 grep --fixed-strings --quiet 'single-vCPU QEMU TCG' "$temporary_directory/help.txt"
 grep --fixed-strings --quiet 'HOMEKHELPER_AARCH64_BTRFS_BASE_QCOW2' "$temporary_directory/help.txt"
+grep --fixed-strings --quiet 'HOMEKHELPER_AARCH64_BUILD_ATTESTATION' "$temporary_directory/help.txt"
+grep --fixed-strings --quiet 'provisioned independently' "$temporary_directory/help.txt"
 
 if env -u HOMEKHELPER_RUN_VERIFIED_INSTALL_AARCH64_QEMU_E2E \
     -u HOMEKHELPER_AARCH64_VM_BASE_QCOW2 \
@@ -26,11 +28,15 @@ from pathlib import Path
 import sys
 
 script = Path(sys.argv[1]).read_text()
+builder = (Path(sys.argv[1]).parent / "create_aarch64_build_attestation.py").read_text()
 required = (
     '-machine virt,accel=tcg',
     '-smp 1',
     'restrict=on,hostfwd=tcp:127.0.0.1:',
     'qemu-img create -f qcow2 -F qcow2 -b',
+    'verify_aarch64_build_attestation.py',
+    'source checkout must be clean',
+    'HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY',
     'file=$overlay_image',
     'file -b -- "$candidate"',
     'base image must be a regular non-symlink file',
@@ -44,5 +50,9 @@ if missing:
     raise SystemExit(f'ARM64 acceptance runner is missing safety/assertion markers: {missing}')
 if 'mkfs.' in script or 'file=$base_image' in script or 'file=$btrfs_image' in script:
     raise SystemExit('ARM64 acceptance runner must never format or directly boot-write its supplied base')
+for marker in ('platform.machine()', 'aarch64-unknown-linux-gnu', 'cargo', '--release', '--offline', '--locked', '--jobs', 'openssl'):
+    if marker not in builder:
+        raise SystemExit(f'ARM64 provenance builder is missing required source/build guard: {marker}')
 print('ARM64 QEMU acceptance gate safety and coverage checks passed.')
 PY
+python3 "$source_root/tools/aarch64_build_attestation_test.py"

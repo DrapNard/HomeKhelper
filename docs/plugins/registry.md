@@ -229,9 +229,12 @@ and bounds the response to 4096 files, 64 MiB decoded, and 90 MiB encoded.
 source archive in separate local paths. That checks path-independent output on one host only. To
 compare a second Linux host with the same Rust/Cargo versions and target triple, set
 `HOMEKHELPER_REPRODUCIBLE_SSH_TARGET=user@host`; the script transfers the exact archive over SSH,
-verifies the archive digest and toolchain identity, builds with the same path remapping, and compares
-the output SHA-256 digests. Without that variable, the script explicitly reports that cross-host
-reproducibility was not verified.
+requires strict SSH host-key verification and a distinct Linux `/etc/machine-id`, verifies the archive
+digest and toolchain identity, builds with the same path remapping, and compares the output SHA-256
+digests. Without that variable, or when the target does not identify a distinct machine, the script
+explicitly reports that cross-host reproducibility was not verified. The builder attestation signs
+declared inputs and output hashes; it does not independently prove that another builder reproduced
+them.
 
 The signed bundle then enters the same daemon-owned staging and fixed privileged deployment path
 as a manually imported generation. Before dispatching it, the daemon confirms that the staged
