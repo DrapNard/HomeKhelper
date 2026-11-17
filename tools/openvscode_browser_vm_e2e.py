@@ -484,6 +484,98 @@ def main() -> None:
                 f"attached_target_types={sorted(devtools.attached_target_types)}; "
                 f"websocket_lifecycle={json.dumps(sanitized_websocket_connections(devtools.websocket_connections, expected_host), sort_keys=True)}"
             )
+
+        # Exercise the real staged workspace and publish API against the production image. The
+        # first publish must atomically replace the managed file; a second publish after another
+        # authorized writer changes the source must report a conflict and preserve both versions.
+        def write_editor_copy(content: str) -> None:
+            filename = Path(fixture_path).name
+            command = f"printf %s {shlex.quote(content)} > {shlex.quote(filename)}"
+            runtime_command(
+                "exec",
+                "--workdir",
+                "/workspace",
+                container_name,
+                "/bin/sh",
+                "-lc",
+                command,
+            )
+
+        def publish_editor_copy() -> dict[str, object]:
+            return json.loads(
+                evaluate(
+                    devtools,
+                    f"""(async () => {{
+                      const response = await fetch('/api/v1/openvscode/sessions/{session_id}/commit', {{
+                        method: 'POST', credentials: 'same-origin',
+                        headers: {{'x-csrf-token': sessionStorage.getItem('homekhelper.csrf')}}
+                      }});
+                      return JSON.stringify({{status: response.status, body: await response.json()}});
+                    }})()""",
+                )
+            )
+
+        def read_managed_file() -> str:
+            return guest_command(
+                ["cat", "--", f"/var/lib/homekhelper/files/{fixture_path}"]
+            ).stdout
+
+        def read_editor_copy() -> str:
+            return guest_command(
+                [
+                    "cat",
+                    "--",
+                    f"/var/lib/homekhelper/files/openvscode/{session_id}/workspace/{Path(fixture_path).name}",
+                ]
+            ).stdout
+
+        expected_source = "runtime e2e editor fixture"
+        if read_managed_file() != expected_source:
+            raise RuntimeError("the managed source changed before editor publication")
+        published_content = "published by production OpenVSCode session"
+        write_editor_copy(published_content)
+        saved = publish_editor_copy()
+        if (
+            saved.get("status") != 200
+            or saved.get("body", {}).get("saved") is not True
+            or saved.get("body", {}).get("conflict") is not False
+            or read_managed_file() != published_content
+        ):
+            raise RuntimeError(f"OpenVSCode failed to publish the staged file: {saved}")
+
+        concurrent_content = "written concurrently through files.core"
+        concurrent_write = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                  const response = await fetch('/api/v1/plugins/files.core/operations/write_text', {{
+                    method: 'POST', credentials: 'same-origin',
+                    headers: {{'content-type': 'application/json',
+                      'x-csrf-token': sessionStorage.getItem('homekhelper.csrf')}},
+                    body: JSON.stringify({{path: {json.dumps(fixture_path)},
+                      content: {json.dumps(concurrent_content)}}})
+                  }});
+                  return JSON.stringify({{status: response.status, body: await response.text()}});
+                }})()""",
+            )
+        )
+        if concurrent_write.get("status") != 200:
+            raise RuntimeError(f"could not simulate a concurrent authorized file edit: {concurrent_write}")
+        private_content = "private editor copy retained after conflict"
+        write_editor_copy(private_content)
+        conflict = publish_editor_copy()
+        if (
+            conflict.get("status") != 200
+            or conflict.get("body", {}).get("saved") is not False
+            or conflict.get("body", {}).get("conflict") is not True
+            or read_managed_file() != concurrent_content
+            or read_editor_copy() != private_content
+        ):
+            raise RuntimeError(
+                "OpenVSCode did not preserve the concurrent source and private recovery copy: "
+                f"{conflict}"
+            )
+
         time.sleep(IDLE_SECONDS + 30)
         # Flush queued CDP lifecycle events after the idle interval. A socket
         # that closes or errors and reconnects is still a failed lease check.

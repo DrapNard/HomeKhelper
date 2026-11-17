@@ -180,9 +180,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** the archive creator and document/media viewer paths are implemented and have local
   tests; the ordinary managed ZIP round-trip and descriptor-pinned host ZIP tests pass. A local
   HTTPS Chromium fixture covers the OpenVSCode gateway ticket, secure cookie and protected asset
-  flow. The production OpenVSCode image/browser/Caddy path and real media playback remain
-  unverified. New viewers should continue to use declared openers or bounded managed-file handles
-  with central ACL checks; archive creation itself is no longer a planned feature.
+  flow. The production-browser gate now also exercises publishing an edited workspace copy and
+  conflict preservation after a concurrent `files.core` write; that pinned-image/Caddy VM gate is
+  still unrun on this checkout. Real media playback remains unverified. New viewers should continue
+  to use declared openers or bounded managed-file handles with central ACL checks; archive creation
+  itself is no longer a planned feature.
 
 ## Phase 5 — shares, backups and reverse proxy
 

@@ -89,8 +89,11 @@ configuration/certificate, or the authenticated HomeKhelper API launch path.
 `tools/openvscode_full_vm_e2e.sh` and `tools/openvscode_browser_vm_e2e.py` prepare a separate
 guest-only full-path check against a pinned Gitpod OpenVSCode image. It configures a temporary
 Caddy internal wildcard route, exercises the authenticated API and browser editor, then checks
-idle shutdown and workspace cleanup. Run it through `tools/container_caddy_route_vm_e2e.sh`; do
-not launch its VM concurrently with another VM gate.
+the real staged workspace publish path, including a concurrent-source conflict that must preserve
+the user's private editor copy, then checks idle shutdown and workspace cleanup. The browser uses
+the authenticated dashboard session and CSRF token for both file writes and publish requests, so
+the server-side file authorization checks are exercised at each boundary. Run it through
+`tools/container_caddy_route_vm_e2e.sh`; do not launch its VM concurrently with another VM gate.
 
 The VM harness defaults to `HOMEKHELPER_VM_IMAGE_MODE=offline`. Offline provisioning requires a
 self-contained Debian 13 cloud QCOW2 at `HOMEKHELPER_VM_BASE_IMAGE` and its exact SHA-256 in
