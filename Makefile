@@ -35,6 +35,7 @@ packaging-check:
 	bash tools/verified_install_aarch64_qemu_test.sh
 	bash tools/openvscode_diagnostics_test.sh
 	bash tools/openvscode_offline_preflight_test.sh
+	python3 tools/nodes_handover_contract_test.py
 
 docs-check:
 	python3 tools/docs_check.py

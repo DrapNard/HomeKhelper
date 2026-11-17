@@ -4,7 +4,8 @@
 # firewall/NAT, block devices, or listeners reachable outside the host.  Each guest gets a
 # separate qcow2 /dev/vdb that this test formats as Btrfs only after explicitly checking it.
 #
-# Covers: independent mesh, primary-secondary policy delivery, three-peer HTTPS enrollment,
+# Covers: independent mesh, primary-secondary policy delivery, unanimous primary handover and
+# partial-delivery recovery over peer HTTPS, three-peer HTTPS enrollment,
 # real unprivileged API/session/CSRF ACL checks for apps and files (including deny precedence),
 # same-origin browser WebSocket forwarding with a source-signed grant and authorized echo,
 # multi-client endpoint distribution/stickiness/restart/failover, authenticated RTT measurement,
@@ -415,11 +416,12 @@ put_secret() { printf %s "$4" | ssh_vm "$1" "$2" "runuser -u homekhelper -- /usr
 # unexpectedly allowed or denied.
 run_acl_fixture() {
     local root=$1 port=$2 fixture=$3 expected_local_node_id=''
-    if [[ $fixture == secondary-fail-closed ]]; then
+    if [[ $fixture == secondary-fail-closed || $fixture == secondary-after-handover ]]; then
         case "$root" in
+            */homekhelper-three-a-*) expected_local_node_id=node-a ;;
             */homekhelper-three-b-*) expected_local_node_id=node-b ;;
             */homekhelper-three-c-*) expected_local_node_id=node-c ;;
-            *) echo 'secondary fixture requires a B or C test node' >&2; return 2 ;;
+            *) echo 'secondary fixture requires an A, B or C test node' >&2; return 2 ;;
         esac
     fi
     ssh_vm_with_password "$root" "$port" FIXTURE "$fixture" \
@@ -533,6 +535,32 @@ PY
     assert_visible_apps mesh-allowed
     expect_status 200 "$user_jar" /api/v1/plugins/files.core/operations/read_text '{"path":"mesh/allowed.txt"}'
     expect_status 403 "$user_jar" /api/v1/plugins/files.core/operations/read_text '{"path":"mesh/denied.txt"}'
+    ;;
+  secondary-after-handover)
+    # The new primary's signed snapshot must preserve the existing allow/deny decision on both
+    # secondaries. Neither secondary may become a policy authority or report crash failover.
+    user_login replicated-user
+    assert_visible_apps replicated-allowed
+    expect_status 200 "$user_jar" /api/v1/plugins/files.core/operations/read_text '{"path":"replicated/allowed.txt"}'
+    expect_status 403 "$user_jar" /api/v1/plugins/files.core/operations/read_text '{"path":"replicated/denied.txt"}'
+    expect_admin_status 400 /api/v1/policy/rules \
+      '{"id":"post-handover-secondary-write","priority":200,"subject":{"group":"replicated-family"},"resource":"app:replicated-allowed","action":"app.view","effect":"allow"}'
+    node_status=$(admin_post /api/v1/plugins/nodes.core/operations/status '{}')
+    printf '%s' "$node_status" | python3 -c '
+import json,sys
+configuration=json.load(sys.stdin)["configuration"]
+assert configuration["local_node_id"] == sys.argv[1], configuration
+assert configuration["master_node_id"] == "node-b", configuration
+' "$EXPECTED_LOCAL_NODE_ID"
+    leadership=$(admin_post /api/v1/plugins/nodes.primary-secondary/operations/status '{}')
+    printf '%s' "$leadership" | python3 -c '
+import json,sys
+status=json.load(sys.stdin)
+assert status["primary_node_id"] == "node-b", status
+assert status["leadership"]["graceful_handover_supported"] is True, status
+assert status["leadership"]["crash_failover_supported"] is False, status
+assert status["leadership"]["automatic_transfer"] is False, status
+'
     ;;
   mesh-independent)
     # The same local identity on Node B receives no ACL.  Mesh endpoint discovery must not
@@ -1102,6 +1130,147 @@ for _ in $(seq 1 20); do
 done
 ssh_vm "$vm_a" "$port_a" 'curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null'
 
+check_node_primary() {
+    local root=$1 port=$2 expected=$3
+    local status
+    status=$(post "$root" "$port" status '{}')
+    printf '%s' "$status" | python3 -c '
+import json,sys
+status=json.load(sys.stdin)
+assert status["configuration"]["master_node_id"] == sys.argv[1], status
+' "$expected"
+}
+
+# First make C reject only preparation. B's stale same-epoch prepare must be replaceable on retry,
+# and A must stay primary until all active members unanimously acknowledge.
+ssh_vm "$vm_c" "$port_c" 'bash -s' <<'REMOTE'
+set -euo pipefail
+config=/etc/nginx/sites-available/homekhelper-three
+backup=/tmp/homekhelper-three-before-handover
+cp -- "$config" "$backup"
+python3 - "$config" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text()
+needle = "    location / {"
+assert source.count(needle) == 1, "expected one general HTTPS proxy location"
+failure = (
+    "    location = /api/v1/plugins/nodes.core/operations/prepare_graceful_handover {\n"
+    "        return 503;\n"
+    "    }\n"
+)
+path.write_text(source.replace(needle, failure + needle, 1))
+PY
+nginx -t
+systemctl reload nginx
+REMOTE
+
+prepare_retry=$(post "$vm_a" "$port_a" start_graceful_handover '{"replacement_primary_id":"node-b"}')
+printf '%s' "$prepare_retry" | python3 -c '
+import json,sys
+result=json.load(sys.stdin)
+assert result["committed"] is False, result
+assert result["old_primary_still_active"] is True, result
+assert result["phase"] == "preparing", result
+assert result["received_acks"] < result["required_remote_members"], result
+'
+check_node_primary "$vm_a" "$port_a" node-a
+check_node_primary "$vm_b" "$port_b" node-a
+check_node_primary "$vm_c" "$port_c" node-a
+ssh_vm "$vm_c" "$port_c" 'bash -s' <<'REMOTE'
+set -euo pipefail
+config=/etc/nginx/sites-available/homekhelper-three
+backup=/tmp/homekhelper-three-before-handover
+test -f "$backup"
+cp -- "$backup" "$config"
+rm -f -- "$backup"
+nginx -t
+systemctl reload nginx
+REMOTE
+
+# Next C rejects only the commit. Preparation succeeds, A demotes before delivery, B accepts the
+# signed commit, and C remains fail-closed until B repairs propagation. This proves online
+# handover/recovery, not crash failover or an election without durable fencing.
+ssh_vm "$vm_c" "$port_c" 'bash -s' <<'REMOTE'
+set -euo pipefail
+config=/etc/nginx/sites-available/homekhelper-three
+backup=/tmp/homekhelper-three-before-handover
+cp -- "$config" "$backup"
+python3 - "$config" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text()
+needle = "    location / {"
+assert source.count(needle) == 1, "expected one general HTTPS proxy location"
+failure = (
+    "    location = /api/v1/plugins/nodes.core/operations/commit_graceful_handover {\n"
+    "        return 503;\n"
+    "    }\n"
+)
+path.write_text(source.replace(needle, failure + needle, 1))
+PY
+nginx -t
+systemctl reload nginx
+REMOTE
+
+handover=$(post "$vm_a" "$port_a" start_graceful_handover '{"replacement_primary_id":"node-b"}')
+printf '%s' "$handover" | python3 -c '
+import json,sys
+result=json.load(sys.stdin)
+assert result["committed"] is True, result
+assert result["complete"] is False, result
+assert result["phase"] == "repair_required", result
+peers={row["node_id"]:row for row in result["results"]}
+assert peers["node-b"]["committed"] is True, peers
+assert peers["node-c"]["committed"] is False, peers
+'
+
+check_node_primary "$vm_a" "$port_a" node-b
+check_node_primary "$vm_b" "$port_b" node-b
+check_node_primary "$vm_c" "$port_c" node-a
+
+# The prepared peer C has no signed commit and cannot promote or repair itself. The new primary B
+# can retry the certificate after the transport is restored; this proves repair does not depend on
+# the old primary remaining the active in-memory process after its commit was made durable.
+if post "$vm_c" "$port_c" repair_graceful_handover '{}' >/dev/null 2>&1; then
+    echo 'a merely prepared secondary unexpectedly repaired or promoted the handover' >&2
+    exit 1
+fi
+post "$vm_b" "$port_b" repair_graceful_handover '{}' | python3 -c '
+import json,sys
+result=json.load(sys.stdin)
+assert result["complete"] is False, result
+assert any(row["node_id"] == "node-c" and row["committed"] is False for row in result["results"]), result
+'
+
+ssh_vm "$vm_c" "$port_c" 'bash -s' <<'REMOTE'
+set -euo pipefail
+config=/etc/nginx/sites-available/homekhelper-three
+backup=/tmp/homekhelper-three-before-handover
+test -f "$backup"
+cp -- "$backup" "$config"
+rm -f -- "$backup"
+nginx -t
+systemctl reload nginx
+REMOTE
+
+repair=$(post "$vm_b" "$port_b" repair_graceful_handover '{}')
+printf '%s' "$repair" | python3 -c 'import json,sys; result=json.load(sys.stdin); assert result["complete"] is True, result'
+post "$vm_b" "$port_b" sync_policy_to_secondaries '{}' | python3 -c 'import json,sys; result=json.load(sys.stdin); assert result["complete"] is True, result'
+if post "$vm_a" "$port_a" sync_policy_to_secondaries '{}' >/dev/null 2>&1; then
+    echo 'the previous primary unexpectedly retained policy authority after handover' >&2
+    exit 1
+fi
+check_node_primary "$vm_a" "$port_a" node-b
+check_node_primary "$vm_b" "$port_b" node-b
+check_node_primary "$vm_c" "$port_c" node-b
+run_acl_fixture "$vm_a" "$port_a" secondary-after-handover
+run_acl_fixture "$vm_c" "$port_c" secondary-after-handover
+
 # Store custom DNS and two separately-labelled proxy publications in desired state. The real
 # dnsmasq/nginx reachability checks remain private-LAN-only; "external_tls" here means an
 # independently configured exposure intent, never a host/public socket.
@@ -1189,4 +1358,4 @@ ssh_vm "$vm_a" "$port_a" 'test -f /var/lib/homekhelper-three-volumes/app-data/no
 ssh_vm "$vm_b" "$port_b" 'test "$(cat /var/lib/homekhelper-three-volumes/app-data/node-marker)" = nodes-three-b'
 ssh_vm "$vm_c" "$port_c" 'test "$(cat /var/lib/homekhelper-three-volumes/app-data/node-marker)" = nodes-three-c'
 
-printf '%s\n' 'Three-node isolated mesh/primary-secondary, HTTP+WebSocket ACLs, guest-netem minimum-RTT selection, real app-proxy transport failover/recovery, private DNS/proxy intent, and Btrfs-volume isolation gate passed.'
+printf '%s\n' 'Three-node isolated mesh/primary-secondary, unanimous online handover and repair, HTTP+WebSocket ACLs, guest-netem minimum-RTT selection, real app-proxy transport failover/recovery, private DNS/proxy intent, and Btrfs-volume isolation gate passed.'
