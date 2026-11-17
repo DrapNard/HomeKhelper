@@ -26,6 +26,10 @@ def main() -> None:
     assert isinstance(parsed, dict) and isinstance(parsed.get("jobs"), dict)
 
     local_gate = WORKFLOW.parents[2] / "tools/linux_ci_local.sh"
+    makefile = WORKFLOW.parents[2] / "Makefile"
+    makefile_text = makefile.read_text(encoding="utf-8")
+    assert "linux-ci-local:" in makefile_text
+    assert "tools/linux_ci_local.sh" in makefile_text
     local_plan = subprocess.run(
         ["bash", str(local_gate), "--plan"],
         check=True,
