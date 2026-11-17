@@ -611,6 +611,67 @@ async function directoryDisplayNameEditFlow() {
     assert.equal(focused[0][2], identifier);
     assert.equal(notices.length, 1);
   }
+
+  for (const [kind, identifier, key, label] of [
+    ['user', 'casey', 'username', 'User name updated'],
+    ['group', 'family', 'name', 'Group name updated'],
+  ]) {
+    let persistedName = 'Old name';
+    let patchCalls = 0;
+    let directoryReads = 0;
+    const dialog = {
+      dataset: { kind, identifier },
+      closed: false,
+      close() {
+        this.closed = true;
+      },
+    };
+    const input = { value: 'New name' };
+    const error = { hidden: true };
+    const submit = { disabled: false };
+    const root = new ElementStub();
+    const toasts = [];
+    const record = () => ({ [key]: identifier, display_name: persistedName });
+    const context = vm.createContext({
+      document: {
+        querySelector(selector) {
+          return {
+            '#edit-directory-label-dialog': dialog,
+            '#directory-label-input': input,
+            '#directory-label-error': error,
+            '#server-users': root,
+            '#server-groups': root,
+          }[selector];
+        },
+      },
+      json: async (_url, options) => {
+        assert.equal(options.method, 'PATCH');
+        patchCalls += 1;
+        persistedName = JSON.parse(options.body).display_name;
+        throw new Error('response lost after commit');
+      },
+      refreshServerDirectory: async () => {
+        directoryReads += 1;
+        return {
+          users: kind === 'user' ? [record()] : [],
+          groups: kind === 'group' ? [record()] : [],
+        };
+      },
+      focusAdminNamedAction() {},
+      toast: (message) => toasts.push(message),
+      errorMessage: (reason) => reason.message,
+    });
+    vm.runInContext(
+      `${asyncFunctionSource('submitDirectoryDisplayNameEdit')}\nthis.submit = submitDirectoryDisplayNameEdit;`,
+      context,
+    );
+    await context.submit({ currentTarget: { querySelector: () => submit }, preventDefault() {} });
+    assert.equal(patchCalls, 1);
+    assert.equal(directoryReads, 1, 'a lost mutation response triggers a directory readback');
+    assert.equal(dialog.closed, true, 'a committed display-name change is reported as successful');
+    assert.equal(error.hidden, true);
+    assert.deepEqual(toasts, [label]);
+  }
 }
 
 async function aclRuleRemovalFlow() {

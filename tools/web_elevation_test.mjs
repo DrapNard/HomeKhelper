@@ -2593,6 +2593,48 @@ composePlanContext.visiblePluginIds = new Set([
   'vpn.reverse-proxy.traefik',
 ]);
 composePlanContext.URL = URL;
+composePlanContext.errorMessage = (error, fallback) => error?.message || fallback;
+const catalogConfirmPrevious = { id: 'media-web', name: 'Old definition' };
+const catalogConfirmNext = { id: 'media-web', name: 'New definition' };
+let catalogConfirmState = structuredClone(catalogConfirmPrevious);
+const catalogConfirmEvents = [];
+let loseCatalogWriteResponse = true;
+const catalogConfirmInvoke = async (_plugin, operation, input) => {
+  catalogConfirmEvents.push(operation);
+  if (operation === 'upsert_catalog') {
+    if (loseCatalogWriteResponse) {
+      loseCatalogWriteResponse = false;
+      catalogConfirmState = structuredClone(input);
+      throw new Error('catalog write response was lost');
+    }
+    throw new Error('catalog write did not commit');
+  }
+  if (operation === 'list_catalog') return [structuredClone(catalogConfirmState)];
+  throw new Error(`unexpected catalog confirmation operation ${operation}`);
+};
+assert.deepEqual(
+  JSON.parse(
+    JSON.stringify(
+      await composePlanContext.upsertComposeCatalogAndConfirm(
+        catalogConfirmNext,
+        catalogConfirmInvoke,
+      ),
+    ),
+  ),
+  catalogConfirmNext,
+  'a lost catalog write response is accepted only after exact state confirmation',
+);
+assert.deepEqual(catalogConfirmEvents, ['upsert_catalog', 'list_catalog']);
+catalogConfirmEvents.length = 0;
+await assert.rejects(
+  composePlanContext.upsertComposeCatalogAndConfirm(
+    { id: 'media-web', name: 'Uncommitted definition' },
+    catalogConfirmInvoke,
+  ),
+  /catalog write did not commit/,
+  'catalog reconciliation keeps reporting a write failure when read-back does not match',
+);
+assert.deepEqual(catalogConfirmEvents, ['upsert_catalog', 'list_catalog']);
 assert.equal(
   composePlanContext.validateComposeLauncherUrl(' https://media.example.test/watch ', 'media-web'),
   'https://media.example.test/watch',

@@ -2854,23 +2854,53 @@ async function submitDirectoryDisplayNameEdit(event) {
   const identifier = dialog.dataset.identifier;
   const resourceKey = kind === 'user' ? 'username' : 'groupName';
   const root = document.querySelector(kind === 'user' ? '#server-users' : '#server-groups');
+  const expectedDisplayName = input.value.trim();
+  const actionLabel =
+    kind === 'user'
+      ? `Edit display name for ${identifier}`
+      : `Edit display name for group ${identifier}`;
   error.hidden = true;
   submit.disabled = true;
   try {
-    await json(
-      `/api/v1/${kind === 'user' ? 'users' : 'groups'}/${encodeURIComponent(identifier)}`,
-      {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ display_name: input.value.trim() }),
-      },
-    );
+    let mutationError = null;
+    try {
+      await json(
+        `/api/v1/${kind === 'user' ? 'users' : 'groups'}/${encodeURIComponent(identifier)}`,
+        {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ display_name: expectedDisplayName }),
+        },
+      );
+    } catch (reason) {
+      mutationError = reason;
+    }
+    if (mutationError) {
+      // PATCH may commit before a dropped response. Read the directory back so the user sees
+      // success when the requested name is already durable, while retaining the editor on a
+      // genuine failure.
+      try {
+        const directory = await refreshServerDirectory();
+        const records = kind === 'user' ? directory.users : directory.groups;
+        const key = kind === 'user' ? 'username' : 'name';
+        if (
+          Array.isArray(records) &&
+          records.some(
+            (record) => record?.[key] === identifier && record.display_name === expectedDisplayName,
+          )
+        ) {
+          dialog.close();
+          focusAdminNamedAction(root, resourceKey, identifier, actionLabel);
+          toast(kind === 'user' ? 'User name updated' : 'Group name updated');
+          return;
+        }
+      } catch {
+        // Keep the mutation error if the verification read also fails.
+      }
+      throw mutationError;
+    }
     dialog.close();
     await refreshServerDirectory();
-    const actionLabel =
-      kind === 'user'
-        ? `Edit display name for ${identifier}`
-        : `Edit display name for group ${identifier}`;
     focusAdminNamedAction(root, resourceKey, identifier, actionLabel);
     toast(kind === 'user' ? 'User name updated' : 'Group name updated');
   } catch (reason) {
@@ -10494,6 +10524,22 @@ async function verifyComposeReconciliationApplied(
           })),
         ),
     );
+  const exposurePlans = plan.actions
+    .flatMap((item) =>
+      (item.proxyExposurePlan || []).map((exposure) => ({
+        id: exposure.id,
+        next: exposure,
+      })),
+    )
+    .concat(
+      removalCandidates
+        .filter((item) => selectedRemovals.has(item.id))
+        .flatMap((item) =>
+          (item.proxyPlan || [])
+            .filter((route) => route.exposure)
+            .map((route) => ({ id: route.exposure.id, next: null })),
+        ),
+    );
   if (routePlans.length) {
     const routes = await invoke('vpn.reverse-proxy', 'list', {});
     if (!Array.isArray(routes))
@@ -10510,7 +10556,45 @@ async function verifyComposeReconciliationApplied(
       }
     }
   }
+  if (exposurePlans.length) {
+    const exposures = await invoke('network.external-exposure', 'list', {});
+    if (!Array.isArray(exposures)) {
+      throw new Error('Compose post-check found an invalid external exposure inventory.');
+    }
+    for (const exposure of exposurePlans) {
+      const current = exposures.find((candidate) => candidate?.id === exposure.id);
+      if (exposure.next && JSON.stringify(current) !== JSON.stringify(exposure.next)) {
+        throw new Error(
+          `Compose post-check found an unexpected external exposure for ${exposure.id}.`,
+        );
+      }
+      if (!exposure.next && current) {
+        throw new Error(
+          `Compose post-check found removed external exposure ${exposure.id} still installed.`,
+        );
+      }
+    }
+  }
   return { catalog, apps, stacks, inventory, networkNames: [...networkNames] };
+}
+
+async function upsertComposeCatalogAndConfirm(entry, invoke = pluginOperation) {
+  try {
+    return await invoke('apps.core', 'upsert_catalog', entry);
+  } catch (error) {
+    let catalog;
+    try {
+      catalog = await invoke('apps.core', 'list_catalog', {});
+    } catch (inspectError) {
+      throw new Error(
+        `${errorMessage(error, 'Catalog update failed.')}; its result could not be verified: ${errorMessage(inspectError, 'catalog inspection failed')}.`,
+      );
+    }
+    const current =
+      Array.isArray(catalog) && catalog.find((candidate) => candidate?.id === entry.id);
+    if (current && JSON.stringify(current) === JSON.stringify(entry)) return current;
+    throw error;
+  }
 }
 
 function composeStackAfterSelectedRemovals(stack, selectedRemovals) {
@@ -10607,7 +10691,7 @@ async function reconcileComposeWorkloads(
         continue;
       }
       if (item.action === 'catalog') {
-        await pluginOperation('apps.core', 'upsert_catalog', item.next);
+        await upsertComposeCatalogAndConfirm(item.next);
         applied.push(item);
         await applyComposeLauncherUpdate(item);
         if (proxyConfigurations.get(item.id)?.enabled) {
@@ -10648,6 +10732,7 @@ async function reconcileComposeWorkloads(
         }
       }
     }
+    await verifyComposeReconciliationApplied(plan, pluginOperation, selectedRemovals);
     return {
       created: plan.actions.filter((item) => item.action === 'create').length,
       updated: plan.actions.filter((item) => item.action === 'update').length,
@@ -10679,7 +10764,7 @@ async function reconcileComposeWorkloads(
         if (item.action === 'update') {
           await updateCatalogWorkloadWithRollback(item.next, item.previous, runtimePlugin);
         } else if (item.action === 'catalog') {
-          await pluginOperation('apps.core', 'upsert_catalog', item.previous);
+          await upsertComposeCatalogAndConfirm(item.previous);
         } else if (item.action === 'create') {
           await rollbackComposeCreateWorkload(item, runtimePlugin);
         } else if (item.action === 'remove') {
@@ -11521,11 +11606,6 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
           migrationStatus.textContent = message;
           migrationStatus.hidden = false;
         },
-      );
-      await verifyComposeReconciliationApplied(
-        reconciliationPlan,
-        pluginOperation,
-        selectedRemovals,
       );
       toast(`Compose stack ${stack.name} updated and verified.`);
       await renderAppsManager(root);
