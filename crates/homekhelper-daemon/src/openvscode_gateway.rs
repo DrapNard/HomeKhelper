@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes},
     extract::{
         FromRequestParts, Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
@@ -16,8 +16,9 @@ use axum::{
     response::IntoResponse,
     routing::any,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use std::{
+    io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -261,33 +262,64 @@ impl OpenVsCodeGateway {
         _permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Response<Body> {
         let (parts, body) = request.into_parts();
-        let bytes = match to_bytes(body, MAX_REQUEST_BYTES).await {
-            Ok(bytes) => bytes,
-            Err(_) => return payload_too_large(),
-        };
+        if parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|length| length > MAX_REQUEST_BYTES)
+        {
+            return payload_too_large();
+        }
         let uri = upstream_uri(upstream, &path, parts.uri.query());
         let mut outbound = self.http.request(parts.method, uri);
         for (name, value) in filtered_request_headers(&parts.headers) {
             outbound = outbound.header(name, value);
         }
-        let result = match outbound.body(bytes).send().await {
+        // Keep file uploads bounded without holding the full body in daemon memory. The request
+        // can be chunked, so the Content-Length precheck above is only an early rejection; the
+        // stream guard enforces the same limit when the length is absent or untrusted.
+        let request_too_large = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let request_body = bounded_body_stream(
+            body.into_data_stream()
+                .map(|chunk| chunk.map_err(|error| io::Error::other(error.to_string()))),
+            MAX_REQUEST_BYTES,
+            Some(Arc::clone(&request_too_large)),
+        );
+        let result = match outbound
+            .body(reqwest::Body::wrap_stream(request_body))
+            .send()
+            .await
+        {
             Ok(response) => response,
+            Err(_) if request_too_large.load(std::sync::atomic::Ordering::Relaxed) => {
+                return payload_too_large();
+            }
             Err(_) => return bad_gateway(),
         };
         let status = result.status();
         let headers = result.headers().clone();
-        let mut response_stream = result.bytes_stream();
-        let mut response_bytes = Vec::new();
-        while let Some(chunk) = response_stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(_) => return bad_gateway(),
-            };
-            if response_bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return payload_too_large();
-            }
-            response_bytes.extend_from_slice(&chunk);
+        if headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES)
+        {
+            return payload_too_large();
         }
+        let response_stream = bounded_body_stream(
+            result
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(|error| io::Error::other(error.to_string()))),
+            MAX_RESPONSE_BYTES,
+            None,
+        );
+        let response_stream = response_stream.map(move |chunk| {
+            // Keep the active-request permit until the client finishes or drops the streamed
+            // response, rather than releasing it as soon as proxy_http returns.
+            let _permit = &_permit;
+            chunk
+        });
         let mut response = Response::builder().status(status);
         if let Some(target) = response.headers_mut() {
             for (name, value) in filtered_response_headers(&headers) {
@@ -295,7 +327,7 @@ impl OpenVsCodeGateway {
             }
         }
         response
-            .body(Body::from(response_bytes))
+            .body(Body::from_stream(response_stream))
             .unwrap_or_else(|_| bad_gateway())
     }
 
@@ -345,6 +377,34 @@ impl OpenVsCodeGateway {
                 drop(lease);
             })
     }
+}
+
+fn bounded_body_stream<S>(
+    stream: S,
+    limit: usize,
+    too_large: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send,
+{
+    let mut transferred = 0usize;
+    stream.map(move |chunk| match chunk {
+        Ok(chunk) => {
+            transferred = transferred.saturating_add(chunk.len());
+            if transferred > limit {
+                if let Some(too_large) = too_large.as_ref() {
+                    too_large.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "editor response exceeds the gateway limit",
+                ))
+            } else {
+                Ok(chunk)
+            }
+        }
+        Err(error) => Err(error),
+    })
 }
 
 fn host_suffix(suffix: &str, port: u16) -> String {
@@ -557,7 +617,29 @@ fn payload_too_large() -> Response<Body> {
 mod tests {
     use super::*;
     use axum::routing::get;
+    use futures_util::stream;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn bounded_body_stream_rejects_an_oversized_chunk_without_collecting_the_body() {
+        let chunks = stream::iter([
+            Ok::<_, io::Error>(Bytes::from_static(b"123")),
+            Ok(Bytes::from_static(b"456")),
+        ]);
+        let too_large = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut bounded = Box::pin(bounded_body_stream(chunks, 4, Some(Arc::clone(&too_large))));
+
+        assert_eq!(
+            bounded.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"123")
+        );
+        assert_eq!(
+            bounded.next().await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(too_large.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(bounded.next().await.is_none());
+    }
 
     struct MockSessions {
         ticket: Mutex<Option<String>>,

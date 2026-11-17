@@ -58,6 +58,8 @@ route can still make the editor unavailable or misrouted. Keep the gateway liste
 The daemon and gateway tests cover session ACL checks, one-use tickets, host/origin/cookie
 authorization, HTTP and WebSocket proxying, explicit save conflicts, readiness against a fake
 loopback HTTP server, helper cleanup after an HTTP health failure, and graceful shutdown. The
+gateway streams HTTP request and response bodies with a 64 MiB per-direction cap instead of
+buffering entire transfers in daemon memory; WebSocket frames and messages are capped at 4 MiB.
 disposable guest fixture at `tools/openvscode_runtime_vm_e2e.sh` exercises the helper with both
 Docker and Podman, using a local digest-pinned HTTP fixture. It checks container identity and
 isolation settings, reads the staged file through the loopback port, writes through the container's
