@@ -1,11 +1,10 @@
 #!/usr/bin/env node
-// Verify classic host power controls and fail-closed behavior in node-managed mode.
+// Verify classic host controls and target-bound node power handoff behavior.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
-const nodePlugin = readFileSync(new URL('../modules/nodes/src/lib.rs', import.meta.url), 'utf8');
 const signature = 'async function renderServerPower(';
 const start = app.indexOf(signature);
 assert.ok(start >= 0, 'server power renderer exists');
@@ -30,6 +29,9 @@ class ElementStub {
   }
   append(...children) {
     this.children.push(...children);
+  }
+  setAttribute(name, value) {
+    this[name] = value;
   }
   replaceChildren(...children) {
     this.children = children;
@@ -83,31 +85,90 @@ assert.equal(buttons[1].disabled, false, 'an ACL denial leaves a denied action r
 assert.deepEqual(notices, ['Server restart scheduled', 'power.shutdown denied']);
 
 const nodeModeCalls = [];
+const prompts = ['REBOOT node-b', 'REBOOT NODE node-b', 'SHUT DOWN NODE node-b'];
+let requestCounter = 0;
 const nodeMode = vm.createContext({
   document: { createElement: (tag) => new ElementStub(tag) },
   visiblePluginIds: new Set(['system.core', 'nodes.core']),
-  json: async () => {
-    throw new Error('node mode must not discover local power operations');
+  pluginOperation: async (...args) => {
+    nodeModeCalls.push(args);
+    if (args[1] === 'status') {
+      return {
+        configuration: { local_node_id: 'node-a' },
+        peers: [
+          { node_id: 'node-a', revoked: false },
+          { node_id: 'node-b', revoked: false },
+          { node_id: 'node-c', revoked: true },
+          { node_id: 'node-d', revoked: false },
+        ],
+        transports: [
+          { node_id: 'node-a', configured: true, revoked: false },
+          { node_id: 'node-b', configured: true, revoked: false },
+          { node_id: 'node-c', configured: true, revoked: false },
+          { node_id: 'node-d', configured: false, revoked: false },
+        ],
+      };
+    }
+    if (args[1] === 'remote_reboot') throw new Error('403 ACL denied');
+    if (args[1] === 'remote_shutdown') throw new Error('403 request replayed');
+    return { scheduled: 'poweroff', node_id: args[2].node_id };
   },
-  pluginOperation: async (...args) => nodeModeCalls.push(args),
-  window: { confirm: () => true },
+  crypto: {
+    randomUUID: () =>
+      ++requestCounter === 1
+        ? '00000000-0000-4000-8000-000000000001'
+        : '00000000-0000-4000-8000-000000000002',
+  },
+  window: { prompt: () => prompts.shift() },
   errorMessage: (error) => error.message,
-  toast() {},
+  toast: (message) => notices.push(message),
 });
 vm.runInContext(`${app.slice(start, end)}\nthis.render = renderServerPower;`, nodeMode);
 const nodeRoot = new ElementStub();
 await nodeMode.render(nodeRoot);
-assert.match(nodeRoot.children[0].children[2].textContent, /node-targeted power control/);
+const nodeSection = nodeRoot.children[0];
+const targetSelect = nodeSection.children[2].children[0];
+assert.deepEqual(
+  targetSelect.children.map((option) => option.value),
+  ['', 'node-b'],
+  'only non-revoked peers with a configured transport can be selected',
+);
+const nodeButtons = nodeSection.children[3].children;
+assert.deepEqual(
+  nodeButtons.map((button) => button.textContent),
+  ['Restart node', 'Shut down node'],
+  'node mode exposes target-specific remote power actions',
+);
+targetSelect.value = 'node-b';
+targetSelect.onchange();
+await nodeButtons[0].onclick();
+assert.equal(nodeModeCalls.length, 1, 'a non-exact confirmation sends no operation');
+await nodeButtons[0].onclick();
+assert.deepEqual(JSON.parse(JSON.stringify(nodeModeCalls[1])), [
+  'nodes.core',
+  'remote_reboot',
+  {
+    node_id: 'node-b',
+    request_id: '00000000-0000-4000-8000-000000000001',
+    confirmation: 'REBOOT NODE node-b',
+  },
+]);
+await nodeButtons[1].onclick();
+assert.deepEqual(JSON.parse(JSON.stringify(nodeModeCalls[2])), [
+  'nodes.core',
+  'remote_shutdown',
+  {
+    node_id: 'node-b',
+    request_id: '00000000-0000-4000-8000-000000000002',
+    confirmation: 'SHUT DOWN NODE node-b',
+  },
+]);
+assert.equal(nodeButtons[0].disabled, false, 'a denied request remains retryable');
+assert.equal(nodeButtons[1].disabled, false, 'a replay rejection remains retryable');
 assert.equal(
-  nodeRoot.children[0].children.some((child) => child.className === 'ui-inline'),
+  nodeModeCalls.some(([plugin]) => plugin === 'system.core'),
   false,
-  'node mode does not accidentally power off the UI host as if it were a selected peer',
 );
-assert.deepEqual(nodeModeCalls, []);
-assert.doesNotMatch(
-  nodePlugin,
-  /\bpoweroff\b|power\.shutdown|power\.reboot/,
-  'the current nodes contract has no remote or local power operation to target',
-);
+assert.deepEqual(notices.slice(-2), ['403 ACL denied', '403 request replayed']);
 
-console.log('Classic power ACL invocation and node-mode fail-closed UI contract passed.');
+console.log('Classic and node-targeted power ACL UI contracts passed.');

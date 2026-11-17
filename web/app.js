@@ -1218,22 +1218,133 @@ document.querySelectorAll('[data-settings-tab]').forEach((tab) => {
 });
 async function renderServerPower(root) {
   root.replaceChildren();
-  if (!visiblePluginIds?.has('system.core')) return;
+  const nodeMode = visiblePluginIds?.has('nodes.core');
+  if (!nodeMode && !visiblePluginIds?.has('system.core')) return;
 
   const section = document.createElement('section');
   section.className = 'settings-card';
   const title = document.createElement('h2');
   title.textContent = 'Power management';
   const description = document.createElement('p');
-  description.textContent = 'Restart or shut down the HomeKhelper host.';
+  description.textContent = nodeMode
+    ? 'Restart or shut down an enrolled node with a configured secure transport.'
+    : 'Restart or shut down the HomeKhelper host.';
   section.append(title, description);
 
-  if (visiblePluginIds.has('nodes.core')) {
-    const notice = document.createElement('p');
-    notice.className = 'ui-alert';
-    notice.textContent =
-      'Node management is installed. Local host power actions are hidden until node-targeted power control is available.';
-    section.append(notice);
+  if (nodeMode) {
+    let status;
+    try {
+      status = await pluginOperation('nodes.core', 'status', {});
+    } catch (error) {
+      const notice = document.createElement('p');
+      notice.className = 'ui-alert';
+      notice.textContent = errorMessage(error, 'Node power controls are unavailable.');
+      section.append(notice);
+      root.append(section);
+      return;
+    }
+
+    const peers = Array.isArray(status?.peers) ? status.peers : [];
+    const transports = Array.isArray(status?.transports) ? status.transports : [];
+    const configuredTransports = new Set(
+      transports
+        .filter((transport) => transport?.configured === true && transport?.revoked !== true)
+        .map((transport) => transport.node_id)
+        .filter((nodeId) => typeof nodeId === 'string' && nodeId.length > 0),
+    );
+    const localNodeId = status?.configuration?.local_node_id;
+    const targets = peers.filter(
+      (peer) =>
+        typeof peer?.node_id === 'string' &&
+        peer.node_id.length > 0 &&
+        peer.node_id !== localNodeId &&
+        peer.revoked !== true &&
+        configuredTransports.has(peer.node_id),
+    );
+
+    if (!targets.length) {
+      const notice = document.createElement('p');
+      notice.className = 'hint';
+      notice.textContent = 'No enrolled node has an active configured transport.';
+      section.append(notice);
+      root.append(section);
+      return;
+    }
+
+    const targetLabel = document.createElement('label');
+    targetLabel.textContent = 'Target node';
+    const targetSelect = document.createElement('select');
+    targetSelect.className = 'ui-input';
+    targetSelect.setAttribute('aria-label', 'Target node');
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = 'Choose a node';
+    targetSelect.append(placeholder);
+    for (const peer of targets) {
+      const option = document.createElement('option');
+      option.value = peer.node_id;
+      option.textContent = peer.node_id;
+      targetSelect.append(option);
+    }
+    targetLabel.append(targetSelect);
+
+    const controls = document.createElement('div');
+    controls.className = 'ui-inline';
+    const actions = [
+      ['remote_reboot', 'Restart node', 'REBOOT NODE', 'power.reboot', 'reboot'],
+      ['remote_shutdown', 'Shut down node', 'SHUT DOWN NODE', 'power.shutdown', 'poweroff'],
+    ];
+    for (const [operation, label, confirmationPrefix, capability, scheduledAction] of actions) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className =
+        operation === 'remote_shutdown' ? 'ui-button ui-button--danger' : 'ui-button';
+      button.textContent = label;
+      button.disabled = true;
+      button.dataset.requiredCapability = capability;
+      button.onclick = async () => {
+        const nodeId = targetSelect.value;
+        if (!targets.some((peer) => peer.node_id === nodeId)) {
+          toast('Choose an enrolled node with a configured transport.');
+          return;
+        }
+        const confirmation = `${confirmationPrefix} ${nodeId}`;
+        const typed = window.prompt(`Type ${confirmation} to continue:`, '');
+        if (typed !== confirmation) {
+          if (typed !== null) toast('Confirmation did not match; no action was sent.');
+          return;
+        }
+
+        button.disabled = true;
+        try {
+          const requestId =
+            typeof crypto.randomUUID === 'function'
+              ? crypto.randomUUID()
+              : (() => {
+                  const bytes = crypto.getRandomValues(new Uint8Array(16));
+                  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+                  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+                  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0'));
+                  return `${hex.slice(0, 4).join('')}-${hex.slice(4, 6).join('')}-${hex.slice(6, 8).join('')}-${hex.slice(8, 10).join('')}-${hex.slice(10).join('')}`;
+                })();
+          await pluginOperation('nodes.core', operation, {
+            node_id: nodeId,
+            request_id: requestId,
+            confirmation,
+          });
+          toast(`${nodeId}: ${scheduledAction === 'reboot' ? 'restart' : 'shutdown'} scheduled`);
+        } catch (error) {
+          toast(errorMessage(error, `${label} was denied or could not be scheduled.`));
+        } finally {
+          button.disabled = false;
+        }
+      };
+      controls.append(button);
+    }
+    targetSelect.onchange = () => {
+      for (const button of controls.children) button.disabled = !targetSelect.value;
+    };
+    section.append(targetLabel, controls);
     root.append(section);
     return;
   }
