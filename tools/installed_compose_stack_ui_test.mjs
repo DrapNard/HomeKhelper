@@ -284,6 +284,48 @@ await assert.rejects(
   'post-check refuses a requested removal that did not actually retire the runtime workload',
 );
 
+const retirementStart = source.indexOf('async function retireComposeWorkload(');
+const retirementEnd = source.indexOf(
+  '\nfunction composeRetirementMetadataIsAbsent(',
+  retirementStart,
+);
+assert.ok(retirementStart >= 0 && retirementEnd > retirementStart);
+const retirementEvents = [];
+const retirementContext = vm.createContext({
+  pluginOperation: async (plugin, operation) => {
+    retirementEvents.push(`${plugin}/${operation}`);
+    if (plugin === 'apps.core' && operation === 'list_catalog') return [retiringWorkload.previous];
+    throw new Error(`Unexpected retirement operation ${plugin}/${operation}`);
+  },
+  removeAppProxyRoutePlan: async () => {
+    retirementEvents.push('remove-routes');
+    throw new Error('route removal and its internal rollback both failed');
+  },
+  restoreAppProxyRoutePlan: async (routes) => {
+    retirementEvents.push(`outer-route-restore:${routes.length}`);
+  },
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(source.slice(retirementStart, retirementEnd), retirementContext);
+const retiringWorkload = {
+  id: 'media-old',
+  previous: { id: 'media-old', package: { image: 'example.invalid/old@sha256:abc' } },
+  proxyPlan: [{ previous: retiredRoute, providerId: 'vpn.reverse-proxy.caddy' }],
+  runtimePresent: false,
+  state: null,
+  app: null,
+  memberships: [],
+};
+await assert.rejects(
+  retirementContext.retireComposeWorkload(retiringWorkload, 'containers.docker'),
+  /route removal and its internal rollback both failed/,
+);
+assert.deepEqual(retirementEvents, [
+  'remove-routes',
+  'apps.core/list_catalog',
+  'outer-route-restore:1',
+]);
+
 const editorStart = source.indexOf('async function renderInstalledStackComposeEditor(');
 const editorEnd = source.indexOf('\nfunction renderComposeImportEditor(', editorStart);
 const editor = source.slice(editorStart, editorEnd);

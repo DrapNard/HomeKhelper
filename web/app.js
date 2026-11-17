@@ -11010,8 +11010,11 @@ async function retireComposeWorkload(item, runtimePlugin) {
     // Remove proxy routes before stopping the workload. The route helper reapplies each
     // configured provider and compensates its own partial failures.
     if (proxyPlan.length) {
-      await removeAppProxyRoutePlan(proxyPlan);
+      // A provider can commit a route removal and then lose its response. Stage the complete
+      // plan before dispatch so the outer transaction can retry restoration if the helper's
+      // own compensation also fails.
       removedRoutes.push(...proxyPlan);
+      await removeAppProxyRoutePlan(proxyPlan);
     }
     if (item.runtimePresent) {
       const removal = await removeRuntimeWorkloadWithCompensation(runtimePlugin, item.id);

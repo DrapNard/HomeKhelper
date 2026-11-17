@@ -941,6 +941,243 @@ async function aclGrantResponseLossIsVerifiedFromServer() {
   assert.equal(renderedRules.at(-1).length, 2, 'the UI shows the verified persisted ACL rules');
 }
 
+async function adminUserGroupAppFileAclJourney() {
+  const state = { users: [], groups: [], rules: [] };
+  const requests = [];
+  const clone = (value) => structuredClone(value);
+  const api = async (url, options = {}) => {
+    requests.push([url, options.method || 'GET']);
+    const body = options.body ? JSON.parse(options.body) : {};
+    if (url === '/api/v1/users' && options.method === 'POST') {
+      const user = {
+        ...body,
+        groups: [],
+        enabled: true,
+        roles: body.administrator ? ['administrator'] : [],
+      };
+      delete user.password;
+      delete user.administrator;
+      state.users.push(user);
+      return clone(user);
+    }
+    if (url === '/api/v1/groups' && options.method === 'POST') {
+      const group = { ...body };
+      state.groups.push(group);
+      return clone(group);
+    }
+    if (url === '/api/v1/users') return clone(state.users);
+    if (url === '/api/v1/groups') return clone(state.groups);
+    if (url === '/api/v1/users/casey/groups' && options.method === 'PUT') {
+      state.users[0].groups = [...body.groups];
+      return clone(state.users[0]);
+    }
+    if (url === '/api/v1/users/casey' && options.method === 'PATCH') {
+      if (Object.hasOwn(body, 'administrator')) {
+        state.users[0].roles = body.administrator ? ['administrator'] : [];
+      }
+      return clone(state.users[0]);
+    }
+    if (url === '/api/v1/policy/rules' && options.method === 'POST') {
+      const index = state.rules.findIndex((rule) => rule.id === body.id);
+      if (index < 0) state.rules.push(body);
+      else state.rules[index] = body;
+      return clone(body);
+    }
+    if (url === '/api/v1/policy/rules') return clone(state.rules);
+    throw new Error(`Unexpected journey API request: ${options.method || 'GET'} ${url}`);
+  };
+  const refreshSource = asyncFunctionSource('refreshServerDirectory');
+  const focusErrorSource = functionSource('focusAdminError');
+  const renderers = { renderServerUsers() {}, renderServerGroups() {} };
+
+  const userForm = {
+    values: {
+      username: 'casey',
+      display_name: 'Casey',
+      password: 'local test password',
+      administrator: '',
+    },
+  };
+  const userDialog = { close() {} };
+  const userCtx = vm.createContext({
+    document: {
+      querySelector: (selector) =>
+        ({
+          '#create-user-form': userForm,
+          '#create-user-error': new ElementStub(),
+          '#create-user-dialog': userDialog,
+        })[selector],
+      querySelectorAll: () => [],
+    },
+    FormData: FormDataStub,
+    json: api,
+    serverUsers: [],
+    serverGroups: [],
+    ...renderers,
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${focusErrorSource}\n${refreshSource}\n${assignmentSource("document.querySelector('#create-user-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-create-group"]\')')}\nthis.submit = document.querySelector('#create-user-form').onsubmit;`,
+    userCtx,
+  );
+  await userCtx.submit({ currentTarget: userForm, preventDefault() {} });
+  assert.equal(state.users[0].username, 'casey', 'the user create form seeds the shared directory');
+
+  const groupForm = { values: { name: 'family', display_name: 'Family' } };
+  const groupCtx = vm.createContext({
+    document: {
+      querySelector: (selector) =>
+        ({
+          '#create-group-form': groupForm,
+          '#create-group-error': new ElementStub(),
+          '#create-group-dialog': { close() {} },
+        })[selector],
+      querySelectorAll: () => [],
+    },
+    FormData: FormDataStub,
+    json: api,
+    serverUsers: state.users,
+    serverGroups: state.groups,
+    ...renderers,
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${focusErrorSource}\n${refreshSource}\n${assignmentSource("document.querySelector('#create-group-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-membership"]\')')}\nthis.submit = document.querySelector('#create-group-form').onsubmit;`,
+    groupCtx,
+  );
+  await groupCtx.submit({ currentTarget: groupForm, preventDefault() {} });
+  assert.equal(state.groups[0].name, 'family', 'the group create form seeds the shared directory');
+
+  const membershipDialog = { dataset: { username: 'casey' }, close() {} };
+  const membershipCheckbox = { checked: true };
+  const membershipForm = {};
+  const membershipCtx = vm.createContext({
+    document: {
+      querySelector(selector) {
+        if (selector === '#group-membership-dialog') return membershipDialog;
+        if (selector === '#group-membership-error') return new ElementStub();
+        if (selector === '#group-membership-form') return membershipForm;
+        if (selector.includes('#group-membership-options input')) return membershipCheckbox;
+        return new ElementStub();
+      },
+    },
+    CSS: { escape: (value) => value },
+    FormData: FormDataStub,
+    json: api,
+    serverUsers: clone(state.users),
+    serverGroups: clone(state.groups),
+    ...renderers,
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${refreshSource}\n${assignmentSource("document.querySelector('#group-membership-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-manage-group-members"]\')')}\nthis.submit = document.querySelector('#group-membership-form').onsubmit;`,
+    membershipCtx,
+  );
+  await membershipCtx.submit({ currentTarget: membershipForm, preventDefault() {} });
+  assert.deepEqual(state.users[0].groups, ['family'], 'the user membership form updates the API state');
+
+  const userRoot = new ElementStub();
+  const roleCtx = vm.createContext({
+    document: {
+      querySelector: (selector) => (selector === '#server-users' ? userRoot : new ElementStub()),
+      createElement: (tag) => new ElementStub(tag),
+    },
+    window: { confirm: () => true },
+    serverGroups: clone(state.groups),
+    json: api,
+    refreshServerDirectory: async () => ({ users: clone(state.users), groups: clone(state.groups) }),
+    openMembershipEditor() {},
+    openPasswordReset() {},
+    openDirectoryDisplayNameEditor() {},
+    focusAdminNamedAction() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(`${functionSource('renderServerUsers')}\nthis.render = renderServerUsers;`, roleCtx);
+  roleCtx.render(clone(state.users));
+  const promote = userRoot.children[1].children[1].children.find((button) =>
+    button.textContent.includes('administrator'),
+  );
+  await promote.onclick();
+  assert.ok(state.users[0].roles.includes('administrator'), 'role action updates the same user record');
+
+  const aclForm = {
+    dataset: { ensureAppsWorkspace: 'true' },
+    values: {
+      id: 'family-media-view',
+      priority: '100',
+      subject_kind: 'group',
+      subject_value: 'family',
+      subject_key: '',
+      resource: 'app:media',
+      action: 'app.view',
+      effect: 'allow',
+    },
+  };
+  const aclDialog = { close() {} };
+  const aclCtx = vm.createContext({
+    document: {
+      querySelector(selector) {
+        if (selector === '#create-acl-rule-form') return aclForm;
+        if (selector === '#create-acl-rule-error') return new ElementStub();
+        if (selector === '#create-acl-rule-dialog') return aclDialog;
+        return new ElementStub();
+      },
+    },
+    FormData: FormDataStub,
+    json: api,
+    subjectLabel: (subject) => `${Object.keys(subject)[0]}:${Object.values(subject)[0]}`,
+    renderAclRules() {},
+    focusAdminError() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${assignmentSource("document.querySelector('#create-acl-rule-form').onsubmit", 'function selectView(')}\nthis.submit = document.querySelector('#create-acl-rule-form').onsubmit;`,
+    aclCtx,
+  );
+  await aclCtx.submit({ currentTarget: aclForm, preventDefault() {} });
+  aclForm.dataset.ensureAppsWorkspace = '';
+  Object.assign(aclForm.values, {
+    id: 'family-private-files-read',
+    resource: 'file:/shared/private',
+    action: 'files.read',
+  });
+  await aclCtx.submit({ currentTarget: aclForm, preventDefault() {} });
+
+  assert.ok(
+    state.rules.some((rule) => rule.subject.group === 'family' && rule.resource === 'app:media'),
+    'the group app-visibility grant is saved through the ACL form',
+  );
+  assert.ok(
+    state.rules.some(
+      (rule) => rule.resource === 'plugin:apps.core' && rule.action === 'plugin.view',
+    ),
+    'the app grant also supplies access to the Apps workspace',
+  );
+  assert.ok(
+    state.rules.some(
+      (rule) => rule.subject.group === 'family' && rule.resource === 'file:/shared/private',
+    ),
+    'the same group receives the path-scoped file ACL from the rule form',
+  );
+  assert.deepEqual(
+    requests.slice(0, 6).map(([url, method]) => `${method} ${url}`),
+    [
+      'POST /api/v1/users',
+      'GET /api/v1/users',
+      'GET /api/v1/groups',
+      'POST /api/v1/groups',
+      'GET /api/v1/users',
+      'GET /api/v1/groups',
+    ],
+    'the journey starts with real user and group UI operations before granting membership and policy',
+  );
+}
+
 async function aclTrustedSubjectFlow() {
   const submit = assignmentSource(
     "document.querySelector('#create-acl-rule-form').onsubmit",
@@ -1272,6 +1509,7 @@ await partialGroupMembershipSaveReloadsCurrentState();
 await aclPriorityDenyFlow();
 await appGrantPartialFailureReloadsAndCanRetry();
 await aclGrantResponseLossIsVerifiedFromServer();
+await adminUserGroupAppFileAclJourney();
 await aclTrustedSubjectFlow();
 await aclRuleEditFlow();
 await filePermissionRulesHaveIndependentIds();
