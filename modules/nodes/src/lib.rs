@@ -36,6 +36,7 @@ const POLICY_CHANGED_TOPIC: &str = "policy.changed";
 const NODES_CHANGED_TOPIC: &str = "nodes.changed";
 const APP_OPEN_HANDOFF_NONCES_NAMESPACE: &str = "nodes.app-open-handoff-nonces";
 const APP_PROXY_TICKET_NONCES_NAMESPACE: &str = "nodes.app-proxy-ticket-nonces";
+const ENROLLMENT_REQUEST_NONCES_NAMESPACE: &str = "nodes.enrollment-request-nonces";
 const IDENTITY_SECRET_NAMESPACE: &str = "nodes.core";
 const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
 const TRANSPORT_SECRET_NAMESPACE: &str = "nodes.transport";
@@ -67,6 +68,7 @@ const MAX_ENDPOINT_ADVERTISEMENTS_PER_DISCOVERY: usize = 4_096;
 const MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES: usize = 8;
 const ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ENROLLMENT_LIFETIME_SECONDS: u64 = 600;
+const MAX_ACTIVE_ENROLLMENT_REQUESTS: i64 = 4_096;
 const MAX_POLICY_SNAPSHOT_LIFETIME_SECONDS: u64 = 300;
 const MAX_APP_OPEN_HANDOFF_LIFETIME_SECONDS: u64 = 30;
 const MAX_ACTIVE_APP_OPEN_HANDOFFS: i64 = 4_096;
@@ -3389,6 +3391,72 @@ fn consume_app_proxy_ticket_nonce(
     })
 }
 
+fn accept_enrollment_once(
+    state: &StateStore,
+    request: &NodeEnrollmentRequest,
+    peer: &NodePeer,
+    now: u64,
+) -> Result<()> {
+    let digest = Sha256::digest(
+        format!("node-enrollment\n{}\n{}", request.node_id, request.nonce).as_bytes(),
+    );
+    let key = hex_encode(&digest);
+    let now_sql = i64::try_from(now).context("Unix timestamp exceeds SQLite integer range")?;
+    let peer_json = serde_json::to_string(peer)?;
+    state.transaction(|transaction| {
+        transaction.execute(
+            "DELETE FROM kv WHERE namespace=?1 AND CAST(value AS INTEGER)<=?2",
+            (ENROLLMENT_REQUEST_NONCES_NAMESPACE, now_sql),
+        )?;
+        let existing_peer: String = transaction.query_row(
+            "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+            (PEERS_NAMESPACE, &request.node_id),
+            |row| row.get(0),
+        )?;
+        if !existing_peer.is_empty() {
+            let existing: NodePeer = serde_json::from_str(&existing_peer)?;
+            if !existing
+                .identity_public_key
+                .eq_ignore_ascii_case(&peer.identity_public_key)
+            {
+                bail!("node identity key conflict; remove the existing peer before re-enrollment")
+            }
+            if existing.revoked {
+                bail!("revoked node peers require explicit administrator reactivation")
+            }
+        }
+        let nonce_used: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM kv WHERE namespace=?1 AND key=?2",
+            (ENROLLMENT_REQUEST_NONCES_NAMESPACE, &key),
+            |row| row.get(0),
+        )?;
+        if nonce_used != 0 {
+            bail!("node enrollment request was already accepted")
+        }
+        let active: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM kv WHERE namespace=?1",
+            [ENROLLMENT_REQUEST_NONCES_NAMESPACE],
+            |row| row.get(0),
+        )?;
+        if active >= MAX_ACTIVE_ENROLLMENT_REQUESTS {
+            bail!("node enrollment replay cache is at capacity")
+        }
+        transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+            (
+                ENROLLMENT_REQUEST_NONCES_NAMESPACE,
+                key,
+                request.expires_at_unix_seconds.to_string(),
+            ),
+        )?;
+        transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+            (PEERS_NAMESPACE, &peer.node_id, peer_json),
+        )?;
+        Ok(())
+    })
+}
+
 /// Verify a self-signed request before it is presented to an administrator for acceptance.
 pub fn validate_enrollment_request(request: &NodeEnrollmentRequest, now: u64) -> Result<()> {
     if request.version != ENROLLMENT_REQUEST_VERSION {
@@ -3660,7 +3728,7 @@ impl Plugin for NodesPlugin {
             PluginOperation {
                 id: "accept_enrollment".into(),
                 title: "Accept node enrollment".into(),
-                description: "Verify and accept a self-signed peer enrollment request. This is a local, authorized approval; transports only carry the request.".into(),
+                description: "Verify and accept a self-signed peer enrollment request once. This is a local, authorized approval; transports only carry the request.".into(),
                 kind: OperationKind::Command,
                 capability: "nodes.manage".into(),
                 input_example: serde_json::json!({"version":1,"node_id":"home-b","identity_public_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","issued_at_unix_seconds":1900000000,"expires_at_unix_seconds":1900000300,"nonce":"<64 hex characters>","signature":"<128 hex characters>"}),
@@ -4115,28 +4183,15 @@ impl Plugin for NodesPlugin {
             }
             "accept_enrollment" => {
                 let request: NodeEnrollmentRequest = serde_json::from_value(input)?;
-                validate_enrollment_request(&request, now_unix_seconds()?)?;
+                let now = now_unix_seconds()?;
+                validate_enrollment_request(&request, now)?;
                 self.validate_enrollment_target(&request)?;
-                self.ensure_peer_identity_matches(&request.node_id, &request.identity_public_key)?;
-                if self
-                    .store()?
-                    .get(PEERS_NAMESPACE, &request.node_id)?
-                    .map(|value| serde_json::from_str::<NodePeer>(&value))
-                    .transpose()?
-                    .is_some_and(|peer| peer.revoked)
-                {
-                    bail!("revoked node peers require explicit administrator reactivation")
-                }
                 let peer = NodePeer {
-                    node_id: request.node_id,
+                    node_id: request.node_id.clone(),
                     identity_public_key: request.identity_public_key.to_ascii_lowercase(),
                     revoked: false,
                 };
-                self.store()?.put(
-                    PEERS_NAMESPACE,
-                    &peer.node_id,
-                    &serde_json::to_string(&peer)?,
-                )?;
+                accept_enrollment_once(&self.store()?, &request, &peer, now)?;
                 self.publish_nodes_changed();
                 Ok(serde_json::to_value(peer)?)
             }
@@ -8059,10 +8114,20 @@ mod tests {
         primary
             .invoke(
                 "accept_enrollment",
-                serde_json::to_value(secondary_request).unwrap(),
+                serde_json::to_value(secondary_request.clone()).unwrap(),
             )
             .await
             .unwrap();
+        assert!(
+            primary
+                .invoke(
+                    "accept_enrollment",
+                    serde_json::to_value(secondary_request).unwrap(),
+                )
+                .await
+                .is_err(),
+            "an enrollment nonce must not be accepted twice"
+        );
         secondary
             .invoke(
                 "accept_enrollment",
