@@ -7296,6 +7296,8 @@ fn managed_volume_path_under_registry_lock(
             ensure_btrfs_subvolume(&path)?;
             ensure_no_nested_btrfs_subvolumes(&path)?;
         }
+        let created_volume = created.iter().any(|created| created.path == path);
+        apply_managed_volume_owner(&path, volume, created_volume)?;
         if let Some(compression) = &volume.btrfs_compression {
             if !btrfs {
                 bail!("Btrfs compression was requested for a non-Btrfs managed volume root")
@@ -7319,6 +7321,66 @@ fn managed_volume_path_under_registry_lock(
             Err(error)
         }
     }
+}
+
+/// Apply requested numeric ownership only to a freshly created managed volume. Existing
+/// application data is never recursively chowned as a side effect of starting a container.
+fn apply_managed_volume_owner(path: &Path, volume: &ContainerVolume, created: bool) -> Result<()> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .context("open managed volume without following symlinks")?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() {
+        bail!("managed container volume is not a real directory")
+    }
+    let Some((uid, gid)) = requested_managed_volume_owner(
+        created,
+        (metadata.uid(), metadata.gid()),
+        volume.owner_uid.zip(volume.owner_gid),
+    )?
+    else {
+        return Ok(());
+    };
+
+    // SAFETY: `directory` owns a live descriptor opened as a directory with O_NOFOLLOW; fchown
+    // applies only to that verified inode even if the pathname changes after open.
+    let result = unsafe {
+        libc::fchown(
+            directory.as_raw_fd(),
+            uid as libc::uid_t,
+            gid as libc::gid_t,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("set managed volume owner");
+    }
+    let updated = directory.metadata()?;
+    if updated.uid() != uid || updated.gid() != gid {
+        bail!("managed volume owner could not be verified")
+    }
+    Ok(())
+}
+
+/// Decide whether to apply ownership without ever changing a retained volume implicitly.
+/// Kept separate from filesystem calls so the refusal path can be fixture-tested without disk
+/// mutation.
+fn requested_managed_volume_owner(
+    created: bool,
+    current: (u32, u32),
+    requested: Option<(u32, u32)>,
+) -> Result<Option<(u32, u32)>> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    if created {
+        return Ok(Some(requested));
+    }
+    if current == requested {
+        return Ok(None);
+    }
+    bail!("retained managed volume ownership differs from its declared owner")
 }
 
 /// Apply a Btrfs compression policy only to a retained immediate child volume. Unlike creation,
@@ -13148,6 +13210,8 @@ mod tests {
                 read_only: false,
                 storage_root: None,
                 btrfs_compression: None,
+                owner_uid: None,
+                owner_gid: None,
             },
             ContainerVolume {
                 name: "cache".into(),
@@ -13155,6 +13219,8 @@ mod tests {
                 read_only: false,
                 storage_root: None,
                 btrfs_compression: None,
+                owner_uid: None,
+                owner_gid: None,
             },
         ];
         let volume_refs = volumes.iter().collect::<Vec<_>>();
@@ -13171,6 +13237,26 @@ mod tests {
 
         fs::remove_file(container_root.join("cache")).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_owner_is_only_set_on_new_data_and_never_repaired_implicitly() {
+        assert_eq!(
+            requested_managed_volume_owner(true, (0, 0), Some((1000, 1000))).unwrap(),
+            Some((1000, 1000))
+        );
+        assert_eq!(
+            requested_managed_volume_owner(false, (1000, 1000), Some((1000, 1000))).unwrap(),
+            None
+        );
+        assert!(
+            requested_managed_volume_owner(false, (0, 0), Some((1000, 1000))).is_err(),
+            "a changed owner must never chown retained application data implicitly"
+        );
+        assert_eq!(
+            requested_managed_volume_owner(false, (0, 0), None).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -13191,6 +13277,8 @@ mod tests {
             read_only: false,
             storage_root: None,
             btrfs_compression: None,
+            owner_uid: None,
+            owner_gid: None,
         };
 
         let plan = plan_managed_volume_purge_at_root("media", &root, &[&missing], false).unwrap();
@@ -13237,6 +13325,8 @@ mod tests {
                 read_only: false,
                 storage_root: None,
                 btrfs_compression: None,
+                owner_uid: None,
+                owner_gid: None,
             });
             let volume_refs = volumes.iter().collect::<Vec<_>>();
             let targets =
@@ -13281,6 +13371,8 @@ mod tests {
             read_only: false,
             storage_root: None,
             btrfs_compression: None,
+            owner_uid: None,
+            owner_gid: None,
         };
 
         let targets = plan_managed_volume_purge_at_root("media", &root, &[&volume], false).unwrap();

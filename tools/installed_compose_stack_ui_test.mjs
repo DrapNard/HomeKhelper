@@ -33,6 +33,8 @@ const catalog = [
             mount_path: '/data',
             storage_root: '/srv/apps/media',
             btrfs_compression: 'zstd',
+            owner_uid: 1000,
+            owner_gid: 1000,
           },
         ],
         secret_environment: [{ environment: 'API_KEY', secret_ref: 'secret:media-api' }],
@@ -45,6 +47,8 @@ assert.equal(generated.services.web.image, catalog[0].package.image);
 assert.deepEqual(Array.from(generated.services.web.ports), ['8080:80']);
 assert.deepEqual(Array.from(generated.services.web.networks), ['private']);
 assert.equal(generated.volumes['web-data']['x-homekhelper'].btrfs_compression, 'zstd');
+assert.equal(generated.volumes['web-data']['x-homekhelper'].owner_uid, 1000);
+assert.equal(generated.volumes['web-data']['x-homekhelper'].owner_gid, 1000);
 assert.equal(
   generated.services.web['x-homekhelper'].secret_environment.API_KEY,
   'secret:media-api',
@@ -469,6 +473,9 @@ assert.ok(
 );
 assert.ok(editor.includes('This editor never purges volume data'));
 assert.ok(editor.includes('Omitted managed volumes are retained'));
+assert.ok(source.includes("deploymentEditorControl('Owner UID (new volume)'"));
+assert.ok(source.includes("deploymentEditorControl('Owner GID (new volume)'"));
+assert.ok(source.includes('Owner UID and GID must be provided together.'));
 assert.ok(editor.includes('renderComposeProxyFields(item)'));
 assert.ok(editor.includes('currentRoutes.length'));
 assert.ok(editor.includes('pendingDefinitionChanges === 0'));

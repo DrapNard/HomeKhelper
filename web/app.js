@@ -7116,6 +7116,8 @@ function buildInstalledStackComposeDocument(stack, catalog) {
       const options = {};
       if (volume.storage_root) options.storage_root = volume.storage_root;
       if (volume.btrfs_compression) options.btrfs_compression = volume.btrfs_compression;
+      if (volume.owner_uid != null) options.owner_uid = volume.owner_uid;
+      if (volume.owner_gid != null) options.owner_gid = volume.owner_gid;
       if (volume.apfs) options.apfs = volume.apfs;
       volumes[volume.name] = Object.keys(options).length ? { 'x-homekhelper': options } : {};
     }
@@ -8271,6 +8273,20 @@ function deploymentEditor(rootDeploymentInput) {
             { value: 'zlib', label: 'zlib' },
           ],
         }),
+        deploymentEditorControl('Owner UID (new volume)', item.owner_uid ?? '', {
+          field: 'owner_uid',
+          type: 'number',
+          min: 0,
+          max: 4294967295,
+          placeholder: 'Optional',
+        }),
+        deploymentEditorControl('Owner GID (new volume)', item.owner_gid ?? '', {
+          field: 'owner_gid',
+          type: 'number',
+          min: 0,
+          max: 4294967295,
+          placeholder: 'Optional',
+        }),
         deploymentEditorControl('Read-only mount', item.read_only, {
           field: 'read_only',
           type: 'checkbox',
@@ -8291,10 +8307,31 @@ function deploymentEditor(rootDeploymentInput) {
           .querySelector('[data-deployment-field="storage_root"]')
           .value.trim();
         const compression = row.querySelector('[data-deployment-field="btrfs_compression"]').value;
+        const ownerUidText = row.querySelector('[data-deployment-field="owner_uid"]').value.trim();
+        const ownerGidText = row.querySelector('[data-deployment-field="owner_gid"]').value.trim();
+        if (Boolean(ownerUidText) !== Boolean(ownerGidText)) {
+          throw new Error('Owner UID and GID must be provided together.');
+        }
+        const parseOwnerId = (value, label) => {
+          if (!value) return undefined;
+          if (!/^\d+$/.test(value) || Number(value) > 4294967295) {
+            throw new Error(`${label} must be a numeric ID between 0 and 4294967295.`);
+          }
+          return Number(value);
+        };
+        const ownerUid = parseOwnerId(ownerUidText, 'Owner UID');
+        const ownerGid = parseOwnerId(ownerGidText, 'Owner GID');
         if (storageRoot) volume.storage_root = storageRoot;
         else delete volume.storage_root;
         if (compression) volume.btrfs_compression = compression;
         else delete volume.btrfs_compression;
+        if (ownerUid != null && ownerGid != null) {
+          volume.owner_uid = ownerUid;
+          volume.owner_gid = ownerGid;
+        } else {
+          delete volume.owner_uid;
+          delete volume.owner_gid;
+        }
         return volume;
       },
     },
@@ -9878,6 +9915,8 @@ function composeReconciliationEntry(previous, desired, stacks) {
       // Falling back to the old values here made the editor's "use default" choice impossible.
       storage_root: volume.storage_root,
       btrfs_compression: volume.btrfs_compression,
+      owner_uid: volume.owner_uid ?? previousVolume.owner_uid,
+      owner_gid: volume.owner_gid ?? previousVolume.owner_gid,
       apfs: volume.apfs ?? previousVolume.apfs,
     };
   });

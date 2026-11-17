@@ -174,6 +174,12 @@ pub struct ManagedVolume {
     /// root is not Btrfs; it must never silently apply a host-wide compression setting.
     #[serde(default)]
     pub btrfs_compression: Option<BtrfsCompression>,
+    /// Optional numeric owner for a newly created host-managed directory. This is useful for
+    /// non-root container images; it is never resolved as a host username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_gid: Option<u32>,
     /// Dedicated macOS volume allocation. The container must already be enrolled by an
     /// administrator in the privileged provider; host paths cannot appear in this intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +307,10 @@ struct ComposeManagedVolumeOptions {
     storage_root: Option<String>,
     #[serde(default)]
     btrfs_compression: Option<BtrfsCompression>,
+    #[serde(default)]
+    owner_uid: Option<u32>,
+    #[serde(default)]
+    owner_gid: Option<u32>,
     #[serde(default)]
     apfs: Option<ApfsVolumeAllocation>,
 }
@@ -438,6 +448,11 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
                 .as_ref()
                 .and_then(|definition| definition.homekhelper.as_ref());
             if let Some(definition) = definition {
+                if definition.owner_uid.is_some() != definition.owner_gid.is_some() {
+                    bail!(
+                        "Compose managed volume owner_uid and owner_gid must be specified together"
+                    )
+                }
                 if definition
                     .storage_root
                     .as_deref()
@@ -447,6 +462,8 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
                 }
                 volume.storage_root = definition.storage_root.clone();
                 volume.btrfs_compression = definition.btrfs_compression.clone();
+                volume.owner_uid = definition.owner_uid;
+                volume.owner_gid = definition.owner_gid;
                 volume.apfs = definition.apfs.clone();
                 if let Some(apfs) = &volume.apfs {
                     apfs.validate()?;
@@ -563,6 +580,8 @@ fn parse_compose_managed_volume(value: &str) -> Result<ManagedVolume> {
         read_only,
         storage_root: None,
         btrfs_compression: None,
+        owner_uid: None,
+        owner_gid: None,
         apfs: None,
     })
 }
@@ -791,6 +810,8 @@ impl AppsPlugin {
                         previous.storage_root.as_deref().unwrap_or("default")
                             != volume.storage_root.as_deref().unwrap_or("default")
                             || previous.btrfs_compression != volume.btrfs_compression
+                            || previous.owner_uid != volume.owner_uid
+                            || previous.owner_gid != volume.owner_gid
                     })
             })
             .map(|volume| volume.name.clone())
@@ -1040,6 +1061,16 @@ impl AppsPlugin {
             {
                 bail!("explicit APFS allocations currently require the Apple Container runtime")
             }
+            if entry.runtime == "apple_container"
+                && package.deployment.as_ref().is_some_and(|deployment| {
+                    deployment
+                        .volumes
+                        .iter()
+                        .any(|volume| volume.owner_uid.is_some() || volume.owner_gid.is_some())
+                })
+            {
+                bail!("numeric host volume ownership is currently supported by Docker and Podman")
+            }
         }
         Ok(())
     }
@@ -1172,9 +1203,14 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
             if !apfs_ids.insert(apfs.id)
                 || volume.storage_root.is_some()
                 || volume.btrfs_compression.is_some()
+                || volume.owner_uid.is_some()
+                || volume.owner_gid.is_some()
             {
                 bail!("APFS allocations must be unique and cannot select Btrfs or a storage root")
             }
+        }
+        if volume.owner_uid.is_some() != volume.owner_gid.is_some() {
+            bail!("managed volume owner_uid and owner_gid must be specified together")
         }
         if !portable_identifier(&volume.name)
             || !volume_names.insert(&volume.name)
@@ -1921,6 +1957,8 @@ mod tests {
                     read_only: false,
                     storage_root: Some("fast-btrfs".into()),
                     btrfs_compression: Some(BtrfsCompression::Zstd),
+                    owner_uid: None,
+                    owner_gid: None,
                     apfs: None,
                 }],
                 networks: vec![AppNetwork {
@@ -1968,6 +2006,8 @@ mod tests {
                 read_only: false,
                 storage_root: None,
                 btrfs_compression: None,
+                owner_uid: None,
+                owner_gid: None,
                 apfs: None,
             });
         assert!(validate_app_package(&colliding_volumes).is_err());
@@ -2091,6 +2131,8 @@ mod tests {
             read_only: false,
             storage_root: Some("archive-ssd".into()),
             btrfs_compression: None,
+            owner_uid: None,
+            owner_gid: None,
             apfs: None,
         };
         let original = entry(vec![data_volume.clone()]);
@@ -2132,6 +2174,8 @@ mod tests {
             read_only: false,
             storage_root: None,
             btrfs_compression: None,
+            owner_uid: None,
+            owner_gid: None,
             apfs: None,
         }]);
         let initial_json = serde_json::to_value(&initial).unwrap();
@@ -2163,9 +2207,22 @@ mod tests {
             .unwrap()
             .volumes[0]
             .clone();
+        let owner_update = catalog_entry_with_volumes(vec![ManagedVolume {
+            owner_uid: Some(1000),
+            owner_gid: Some(1000),
+            ..initial_volume.clone()
+        }]);
+        assert_eq!(
+            plugin
+                .changed_managed_volume_storage_policies(&owner_update)
+                .unwrap(),
+            vec!["config"]
+        );
         let updated = catalog_entry_with_volumes(vec![ManagedVolume {
             storage_root: Some("archive-ssd".into()),
             btrfs_compression: Some(BtrfsCompression::Zstd),
+            owner_uid: None,
+            owner_gid: None,
             ..initial_volume
         }]);
         let updated_json = serde_json::to_value(&updated).unwrap();
@@ -2745,12 +2802,17 @@ mod tests {
     fn compose_volume_policy_uses_only_registered_root_identifiers() {
         let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
         let document = format!(
-            "services:\n  web:\n    image: {image}\n    volumes: [app-data:/var/lib/web]\nvolumes:\n  app-data:\n    x-homekhelper:\n      storage_root: fast-btrfs\n      btrfs_compression: zstd\n"
+            "services:\n  web:\n    image: {image}\n    volumes: [app-data:/var/lib/web]\nvolumes:\n  app-data:\n    x-homekhelper:\n      storage_root: fast-btrfs\n      btrfs_compression: zstd\n      owner_uid: 1000\n      owner_gid: 1000\n"
         );
         let imported = parse_compose_subset(&document).unwrap();
         let volume = &imported.services[0].volumes[0];
         assert_eq!(volume.storage_root.as_deref(), Some("fast-btrfs"));
         assert_eq!(volume.btrfs_compression, Some(BtrfsCompression::Zstd));
+        assert_eq!(volume.owner_uid, Some(1000));
+        assert_eq!(volume.owner_gid, Some(1000));
+
+        let incomplete_owner = document.replace("      owner_gid: 1000\n", "");
+        assert!(parse_compose_subset(&incomplete_owner).is_err());
 
         let unsafe_root = document.replace("fast-btrfs", "/srv/unsafe");
         assert!(parse_compose_subset(&unsafe_root).is_err());

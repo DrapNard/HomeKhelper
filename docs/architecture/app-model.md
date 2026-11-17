@@ -85,6 +85,12 @@ managed volumes are intentionally per workload so they can be isolated and backe
 subvolumes; a Compose named volume shared across services is therefore refused rather than being
 silently split into unrelated directories.
 
+Docker and Podman Compose volumes may declare paired numeric `owner_uid` and `owner_gid` under
+`volumes.<name>.x-homekhelper`. The privileged helper applies the requested owner only when it
+creates a new managed volume, allowing non-root images to write their data without opening the
+directory to everyone. It never recursively changes existing data; a later owner mismatch fails
+closed. Host account names and this option for Apple Container are unsupported.
+
 Compose may declare `x-homekhelper.secret_environment` on a service as a mapping from environment
 variable names to opaque SecretStore references. The references are carried into the typed app
 package and resolved at deployment by Docker and Podman providers. Before each lookup, the provider

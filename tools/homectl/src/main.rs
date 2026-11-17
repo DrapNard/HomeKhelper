@@ -200,8 +200,9 @@ enum AppCommand {
         /// May be repeated. The runtime helper validates the parsed mapping again.
         #[arg(long = "publish")]
         published_ports: Vec<String>,
-        /// Create a helper-managed data volume as NAME:/container/path[:ro][;root=ID]
-        /// [;compression=zstd|lzo|zlib]. This is never a host bind-mount path.
+        /// Create a helper-managed volume as NAME:/container/path[:ro][;root=ID]
+        /// [;compression=zstd|lzo|zlib][;uid=UID;gid=GID]. Ownership applies only when
+        /// the helper creates the volume; existing data is never recursively chowned.
         #[arg(long = "volume")]
         managed_volumes: Vec<String>,
     },
@@ -368,7 +369,7 @@ fn parse_managed_volume(value: &str) -> Result<serde_json::Value> {
         .strip_suffix(":ro")
         .map_or((mapping, false), |mapping| (mapping, true));
     let (name, mount_path) = mapping.split_once(':').context(
-        "managed volume must use NAME:/container/path[:ro][;root=ID][;compression=POLICY]",
+        "managed volume must use NAME:/container/path[:ro][;root=ID][;compression=POLICY][;uid=UID;gid=GID]",
     )?;
     if !valid_managed_volume_component(name)
         || !mount_path.starts_with('/')
@@ -380,6 +381,8 @@ fn parse_managed_volume(value: &str) -> Result<serde_json::Value> {
     }
     let mut storage_root = None;
     let mut compression = None;
+    let mut owner_uid = None;
+    let mut owner_gid = None;
     for option in parts {
         let (key, value) = option
             .split_once('=')
@@ -391,8 +394,25 @@ fn parse_managed_volume(value: &str) -> Result<serde_json::Value> {
             "compression" if compression.is_none() && matches!(value, "zstd" | "lzo" | "zlib") => {
                 compression = Some(value);
             }
+            "uid" if owner_uid.is_none() => {
+                owner_uid = Some(
+                    value
+                        .parse::<u32>()
+                        .context("managed-volume uid must be a numeric user id")?,
+                );
+            }
+            "gid" if owner_gid.is_none() => {
+                owner_gid = Some(
+                    value
+                        .parse::<u32>()
+                        .context("managed-volume gid must be a numeric group id")?,
+                );
+            }
             _ => anyhow::bail!("managed-volume option is invalid or repeated: {key}"),
         }
+    }
+    if owner_uid.is_some() != owner_gid.is_some() {
+        anyhow::bail!("managed-volume uid and gid must be specified together")
     }
     let mut volume = serde_json::json!({
         "name": name,
@@ -404,6 +424,10 @@ fn parse_managed_volume(value: &str) -> Result<serde_json::Value> {
     }
     if let Some(compression) = compression {
         volume["btrfs_compression"] = serde_json::json!(compression);
+    }
+    if let Some(owner_uid) = owner_uid {
+        volume["owner_uid"] = serde_json::json!(owner_uid);
+        volume["owner_gid"] = serde_json::json!(owner_gid.expect("owner pair validated"));
     }
     Ok(volume)
 }
@@ -1888,6 +1912,16 @@ mod tests {
                 "btrfs_compression":"zstd"
             })
         );
+        assert_eq!(
+            parse_managed_volume("app-data:/var/lib/app;uid=1000;gid=1000").unwrap(),
+            serde_json::json!({
+                "name":"app-data",
+                "mount_path":"/var/lib/app",
+                "read_only":false,
+                "owner_uid":1000,
+                "owner_gid":1000
+            })
+        );
         for value in [
             "/host:/container",
             "data:relative",
@@ -1899,6 +1933,8 @@ mod tests {
             "data:/data;root=../outside",
             "data:/data;compression=invalid",
             "data:/data;root=fast;root=slow",
+            "data:/data;uid=1000",
+            "data:/data;uid=alice;gid=1000",
             "data:/data;unknown=value",
         ] {
             assert!(parse_managed_volume(value).is_err(), "{value}");

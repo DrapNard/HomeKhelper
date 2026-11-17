@@ -51,6 +51,12 @@ break reflink/shared-extent savings (including sharing with snapshots), so it ma
 permanently increase disk use. The new compression policy remains in force if the operation is
 interrupted, and the operation can be retried.
 
+Docker and Podman managed volumes may declare paired numeric `owner_uid` and `owner_gid` values
+to make a newly created volume writable by a non-root image user. The privileged helper applies
+ownership to the new volume directory through a no-follow file descriptor and verifies it. It
+never recursively chowns files or repairs the owner of a retained volume; a mismatch fails closed.
+Change ownership through a deliberate data migration or host administration workflow.
+
 Selecting **Use storage root default** clears the volume's explicit Btrfs compression property,
 so future writes inherit the mounted storage root's policy. Updating a running Compose workload
 stops and renames the old container before applying that change; if replacement startup fails,

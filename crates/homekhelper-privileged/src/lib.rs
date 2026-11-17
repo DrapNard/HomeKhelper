@@ -535,6 +535,12 @@ pub struct ContainerVolume {
     /// Applied only to managed Btrfs subvolumes. A request on another filesystem is rejected.
     #[serde(default)]
     pub btrfs_compression: Option<ContainerVolumeBtrfsCompression>,
+    /// Optional numeric ownership for a newly created managed volume. Host account names are
+    /// never resolved from plugin or Compose input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_gid: Option<u32>,
 }
 
 /// A managed workload root registered by an administrator. `mount_path` identifies a live,
@@ -4265,6 +4271,7 @@ fn validate_container_volumes(volumes: &[ContainerVolume]) -> Result<()> {
                 .split('/')
                 .any(|part| matches!(part, "." | ".."))
             || !mount_paths.insert(&volume.mount_path)
+            || volume.owner_uid.is_some() != volume.owner_gid.is_some()
         {
             bail!("managed container volume is invalid")
         }
@@ -7955,6 +7962,8 @@ mod tests {
             read_only: false,
             storage_root: None,
             btrfs_compression: None,
+            owner_uid: None,
+            owner_gid: None,
         };
         assert!(
             validate_container_request_with_confirmation(
@@ -8021,6 +8030,8 @@ mod tests {
             read_only: false,
             storage_root: Some("fast-btrfs".into()),
             btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
+            owner_uid: None,
+            owner_gid: None,
         };
         assert!(
             validate_container_request_with_confirmation(
@@ -8056,6 +8067,8 @@ mod tests {
         }
         let no_policy = ContainerVolume {
             btrfs_compression: None,
+            owner_uid: None,
+            owner_gid: None,
             ..volume
         };
         assert!(
@@ -8186,6 +8199,8 @@ mod tests {
             read_only: false,
             storage_root: Some("archive-ssd".into()),
             btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
+            owner_uid: None,
+            owner_gid: None,
         };
         assert!(
             validate_container_request_with_confirmation(
@@ -8308,8 +8323,15 @@ mod tests {
             read_only: false,
             storage_root: Some("fast-btrfs".into()),
             btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
+            owner_uid: None,
+            owner_gid: None,
         };
         assert!(validate_container_volumes(std::slice::from_ref(&safe)).is_ok());
+        let incomplete_owner = ContainerVolume {
+            owner_uid: Some(1000),
+            ..safe.clone()
+        };
+        assert!(validate_container_volumes(&[incomplete_owner]).is_err());
         assert!(validate_container_volumes(&[safe.clone(), safe]).is_err());
         assert!(
             validate_container_volumes(&[
@@ -8319,6 +8341,8 @@ mod tests {
                     read_only: false,
                     storage_root: None,
                     btrfs_compression: None,
+                    owner_uid: None,
+                    owner_gid: None,
                 },
                 ContainerVolume {
                     name: "state".into(),
@@ -8326,6 +8350,8 @@ mod tests {
                     read_only: false,
                     storage_root: None,
                     btrfs_compression: None,
+                    owner_uid: None,
+                    owner_gid: None,
                 },
             ])
             .is_err()
@@ -8342,6 +8368,8 @@ mod tests {
                     read_only: false,
                     storage_root: None,
                     btrfs_compression: None,
+                    owner_uid: None,
+                    owner_gid: None,
                 }])
                 .is_err(),
                 "accepted unsafe managed-volume name {invalid_name}"
@@ -8354,6 +8382,8 @@ mod tests {
                 read_only: false,
                 storage_root: Some("/etc".into()),
                 btrfs_compression: None,
+                owner_uid: None,
+                owner_gid: None,
             }])
             .is_err()
         );
@@ -8364,6 +8394,8 @@ mod tests {
                 read_only: false,
                 storage_root: None,
                 btrfs_compression: None,
+                owner_uid: None,
+                owner_gid: None,
             }])
             .is_err()
         );
@@ -8375,6 +8407,8 @@ mod tests {
                     read_only: false,
                     storage_root: None,
                     btrfs_compression: None,
+                    owner_uid: None,
+                    owner_gid: None,
                 }])
                 .is_err()
             );
