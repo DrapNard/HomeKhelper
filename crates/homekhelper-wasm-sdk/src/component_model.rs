@@ -21,6 +21,37 @@ use homekhelper::guest::ui as wit;
 /// Result errors returned by the callback-scoped component plugin-state interface.
 pub use homekhelper::guest::host::PluginStateError as HostStateError;
 
+/// Query whether a known capability is active for this invocation.
+///
+/// A missing/incompatible host and malformed host response both fail closed. This is only a
+/// discovery hint for optional behavior; every host service independently checks its grant.
+pub fn has_capability(capability: crate::Capability) -> bool {
+    capability_grant_is_active(
+        wit_host::host_api_version(),
+        crate::GUEST_API_VERSION,
+        wit_host::capability_granted(capability as i32),
+    )
+}
+
+fn capability_grant_is_active(host_version: i32, required_version: i32, response: i32) -> bool {
+    host_version == required_version && response == 1
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::capability_grant_is_active;
+
+    #[test]
+    fn component_capability_discovery_fails_closed() {
+        assert!(capability_grant_is_active(1, 1, 1));
+        assert!(!capability_grant_is_active(0, 1, 1));
+        assert!(!capability_grant_is_active(2, 1, 1));
+        assert!(!capability_grant_is_active(1, 1, 0));
+        assert!(!capability_grant_is_active(1, 1, -1));
+        assert!(!capability_grant_is_active(1, 1, 2));
+    }
+}
+
 /// Read one value from state scoped to this plugin, operation, and authenticated user.
 /// The host independently checks the signed capability and `plugin.state.read` ACL.
 pub fn state_get(key: &str) -> Result<Option<String>, HostStateError> {

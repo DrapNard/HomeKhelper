@@ -93,6 +93,11 @@ pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
             .capabilities
             .iter()
             .any(|code| !matches!(code, 1..=3))
+        || request
+            .capabilities
+            .iter()
+            .enumerate()
+            .any(|(index, code)| request.capabilities[..index].contains(code))
         || request.plugin_state.as_ref().is_some_and(|state| {
             !request.capabilities.contains(&1)
                 || state.entries.len() > MAX_PLUGIN_STATE_ENTRIES
@@ -2040,6 +2045,10 @@ mod tests {
         let mut logging = request(&component, 100_000, 64 * 1024);
         logging.capabilities = vec![3];
         assert!(decode_request_component(&logging).is_ok());
+
+        let mut duplicate_grant = request(&component, 100_000, 64 * 1024);
+        duplicate_grant.capabilities = vec![3, 3];
+        assert!(decode_request_component(&duplicate_grant).is_err());
 
         let mut missing_grant = request(&component, 100_000, 64 * 1024);
         missing_grant.capabilities.clear();
