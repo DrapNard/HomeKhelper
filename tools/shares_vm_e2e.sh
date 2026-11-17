@@ -201,7 +201,7 @@ test "\$missing_samba_status" = 200
 missing_samba_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"username":"missing-samba-e2e"}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/provision_samba_account)
 test "\$missing_samba_status" = 400
 ! pdbedit -L -u missing-samba-e2e >/dev/null 2>&1
-# A valid-looking `allowed_users` name must not be persisted or rendered until it exists in
+# A valid-looking allowed_users name must not be persisted or rendered until it exists in
 # Samba's passdb. Check both desired state and the previous generated config remain unchanged.
 install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$missing_smb_user_id"
 share_config_before_missing_samba_user=\$(digest_or_absent /etc/samba/smb.conf.d/homekhelper.conf)
