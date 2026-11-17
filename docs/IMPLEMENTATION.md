@@ -41,7 +41,8 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
   UPS endpoint; it cannot issue UPS actions and has no polling loop.
 - `storage.raid` — Linux md RAID inventory from `/proc/mdstat` and macOS AppleRAID membership
   discovery through `diskutil` on demand. On Linux, an explicitly enabled privileged helper can
-  create bounded md arrays from unused whole disks; it does not assemble or mutate existing arrays. AppleRAID
+  create bounded md arrays from unused whole disks and explicitly assemble stopped arrays after
+  read-only member identity checks; it does not configure automatic boot assembly. AppleRAID
   health counters remain unavailable; the provider does not infer health from membership. macOS
   inventory is capped at 128 entries and a 30-second total deadline.
 - `devices.core` — Linux USB and PCI/PCIe inventory read from sysfs only when requested; device

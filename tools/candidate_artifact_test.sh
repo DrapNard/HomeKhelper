@@ -71,7 +71,8 @@ for payload in \
     packaging/recover-debian-install.sh \
     packaging/verify-release.sh \
     packaging/systemd/homekhelperd.service \
-    packaging/systemd/homekhelper-privileged.service; do
+    packaging/systemd/homekhelper-privileged.service \
+    packaging/systemd/homekhelper-luks-boot@.service; do
     [[ -f $temporary_root/extracted/$payload && ! -L $temporary_root/extracted/$payload ]] \
         || { printf 'signed candidate omitted required install/recovery input: %s\n' "$payload" >&2; exit 1; }
     cmp --silent -- "$fixture/$payload" "$temporary_root/extracted/$payload" \
@@ -105,7 +106,8 @@ for payload in \
 done
 for payload in \
     packaging/systemd/homekhelperd.service \
-    packaging/systemd/homekhelper-privileged.service; do
+    packaging/systemd/homekhelper-privileged.service \
+    packaging/systemd/homekhelper-luks-boot@.service; do
     [[ $(stat --format=%a "$temporary_root/extracted/$payload") == 644 ]] \
         || { printf 'signed candidate systemd unit mode is wrong: %s\n' "$payload" >&2; exit 1; }
 done

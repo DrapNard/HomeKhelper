@@ -9,6 +9,8 @@ readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
+readonly offline_mode="${HOMEKHELPER_VM_OFFLINE:-1}"
+readonly allow_external_network="${HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
 readonly runtime="${HOMEKHELPER_UI_CONTAINER_RUNTIME:-docker}"
 case "$runtime" in
@@ -18,6 +20,22 @@ docker|podman) ;;
     exit 2
     ;;
 esac
+[[ $offline_mode == 0 || $offline_mode == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_OFFLINE must be 0 or 1' >&2
+    exit 2
+}
+[[ $allow_external_network == 0 || $allow_external_network == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK must be 0 or 1' >&2
+    exit 2
+}
+if [[ $offline_mode == 0 && $allow_external_network != 1 ]]; then
+    printf '%s\n' 'External guest access requires HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1.' >&2
+    exit 2
+fi
+if [[ $offline_mode == 0 ]]; then
+    printf '%s\n' \
+        'WARNING: guest apt operations and Docker/Podman pulls may contact configured Debian mirrors and public OCI registries.' >&2
+fi
 
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \
     -i "$ssh_key" -P "$ssh_port" tools/ui_browser_vm_e2e.py \
@@ -30,6 +48,24 @@ set -euo pipefail
 trap 'status=$?; printf "Container UI VM E2E failed at remote line %s (status %s): %s\\n" "$LINENO" "$status" "$BASH_COMMAND" >&2; exit "$status"' ERR
 
 readonly runtime="${HOMEKHELPER_E2E_RUNTIME:?missing runtime}"
+readonly offline_mode="${HOMEKHELPER_VM_OFFLINE:-1}"
+readonly allow_external_network="${HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0}"
+[[ $offline_mode == 0 || $offline_mode == 1 ]] || {
+  printf '%s\n' 'HOMEKHELPER_VM_OFFLINE must be 0 or 1' >&2
+  exit 2
+}
+[[ $allow_external_network == 0 || $allow_external_network == 1 ]] || {
+  printf '%s\n' 'HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK must be 0 or 1' >&2
+  exit 2
+}
+if [[ $offline_mode == 0 && $allow_external_network != 1 ]]; then
+  printf '%s\n' 'External guest access requires HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1.' >&2
+  exit 2
+fi
+if [[ $offline_mode == 0 ]]; then
+  printf '%s\n' \
+    'WARNING: guest apt operations and Docker/Podman pulls may contact configured Debian mirrors and public OCI registries.' >&2
+fi
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/${runtime}-ui-e2e.conf"
 # The UI deliberately has no arbitrary command field. Use an image whose declared default process
@@ -46,40 +82,64 @@ for port in 28480 28481 28482; do
 done
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update --quiet
 if test "$runtime" = docker; then
   runtime_package='docker.io'
 else
   runtime_package='podman'
 fi
-if ! dpkg-query -s docker-registry >/dev/null 2>&1; then
-  policy_created=0
-  if ! test -e /usr/sbin/policy-rc.d; then
-    printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
-    chmod 0755 /usr/sbin/policy-rc.d
-    policy_created=1
+if test "$offline_mode" = 1; then
+  for executable in "$runtime" /usr/bin/docker-registry /usr/bin/chromium /usr/bin/caddy; do
+    command -v "$executable" >/dev/null || {
+  printf 'offline container UI E2E requires preinstalled executable: %s\n' "$executable" >&2
+      exit 2
+    }
+  done
+  if test "$runtime" = docker; then
+    systemctl start docker.service
   fi
-  cleanup_policy() {
-    if test "$policy_created" = 1; then rm -f /usr/sbin/policy-rc.d; fi
-  }
-  trap cleanup_policy EXIT
-  apt-get install --yes --quiet docker-registry
-  cleanup_policy
-  trap - EXIT
+else
+  apt-get update --quiet
+  if ! dpkg-query -s docker-registry >/dev/null 2>&1; then
+    policy_created=0
+    if ! test -e /usr/sbin/policy-rc.d; then
+      printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+      chmod 0755 /usr/sbin/policy-rc.d
+      policy_created=1
+    fi
+    cleanup_policy() {
+      if test "$policy_created" = 1; then rm -f /usr/sbin/policy-rc.d; fi
+    }
+    trap cleanup_policy EXIT
+    apt-get install --yes --quiet docker-registry
+    cleanup_policy
+    trap - EXIT
+  fi
+  apt-get install --yes --quiet "$runtime_package" chromium
 fi
 if systemctl is-active --quiet docker-registry.service; then
   printf '%s\n' 'Refusing to use the test registry port while the packaged registry service is active.' >&2
   exit 1
 fi
 systemctl disable docker-registry.service >/dev/null 2>&1 || true
-apt-get install --yes --quiet "$runtime_package" chromium
 if test "$runtime" = docker; then
   systemctl enable --now docker.service
 fi
-"$runtime" image inspect "$image" >/dev/null 2>&1 || "$runtime" pull --quiet "$image"
+if ! "$runtime" image inspect "$image" >/dev/null 2>&1; then
+  if test "$offline_mode" = 1; then
+    printf 'offline container UI E2E requires preloaded image: %s\n' "$image" >&2
+    exit 2
+  fi
+  "$runtime" pull --quiet "$image"
+fi
 image_digest=$("$runtime" image inspect --format '{{index .RepoDigests 0}}' "$image")
 test -n "$image_digest"
-"$runtime" image inspect "$update_image" >/dev/null 2>&1 || "$runtime" pull --quiet "$update_image"
+if ! "$runtime" image inspect "$update_image" >/dev/null 2>&1; then
+  if test "$offline_mode" = 1; then
+    printf 'offline container UI E2E requires preloaded image: %s\n' "$update_image" >&2
+    exit 2
+  fi
+  "$runtime" pull --quiet "$update_image"
+fi
 update_image_digest=$("$runtime" image inspect --format '{{index .RepoDigests 0}}' "$update_image")
 test -n "$update_image_digest"
 
@@ -205,6 +265,10 @@ if test "$caddy_originally_installed" = false; then
     chmod 0755 /usr/sbin/policy-rc.d
     caddy_policy_created=1
   fi
+  if test "$offline_mode" = 1; then
+    printf '%s\n' 'offline container UI E2E requires Caddy preinstalled.' >&2
+    exit 2
+  fi
   apt-get install --yes --quiet caddy
   if test "$caddy_policy_created" = 1; then rm -f /usr/sbin/policy-rc.d; caddy_policy_created=0; fi
 fi
@@ -285,7 +349,7 @@ trap - EXIT
 REMOTE
 } | ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" \
     -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "HOMEKHELPER_E2E_RUNTIME='$runtime' bash -c 'IFS= read -r -d \"\" HOMEKHELPER_E2E_PASSWORD; export HOMEKHELPER_E2E_PASSWORD HOMEKHELPER_E2E_RUNTIME; exec bash -s'"
+    "HOMEKHELPER_E2E_RUNTIME='$runtime' HOMEKHELPER_VM_OFFLINE='$offline_mode' HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK='$allow_external_network' bash -c 'IFS= read -r -d \"\" HOMEKHELPER_E2E_PASSWORD; export HOMEKHELPER_E2E_PASSWORD HOMEKHELPER_E2E_RUNTIME HOMEKHELPER_VM_OFFLINE HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK; exec bash -s'"
 
 # Read only the pinned image digests on the VM. The administrator password was consumed from the
 # first SSH stream and stays guest-local from this point onward.

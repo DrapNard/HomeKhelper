@@ -17,10 +17,81 @@ readonly default_vm_root="${TMPDIR:-/var/tmp}/homekhelper-container-caddy-$suffi
 readonly vm_root="${HOMEKHELPER_CONTAINER_CADDY_VM_ROOT:-$default_vm_root}"
 readonly vm_name="homekhelper-caddy-$suffix"
 readonly provision_log="${TMPDIR:-/var/tmp}/homekhelper-container-caddy-provision-$suffix.log"
+readonly candidate_directory="${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-}"
+readonly helper_candidate_root="${TMPDIR:-/var/tmp}/homekhelper-caddy-candidate-tools-$suffix"
+readonly image_mode="${HOMEKHELPER_VM_IMAGE_MODE:-offline}"
+readonly allow_guest_external_network="${HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0}"
+readonly guest_offline_mode="$([[ $image_mode == offline ]] && printf 1 || printf 0)"
 vm_ssh_port=''
 keep_failed_vm="${HOMEKHELPER_KEEP_FAILED_VM:-0}"
 [[ $keep_failed_vm == 0 || $keep_failed_vm == 1 ]] || {
   printf '%s\n' 'HOMEKHELPER_KEEP_FAILED_VM must be 0 or 1' >&2
+  exit 2
+}
+[[ $allow_guest_external_network == 0 || $allow_guest_external_network == 1 ]] || {
+  printf '%s\n' 'HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK must be 0 or 1.' >&2
+  exit 2
+}
+case "$image_mode:$allow_guest_external_network" in
+  offline:0) readonly expected_restrict='restrict=on' ;;
+  online:1)
+    readonly expected_restrict=''
+    printf '%s\n' \
+      'WARNING: guest external network access is enabled by explicit opt-in.' \
+      'Guest apt operations can contact configured Debian mirrors; Docker/Podman can contact OCI registries.' \
+      'The test Caddy uses internal TLS, but any configured ACME issuer may also contact external services.' >&2
+    ;;
+  online:0)
+    printf '%s\n' 'Online guest networking requires HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1.' >&2
+    exit 2
+    ;;
+  offline:1)
+    printf '%s\n' 'HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1 requires HOMEKHELPER_VM_IMAGE_MODE=online.' >&2
+    exit 2
+    ;;
+  *)
+    printf '%s\n' 'HOMEKHELPER_VM_IMAGE_MODE must be offline or online.' >&2
+    exit 2
+    ;;
+esac
+guest_ssh() {
+  nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 \
+    -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$vm_root/known_hosts" \
+    -i "$vm_root/id_ed25519" -p "$vm_ssh_port" root@127.0.0.1 "$@"
+}
+
+if [[ $image_mode == offline ]]; then
+  : "${HOMEKHELPER_VM_BASE_IMAGE:?offline mode requires a preinstalled Debian 13 cloud QCOW2 via HOMEKHELPER_VM_BASE_IMAGE}"
+  : "${HOMEKHELPER_VM_BASE_IMAGE_SHA256:?offline mode requires HOMEKHELPER_VM_BASE_IMAGE_SHA256}"
+  [[ -f $HOMEKHELPER_VM_BASE_IMAGE && ! -L $HOMEKHELPER_VM_BASE_IMAGE ]] || {
+    printf '%s\n' 'offline base image must be a regular, non-symlink file.' >&2
+    exit 2
+  }
+  [[ $HOMEKHELPER_VM_BASE_IMAGE_SHA256 =~ ^[[:xdigit:]]{64}$ ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_BASE_IMAGE_SHA256 must contain exactly 64 hexadecimal characters.' >&2
+    exit 2
+  }
+  [[ $(sha256sum -- "$HOMEKHELPER_VM_BASE_IMAGE" | cut -d ' ' -f 1) == "${HOMEKHELPER_VM_BASE_IMAGE_SHA256,,}" ]] || {
+    printf '%s\n' 'offline Debian base image does not match its configured SHA-256.' >&2
+    exit 2
+  }
+fi
+for network_setting in HOMEKHELPER_VM_LAN_MODE HOMEKHELPER_VM_LAN_PORT HOMEKHELPER_VM_LAN_ADDRESS \
+  HOMEKHELPER_VM_LAN_MAC HOMEKHELPER_VM_LAN_LINKS; do
+  if [[ -n ${!network_setting:-} ]]; then
+    printf 'This single-guest harness refuses additional guest networks (%s is set).\n' "$network_setting" >&2
+    exit 2
+  fi
+done
+[[ -n $candidate_directory ]] || {
+  printf '%s\n' 'Set HOMEKHELPER_SIGNED_CANDIDATE_DIR to a verified candidate for this end-to-end gate.' >&2
+  exit 2
+}
+readonly candidate_directory_absolute=$(cd -- "$candidate_directory" && pwd -P)
+tools/candidate_artifact.sh verify "$candidate_directory_absolute"
+readonly candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory_absolute/candidate-artifact.manifest")
+[[ $candidate_commit == "$(git -C "$root_directory" rev-parse HEAD)" ]] || {
+  printf '%s\n' 'Signed candidate does not match the current HEAD.' >&2
   exit 2
 }
 if [[ -e $vm_root ]]; then
@@ -48,6 +119,7 @@ cleanup() {
     printf 'Preserving failed disposable VM at %s (SSH port %s) for diagnosis.\n' \
       "$vm_root" "$vm_ssh_port" >&2
     rm -f -- "$provision_log"
+    rm -rf -- "$helper_candidate_root"
     unset admin_password
     exit "$status"
   fi
@@ -71,10 +143,113 @@ cleanup() {
   fi
   rm -rf -- "$vm_root"
   rm -f -- "$provision_log"
+  rm -rf -- "$helper_candidate_root"
   unset admin_password
   exit "$status"
 }
 trap cleanup EXIT
+
+install --directory --mode 0700 "$helper_candidate_root/target"
+tar --extract --file "$candidate_directory_absolute/candidate-artifact.tar" \
+  --directory "$helper_candidate_root" --no-same-owner --no-same-permissions \
+  target/debug/homekhelper-privileged
+[[ -x $helper_candidate_root/target/debug/homekhelper-privileged ]] || {
+  printf '%s\n' 'Signed candidate does not contain the privileged helper required by the firewall fixture.' >&2
+  exit 2
+}
+
+verify_qemu_network_argv() {
+  local stage=$1 guest_pid arg next index nic_count=0 nic_value='' hostfwd_count=0 expected_nic
+  local drive_count=0 pidfile_count=0
+  local -a qemu_argv=()
+
+  [[ -s $vm_root/qemu.pid ]] || {
+    printf 'Refusing to continue: QEMU pid file is missing before %s.\n' "$stage" >&2
+    return 1
+  }
+  guest_pid=$(<"$vm_root/qemu.pid")
+  [[ $guest_pid =~ ^[0-9]+$ && -r /proc/$guest_pid/cmdline ]] || {
+    printf 'Refusing to continue: QEMU pid is invalid before %s.\n' "$stage" >&2
+    return 1
+  }
+  [[ $(<"/proc/$guest_pid/comm") == qemu-system-x86_64 ]] || {
+    printf 'Refusing to continue: pid in qemu.pid is not qemu-system-x86_64 before %s.\n' "$stage" >&2
+    return 1
+  }
+  mapfile -d '' -t qemu_argv < "/proc/$guest_pid/cmdline"
+  for ((index = 0; index < ${#qemu_argv[@]}; index++)); do
+    arg=${qemu_argv[index]}
+    if [[ $arg == -nic ]]; then
+      ((nic_count += 1))
+      ((index + 1 < ${#qemu_argv[@]})) || {
+        printf 'Refusing to continue: QEMU has an incomplete NIC argument before %s.\n' "$stage" >&2
+        return 1
+      }
+      nic_value=${qemu_argv[index + 1]}
+      [[ $nic_value == user,* ]] || {
+        printf 'Refusing to continue: QEMU NIC is not user-mode before %s.\n' "$stage" >&2
+        return 1
+      }
+      [[ ,$nic_value, == *,hostfwd=tcp:127.0.0.1:"$vm_ssh_port"-:22,* ]] || {
+        printf 'Refusing to continue: QEMU SSH forwarding is not loopback-only before %s.\n' "$stage" >&2
+        return 1
+      }
+      [[ $nic_value == *"hostfwd=tcp:127.0.0.1:${vm_ssh_port}-:22"* ]] \
+        && ((hostfwd_count += 1))
+    elif [[ $arg == -netdev ]]; then
+      printf 'Refusing to continue: additional QEMU network backend found before %s.\n' "$stage" >&2
+      return 1
+    elif [[ $arg == -drive && $((index + 1)) -lt ${#qemu_argv[@]} ]]; then
+      next=${qemu_argv[index + 1]}
+      [[ $next == "file=$vm_root/homekhelper-debian13.qcow2,"* ]] && ((drive_count += 1))
+    elif [[ $arg == -pidfile && $((index + 1)) -lt ${#qemu_argv[@]} ]]; then
+      next=${qemu_argv[index + 1]}
+      [[ $next == "$vm_root/qemu.pid" ]] && ((pidfile_count += 1))
+    fi
+  done
+  (( nic_count == 1 && hostfwd_count == 1 && drive_count == 1 && pidfile_count == 1 )) || {
+    printf 'Refusing to continue: QEMU disk, pidfile, or loopback SSH network profile is unsafe before %s.\n' "$stage" >&2
+    return 1
+  }
+
+  expected_nic="user,${expected_restrict:+$expected_restrict,}model=virtio-net-pci,hostfwd=tcp:127.0.0.1:${vm_ssh_port}-:22"
+  [[ $nic_value == "$expected_nic" ]] || {
+    printf 'Refusing to continue: active QEMU NIC differs from the approved network profile before %s.\n' "$stage" >&2
+    return 1
+  }
+}
+
+verify_offline_guest_prerequisites() {
+  [[ $image_mode == offline ]] || return 0
+  verify_qemu_network_argv 'offline prerequisite inspection'
+  ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
+    -p "$vm_ssh_port" root@127.0.0.1 'bash -s' <<'REMOTE'
+set -euo pipefail
+for executable in docker podman caddy chromium iptables iptables-save ip6tables-save /usr/bin/docker-registry; do
+  command -v "$executable" >/dev/null || {
+    printf 'Offline OpenVSCode E2E requires preinstalled executable: %s\\n' "$executable" >&2
+    exit 2
+  }
+done
+dpkg-query -W -f='${Status}' acl 2>/dev/null | grep -q 'install ok installed'
+systemctl start docker.service
+docker info >/dev/null
+for image in \
+  docker.io/library/nginx:1.27.2-alpine \
+  docker.io/library/nginx:1.27.3-alpine \
+  gitpod/openvscode-server@sha256:5e7b8750749f282940a799ed59ccd02fac698ef6744f9113ac01c0ef8e76485e; do
+  docker image inspect "$image" >/dev/null || {
+    printf 'Offline OpenVSCode E2E requires preloaded Docker image: %s\\n' "$image" >&2
+    exit 2
+  }
+  podman image inspect "$image" >/dev/null || {
+    printf 'Offline OpenVSCode E2E requires preloaded Podman image: %s\\n' "$image" >&2
+    exit 2
+  }
+done
+REMOTE
+}
 
 cd "$root_directory"
 provisioned=false
@@ -84,7 +259,10 @@ for attempt in 1 2 3; do
   nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 \
     HOMEKHELPER_PROVISION_VM=1 HOMEKHELPER_VM_ROOT="$vm_root" \
     HOMEKHELPER_VM_NAME="$vm_name" HOMEKHELPER_VM_HOSTNAME="$vm_name" \
-    HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" tools/provision_debian13_vm.sh \
+    HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" HOMEKHELPER_VM_IMAGE_MODE="$image_mode" \
+    HOMEKHELPER_VM_BASE_IMAGE="${HOMEKHELPER_VM_BASE_IMAGE:-}" \
+    HOMEKHELPER_VM_BASE_IMAGE_SHA256="${HOMEKHELPER_VM_BASE_IMAGE_SHA256:-}" \
+    tools/provision_debian13_vm.sh \
     > "$provision_log" 2>&1 || provision_status=$?
   if [[ $provision_status == 0 ]]; then
     cat "$provision_log"
@@ -103,16 +281,25 @@ if [[ $provisioned != true ]]; then
   printf '%s\n' 'Could not reserve a loopback SSH forwarding port for the disposable guest.' >&2
   exit 1
 fi
+verify_qemu_network_argv 'package installation'
+verify_offline_guest_prerequisites
 
 nice -n 19 taskset -c 2 env \
   CARGO_BUILD_JOBS=1 HOMEKHELPER_VM_ROOT="$vm_root" \
+  HOMEKHELPER_VM_OFFLINE="$guest_offline_mode" \
+  HOMEKHELPER_SIGNED_CANDIDATE_DIR="${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-}" \
   HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" tools/install_vm_e2e.sh
+verify_qemu_network_argv 'HomeKhelper installation'
 
 # The firewall fixture targets only its reserved guest addresses and removes its test rule on
 # exit. It runs before the Caddy/runtime browser tests in the same disposable guest.
 nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 \
   HOMEKHELPER_VM_ROOT="$vm_root" HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
+  HOMEKHELPER_VM_OFFLINE="$guest_offline_mode" \
+  HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK="$allow_guest_external_network" \
+  HOMEKHELPER_VM_REUSE_BUILD_ARTIFACTS=1 CARGO_TARGET_DIR="$helper_candidate_root/target" \
   tools/external_firewall_vm_e2e.sh
+verify_qemu_network_argv 'firewall integration test'
 
 admin_password=$(openssl rand -base64 36)
 bootstrap_result=$(printf '%s\0' "$admin_password" | ssh -F /dev/null -o BatchMode=yes \
@@ -139,6 +326,8 @@ for runtime in docker podman; do
     export HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port"
     export HOMEKHELPER_VM_ADMIN_PASSWORD="$admin_password"
     export HOMEKHELPER_UI_CONTAINER_RUNTIME="$runtime"
+    export HOMEKHELPER_VM_OFFLINE="$guest_offline_mode"
+    export HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK="$allow_guest_external_network"
     nice -n 19 taskset -c 2 tools/container_ui_vm_e2e.sh
   )
 done
@@ -149,28 +338,22 @@ nice -n 19 taskset -c 2 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecki
 nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
   -p "$vm_ssh_port" root@127.0.0.1 \
-  'HOMEKHELPER_OPENVSCODE_E2E_RUNTIME=docker bash /tmp/homekhelper-openvscode-runtime-vm-e2e.sh'
+  "HOMEKHELPER_VM_OFFLINE='$guest_offline_mode' HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK='$allow_guest_external_network' HOMEKHELPER_OPENVSCODE_E2E_RUNTIME=docker bash /tmp/homekhelper-openvscode-runtime-vm-e2e.sh"
 nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
   -p "$vm_ssh_port" root@127.0.0.1 \
-  'HOMEKHELPER_OPENVSCODE_E2E_RUNTIME=podman bash /tmp/homekhelper-openvscode-runtime-vm-e2e.sh'
-# Each container UI scenario restores the guest's original packages. Caddy was not installed in
-# the fresh image, so those scenarios purge it on exit; the browser E2E below needs Caddy again to
-# terminate HTTPS for the dashboard and wildcard editor origin.
-nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
-  -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
-  -p "$vm_ssh_port" root@127.0.0.1 \
-  'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet caddy; test -f /etc/caddy/Caddyfile; test ! -L /etc/caddy/Caddyfile'
+  "HOMEKHELPER_VM_OFFLINE='$guest_offline_mode' HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK='$allow_guest_external_network' HOMEKHELPER_OPENVSCODE_E2E_RUNTIME=podman bash /tmp/homekhelper-openvscode-runtime-vm-e2e.sh"
+# Each container UI scenario restores the guest's package state. Offline mode requires Caddy to
+# have been included in the prepared base image; online mode may install it from Debian mirrors.
+if [[ $image_mode == offline ]]; then
+  guest_ssh 'command -v caddy >/dev/null && test -f /etc/caddy/Caddyfile && test ! -L /etc/caddy/Caddyfile'
+else
+  guest_ssh 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet caddy; test -f /etc/caddy/Caddyfile; test ! -L /etc/caddy/Caddyfile'
+fi
 nice -n 19 taskset -c 2 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
   -P "$vm_ssh_port" tools/openvscode_browser_vm_e2e.py tools/ui_browser_vm_e2e.py \
   "root@127.0.0.1:/tmp/"
-
-guest_ssh() {
-  nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 \
-    -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$vm_root/known_hosts" \
-    -i "$vm_root/id_ed25519" -p "$vm_ssh_port" root@127.0.0.1 "$@"
-}
 
 run_openvscode_host_client() {
   local runtime=$1 host_https_port dashboard_origin guest_pid tunnel_pid status=0
@@ -187,7 +370,7 @@ run_openvscode_host_client() {
   } | nice -n 19 taskset -c 2 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
     -p "$vm_ssh_port" root@127.0.0.1 \
-    "HOMEKHELPER_OPENVSCODE_E2E_RUNTIME='$runtime' HOMEKHELPER_OPENVSCODE_E2E_HOST_CLIENT=1 HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN='$dashboard_origin' HOMEKHELPER_OPENVSCODE_E2E_PUBLIC_PORT='$host_https_port' bash -c 'IFS= read -r -d \"\" HOMEKHELPER_OPENVSCODE_E2E_PASSWORD; export HOMEKHELPER_OPENVSCODE_E2E_PASSWORD; exec bash -s'" \
+    "HOMEKHELPER_VM_OFFLINE='$guest_offline_mode' HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK='$allow_guest_external_network' HOMEKHELPER_OPENVSCODE_E2E_RUNTIME='$runtime' HOMEKHELPER_OPENVSCODE_E2E_HOST_CLIENT=1 HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN='$dashboard_origin' HOMEKHELPER_OPENVSCODE_E2E_PUBLIC_PORT='$host_https_port' bash -c 'IFS= read -r -d \"\" HOMEKHELPER_OPENVSCODE_E2E_PASSWORD; export HOMEKHELPER_OPENVSCODE_E2E_PASSWORD HOMEKHELPER_VM_OFFLINE HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK; exec bash -s'" \
     >"$guest_output" 2>&1 &
   guest_pid=$!
 

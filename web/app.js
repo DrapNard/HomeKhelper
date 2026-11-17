@@ -8241,6 +8241,11 @@ function renderCatalogPackageEditor(root, entry, installed) {
   const feedback = document.createElement('p');
   feedback.className = 'ui-alert ui-alert--danger';
   feedback.hidden = true;
+  const migrationStatus = document.createElement('p');
+  migrationStatus.className = 'hint';
+  migrationStatus.setAttribute('role', 'status');
+  migrationStatus.setAttribute('aria-live', 'polite');
+  migrationStatus.hidden = true;
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
   const cancel = document.createElement('button');
@@ -8253,7 +8258,7 @@ function renderCatalogPackageEditor(root, entry, installed) {
   submit.className = 'ui-button ui-button--primary';
   submit.textContent = installed ? 'Save and apply' : 'Save definition';
   actions.append(cancel, submit);
-  form.append(...fields, warning, feedback, actions);
+  form.append(...fields, warning, feedback, migrationStatus, actions);
   applyAppsFormPrimitives(form);
   form.onsubmit = async (event) => {
     event.preventDefault();
@@ -8304,6 +8309,7 @@ function renderCatalogPackageEditor(root, entry, installed) {
     submit.disabled = true;
     cancel.disabled = true;
     feedback.hidden = true;
+    migrationStatus.hidden = true;
     try {
       if (
         installed &&
@@ -8331,15 +8337,27 @@ function renderCatalogPackageEditor(root, entry, installed) {
           const next = nextVolumesByName.get(volume.name);
           return next && (volume.storage_root || 'default') !== (next.storage_root || 'default');
         });
+        const migrationDetails = volumeCopies
+          .map((volume) => {
+            const next = nextVolumesByName.get(volume.name);
+            const source = volume.storage_root || 'default';
+            const target = next.storage_root || 'default';
+            const compression = next.btrfs_compression || 'default compression';
+            return `${volume.name}: ${source} → ${target} (${compression})`;
+          })
+          .join('\n');
         const message = volumeCopies.length
-          ? `Apply the revised ${entry.name} workload? The container will be replaced. ${volumeCopies.length} managed volume(s) will be copied to the selected storage root while the old data stays intact. The app will be briefly unavailable.`
+          ? `Apply the revised ${entry.name} workload? The container will be replaced and briefly unavailable. These managed volumes will be copied; the source data is retained:\n\n${migrationDetails}\n\nNo source volume will be deleted.`
           : `Apply the revised ${entry.name} workload? The container will be replaced and existing managed data will be retained.`;
         if (!window.confirm(message)) {
           submit.disabled = false;
           cancel.disabled = false;
           return;
         }
-        await updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin);
+        await updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin, (message) => {
+          migrationStatus.textContent = message;
+          migrationStatus.hidden = false;
+        });
       } else {
         await pluginOperation('apps.core', 'upsert_catalog', nextEntry);
       }
@@ -8891,13 +8909,39 @@ function renderCatalogImageUpdateEditor(root, entry) {
   root.append(editor);
 }
 
-async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin) {
+function managedVolumeRootMigrations(previousVolumes = [], nextVolumes = []) {
+  const nextByName = new Map(nextVolumes.map((volume) => [volume.name, volume]));
+  return previousVolumes.flatMap((previous) => {
+    const next = nextByName.get(previous.name);
+    if (!next) return [];
+    const sourceRoot = previous.storage_root || 'default';
+    const targetRoot = next.storage_root || 'default';
+    return sourceRoot === targetRoot
+      ? []
+      : [
+          {
+            name: previous.name,
+            source_root: sourceRoot,
+            target_root: targetRoot,
+            compression: next.btrfs_compression || null,
+          },
+        ];
+  });
+}
+
+async function updateCatalogWorkloadWithRollback(
+  entry,
+  nextEntry,
+  runtimePlugin,
+  onMigrationProgress = () => {},
+) {
   const deployment = nextEntry.package?.deployment || {};
   const networks = deployment.networks || [];
   const originalEntry = JSON.parse(JSON.stringify(entry));
   const previousVolumes = entry.package?.deployment?.volumes || [];
   const nextVolumes = deployment.volumes || [];
   const nextVolumesByName = new Map(nextVolumes.map((volume) => [volume.name, volume]));
+  const volumeMigrations = managedVolumeRootMigrations(previousVolumes, nextVolumes);
   const volumeCopies = [];
   const volumeCompressionChanges = [];
   for (const previous of previousVolumes) {
@@ -8921,23 +8965,23 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
         next: next.btrfs_compression || null,
       });
     }
-    if (sourceRoot !== targetRoot) {
-      if (!['docker', 'podman'].includes(entry.runtime)) {
-        throw new Error('Managed volume migration is currently available for Docker and Podman.');
-      }
-      if (!visiblePluginIds?.has('storage.core')) {
-        throw new Error('Install and enable storage.core before changing an app storage root.');
-      }
-      volumeCopies.push({
-        runtime: entry.runtime,
-        container: entry.id,
-        volume: previous.name,
-        source_root: sourceRoot,
-        target_root: targetRoot,
-        compression: next.btrfs_compression || undefined,
-        confirmation: `COPY MANAGED VOLUME ${entry.id}/${previous.name} FROM ${sourceRoot} TO ${targetRoot}`,
-      });
-    }
+  }
+  if (volumeMigrations.length && !['docker', 'podman'].includes(entry.runtime)) {
+    throw new Error('Managed volume migration is currently available for Docker and Podman.');
+  }
+  if (volumeMigrations.length && !visiblePluginIds?.has('storage.core')) {
+    throw new Error('Install and enable storage.core before changing an app storage root.');
+  }
+  for (const migration of volumeMigrations) {
+    volumeCopies.push({
+      runtime: entry.runtime,
+      container: entry.id,
+      volume: migration.name,
+      source_root: migration.source_root,
+      target_root: migration.target_root,
+      compression: migration.compression || undefined,
+      confirmation: `COPY MANAGED VOLUME ${entry.id}/${migration.name} FROM ${migration.source_root} TO ${migration.target_root}`,
+    });
   }
   const hadApfsAllocation = [entry, nextEntry].some((candidate) =>
     (candidate.package?.deployment?.volumes || []).some((volume) => volume.apfs != null),
@@ -8973,7 +9017,14 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
     const missingNetworks = networks
       .map((network) => network.name)
       .filter((name) => !existingNetworks.includes(name));
-    if (hadApfsAllocation) await confirmAdministratorElevation();
+    for (const copy of volumeCopies) {
+      await pluginOperation('storage.core', 'preflight_managed_volume_copy', copy);
+    }
+    if (volumeCopies.length) {
+      onMigrationProgress(
+        `Storage preflight passed for ${volumeCopies.length} volume(s). Checking the replacement before any workload changes.`,
+      );
+    }
     if (imageChanged) {
       await pluginOperation('apps.core', 'preflight_catalog', { id: entry.id });
       await pluginOperation(runtimePlugin, 'preflight_pull', {
@@ -8984,6 +9035,9 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
         'preflight_create',
         catalogWorkloadCreateInput(nextEntry, nextEntry.package.image),
       );
+    }
+    if (hadApfsAllocation || volumeCopies.length) await confirmAdministratorElevation();
+    if (imageChanged) {
       await pluginOperation(runtimePlugin, 'pull_image', { image: nextEntry.package.image });
     }
     for (const id of missingNetworks) {
@@ -9002,7 +9056,10 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
       });
       previousRenamed = true;
     }
-    for (const copy of volumeCopies) {
+    for (const [copyIndex, copy] of volumeCopies.entries()) {
+      onMigrationProgress(
+        `Copying ${copy.container}/${copy.volume} (${copyIndex + 1}/${volumeCopies.length}) from ${copy.source_root} to ${copy.target_root}…`,
+      );
       const copyInput = previousRenamed
         ? {
             ...copy,
@@ -9022,6 +9079,10 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
       }
       try {
         migrationReceipts.push(managedVolumeCopyRollbackInput(copyInput, result));
+        const receipt = migrationReceipts.at(-1).target_subvolume_uuid;
+        onMigrationProgress(
+          `Copied ${copy.container}/${copy.volume}; destination receipt ${receipt} is held for rollback. The source remains intact.`,
+        );
       } catch (receiptError) {
         migrationReceiptWarning = `copy receipt for ${copyInput.container}/${copyInput.volume} was invalid; any destination without a matching receipt was retained`;
         throw receiptError;
@@ -9057,6 +9118,11 @@ async function updateCatalogWorkloadWithRollback(entry, nextEntry, runtimePlugin
     if (previousRenamed) {
       await pluginOperation(runtimePlugin, 'remove', { id: backupContainerId });
       previousRenamed = false;
+    }
+    if (volumeCopies.length) {
+      onMigrationProgress(
+        `Migration completed for ${volumeCopies.length} volume(s). Source volumes remain available until separately retired.`,
+      );
     }
     return nextEntry;
   } catch (error) {
@@ -10388,6 +10454,7 @@ async function reconcileComposeWorkloads(
   selectedRemovals = new Set(),
   removalConfirmation = '',
   proxyConfigurations = new Map(),
+  onMigrationProgress = () => {},
 ) {
   const runtimePlugin = runtimePluginId(plan.runtime);
   for (const item of plan.actions) {
@@ -10406,6 +10473,23 @@ async function reconcileComposeWorkloads(
     selectedRemovals,
     proxyConfigurations,
   );
+  const migrations = plan.actions.flatMap((item) =>
+    item.action === 'update'
+      ? managedVolumeRootMigrations(
+          item.previous?.package?.deployment?.volumes || [],
+          item.next?.package?.deployment?.volumes || [],
+        ).map((migration) => ({ ...migration, id: item.id }))
+      : [],
+  );
+  if (migrations.length) {
+    onMigrationProgress(
+      `Preflight passed for ${migrations.length} managed volume migration(s). Confirm administrator access before any network or workload changes.`,
+    );
+    await confirmAdministratorElevation();
+    onMigrationProgress(
+      `Administrator access confirmed. ${migrations.length} volume(s) will be copied; source data will be retained.`,
+    );
+  }
   const createdNetworks = [];
   const applied = [];
   let stackWriteAttempted = false;
@@ -10435,7 +10519,12 @@ async function reconcileComposeWorkloads(
         continue;
       }
       if (item.action === 'update') {
-        await updateCatalogWorkloadWithRollback(item.previous, item.next, runtimePlugin);
+        await updateCatalogWorkloadWithRollback(
+          item.previous,
+          item.next,
+          runtimePlugin,
+          onMigrationProgress,
+        );
         applied.push(item);
         await applyComposeLauncherUpdate(item);
         if (proxyConfigurations.get(item.id)?.enabled) {
@@ -11245,9 +11334,15 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
       if (migrations.length) {
         const migration = document.createElement('p');
         migration.className = 'ui-alert ui-alert--warning';
-        migration.textContent = `Managed data will be copied for ${migrations.join(', ')}. The source data is retained; no volume is purged.`;
+        migration.textContent = `Managed data will be copied for ${migrations.join(', ')}. The app may be briefly unavailable. Source data is retained; no volume is purged.`;
         preview.append(migration);
       }
+      const migrationStatus = document.createElement('p');
+      migrationStatus.className = 'hint';
+      migrationStatus.setAttribute('role', 'status');
+      migrationStatus.setAttribute('aria-live', 'polite');
+      migrationStatus.hidden = true;
+      preview.append(migrationStatus);
       const confirmLabel = document.createElement('label');
       confirmLabel.className = 'field-label checkbox-field';
       const confirmed = document.createElement('input');
@@ -11334,6 +11429,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
     apply.disabled = true;
     previewButton.disabled = true;
     feedback.hidden = true;
+    migrationStatus.hidden = true;
     try {
       const launcherUrls = new Map();
       for (const [id, input] of pendingLauncherInputs) {
@@ -11348,6 +11444,10 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
         selectedRemovals,
         removalConfirmation?.value.trim() || '',
         proxyConfigurations,
+        (message) => {
+          migrationStatus.textContent = message;
+          migrationStatus.hidden = false;
+        },
       );
       await verifyComposeReconciliationApplied(
         reconciliationPlan,
@@ -11710,7 +11810,15 @@ async function pluginOperation(pluginId, operation, input, options = {}) {
     input.devices.length > 0;
   const requiresElevation =
     ['files.host', 'storage.format'].includes(pluginId) ||
-    (pluginId === 'storage.raid' && operation === 'create_array') ||
+    (pluginId === 'storage.raid' && ['create_array', 'assemble_array'].includes(operation)) ||
+    (pluginId === 'storage.core' &&
+      [
+        'copy_managed_volume',
+        'rollback_managed_volume_copy',
+        'retire_managed_volume',
+        'recover_managed_volume_copies',
+        'cleanup_backup_snapshot_lease',
+      ].includes(operation)) ||
     (pluginId === 'storage.luks' && operation !== 'status') ||
     (pluginId === 'storage.apfs' && input?.id !== undefined) ||
     (pluginId === 'containers.apple' &&
@@ -15901,6 +16009,189 @@ async function renderLuksRecoveryManager(operations, target) {
   target.append(section);
 }
 
+async function renderLuksBootUnlockManager(operations, target) {
+  const declared = new Set(operations.map((operation) => operation.id));
+  if (!declared.has('enable_boot_unlock') || !declared.has('disable_boot_unlock')) return;
+
+  const section = ui.card([], { className: 'luks-recovery-manager' });
+  const heading = document.createElement('h3');
+  heading.textContent = 'Boot unlock';
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  intro.textContent =
+    'Use a SecretStore key encrypted by the machine TPM. Disabling removes the boot credential but keeps the mounted volume and SecretStore entry.';
+  const form = document.createElement('form');
+  form.className = 'manager-form luks-recovery-form';
+  const deviceLabel = ui.element('label', 'ui-field');
+  deviceLabel.append(document.createTextNode('Encrypted device'));
+  const device = document.createElement('select');
+  device.className = 'ui-field-control';
+  device.required = true;
+  deviceLabel.append(device);
+  const actionLabel = ui.element('label', 'ui-field');
+  actionLabel.append(document.createTextNode('Action'));
+  const action = document.createElement('select');
+  action.className = 'ui-field-control';
+  for (const [value, title] of [
+    ['enable_boot_unlock', 'Enable TPM-backed boot unlock'],
+    ['disable_boot_unlock', 'Disable boot unlock'],
+  ]) {
+    if (!declared.has(value)) continue;
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = title;
+    action.append(option);
+  }
+  actionLabel.append(action);
+  const details = document.createElement('div');
+  details.className = 'luks-recovery-fields';
+  const confirmationHint = document.createElement('p');
+  confirmationHint.className = 'hint';
+  const confirmation = ui.textField('Exact confirmation', 'confirmation', {
+    required: true,
+    placeholder: 'Select a device and mount id to see the required text',
+  });
+  const confirmationInput = confirmation.querySelector('input');
+  confirmationInput.autocomplete = 'off';
+  confirmationInput.spellcheck = false;
+  const feedback = document.createElement('div');
+  feedback.setAttribute('aria-live', 'polite');
+  const submit = ui.button('Continue', { variant: 'primary' });
+  submit.type = 'submit';
+  form.append(deviceLabel, actionLabel, details, confirmationHint, confirmation, submit, feedback);
+  section.append(heading, intro, form);
+  target.append(section);
+
+  const mountId = document.createElement('input');
+  const secretKey = document.createElement('input');
+  const filesystemUuid = document.createElement('input');
+  const filesystem = document.createElement('select');
+  const addField = (labelText, input, placeholder) => {
+    const label = ui.element('label', 'ui-field');
+    label.append(document.createTextNode(labelText));
+    input.className = 'ui-field-control';
+    input.required = true;
+    if (placeholder) input.placeholder = placeholder;
+    label.append(input);
+    details.append(label);
+  };
+  mountId.autocomplete = 'off';
+  addField('Storage mount id', mountId, 'for example encrypted-media');
+  secretKey.autocomplete = 'off';
+  secretKey.spellcheck = false;
+  secretKey.pattern = '[A-Za-z0-9._-]{1,128}';
+  secretKey.maxLength = 128;
+  addField('SecretStore key reference', secretKey, 'Reference ID only');
+  filesystemUuid.autocomplete = 'off';
+  addField('Filesystem UUID', filesystemUuid, 'UUID of the registered filesystem');
+  filesystem.required = true;
+  for (const value of ['btrfs', 'ext4', 'ntfs3']) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value;
+    filesystem.append(option);
+  }
+  addField('Filesystem', filesystem);
+  const managedInputs = [mountId, secretKey, filesystemUuid, filesystem];
+  const refresh = () => {
+    const enabling = action.value === 'enable_boot_unlock';
+    for (const input of managedInputs) {
+      const isMount = input === mountId;
+      input.closest('label').hidden = !isMount && !enabling;
+      input.required = isMount || enabling;
+    }
+    const volumeId = mountId.value.trim();
+    const selectedDevice = device.value;
+    const phrase =
+      volumeId && selectedDevice
+        ? `${enabling ? 'ENABLE' : 'DISABLE'} LUKS BOOT UNLOCK ${volumeId} ON /dev/${selectedDevice} MOUNT ${volumeId}`
+        : '';
+    confirmationHint.replaceChildren();
+    if (phrase) {
+      confirmationHint.append(document.createTextNode('Type exactly: '));
+      const code = document.createElement('code');
+      code.textContent = phrase;
+      confirmationHint.append(code);
+    }
+    confirmationInput.placeholder = phrase || 'Select a device and mount id to see the required text';
+    confirmationInput.value = '';
+    submit.disabled = !device.value;
+  };
+  action.onchange = refresh;
+  device.onchange = refresh;
+  mountId.oninput = refresh;
+  refresh();
+
+  const loading = ui.alert('Loading live storage devices…', { variant: 'info' });
+  section.append(loading);
+  try {
+    const devices = await pluginOperation('storage.core', 'list', {});
+    device.replaceChildren();
+    const prompt = document.createElement('option');
+    prompt.value = '';
+    prompt.textContent = 'Choose an attached device';
+    prompt.disabled = true;
+    prompt.selected = true;
+    device.append(prompt);
+    for (const item of devices) {
+      if (!item || typeof item.id !== 'string' || typeof item.identity !== 'string') continue;
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.dataset.identity = item.identity;
+      option.textContent = `${item.id} · ${displayBytes(item.size_bytes || 0)}`;
+      device.append(option);
+    }
+    loading.remove();
+    device.disabled = device.options.length <= 1;
+    if (device.disabled) {
+      section.append(ui.emptyState('No eligible devices', 'Storage did not report any attached block device with a live identity.', { icon: 'folder' }));
+    }
+  } catch (error) {
+    loading.replaceWith(ui.alert(errorMessage(error, 'Live storage inventory is unavailable.'), { variant: 'danger', icon: 'warning' }));
+  }
+
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const selected = device.selectedOptions[0];
+    const isEnable = action.value === 'enable_boot_unlock';
+    const id = mountId.value.trim();
+    const phrase = `${isEnable ? 'ENABLE' : 'DISABLE'} LUKS BOOT UNLOCK ${id} ON /dev/${device.value} MOUNT ${id}`;
+    if (!selected?.dataset.identity || !validLuksSecretReference(secretKey.value.trim()) && isEnable) {
+      feedback.replaceChildren(ui.alert('Choose a valid device and SecretStore reference.', { variant: 'danger' }));
+      return;
+    }
+    if (confirmationInput.value !== phrase) {
+      feedback.replaceChildren(ui.alert('The confirmation text does not match this device and mount.', { variant: 'danger' }));
+      confirmationInput.focus();
+      return;
+    }
+    if (!window.confirm(`${isEnable ? 'Enable' : 'Disable'} TPM-backed boot unlock for ${id}?`)) return;
+    submit.disabled = true;
+    try {
+      const input = {
+        device: `/dev/${device.value}`,
+        device_identity: selected.dataset.identity,
+        mount_id: id,
+        confirmation: phrase,
+      };
+      if (isEnable) {
+        Object.assign(input, {
+          secret_key: secretKey.value.trim(),
+          filesystem_uuid: filesystemUuid.value.trim(),
+          filesystem: filesystem.value,
+        });
+      }
+      await pluginOperation('storage.luks', action.value, input);
+      feedback.replaceChildren(ui.alert(`Boot unlock ${isEnable ? 'enabled' : 'disabled'} for ${id}.`, { variant: 'success', icon: 'check' }));
+      toast(`Boot unlock ${isEnable ? 'enabled' : 'disabled'}`);
+    } catch (error) {
+      feedback.replaceChildren(ui.alert(errorMessage(error, 'The boot-unlock action could not be completed.'), { variant: 'danger', icon: 'warning' }));
+    } finally {
+      submit.disabled = false;
+    }
+  };
+}
+
 async function renderVpnProviderSummary(target) {
   const providers = await pluginOperation('vpn.core', 'providers', {});
   const section = document.createElement('section');
@@ -16030,11 +16321,17 @@ async function renderPluginWorkspace(pluginId, pageTitle, target) {
   }
   if (pluginId === 'storage.luks') {
     await renderLuksRecoveryManager(operations, host);
+    await renderLuksBootUnlockManager(operations, host);
   }
   const recoveryFlowIds = new Set(luksRecoveryFlows.map((flow) => flow.id));
+  const luksGuidedFlowIds = new Set(['enable_boot_unlock', 'disable_boot_unlock']);
   const commands = operations
     .filter((operation) => String(operation.kind).toLowerCase() === 'command')
-    .filter((operation) => pluginId !== 'storage.luks' || !recoveryFlowIds.has(operation.id));
+    .filter(
+      (operation) =>
+        pluginId !== 'storage.luks' ||
+        (!recoveryFlowIds.has(operation.id) && !luksGuidedFlowIds.has(operation.id)),
+    );
   if (commands.length) {
     const heading = document.createElement('h3');
     heading.className = 'workspace-section-heading';

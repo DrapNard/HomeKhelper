@@ -71,5 +71,25 @@ read-only root filesystem and bounded `/tmp` before enabling the feature for use
 `tools/openvscode_full_vm_e2e.sh` and `tools/openvscode_browser_vm_e2e.py` prepare a separate
 guest-only full-path check against a pinned Gitpod OpenVSCode image. It configures a temporary
 Caddy internal wildcard route, exercises the authenticated API and browser editor, then checks
-idle shutdown and workspace cleanup. This full-path test has not yet been run; it still requires
-the disposable-VM slot and guest-only image registry access.
+idle shutdown and workspace cleanup. Run it through `tools/container_caddy_route_vm_e2e.sh`; do
+not launch its VM concurrently with another VM gate.
+
+The VM harness defaults to `HOMEKHELPER_VM_IMAGE_MODE=offline`. Offline provisioning requires a
+self-contained Debian 13 cloud QCOW2 at `HOMEKHELPER_VM_BASE_IMAGE` and its exact SHA-256 in
+`HOMEKHELPER_VM_BASE_IMAGE_SHA256`. The guest base image must already contain the packages and
+images required by the test (Docker, Podman, Caddy, Chromium, `acl`, `iptables`, `docker-registry`,
+the pinned OpenVSCode image, and the pinned Nginx fixture images). Preflight stops before package
+installation or image pulls if any are missing. Offline QEMU uses `-nic user,restrict=on,...`;
+the only host forwarding is the SSH port explicitly bound to `127.0.0.1`. The runner inspects the
+active QEMU process arguments before guest package installation and again after HomeKhelper
+installation; it fails closed if the NIC, forward, disk, or pidfile differs from the expected
+disposable-VM profile.
+
+External guest networking is a separate, deliberate opt-in. To permit it, set both
+`HOMEKHELPER_VM_IMAGE_MODE=online` and `HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1`. In this mode,
+the guest can connect to configured Debian mirrors for packages and public OCI registries for the
+pinned OpenVSCode/Nginx images. QEMU still uses user-mode networking with SSH forwarding bound
+only to `127.0.0.1`; no host bridge, route, or firewall is configured. The test Caddy route uses
+internal TLS and does not contact an external ACME authority. The harness emits a warning before
+enabling guest egress. Standalone guest scripts default to offline and reject package installs or
+image pulls when prerequisites are absent.

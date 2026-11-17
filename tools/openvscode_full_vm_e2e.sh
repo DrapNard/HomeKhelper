@@ -13,6 +13,8 @@ readonly caddy_port="${HOMEKHELPER_OPENVSCODE_E2E_CADDY_PORT:-8443}"
 readonly guest_dashboard_origin="https://dashboard.homekhelper.test:$caddy_port"
 readonly dashboard_origin="${HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN:-https://dashboard.homekhelper.test:$public_port}"
 readonly host_client="${HOMEKHELPER_OPENVSCODE_E2E_HOST_CLIENT:-0}"
+readonly offline_mode="${HOMEKHELPER_VM_OFFLINE:-1}"
+readonly allow_external_network="${HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0}"
 readonly image='gitpod/openvscode-server@sha256:5e7b8750749f282940a799ed59ccd02fac698ef6744f9113ac01c0ef8e76485e'
 readonly caddyfile='/etc/caddy/Caddyfile'
 readonly override='/etc/systemd/system/homekhelperd.service.d/openvscode-e2e.conf'
@@ -174,6 +176,23 @@ esac
   printf '%s\n' 'HOMEKHELPER_OPENVSCODE_E2E_HOST_CLIENT must be 0 or 1.' >&2
   exit 2
 }
+[[ $offline_mode == 0 || $offline_mode == 1 ]] || {
+  printf '%s\n' 'HOMEKHELPER_VM_OFFLINE must be 0 or 1.' >&2
+  exit 2
+}
+[[ $allow_external_network == 0 || $allow_external_network == 1 ]] || {
+  printf '%s\n' 'HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK must be 0 or 1.' >&2
+  exit 2
+}
+if [[ $offline_mode == 0 && $allow_external_network != 1 ]]; then
+  printf '%s\n' 'External guest access requires HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1.' >&2
+  exit 2
+fi
+if [[ $offline_mode == 0 ]]; then
+  printf '%s\n' \
+    'WARNING: the guest can contact configured Debian mirrors and public OCI registries to pull the pinned OpenVSCode image.' \
+    'The test Caddy route uses internal TLS; it does not need an external ACME certificate authority.' >&2
+fi
 : "${HOMEKHELPER_OPENVSCODE_E2E_PASSWORD:?supply the disposable guest administrator password}"
 if [[ $host_client == 0 ]]; then
   readonly browser_helper='/tmp/ui_browser_vm_e2e.py'
@@ -230,6 +249,10 @@ if [[ ! -f $caddyfile || -L $caddyfile ]]; then
   printf '%s\n' 'Expected a regular guest Caddyfile before the OpenVSCode E2E.' >&2
   exit 1
 fi
+if [[ $offline_mode == 1 ]] && ! command -v caddy >/dev/null; then
+  printf '%s\n' 'Offline OpenVSCode E2E requires Caddy to be preinstalled in the guest.' >&2
+  exit 2
+fi
 if "$runtime" ps --all --format '{{.Names}}' | grep --quiet '^hk-openvscode-'; then
   printf '%s\n' 'Refusing to run while an OpenVSCode container already exists in the guest.' >&2
   exit 1
@@ -240,7 +263,13 @@ for port in "$caddy_port" 39001 39002; do
     exit 1
   fi
 done
-"$runtime" image inspect "$image" >/dev/null 2>&1 || "$runtime" pull "$image"
+if ! "$runtime" image inspect "$image" >/dev/null 2>&1; then
+  if [[ $offline_mode == 1 ]]; then
+    printf 'Offline OpenVSCode E2E requires the pinned image preloaded: %s\n' "$image" >&2
+    exit 2
+  fi
+  "$runtime" pull "$image"
+fi
 
 cp --preserve=mode,ownership -- "$caddyfile" "$caddy_backup"
 caddy_existed=true

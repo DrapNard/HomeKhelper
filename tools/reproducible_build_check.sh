@@ -28,12 +28,83 @@ readonly target_a="$temporary_root/target-a"
 readonly target_b="$temporary_root/target-b"
 
 mkdir -m 0700 -- "$source_a" "$source_b" "$target_a" "$target_b"
-"$source_root/tools/reproducible_archive.sh" "$source_root" "$archive" \
-    .cargo .github crates data modules packaging tools web \
-    .editorconfig Cargo.lock Cargo.toml Makefile package-lock.json package.json \
+archive_entries=(.cargo .github crates modules packaging tools web)
+if [[ -d $source_root/data && ! -L $source_root/data ]]; then
+    archive_entries+=(data)
+fi
+archive_entries+=(
+    .editorconfig Cargo.lock Cargo.toml Makefile package-lock.json package.json
     rust-toolchain.toml rustfmt.toml
+)
+"$source_root/tools/reproducible_archive.sh" "$source_root" "$archive" "${archive_entries[@]}"
 tar --extract --file "$archive" --directory "$source_a"
 tar --extract --file "$archive" --directory "$source_b"
+
+if [[ -n $remote_target ]]; then
+    readonly source_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
+    readonly local_rustc=$(cd -- "$source_a" && rustc --version)
+    readonly local_cargo=$(cd -- "$source_a" && cargo --version)
+    readonly local_host=$(cd -- "$source_a" && rustc -vV | sed -n 's/^host: //p')
+    readonly pinned_channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$source_a/rust-toolchain.toml" | head -n 1)
+    readonly local_rustc_version=${local_rustc#rustc }
+    readonly local_machine_id=$(cat /etc/machine-id 2>/dev/null || true)
+    readonly local_rustc_b64=$(printf '%s' "$local_rustc" | base64 | tr -d '\n')
+    readonly local_cargo_b64=$(printf '%s' "$local_cargo" | base64 | tr -d '\n')
+
+    [[ $source_archive_sha256 =~ ^[a-f0-9]{64}$ && -n $local_host ]]
+    if [[ ! $pinned_channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || \
+        $local_rustc_version != "$pinned_channel"* ]]; then
+        printf 'local rustc does not match pinned toolchain channel %s: %s\n' \
+            "${pinned_channel:-missing}" "$local_rustc" >&2
+        exit 1
+    fi
+    if [[ ! $local_machine_id =~ ^[a-f0-9]{32}$ ]]; then
+        printf '%s\n' 'cannot verify a distinct remote machine: local /etc/machine-id is unavailable or invalid' >&2
+        exit 1
+    fi
+
+    remote_machine_id=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
+        'cat /etc/machine-id')
+    if [[ ! $remote_machine_id =~ ^[a-f0-9]{32}$ || $remote_machine_id == "$local_machine_id" ]]; then
+        printf '%s\n' 'cross-host reproducibility NOT VERIFIED; SSH target does not identify a distinct Linux machine' >&2
+        exit 1
+    fi
+
+    remote_rustc=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
+        'if command -v rustc >/dev/null 2>&1; then rustc --version; else printf __MISSING_RUSTC__; fi')
+    if [[ $remote_rustc == __MISSING_RUSTC__ ]]; then
+        printf 'remote builder %s has no rustc available to its non-interactive SSH session; install the pinned %s toolchain\n' \
+            "$remote_target" "$pinned_channel" >&2
+        exit 1
+    fi
+    if [[ $remote_rustc != "$local_rustc" ]]; then
+        printf 'remote rustc differs from the pinned local compiler\n  local:  %s\n  remote: %s\n' \
+            "$local_rustc" "$remote_rustc" >&2
+        exit 1
+    fi
+
+    remote_cargo=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
+        'if command -v cargo >/dev/null 2>&1; then cargo --version; else printf __MISSING_CARGO__; fi')
+    if [[ $remote_cargo == __MISSING_CARGO__ ]]; then
+        printf 'remote builder %s has no cargo available to its non-interactive SSH session\n' \
+            "$remote_target" >&2
+        exit 1
+    fi
+    if [[ $remote_cargo != "$local_cargo" ]]; then
+        printf 'remote cargo differs from the local pinned Cargo\n  local:  %s\n  remote: %s\n' \
+            "$local_cargo" "$remote_cargo" >&2
+        exit 1
+    fi
+
+    remote_host=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
+        "rustc -vV | sed -n 's/^host: //p'")
+    if [[ $remote_host != "$local_host" ]]; then
+        printf 'remote rustc host triple differs from the local builder\n  local:  %s\n  remote: %s\n' \
+            "$local_host" "$remote_host" >&2
+        exit 1
+    fi
+fi
 
 build_release_pair() {
     local workspace=$1
@@ -79,26 +150,6 @@ if [[ -z $remote_target ]]; then
     exit 0
 fi
 
-readonly source_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
-readonly local_rustc=$(rustc --version)
-readonly local_cargo=$(cargo --version)
-readonly local_host=$(rustc -vV | sed -n 's/^host: //p')
-readonly local_machine_id=$(cat /etc/machine-id 2>/dev/null || true)
-readonly local_rustc_b64=$(printf '%s' "$local_rustc" | base64 | tr -d '\n')
-readonly local_cargo_b64=$(printf '%s' "$local_cargo" | base64 | tr -d '\n')
-[[ $source_archive_sha256 =~ ^[a-f0-9]{64}$ && -n $local_host ]]
-if [[ ! $local_machine_id =~ ^[a-f0-9]{32}$ ]]; then
-    printf '%s\n' 'cannot verify a distinct remote machine: local /etc/machine-id is unavailable or invalid' >&2
-    exit 1
-fi
-
-remote_machine_id=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
-    'cat /etc/machine-id')
-if [[ ! $remote_machine_id =~ ^[a-f0-9]{32}$ || $remote_machine_id == "$local_machine_id" ]]; then
-    printf '%s\n' 'cross-host reproducibility NOT VERIFIED; SSH target does not identify a distinct Linux machine' >&2
-    exit 1
-fi
-
 remote_temporary_root=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
     'mktemp -d /tmp/homekhelper-reproducible-build.XXXXXXXX')
 if [[ ! $remote_temporary_root =~ ^/tmp/homekhelper-reproducible-build\.[A-Za-z0-9]+$ ]]; then
@@ -120,6 +171,9 @@ expected_host=$5
 archive="$temporary_root/source.tar"
 workspace="$temporary_root/source"
 target="$temporary_root/target"
+remote_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, cpus, /[-,]/); print cpus[1] }' /proc/self/status)
+command -v taskset >/dev/null
+[[ $remote_cpu =~ ^[0-9]+$ ]]
 
 actual_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
 [[ $actual_archive_sha256 == "$expected_archive_sha256" ]]
@@ -130,7 +184,8 @@ mkdir -m 0700 -- "$workspace" "$target"
 tar --extract --file "$archive" --directory "$workspace"
 (
     cd -- "$workspace"
-    CARGO_BUILD_JOBS=1 \
+    taskset -c "$remote_cpu" env \
+        CARGO_BUILD_JOBS=1 \
         CARGO_TARGET_DIR="$target" \
         RUSTFLAGS="--remap-path-prefix=$workspace=/homekhelper/source" \
         SOURCE_DATE_EPOCH=1 \

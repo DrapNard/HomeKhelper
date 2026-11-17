@@ -1169,4 +1169,43 @@ assert.ok(
   networkConfirmationSet >= 0,
   'browser decommission flow supplies its required network confirmation before mutation',
 );
+const migrationFlowStart = app.indexOf('async function reconcileComposeWorkloads(');
+const migrationFlowEnd = app.indexOf('\nfunction ', migrationFlowStart);
+assert.ok(migrationFlowStart >= 0 && migrationFlowEnd > migrationFlowStart);
+const storageMigrationFlow = app.slice(migrationFlowStart, migrationFlowEnd);
+const migrationPreflight = storageMigrationFlow.indexOf('preflightComposeReconciliation(');
+const migrationElevation = storageMigrationFlow.indexOf('await confirmAdministratorElevation()');
+const networkMutation = storageMigrationFlow.indexOf("pluginOperation(runtimePlugin, 'ensure_network'");
+assert.ok(
+  migrationPreflight >= 0 && migrationElevation > migrationPreflight && networkMutation > migrationElevation,
+  'Compose volume migration completes read-only preflight and fresh elevation before creating networks',
+);
+assert.ok(storageMigrationFlow.includes('updateCatalogWorkloadWithRollback('));
+assert.ok(storageMigrationFlow.includes('onMigrationProgress'));
+const catalogUpdateStart = app.indexOf('async function updateCatalogWorkloadWithRollback(');
+const catalogUpdateEnd = app.indexOf('\nfunction ', catalogUpdateStart);
+assert.ok(catalogUpdateStart >= 0 && catalogUpdateEnd > catalogUpdateStart);
+const catalogUpdateFlow = app.slice(catalogUpdateStart, catalogUpdateEnd);
+const storageCopyPreflight = catalogUpdateFlow.indexOf("'preflight_managed_volume_copy'");
+const elevationBeforeReplacement = catalogUpdateFlow.indexOf('await confirmAdministratorElevation()');
+const catalogWorkloadStop = catalogUpdateFlow.indexOf("pluginOperation(runtimePlugin, 'stop'");
+assert.ok(
+  storageCopyPreflight >= 0 &&
+    elevationBeforeReplacement > storageCopyPreflight &&
+    catalogWorkloadStop > elevationBeforeReplacement,
+  'catalog migration preflights storage, confirms elevation, then stops the old workload',
+);
+const volumePlan = functionSource('managedVolumeRootMigrations');
+assert.ok(volumePlan.includes('source_root: sourceRoot'));
+assert.ok(volumePlan.includes('target_root: targetRoot'));
+const catalogMigrationUi = asyncFunctionSource('renderInstalledStackComposeEditor');
+assert.ok(catalogMigrationUi.includes('APPLY STACK VOLUMES ${stack.id}'));
+assert.ok(catalogMigrationUi.includes('aria-live'));
+assert.ok(catalogMigrationUi.includes('Source data is retained'));
+const catalogAppEditor = functionSource('renderCatalogPackageEditor');
+assert.ok(catalogAppEditor.includes('migrationDetails'));
+assert.ok(catalogAppEditor.includes('the source data is retained'));
+assert.ok(app.includes("pluginId === 'storage.core'"));
+assert.ok(app.includes("'retire_managed_volume'"));
+assert.ok(app.includes("headers['x-homekhelper-host-access-token']"));
 console.log('Admin user/group/ACL interaction and mobile checks passed');

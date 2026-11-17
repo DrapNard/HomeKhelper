@@ -7,6 +7,8 @@ readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
 readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
+readonly offline_mode="${HOMEKHELPER_VM_OFFLINE:-1}"
+readonly allow_external_network="${HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0}"
 readonly reuse_build_artifacts="${HOMEKHELPER_VM_REUSE_BUILD_ARTIFACTS:-0}"
 readonly build_target_directory="${CARGO_TARGET_DIR:-target}"
 readonly guest_binary="/tmp/homekhelper-privileged-external-firewall-e2e-$$"
@@ -15,6 +17,22 @@ readonly guest_binary="/tmp/homekhelper-privileged-external-firewall-e2e-$$"
     printf '%s\n' 'HOMEKHELPER_VM_REUSE_BUILD_ARTIFACTS must be 0 or 1' >&2
     exit 2
 }
+[[ $offline_mode == 0 || $offline_mode == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_VM_OFFLINE must be 0 or 1' >&2
+    exit 2
+}
+[[ $allow_external_network == 0 || $allow_external_network == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK must be 0 or 1' >&2
+    exit 2
+}
+if [[ $offline_mode == 0 && $allow_external_network != 1 ]]; then
+    printf '%s\n' 'External guest access requires HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1.' >&2
+    exit 2
+fi
+if [[ $offline_mode == 0 ]]; then
+    printf '%s\n' \
+        'WARNING: the guest firewall fixture may contact configured Debian mirrors to install iptables.' >&2
+fi
 
 for path in "$ssh_key" "$ssh_known_hosts"; do
     [[ -r $path ]] || { printf 'disposable Debian guest credential missing: %s\n' "$path" >&2; exit 2; }
@@ -108,8 +126,17 @@ cleanup() {
 trap cleanup EXIT
 chmod 0755 "$helper"
 
-apt-get update --quiet
-apt-get install --yes --quiet iptables
+if [[ $offline_mode == 1 ]]; then
+    for command in iptables iptables-save ip6tables-save; do
+        command -v "$command" >/dev/null || {
+            printf 'offline firewall E2E requires preinstalled executable: %s\n' "$command" >&2
+            exit 2
+        }
+    done
+else
+    apt-get update --quiet
+    apt-get install --yes --quiet iptables
+fi
 
 # The gate installs only the privileged helper binary, not the full HomeKhelper package. Mirror
 # just the installer's low-privilege account and root-owned state directory so the ownership

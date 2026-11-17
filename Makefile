@@ -38,6 +38,7 @@ docs-check:
 
 # Compare optimized daemon and generation-builder binaries from independent source directories.
 reproducibility-check:
+	bash tools/reproducible_build_check_test.sh
 	bash tools/reproducible_build_check.sh
 
 # This is the safe, host-independent release gate.  Destructive/integration gates remain

@@ -3,10 +3,33 @@
 set -euo pipefail
 
 runtime="${HOMEKHELPER_OPENVSCODE_E2E_RUNTIME:-docker}"
+readonly offline_mode="${HOMEKHELPER_VM_OFFLINE:-1}"
+readonly allow_external_network="${HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0}"
 case "$runtime" in
   docker|podman) ;;
   *) printf '%s\n' 'HOMEKHELPER_OPENVSCODE_E2E_RUNTIME must be docker or podman.' >&2; exit 2 ;;
 esac
+[[ $offline_mode == 0 || $offline_mode == 1 ]] || {
+  printf '%s\n' 'HOMEKHELPER_VM_OFFLINE must be 0 or 1.' >&2
+  exit 2
+}
+[[ $allow_external_network == 0 || $allow_external_network == 1 ]] || {
+  printf '%s\n' 'HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK must be 0 or 1.' >&2
+  exit 2
+}
+if [[ $offline_mode == 0 && $allow_external_network != 1 ]]; then
+  printf '%s\n' 'External guest access requires HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1.' >&2
+  exit 2
+fi
+if [[ $offline_mode == 0 ]]; then
+  printf '%s\n' \
+    'WARNING: external guest networking is enabled; building this fixture may pull its base image from Docker Hub.' >&2
+else
+  "$runtime" image inspect docker.io/library/nginx:1.27.2-alpine >/dev/null 2>&1 || {
+    printf '%s\n' 'Offline OpenVSCode runtime E2E requires the nginx base image preloaded.' >&2
+    exit 2
+  }
+fi
 
 readonly registry_root="$(mktemp -d /tmp/homekhelper-openvscode-registry.XXXXXX)"
 readonly registry_config="$registry_root/config.yml"
