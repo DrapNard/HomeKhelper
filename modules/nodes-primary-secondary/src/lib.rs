@@ -3,7 +3,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_module_nodes::{NodeMode, configured_mode};
+use homekhelper_module_nodes::{NodeMode, PrimaryAuthorityRegistry, configured_mode};
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
@@ -11,29 +11,49 @@ use homekhelper_plugin_api::{
 use homekhelper_state::StateStore;
 use std::sync::RwLock;
 
-#[derive(Default)]
 pub struct NodesPrimarySecondaryPlugin {
     state: RwLock<Option<StateStore>>,
+    authority_registry: std::sync::Arc<PrimaryAuthorityRegistry>,
+}
+
+impl Default for NodesPrimarySecondaryPlugin {
+    fn default() -> Self {
+        Self {
+            state: RwLock::new(None),
+            authority_registry: std::sync::Arc::new(PrimaryAuthorityRegistry::default()),
+        }
+    }
 }
 
 impl NodesPrimarySecondaryPlugin {
+    pub fn with_authority_registry(registry: std::sync::Arc<PrimaryAuthorityRegistry>) -> Self {
+        Self {
+            state: RwLock::new(None),
+            authority_registry: registry,
+        }
+    }
+
     /// Leadership is deliberately fixed until the cluster has a real, independently enforced
     /// fencing provider. Local SQLite state cannot safely arbitrate authority after a partition:
     /// two isolated nodes could otherwise both believe they are the primary.
-    fn leadership_status() -> serde_json::Value {
-        serde_json::json!({
+    fn leadership_status(&self) -> Result<serde_json::Value> {
+        let readiness = self.authority_registry.readiness()?;
+        Ok(serde_json::json!({
             "authority_model": "fixed_primary",
             "automatic_transfer": false,
             "manual_fencing_first": true,
-            "transfer_supported": false,
-            "transfer_state": "blocked_no_fencing_provider",
+            "transfer_supported": readiness.transfer_supported,
+            "transfer_state": if readiness.transfer_supported { "ready_for_coordinated_transfer" } else { "blocked_provider_or_coordinator_missing" },
             "fencing_provider_contract": "PrimaryFencingProvider",
+            "fencing_provider_id": readiness.fencing_provider_id.clone(),
+            "quorum_provider_id": readiness.quorum_provider_id.clone(),
+            "policy_mutation_guard_ready": readiness.mutation_guard_ready,
             "requires_all_member_acknowledgements": true,
-            "quorum": "unavailable",
-            "fencing": "unavailable",
+            "quorum": if readiness.quorum_provider_id.is_some() { "registered" } else { "unavailable" },
+            "fencing": if readiness.fencing_provider_id.is_some() { "registered" } else { "unavailable" },
             "recovery": "restore_configured_primary",
-            "reason": "leadership transfer is disabled until quorum and external fencing are available"
-        })
+            "reason": readiness.reason
+        }))
     }
 
     fn status(&self) -> Result<serde_json::Value> {
@@ -50,18 +70,18 @@ impl NodesPrimarySecondaryPlugin {
                     "mode": "primary_secondary",
                     "local_node_id": configuration.local_node_id,
                     "primary_node_id": configuration.master_node_id,
-                    "leadership": Self::leadership_status()
+                    "leadership": self.leadership_status()?
                 }))
             }
             Some(_) => Ok(serde_json::json!({
                 "configured": false,
                 "reason": "nodes.core is configured for mesh mode",
-                "leadership": Self::leadership_status()
+                "leadership": self.leadership_status()?
             })),
             None => Ok(serde_json::json!({
                 "configured": false,
                 "reason": "nodes.core has no configuration",
-                "leadership": Self::leadership_status()
+                "leadership": self.leadership_status()?
             })),
         }
     }
@@ -171,7 +191,7 @@ mod tests {
         assert_eq!(status["leadership"]["transfer_supported"], false);
         assert_eq!(
             status["leadership"]["transfer_state"],
-            "blocked_no_fencing_provider"
+            "blocked_provider_or_coordinator_missing"
         );
         assert_eq!(
             status["leadership"]["fencing_provider_contract"],

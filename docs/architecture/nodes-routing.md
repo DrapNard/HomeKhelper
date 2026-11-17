@@ -52,20 +52,23 @@ If the primary is permanently lost, the cluster remains fail-closed for policy a
 automatic leadership transfer and conflict resolution between competing primaries are not yet
 implemented. The `nodes.primary-secondary` status response reports this explicitly with
 `leadership.authority_model = fixed_primary`, `automatic_transfer = false`, and
-`transfer_state = blocked_no_fencing_provider`; quorum and fencing are marked unavailable. The
-status also identifies the `PrimaryFencingProvider` contract, says manual transfer must be
-fencing-first, and requires every configured member to acknowledge the transition. Recovery is to
-restore the configured primary. A future transfer must include an independently enforced quorum
-and persistent fencing mechanism; SQLite state on individual nodes cannot prevent a partitioned
-former primary from continuing to act as an authority.
+`transfer_state = blocked_provider_or_coordinator_missing`; quorum and fencing availability are
+reported separately from transfer support. The status identifies the `PrimaryFencingProvider`
+contract, says manual transfer must be fencing-first, and requires every configured member to
+acknowledge the transition. Recovery is to restore the configured primary. A future transfer must
+include an independently enforced quorum, persistent fencing, and a coordinator; SQLite state on
+individual nodes cannot prevent a partitioned former primary from continuing to act as an authority.
 
-`homekhelper-module-nodes` defines the typed request/receipt and `PrimaryFencingProvider` adapter
-contract. A provider must fence the old primary persistently across provider/host reboot, verify a
-receipt bound to cluster, old/new primary, monotonic epoch and one-use operation ID (`validate`
-and `validate_binding` enforce the common fields), and block a fenced node before it may act as
-policy authority. The contract is not wired to a concrete provider or the core policy enforcement
-path yet, so the API reports transfer unsupported and accepts no manual assertion that a machine
-is powered off. There is no quorum implementation today.
+`homekhelper-module-nodes` defines the typed request/receipt, injectable quorum/fencing registry,
+and `PrimaryFencingProvider` adapter contract. Linux startup registers the registry with the core
+`PolicyEngine`; ACL writes and primary-snapshot replacement call its synchronous guard inside the
+same SQLite transaction. Version 2 snapshots bind an optional provider-authenticated authority
+lease and epoch into the primary signature. Once a provider/lease is provisioned, missing, stale,
+expired, or fenced authority rejects both local writes and replicated snapshots. With neither a
+provider nor a lease configured, existing fixed-primary writes and policy replication continue.
+A provider must fence a node persistently across provider/host reboot and validate a quorum-backed
+current epoch. The interface is injectable, but no concrete quorum/fencing provider or transfer
+coordinator is registered; automatic and manual leadership transfer remain unsupported.
 
 ## Same-origin HTTP and WebSocket application proxy
 

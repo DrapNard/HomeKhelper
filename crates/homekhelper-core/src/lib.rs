@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_auth::{AuthService, Subject};
 use homekhelper_events::{Event, EventBus};
@@ -26,6 +26,8 @@ const ACL_REVISION_KEY: &str = "revision";
 // policy mode by avoiding the Nodes operation API.
 const NODE_CONFIGURATION_NAMESPACE: &str = "nodes.config";
 const NODE_CONFIGURATION_KEY: &str = "current";
+pub const NODE_AUTHORITY_STATE_NAMESPACE: &str = "nodes.authority";
+pub const NODE_AUTHORITY_STATE_KEY: &str = "current";
 const AUDIT_NAMESPACE: &str = "audit.records";
 const AUDIT_RETENTION: usize = 10_000;
 const MAX_AUDIT_SUBJECT_CHARS: usize = 128;
@@ -72,6 +74,50 @@ pub struct AclRule {
     pub resource: String,
     pub action: String,
     pub effect: AclEffect,
+}
+
+/// Last locally accepted authority lease for policy writes. The node provider writes this only
+/// after validating a quorum provider's signed/verified lease. A guard still revalidates the
+/// current lease and fencing state inside the policy mutation transaction.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyAuthorityState {
+    pub version: u32,
+    pub cluster_id: String,
+    pub local_node_id: String,
+    pub authority_epoch: u64,
+    pub lease_expires_at_unix_seconds: u64,
+    pub provider_id: String,
+    /// Provider-authenticated certificate/proof; never accepted from a user API request.
+    pub provider_proof: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyReplicaAuthority<'a> {
+    pub authority_node_id: &'a str,
+    pub lease: Option<&'a PolicyAuthorityState>,
+}
+
+/// Immutable authority facts read in the same SQLite transaction as an ACL mutation. Providers
+/// must reject expired/stale leases and nodes they have persistently fenced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyMutationAuthorityContext {
+    pub mode: String,
+    pub local_node_id: String,
+    pub primary_node_id: String,
+    /// Node whose authority is being exercised. For local ACL edits this is the local primary;
+    /// for a replicated policy snapshot this is the snapshot's configured source primary.
+    pub authority_node_id: String,
+    pub replicated_snapshot: bool,
+    pub lease: Option<PolicyAuthorityState>,
+}
+
+/// Synchronous hook for a verified quorum/fencing registry. It runs in the policy transaction,
+/// so the authority state cannot change between validation and commit. With no provisioned
+/// authority provider, the existing fixed-primary behavior is retained.
+pub trait PolicyMutationAuthorityGuard: Send + Sync {
+    fn id(&self) -> &str;
+    fn check_policy_mutation(&self, context: &PolicyMutationAuthorityContext) -> Result<()>;
 }
 
 /// Performance budgets are architectural targets, not release guarantees.
@@ -375,6 +421,7 @@ pub struct PolicyEngine {
     // Policy providers are registered rarely and read frequently. A std RwLock keeps
     // the idle footprint smaller than a concurrent map and no lock is held over await.
     providers: RwLock<HashMap<String, Arc<dyn PolicyProvider>>>,
+    mutation_authority_guards: RwLock<HashMap<String, Arc<dyn PolicyMutationAuthorityGuard>>>,
     state: StateStore,
     events: EventBus,
 }
@@ -384,7 +431,11 @@ pub struct PolicyEngine {
 /// runs inside the same SQLite transaction as each ordinary ACL mutation, so a concurrent node
 /// mode change cannot race a write through the guard. Signed snapshots use the dedicated atomic
 /// replacement API after the Nodes provider verifies their authority and sequence.
-fn ensure_policy_mutation_authority(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+fn ensure_policy_mutation_authority(
+    transaction: &rusqlite::Transaction<'_>,
+    guards: &[Arc<dyn PolicyMutationAuthorityGuard>],
+    replica_authority: Option<(&str, Option<&PolicyAuthorityState>)>,
+) -> Result<()> {
     let configuration: Option<String> = transaction
         .query_row(
             "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
@@ -393,6 +444,35 @@ fn ensure_policy_mutation_authority(transaction: &rusqlite::Transaction<'_>) -> 
         )
         .optional()?;
     let Some(configuration) = configuration else {
+        let authority_lease_exists = transaction
+            .query_row(
+                "SELECT 1 FROM kv WHERE namespace=?1 AND key=?2",
+                (NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY),
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if authority_lease_exists || replica_authority.is_some_and(|(_, lease)| lease.is_some()) {
+            return Err(anyhow!(
+                "replicated authority or lease exists without a valid Nodes configuration; ACL writes are disabled"
+            ));
+        }
+        let context = PolicyMutationAuthorityContext {
+            mode: "unconfigured".into(),
+            local_node_id: String::new(),
+            primary_node_id: String::new(),
+            authority_node_id: String::new(),
+            replicated_snapshot: false,
+            lease: None,
+        };
+        for guard in guards {
+            guard.check_policy_mutation(&context).with_context(|| {
+                format!(
+                    "policy mutation authority guard `{}` denied the write",
+                    guard.id()
+                )
+            })?;
+        }
         return Ok(());
     };
     let configuration: serde_json::Value = serde_json::from_str(&configuration)
@@ -402,7 +482,10 @@ fn ensure_policy_mutation_authority(transaction: &rusqlite::Transaction<'_>) -> 
         .and_then(serde_json::Value::as_str)
         .context("stored Nodes mode is invalid; ACL writes are disabled")?;
     match mode {
-        "mesh" => Ok(()),
+        "mesh" if replica_authority.is_none() => Ok(()),
+        "mesh" => Err(anyhow!(
+            "primary-secondary policy snapshots cannot be imported in mesh mode"
+        )),
         "master_slave" => {
             let local_node_id = configuration
                 .get("local_node_id")
@@ -414,18 +497,97 @@ fn ensure_policy_mutation_authority(transaction: &rusqlite::Transaction<'_>) -> 
                 .and_then(serde_json::Value::as_str)
                 .filter(|value| !value.is_empty())
                 .context("stored primary node identity is invalid; ACL writes are disabled")?;
-            if local_node_id == primary_node_id {
-                Ok(())
-            } else {
-                Err(anyhow!(
-                    "ACL policy is read-only on secondary node {local_node_id}; configured primary {primary_node_id} is the sole policy authority"
-                ))
+            let (authority_node_id, lease, replicated_snapshot) = match replica_authority {
+                Some((authority_node_id, lease)) => {
+                    if local_node_id == primary_node_id {
+                        bail!("the primary node must not import a remote policy snapshot")
+                    }
+                    if authority_node_id != primary_node_id {
+                        bail!("policy snapshot authority is not the configured primary")
+                    }
+                    if lease.is_none() {
+                        let authority_lease_exists = transaction
+                            .query_row(
+                                "SELECT 1 FROM kv WHERE namespace=?1 AND key=?2",
+                                (NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY),
+                                |_| Ok(()),
+                            )
+                            .optional()?
+                            .is_some();
+                        if authority_lease_exists {
+                            bail!("policy snapshot is missing its current authority epoch proof")
+                        }
+                    }
+                    (authority_node_id.to_owned(), lease.cloned(), true)
+                }
+                None if local_node_id == primary_node_id => {
+                    let lease = transaction
+                        .query_row(
+                            "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                            (NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY),
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .map(|value| {
+                            serde_json::from_str::<PolicyAuthorityState>(&value).context(
+                                "stored node authority lease is invalid; ACL writes are disabled",
+                            )
+                        })
+                        .transpose()?;
+                    (local_node_id.to_owned(), lease, false)
+                }
+                None => {
+                    return Err(anyhow!(
+                        "ACL policy is read-only on secondary node {local_node_id}; configured primary {primary_node_id} is the sole policy authority"
+                    ));
+                }
+            };
+            let context = PolicyMutationAuthorityContext {
+                mode: mode.to_owned(),
+                local_node_id: local_node_id.to_owned(),
+                primary_node_id: primary_node_id.to_owned(),
+                authority_node_id,
+                replicated_snapshot,
+                lease,
+            };
+            if context.lease.as_ref().is_some_and(|lease| {
+                lease.version != 1
+                    || lease.cluster_id.is_empty()
+                    || lease.local_node_id != context.authority_node_id
+                    || lease.authority_epoch == 0
+                    || lease.lease_expires_at_unix_seconds <= unix_time_now()
+                    || lease.provider_id.is_empty()
+                    || lease.provider_proof.is_empty()
+            }) {
+                return Err(anyhow!(
+                    "policy authority lease is stale or does not match its authority node; ACL writes are disabled"
+                ));
             }
+            if context.lease.is_some() && guards.is_empty() {
+                return Err(anyhow!(
+                    "node authority lease exists but no quorum/fencing guard is registered; ACL writes are disabled"
+                ));
+            }
+            for guard in guards {
+                guard.check_policy_mutation(&context).with_context(|| {
+                    format!(
+                        "policy mutation authority guard `{}` denied the write",
+                        guard.id()
+                    )
+                })?;
+            }
+            Ok(())
         }
         _ => Err(anyhow!(
             "stored Nodes mode is unsupported; ACL writes are disabled"
         )),
     }
+}
+
+fn unix_time_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 impl PolicyEngine {
@@ -436,16 +598,56 @@ impl PolicyEngine {
     pub fn with_events(state: StateStore, events: EventBus) -> Self {
         Self {
             providers: RwLock::new(HashMap::new()),
+            mutation_authority_guards: RwLock::new(HashMap::new()),
             state,
             events,
         }
     }
 
+    /// Register a provider-backed policy mutation guard. Guards are consulted inside the same
+    /// SQLite transaction that commits ACL changes. Duplicate provider ids fail closed.
+    pub fn register_mutation_authority_guard(
+        &self,
+        guard: Arc<dyn PolicyMutationAuthorityGuard>,
+    ) -> Result<()> {
+        let id = guard.id();
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(anyhow!("policy mutation authority guard id is invalid"));
+        }
+        let mut guards = self
+            .mutation_authority_guards
+            .write()
+            .map_err(|_| anyhow!("policy mutation authority guard registry is poisoned"))?;
+        if guards.contains_key(id) {
+            return Err(anyhow!(
+                "policy mutation authority guard `{id}` is already registered"
+            ));
+        }
+        guards.insert(id.to_owned(), guard);
+        Ok(())
+    }
+
+    fn mutation_authority_guards(&self) -> Result<Vec<Arc<dyn PolicyMutationAuthorityGuard>>> {
+        let guards = self
+            .mutation_authority_guards
+            .read()
+            .map_err(|_| anyhow!("policy mutation authority guard registry is poisoned"))?;
+        let mut guards: Vec<_> = guards.values().cloned().collect();
+        guards.sort_by(|left, right| left.id().cmp(right.id()));
+        Ok(guards)
+    }
+
     pub fn upsert_rule(&self, rule: &AclRule) -> Result<()> {
         validate_acl_rule(rule)?;
         let serialized = serde_json::to_string(rule)?;
+        let guards = self.mutation_authority_guards()?;
         let revision = self.state.transaction(|transaction| {
-            ensure_policy_mutation_authority(transaction)?;
+            ensure_policy_mutation_authority(transaction, &guards, None)?;
             transaction.execute(
                 "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
                 (ACL_NAMESPACE, &rule.id, serialized),
@@ -472,8 +674,9 @@ impl PolicyEngine {
     }
 
     pub fn remove_rule(&self, id: &str) -> Result<()> {
+        let guards = self.mutation_authority_guards()?;
         let revision = self.state.transaction(|transaction| {
-            ensure_policy_mutation_authority(transaction)?;
+            ensure_policy_mutation_authority(transaction, &guards, None)?;
             let changed = transaction.execute(
                 "DELETE FROM kv WHERE namespace=?1 AND key=?2",
                 (ACL_NAMESPACE, id),
@@ -527,7 +730,7 @@ impl PolicyEngine {
     /// removed and the new set is written in one SQLite commit. This prevents a failed policy
     /// synchronization from exposing a partially-applied ACL snapshot.
     pub fn replace_rules_with_id_prefix(&self, prefix: &str, rules: &[AclRule]) -> Result<()> {
-        self.replace_rules_with_id_prefix_and_revision_inner(prefix, rules, None)
+        self.replace_rules_with_id_prefix_and_revision_inner(prefix, rules, None, None)
     }
 
     /// Atomically replace a provider-owned rule set and persist a monotonic source revision.
@@ -541,23 +744,31 @@ impl PolicyEngine {
         revision_key: &str,
         revision: u64,
     ) -> Result<()> {
-        for (label, value) in [
-            ("revision namespace", revision_namespace),
-            ("revision key", revision_key),
-        ] {
-            if value.is_empty()
-                || value.len() > 128
-                || !value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-            {
-                return Err(anyhow!("{label} must be a portable identifier"));
-            }
-        }
+        validate_policy_revision_key(revision_namespace, revision_key)?;
         self.replace_rules_with_id_prefix_and_revision_inner(
             prefix,
             rules,
             Some((revision_namespace, revision_key, revision)),
+            None,
+        )
+    }
+
+    pub fn replace_rules_with_id_prefix_at_revision_from_authority(
+        &self,
+        prefix: &str,
+        rules: &[AclRule],
+        revision_namespace: &str,
+        revision_key: &str,
+        revision: u64,
+        authority: PolicyReplicaAuthority<'_>,
+    ) -> Result<()> {
+        validate_policy_revision_key(revision_namespace, revision_key)?;
+        validate_node_policy_authority_id(authority.authority_node_id)?;
+        self.replace_rules_with_id_prefix_and_revision_inner(
+            prefix,
+            rules,
+            Some((revision_namespace, revision_key, revision)),
+            Some((authority.authority_node_id, authority.lease)),
         )
     }
 
@@ -566,6 +777,7 @@ impl PolicyEngine {
         prefix: &str,
         rules: &[AclRule],
         revision_checkpoint: Option<(&str, &str, u64)>,
+        replica_authority: Option<(&str, Option<&PolicyAuthorityState>)>,
     ) -> Result<()> {
         if prefix.is_empty()
             || prefix.len() > 128
@@ -591,7 +803,15 @@ impl PolicyEngine {
             serialized_rules.push((rule.id.clone(), serde_json::to_string(rule)?));
         }
 
+        let guards = self.mutation_authority_guards()?;
         let changed_revision = self.state.transaction(|transaction| {
+            let implicit_replica_authority = revision_checkpoint
+                .map(|(_, revision_key, _)| (revision_key, None));
+            ensure_policy_mutation_authority(
+                transaction,
+                &guards,
+                replica_authority.or(implicit_replica_authority),
+            )?;
             if let Some((namespace, key, revision)) = revision_checkpoint {
                 let previous_revision = {
                     let mut statement = transaction
@@ -612,8 +832,37 @@ impl PolicyEngine {
                         "policy snapshot revision is not newer than the applied revision"
                     ));
                 }
-            } else {
-                ensure_policy_mutation_authority(transaction)?;
+            }
+
+            if let Some((_, Some(lease))) = replica_authority {
+                let previous: Option<String> = transaction
+                    .query_row(
+                        "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                        (NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY),
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(previous) = previous {
+                    let previous: PolicyAuthorityState = serde_json::from_str(&previous)
+                        .context("stored authority lease is invalid")?;
+                    if previous.cluster_id != lease.cluster_id
+                        || previous.local_node_id != lease.local_node_id
+                        || lease.authority_epoch < previous.authority_epoch
+                        || (lease.authority_epoch == previous.authority_epoch
+                            && lease.lease_expires_at_unix_seconds
+                                < previous.lease_expires_at_unix_seconds)
+                    {
+                        bail!("replicated authority lease regresses persisted authority state")
+                    }
+                }
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (
+                        NODE_AUTHORITY_STATE_NAMESPACE,
+                        NODE_AUTHORITY_STATE_KEY,
+                        serde_json::to_string(lease)?,
+                    ),
+                )?;
             }
 
             let existing = {
@@ -786,6 +1035,35 @@ impl PolicyEngine {
             obligations: vec![],
         }
     }
+}
+
+fn validate_policy_revision_key(revision_namespace: &str, revision_key: &str) -> Result<()> {
+    for (label, value) in [
+        ("revision namespace", revision_namespace),
+        ("revision key", revision_key),
+    ] {
+        if value.is_empty()
+            || value.len() > 128
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(anyhow!("{label} must be a portable identifier"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_node_policy_authority_id(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(anyhow!("policy snapshot authority id is invalid"));
+    }
+    Ok(())
 }
 
 fn validate_acl_rule(rule: &AclRule) -> Result<()> {
@@ -1248,6 +1526,198 @@ mod tests {
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
+
+    struct TestMutationAuthorityGuard {
+        epoch: u64,
+        fenced: bool,
+    }
+
+    impl PolicyMutationAuthorityGuard for TestMutationAuthorityGuard {
+        fn id(&self) -> &str {
+            "test.authority"
+        }
+
+        fn check_policy_mutation(&self, context: &PolicyMutationAuthorityContext) -> Result<()> {
+            let lease = context
+                .lease
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing lease"))?;
+            if lease.authority_epoch != self.epoch {
+                return Err(anyhow!("stale authority epoch"));
+            }
+            if self.fenced {
+                return Err(anyhow!("local node is fenced"));
+            }
+            Ok(())
+        }
+    }
+
+    fn primary_authority_state(epoch: u64) -> PolicyAuthorityState {
+        PolicyAuthorityState {
+            version: 1,
+            cluster_id: "family-home".into(),
+            local_node_id: "node-a".into(),
+            authority_epoch: epoch,
+            lease_expires_at_unix_seconds: unix_time_now() + 60,
+            provider_id: "quorum.test".into(),
+            provider_proof: "signed-quorum-lease".into(),
+        }
+    }
+
+    fn configure_local_primary(state: &StateStore) {
+        state
+            .put(
+                NODE_CONFIGURATION_NAMESPACE,
+                NODE_CONFIGURATION_KEY,
+                r#"{"mode":"master_slave","local_node_id":"node-a","master_node_id":"node-a"}"#,
+            )
+            .unwrap();
+    }
+
+    fn mutation_test_rule(id: &str) -> AclRule {
+        AclRule {
+            id: id.into(),
+            priority: 10,
+            subject: AclSubject::Everyone,
+            resource: "app:media".into(),
+            action: "app.view".into(),
+            effect: AclEffect::Allow,
+        }
+    }
+
+    #[test]
+    fn primary_policy_writes_keep_legacy_behavior_until_authority_is_provisioned() {
+        let state = StateStore::open(":memory:").unwrap();
+        configure_local_primary(&state);
+        let policy = PolicyEngine::new(state);
+        policy
+            .upsert_rule(&mutation_test_rule("legacy-primary-write"))
+            .unwrap();
+        assert_eq!(policy.revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn policy_writes_reject_stale_epochs_fenced_nodes_and_missing_guards() {
+        let state = StateStore::open(":memory:").unwrap();
+        configure_local_primary(&state);
+        state
+            .put(
+                NODE_AUTHORITY_STATE_NAMESPACE,
+                NODE_AUTHORITY_STATE_KEY,
+                &serde_json::to_string(&primary_authority_state(3)).unwrap(),
+            )
+            .unwrap();
+        let policy = PolicyEngine::new(state.clone());
+        let rule = mutation_test_rule("guarded-primary-write");
+
+        assert!(policy.upsert_rule(&rule).is_err());
+        assert_eq!(policy.revision().unwrap(), 0);
+
+        policy
+            .register_mutation_authority_guard(Arc::new(TestMutationAuthorityGuard {
+                epoch: 4,
+                fenced: false,
+            }))
+            .unwrap();
+        assert!(policy.upsert_rule(&rule).is_err());
+        assert_eq!(policy.revision().unwrap(), 0);
+
+        state
+            .put(
+                NODE_AUTHORITY_STATE_NAMESPACE,
+                NODE_AUTHORITY_STATE_KEY,
+                &serde_json::to_string(&primary_authority_state(4)).unwrap(),
+            )
+            .unwrap();
+        let fenced_policy = PolicyEngine::new(state.clone());
+        fenced_policy
+            .register_mutation_authority_guard(Arc::new(TestMutationAuthorityGuard {
+                epoch: 4,
+                fenced: true,
+            }))
+            .unwrap();
+        assert!(fenced_policy.upsert_rule(&rule).is_err());
+        assert_eq!(fenced_policy.revision().unwrap(), 0);
+
+        let live_policy = PolicyEngine::new(state);
+        live_policy
+            .register_mutation_authority_guard(Arc::new(TestMutationAuthorityGuard {
+                epoch: 4,
+                fenced: false,
+            }))
+            .unwrap();
+        live_policy.upsert_rule(&rule).unwrap();
+        assert_eq!(live_policy.revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn replicated_policy_snapshots_require_primary_epoch_evidence_when_guarded() {
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                NODE_CONFIGURATION_NAMESPACE,
+                NODE_CONFIGURATION_KEY,
+                r#"{"mode":"master_slave","local_node_id":"node-b","master_node_id":"node-a"}"#,
+            )
+            .unwrap();
+        let policy = PolicyEngine::new(state);
+        policy
+            .register_mutation_authority_guard(Arc::new(TestMutationAuthorityGuard {
+                epoch: 9,
+                fenced: false,
+            }))
+            .unwrap();
+        let rule = mutation_test_rule("node-policy.replica");
+
+        // The old sequence-only path remains usable only before authority guards are provisioned.
+        assert!(
+            policy
+                .replace_rules_with_id_prefix_at_revision(
+                    "node-policy.",
+                    std::slice::from_ref(&rule),
+                    "nodes.policy-sync",
+                    "node-a",
+                    1,
+                )
+                .is_err()
+        );
+        assert_eq!(policy.revision().unwrap(), 0);
+
+        let stale_lease = primary_authority_state(8);
+        assert!(
+            policy
+                .replace_rules_with_id_prefix_at_revision_from_authority(
+                    "node-policy.",
+                    std::slice::from_ref(&rule),
+                    "nodes.policy-sync",
+                    "node-a",
+                    1,
+                    PolicyReplicaAuthority {
+                        authority_node_id: "node-a",
+                        lease: Some(&stale_lease),
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(policy.revision().unwrap(), 0);
+
+        let current_lease = primary_authority_state(9);
+        policy
+            .replace_rules_with_id_prefix_at_revision_from_authority(
+                "node-policy.",
+                std::slice::from_ref(&rule),
+                "nodes.policy-sync",
+                "node-a",
+                1,
+                PolicyReplicaAuthority {
+                    authority_node_id: "node-a",
+                    lease: Some(&current_lease),
+                },
+            )
+            .unwrap();
+        assert_eq!(policy.revision().unwrap(), 1);
+        assert_eq!(policy.rules().unwrap()[0].id, rule.id);
+    }
 
     #[tokio::test]
     async fn acl_mutations_advance_durable_revision_and_publish_after_commit() {

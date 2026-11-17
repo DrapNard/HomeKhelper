@@ -63,7 +63,7 @@ use homekhelper_module_monitoring::MonitoringPlugin;
 use homekhelper_module_nat_pcp::{PcpConfig, PcpNatProvider};
 #[cfg(target_os = "linux")]
 use homekhelper_module_network::NetworkPlugin;
-use homekhelper_module_nodes::{HttpsNodeTransport, NodesPlugin};
+use homekhelper_module_nodes::{HttpsNodeTransport, NodesPlugin, PrimaryAuthorityRegistry};
 use homekhelper_module_nodes_mesh::NodesMeshPlugin;
 use homekhelper_module_nodes_primary_secondary::NodesPrimarySecondaryPlugin;
 use homekhelper_module_notifications::NotificationsPlugin;
@@ -2267,24 +2267,31 @@ async fn main() -> Result<()> {
         }
     }
     if config.nodes_enabled {
+        let primary_authority = Arc::new(PrimaryAuthorityRegistry::default());
+        primary_authority.install_policy_guard(core.policy.as_ref())?;
         let secrets_root = config
             .state_path
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("secrets");
         core.plugins
-            .register(Arc::new(NodesPlugin::with_secret_store_and_transport(
-                Arc::from(platform_default(secrets_root)),
-                Arc::new(HttpsNodeTransport::new_with_custom_ca(
-                    config.nodes_transport_ca_certificate.as_deref(),
-                )?),
-            )))
+            .register(Arc::new(
+                NodesPlugin::with_secret_store_and_transport(
+                    Arc::from(platform_default(secrets_root)),
+                    Arc::new(HttpsNodeTransport::new_with_custom_ca(
+                        config.nodes_transport_ca_certificate.as_deref(),
+                    )?),
+                )
+                .with_primary_authority_registry(Arc::clone(&primary_authority)),
+            ))
             .await?;
         core.plugins
             .register(Arc::new(NodesMeshPlugin::default()))
             .await?;
         core.plugins
-            .register(Arc::new(NodesPrimarySecondaryPlugin::default()))
+            .register(Arc::new(
+                NodesPrimarySecondaryPlugin::with_authority_registry(primary_authority),
+            ))
             .await?;
     }
     #[cfg(target_os = "linux")]

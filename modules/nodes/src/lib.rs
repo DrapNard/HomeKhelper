@@ -2,6 +2,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use homekhelper_core::{AclRule, PolicyEngine};
+use homekhelper_core::{
+    NODE_AUTHORITY_STATE_KEY, NODE_AUTHORITY_STATE_NAMESPACE, PolicyAuthorityState,
+    PolicyMutationAuthorityContext, PolicyMutationAuthorityGuard, PolicyReplicaAuthority,
+};
 use homekhelper_events::{Event, EventBus};
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
@@ -45,7 +49,7 @@ const TRANSPORT_CONFIG_NAMESPACE: &str = "nodes.transport.config";
 pub const CONFIG_KEY: &str = "current";
 pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 3;
 pub const ENROLLMENT_REQUEST_VERSION: u32 = 1;
-pub const POLICY_SNAPSHOT_VERSION: u32 = 1;
+pub const POLICY_SNAPSHOT_VERSION: u32 = 2;
 pub const APP_OPEN_HANDOFF_VERSION: u32 = 1;
 pub const APP_PROXY_TICKET_VERSION: u32 = 2;
 pub const EMPTY_APP_PROXY_BODY_SHA256: &str =
@@ -245,6 +249,8 @@ pub struct NodePolicySnapshot {
     pub sequence: u64,
     pub issued_at_unix_seconds: u64,
     pub expires_at_unix_seconds: u64,
+    #[serde(default)]
+    pub authority_lease: Option<PolicyAuthorityState>,
     pub rules: Vec<AclRule>,
     pub signature: String,
 }
@@ -356,9 +362,270 @@ pub trait PrimaryFencingProvider: Send + Sync {
         receipt: &PrimaryTransferFenceReceipt,
     ) -> Result<()>;
 
+    /// Synchronous read of the provider's persistent fencing record, called by the central ACL
+    /// writer while its SQLite transaction is open. Implementations must not perform network I/O;
+    /// a missing, unreadable, or ambiguous record is an error and denies the policy mutation.
+    fn validate_node_policy_authority(&self, node_id: &str, authority_epoch: u64) -> Result<()>;
+
     /// Called before a node is permitted to act as policy authority. A fenced old primary must
     /// remain blocked even if it boots with stale local SQLite state.
     async fn ensure_node_unfenced(&self, node_id: &str, authority_epoch: u64) -> Result<()>;
+}
+
+/// Synchronous view of a quorum-backed authority lease. Providers verify locally cached,
+/// quorum-authenticated leases and fail closed when the epoch is stale, expired, or no longer
+/// backed by a quorum. This is deliberately separate from app endpoint routing and latency hints.
+pub trait PrimaryQuorumLeaseProvider: Send + Sync {
+    fn provider_id(&self) -> &str;
+
+    fn verify_lease(&self, lease: &PolicyAuthorityState) -> Result<()>;
+
+    fn ensure_current_quorum_lease(&self, lease: &PolicyAuthorityState) -> Result<()>;
+
+    fn quorum_available(&self, cluster_id: &str) -> Result<bool>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryAuthorityReadiness {
+    pub fencing_provider_id: Option<String>,
+    pub quorum_provider_id: Option<String>,
+    pub mutation_guard_ready: bool,
+    /// No transfer coordinator is implemented. Merely registering providers never enables it.
+    pub transfer_supported: bool,
+    pub reason: String,
+}
+
+/// Injectable registry shared by nodes.core, nodes.primary-secondary, and the central
+/// `PolicyEngine`. It registers independently implemented fencing and quorum providers, exposes
+/// honest readiness, and enforces signed lease/fence checks on ACL writes when provisioned.
+#[derive(Default)]
+pub struct PrimaryAuthorityRegistry {
+    fencing_provider: RwLock<Option<Arc<dyn PrimaryFencingProvider>>>,
+    quorum_provider: RwLock<Option<Arc<dyn PrimaryQuorumLeaseProvider>>>,
+}
+
+impl PrimaryAuthorityRegistry {
+    pub fn register_fencing_provider(
+        &self,
+        provider: Arc<dyn PrimaryFencingProvider>,
+    ) -> Result<()> {
+        validate_provider_id(provider.provider_id())?;
+        let mut current = self
+            .fencing_provider
+            .write()
+            .map_err(|_| anyhow!("primary fencing registry lock poisoned"))?;
+        if current.is_some() {
+            bail!("a primary fencing provider is already registered")
+        }
+        *current = Some(provider);
+        Ok(())
+    }
+
+    pub fn register_quorum_provider(
+        &self,
+        provider: Arc<dyn PrimaryQuorumLeaseProvider>,
+    ) -> Result<()> {
+        validate_provider_id(provider.provider_id())?;
+        let mut current = self
+            .quorum_provider
+            .write()
+            .map_err(|_| anyhow!("primary quorum registry lock poisoned"))?;
+        if current.is_some() {
+            bail!("a primary quorum lease provider is already registered")
+        }
+        *current = Some(provider);
+        Ok(())
+    }
+
+    pub fn install_policy_guard(self: &Arc<Self>, policy: &PolicyEngine) -> Result<()> {
+        policy.register_mutation_authority_guard(
+            Arc::clone(self) as Arc<dyn PolicyMutationAuthorityGuard>
+        )
+    }
+
+    pub fn readiness(&self) -> Result<PrimaryAuthorityReadiness> {
+        let fencing_provider_id = self
+            .fencing_provider
+            .read()
+            .map_err(|_| anyhow!("primary fencing registry lock poisoned"))?
+            .as_ref()
+            .map(|provider| provider.provider_id().to_owned());
+        let quorum_provider_id = self
+            .quorum_provider
+            .read()
+            .map_err(|_| anyhow!("primary quorum registry lock poisoned"))?
+            .as_ref()
+            .map(|provider| provider.provider_id().to_owned());
+        let mutation_guard_ready = fencing_provider_id.is_some() && quorum_provider_id.is_some();
+        let reason = match (fencing_provider_id.is_some(), quorum_provider_id.is_some()) {
+            (true, true) => "quorum and fencing providers are registered; transfer coordinator remains unavailable",
+            (true, false) => "quorum lease provider is missing",
+            (false, true) => "persistent fencing provider is missing",
+            (false, false) => "quorum and fencing providers are not configured",
+        }
+        .to_owned();
+        Ok(PrimaryAuthorityReadiness {
+            fencing_provider_id,
+            quorum_provider_id,
+            mutation_guard_ready,
+            transfer_supported: false,
+            reason,
+        })
+    }
+
+    /// Verify and durably publish a provider-authenticated lease. Epochs are strictly monotonic;
+    /// replacing a cluster or local identity requires a separate re-enrollment procedure.
+    pub fn persist_verified_lease(
+        &self,
+        state: &StateStore,
+        lease: &PolicyAuthorityState,
+    ) -> Result<()> {
+        validate_authority_lease(lease)?;
+        let quorum = self
+            .quorum_provider
+            .read()
+            .map_err(|_| anyhow!("primary quorum registry lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("primary quorum lease provider is not registered"))?;
+        if quorum.provider_id() != lease.provider_id {
+            bail!("authority lease was issued by an unexpected quorum provider")
+        }
+        if !quorum.quorum_available(&lease.cluster_id)? {
+            bail!("primary authority lease has no available quorum")
+        }
+        quorum.verify_lease(lease)?;
+        quorum.ensure_current_quorum_lease(lease)?;
+        let configuration = configured_mode(state)?.ok_or_else(|| {
+            anyhow!("nodes.core must be configured before accepting an authority lease")
+        })?;
+        if configuration.mode != NodeMode::MasterSlave
+            || configuration.local_node_id != lease.local_node_id
+            || configuration.master_node_id.as_deref() != Some(lease.local_node_id.as_str())
+        {
+            bail!("authority lease does not belong to the configured local primary")
+        }
+        state.transaction(|transaction| {
+            let previous_count: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM kv WHERE namespace=?1 AND key=?2",
+                    (NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY),
+                    |row| row.get(0),
+                )
+                ?;
+            if previous_count > 0 {
+                let previous: String = transaction.query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY),
+                    |row| row.get(0),
+                )?;
+                let previous: PolicyAuthorityState = serde_json::from_str(&previous)
+                    .context("stored authority lease is invalid")?;
+                if previous.cluster_id != lease.cluster_id
+                    || previous.local_node_id != lease.local_node_id
+                    || lease.authority_epoch <= previous.authority_epoch
+                {
+                    bail!("authority lease does not advance the persisted cluster epoch")
+                }
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (
+                    NODE_AUTHORITY_STATE_NAMESPACE,
+                    NODE_AUTHORITY_STATE_KEY,
+                    serde_json::to_string(lease)?,
+                ),
+            )?;
+            Ok(())
+        })
+    }
+}
+
+impl PolicyMutationAuthorityGuard for PrimaryAuthorityRegistry {
+    fn id(&self) -> &str {
+        "nodes.primary-authority"
+    }
+
+    fn check_policy_mutation(&self, context: &PolicyMutationAuthorityContext) -> Result<()> {
+        let fencing = self
+            .fencing_provider
+            .read()
+            .map_err(|_| anyhow!("primary fencing registry lock poisoned"))?
+            .clone();
+        let quorum = self
+            .quorum_provider
+            .read()
+            .map_err(|_| anyhow!("primary quorum registry lock poisoned"))?
+            .clone();
+        match (fencing, quorum) {
+            (None, None) if context.lease.is_none() => Ok(()),
+            (None, None) => {
+                bail!("authority lease exists but its quorum and fencing providers are unavailable")
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                bail!(
+                    "primary authority providers are only partially configured; ACL writes are disabled"
+                )
+            }
+            (Some(fencing), Some(quorum)) => {
+                if context.mode != "master_slave" {
+                    bail!("quorum authority providers require configured primary-secondary mode")
+                }
+                if context.authority_node_id != context.primary_node_id
+                    || (!context.replicated_snapshot
+                        && context.local_node_id != context.primary_node_id)
+                {
+                    bail!("policy mutation is not authorized by the configured primary")
+                }
+                let lease = context
+                    .lease
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("no verified primary authority lease is persisted"))?;
+                validate_authority_lease(lease)?;
+                if lease.local_node_id != context.authority_node_id {
+                    bail!("authority lease belongs to another node")
+                }
+                if lease.provider_id != quorum.provider_id() {
+                    bail!("authority lease uses an unregistered quorum provider")
+                }
+                if !quorum.quorum_available(&lease.cluster_id)? {
+                    bail!("primary authority lease has no available quorum")
+                }
+                quorum.verify_lease(lease)?;
+                quorum.ensure_current_quorum_lease(lease)?;
+                fencing.validate_node_policy_authority(
+                    &context.authority_node_id,
+                    lease.authority_epoch,
+                )
+            }
+        }
+    }
+}
+
+fn validate_provider_id(provider_id: &str) -> Result<()> {
+    if provider_id.is_empty()
+        || provider_id.len() > 128
+        || !provider_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("primary authority provider id is invalid")
+    }
+    Ok(())
+}
+
+fn validate_authority_lease(lease: &PolicyAuthorityState) -> Result<()> {
+    validate_provider_id(&lease.provider_id)?;
+    validate_node_id(&lease.cluster_id)?;
+    validate_node_id(&lease.local_node_id)?;
+    if lease.version != 1
+        || lease.authority_epoch == 0
+        || lease.lease_expires_at_unix_seconds <= now_unix_seconds()?
+        || lease.provider_proof.is_empty()
+        || lease.provider_proof.len() > 8_192
+    {
+        bail!("primary authority lease is invalid or expired")
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -375,6 +642,180 @@ pub enum PrimaryTransferState {
 #[cfg(test)]
 mod primary_transfer_contract_tests {
     use super::*;
+
+    struct TestFenceProvider {
+        fenced: bool,
+    }
+
+    #[async_trait]
+    impl PrimaryFencingProvider for TestFenceProvider {
+        fn provider_id(&self) -> &str {
+            "fence.test"
+        }
+
+        async fn fence_primary(
+            &self,
+            request: &PrimaryTransferFenceRequest,
+        ) -> Result<PrimaryTransferFenceReceipt> {
+            Ok(PrimaryTransferFenceReceipt {
+                version: 1,
+                provider_id: self.provider_id().into(),
+                cluster_id: request.cluster_id.clone(),
+                fenced_node_id: request.current_primary_id.clone(),
+                replacement_primary_id: request.replacement_primary_id.clone(),
+                authority_epoch: request.next_authority_epoch,
+                operation_id: request.operation_id.clone(),
+                issued_at_unix_seconds: now_unix_seconds().expect("system time is valid"),
+                provider_proof: "test-fence-proof".into(),
+            })
+        }
+
+        async fn verify_receipt(
+            &self,
+            request: &PrimaryTransferFenceRequest,
+            receipt: &PrimaryTransferFenceReceipt,
+        ) -> Result<()> {
+            receipt.validate_binding(request, self.provider_id())
+        }
+
+        fn validate_node_policy_authority(&self, _node_id: &str, _epoch: u64) -> Result<()> {
+            if self.fenced {
+                bail!("test provider marks the node fenced")
+            }
+            Ok(())
+        }
+
+        async fn ensure_node_unfenced(&self, _node_id: &str, _epoch: u64) -> Result<()> {
+            self.validate_node_policy_authority(_node_id, _epoch)
+        }
+    }
+
+    struct TestQuorumProvider {
+        current_epoch: u64,
+        available: bool,
+    }
+
+    impl PrimaryQuorumLeaseProvider for TestQuorumProvider {
+        fn provider_id(&self) -> &str {
+            "quorum.test"
+        }
+
+        fn verify_lease(&self, lease: &PolicyAuthorityState) -> Result<()> {
+            if lease.provider_id != self.provider_id()
+                || lease.provider_proof != "test-quorum-proof"
+            {
+                bail!("invalid test quorum proof")
+            }
+            Ok(())
+        }
+
+        fn ensure_current_quorum_lease(&self, lease: &PolicyAuthorityState) -> Result<()> {
+            if lease.authority_epoch != self.current_epoch {
+                bail!("stale test authority epoch")
+            }
+            Ok(())
+        }
+
+        fn quorum_available(&self, _cluster_id: &str) -> Result<bool> {
+            Ok(self.available)
+        }
+    }
+
+    fn policy_context(epoch: Option<u64>) -> PolicyMutationAuthorityContext {
+        PolicyMutationAuthorityContext {
+            mode: "master_slave".into(),
+            local_node_id: "node-b".into(),
+            primary_node_id: "node-a".into(),
+            authority_node_id: "node-a".into(),
+            replicated_snapshot: true,
+            lease: epoch.map(|authority_epoch| PolicyAuthorityState {
+                version: 1,
+                cluster_id: "family-home".into(),
+                local_node_id: "node-a".into(),
+                authority_epoch,
+                lease_expires_at_unix_seconds: now_unix_seconds().expect("system time is valid")
+                    + 60,
+                provider_id: "quorum.test".into(),
+                provider_proof: "test-quorum-proof".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn registry_keeps_legacy_primary_writes_until_providers_are_provisioned() {
+        let registry = PrimaryAuthorityRegistry::default();
+        registry
+            .check_policy_mutation(&policy_context(None))
+            .unwrap();
+        let readiness = registry.readiness().unwrap();
+        assert!(!readiness.mutation_guard_ready);
+        assert!(!readiness.transfer_supported);
+    }
+
+    #[test]
+    fn registry_rejects_partial_quorum_stale_epoch_and_fenced_primary() {
+        let partial = PrimaryAuthorityRegistry::default();
+        partial
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 7,
+                available: true,
+            }))
+            .unwrap();
+        assert!(
+            partial
+                .check_policy_mutation(&policy_context(None))
+                .is_err()
+        );
+        assert!(!partial.readiness().unwrap().transfer_supported);
+
+        let stale = PrimaryAuthorityRegistry::default();
+        stale
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 8,
+                available: true,
+            }))
+            .unwrap();
+        stale
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
+            .unwrap();
+        assert!(
+            stale
+                .check_policy_mutation(&policy_context(Some(7)))
+                .is_err()
+        );
+
+        let fenced = PrimaryAuthorityRegistry::default();
+        fenced
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 7,
+                available: true,
+            }))
+            .unwrap();
+        fenced
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: true }))
+            .unwrap();
+        assert!(
+            fenced
+                .check_policy_mutation(&policy_context(Some(7)))
+                .is_err()
+        );
+
+        let valid = PrimaryAuthorityRegistry::default();
+        valid
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 7,
+                available: true,
+            }))
+            .unwrap();
+        valid
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
+            .unwrap();
+        valid
+            .check_policy_mutation(&policy_context(Some(7)))
+            .unwrap();
+        assert!(valid.readiness().unwrap().mutation_guard_ready);
+        assert!(!valid.readiness().unwrap().transfer_supported);
+    }
 
     #[test]
     fn transfer_receipt_is_bound_to_cluster_primary_epoch_and_operation() {
@@ -631,6 +1072,7 @@ pub struct NodesPlugin {
     events: RwLock<Option<EventBus>>,
     secrets: Option<Arc<dyn SecretStore>>,
     transport: Option<Arc<dyn NodeTransport>>,
+    authority_registry: Arc<PrimaryAuthorityRegistry>,
     probe_semaphore: Arc<tokio::sync::Semaphore>,
     sync_worker_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
@@ -642,6 +1084,7 @@ impl Default for NodesPlugin {
             events: RwLock::new(None),
             secrets: None,
             transport: None,
+            authority_registry: Arc::new(PrimaryAuthorityRegistry::default()),
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
             sync_worker_shutdown: Mutex::new(None),
         }
@@ -670,6 +1113,18 @@ impl NodesPlugin {
             transport: Some(transport),
             ..Self::default()
         }
+    }
+
+    pub fn with_primary_authority_registry(
+        mut self,
+        registry: Arc<PrimaryAuthorityRegistry>,
+    ) -> Self {
+        self.authority_registry = registry;
+        self
+    }
+
+    pub fn primary_authority_registry(&self) -> Arc<PrimaryAuthorityRegistry> {
+        Arc::clone(&self.authority_registry)
     }
 
     fn store(&self) -> Result<StateStore> {
@@ -2343,12 +2798,18 @@ impl NodesPlugin {
         // namespace and advance its sequence in one SQLite transaction. This removes stale rules
         // after a primary change, prevents partially-applied snapshots, and serializes concurrent
         // snapshot delivery so an older revision cannot overwrite a newer one.
-        PolicyEngine::new(store.clone()).replace_rules_with_id_prefix_at_revision(
+        let policy = PolicyEngine::new(store.clone());
+        self.authority_registry.install_policy_guard(&policy)?;
+        policy.replace_rules_with_id_prefix_at_revision_from_authority(
             "node-policy.",
             &imported_rules,
             POLICY_SYNC_NAMESPACE,
             &snapshot.authority_node_id,
             snapshot.sequence,
+            PolicyReplicaAuthority {
+                authority_node_id: &snapshot.authority_node_id,
+                lease: snapshot.authority_lease.as_ref(),
+            },
         )?;
         Ok(())
     }
@@ -2661,12 +3122,25 @@ impl NodesPlugin {
             .into_iter()
             .filter(|rule| !rule.id.starts_with("node-policy."))
             .collect();
+        let state = self.store()?;
+        let authority_lease = state
+            .get(NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY)?
+            .map(|value| serde_json::from_str::<PolicyAuthorityState>(&value))
+            .transpose()
+            .context("stored primary authority lease is invalid")?;
+        if authority_lease.as_ref().is_some_and(|lease| {
+            lease.local_node_id != configuration.local_node_id
+                || lease.lease_expires_at_unix_seconds <= now
+        }) {
+            bail!("primary authority lease is expired or belongs to another node")
+        }
         let mut snapshot = NodePolicySnapshot {
             version: POLICY_SNAPSHOT_VERSION,
             authority_node_id: configuration.local_node_id,
             sequence,
             issued_at_unix_seconds: now,
             expires_at_unix_seconds: now + MAX_POLICY_SNAPSHOT_LIFETIME_SECONDS,
+            authority_lease,
             rules,
             signature: String::new(),
         };
@@ -3358,14 +3832,27 @@ pub fn enrollment_request_signing_bytes(request: &NodeEnrollmentRequest) -> Vec<
 pub fn policy_snapshot_signing_bytes(snapshot: &NodePolicySnapshot) -> Result<Vec<u8>> {
     let mut rules = snapshot.rules.clone();
     rules.sort_by(|left, right| left.id.cmp(&right.id));
+    if snapshot.version == 1 {
+        return Ok(format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            snapshot.version,
+            snapshot.authority_node_id,
+            snapshot.sequence,
+            snapshot.issued_at_unix_seconds,
+            snapshot.expires_at_unix_seconds,
+            serde_json::to_string(&rules)?,
+        )
+        .into_bytes());
+    }
     Ok(format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        snapshot.version,
+        "homekhelper/policy-snapshot/v2\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         snapshot.authority_node_id,
         snapshot.sequence,
         snapshot.issued_at_unix_seconds,
         snapshot.expires_at_unix_seconds,
+        serde_json::to_string(&snapshot.authority_lease)?,
         serde_json::to_string(&rules)?,
+        snapshot.version,
     )
     .into_bytes())
 }
@@ -3854,8 +4341,24 @@ fn validate_policy_snapshot(
     if peer.revoked {
         bail!("revoked nodes cannot synchronize policy")
     }
-    if snapshot.version != POLICY_SNAPSHOT_VERSION || snapshot.authority_node_id != peer.node_id {
+    if !matches!(snapshot.version, 1 | POLICY_SNAPSHOT_VERSION)
+        || snapshot.authority_node_id != peer.node_id
+    {
         bail!("policy snapshot has an incompatible authority or version")
+    }
+    if snapshot.version == 1 && snapshot.authority_lease.is_some() {
+        bail!("legacy policy snapshots cannot carry an authority lease")
+    }
+    if snapshot.authority_lease.as_ref().is_some_and(|lease| {
+        lease.version != 1
+            || lease.cluster_id.is_empty()
+            || lease.local_node_id != snapshot.authority_node_id
+            || lease.authority_epoch == 0
+            || lease.lease_expires_at_unix_seconds <= now
+            || lease.provider_id.is_empty()
+            || lease.provider_proof.is_empty()
+    }) {
+        bail!("policy snapshot authority lease is invalid or expired")
     }
     if snapshot.sequence == 0 || snapshot.rules.len() > MAX_POLICY_SNAPSHOT_RULES {
         bail!("policy snapshot has an invalid sequence or rule count")
@@ -4031,6 +4534,7 @@ impl Plugin for NodesPlugin {
             events: RwLock::new(Some(event_bus.clone())),
             secrets: self.secrets.clone(),
             transport: self.transport.clone(),
+            authority_registry: Arc::clone(&self.authority_registry),
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
             sync_worker_shutdown: Mutex::new(None),
         };
@@ -6405,6 +6909,7 @@ mod tests {
             sequence,
             issued_at_unix_seconds: now,
             expires_at_unix_seconds: now + 120,
+            authority_lease: None,
             rules,
             signature: String::new(),
         };
@@ -8727,14 +9232,18 @@ mod tests {
                 .report_app_proxy_transport_failure("node-a", "app:photos")
                 .unwrap()
         );
+        let after_failure = now_unix_seconds().unwrap();
         assert!(
             plugin
-                .endpoint_candidates("app:photos", now)
+                .endpoint_candidates("app:photos", after_failure)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            plugin.endpoint_candidates("app:music", now).unwrap().len(),
+            plugin
+                .endpoint_candidates("app:music", after_failure)
+                .unwrap()
+                .len(),
             1
         );
     }
