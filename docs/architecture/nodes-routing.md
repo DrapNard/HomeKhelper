@@ -105,13 +105,33 @@ provide a linearizable, durable cluster-wide epoch log. During a network partiti
 secondary cannot distinguish a crashed primary from a primary that can still serve its local
 clients. Promoting based on a timeout or local majority view could therefore create two policy
 authorities. A usable crash-failover provider must supply both (1) durable quorum-backed monotonic
-epoch/lease decisions that every node checks before policy writes and authority actions, and (2) a
-persistent fence such as BMC, hypervisor, or equivalent STONITH control that prevents the old
-primary from resuming after reboot until an explicitly authorized release. The fencing record and
-new epoch also need a recovery/activation protocol that survives a crash between fencing and
-replication. No such service, device integration, or shared consensus store exists in the current
-Linux implementation, so the API keeps crash failover disabled instead of inferring safety from
-the existing node mesh.
+epoch/lease decisions and a recovery/activation protocol that survives a crash between fencing and
+replication. A quorum lease can reject stale control-plane writes only when every relevant operation
+checks the current epoch at its commit point. That is not the current coverage: `PolicyMutationAuthorityGuard`
+runs for ACL rule writes and replicated ACL snapshot replacement, but `PolicyEngine::evaluate` does
+not consult the authority lease or quorum, and plugin, host-service, and application side effects are
+not universally wrapped in an epoch-aware commit gate. An isolated former primary can therefore
+continue serving local applications and performing effects outside those ACL storage transactions.
+
+A purely software quorum protocol could replace physical fencing only for a deliberately narrower
+service whose complete state and effects are all mediated by an epoch-enforcing resource gateway. It
+would need durable majority decisions, a monotonically increasing epoch, fail-closed checks on every
+authorization and mutation, and commit-time rejection of stale epochs by every storage/service target.
+Expiring leases additionally need a proven bound on clock drift and pauses, or a lease mechanism that
+does not depend on unsynchronized wall clocks. HomeKhelper does not currently provide this universal
+gate, and application/container processes can be reached or mutate local resources outside it. A
+majority lease alone therefore cannot safely replace fencing for the present primary-secondary mode.
+
+For the current product scope, deployment needs an independent durable quorum (an odd number of
+members across failure domains or an independent witness) plus an out-of-band persistent fence such
+as BMC/IPMI, a managed PDU, or hypervisor/cloud power control on a separate failure domain. The
+fence must prevent the old primary from serving after reboot until an authorized release, and the
+quorum log must recover the committed epoch after coordinator crashes. Where operators cannot
+provision those systems, recovery remains manual: restore the configured primary or have an
+administrator establish that it is stopped and isolated before reconfiguring authority. No such
+quorum service, fencing device integration, or universal side-effect gate exists in the current Linux
+implementation, so the API keeps crash failover disabled instead of inferring safety from the
+existing node mesh or ACL transaction guard.
 
 ## Same-origin HTTP and WebSocket application proxy
 

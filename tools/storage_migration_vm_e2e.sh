@@ -438,7 +438,12 @@ tar --create --file "$work/runtime-image.tar" --directory "$work/runtime-root" .
 docker import "$work/runtime-image.tar" "$runtime_image" >/dev/null
 docker create --name "$container_id" --network none --restart=no "$runtime_image" \
   /bin/sh -c 'sleep 600' >/dev/null
-wrong_receipt=123e4567-e89b-42d3-a456-426614174001
+if [[ ${copy_receipt: -1} == 0 ]]; then
+  wrong_receipt="${copy_receipt%?}1"
+else
+  wrong_receipt="${copy_receipt%?}0"
+fi
+[[ $wrong_receipt != "$copy_receipt" ]]
 python3 - "$stage/rollback-active-request.json" "$container_id" "$source_root_id" "$target_root_id" "$wrong_receipt" <<'PY'
 import json
 import sys
@@ -675,7 +680,12 @@ print(receipt)
 PY
 )
 [[ $retirement_receipt =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]
-wrong_retirement_receipt=123e4567-e89b-42d3-a456-426614174002
+if [[ ${retirement_receipt: -1} == 0 ]]; then
+  wrong_retirement_receipt="${retirement_receipt%?}1"
+else
+  wrong_retirement_receipt="${retirement_receipt%?}0"
+fi
+[[ $wrong_retirement_receipt != "$retirement_receipt" ]]
 python3 - "$stage/retirement-wrong-receipt-request.json" "$retirement_container_id" "$source_root_id" "$target_root_id" "$wrong_retirement_receipt" <<'PY'
 import json
 import sys

@@ -8,8 +8,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ## Current baseline
 
-- **Done:** single-thread Tokio daemon, SQLite state, central event bus/scheduler/logging,
-  generic plugin operations, API/CLI, platform discovery and per-plugin platform filtering.
+- **Done:** single-thread Tokio daemon, SQLite state, central event bus, bounded event-driven
+  one-shot plugin scheduler with runtime ACL checks, logging, generic plugin operations, API/CLI,
+  platform discovery and per-plugin platform filtering.
 - **Done:** release checks currently measure about 12 MiB RSS, 8–40 ms startup and 47 KiB gzip
   web shell. Disabled optional providers are absent from the registry.
 - **Done:** disposable Debian 13 baseline covers installation, browser UI, ACLs, SMB/NFS,
@@ -72,7 +73,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   executes and validates a real `run-ui` component. Signed WASM packages now carry bounded,
   data-only UI contributions through install/enable/disable/remove. The SDK includes bounded JSON
   state helpers and a fail-closed `has_capability` helper through generated WIT bindings; the
-  worker rejects duplicate capability grants. Broader generated guest host bindings remain.
+  worker rejects duplicate capability grants. The component SDK also wraps bounded logging and
+  typed JSON state. More generated guest host bindings and broader package/runtime coverage remain.
 - **Partial:** signed package registry, dependency solver and deterministic generation manifests
   are implemented. A resource-capped optional remote builder client exists; production remote
   builder deployment and cross-host hermetic reproducibility remain.
@@ -108,8 +110,12 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   mutations now require per-volume `storage.manage` authorization. Linux Btrfs migration between
   registered roots is implemented with read-only send/receive, optional destination compression,
   a UUID-bound rollback receipt, retained source data, and separately confirmed source retirement.
-  The disposable guest migration gate verified the data and compression path; latest receipt-bound
-  rollback and failure-injection coverage still need a final full validation pass.
+  Source-only contracts cover canonical non-nil UUID receipts, rollback ordering after a failed app
+  replacement, a lost copy response without guessing a destructive receipt, and the typed retirement
+  request. The disposable guest gate contains data/compression verification, injected receive
+  failure, active-workload and stale-receipt rollback refusal, stale-receipt retirement refusal,
+  successful receipt-bound rollback, and separately confirmed source retirement. Its data and
+  compression path passed earlier; the latest receipt-bound gate has not yet been rerun end to end.
 - **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM. The updated orphan-
   snapshot cleanup gate passed in a disposable Debian 13 guest on 2026-11-17, including nested-
   subvolume refusal; this does not replace production-host or rescue-media validation.
@@ -198,8 +204,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   Garage integration coverage. `backup.removable` has plan, version, integrity-check and safe
   restore controls in its dedicated UI. The provider reports whether the configured removable
   volume is currently mounted; the UI shows connected/offline state and disables backup while
-  offline without polling. Other cloud-provider adapters and a unified cross-provider restore
-  workspace remain planned.
+  offline without polling. A unified Restore center now scans configured local, SFTP, SMB, S3 and
+  removable plans, lists versions, verifies integrity and restores into a new destination with
+  per-provider errors. It also consumes removable mount availability so a disconnected drive is
+  reported offline without requesting its versions; reconnect is reflected on the next explicit
+  scan. Other cloud-provider adapters and live restore coverage for every provider remain planned.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.
 - **Partial:** explicit external-exposure providers exist, but are intentionally narrow. On Linux,
@@ -210,8 +219,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   records inside one configured zone. `dnsmasq` and Unbound implement private/split DNS and are
   not public authoritative DNS providers. Unit/loopback protocol tests and fake-provider saga
   tests cover contracts and rollback; no live router, host firewall, public DNS account, public
-  TLS reachability, or external network has been tested. Other router/firewall/DNS providers,
-  IPv6 ingress, automatic PCP lease renewal, and a macOS live-ingress provider remain planned.
+  TLS reachability, or external network has been tested. PCP renewal is available only after fresh
+  administrator step-up and bounded per-exposure consent; the scheduler rechecks current ACL and
+  provider/lease state, and failure requires manual reconciliation. Other router/firewall/DNS
+  providers, IPv6 ingress, and a macOS live-ingress provider remain planned.
   A reverse-proxy publication alone never implies public exposure.
 
 ## Phase 6 — VPN, DNS and nodes
@@ -299,6 +310,10 @@ V0 needs all of the following:
 - `tools/linux_ci_local.sh --plan` lists the Linux CI checks available locally and explicitly marks
   independent GitHub runner and ARM64 evidence as unverified. The script pins work to one CPU;
   the complete script has not been run on this worktree.
+- The native ARM64 attestation gate now refuses dirty sources, builds two independent extractions
+  offline with the pinned toolchain, compares executable hashes and signs/verifies provenance.
+  Fixture tests pass, but this x86_64 host has no ARM64 Linux target or linker; a native ARM64
+  builder and a second independent host are still required for real evidence.
 - Source-only activation tests cover an unexpected generation pointer and journal write failure
   after snapshot; they do not replace the Btrfs crash/rollback VM gate.
 

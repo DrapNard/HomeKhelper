@@ -52,6 +52,29 @@ the guest architecture/version, signs and installs the package, checks service h
 diagnostics, and exercises rollback after a correctly signed broken update. It has not been run
 yet; ARM64 remains unvalidated until this gate passes.
 
+On a native Linux ARM64 builder, `tools/create_aarch64_build_attestation.py` builds the entire
+workspace twice from separate extractions of the same clean `HEAD`, using the pinned Rust toolchain,
+Cargo offline/locked mode, one job, stable path remapping, and `SOURCE_DATE_EPOCH=1`. It compares the
+seven required executables (and the optional component worker when present), then signs an Ed25519
+attestation covering the exact binary digests, commit, lockfile, toolchain, target, and compiler.
+The script verifies the generated signature and artifact digests before reporting success. The
+attestation key must be a private, mode-restricted file outside the checkout; its public key must
+be trusted and provisioned independently. This proves same-builder reproducibility; a second
+physical builder is still required for cross-host evidence. For example:
+
+```bash
+mkdir -m 0700 -p /var/tmp/homekhelper-arm64-gate
+CARGO_TARGET_DIR=/var/tmp/homekhelper-arm64-gate/target \
+  python3 tools/create_aarch64_build_attestation.py \
+    /secure/offline/homekhelper-builder-ed25519.pem \
+    /var/tmp/homekhelper-arm64-gate/build-attestation.json \
+    /var/tmp/homekhelper-arm64-gate/build-attestation.sig
+```
+
+The resulting executables are in `target/release` below the selected `CARGO_TARGET_DIR`. This
+attestation is build provenance; it is separate from the Ed25519 signature over a release archive.
+The builder requires its Rust dependencies to be cached already because it never contacts a registry.
+
 The ARM64 gate requires a prepared guest image with root SSH, systemd, curl, `acl` (`setfacl`) and
 OpenSSH already installed. It creates a temporary QCOW2 overlay, binds its SSH forward only on
 127.0.0.1, and restricts guest networking; it never formats a disk or writes to the supplied base.

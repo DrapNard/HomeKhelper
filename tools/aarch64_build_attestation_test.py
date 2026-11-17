@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import platform
 import subprocess
 import tempfile
 import unittest
@@ -147,6 +148,48 @@ class Aarch64BuildAttestationTests(unittest.TestCase):
         result = self.verify(public_key=bundled_key)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("outside the source checkout", result.stderr)
+
+    def test_native_builder_compares_two_offline_release_builds(self) -> None:
+        builder = (ROOT / "tools/create_aarch64_build_attestation.py").read_text(
+            encoding="utf-8"
+        )
+        for required in (
+            '"--offline"',
+            '"--locked"',
+            '"--jobs"',
+            '"CARGO_BUILD_JOBS": "1"',
+            '"CARGO_INCREMENTAL": "0"',
+            '"SOURCE_DATE_EPOCH": "1"',
+            '"--remap-path-prefix=',
+            'f"--remap-path-prefix={target_directory}=/homekhelper/target"',
+            'build_release(source_copy_a, temporary / "target-a")',
+            'build_release(source_copy_b, temporary / "target-b")',
+            "sha256(first_path) != sha256(second_path)",
+            "native ARM64 release build is not reproducible",
+            '"pkeyutl",\n                "-sign"',
+        ):
+            self.assertIn(required, builder)
+        main = builder.split("def main() -> None:", maxsplit=1)[1]
+        self.assertLess(main.index('["git", "status"'), main.index("private_key_input"))
+        self.assertLess(main.index("private_key_input"), main.index("build_release(source_copy_a"))
+        self.assertNotIn("build_release(ROOT,", main)
+
+    @unittest.skipIf(platform.machine() in {"aarch64", "arm64"}, "requires a non-ARM64 host")
+    def test_native_builder_refuses_x86_before_key_or_build_access(self) -> None:
+        builder = ROOT / "tools/create_aarch64_build_attestation.py"
+        result = subprocess.run(
+            [
+                "python3",
+                str(builder),
+                "/missing/private-key",
+                "/missing/attestation",
+                "/missing/signature",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must run on a native Linux ARM64 builder", result.stderr)
 
 
 if __name__ == "__main__":

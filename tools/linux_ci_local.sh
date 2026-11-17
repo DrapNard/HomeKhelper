@@ -32,6 +32,7 @@ One-core Linux CI local plan:
   cargo test --workspace
   cargo build --workspace
   python3 tools/packaging_check.py (packaging check)
+  python3 tools/aarch64_build_attestation_test.py (ARM64 signature and gate fixtures)
   python3 tools/api_e2e.py (API E2E)
   make plugins-generation-e2e (plugin-generation E2E)
   npm ci; Prettier check; node --check web/app.js
@@ -110,6 +111,7 @@ run 'Rust clippy workspace gate' cargo clippy --workspace --all-targets -- -D wa
 run 'Rust workspace tests' cargo test --workspace
 run 'Rust workspace build' cargo build --workspace
 run 'Linux package validation' python3 tools/packaging_check.py
+run 'ARM64 signed provenance gate fixtures' python3 tools/aarch64_build_attestation_test.py
 run 'API end-to-end smoke test' python3 tools/api_e2e.py
 run 'Plugin generation end-to-end test' make plugins-generation-e2e
 

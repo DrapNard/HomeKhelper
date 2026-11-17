@@ -25,6 +25,9 @@ from ui_browser_vm_e2e import (
     sanitized_websocket_connections,
 )
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+
 
 IMAGE = (
     "gitpod/openvscode-server@sha256:"
@@ -343,7 +346,9 @@ def main() -> None:
         editor_attach_error = None
         expected_origin = session["origin"]
         expected_origin_json = json.dumps(expected_origin)
-        deadline = time.monotonic() + 120
+        # Keep the browser failure report ahead of outer VM/SSH watchdogs. The old 120-second
+        # wait could be killed by a caller before Python flushed any useful state to its log.
+        deadline = time.monotonic() + 75
         while time.monotonic() < deadline:
             try:
                 editor = json.loads(
@@ -411,11 +416,31 @@ def main() -> None:
                 for handshake in devtools.websocket_handshakes
             )
         ):
+            editor_network = [
+                {
+                    name: event[name]
+                    for name in (
+                        "event",
+                        "request_id",
+                        "http_method",
+                        "path",
+                        "status",
+                        "errorText",
+                        "blockedReason",
+                        "corsErrorStatus",
+                        "error",
+                    )
+                    if name in event
+                }
+                for event in devtools.navigation_events
+                if event.get("host") == expected_host
+            ][-40:]
             raise RuntimeError(
                 "isolated editor browser round trip failed: "
                 f"state={editor}; navigate_error={navigation.get('errorText')}; "
                 f"last_evaluation_error={last_evaluation_error}; "
-                f"websocket_lifecycle={json.dumps(sanitized_websocket_connections(devtools.websocket_connections, expected_host), sort_keys=True)}"
+                f"websocket_lifecycle={json.dumps(sanitized_websocket_connections(devtools.websocket_connections, expected_host), sort_keys=True)}; "
+                f"editor_network={json.dumps(editor_network, sort_keys=True)}"
             )
         cookies = devtools.command("Network.getAllCookies").get("cookies", [])
         editor_cookie = next(

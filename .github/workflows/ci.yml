@@ -25,6 +25,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --workspace
       - run: python3 tools/packaging_check.py
+      - run: python3 tools/aarch64_build_attestation_test.py
       - if: matrix.os == 'ubuntu-latest'
         run: python3 tools/api_e2e.py
       - if: matrix.os == 'ubuntu-latest'

@@ -180,8 +180,12 @@ class AcceptanceHarnessTests(unittest.TestCase):
             OPENVSCODE_BROWSER.index("fetch('/api/v1/openvscode/sessions'"),
         )
         self.assertIn("sanitized browser request trace=", OPENVSCODE_BROWSER)
+        self.assertIn("line_buffering=True", OPENVSCODE_BROWSER)
+        self.assertIn("deadline = time.monotonic() + 75", OPENVSCODE_BROWSER)
+        self.assertIn("editor_network=", OPENVSCODE_BROWSER)
         self.assertIn("Never log headers", UI_BROWSER)
         self.assertIn('"corsErrorStatus"', UI_BROWSER)
+        self.assertIn('response_url = response_data.get("url")', UI_BROWSER)
 
     def test_openvscode_idle_gate_tracks_exact_cdp_socket_lifecycle(self) -> None:
         self.assertIn('Network.webSocketClosed', UI_BROWSER)

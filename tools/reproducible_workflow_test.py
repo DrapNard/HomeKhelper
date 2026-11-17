@@ -43,6 +43,7 @@ def main() -> None:
         "cargo test",
         "cargo build",
         "packaging check",
+        "ARM64 signature and gate fixtures",
         "API E2E",
         "plugin-generation E2E",
         "npm ci",
@@ -67,6 +68,10 @@ def main() -> None:
 
     rust_matrix = parsed["jobs"]["rust"]["strategy"]["matrix"]["os"]
     assert rust_matrix == ["ubuntu-latest"], "default Rust CI must not start macOS jobs"
+    assert any(
+        step.get("run") == "python3 tools/aarch64_build_attestation_test.py"
+        for step in parsed["jobs"]["rust"]["steps"]
+    ), "the Linux workflow must exercise the offline ARM64 provenance gate fixtures"
     windows_job = parsed["jobs"]["windows-portability"]
     assert windows_job["runs-on"] == "windows-latest"
     assert windows_job["if"] == "vars.HOMEKHELPER_WINDOWS_CI == 'enabled'"

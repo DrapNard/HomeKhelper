@@ -2,6 +2,36 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Focused integration follow-up — 2026-11-17
+
+- A persistent one-shot plugin-operation dispatcher now waits event-driven, enforces explicit
+  per-operation opt-in, 8 KiB input / 64 jobs per user / one-year scheduling bounds, checks the
+  enabled user, plugin and current ACL at execution, audits before side effects, refuses elevated
+  operations, and times out after 120 seconds without retry. API and daemon tests pass (1 each for
+  bounded/owner-scoped scheduling, audit fail-closed behavior, and execution/self-reschedule/ACL
+  revocation/timeout).
+- PCP renewal can now be enabled only after fresh administrator step-up and explicit, bounded
+  per-exposure consent. The scheduled operation renews one confirmed mapping, rechecks the owner,
+  provider scope, publication, lease and ACL, then schedules the next one-shot renewal. Failures are
+  shown as `needs_attention`; consent status is owner-filtered. API/PCP/exposure suites pass: 75,
+  11 and 14 tests respectively. These tests use loopback fixtures only; no real router was used.
+- The component-model WASM SDK adds bounded logging and typed JSON state helpers. Its 23 tests pass
+  with the `component-model` feature. The signed-generation integration now verifies that a
+  modified WASM payload is rejected before install; the local generation API E2E passes.
+- The Compose rollback path now restores compression if a provider reports failure after applying
+  a volume-policy change and the workload is absent. The UI suite passes. The multi-provider backup
+  Restore center now reports removable destinations offline and refreshes versions only after a
+  manual scan following reconnection. Web/accessibility/UI checks pass.
+- Native ARM64 attestation now refuses a dirty worktree and compares two offline builds of the same
+  commit before signing. Its seven fixture tests pass. This x86_64 host has no Linux ARM64 Rust
+  target/linker, so the real ARM64 and cross-host build is still unverified.
+- OpenVSCode browser-E2E failures now flush diagnostics and include a bounded, redacted CDP request
+  trace. Contract tests pass, but the production image/Caddy/guest browser flow remains unverified.
+- The current signed Linux candidate matrix was not run: the workspace filesystem has 2.8 GiB free;
+  the Caddy VM gate requires at least 16 GiB on disk and refuses tmpfs. No existing QCOW2 was
+  changed. Crash failover remains disabled without durable quorum and fencing. macOS tests remain
+  off for this pass.
+
 ## Focused completion follow-up — 2026-11-17
 
 - Managed Docker/Podman volumes now accept optional numeric UID/GID ownership from Compose and
@@ -16,10 +46,10 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   request before auditing and invoking `system.core`; no bearer credential is forwarded. API/Nodes
   tests passed 73 and 62, primary-secondary 2, and targeted strict Clippy passed. Crash failover
   remains disabled without durable quorum and fencing.
-- PCP exposure plans now show the last confirmed lease deadline and distinguish active,
-  renewal-required, and unknown-expiry states. Renew/reconcile remains an explicit ACL-checked
-  action because no background scheduler worker currently executes jobs with the required current
-  authorization and audit context. PCP/exposure tests passed 9 and 12.
+- PCP exposure plans show the last confirmed lease deadline and distinguish active,
+  renewal-required, and unknown-expiry states. Scheduled renewal now uses bounded consent and the
+  current-authorization scheduler described above; manual reconciliation remains available. The
+  loopback tests do not verify a real router.
 - The exact recent source changes were committed locally as `15da554`, `071515f`, `4178d3c`, and
   `f2a57b1`. The current-source full signed VM acceptance matrix has not been rerun; the most recent
   complete candidate record remains an earlier source state.
