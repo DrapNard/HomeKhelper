@@ -275,6 +275,22 @@ assert.ok(externalExposureUi.includes('manual forwarding'));
 assert.ok(externalExposureUi.includes('window.confirm('));
 assert.ok(externalExposureUi.includes("firewallStatus.setAttribute('aria-live', 'polite');"));
 assert.ok(!externalExposureUi.includes('textarea'));
+const genericOperationEditor = namedFunctionSource('renderCleanOperationEditor');
+assert.equal(
+  (genericOperationEditor.match(/feedback\.setAttribute\('aria-live', 'polite'\)/g) || []).length,
+  2,
+  'both schema-driven and simple plugin operation results use live regions',
+);
+assert.equal(
+  (genericOperationEditor.match(/feedback\.setAttribute\('role', 'status'\)/g) || []).length,
+  2,
+  'both plugin operation editor variants expose a status role for keyboard and screen-reader users',
+);
+assert.equal(
+  (genericOperationEditor.match(/feedback\.setAttribute\('aria-atomic', 'true'\)/g) || []).length,
+  2,
+  'operation feedback announcements include the whole result or error',
+);
 
 const tabsContext = vm.createContext({});
 vm.runInContext(
@@ -363,12 +379,17 @@ assert.ok(luksEditor.includes("input.autocomplete = 'off'"));
 assert.ok(luksEditor.includes('raw key material is never requested'));
 assert.ok(!luksEditor.includes("type: 'password'"));
 const pluginOperationStart = app.indexOf('async function pluginOperation(');
-const pluginOperationEnd = app.indexOf('\n\nasync function confirmAdministratorElevation', pluginOperationStart);
+const pluginOperationEnd = app.indexOf(
+  '\n\nasync function confirmAdministratorElevation',
+  pluginOperationStart,
+);
 assert.ok(pluginOperationStart >= 0 && pluginOperationEnd > pluginOperationStart);
 const pluginOperationSource = app.slice(pluginOperationStart, pluginOperationEnd);
 assert.ok(
   pluginOperationSource.includes("pluginId === 'storage.luks' && operation !== 'status'") &&
-    pluginOperationSource.includes("headers['x-homekhelper-host-access-token'] = sessionStorage.getItem(hostAccessTokenKey)"),
+    pluginOperationSource.includes(
+      "headers['x-homekhelper-host-access-token'] = sessionStorage.getItem(hostAccessTokenKey)",
+    ),
   'all LUKS mutations use the existing administrator-elevation path',
 );
 const scopedDeviceBranch = pluginOperationSource.slice(

@@ -358,6 +358,8 @@ class DevTools:
                         connection["frame_error"] = True
             if self.capture_navigation_network:
                 navigation_event: dict[str, object] = {"event": event_method}
+                if isinstance(request_id, str):
+                    navigation_event["request_id"] = request_id
                 if event_method == "Network.webSocketCreated":
                     websocket_url = parameters.get("url", "")
                     if isinstance(websocket_url, str):
@@ -392,6 +394,11 @@ class DevTools:
                 response_data = parameters.get("response", {})
                 if isinstance(response_data, dict):
                     navigation_event["status"] = response_data.get("status")
+                    response_url = response_data.get("url")
+                    if isinstance(response_url, str):
+                        parsed_url = urlsplit(response_url)
+                        navigation_event["host"] = parsed_url.hostname
+                        navigation_event["path"] = parsed_url.path
                 for name in ("errorText", "blockedReason", "corsErrorStatus"):
                     if name in parameters:
                         navigation_event[name] = parameters[name]

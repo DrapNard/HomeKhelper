@@ -63,6 +63,7 @@ let confirmCount = 0;
 let unavailableProvider = null;
 let unavailablePlanVersionsProvider = null;
 let failedRestoreProvider = null;
+let removableMountAvailable = true;
 const context = vm.createContext({
   document: { createElement: (name) => new Element(name), createTextNode: (value) => value },
   visiblePluginIds: new Set(pluginIds),
@@ -104,7 +105,11 @@ const context = vm.createContext({
       throw new Error('USB drive is disconnected');
     }
     const providerPlans = plans.get(plugin) || [];
-    if (operation === 'list') return providerPlans;
+    if (operation === 'list') {
+      return plugin === 'backup.removable'
+        ? providerPlans.map((plan) => ({ ...plan, mount_available: removableMountAvailable }))
+        : providerPlans;
+    }
     if (operation === 'list_versions' || operation === 'versions') {
       if (plugin === unavailablePlanVersionsProvider) {
         throw new Error('Remote plan is temporarily unavailable');
@@ -302,6 +307,57 @@ assert.ok(
     element.textContent.includes('SFTP: Remote plan is temporarily unavailable'),
   ),
   'a per-plan versions failure is shown without hiding other provider inventories',
+);
+
+unavailablePlanVersionsProvider = null;
+removableMountAvailable = false;
+await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});
+const scanWithOfflineDrive = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Scan available versions',
+);
+const offlineVersionRequestsBefore = calls.filter(
+  (call) => call.plugin === 'backup.removable' && call.operation === 'list_versions',
+).length;
+await scanWithOfflineDrive.onclick();
+assert.ok(
+  descendants(root).some((element) =>
+    element.textContent.includes('Removable drive · drive offline · 0 version(s)'),
+  ),
+  'the restore center reports the removable provider as offline from its live plan status',
+);
+assert.ok(
+  descendants(root).some((element) =>
+    element.textContent.includes('Reconnect the configured removable drive'),
+  ),
+  'the offline plan explains how to restore version discovery',
+);
+assert.equal(
+  calls.filter((call) => call.plugin === 'backup.removable' && call.operation === 'list_versions')
+    .length,
+  offlineVersionRequestsBefore,
+  'the restore center does not request versions from a known-offline drive',
+);
+
+removableMountAvailable = true;
+await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});
+const scanAfterReconnect = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Scan available versions',
+);
+const connectedVersionRequestsBefore = calls.filter(
+  (call) => call.plugin === 'backup.removable' && call.operation === 'list_versions',
+).length;
+await scanAfterReconnect.onclick();
+assert.ok(
+  descendants(root).some((element) =>
+    element.textContent.includes('Removable drive · drive connected · 1 version(s)'),
+  ),
+  'the next explicit scan reflects a reconnected removable drive',
+);
+assert.equal(
+  calls.filter((call) => call.plugin === 'backup.removable' && call.operation === 'list_versions')
+    .length,
+  connectedVersionRequestsBefore + 1,
+  'version discovery resumes after the drive is available',
 );
 
 console.log('Unified backup restore workspace interaction checks passed');

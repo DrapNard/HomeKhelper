@@ -629,4 +629,101 @@ assert.deepEqual(
 assert.equal(updateProviderApplies, 2);
 assert.ok(!updateProxyEvents.some((event) => event.startsWith('storage.core/')));
 
+const managedMigrationsStart = source.indexOf('function managedVolumeRootMigrations(');
+const updateWorkloadStart = source.indexOf('async function updateCatalogWorkloadWithRollback(');
+const updateWorkloadEnd = source.indexOf(
+  '\nasync function planCatalogProxyRouteSync(',
+  updateWorkloadStart,
+);
+assert.ok(
+  managedMigrationsStart >= 0 &&
+    updateWorkloadStart > managedMigrationsStart &&
+    updateWorkloadEnd > updateWorkloadStart,
+);
+const managedMigrationsEnd = source.indexOf(
+  '\nasync function updateCatalogWorkloadWithRollback(',
+  managedMigrationsStart,
+);
+let activeCompression = 'zstd';
+let injectedCompressionError = false;
+const compressionEvents = [];
+const managedVolumeData = new Map([['media-web/web-data', 'unchanged-data-sentinel']]);
+const updateWorkloadContext = vm.createContext({
+  crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000001' },
+  visiblePluginIds: new Set(),
+  managedVolumeRootMigrations: undefined,
+  planCatalogProxyRouteSync: async () => [],
+  parseRuntimeContainerNames: () => [],
+  parseRuntimeContainerState: () => 'stopped',
+  parseRuntimeNetworkNamesStrict: () => [],
+  catalogWorkloadCreateInput: () => ({}),
+  createCatalogWorkload: async () => {
+    throw new Error('No replacement workload should be created in this recovery test.');
+  },
+  applyCatalogProxyRoutePlan: async () => {},
+  errorMessage: (error, fallback) => error?.message || fallback,
+  pluginOperation: async (plugin, operation, input) => {
+    compressionEvents.push(`${plugin}/${operation}`);
+    if (plugin === 'containers.docker' && operation === 'list') return { output: '[]' };
+    if (plugin === 'containers.docker' && operation === 'set_managed_volume_compression') {
+      activeCompression = input.volumes[0].btrfs_compression || null;
+      if (!injectedCompressionError) {
+        injectedCompressionError = true;
+        throw new Error('compression response lost after apply');
+      }
+      return {};
+    }
+    throw new Error(`Unexpected compression recovery operation ${plugin}/${operation}`);
+  },
+});
+vm.runInContext(
+  source.slice(managedMigrationsStart, managedMigrationsEnd) +
+    source.slice(updateWorkloadStart, updateWorkloadEnd),
+  updateWorkloadContext,
+);
+const compressionVolume = {
+  name: 'web-data',
+  mount_path: '/data',
+  storage_root: '/srv/apps/media',
+  btrfs_compression: 'zstd',
+};
+const missingRuntimeEntry = {
+  id: 'media-web',
+  runtime: 'docker',
+  package: {
+    image: `example.invalid/web@sha256:${'a'.repeat(64)}`,
+    deployment: { volumes: [compressionVolume] },
+  },
+};
+const desiredCompressionEntry = {
+  ...missingRuntimeEntry,
+  package: {
+    ...missingRuntimeEntry.package,
+    deployment: {
+      volumes: [{ ...compressionVolume, btrfs_compression: 'lzo' }],
+    },
+  },
+};
+await assert.rejects(
+  updateWorkloadContext.updateCatalogWorkloadWithRollback(
+    missingRuntimeEntry,
+    desiredCompressionEntry,
+    'containers.docker',
+  ),
+  /previous workload and its prior state were restored/,
+  'a lost compression response triggers rollback even if the runtime workload is missing',
+);
+assert.equal(activeCompression, 'zstd', 'the previous compression policy is restored');
+assert.equal(
+  managedVolumeData.get('media-web/web-data'),
+  'unchanged-data-sentinel',
+  'compression rollback never alters managed volume data',
+);
+assert.deepEqual(compressionEvents, [
+  'containers.docker/list',
+  'containers.docker/set_managed_volume_compression',
+  'containers.docker/list',
+  'containers.docker/set_managed_volume_compression',
+]);
+
 console.log('Installed Compose edit, confirmation, preflight, and post-check tests passed.');
