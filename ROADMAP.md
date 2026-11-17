@@ -80,7 +80,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   Optional native `log` and `unix_time` callbacks now also require central ACL grants for the
   plugin resource; denial hides the callback and authorizer failure blocks invocation. A signed
   generation → native manifest → operation → central-ACL test now covers a real loaded plugin.
-  Broader native/WASM signed package and generated guest-binding coverage remains.
+  WIT integer bindings now preserve signed/unsigned 8/16/32/64-bit widths through generated guest
+  types, operation schemas and server validation (including array items). Tests were added for
+  signed bounds, unsigned bounds and `u64::MAX`; they have not been run in this worktree. Broader
+  native/WASM signed package and generated guest-binding coverage remains.
 - **Partial:** ABI v3 WIT components can return typed, bounded UI trees and the component worker
   executes and validates a real `run-ui` component. Signed WASM packages now carry bounded,
   data-only UI contributions through install/enable/disable/remove. The SDK includes bounded JSON
@@ -92,8 +95,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** signed package registry, dependency solver and deterministic generation manifests
   are implemented. A resource-capped optional remote builder client exists, and Linux diagnostics
   now check the optional service's loopback health/capacity. A signed registry-to-builder-to-signed-
-  generation install path now has focused vertical coverage. Production remote builder deployment
-  and cross-host hermetic reproducibility remain.
+  generation install path now has focused vertical coverage. Source archives are re-created and
+  checked after local and remote extraction before compilation; fixtures detect archive divergence.
+  Production remote builder deployment and cross-host hermetic reproducibility remain.
 - **Done:** signed, bounded state migrations run transactionally during activation; Btrfs rollback
   restores both generation and migrated state after a failed health gate.
 
@@ -165,12 +169,15 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   verifies catalog/runtime/stack state. Helper-owned container networks now carry a HomeKhelper
   label; create/remove refuses unowned networks and serializes mutations per network ID. A failed
   apply exposes read-only runtime/catalog/stack inspection and requires a fresh preview before
-  retry. End-to-end validation against a signed installed candidate and real proxy remains.
+  retry. The signed-candidate browser gate now covers catalog import, deployment through Caddy,
+  image/port update, explicit removal and local HTTPS routing, with runtime/catalog/stack checks.
+  That VM gate has not yet run on this checkout.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and
-  group-based visibility, but the current source still needs an authenticated Debian browser run
-  that exercises role changes, group/app visibility and file permissions together on one artifact;
+  group-based visibility. It now also attempts self-promotion and self-granting an ACL as a
+  restricted user and requires server-side denial. The combined authenticated Debian browser run
+  that exercises role changes, group/app visibility and file permissions on one artifact remains;
   normal-user/mobile usability and accessibility review also remain.
 - **Partial:** no-std guest SDK helpers produce bounded JSON component trees; the shell uses a
   fixed element whitelist and rechecks bounds. The optional Linux Wasmtime component worker now
@@ -211,8 +218,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** Samba accounts are provisioned from SecretStore references and `allowed_users` is
   validated by both core and helper. VM coverage verifies secret provisioning and rejects missing
   identities. The admin UI now creates/removes accounts and edits SecretStore references without
-  exposing a password field; retry/error states have UI coverage. Live browser coverage against a
-  provisioned Samba service remains.
+  exposing a password field; retry/error states have UI coverage. The browser gate now provisions
+  and rotates a SecretStore-backed account, rejects an absent Unix identity while preserving its
+  plan, and exercises enable/disable/removal. Live browser coverage against a provisioned Samba
+  service remains.
 - **Partial:** SMB backup publication now syncs staged directories bottom-up and the destination
   parent before retention; failures skip retention, with ordering and failure-injection tests.
   SFTP has a hardened OpenSSH vertical path and a live isolated-server integration
@@ -238,7 +247,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   none is enabled implicitly. The Cloudflare adapter manages only HomeKhelper-owned DNS-only
   records inside one configured zone. Direct IPv6 publishing now emits AAAA records without NAT;
   helper preflight/apply accepts only an exact, stable global IPv6 address assigned to this host,
-  then scopes the firewall rule to that destination. `dnsmasq` and Unbound implement private/split
+  then scopes the firewall rule to that destination. Disabling IPv6 exposure and compensating a
+  failed apply now restore an explicit private/VPN bind instead of leaving the proxy on its global
+  address; focused saga tests cover apply/disable/rollback. `dnsmasq` and Unbound implement private/split
   DNS and are not public authoritative DNS providers. Unit/loopback protocol tests and fake-provider
   saga tests cover contracts and rollback; no live router, host firewall, public DNS account,
   public TLS reachability, or external network has been tested. PCP renewal is available only after
@@ -290,14 +301,18 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   target node, action, exact confirmation, request ID and one-use nonce. The receiver requires an
   explicit local user UUID mapping, independently checks both node and host-power ACLs, consumes
   the handoff once, audits the decision, and dispatches through `system.core`; node unit tests and
-  an API handler test with a mock power provider cover these checks. Inter-VM power delivery has
-  not been exercised yet. An optional helper primitive can fence an allowlisted local libvirt VM
+  loopback HTTPS transport/API tests cover peer certificate trust, enrolled signing-key binding,
+  both ACLs, replay rejection and a mock power provider. Inter-VM power delivery has not been
+  exercised yet. An optional helper primitive can fence an allowlisted local libvirt VM
   only with a short-lived, quorum-threshold Ed25519 grant verified against root-owned keys; it is
   not registered as a Nodes provider and does not enable failover. Broader conflict resolution
   remains. An optional Consul KV client now provides consistent reads, monotonic CAS epochs and
   signed transfer receipts with enrolled-member majority checks, but it is not registered as a
-  quorum provider. Its five focused loopback/configuration tests now pass. Durable cluster
-  activation, binding the supplied member keys to a signed membership revision, bridging quorum
+  quorum provider. A runtime lease-clock guard rejects wall-clock jumps, leases inside the
+  five-second margin and receipts/acknowledgements older than 120 seconds. It cannot establish
+  trusted time after restart, and there is no authoritative signed durable membership revision,
+  so a local key map cannot prove current membership. Durable cluster activation, binding the
+  supplied member keys to a signed membership revision, bridging quorum
   receipts to the root helper's fencing grant, cross-host fencing, and the latest signed three-node
   VM gate remain outstanding.
 - **Done:** `tools/nodes_three_vm_e2e.sh` is an opt-in isolated three-node QEMU
