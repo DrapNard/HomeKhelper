@@ -9,9 +9,32 @@ readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
+readonly admin_password_b64="$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')"
+
+# This test installs packages, changes systemd service state and temporarily replaces guest
+# executables. Never allow its root SSH session to target a host or an arbitrary remote server.
+if [[ "$ssh_host" != 127.0.0.1 || "$ssh_target" != root@127.0.0.1 ]]; then
+  printf '%s\n' 'shares-vm-e2e only supports root SSH through the 127.0.0.1 guest port-forward.' >&2
+  exit 1
+fi
+if [[ ! "$ssh_port" =~ ^[0-9]+$ ]] || (( ssh_port < 1 || ssh_port > 65535 )); then
+  printf '%s\n' 'HOMEKHELPER_VM_SSH_PORT must be a valid TCP port.' >&2
+  exit 1
+fi
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<REMOTE
 set -euo pipefail
+virt=\$(systemd-detect-virt --vm)
+case \$virt in qemu|kvm) ;; *) echo 'refusing to mutate a non-QEMU/KVM guest' >&2; exit 1 ;; esac
+. /etc/os-release
+test "\$ID" = debian && test "\$VERSION_ID" = 13
+test -x /usr/bin/homekhelperd
+test -x /usr/bin/homekhelper-privileged
+systemctl is-active --quiet homekhelperd.service
+systemctl is-active --quiet homekhelper-privileged.service
+admin_password_b64='${admin_password_b64}'
+admin_password=\$(printf '%s' "\$admin_password_b64" | base64 --decode)
+unset admin_password_b64
 jar="\$(mktemp)"
 csrf=''
 smb_user='hkh-e2e'
@@ -104,11 +127,15 @@ if ! grep --fixed-strings --quiet "\$samba_include" "\$samba_main"; then
   printf '\n%s\n%s\n' "\$samba_marker" "\$samba_include" >> "\$samba_main"
   samba_include_added=true
 fi
-bootstrap_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --header 'content-type: application/json' --data '{"username":"integration-admin","display_name":"Integration Administrator","password":"${HOMEKHELPER_VM_ADMIN_PASSWORD}"}' http://127.0.0.1:9080/api/v1/auth/bootstrap)
+bootstrap_payload=\$(printf '%s' "\$admin_password" | python3 -c 'import json,sys; print(json.dumps({"username":"integration-admin","display_name":"Integration Administrator","password":sys.stdin.read()}))')
+login_payload=\$(printf '%s' "\$admin_password" | python3 -c 'import json,sys; print(json.dumps({"username":"integration-admin","password":sys.stdin.read()}))')
+unset admin_password
+bootstrap_status=\$(curl -q --silent --output /dev/null --write-out '%{http_code}' --header 'content-type: application/json' --data "\$bootstrap_payload" http://127.0.0.1:9080/api/v1/auth/bootstrap)
 # Bootstrap deliberately returns a generic rejection once local authentication is initialized,
 # rather than exposing account state. A later login still verifies the known test credentials.
 test "\$bootstrap_status" = 201 || test "\$bootstrap_status" = 400
-login=\$(curl -q --fail --silent --show-error --cookie-jar "\$jar" --header 'content-type: application/json' --data '{"username":"integration-admin","password":"${HOMEKHELPER_VM_ADMIN_PASSWORD}"}' http://127.0.0.1:9080/api/v1/auth/login)
+login=\$(curl -q --fail --silent --show-error --cookie-jar "\$jar" --header 'content-type: application/json' --data "\$login_payload" http://127.0.0.1:9080/api/v1/auth/login)
+unset bootstrap_payload login_payload
 csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "\$csrf"
 exports_file='/etc/exports.d/homekhelper.exports'
