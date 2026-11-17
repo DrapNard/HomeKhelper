@@ -157,11 +157,13 @@ make storage-migration-vm-e2e
 The same gate has an additional orphan-snapshot recovery regression, disabled by default. It
 requires the SSH endpoint to be loopback and the guest to identify as Debian 13 under QEMU/KVM.
 The test creates an unleased read-only snapshot on the guest's disposable Btrfs loop image,
-checks path-free inventory, proves young cleanup is rejected, advances only the guest clock to
-cross the 24-hour safety threshold, then verifies cleanup by exact snapshot UUID and storage-root
-ID. An EXIT trap restores the guest's recorded epoch and original NTP setting; if clock restoration,
-unmount, or loop-device cleanup fails, the guest stage is retained for recovery. No host clock,
-host block device, or external SSH endpoint is used by this opt-in test.
+checks path-free inventory, and attaches a nested subvolume fixture to prove both inventory and
+cleanup reject it without deleting it. After removing that exact nested test fixture, the gate proves
+young cleanup is rejected, advances only the guest clock to cross the 24-hour safety threshold, then
+verifies cleanup by exact snapshot UUID and storage-root ID. An EXIT trap restores the guest's
+recorded epoch and original NTP setting; if clock restoration, unmount, or loop-device cleanup fails,
+the guest stage is retained for recovery. No host clock, host block device, or external SSH endpoint
+is used by this opt-in test.
 
 ```sh
 HOMEKHELPER_VM_ROOT=/path/to/disposable-vm \

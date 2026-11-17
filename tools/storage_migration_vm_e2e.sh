@@ -791,6 +791,36 @@ request = {"cleanup_managed_backup_snapshot": {"cleanup": {
 with open(path, "x", encoding="utf-8") as output:
     json.dump(request, output, separators=(",", ":"))
 PY
+  # Simulate a malformed orphan that is still UUID-named and read-only, but has a nested Btrfs
+  # subvolume. Both inventory and cleanup must refuse it without deleting either level.
+  btrfs property set "$orphan_snapshot_path" ro false
+  btrfs subvolume create "$orphan_snapshot_path/nested-fixture" >/dev/null
+  printf 'nested orphan must remain untouched\n' > "$orphan_snapshot_path/nested-fixture/keep"
+  btrfs property set "$orphan_snapshot_path" ro true
+  test "$(btrfs property get "$orphan_snapshot_path" ro | cut -d= -f2)" = true
+  if "$helper" apply < "$stage/orphan-inventory.json" \
+    > "$stage/orphan-nested-inventory-response.json" 2>&1; then
+    echo 'untracked backup snapshot inventory unexpectedly accepted a nested subvolume' >&2
+    exit 1
+  fi
+  grep -Fq 'nested subvolumes' "$stage/orphan-nested-inventory-response.json"
+  if "$helper" apply < "$stage/orphan-cleanup-request.json" \
+    > "$stage/orphan-nested-cleanup-response.json" 2>&1; then
+    echo 'untracked backup snapshot cleanup unexpectedly accepted a nested subvolume' >&2
+    exit 1
+  fi
+  grep -Fq 'nested subvolumes' "$stage/orphan-nested-cleanup-response.json"
+  test -f "$orphan_snapshot_path/nested-fixture/keep"
+  test "$(btrfs property get "$orphan_snapshot_path" ro | cut -d= -f2)" = true
+
+  # Remove only the nested test subvolume, then restore the orphan's read-only state before
+  # exercising the normal young-refusal and aged-cleanup path.
+  btrfs property set "$orphan_snapshot_path" ro false
+  btrfs subvolume delete "$orphan_snapshot_path/nested-fixture" >/dev/null
+  btrfs property set "$orphan_snapshot_path" ro true
+  test ! -e "$orphan_snapshot_path/nested-fixture"
+  test "$(btrfs property get "$orphan_snapshot_path" ro | cut -d= -f2)" = true
+
   if "$helper" apply < "$stage/orphan-cleanup-request.json" \
     > "$stage/orphan-young-cleanup-response.json" 2>&1; then
     echo 'untracked backup snapshot cleanup unexpectedly accepted a young snapshot' >&2
