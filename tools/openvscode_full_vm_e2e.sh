@@ -25,6 +25,15 @@ readonly host_client_ready='/run/homekhelper/openvscode-host-client.ready'
 readonly host_client_done='/run/homekhelper/openvscode-host-client.done'
 caddy_existed=false
 
+redact_openvscode_diagnostic_output() {
+  sed -E \
+    -e 's#([?&][^&=]*(token|ticket|secret|password|csrf)=)[^&[:space:]\"]*#\1[REDACTED]#Ig' \
+    -e 's#("[^"]*(token|ticket|secret|password|csrf|authorization)"[[:space:]]*:[[:space:]]*")[^"]*"#\1[REDACTED]"#Ig' \
+    -e 's/(authorization[=:][[:space:]]*bearer[[:space:]]+)[^[:space:],"]+/\1[REDACTED]/Ig' \
+    -e 's/((token|ticket|secret|password|csrf|authorization)([=:])[[:space:]]*)[^[:space:],"]+/\1[REDACTED]/Ig' \
+    -e 's#(^|[=[:space:]\"])(/[[:alnum:]_.@+-]+){2,}#\1[PATH]#g'
+}
+
 umask 077
 : >> "$diagnostic_log"
 chmod 0600 "$diagnostic_log"
@@ -34,27 +43,37 @@ cleanup() {
   local status=$?
   if ((status != 0)); then
     printf '%s\n' 'OpenVSCode failure diagnostics (bounded, redacted):' >&2
-    journalctl --no-pager --unit=caddy.service --lines=80 --output=cat 2>/dev/null \
+    timeout --signal=TERM --kill-after=1s 5s journalctl --no-pager \
+      --unit=caddy.service --lines=80 --output=cat 2>/dev/null \
       | grep -Ei 'error|failed|invalid|unknown directive|adapt|parsing' \
-      | sed -E \
-        -e 's#([?&](token|ticket|secret|password)=)[^&[:space:]]*#\1[REDACTED]#Ig' \
-        -e 's/(token|ticket|secret|password)[=:][^[:space:]]*/[REDACTED]/Ig' \
-      | tail -n 20 >&2 || true
-    journalctl --no-pager --unit=homekhelperd.service --lines=120 --output=short-iso-precise \
+      | redact_openvscode_diagnostic_output \
+      | head -c 8192 >&2 || true
+    timeout --signal=TERM --kill-after=1s 5s journalctl --no-pager \
+      --unit=homekhelperd.service --lines=120 --output=short-iso-precise \
       | grep -E 'OpenVSCode|homekhelperd daemon started' \
-      | tail -n 60 >&2 || true
+      | redact_openvscode_diagnostic_output \
+      | head -c 8192 >&2 || true
+    printf '%s\n' 'OpenVSCode privileged-helper journal (filtered, bounded, redacted):' >&2
+    timeout --signal=TERM --kill-after=1s 5s journalctl --no-pager \
+      --unit=homekhelper-privileged.service --lines=120 --output=short-iso-precise 2>/dev/null \
+      | grep -i 'openvscode' \
+      | redact_openvscode_diagnostic_output \
+      | head -c 8192 >&2 || true
     if [[ -f /var/log/caddy/homekhelper-openvscode-e2e-access.json \
       && ! -L /var/log/caddy/homekhelper-openvscode-e2e-access.json ]]; then
-      tail -n 40 /var/log/caddy/homekhelper-openvscode-e2e-access.json >&2 || true
+      timeout --signal=TERM --kill-after=1s 5s tail -n 40 \
+        /var/log/caddy/homekhelper-openvscode-e2e-access.json \
+        | redact_openvscode_diagnostic_output \
+        | head -c 8192 >&2 || true
     fi
-    journalctl --no-pager --unit=docker.service --lines=80 --output=cat 2>/dev/null \
+    timeout --signal=TERM --kill-after=1s 5s journalctl --no-pager \
+      --unit=docker.service --lines=80 --output=cat 2>/dev/null \
       | sed -E \
         -e 's/hk-openvscode-[A-Za-z0-9-]+/[CONTAINER]/g' \
         -e 's/[0-9a-fA-F]{64}/[DIGEST]/g' \
         -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/[IP]/g' \
-        -e 's#(/[^[:space:]]+){2,}#[PATH]#g' \
-        -e 's/(token|password|secret)[^[:space:]]*/[REDACTED]/Ig' \
-      | tail -n 40 >&2 || true
+      | redact_openvscode_diagnostic_output \
+      | head -c 8192 >&2 || true
     local diagnostic_name helper_pid probe_started probe_status probe_elapsed names
     probe_started=$(date +%s%3N)
     if timeout --signal=TERM --kill-after=1s 5s "$runtime" info \
@@ -102,7 +121,8 @@ PY
       diagnostic_name=
       probe_started=$(date +%s%3N)
       if names=$(timeout --signal=TERM --kill-after=1s 5s "$runtime" ps \
-        --all --format '{{.Names}}' 2>/dev/null); then
+        --all --filter name=hk-openvscode- --format '{{.Names}}' 2>/dev/null \
+        | head -n 20); then
         probe_status=success
       else
         probe_status=error:$?
@@ -121,7 +141,10 @@ PY
     if [[ -n $diagnostic_name ]]; then
       probe_started=$(date +%s%3N)
       if timeout --signal=TERM --kill-after=1s 5s "$runtime" inspect \
-        --format '{{.Name}}' "$diagnostic_name" >/dev/null 2>&1; then
+        --format '{{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' \
+        "$diagnostic_name" 2>&1 \
+        | redact_openvscode_diagnostic_output \
+        | head -c 4096 >&2; then
         probe_status=success
       else
         probe_status=error:$?
@@ -132,8 +155,13 @@ PY
     else
       printf '%s\n' 'OpenVSCode diagnostic docker_inspect outcome=skipped reason=no_managed_container' >&2
     fi
-    systemctl --no-pager --full status docker.service homekhelper-privileged.service >&2 || true
-    ps -C dockerd -C docker -o pid=,ppid=,stat=,wchan:32= >&2 || true
+    timeout --signal=TERM --kill-after=1s 5s systemctl show \
+      --property=Id,ActiveState,SubState,Result,MainPID \
+      docker.service homekhelper-privileged.service 2>/dev/null \
+      | head -c 4096 >&2 || true
+    timeout --signal=TERM --kill-after=1s 5s ps -C dockerd -C docker \
+      -o pid=,ppid=,stat=,wchan:32= 2>/dev/null \
+      | head -c 2048 >&2 || true
   fi
   if [[ $caddy_existed == true ]]; then
     systemctl stop homekhelperd.service || true

@@ -223,7 +223,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertNotIn('connection["close_reason"]', UI_BROWSER)
 
     def test_openvscode_failure_diagnostics_include_api_and_dashboard_http_logs(self) -> None:
-        self.assertIn("journalctl --no-pager --unit=homekhelperd.service", OPENVSCODE_FULL_GATE)
+        self.assertIn("--unit=homekhelperd.service --lines=120", OPENVSCODE_FULL_GATE)
         self.assertIn("homekhelper-openvscode-e2e-access.json", OPENVSCODE_FULL_GATE)
 
     def test_openvscode_full_e2e_uses_guest_ready_done_and_filtered_access_logs(self) -> None:
@@ -234,7 +234,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("resp_headers delete", OPENVSCODE_FULL_GATE)
         self.assertNotIn("log_append", OPENVSCODE_FULL_GATE)
         self.assertIn('caddy validate --config "$caddyfile" --adapter caddyfile', OPENVSCODE_FULL_GATE)
-        self.assertIn("journalctl --no-pager --unit=caddy.service", OPENVSCODE_FULL_GATE)
+        self.assertIn("--unit=caddy.service --lines=80", OPENVSCODE_FULL_GATE)
 
     def test_openvscode_browser_runs_from_host_via_guest_ssh_for_runtime_inspection(self) -> None:
         self.assertIn("HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_PORT", OPENVSCODE_BROWSER)
@@ -296,7 +296,8 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('exec > >(tee -a "$diagnostic_log") 2>&1', OPENVSCODE_FULL_GATE)
         self.assertIn("docker.service --lines=80 --output=cat", OPENVSCODE_FULL_GATE)
         self.assertIn("s/hk-openvscode-[A-Za-z0-9-]+/[CONTAINER]/g", OPENVSCODE_FULL_GATE)
-        self.assertIn("s/(token|password|secret)[^[:space:]]*/[REDACTED]/Ig", OPENVSCODE_FULL_GATE)
+        self.assertIn("(token|ticket|secret|password|csrf|authorization)", OPENVSCODE_FULL_GATE)
+        self.assertIn("[REDACTED]", OPENVSCODE_FULL_GATE)
         self.assertIn('timeout --signal=TERM --kill-after=1s 5s "$runtime" info', OPENVSCODE_FULL_GATE)
         self.assertIn('timeout --signal=TERM --kill-after=1s 5s "$runtime" ps', OPENVSCODE_FULL_GATE)
         self.assertIn('timeout --signal=TERM --kill-after=1s 5s "$runtime" inspect', OPENVSCODE_FULL_GATE)
