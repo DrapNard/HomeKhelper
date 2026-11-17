@@ -106,7 +106,7 @@ case "$platform" in
         if systemctl is-active --quiet homekhelper-builder.service; then
             printf '%s\n' 'optional remote builder service: active'
         elif systemctl is-enabled --quiet homekhelper-builder.service 2>/dev/null; then
-            printf '%s\n' 'optional remote builder service: enabled but inactive' >&2
+            fail 'optional remote builder service is enabled but inactive; inspect its journal locally'
         else
             printf '%s\n' 'optional remote builder service: disabled'
         fi

@@ -89,6 +89,13 @@ mv -- "$temporary_directory/homekhelper-luks-boot@.service" "$luks_unit"
 TEST_BUILDER_STATE=active HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-active.out"
 grep -Fxq 'optional remote builder service: active' "$temporary_directory/builder-active.out"
+if TEST_BUILDER_STATE=enabled HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-enabled-inactive.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted an enabled but inactive optional builder service' >&2
+    exit 1
+fi
+grep -Fq 'optional remote builder service is enabled but inactive' \
+    "$temporary_directory/builder-enabled-inactive.out"
 install -d "$diagnostics_root/etc/homekhelper"
 printf '%s\n' 'test-only optional builder configuration' \
     > "$diagnostics_root/etc/homekhelper/builder-client.env"

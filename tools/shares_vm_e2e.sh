@@ -8,8 +8,16 @@ readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
+readonly run_samba_browser_e2e="${HOMEKHELPER_RUN_SAMBA_BROWSER_E2E:-0}"
+readonly source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
 readonly admin_password_b64="$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')"
+readonly remote_browser_dir="/tmp/homekhelper-shares-browser-e2e-$(id -u)-$$"
+
+if [[ "$run_samba_browser_e2e" != 0 && "$run_samba_browser_e2e" != 1 ]]; then
+  printf '%s\n' 'HOMEKHELPER_RUN_SAMBA_BROWSER_E2E must be 0 or 1.' >&2
+  exit 2
+fi
 
 # This test installs packages, changes systemd service state and temporarily replaces guest
 # executables. Never allow its root SSH session to target a host or an arbitrary remote server.
@@ -22,8 +30,20 @@ if [[ ! "$ssh_port" =~ ^[0-9]+$ ]] || (( ssh_port < 1 || ssh_port > 65535 )); th
   exit 1
 fi
 
+if [[ "$run_samba_browser_e2e" == 1 ]]; then
+  ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" \
+    "$ssh_target" "install --directory --mode 0700 '$remote_browser_dir'"
+  scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
+    "$source_root/tools/samba_account_browser_e2e.py" \
+    "$source_root/tools/ui_browser_vm_e2e.py" "$ssh_target:$remote_browser_dir/"
+fi
+
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" 'bash -s' <<REMOTE
 set -euo pipefail
+run_samba_browser_e2e='$run_samba_browser_e2e'
+remote_browser_dir='$remote_browser_dir'
 virt=\$(systemd-detect-virt --vm)
 case \$virt in qemu|kvm) ;; *) echo 'refusing to mutate a non-QEMU/KVM guest' >&2; exit 1 ;; esac
 . /etc/os-release
@@ -41,6 +61,10 @@ smb_user='hkh-e2e'
 smb_secret_key='hkh-e2e-password'
 smb_rotated_secret_key='hkh-e2e-password-rotated'
 smb_rotated_password=''
+smb_ui_user='hkh-ui-e2e'
+smb_ui_secret_key='hkh-ui-e2e-password'
+smb_ui_rotated_secret_key='hkh-ui-e2e-password-next'
+smb_ui_user_created=false
 smb_auth_file="\$(mktemp)"
 wrong_smb_auth_file="\$(mktemp)"
 smb_response_file="\$(mktemp)"
@@ -66,6 +90,15 @@ pdbedit_original=''
 smbpasswd_real=''
 smbpasswd_original=''
 cleanup() {
+  if [ "\$run_samba_browser_e2e" = 1 ] && [ "\$smb_ui_user_created" = true ]; then
+    if [ -n "\$csrf" ]; then
+      curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_ui_user\",\"confirmation\":\"remove-samba-account:\$smb_ui_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account || true
+    fi
+    smbpasswd -x "\$smb_ui_user" >/dev/null 2>&1 || true
+    userdel "\$smb_ui_user" >/dev/null 2>&1 || true
+    runuser -u homekhelper -- /usr/bin/homectl secret delete shares.samba "\$smb_ui_rotated_secret_key" --state-path /var/lib/homekhelper/homekhelper.db --i-understand-this-deletes-the-secret >/dev/null 2>&1 || true
+    runuser -u homekhelper -- /usr/bin/homectl secret delete shares.samba "\$smb_ui_secret_key" --state-path /var/lib/homekhelper/homekhelper.db --i-understand-this-deletes-the-secret >/dev/null 2>&1 || true
+  fi
   rm -f -- "\$testparm_failure_marker"
   if [ -n "\$testparm_original" ] && [ -e "\$testparm_original" ]; then
     mv -f -- "\$testparm_original" "\$testparm_real"
@@ -106,14 +139,26 @@ cleanup() {
   rmdir "\$shares/\$testparm_failure_id" 2>/dev/null || true
   rmdir "\$shares/\$unsafe_smb_user_id" 2>/dev/null || true
   rmdir "\$shares/\$missing_smb_user_id" 2>/dev/null || true
+  case "\$remote_browser_dir" in /tmp/homekhelper-shares-browser-e2e-*) rm -rf -- "\$remote_browser_dir" ;; esac
 }
 trap cleanup EXIT
-# The base installer intentionally does not install optional share providers.  This disposable
-# VM test installs the real Debian providers before exercising the helper-managed config flow.
+# The base installer intentionally does not install optional share providers. The normal
+# integration mode provisions them in the disposable guest. The browser mode is strictly
+# offline: it requires the providers and browser to already be installed and never runs apt.
 # No package or service on the host is touched.
-export DEBIAN_FRONTEND=noninteractive
-apt-get update --quiet
-apt-get install --yes --quiet samba samba-common-bin smbclient nfs-common nfs-kernel-server
+if [ "\$run_samba_browser_e2e" = 1 ]; then
+  for executable in /usr/sbin/smbd /usr/bin/smbpasswd /usr/bin/pdbedit /usr/bin/smbclient \
+    /usr/sbin/exportfs /usr/sbin/mount.nfs /usr/bin/chromium /usr/bin/python3; do
+    test -x "\$executable" || {
+      printf 'Offline Samba browser E2E requires %s already installed in the guest.\\n' "\$executable" >&2
+      exit 1
+    }
+  done
+else
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update --quiet
+  apt-get install --yes --quiet samba samba-common-bin smbclient nfs-common nfs-kernel-server
+fi
 systemctl enable --now smbd nfs-server
 digest_or_absent() {
   if [[ -e \$1 ]]; then
@@ -159,7 +204,6 @@ if [ "\$login_status" != 200 ]; then
     exit 1
   }
 fi
-unset admin_password
 login=\$(curl -q --fail --silent --show-error --cookie-jar "\$jar" --header 'content-type: application/json' --data "\$login_payload" http://127.0.0.1:9080/api/v1/auth/login)
 unset bootstrap_payload login_payload
 csrf=\$(printf '%s' "\$login" | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
@@ -388,6 +432,34 @@ account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "
 test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.cred"
 test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
 printf '%s\n' 'Samba account removal preserved the Unix user and retained shared credentials until the final reference was removed.'
+if [ "\$run_samba_browser_e2e" = 1 ]; then
+  command -v /usr/bin/chromium >/dev/null || {
+    printf '%s\n' 'Opt-in Samba browser E2E requires Chromium already installed in the disposable guest; no packages are installed by this scenario.' >&2
+    exit 1
+  }
+  ! id --user "\$smb_ui_user" >/dev/null 2>&1
+  test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_ui_secret_key.secret"
+  test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_ui_rotated_secret_key.secret"
+  useradd --system --groups homekhelper --home-dir /nonexistent --shell /usr/sbin/nologin "\$smb_ui_user"
+  smb_ui_user_created=true
+  smb_ui_password=\$(openssl rand -base64 24 | tr -d '\n' | tr '/+' 'CZ')
+  smb_ui_rotated_password=\$(openssl rand -base64 24 | tr -d '\n' | tr '/+' 'DY')
+  printf '%s' "\$smb_ui_password" | runuser -u homekhelper -- /usr/bin/homectl secret put shares.samba "\$smb_ui_secret_key" --state-path /var/lib/homekhelper/homekhelper.db >/dev/null
+  printf '%s' "\$smb_ui_rotated_password" | runuser -u homekhelper -- /usr/bin/homectl secret put shares.samba "\$smb_ui_rotated_secret_key" --state-path /var/lib/homekhelper/homekhelper.db >/dev/null
+  HOMEKHELPER_UI_BASE_URL='http://127.0.0.1:9080' \
+    HOMEKHELPER_UI_USERNAME='integration-admin' \
+    HOMEKHELPER_UI_PASSWORD="\$admin_password" \
+    HOMEKHELPER_SAMBA_UI_USERNAME="\$smb_ui_user" \
+    HOMEKHELPER_SAMBA_UI_SECRET_KEY="\$smb_ui_secret_key" \
+    HOMEKHELPER_SAMBA_UI_ROTATED_SECRET_KEY="\$smb_ui_rotated_secret_key" \
+    PYTHONPATH="\$remote_browser_dir" /usr/bin/python3 "\$remote_browser_dir/samba_account_browser_e2e.py"
+  ! pdbedit -L | grep --fixed-strings --quiet "\$smb_ui_user:"
+  id --user "\$smb_ui_user" >/dev/null
+  browser_account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
+  ! printf '%s' "\$browser_account_list" | grep --fixed-strings --quiet "\$smb_ui_user"
+  printf '%s\n' 'Chromium UI created and rotated a Samba account SecretStore reference, then removed the Samba identity while preserving its Unix user.'
+fi
+unset admin_password
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$nfs_id\",\"name\":\"Integration NFS E2E\",\"path\":\"\$nfs_id\",\"protocol\":\"nfs\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
 exportfs -v | grep --fixed-strings --quiet "\$shares/\$nfs_id"
 printf '%s\n' 'NFS export passed.'

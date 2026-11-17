@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Exercise the Samba account manager in Chromium against an isolated shares VM."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+
+from ui_browser_vm_e2e import (
+    BASE_URL,
+    USERNAME,
+    CHROMIUM,
+    connect_browser,
+    evaluate,
+    navigate_browser,
+    start_chromium,
+)
+
+
+def main() -> None:
+    password = os.environ["HOMEKHELPER_UI_PASSWORD"]
+    account = os.environ.get("HOMEKHELPER_SAMBA_UI_USERNAME", "hk-ui-e2e")
+    initial_key = os.environ.get("HOMEKHELPER_SAMBA_UI_SECRET_KEY", "hk-ui-e2e-password")
+    rotated_key = os.environ.get(
+        "HOMEKHELPER_SAMBA_UI_ROTATED_SECRET_KEY", "hk-ui-e2e-password-next"
+    )
+
+    reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    reservation.bind(("127.0.0.1", 0))
+    debug_port = reservation.getsockname()[1]
+    reservation.close()
+
+    profile = Path(f"/tmp/homekhelper-samba-ui-{secrets.token_hex(12)}")
+    process, browser_stderr = start_chromium(profile, debug_port, BASE_URL, chromium=CHROMIUM)
+    devtools = None
+    try:
+        devtools = connect_browser(
+            process,
+            debug_port,
+            BASE_URL,
+            browser_stderr,
+            "Samba account Chromium endpoint did not start",
+        )
+        devtools.command("Page.enable")
+        navigate_browser(devtools, process, browser_stderr, BASE_URL)
+
+        result = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                    const waitFor = async (predicate, label) => {{
+                      const deadline = Date.now() + 10000;
+                      while (Date.now() < deadline) {{
+                        const value = predicate();
+                        if (value) return value;
+                        await new Promise(resolve => setTimeout(resolve, 50));
+                      }}
+                      throw new Error(`timed out waiting for ${{label}}`);
+                    }};
+                    const login = await fetch('/api/v1/auth/login', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json'}},
+                      body: JSON.stringify({{username: {json.dumps(USERNAME)}, password: {json.dumps(password)}}})
+                    }});
+                    const session = await login.json();
+                    if (login.status !== 200 || !session.csrf_token) {{
+                      throw new Error(`administrator login returned ${{login.status}}`);
+                    }}
+                    sessionStorage.setItem('homekhelper.csrf', session.csrf_token);
+                    await selectPluginPage('shares.core', 'Shares');
+                    const createForm = await waitFor(
+                      () => [...document.querySelectorAll('#plugin-page form')]
+                        .find(form => form.elements.username && form.elements.password_secret_key),
+                      'Samba account creation form',
+                    );
+                    createForm.elements.username.value = {json.dumps(account)};
+                    createForm.elements.password_secret_key.value = {json.dumps(initial_key)};
+                    createForm.requestSubmit();
+                    const findAccountCard = () => [...document.querySelectorAll('#plugin-page strong')]
+                      .find(node => node.textContent.trim() === {json.dumps(account)})
+                      ?.closest('article.app-manager-card');
+                    let card = await waitFor(findAccountCard, 'new Samba account plan');
+
+                    const changeReference = [...card.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Change password reference');
+                    if (!changeReference) throw new Error('reference edit action is missing');
+                    changeReference.click();
+                    const rotateForm = card.querySelector('form');
+                    if (!rotateForm || rotateForm.hidden) throw new Error('reference edit form did not open');
+                    rotateForm.elements.password_secret_key.value = {json.dumps(rotated_key)};
+                    rotateForm.requestSubmit();
+                    card = await waitFor(
+                      () => {{
+                        const candidate = findAccountCard();
+                        return candidate?.textContent.includes({json.dumps(rotated_key)}) ? candidate : null;
+                      }},
+                      'updated SecretStore reference',
+                    );
+
+                    const expectedConfirmation = `Remove ${{{json.dumps(account)}}} from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.`;
+                    const confirmations = [];
+                    window.confirm = message => {{
+                      confirmations.push(message);
+                      return message === expectedConfirmation;
+                    }};
+                    const remove = [...card.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Remove Samba login');
+                    if (!remove) throw new Error('Samba account removal action is missing');
+                    remove.click();
+                    await waitFor(() => !findAccountCard(), 'removed Samba account plan');
+                    const listed = await fetch('/api/v1/plugins/shares.core/operations/list_samba_accounts', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json', 'x-csrf-token': session.csrf_token}},
+                      body: '{{}}',
+                    }});
+                    const plans = listed.ok ? await listed.json() : [];
+                    return JSON.stringify({{
+                      login: login.status,
+                      createVisible: true,
+                      rotatedReferenceVisible: true,
+                      removalConfirmationMatched: confirmations.length === 1 && confirmations[0] === expectedConfirmation,
+                      removedFromApi: listed.status === 200 && !plans.some(plan => plan.username === {json.dumps(account)}),
+                    }});
+                }})()""",
+                timeout=30,
+            )
+        )
+        expected = {
+            "login": 200,
+            "createVisible": True,
+            "rotatedReferenceVisible": True,
+            "removalConfirmationMatched": True,
+            "removedFromApi": True,
+        }
+        if result != expected:
+            raise RuntimeError(f"Samba account browser flow failed: {result}")
+        print("Samba account browser create, SecretStore reference edit and removal passed.")
+    finally:
+        if devtools is not None:
+            devtools.close()
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

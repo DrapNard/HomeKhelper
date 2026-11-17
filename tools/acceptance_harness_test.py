@@ -51,6 +51,12 @@ PASSKEY_VM_GATE = (Path(__file__).parent / "passkey_vm_e2e.sh").read_text()
 PASSKEY_BROWSER_GATE = (Path(__file__).parent / "passkey_browser_vm_e2e.py").read_text()
 API_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-api/src/lib.rs").read_text()
 PRIVILEGED_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-privileged/src/main.rs").read_text()
+PLUGIN_BUILDER_SOURCE = (
+    Path(__file__).parents[1] / "crates/homekhelper-daemon/src/plugin_builder.rs"
+).read_text()
+DAEMON_MAIN_SOURCE = (
+    Path(__file__).parents[1] / "crates/homekhelper-daemon/src/main.rs"
+).read_text()
 OPENVSCODE_DAEMON_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-daemon/src/openvscode.rs").read_text()
 KEYCLOAK_UI_GATE = (Path(__file__).parent / "oidc_keycloak_vm_e2e.py").read_text()
 KANIDM_UI_GATE = (Path(__file__).parent / "oidc_kanidm_vm_e2e.py").read_text()
@@ -791,6 +797,22 @@ class AcceptanceHarnessTests(unittest.TestCase):
         makefile = (Path(__file__).parents[1] / "Makefile").read_text()
         self.assertIn("plugin-builder-service-e2e:", makefile)
         self.assertIn("taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build", makefile)
+
+    def test_signed_plugin_install_cannot_reuse_or_omit_generation_identity(self) -> None:
+        self.assertIn(
+            "response.generation_id.is_nil()\n        || response.base_generation_id == Some(response.generation_id)",
+            PLUGIN_BUILDER_SOURCE,
+        )
+        self.assertIn(
+            "fn builder_install_response_rejects_nil_or_reused_generation_ids()",
+            PLUGIN_BUILDER_SOURCE,
+        )
+        self.assertIn("[Uuid::nil(), base_generation_id]", PLUGIN_BUILDER_SOURCE)
+        self.assertIn(
+            "expected_generation_id.is_nil()\n        || base.is_some_and(|base| "
+            "base.manifest.unsigned.id == expected_generation_id)",
+            DAEMON_MAIN_SOURCE,
+        )
 
     def test_focused_installer_candidate_is_fresh_pinned_and_under_tmp(self) -> None:
         self.assertIn('/tmp/homekhelper-verified-candidate.XXXXXXXX', CANDIDATE_GATE)
