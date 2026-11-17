@@ -90,7 +90,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   package/runtime coverage remain.
 - **Partial:** signed package registry, dependency solver and deterministic generation manifests
   are implemented. A resource-capped optional remote builder client exists, and Linux diagnostics
-  now check the optional service's loopback health/capacity. Production remote builder deployment
+  now check the optional service's loopback health/capacity. A signed registry-to-builder-to-signed-
+  generation install path now has focused vertical coverage. Production remote builder deployment
   and cross-host hermetic reproducibility remain.
 - **Done:** signed, bounded state migrations run transactionally during activation; Btrfs rollback
   restores both generation and migrated state after a failed health gate.

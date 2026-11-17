@@ -601,6 +601,12 @@ pub trait PrimaryFencingProvider: Send + Sync {
 /// Synchronous view of a quorum-backed authority lease. Providers verify locally cached,
 /// quorum-authenticated leases and fail closed when the epoch is stale, expired, or no longer
 /// backed by a quorum. This is deliberately separate from app endpoint routing and latency hints.
+///
+/// A Consul KV lock/session can supply durable quorum state, but it is not itself a fence: session
+/// invalidation or lock delay does not prove that the previous primary has stopped serving writes.
+/// A provider must not report transfer readiness from a lock alone. These synchronous checks run
+/// inside the ACL mutation boundary, so they may only validate bounded local proof/cache state and
+/// must reject stale or ambiguous state without performing network I/O.
 #[async_trait]
 pub trait PrimaryQuorumLeaseProvider: Send + Sync {
     fn provider_id(&self) -> &str;
@@ -1376,6 +1382,38 @@ mod primary_transfer_contract_tests {
             0
         );
         assert!(!registry.readiness().unwrap().transfer_supported);
+    }
+
+    #[test]
+    fn quorum_lock_alone_does_not_enable_transfer_without_fencing_and_cluster_activation() {
+        let registry = PrimaryAuthorityRegistry::default();
+        registry
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 7,
+                available: true,
+            }))
+            .unwrap();
+
+        let quorum_only = registry.readiness().unwrap();
+        assert_eq!(
+            quorum_only.quorum_provider_id.as_deref(),
+            Some("quorum.test")
+        );
+        assert_eq!(
+            quorum_only.transfer_state,
+            "blocked_fencing_provider_missing"
+        );
+        assert!(!quorum_only.transfer_supported);
+
+        registry
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
+            .unwrap();
+        let both_registered = registry.readiness().unwrap();
+        assert_eq!(
+            both_registered.transfer_state,
+            "blocked_cluster_activation_missing"
+        );
+        assert!(!both_registered.transfer_supported);
     }
 
     #[tokio::test]
