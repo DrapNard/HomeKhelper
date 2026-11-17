@@ -47,8 +47,8 @@ def check_systemd() -> None:
         raise RuntimeError("systemd daemon must not run as root")
     if "HOMEKHELPER_DEV_BOOTSTRAP_AUTH" in service.get("Environment", ""):
         raise RuntimeError("systemd unit must not enable development bootstrap authentication")
-    if service.get("ExecStartPre") != "+/usr/bin/homekhelper-generation-resolver":
-        raise RuntimeError("systemd unit must resolve the generation only in its privileged pre-start")
+    if service.get("ExecStartPre") != "+/usr/bin/corec recover-systemd-activation":
+        raise RuntimeError("systemd unit must recover interrupted generation activation before resolving the daemon")
     if service.get("ExecStart") != "/usr/bin/homekhelper-generation-resolver --execute":
         raise RuntimeError("systemd unit must use the fixed generation resolver executable")
 
@@ -620,7 +620,7 @@ def check_luks_boot_unlock_packaging() -> None:
 
 
 def check_daemon_unit_in_isolated_root() -> None:
-    """Parse the service against a temporary root, never the host filesystem."""
+    """Parse the service against a temporary root with minimal system-target fixtures."""
     analyzer = shutil.which("systemd-analyze")
     if analyzer is None:
         return
@@ -633,8 +633,28 @@ def check_daemon_unit_in_isolated_root() -> None:
         mount_unit_path = root / "etc/systemd/system/mnt-homekhelper-storage.mount"
         resolver = root / "usr/bin/homekhelper-generation-resolver"
         helper = root / "usr/bin/homekhelper-privileged"
+        corec = root / "usr/bin/corec"
         mountpoint = root / "mnt/homekhelper/storage"
         unit_path.parent.mkdir(parents=True)
+        system_units = root / "usr/lib/systemd/system"
+        system_units.mkdir(parents=True)
+        # Recent systemd-analyze versions build a start graph while verifying units below --root.
+        # Keep that graph hermetic by providing only dependency target stubs; the check validates
+        # our packaged units' syntax and references, not the host's boot graph.
+        for target in (
+            "basic.target",
+            "local-fs.target",
+            "multi-user.target",
+            "network-online.target",
+            "network.target",
+            "shutdown.target",
+            "sysinit.target",
+            "systemd-cryptsetup.target",
+        ):
+            (system_units / target).write_text(
+                f"[Unit]\nDescription=Isolated verification fixture for {target}\n",
+                encoding="utf-8",
+            )
         resolver.parent.mkdir(parents=True)
         mountpoint.mkdir(parents=True)
         (mountpoint / "archive").mkdir()
@@ -646,8 +666,10 @@ def check_daemon_unit_in_isolated_root() -> None:
         shutil.copy2(ROOT / "packaging/systemd/mnt-homekhelper-storage.mount", mount_unit_path)
         resolver.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        corec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         resolver.chmod(0o755)
         helper.chmod(0o755)
+        corec.chmod(0o755)
         result = subprocess.run(
             [
                 analyzer,

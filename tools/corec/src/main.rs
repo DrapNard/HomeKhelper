@@ -29,6 +29,8 @@ mod wit_bindings;
 
 const GENERATION_FORMAT_VERSION: u32 = 2;
 const TRUSTED_PUBLIC_KEY_FILE: &str = "trusted-generation-public-key";
+const ACTIVATION_JOURNAL_FILE: &str = "activation-recovery.json";
+const ACTIVATION_JOURNAL_VERSION: u32 = 1;
 const EXTERNAL_PLUGIN_API_VERSION: u32 = 1;
 
 #[derive(Parser)]
@@ -253,6 +255,17 @@ enum Command {
         /// cannot make a healthy recovered daemon look unavailable.
         #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
         recovery_health_url: String,
+    },
+    /// Recover an interrupted Linux generation activation before systemd resolves the daemon.
+    RecoverSystemdActivation {
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
+        root: PathBuf,
+        #[arg(long, default_value = "/var/lib/homekhelper")]
+        state_subvolume: PathBuf,
+        #[arg(long, default_value = "/var/lib")]
+        managed_parent: PathBuf,
+        #[arg(long, default_value = "homekhelper-snapshots")]
+        snapshot_dir: PathBuf,
     },
     /// Activate a signed generation through the macOS launchd supervisor. Managed SQLite state
     /// is copied to a private rollback directory before migrations; this is deliberately not an
@@ -2116,10 +2129,178 @@ pub trait ActivationHooks {
         }
         Ok(())
     }
-    fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()>;
+    fn persist_activation_intent(
+        &mut self,
+        root: &Path,
+        target: Uuid,
+        old_current: Option<Uuid>,
+        old_previous: Option<Uuid>,
+    ) -> Result<()>;
+    fn persist_activation_journal(
+        &mut self,
+        root: &Path,
+        target: Uuid,
+        old_current: Option<Uuid>,
+        old_previous: Option<Uuid>,
+        snapshot: &Self::Snapshot,
+    ) -> Result<()>;
+    fn clear_activation_journal(&mut self, root: &Path) -> Result<()>;
+    fn restore_snapshot(&mut self, snapshot: &Self::Snapshot) -> Result<()>;
     /// Release a snapshot that is no longer required after a healthy activation. Implementations
     /// may retain it when cleanup fails, but must never discard it before the health gate.
-    fn commit_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()>;
+    fn commit_snapshot(&mut self, snapshot: &Self::Snapshot) -> Result<()>;
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ActivationJournal {
+    format_version: u32,
+    target: Uuid,
+    old_current: Option<Uuid>,
+    old_previous: Option<Uuid>,
+    snapshot: Option<Snapshot>,
+}
+
+fn activation_journal_path(root: &Path) -> PathBuf {
+    root.join(ACTIVATION_JOURNAL_FILE)
+}
+
+fn write_activation_intent(
+    root: &Path,
+    target: Uuid,
+    old_current: Option<Uuid>,
+    old_previous: Option<Uuid>,
+) -> Result<()> {
+    ensure_private_generation_root(root)?;
+    let path = activation_journal_path(root);
+    if fs::symlink_metadata(&path).is_ok() {
+        bail!("an interrupted generation activation must be recovered before another activation")
+    }
+    let journal = ActivationJournal {
+        format_version: ACTIVATION_JOURNAL_VERSION,
+        target,
+        old_current,
+        old_previous,
+        snapshot: None,
+    };
+    write_activation_journal(root, &journal)
+}
+
+fn write_activation_journal(root: &Path, journal: &ActivationJournal) -> Result<()> {
+    ensure_private_generation_root(root)?;
+    let path = activation_journal_path(root);
+    let existing = read_activation_journal(root)?;
+    if let Some(existing) = existing {
+        if existing.snapshot.is_some()
+            || existing.target != journal.target
+            || existing.old_current != journal.old_current
+            || existing.old_previous != journal.old_previous
+            || journal.snapshot.is_none()
+        {
+            bail!("generation activation journal does not match the pending activation intent")
+        }
+    } else if journal.snapshot.is_some() {
+        bail!("generation activation snapshot has no durable intent record")
+    }
+    let data = serde_json::to_vec(journal)?;
+    if data.len() > 16 * 1024 {
+        bail!("generation activation journal exceeds its size limit")
+    }
+    write_protected_metadata(&path, &data)
+}
+
+fn read_activation_journal(root: &Path) -> Result<Option<ActivationJournal>> {
+    let path = activation_journal_path(root);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect generation activation journal"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 16 * 1024 {
+        bail!("generation activation journal must be a bounded regular file")
+    }
+    let journal: ActivationJournal =
+        serde_json::from_slice(&fs::read(&path)?).context("parse generation activation journal")?;
+    if journal.format_version != ACTIVATION_JOURNAL_VERSION
+        || journal.snapshot.as_ref().is_some_and(|snapshot| {
+            !snapshot.readonly || snapshot.name.is_empty() || snapshot.name.len() > 96
+        })
+    {
+        bail!("generation activation journal contains unsupported or invalid fields")
+    }
+    Ok(Some(journal))
+}
+
+fn remove_activation_journal(root: &Path) -> Result<()> {
+    let path = activation_journal_path(root);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            bail!("generation activation journal must be a regular file")
+        }
+        Ok(_) => {
+            fs::remove_file(path)?;
+            sync_directory(root)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn recover_systemd_activation(
+    root: &Path,
+    state_subvolume: &Path,
+    managed_parent: &Path,
+    snapshot_dir: &Path,
+) -> Result<bool> {
+    ensure_private_generation_root(root)?;
+    let Some(journal) = read_activation_journal(root)? else {
+        return Ok(false);
+    };
+    let trusted = stored_trusted_key(root)?;
+    for generation in [
+        Some(journal.target),
+        journal.old_current,
+        journal.old_previous,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        verify_installed_generation(root, generation, &trusted)?;
+    }
+
+    // A crash can occur after either pointer update. Refuse to overwrite pointers changed by
+    // another actor, while accepting every prefix of this transaction's own pointer sequence.
+    let current = read_pointer(root, "current")?;
+    let previous = read_pointer(root, "previous")?;
+    if current != journal.old_current && current != Some(journal.target) {
+        bail!("activation recovery found an unexpected current generation pointer")
+    }
+    if previous != journal.old_previous && previous != journal.old_current {
+        bail!("activation recovery found an unexpected previous generation pointer")
+    }
+
+    if let Some(snapshot) = journal.snapshot.as_ref() {
+        let snapshots =
+            BtrfsSnapshotFs::new(managed_parent.to_path_buf(), snapshot_dir.to_path_buf())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(snapshots.restore(state_subvolume, snapshot))?;
+    }
+    restore_pointers(root, journal.old_current, journal.old_previous)?;
+    // Keep the journal until both state and generation pointers are restored. Re-running after
+    // a crash here is safe because Btrfs restore is idempotent for the same snapshot.
+    remove_activation_journal(root)?;
+    if let Some(snapshot) = journal.snapshot.as_ref() {
+        let snapshots =
+            BtrfsSnapshotFs::new(managed_parent.to_path_buf(), snapshot_dir.to_path_buf())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        if let Err(error) = runtime.block_on(snapshots.delete(state_subvolume, snapshot)) {
+            eprintln!("warning: recovered generation snapshot could not be pruned: {error:#}");
+        }
+    }
+    Ok(true)
 }
 
 fn remove_pointer(root: &Path, name: &str) -> Result<()> {
@@ -2166,13 +2347,20 @@ pub fn activate_transactionally<H: ActivationHooks>(
     for pointed_generation in old_current.into_iter().chain(old_previous) {
         verify_installed_generation(root, pointed_generation, &trusted)?;
     }
+    if read_activation_journal(root)?.is_some() {
+        bail!("an interrupted generation activation must be recovered before another activation")
+    }
+    hooks.persist_activation_intent(root, id, old_current, old_previous)?;
     let snapshot = match hooks.snapshot(old_current) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             // Snapshot hooks are allowed to stop the service first so SQLite/WAL state is
             // coherent. A failure at that point must not leave the existing generation down.
             match hooks.restart(old_current) {
-                Ok(()) => return Err(error.context("could not create activation snapshot")),
+                Ok(()) => {
+                    hooks.clear_activation_journal(root)?;
+                    return Err(error.context("could not create activation snapshot"));
+                }
                 Err(restart_error) => {
                     return Err(error.context(format!(
                         "could not create activation snapshot; could not restart existing generation: {restart_error:#}"
@@ -2183,6 +2371,9 @@ pub fn activate_transactionally<H: ActivationHooks>(
     };
 
     let result = (|| -> Result<()> {
+        if let Some(snapshot) = snapshot.as_ref() {
+            hooks.persist_activation_journal(root, id, old_current, old_previous, snapshot)?;
+        }
         // A migration mutates the managed state, so it belongs inside the transaction. Keeping
         // it here ensures a failed migration takes the same snapshot-restoration path as a
         // failed restart or health check.
@@ -2197,7 +2388,31 @@ pub fn activate_transactionally<H: ActivationHooks>(
         hooks.health_check(id)
     })();
     if result.is_ok() {
-        if let Some(snapshot) = snapshot
+        if let Err(error) = hooks.clear_activation_journal(root) {
+            let rollback = (|| -> Result<()> {
+                restore_pointers(root, old_current, old_previous)?;
+                if let Some(snapshot) = snapshot.as_ref() {
+                    hooks.restore_snapshot(snapshot)?;
+                }
+                hooks.restart(old_current)?;
+                hooks.recovery_health_check(old_current)?;
+                hooks.clear_activation_journal(root)?;
+                if let Some(snapshot) = snapshot.as_ref() {
+                    hooks.commit_snapshot(snapshot)?;
+                }
+                Ok(())
+            })();
+            return match rollback {
+                Ok(()) => {
+                    Err(error
+                        .context("could not clear activation journal; activation was rolled back"))
+                }
+                Err(rollback_error) => Err(error.context(format!(
+                    "could not clear activation journal; rollback also failed: {rollback_error:#}"
+                ))),
+            };
+        }
+        if let Some(snapshot) = snapshot.as_ref()
             && let Err(error) = hooks.commit_snapshot(snapshot)
         {
             eprintln!(
@@ -2210,11 +2425,16 @@ pub fn activate_transactionally<H: ActivationHooks>(
     let activation_error = result.expect_err("success returned early");
     let rollback = (|| -> Result<()> {
         restore_pointers(root, old_current, old_previous)?;
-        if let Some(snapshot) = snapshot {
+        if let Some(snapshot) = snapshot.as_ref() {
             hooks.restore_snapshot(snapshot)?;
         }
         hooks.restart(old_current)?;
-        hooks.recovery_health_check(old_current)
+        hooks.recovery_health_check(old_current)?;
+        hooks.clear_activation_journal(root)?;
+        if let Some(snapshot) = snapshot.as_ref() {
+            hooks.commit_snapshot(snapshot)?;
+        }
+        Ok(())
     })();
     match rollback {
         Ok(()) => Err(activation_error.context("generation activation failed and was rolled back")),
@@ -2555,7 +2775,41 @@ impl ActivationHooks for SystemdActivationHooks {
         self.wait_for_health(&self.recovery_health_url)
     }
 
-    fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+    fn persist_activation_intent(
+        &mut self,
+        root: &Path,
+        target: Uuid,
+        old_current: Option<Uuid>,
+        old_previous: Option<Uuid>,
+    ) -> Result<()> {
+        write_activation_intent(root, target, old_current, old_previous)
+    }
+
+    fn persist_activation_journal(
+        &mut self,
+        root: &Path,
+        target: Uuid,
+        old_current: Option<Uuid>,
+        old_previous: Option<Uuid>,
+        snapshot: &Self::Snapshot,
+    ) -> Result<()> {
+        write_activation_journal(
+            root,
+            &ActivationJournal {
+                format_version: ACTIVATION_JOURNAL_VERSION,
+                target,
+                old_current,
+                old_previous,
+                snapshot: Some(snapshot.clone()),
+            },
+        )
+    }
+
+    fn clear_activation_journal(&mut self, root: &Path) -> Result<()> {
+        remove_activation_journal(root)
+    }
+
+    fn restore_snapshot(&mut self, snapshot: &Self::Snapshot) -> Result<()> {
         // The replacement daemon may have passed `systemctl start` but failed the health gate.
         // Its SQLite handles must be closed before the Btrfs subvolume is atomically replaced;
         // otherwise a still-running process could write into an unlinked former subvolume.
@@ -2563,15 +2817,15 @@ impl ActivationHooks for SystemdActivationHooks {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(self.snapshots.restore(&self.state_subvolume, &snapshot))?;
-        runtime.block_on(self.snapshots.delete(&self.state_subvolume, &snapshot))
+        runtime.block_on(self.snapshots.restore(&self.state_subvolume, snapshot))?;
+        Ok(())
     }
 
-    fn commit_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+    fn commit_snapshot(&mut self, snapshot: &Self::Snapshot) -> Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(self.snapshots.delete(&self.state_subvolume, &snapshot))
+        runtime.block_on(self.snapshots.delete(&self.state_subvolume, snapshot))
     }
 }
 
@@ -3043,23 +3297,51 @@ impl ActivationHooks for LaunchdActivationHooks {
         self.wait_for_health(&self.recovery_health_url)
     }
 
-    fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+    fn persist_activation_intent(
+        &mut self,
+        _root: &Path,
+        _target: Uuid,
+        _old_current: Option<Uuid>,
+        _old_previous: Option<Uuid>,
+    ) -> Result<()> {
+        // launchd's separate state-backup activation path is outside the Linux Btrfs journal.
+        Ok(())
+    }
+
+    fn persist_activation_journal(
+        &mut self,
+        _root: &Path,
+        _target: Uuid,
+        _old_current: Option<Uuid>,
+        _old_previous: Option<Uuid>,
+        _snapshot: &Self::Snapshot,
+    ) -> Result<()> {
+        // The Linux-only durable activation journal stores a Btrfs Snapshot handle. launchd
+        // currently has its own state backup path and no boot-time recovery contract.
+        Ok(())
+    }
+
+    fn clear_activation_journal(&mut self, _root: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    fn restore_snapshot(&mut self, snapshot: &Self::Snapshot) -> Result<()> {
         self.stop_service(false)?;
         if let Some(working) = self.working_state.take() {
             fs::remove_dir_all(working.directory)?;
         }
         #[cfg(unix)]
-        restore_state(&snapshot, &self.state_db)?;
+        restore_state(snapshot, &self.state_db)?;
         #[cfg(not(unix))]
         bail!("launchd state restore requires Unix");
-        fs::remove_dir_all(snapshot.directory).context("remove restored launchd state backup")
+        Ok(())
     }
 
-    fn commit_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+    fn commit_snapshot(&mut self, snapshot: &Self::Snapshot) -> Result<()> {
         if let Some(working) = self.working_state.take() {
             fs::remove_dir_all(working.directory)?;
         }
-        fs::remove_dir_all(snapshot.directory).context("remove completed launchd state backup")
+        fs::remove_dir_all(&snapshot.directory).context("remove completed launchd state backup")
     }
 }
 
@@ -3748,6 +4030,22 @@ fn main() -> Result<()> {
             )?;
             activate_transactionally(&root, id, &mut hooks)?;
             println!("activated {id} through the systemd generation supervisor")
+        }
+        Command::RecoverSystemdActivation {
+            root,
+            state_subvolume,
+            managed_parent,
+            snapshot_dir,
+        } => {
+            #[cfg(unix)]
+            // SAFETY: `geteuid` has no pointer arguments or memory safety preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                bail!("systemd generation recovery must run as root")
+            }
+            if recover_systemd_activation(&root, &state_subvolume, &managed_parent, &snapshot_dir)?
+            {
+                println!("recovered interrupted systemd generation activation")
+            }
         }
         Command::ActivateLaunchd {
             id,
@@ -4820,6 +5118,17 @@ mod tests {
     impl ActivationHooks for TestActivationHooks {
         type Snapshot = &'static str;
 
+        fn persist_activation_intent(
+            &mut self,
+            _: &Path,
+            target: Uuid,
+            _: Option<Uuid>,
+            _: Option<Uuid>,
+        ) -> Result<()> {
+            self.events.push(format!("intent:{target}"));
+            Ok(())
+        }
+
         fn snapshot(&mut self, current: Option<Uuid>) -> Result<Option<Self::Snapshot>> {
             self.events.push(format!("snapshot:{current:?}"));
             if self.fail_snapshot {
@@ -4857,12 +5166,29 @@ mod tests {
             Ok(())
         }
 
-        fn restore_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+        fn persist_activation_journal(
+            &mut self,
+            _: &Path,
+            target: Uuid,
+            _: Option<Uuid>,
+            _: Option<Uuid>,
+            _: &Self::Snapshot,
+        ) -> Result<()> {
+            self.events.push(format!("journal:{target}"));
+            Ok(())
+        }
+
+        fn clear_activation_journal(&mut self, _: &Path) -> Result<()> {
+            self.events.push("journal-clear".to_owned());
+            Ok(())
+        }
+
+        fn restore_snapshot(&mut self, snapshot: &Self::Snapshot) -> Result<()> {
             self.events.push(format!("restore:{snapshot}"));
             Ok(())
         }
 
-        fn commit_snapshot(&mut self, snapshot: Self::Snapshot) -> Result<()> {
+        fn commit_snapshot(&mut self, snapshot: &Self::Snapshot) -> Result<()> {
             self.events.push(format!("commit:{snapshot}"));
             Ok(())
         }
@@ -5618,18 +5944,93 @@ mod tests {
         assert_eq!(
             hooks.events,
             vec![
+                format!("intent:{second_id}"),
                 format!("snapshot:Some({first_id})"),
+                format!("journal:{second_id}"),
                 format!("migrate:{second_id}"),
                 format!("restart:Some({second_id})"),
                 format!("health:{second_id}"),
                 "restore:managed-state".into(),
                 format!("restart:Some({first_id})"),
                 format!("recovery-health:Some({first_id})"),
+                "journal-clear".into(),
+                "commit:managed-state".into(),
             ]
         );
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
         remove_install_root(&install_root);
+    }
+
+    #[test]
+    fn activation_journal_is_durable_exclusive_and_removed_only_after_recovery() {
+        let root = temp_dir("activation-journal");
+        ensure_private_generation_root(&root).unwrap();
+        let target = Uuid::new_v4();
+        let prior = Uuid::new_v4();
+        let snapshot = Snapshot {
+            id: Uuid::new_v4(),
+            name: "homekhelper-snapshot-test".to_owned(),
+            readonly: true,
+            native_path: root.join("snapshots").join("state-test"),
+        };
+        let journal = ActivationJournal {
+            format_version: ACTIVATION_JOURNAL_VERSION,
+            target,
+            old_current: Some(prior),
+            old_previous: None,
+            snapshot: Some(snapshot.clone()),
+        };
+
+        write_activation_intent(&root, target, Some(prior), None).unwrap();
+        write_activation_journal(&root, &journal).unwrap();
+        let recovered = read_activation_journal(&root)
+            .unwrap()
+            .expect("interrupted activation must leave a recovery record");
+        assert_eq!(recovered.target, target);
+        assert_eq!(recovered.old_current, Some(prior));
+        assert_eq!(recovered.snapshot.as_ref().unwrap().id, snapshot.id);
+        assert!(write_activation_journal(&root, &journal).is_err());
+        remove_activation_journal(&root).unwrap();
+        assert!(read_activation_journal(&root).unwrap().is_none());
+        remove_install_root(&root);
+    }
+
+    #[test]
+    fn interrupted_activation_intent_recovers_pointer_prefix_without_btrfs() {
+        let prior_source = temp_dir("activation-recovery-prior-source");
+        let target_source = temp_dir("activation-recovery-target-source");
+        let root = temp_dir("activation-recovery-root");
+        fs::create_dir_all(&prior_source).unwrap();
+        fs::create_dir_all(&target_source).unwrap();
+        fs::write(prior_source.join("daemon"), b"prior").unwrap();
+        fs::write(target_source.join("daemon"), b"target").unwrap();
+        let prior = build(&prior_source, &key(), false).unwrap();
+        let target = build(&target_source, &key(), false).unwrap();
+        install_generation(&root, &prior_source, &key().verifying_key()).unwrap();
+        install_generation(&root, &target_source, &key().verifying_key()).unwrap();
+        activate(&root, prior).unwrap();
+        activate(&root, target).unwrap();
+
+        // Simulate power loss after the target pointer was switched but before the managed-state
+        // snapshot was recorded. No migration has begun at this transaction stage.
+        write_activation_intent(&root, target, Some(prior), None).unwrap();
+        assert!(
+            recover_systemd_activation(
+                &root,
+                Path::new("unused-state-subvolume"),
+                Path::new("unused-managed-parent"),
+                Path::new("unused-snapshots"),
+            )
+            .unwrap()
+        );
+
+        assert_eq!(read_pointer(&root, "current").unwrap(), Some(prior));
+        assert_eq!(read_pointer(&root, "previous").unwrap(), None);
+        assert!(read_activation_journal(&root).unwrap().is_none());
+        fs::remove_dir_all(prior_source).unwrap();
+        fs::remove_dir_all(target_source).unwrap();
+        remove_install_root(&root);
     }
 
     #[test]
@@ -5699,10 +6100,13 @@ mod tests {
         assert_eq!(
             hooks.events,
             vec![
+                format!("intent:{second_id}"),
                 format!("snapshot:Some({first_id})"),
+                format!("journal:{second_id}"),
                 format!("migrate:{second_id}"),
                 format!("restart:Some({second_id})"),
                 format!("health:{second_id}"),
+                "journal-clear".into(),
                 "commit:managed-state".into(),
             ]
         );
@@ -5730,11 +6134,15 @@ mod tests {
         assert_eq!(
             hooks.events,
             vec![
+                format!("intent:{id}"),
                 "snapshot:None".into(),
+                format!("journal:{id}"),
                 format!("migrate:{id}"),
                 "restore:managed-state".into(),
                 "restart:None".into(),
                 "recovery-health:None".into(),
+                "journal-clear".into(),
+                "commit:managed-state".into(),
             ]
         );
         fs::remove_dir_all(source).unwrap();
@@ -5759,8 +6167,10 @@ mod tests {
         assert_eq!(
             hooks.events,
             vec![
+                format!("intent:{id}"),
                 format!("snapshot:Some({id})"),
-                format!("restart:Some({id})")
+                format!("restart:Some({id})"),
+                "journal-clear".into(),
             ]
         );
         assert_eq!(read_pointer(&install_root, "current").unwrap(), Some(id));
