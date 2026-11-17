@@ -125,6 +125,12 @@ sudo packaging/homekhelper-builder-setup.sh server \
   --base-generation /srv/homekhelper/signed-baseline
 ```
 
+For a private HTTPS registry, add `--registry-ca-certificate /root/keys/registry-ca.pem`. This
+optional CA is trusted only by the builder's registry client. It must be a root-owned regular PEM
+file, not a symlink, at most 1 MiB, and not writable by group or other users. Normal TLS hostname
+and certificate-chain checks remain enabled. The separate client `--ca-certificate` option trusts
+the HTTPS endpoint in front of the builder.
+
 The command derives the generation public key from the supplied private key, then verifies that
 it authenticates the baseline before importing it. It creates distinct Ed25519 response-signing
 keys and a random bearer token, writes private configuration with restrictive ownership, and

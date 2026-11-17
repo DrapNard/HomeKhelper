@@ -478,12 +478,12 @@ class _FakePrivilegedHelper:
 
 def _api_request(opener: urllib.request.OpenerDirector, base: str, path: str,
                  method: str = "GET", payload: object | None = None,
-                 headers: dict[str, str] | None = None) -> tuple[int, object]:
+                 headers: dict[str, str] | None = None, timeout: float = 15) -> tuple[int, object]:
     request_headers = {"content-type": "application/json", **(headers or {})}
     data = None if payload is None else json.dumps(payload).encode()
     request = urllib.request.Request(base + path, data=data, headers=request_headers, method=method)
     try:
-        with opener.open(request, timeout=15) as response:
+        with opener.open(request, timeout=timeout) as response:
             contents = response.read()
             return response.status, json.loads(contents) if contents else None
     except urllib.error.HTTPError as error:

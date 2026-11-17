@@ -19,8 +19,10 @@ from urllib.parse import urlparse
 
 from ui_browser_vm_e2e import (
     DevTools,
+    WEBSOCKET_CLOSE_MONITOR_SCRIPT,
     evaluate,
     page_websocket_url,
+    sanitized_websocket_connections,
 )
 
 
@@ -322,17 +324,7 @@ def main() -> None:
 
         devtools.command(
             "Page.addScriptToEvaluateOnNewDocument",
-            source="""(() => {
-              const NativeWebSocket = window.WebSocket;
-              window.__hkOpenWebSockets = 0;
-              window.WebSocket = class extends NativeWebSocket {
-                constructor(...args) {
-                  super(...args);
-                  this.addEventListener('open', () => { window.__hkOpenWebSockets += 1; });
-                  this.addEventListener('close', () => { window.__hkOpenWebSockets -= 1; });
-                }
-              };
-            })();""",
+            source=WEBSOCKET_CLOSE_MONITOR_SCRIPT,
         )
         # OpenVSCode may own its durable socket in a dedicated worker. Auto-attach
         # that worker before navigation so CDP can observe the socket from its
@@ -349,18 +341,20 @@ def main() -> None:
         editor = None
         last_evaluation_error = None
         editor_attach_error = None
+        expected_origin = session["origin"]
+        expected_origin_json = json.dumps(expected_origin)
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             try:
                 editor = json.loads(
                     evaluate(
                         devtools,
-                        """JSON.stringify({origin: location.origin, path: location.pathname,
-                          readyState: document.readyState, body: document.body?.innerText?.slice(0, 400),
-                          title: document.title,
-                          search: location.search,
+                        f"""JSON.stringify({{origin_matches: location.origin === {expected_origin_json},
+                          path: location.pathname, readyState: document.readyState,
+                          hasSearch: Boolean(location.search),
                           workbench: Boolean(document.querySelector('.monaco-workbench')),
-                          openWebSockets: window.__hkOpenWebSockets || 0})""",
+                          openWebSockets: window.__hkOpenWebSockets || 0,
+                          websocketClosures: (window.__hkWebSocketClosures || []).slice(-20)}})""",
                         timeout=5,
                     )
                 )
@@ -387,12 +381,12 @@ def main() -> None:
                     break
                 if editor["workbench"] and not worker_types and time.monotonic() - navigation_started > 30:
                     editor_attach_error = (
-                        "Chromium CDP did not attach to an OpenVSCode worker target"
+                        "Chromium CDP did not attach to an OpenVSCode iframe/worker target"
                     )
                     break
                 if editor["workbench"] and worker_types and time.monotonic() - navigation_started > 45:
                     editor_attach_error = (
-                        "no live editor-host WebSocket appeared on an attached worker target"
+                        "no live editor-host WebSocket appeared on an attached iframe/worker target"
                     )
                     break
             except (json.JSONDecodeError, RuntimeError) as error:
@@ -402,13 +396,14 @@ def main() -> None:
             raise RuntimeError(
                 f"{editor_attach_error}; "
                 f"attached_target_types={sorted(devtools.attached_target_types)}; "
-                f"cdp_connections={json.dumps(devtools.websocket_connections, sort_keys=True)}"
+                f"websocket_lifecycle={json.dumps(sanitized_websocket_connections(devtools.websocket_connections, expected_host), sort_keys=True)}; "
+                f"page_open_websocket_count={editor.get('openWebSockets')}; "
+                f"sanitized_websocket_closures={json.dumps(editor.get('websocketClosures', []), sort_keys=True)}"
             )
-        expected_origin = session["origin"]
         if (
             not editor
-            or editor["origin"] != expected_origin
-            or editor["search"]
+            or not editor["origin_matches"]
+            or editor["hasSearch"]
             or not editor["workbench"]
             or not any(
                 handshake.get("host") == expected_host
@@ -420,8 +415,7 @@ def main() -> None:
                 "isolated editor browser round trip failed: "
                 f"state={editor}; navigate_error={navigation.get('errorText')}; "
                 f"last_evaluation_error={last_evaluation_error}; "
-                f"websocket_handshakes={devtools.websocket_handshakes}; "
-                f"sanitized_network_events={json.dumps(devtools.navigation_events, sort_keys=True)}"
+                f"websocket_lifecycle={json.dumps(sanitized_websocket_connections(devtools.websocket_connections, expected_host), sort_keys=True)}"
             )
         cookies = devtools.command("Network.getAllCookies").get("cookies", [])
         editor_cookie = next(
@@ -463,7 +457,7 @@ def main() -> None:
             raise RuntimeError(
                 "no live editor-host WebSocket was observed on an attached iframe/worker target; "
                 f"attached_target_types={sorted(devtools.attached_target_types)}; "
-                f"cdp_connections={json.dumps(devtools.websocket_connections, sort_keys=True)}"
+                f"websocket_lifecycle={json.dumps(sanitized_websocket_connections(devtools.websocket_connections, expected_host), sort_keys=True)}"
             )
         time.sleep(IDLE_SECONDS + 30)
         # Flush queued CDP lifecycle events after the idle interval. A socket
@@ -483,8 +477,8 @@ def main() -> None:
             raise RuntimeError(
                 "editor WebSocket closed or errored before the idle interval completed: "
                 f"window_count={active_websockets}; "
-                f"editor_socket_ids={editor_socket_refs}; "
-                f"cdp_connections={json.dumps(devtools.websocket_connections, sort_keys=True)}"
+                f"websocket_lifecycle={json.dumps(sanitized_websocket_connections(devtools.websocket_connections, expected_host), sort_keys=True)}; "
+                f"page_close_events={json.dumps(editor.get('websocketClosures', []), sort_keys=True)}"
             )
         running = runtime_command(
             "inspect",

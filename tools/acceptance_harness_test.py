@@ -36,12 +36,14 @@ OPENVSCODE_FULL_GATE = (Path(__file__).parent / "openvscode_full_vm_e2e.sh").rea
 OPENVSCODE_VM_DRIVER = (Path(__file__).parent / "container_caddy_route_vm_e2e.sh").read_text()
 OPENVSCODE_BROWSER = (Path(__file__).parent / "openvscode_browser_vm_e2e.py").read_text()
 UI_BROWSER = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_text()
+ISOLATED_UI_DRIVER = (Path(__file__).parent / "ui_isolated_vm_e2e.py").read_text()
 INSTALL_VM_GATE = (Path(__file__).parent / "install_vm_e2e.sh").read_text()
 TAILNET_GATE = (Path(__file__).parent / "tailnet_vm_e2e.sh").read_text()
 STORAGE_FORMAT_GATE = (Path(__file__).parent / "storage_format_vm_e2e.sh").read_text()
 BACKUP_S3_GATE = (Path(__file__).parent / "backup_s3_garage_vm_e2e.sh").read_text()
 TRAEFIK_GATE = (Path(__file__).parent / "traefik_vm_e2e.sh").read_text()
 BUILDER_SETUP_VM_GATE = (Path(__file__).parent / "builder_setup_vm_e2e.sh").read_text()
+BUILDER_SERVICE_INSTALL_GATE = (Path(__file__).parent / "builder_service_install_fixture.py").read_text()
 PRIVILEGED_LIBRARY = (Path(__file__).parents[1] / "crates/homekhelper-privileged/src/lib.rs").read_text()
 PASSKEY_VM_GATE = (Path(__file__).parent / "passkey_vm_e2e.sh").read_text()
 PASSKEY_BROWSER_GATE = (Path(__file__).parent / "passkey_browser_vm_e2e.py").read_text()
@@ -58,6 +60,14 @@ def shell_function(name: str, next_comment: str) -> str:
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def test_isolated_ui_browser_uses_the_temporary_daemon_backup_root(self) -> None:
+        self.assertIn('HOMEKHELPER_STATE_PATH=str(root / "state.db")', ISOLATED_UI_DRIVER)
+        self.assertIn('HOMEKHELPER_UI_BACKUP_ROOT=str(root / "data" / "backups")', ISOLATED_UI_DRIVER)
+        self.assertIn(
+            'os.environ.get("HOMEKHELPER_UI_BACKUP_ROOT", "/var/lib/homekhelper/data/backups")',
+            UI_BROWSER,
+        )
+
     def test_passkey_guest_requires_exact_unprivileged_service_identity(self) -> None:
         self.assertIn(
             "useradd --system --gid homekhelper --home-dir /nonexistent "
@@ -177,7 +187,10 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('waitForDebuggerOnStart=True', OPENVSCODE_BROWSER)
         self.assertIn('attached_target_types.intersection', OPENVSCODE_BROWSER)
         self.assertIn('"iframe", "worker", "shared_worker", "service_worker"', OPENVSCODE_BROWSER)
-        self.assertIn('no live editor-host WebSocket was observed on an attached iframe/worker target', OPENVSCODE_BROWSER)
+        self.assertIn('no live editor-host WebSocket appeared on an attached iframe/worker target', OPENVSCODE_BROWSER)
+        self.assertIn('sanitized_websocket_closures=', OPENVSCODE_BROWSER)
+        self.assertIn('reason_present: event.reason.length > 0', UI_BROWSER)
+        self.assertNotIn('event.reason,', UI_BROWSER)
         self.assertIn('"Target.attachedToTarget"', UI_BROWSER)
         self.assertIn('("Network.enable", target_session, {})', UI_BROWSER)
         self.assertIn('("Runtime.runIfWaitingForDebugger", target_session, {})', UI_BROWSER)
@@ -187,6 +200,9 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('"handshake_status": None', UI_BROWSER)
         self.assertIn('connection["closed"] = True', UI_BROWSER)
         self.assertIn('connection["frame_error"] = True', UI_BROWSER)
+        self.assertIn('connection["close_code"] = int.from_bytes(close_payload[:2], "big")', UI_BROWSER)
+        self.assertIn('"close_reason_redacted"', UI_BROWSER)
+        self.assertNotIn('connection["close_reason"]', UI_BROWSER)
         self.assertNotIn('response_data.get("errorMessage")', UI_BROWSER)
         self.assertIn('handshake.get("host") == expected_host', OPENVSCODE_BROWSER)
         self.assertIn('"editor WebSocket closed or errored before the idle interval completed:', OPENVSCODE_BROWSER)
@@ -199,6 +215,10 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('value.get("target_type") == "worker"', smoke)
         self.assertIn('key.split(":", 1)[0] in devtools.enabled_network_targets', smoke)
         self.assertIn('value.get("closed") is True', smoke)
+        self.assertIn('def verify_redacted_close_metadata()', smoke)
+        self.assertIn('raw_close_reason.decode() not in repr(connection)', smoke)
+        self.assertIn('page_close_metadata_redacted', smoke)
+        self.assertNotIn('connection["close_reason"]', UI_BROWSER)
 
     def test_openvscode_failure_diagnostics_include_api_and_dashboard_http_logs(self) -> None:
         self.assertIn("journalctl --no-pager --unit=homekhelperd.service", OPENVSCODE_FULL_GATE)
@@ -715,6 +735,23 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("make builder-setup-vm-e2e", SOURCE)
         self.assertIn("HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E=1", SOURCE)
         self.assertIn("builder-setup-vm-e2e:", (Path(__file__).parents[1] / "Makefile").read_text())
+
+    def test_real_builder_service_plugin_install_gate_is_loopback_https_and_signed(self) -> None:
+        for expected in (
+            '"builder-serve"',
+            '"registry-publish"',
+            '"/api/v1/generations/plugins/install"',
+            '"https://127.0.0.1:',
+            '"--registry-ca-certificate"',
+            '"verify"',
+            "cached response on replay",
+            '"127.0.0.1"',
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, BUILDER_SERVICE_INSTALL_GATE)
+        makefile = (Path(__file__).parents[1] / "Makefile").read_text()
+        self.assertIn("plugin-builder-service-e2e:", makefile)
+        self.assertIn("taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build", makefile)
 
     def test_focused_installer_candidate_is_fresh_pinned_and_under_tmp(self) -> None:
         self.assertIn('/tmp/homekhelper-verified-candidate.XXXXXXXX', CANDIDATE_GATE)

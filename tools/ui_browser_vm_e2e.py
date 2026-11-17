@@ -35,6 +35,41 @@ CONTAINER_FAILURE_IMAGE = (
 )
 CONTAINER_RUNTIME = os.environ.get("HOMEKHELPER_UI_CONTAINER_RUNTIME", "docker")
 
+WEBSOCKET_CLOSE_MONITOR_SCRIPT = """(() => {
+  const NativeWebSocket = window.WebSocket;
+  window.__hkOpenWebSockets = 0;
+  window.__hkWebSocketClosures = [];
+  window.WebSocket = class extends NativeWebSocket {
+    constructor(...args) {
+      super(...args);
+      this.__hkCloseRequested = false;
+      const close = this.close.bind(this);
+      this.close = (...closeArgs) => {
+        this.__hkCloseRequested = true;
+        return close(...closeArgs);
+      };
+      this.addEventListener('open', () => { window.__hkOpenWebSockets += 1; });
+      this.addEventListener('close', event => {
+        window.__hkOpenWebSockets -= 1;
+        try {
+          const parsed = new URL(String(args[0]), location.href);
+          const host = parsed.hostname.endsWith('.editor.homekhelper.test')
+            ? '*.editor.homekhelper.test' : parsed.hostname;
+          window.__hkWebSocketClosures.push({
+            host, path: parsed.pathname, code: event.code,
+            was_clean: event.wasClean,
+            reason_present: event.reason.length > 0,
+            close_requested_by_page: this.__hkCloseRequested
+          });
+          if (window.__hkWebSocketClosures.length > 20) {
+            window.__hkWebSocketClosures.shift();
+          }
+        } catch (_) {}
+      }, {once: true});
+    }
+  };
+})();"""
+
 if CONTAINER_RUNTIME not in {"docker", "podman", "apple_container"}:
     raise RuntimeError("container UI test runtime must be docker, podman, or apple_container")
 
@@ -284,6 +319,9 @@ class DevTools:
                         "closed": False,
                         "frame_count": 0,
                         "frame_error": False,
+                        "close_code": None,
+                        "close_direction": None,
+                        "close_reason_redacted": "not_observed",
                     }
                     self.websocket_connections[connection_key] = connection
                 if connection is not None:
@@ -296,6 +334,24 @@ class DevTools:
                         "Network.webSocketFrameReceived",
                     }:
                         connection["frame_count"] = int(connection["frame_count"]) + 1
+                        frame = parameters.get("response", {})
+                        payload = frame.get("payloadData") if isinstance(frame, dict) else None
+                        opcode = frame.get("opcode") if isinstance(frame, dict) else None
+                        if opcode == 8 and isinstance(payload, str) and connection.get("close_code") is None:
+                            try:
+                                close_payload = base64.b64decode(payload, validate=True)
+                            except (ValueError, base64.binascii.Error):
+                                close_payload = b""
+                            if len(close_payload) >= 2:
+                                connection["close_code"] = int.from_bytes(close_payload[:2], "big")
+                                connection["close_direction"] = (
+                                    "sent_by_browser"
+                                    if event_method == "Network.webSocketFrameSent"
+                                    else "received_by_browser"
+                                )
+                                connection["close_reason_redacted"] = (
+                                    "present" if len(close_payload) > 2 else "absent"
+                                )
                     elif event_method == "Network.webSocketClosed":
                         connection["closed"] = True
                     elif event_method == "Network.webSocketFrameError":
@@ -368,6 +424,37 @@ class DevTools:
 
     def close(self) -> None:
         self.socket.close()
+
+
+def sanitized_websocket_connections(
+    connections: dict[str, dict[str, object]], expected_host: str
+) -> list[dict[str, object]]:
+    """Return lifecycle metadata without CDP IDs, session UUIDs, or payloads."""
+    safe_connections: list[dict[str, object]] = []
+    for connection in connections.values():
+        host = connection.get("host")
+        host_label = (
+            "editor"
+            if host == expected_host
+            or (isinstance(host, str) and host.endswith(".editor.homekhelper.test"))
+            else "dashboard"
+            if host == "dashboard.homekhelper.test"
+            else "other"
+        )
+        safe_connections.append(
+            {
+                "host": host_label,
+                "path": connection.get("path"),
+                "target_type": connection.get("target_type"),
+                "status": connection.get("handshake_status"),
+                "closed": connection.get("closed"),
+                "frame_error": connection.get("frame_error"),
+                "close_code": connection.get("close_code"),
+                "close_direction": connection.get("close_direction"),
+                "close_reason_redacted": connection.get("close_reason_redacted"),
+            }
+        )
+    return safe_connections
 
 
 def browser_origin(url: str) -> tuple[str, str, int] | None:
@@ -729,7 +816,7 @@ def remove_local_backup_e2e_destination(destination: str) -> None:
     shutil.rmtree(destination_path)
 
 
-def verify_restricted_apps_workspace(password: str, expected_file_read: int = 200) -> None:
+def verify_restricted_apps_workspace(password: str, expected_file_read: int = 200) -> dict[str, object]:
     """Open a second, clean browser profile as the account configured by the admin UI.
 
     This deliberately does not reuse the administrator's cookie.  It proves the UI quick-access
@@ -845,6 +932,7 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
         }
         if result != expected:
             raise RuntimeError(f"restricted Apps workspace flow failed: {result}")
+        return result
     finally:
         if devtools is not None:
             devtools.close()
@@ -2522,7 +2610,9 @@ def main() -> None:
                 raise RuntimeError("downloaded ZIP did not contain the expected managed file")
         # Use a distinct Chromium profile so this is a real ordinary-user browser session, not an
         # administrator API assertion wearing the same cookie.
-        verify_restricted_apps_workspace("browser e2e reset password", expected_file_read=200)
+        restricted_app_and_file_allow = verify_restricted_apps_workspace(
+            "browser e2e reset password", expected_file_read=200
+        )
 
         def edit_file_acl_effect(effect: str) -> bool:
             result = json.loads(
@@ -2580,9 +2670,32 @@ def main() -> None:
             return result
 
         edit_file_acl_effect("deny")
-        verify_restricted_apps_workspace("browser e2e reset password", expected_file_read=403)
+        restricted_file_deny = verify_restricted_apps_workspace(
+            "browser e2e reset password", expected_file_read=403
+        )
         edit_file_acl_effect("allow")
-        verify_restricted_apps_workspace("browser e2e reset password", expected_file_read=200)
+        restricted_file_allow_restored = verify_restricted_apps_workspace(
+            "browser e2e reset password", expected_file_read=200
+        )
+        admin_acl_acceptance = {
+            "role_and_group_app_grants": interaction["adminFlow"],
+            "user_and_group_file_acl_ui": file_acl_ui["allowRuleSaved"]
+            and file_acl_ui["inheritedGroupRuleSaved"],
+            "group_app_visible_to_user": restricted_app_and_file_allow["visible"]
+            == ["browser-e2e-access"],
+            "file_allow_private_deny_and_write_deny": (
+                restricted_app_and_file_allow["fileRead"] == 200
+                and restricted_app_and_file_allow["privateRead"] == 403
+                and restricted_app_and_file_allow["fileWrite"] == 403
+            ),
+            "file_explicit_deny_takes_effect": restricted_file_deny["fileRead"] == 403,
+            "file_allow_restores_access": restricted_file_allow_restored["fileRead"] == 200,
+        }
+        if not all(admin_acl_acceptance.values()):
+            raise RuntimeError(
+                "authenticated admin users/groups/apps/files flow failed: "
+                f"{admin_acl_acceptance}"
+            )
         visibility_cleanup = json.loads(
             evaluate(
                 devtools,

@@ -7020,6 +7020,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_endpoint_discovery_waits_for_membership_event_and_is_not_periodic() {
+        let now = now_unix_seconds().unwrap();
+        let peer_key = SigningKey::from_bytes(&[62; 32]);
+        let secrets = Arc::new(TestSecrets::default());
+        secrets
+            .put(TRANSPORT_SECRET_NAMESPACE, "peer-token", b"peer-secret")
+            .await
+            .unwrap();
+        let transport = Arc::new(RecordedTransport::default());
+        let plugin = NodesPlugin::with_secret_store_and_transport(secrets, transport.clone());
+        let events = EventBus::default();
+        let state = StateStore::open(":memory:").unwrap();
+        plugin
+            .init(PluginContext {
+                events: events.clone(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"mesh",
+                    "local_node_id":"mesh-a",
+                    "master_node_id":null
+                }),
+            )
+            .await
+            .unwrap();
+        let peer = NodePeer {
+            node_id: "mesh-b".into(),
+            identity_public_key: hex_encode(&peer_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        state
+            .put(
+                PEERS_NAMESPACE,
+                &peer.node_id,
+                &serde_json::to_string(&peer).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                ENDPOINTS_NAMESPACE,
+                &peer.node_id,
+                &serde_json::to_string(&vec![advertisement(
+                    &peer_key,
+                    "mesh-b",
+                    "app:photos",
+                    "https://photos.mesh-b.test/",
+                    1,
+                    now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                )])
+                .unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                TRANSPORT_CONFIG_NAMESPACE,
+                &peer.node_id,
+                &serde_json::to_string(&NodeTransportConfiguration {
+                    node_id: peer.node_id.clone(),
+                    endpoint: "https://mesh-b.api.test/".into(),
+                    credential_secret_key: "peer-token".into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        plugin.start().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(transport.0.lock().unwrap().is_empty());
+
+        plugin.publish_nodes_changed();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !transport.0.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("membership event should trigger one discovery pass");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let calls = transport.0.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].2, "list_endpoint_advertisements");
+            assert_eq!(calls[0].3, serde_json::json!({"resource":"app:photos"}));
+        }
+        plugin.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn new_signed_endpoint_is_relayed_across_enrolled_mesh_peers_once() {
         let transport = Arc::new(RoutedTransport::default());
         let secrets_a = Arc::new(TestSecrets::default());

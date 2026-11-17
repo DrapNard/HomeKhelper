@@ -689,6 +689,7 @@ mod tests {
     #[async_trait]
     impl FirewallProvider for FixtureFirewall {
         async fn apply(&self, bindings: Vec<ExternalFirewallBinding>) -> Result<()> {
+            self.0.events.lock().unwrap().push("firewall-apply");
             if self
                 .0
                 .lose_firewall_response_once
@@ -726,6 +727,7 @@ mod tests {
 
         async fn apply(&self, forwards: Vec<PortForward>) -> Result<()> {
             self.0.nat_calls.lock().unwrap().push("apply");
+            self.0.events.lock().unwrap().push("nat-apply");
             if self.0.lose_nat_response_once.swap(false, Ordering::SeqCst) {
                 *self.0.nat_mappings.lock().unwrap() = forwards;
                 bail!("fixture PCP applied mappings but its acknowledgement was lost")
@@ -740,6 +742,7 @@ mod tests {
 
         async fn disable(&self, desired_forwards: Vec<PortForward>) -> Result<()> {
             self.0.nat_calls.lock().unwrap().push("disable");
+            self.0.events.lock().unwrap().push("nat-disable");
             self.apply(desired_forwards).await
         }
 
@@ -1135,6 +1138,85 @@ mod tests {
         );
         assert!(fixture.dns.lock().unwrap().is_empty());
         assert!(fixture.nat_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn loopback_apply_and_disable_cover_the_complete_dns_proxy_nat_firewall_saga() {
+        let (integration, fixture, context) = setup(true, true).await;
+        let exposure = fixture_exposure("203.0.113.10");
+        let forward = fixture_forward();
+        let firewall = fixture_firewall_binding();
+
+        integration
+            .apply(
+                &exposure,
+                Vec::new(),
+                vec![forward.clone()],
+                Vec::new(),
+                vec![firewall.clone()],
+                context.clone(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fixture.events.lock().unwrap().as_slice(),
+            [
+                "dns-upsert",
+                "dns-apply",
+                "proxy-upsert",
+                "proxy-apply",
+                "nat-apply",
+                "firewall-apply",
+            ]
+        );
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(
+            fixture.nat_mappings.lock().unwrap().as_slice(),
+            std::slice::from_ref(&forward)
+        );
+        assert_eq!(
+            fixture.firewall_bindings.lock().unwrap().as_slice(),
+            std::slice::from_ref(&firewall)
+        );
+
+        integration
+            .disable(
+                &exposure,
+                vec![forward],
+                Vec::new(),
+                vec![firewall],
+                Vec::new(),
+                context,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fixture.events.lock().unwrap().as_slice(),
+            [
+                "dns-upsert",
+                "dns-apply",
+                "proxy-upsert",
+                "proxy-apply",
+                "nat-apply",
+                "firewall-apply",
+                "proxy-upsert",
+                "proxy-apply",
+                "nat-disable",
+                "nat-apply",
+                "dns-remove",
+                "dns-apply",
+                "firewall-apply",
+            ]
+        );
+        assert!(fixture.dns.lock().unwrap().is_empty());
+        assert!(fixture.nat_mappings.lock().unwrap().is_empty());
+        assert!(fixture.firewall_bindings.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::VpnOnly
+        );
     }
 
     #[tokio::test]

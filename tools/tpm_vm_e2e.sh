@@ -15,6 +15,77 @@ readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly remote_homectl="/tmp/homekhelper-homectl-tpm-e2e-${$}"
+readonly install_candidate="${HOMEKHELPER_TPM_INSTALL_CANDIDATE:-0}"
+readonly source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+[[ $install_candidate == 0 || $install_candidate == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_TPM_INSTALL_CANDIDATE must be 0 or 1' >&2
+    exit 2
+}
+
+ssh_vm() {
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" "$@"
+}
+
+guest_has_tpm() {
+    ssh_vm 'test -c /dev/tpm0 && test -c /dev/tpmrm0 && command -v systemd-creds >/dev/null'
+}
+
+guest_has_privileged_services() {
+    ssh_vm 'test "$(systemctl show homekhelperd.service --property=PrivateDevices --value)" = yes \
+        && test "$(systemctl show homekhelper-privileged.service --property=User --value)" = root \
+        && systemctl is-active --quiet homekhelper-privileged.service \
+        && test -S /run/homekhelper/privileged.sock'
+}
+
+guest_has_tpm || {
+    printf 'The selected QEMU guest lacks /dev/tpm0, /dev/tpmrm0, or systemd-creds: %s:%s\n' \
+        "$ssh_target" "$ssh_port" >&2
+    printf '%s\n' 'Start the existing disposable guest with its existing swtpm state attached; this test will not provision or reset a TPM.' >&2
+    exit 1
+}
+
+if ! guest_has_privileged_services; then
+    if [[ $install_candidate != 1 ]]; then
+        cat >&2 <<EOF
+This Debian guest has a TPM but no active HomeKhelper privileged helper. Install the signed test candidate first, then rerun this gate:
+
+  candidate_dir=$(mktemp -d /tmp/homekhelper-tpm-candidate.XXXXXX)
+  CARGO_BUILD_JOBS=1 tools/candidate_artifact.sh create "$candidate_dir"
+  HOMEKHELPER_VM_ROOT='$vm_root' HOMEKHELPER_VM_SSH_PORT='$ssh_port' \\
+    HOMEKHELPER_VM_KNOWN_HOSTS='$ssh_known_hosts' \\
+    HOMEKHELPER_SIGNED_CANDIDATE_DIR="\$candidate_dir" \\
+    HOMEKHELPER_TPM_INSTALL_CANDIDATE=1 HOMEKHELPER_RUN_TPM_VM_E2E=1 \\
+    tools/tpm_vm_e2e.sh
+EOF
+        exit 1
+    fi
+
+    candidate_directory="${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-}"
+    if [[ -z $candidate_directory || ! -d $candidate_directory ]]; then
+        printf '%s\n' 'HOMEKHELPER_TPM_INSTALL_CANDIDATE=1 requires HOMEKHELPER_SIGNED_CANDIDATE_DIR to name a candidate artifact directory.' >&2
+        exit 2
+    fi
+    candidate_directory="$(cd -- "$candidate_directory" && pwd -P)"
+    "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"
+    (
+        cd "$source_root"
+        env HOMEKHELPER_VM_ROOT="$vm_root" \
+            HOMEKHELPER_VM_SSH_PORT="$ssh_port" \
+            HOMEKHELPER_VM_SSH_HOST="$ssh_host" \
+            HOMEKHELPER_VM_SSH_TARGET="$ssh_target" \
+            HOMEKHELPER_VM_KNOWN_HOSTS="$ssh_known_hosts" \
+            HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
+            HOMEKHELPER_VM_REUSE_BUILD_ARTIFACTS=0 \
+            HOMEKHELPER_VM_OFFLINE=0 \
+            "$source_root/tools/install_vm_e2e.sh"
+    )
+    guest_has_privileged_services || {
+        printf '%s\n' 'candidate installation completed, but required privileged TPM services are still not active' >&2
+        exit 1
+    }
+fi
 
 env CARGO_BUILD_JOBS=1 cargo build --locked -p homectl
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \

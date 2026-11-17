@@ -957,6 +957,8 @@ async function sftpWorkspaceShowsLoadingState() {
       createElement: (tag) => new ElementStub(tag),
     },
     ui: {
+      button: (label, options = {}) =>
+        Object.assign(new ElementStub('button'), { textContent: label, onclick: options.onClick }),
       emptyState: (title, description) => {
         const state = new ElementStub();
         state.title = title;
@@ -1037,6 +1039,18 @@ assert.ok(browserFlow.includes("currentAdminAfterAttempt.roles.includes('adminis
 assert.ok(browserFlow.includes('form.requestSubmit()'));
 assert.ok(browserFlow.includes('edit_file_acl_effect("deny")'));
 assert.ok(browserFlow.includes('edit_file_acl_effect("allow")'));
+assert.ok(browserFlow.includes('admin_acl_acceptance = {'));
+for (const evidence of [
+  '"role_and_group_app_grants": interaction["adminFlow"]',
+  '"user_and_group_file_acl_ui": file_acl_ui["allowRuleSaved"]',
+  '"group_app_visible_to_user": restricted_app_and_file_allow["visible"]',
+  '"file_explicit_deny_takes_effect": restricted_file_deny["fileRead"] == 403',
+  '"file_allow_restores_access": restricted_file_allow_restored["fileRead"] == 200',
+  'if not all(admin_acl_acceptance.values()):',
+]) {
+  assert.ok(browserFlow.includes(evidence), `the same authenticated browser run asserts ${evidence}`);
+}
+assert.ok(browserFlow.includes('return result\n    finally:'), 'normal-user results are returned after checking each profile');
 assert.ok(makefile.includes('ui-candidate-vm-e2e:'));
 assert.ok(browserLauncher.includes('candidate_artifact.sh" verify'));
 assert.ok(browserLauncher.includes('ui_isolated_vm_e2e.py'));

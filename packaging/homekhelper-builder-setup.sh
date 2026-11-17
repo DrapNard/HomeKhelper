@@ -9,7 +9,7 @@ usage() {
 Usage:
   sudo packaging/homekhelper-builder-setup.sh server \
     --registry-url HTTPS_URL --registry-key PUBLIC_KEY [--registry-key PUBLIC_KEY ...] \
-    --generation-key PRIVATE_KEY --base-generation DIRECTORY
+    --generation-key PRIVATE_KEY --base-generation DIRECTORY [--registry-ca-certificate PEM]
   sudo packaging/homekhelper-builder-setup.sh client \
     --endpoint HTTPS_URL --token-file PRIVATE_TOKEN --response-public-key PUBLIC_KEY \
     [--ca-certificate PEM]
@@ -82,6 +82,7 @@ case "$mode" in
         registry_url=''
         generation_key=''
         base_generation=''
+        registry_ca_certificate=''
         registry_keys=()
         while (($#)); do
             case "$1" in
@@ -89,12 +90,21 @@ case "$mode" in
                 --registry-key) (($# >= 2)) || usage; registry_keys+=("$2"); shift 2 ;;
                 --generation-key) (($# >= 2)) || usage; generation_key=$2; shift 2 ;;
                 --base-generation) (($# >= 2)) || usage; base_generation=$2; shift 2 ;;
+                --registry-ca-certificate) (($# >= 2)) || usage; registry_ca_certificate=$2; shift 2 ;;
                 *) usage ;;
             esac
         done
         validate_https_url "$registry_url"
         [[ ${#registry_keys[@]} -gt 0 ]] || usage
         require_private_file "$generation_key"
+        if [[ -n $registry_ca_certificate ]]; then
+            require_public_file "$registry_ca_certificate"
+            registry_ca_owner=$(stat --format '%u' -- "$registry_ca_certificate")
+            registry_ca_mode=$(stat --format '%a' -- "$registry_ca_certificate")
+            [[ $registry_ca_owner == 0 && $registry_ca_mode =~ ^[0-7]+$ \
+                && $((8#$registry_ca_mode & 022)) == 0 ]] \
+                || fail 'private registry CA certificate must be root-owned and not group/world-writable'
+        fi
         [[ $base_generation == /* && -d $base_generation && ! -L $base_generation ]] \
             || fail 'base generation must be an absolute real directory'
         command -v systemctl >/dev/null || fail 'systemd is required'
@@ -240,17 +250,28 @@ case "$mode" in
             install --owner homekhelper-builder --group homekhelper-builder --mode 0400 \
                 "$source" "$builder_directory/$(basename -- "$source")"
         done
+        registry_ca_path=''
+        if [[ -n $registry_ca_certificate ]]; then
+            registry_ca_path="$builder_directory/registry-ca.pem"
+            install --owner root --group homekhelper-builder --mode 0640 \
+                "$registry_ca_certificate" "$registry_ca_path"
+        fi
         registry_value=''
         for ((index=0; index<${#registry_keys[@]}; index++)); do
             [[ -z $registry_value ]] || registry_value+=','
             registry_value+="$builder_directory/registry-$((index + 1)).pub"
         done
+        registry_ca_environment=''
+        if [[ -n $registry_ca_path ]]; then
+            registry_ca_environment="HOMEKHELPER_BUILDER_REGISTRY_CA_CERTIFICATE=$registry_ca_path"
+        fi
         atomic_write "$builder_directory/builder.env" 0600 root root <<EOF
 HOMEKHELPER_BUILDER_REGISTRY_URL=$registry_url
 HOMEKHELPER_BUILDER_REGISTRY_PUBLIC_KEYS=$registry_value
 HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY=$builder_directory/generation.key
 HOMEKHELPER_BUILDER_RESPONSE_SIGNING_KEY=$builder_directory/response.key
 HOMEKHELPER_BUILDER_AUTH_TOKEN_FILE=$builder_directory/auth.token
+$registry_ca_environment
 HOMEKHELPER_BUILDER_BOOTSTRAP_BASE_GENERATION_ID=$base_id
 EOF
         systemctl daemon-reload

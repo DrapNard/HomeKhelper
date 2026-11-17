@@ -16,7 +16,49 @@ import tempfile
 import threading
 import time
 
-from ui_browser_vm_e2e import DevTools, evaluate, page_websocket_url
+from ui_browser_vm_e2e import (
+    DevTools,
+    WEBSOCKET_CLOSE_MONITOR_SCRIPT,
+    evaluate,
+    page_websocket_url,
+    sanitized_websocket_connections,
+)
+
+
+def verify_redacted_close_metadata() -> None:
+    probe = object.__new__(DevTools)
+    probe.websocket_connections = {}
+    probe.websocket_target_types = {}
+    probe.capture_navigation_network = False
+    probe.tracked_network_requests = set()
+    probe.websocket_handshakes = []
+    probe.navigation_events = []
+    probe.network_events = []
+    probe._record_network_event(
+        {
+            "method": "Network.webSocketCreated",
+            "params": {"requestId": "probe", "url": "wss://editor.fixture.test/probe"},
+        }
+    )
+    raw_close_reason = b"sensitive-fixture-reason"
+    payload = (1000).to_bytes(2, "big") + raw_close_reason
+    probe._record_network_event(
+        {
+            "method": "Network.webSocketFrameReceived",
+            "params": {
+                "requestId": "probe",
+                "response": {
+                    "opcode": 8,
+                    "payloadData": base64.b64encode(payload).decode("ascii"),
+                },
+            },
+        }
+    )
+    connection = probe.websocket_connections["probe"]
+    assert connection["close_code"] == 1000
+    assert connection["close_direction"] == "received_by_browser"
+    assert connection["close_reason_redacted"] == "present"
+    assert raw_close_reason.decode() not in repr(connection)
 
 
 class Fixture(ThreadingHTTPServer):
@@ -40,8 +82,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/":
             body = b'''<!doctype html><iframe src="http://iframe.other.test:PORT/frame"></iframe>
-<script>const s=new WebSocket("ws://editor.fixture.test:PORT/page");
-s.onopen=()=>setTimeout(()=>s.close(),250);</script>'''.replace(b"PORT", str(self.server.server_port).encode())
+<script>new WebSocket("ws://editor.fixture.test:PORT/page");</script>'''.replace(b"PORT", str(self.server.server_port).encode())
         elif self.path == "/frame":
             body = b'''<!doctype html><script>
 const a=new WebSocket("ws://editor.fixture.test:PORT/iframe-socket");
@@ -75,7 +116,9 @@ const worker=new Worker(URL.createObjectURL(new Blob([
             self.wfile.write(b"\x81\x02ok")
             self.wfile.flush()
             if self.path == "/page":
-                self.wfile.write(b"\x88\x00")
+                close_reason = b"fixture-only"
+                close_payload = (1000).to_bytes(2, "big") + close_reason
+                self.wfile.write(bytes((0x88, len(close_payload))) + close_payload)
                 self.wfile.flush()
                 return
             # Keep iframe/worker channels live for the assertion. Their sockets
@@ -89,6 +132,7 @@ const worker=new Worker(URL.createObjectURL(new Blob([
 
 
 def main() -> None:
+    verify_redacted_close_metadata()
     chromium = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
     with Fixture(("127.0.0.1", 0), Handler) as fixture:
         port = fixture.server_port
@@ -131,6 +175,10 @@ def main() -> None:
             devtools.command("Page.enable")
             devtools.command("Network.enable")
             devtools.command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                source=WEBSOCKET_CLOSE_MONITOR_SCRIPT,
+            )
+            devtools.command(
                 "Target.setAutoAttach",
                 autoAttach=True,
                 waitForDebuggerOnStart=True,
@@ -143,6 +191,12 @@ def main() -> None:
                 evaluate(devtools, "document.readyState")
                 targets = devtools.attached_target_types
                 connections = devtools.websocket_connections
+                page_close_events = json.loads(
+                    evaluate(
+                        devtools,
+                        "JSON.stringify(window.__hkWebSocketClosures || [])",
+                    )
+                )
                 exact = {
                     path: [
                         (key, value)
@@ -166,11 +220,33 @@ def main() -> None:
                     for key, value in exact["/worker-socket"]
                 )
                 page_is_not_candidate = bool(exact["/page"]) and all(
-                    value.get("target_type") == "page" and value.get("closed") is True
+                    value.get("target_type") == "page"
+                    and value.get("closed") is True
                     for _, value in exact["/page"]
                 )
-                if iframe_ok and worker_ok and page_is_not_candidate:
-                    print(json.dumps({"targets": sorted(targets), "result": "PASS"}))
+                page_close_metadata = any(
+                    event.get("host") == "editor.fixture.test"
+                    and event.get("path") == "/page"
+                    and event.get("code") == 1000
+                    and event.get("was_clean") is True
+                    and event.get("reason_present") is True
+                    and event.get("close_requested_by_page") is False
+                    for event in page_close_events
+                )
+                if iframe_ok and worker_ok and page_is_not_candidate and page_close_metadata:
+                    print(
+                        json.dumps(
+                            {
+                                "targets": sorted(targets),
+                                "closed_page_frame_code_visible": any(
+                                    value.get("close_code") is not None
+                                    for _, value in exact["/page"]
+                                ),
+                                "page_close_metadata_redacted": page_close_metadata,
+                                "result": "PASS",
+                            }
+                        )
+                    )
                     return
                 time.sleep(0.1)
             raise RuntimeError(
@@ -179,7 +255,11 @@ def main() -> None:
                     {
                         "targets": sorted(devtools.attached_target_types),
                         "enabled_network_targets": sorted(devtools.enabled_network_targets),
-                        "connections": devtools.websocket_connections,
+                        "connections": sanitized_websocket_connections(
+                            devtools.websocket_connections,
+                            "editor.fixture.test",
+                        ),
+                        "page_close_metadata_redacted": page_close_events,
                     },
                     sort_keys=True,
                 )

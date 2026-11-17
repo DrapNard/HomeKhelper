@@ -79,6 +79,7 @@ def main():
                         HOMEKHELPER_UI_BASE_URL=base,
                         HOMEKHELPER_UI_USERNAME="ui-isolated-admin",
                         HOMEKHELPER_UI_PASSWORD=password,
+                        HOMEKHELPER_UI_BACKUP_ROOT=str(root / "data" / "backups"),
                     )
                     runpy.run_path(str(browser_test), run_name="__main__")
                 finally:

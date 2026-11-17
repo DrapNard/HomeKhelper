@@ -147,6 +147,10 @@ def check_optional_builder_deployment() -> None:
         "builder_state_directory_initially_absent=1",
         "builder state directory already exists; preserve it",
         "rm -rf -- \"$builder_state_directory\"",
+        "--registry-ca-certificate",
+        "HOMEKHELPER_BUILDER_REGISTRY_CA_CERTIFICATE",
+        "root-owned and not group/world-writable",
+        "--mode 0640",
     ):
         if required not in setup:
             raise RuntimeError(f"explicit builder deployment flow is missing {required}")
@@ -213,6 +217,26 @@ def check_optional_builder_deployment() -> None:
     corec = (ROOT / "tools/corec/src/main.rs").read_text()
     if 'default_value = "127.0.0.1:9444"' not in corec:
         raise RuntimeError("remote builder default bind must remain loopback-only")
+    if (
+        "fn load_registry_ca_certificate(" not in corec
+        or "private registry CA certificate must be root-owned" not in corec
+        or "add_root_certificate(load_registry_ca_certificate(path)?)" not in corec
+    ):
+        raise RuntimeError("optional builder registry CA must remain pinned and additive to default TLS roots")
+    builder_install_gate = ROOT / "tools/builder_service_install_fixture.py"
+    if not builder_install_gate.is_file():
+        raise RuntimeError("real corec builder-service plugin install fixture is missing")
+    builder_install = builder_install_gate.read_text()
+    for required in (
+        '"builder-serve"',
+        '"/api/v1/generations/plugins/install"',
+        '"https://127.0.0.1:',
+        '"--registry-ca-certificate"',
+        '"verify"',
+        "cached response on replay",
+    ):
+        if required not in builder_install:
+            raise RuntimeError(f"real builder-service install fixture is missing {required}")
 
 
 def check_privileged_systemd() -> None:

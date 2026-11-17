@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import unittest
 
-from ui_browser_vm_e2e import DevTools, evaluate
+from ui_browser_vm_e2e import DevTools, evaluate, sanitized_websocket_connections
 
 
 class FakeSocket:
@@ -41,6 +41,8 @@ class BrowserCdpTests(unittest.TestCase):
         devtools.capture_navigation_network = True
         devtools.navigation_events = []
         devtools.websocket_handshakes = []
+        devtools.websocket_connections = {}
+        devtools.websocket_target_types = {}
         devtools.tracked_network_requests = set()
         devtools.network_events = []
 
@@ -66,10 +68,19 @@ class BrowserCdpTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(devtools.websocket_handshakes, [{"status": 101}])
+        self.assertEqual(len(devtools.websocket_handshakes), 1)
+        self.assertEqual(devtools.websocket_handshakes[0]["status"], 101)
+        self.assertEqual(devtools.websocket_handshakes[0]["host"], "editor.example.test")
+        self.assertEqual(devtools.websocket_handshakes[0]["path"], "/socket")
         self.assertEqual(devtools.navigation_events[0]["host"], "editor.example.test")
         self.assertEqual(devtools.navigation_events[0]["path"], "/socket")
-        diagnostic = repr(devtools.navigation_events)
+        diagnostic = repr(
+            devtools.navigation_events
+            + sanitized_websocket_connections(
+                devtools.websocket_connections,
+                "editor.example.test",
+            )
+        )
         self.assertNotIn("private", diagnostic)
         self.assertNotIn("ticket", diagnostic)
 
