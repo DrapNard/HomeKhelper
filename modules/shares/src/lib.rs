@@ -333,6 +333,7 @@ pub struct SharesPlugin {
     applier: Option<Arc<dyn ShareApplier>>,
     secrets: Option<Arc<dyn SecretStore>>,
     samba_account_applier: Option<Arc<dyn SambaAccountApplier>>,
+    mutation_gate: tokio::sync::Mutex<()>,
 }
 
 impl Default for SharesPlugin {
@@ -349,6 +350,7 @@ impl SharesPlugin {
             applier: None,
             secrets: None,
             samba_account_applier: None,
+            mutation_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -359,6 +361,7 @@ impl SharesPlugin {
             applier: Some(applier),
             secrets: None,
             samba_account_applier: None,
+            mutation_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -374,6 +377,7 @@ impl SharesPlugin {
             applier: Some(shares),
             secrets: Some(secrets),
             samba_account_applier: Some(samba_accounts),
+            mutation_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -962,6 +966,20 @@ impl Plugin for SharesPlugin {
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        let _mutation_guard = if matches!(
+            operation,
+            "upsert"
+                | "remove"
+                | "upsert_samba_account"
+                | "provision_samba_account"
+                | "rotate_samba_account"
+                | "set_samba_account_enabled"
+                | "remove_samba_account"
+        ) {
+            Some(self.mutation_gate.lock().await)
+        } else {
+            None
+        };
         match operation {
             "list" => Ok(serde_json::to_value(self.list()?)?),
             "upsert" => Ok(serde_json::to_value(
@@ -1074,6 +1092,45 @@ mod tests {
     struct RejectingApplier;
 
     struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>, AtomicBool);
+
+    #[tokio::test]
+    async fn share_and_samba_account_mutations_share_one_serialization_gate() {
+        let plugin = Arc::new(SharesPlugin::new(root()));
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let held = plugin.mutation_gate.lock().await;
+        let mutation = Arc::clone(&plugin);
+        let pending = tokio::spawn(async move {
+            mutation
+                .invoke(
+                    "remove_samba_account",
+                    serde_json::json!({
+                        "username": "family",
+                        "confirmation": "remove-samba-account:family"
+                    }),
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !pending.is_finished(),
+            "Samba account removal must wait for any share/account mutation"
+        );
+
+        drop(held);
+        let error = pending.await.unwrap().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Samba account plan does not exist")
+        );
+    }
 
     #[async_trait]
     impl SecretStore for TestSecrets {

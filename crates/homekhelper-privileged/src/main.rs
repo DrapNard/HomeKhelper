@@ -7220,6 +7220,19 @@ struct ManagedVolumePath {
 }
 
 fn managed_volume_path(container: &str, volume: &ContainerVolume) -> Result<ManagedVolumePath> {
+    // Root registration/unregistration uses the same lock. Without it, a create could pass the
+    // empty-root check while another helper request renames and unregisters that root, leaving a
+    // newly-created subvolume stranded under the retired directory. Per-container locks alone do
+    // not serialize operations against root lifecycle changes.
+    with_container_volume_registry_lock(|| {
+        managed_volume_path_under_registry_lock(container, volume)
+    })
+}
+
+fn managed_volume_path_under_registry_lock(
+    container: &str,
+    volume: &ContainerVolume,
+) -> Result<ManagedVolumePath> {
     let root = managed_volume_root(volume.storage_root.as_deref())?;
     let btrfs = filesystem_is_btrfs(&root)?;
     let container_root = root.join(container);
@@ -7872,7 +7885,15 @@ fn with_container_volume_registry_lock<T>(operation: impl FnOnce() -> Result<T>)
     let parent = Path::new(CONTAINER_VOLUME_ROOTS_FILE)
         .parent()
         .context("managed volume registry has no parent directory")?;
-    validate_root_owned_registry_parent(parent)?;
+    with_container_volume_registry_lock_at(parent, 0, operation)
+}
+
+fn with_container_volume_registry_lock_at<T>(
+    parent: &Path,
+    expected_owner: u32,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    validate_registry_parent_owner(parent, expected_owner)?;
     let lock_path = parent.join(".container-volume-roots.lock");
     let lock = OpenOptions::new()
         .write(true)
@@ -7884,7 +7905,7 @@ fn with_container_volume_registry_lock<T>(operation: impl FnOnce() -> Result<T>)
     let metadata = fs::symlink_metadata(&lock_path)?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
-        || metadata.uid() != 0
+        || metadata.uid() != expected_owner
         || metadata.mode() & 0o077 != 0
     {
         bail!("managed volume registry lock is not securely owned")
@@ -7975,11 +7996,15 @@ fn managed_container_operation_lock_at(parent: &Path, container: &str) -> Result
 }
 
 fn validate_root_owned_registry_parent(parent: &Path) -> Result<()> {
+    validate_registry_parent_owner(parent, 0)
+}
+
+fn validate_registry_parent_owner(parent: &Path, expected_owner: u32) -> Result<()> {
     let metadata =
         fs::symlink_metadata(parent).context("inspect managed volume registry parent")?;
     if metadata.file_type().is_symlink()
         || !metadata.is_dir()
-        || metadata.uid() != 0
+        || metadata.uid() != expected_owner
         || metadata.mode() & 0o022 != 0
     {
         bail!("managed volume registry parent is not securely owned")
@@ -10774,6 +10799,43 @@ mod tests {
         worker.join().unwrap();
 
         assert!(managed_container_operation_lock_at(&parent, "../outside").is_err());
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_creation_serializes_with_storage_root_unregister() {
+        let parent = std::env::temp_dir().join(format!(
+            "homekhelper-volume-root-lock-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&parent).unwrap();
+        // Test through the same lock helper while matching the current test runner's directory
+        // owner; production always supplies UID 0 through the root-owned registry wrapper.
+        let owner = fs::symlink_metadata(&parent).unwrap().uid();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (created_tx, created_rx) = std::sync::mpsc::channel();
+        let worker = with_container_volume_registry_lock_at(&parent, owner, || {
+            let worker_parent = parent.clone();
+            let worker = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                with_container_volume_registry_lock_at(&worker_parent, owner, || {
+                    created_tx.send(()).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            });
+            started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(created_rx.recv_timeout(Duration::from_millis(50)).is_err());
+            Ok(worker)
+        })
+        .unwrap();
+
+        worker.join().unwrap();
+        created_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         fs::remove_dir_all(parent).unwrap();
     }
 
