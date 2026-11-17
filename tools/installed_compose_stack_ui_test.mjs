@@ -509,6 +509,11 @@ const composeImportEnd = source.indexOf(
   composeImportStart,
 );
 const composeImport = source.slice(composeImportStart, composeImportEnd);
+assert.ok(
+  composeImport.includes('let reconciliationPlan = null;'),
+  'Compose import owns a local reconciliation plan instead of assigning an undeclared module binding',
+);
+assert.ok(composeImport.includes('reconcileComposeWorkloads(\n            reconciliationPlan'));
 assert.ok(composeImport.includes('will create the managed stack'));
 assert.ok(composeImport.includes('do not share one declared network'));
 

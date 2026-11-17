@@ -1511,7 +1511,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
     renderAuditLog(audit);
     renderExternalPlugins(pluginsRoot, externalPlugins);
     renderGenerationJobs(generationsRoot, generationJobs);
-    renderServerApps(appsRoot);
+    await renderServerApps(appsRoot);
     renderServerNetwork(networkRoot);
     await renderOidcProvider(oidcProviderRoot);
   } catch {
@@ -2379,7 +2379,7 @@ function renderPluginBuilderTrust(root, trustedKeys) {
   root.append(card);
 }
 
-function renderServerApps(root) {
+async function renderServerApps(root) {
   root.replaceChildren();
   const heading = document.createElement('div');
   heading.className = 'section-title';
@@ -2395,25 +2395,37 @@ function renderServerApps(root) {
   const description = document.createElement('p');
   description.className = 'access-intro';
   description.textContent =
-    'Manage launchers, Compose stacks, catalog imports, runtime networks and visibility from one workspace. Server policy still decides which actions are available.';
+    'Manage launchers, Compose stacks, catalog imports, runtime networks and visibility from one workspace. The list includes disabled apps you can manage; launcher visibility still follows each user’s app.view rule.';
   root.append(heading, description);
-  if (!installedApps.length) {
+  let apps;
+  try {
+    apps = await pluginOperation('apps.core', 'list_managed', {});
+  } catch (error) {
+    root.append(
+      ui.alert(
+        error.status === 403
+          ? 'App administration requires app.manage access for the Apps workspace and each managed app.'
+          : errorMessage(error, 'Could not load manageable applications.'),
+        { variant: error.status === 403 ? 'warning' : 'danger', icon: 'warning' },
+      ),
+    );
+    return;
+  }
+  if (!apps.length) {
     const empty = document.createElement('p');
     empty.className = 'hint';
-    empty.textContent = 'No application launchers are currently visible to this administrator.';
+    empty.textContent = 'No applications are manageable with the current app.manage policy.';
     root.append(empty);
     return;
   }
-  for (const app of installedApps
-    .slice()
-    .sort((left, right) => left.name.localeCompare(right.name))) {
+  for (const app of apps.slice().sort((left, right) => left.name.localeCompare(right.name))) {
     const row = document.createElement('div');
     row.className = 'setting-row';
     const details = document.createElement('div');
     const name = document.createElement('strong');
     name.textContent = app.name;
     const summary = document.createElement('span');
-    summary.textContent = `${app.enabled ? 'Visible' : 'Hidden'} · app:${app.id}`;
+    summary.textContent = `${app.enabled ? 'Enabled' : 'Disabled'} · app:${app.id}`;
     details.append(name, summary);
     const open = settingsLaunchButton('Manage', () => {
       document.querySelector('#server-settings-dialog').close();
@@ -11993,6 +12005,9 @@ function renderComposeImportEditor(root) {
   previewButton.className = 'ui-button ui-button--secondary';
   previewButton.textContent = 'Preview reconciliation';
   previewButton.disabled = runtime.options.length === 0;
+  // Keep the plan scoped to this editor instance; app.js is an ES module and cannot create an
+  // implicit global when the user previews the Compose file.
+  let reconciliationPlan = null;
   previewButton.onclick = async () => {
     const [file] = chooser.files || [];
     if (!file) {

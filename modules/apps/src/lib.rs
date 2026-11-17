@@ -1426,6 +1426,14 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "list_managed".into(),
+                title: "List manageable applications".into(),
+                description: "List applications the caller may administer, including disabled launchers. The operation requires app.manage on the Apps administration resource and independently filters every result through app:<id> / app.manage.".into(),
+                kind: OperationKind::Query,
+                capability: "app.manage".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
                 id: "resolve_open".into(),
                 title: "Resolve an application launcher".into(),
                 description: "Return the configured URL for an app only after its app.open policy allows this user.".into(),
@@ -1571,6 +1579,7 @@ impl Plugin for AppsPlugin {
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" | "list_catalog" | "list_stacks" => Ok("plugin:apps.core".into()),
+            "list_managed" => Ok("plugin:apps.core".into()),
             "resolve_open" => {
                 let id = input
                     .get("id")
@@ -1607,6 +1616,21 @@ impl Plugin for AppsPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        if operation == "list_managed" {
+            if input != serde_json::json!({}) {
+                bail!("list_managed does not accept input")
+            }
+            let mut manageable = Vec::new();
+            for app in self.list()? {
+                if context
+                    .can(&format!("app:{}", app.id), "app.manage")
+                    .await?
+                {
+                    manageable.push(app);
+                }
+            }
+            return Ok(serde_json::to_value(manageable)?);
+        }
         if operation == "upsert_catalog" {
             let entry: AppCatalogEntry = serde_json::from_value(input)?;
             self.authorize_managed_volume_storage_changes(&entry, &context)
@@ -1652,6 +1676,9 @@ impl Plugin for AppsPlugin {
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
+            "list_managed" => {
+                bail!("list_managed requires an authorized invocation context")
+            }
             "preflight_workload" | "preflight_catalog" | "preflight_stack" => {
                 let id = input
                     .get("id")
@@ -2955,6 +2982,70 @@ mod tests {
                 .unwrap(),
             "plugin:apps.core"
         );
+    }
+
+    struct ManagedAppsAuthorizer;
+
+    #[async_trait]
+    impl InvocationAuthorizer for ManagedAppsAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(action == "app.manage" && resource == "app:disabled-app")
+        }
+    }
+
+    #[test]
+    fn managed_app_listing_is_context_only_and_per_app_authorized() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let disabled = App {
+            id: "disabled-app".into(),
+            name: "Disabled app".into(),
+            url: "https://disabled.example".into(),
+            embed_url: None,
+            icon: None,
+            enabled: false,
+        };
+        let hidden = App {
+            id: "hidden-app".into(),
+            name: "Hidden app".into(),
+            url: "https://hidden.example".into(),
+            embed_url: None,
+            icon: None,
+            enabled: true,
+        };
+        for app in [&disabled, &hidden] {
+            store
+                .put(
+                    APPS_NAMESPACE,
+                    &app.id,
+                    &serde_json::to_string(app).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "list_managed")
+            .unwrap();
+        assert_eq!(operation.capability, "app.manage");
+        assert_eq!(
+            plugin
+                .operation_resource("list_managed", &serde_json::json!({}))
+                .unwrap(),
+            "plugin:apps.core"
+        );
+        assert!(ready(plugin.invoke("list_managed", serde_json::json!({}))).is_err());
+
+        let listed = ready(plugin.invoke_with_context(
+            "list_managed",
+            serde_json::json!({}),
+            InvocationContext::new(Subject::bootstrap_admin(), Arc::new(ManagedAppsAuthorizer)),
+        ))
+        .unwrap();
+        assert_eq!(listed, serde_json::json!([disabled]));
     }
 
     #[test]

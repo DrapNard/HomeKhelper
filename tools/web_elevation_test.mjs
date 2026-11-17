@@ -103,7 +103,7 @@ const s3DestinationUi = source.slice(
 );
 const pluginBuilderUi = source.slice(
   source.indexOf('function renderPluginBuilderInstall('),
-  source.indexOf('function renderServerApps('),
+  source.indexOf('async function renderServerApps('),
 );
 const pluginComponentTree = source.slice(
   source.indexOf('function sanitizePluginComponentTree('),
