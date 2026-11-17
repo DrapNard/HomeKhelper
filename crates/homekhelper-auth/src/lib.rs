@@ -1205,12 +1205,9 @@ impl AuthService {
         if !subject.roles.contains("administrator") {
             bail!("host filesystem elevation requires administrator role")
         }
-        self.prune_host_access_tokens(now_unix()?)?;
-        if self.state.list(HOST_ACCESS_TOKENS_NAMESPACE)?.len() >= MAX_ACTIVE_HOST_ACCESS_TOKENS {
-            bail!("too many active host filesystem elevation tokens")
-        }
         let token = random_token()?;
-        let expires_at_unix = now_unix()?
+        let now = now_unix()?;
+        let expires_at_unix = now
             .checked_add(lifetime_seconds)
             .context("host access token expiry overflow")?;
         let stored = StoredHostAccessToken {
@@ -1218,11 +1215,47 @@ impl AuthService {
             session_token_hash: token_hash(browser_session_token)?,
             expires_at_unix,
         };
-        self.state.put(
-            HOST_ACCESS_TOKENS_NAMESPACE,
-            &token_hash(&token)?,
-            &serde_json::to_string(&stored)?,
-        )?;
+        let key = token_hash(&token)?;
+        let value = serde_json::to_string(&stored)?;
+        // Keep pruning, capacity enforcement, and insertion in one SQLite transaction. Separate
+        // list/delete/put calls allowed concurrent step-up requests to exceed the bounded token
+        // table, even though every individual request checked the same cap.
+        self.state.transaction(|transaction| {
+            let existing = {
+                let mut statement =
+                    transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+                let rows = statement.query_map([HOST_ACCESS_TOKENS_NAMESPACE], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut active = Vec::new();
+            for (existing_key, encoded) in existing {
+                let elevation: StoredHostAccessToken = serde_json::from_str(&encoded)
+                    .context("stored host filesystem elevation token is invalid")?;
+                if elevation.expires_at_unix <= now {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (HOST_ACCESS_TOKENS_NAMESPACE, existing_key),
+                    )?;
+                } else {
+                    active.push((elevation.expires_at_unix, existing_key));
+                }
+            }
+            active.sort_unstable_by_key(|(expires_at, _)| *expires_at);
+            while active.len() >= MAX_ACTIVE_HOST_ACCESS_TOKENS {
+                let (_, oldest_key) = active.remove(0);
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (HOST_ACCESS_TOKENS_NAMESPACE, oldest_key),
+                )?;
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (HOST_ACCESS_TOKENS_NAMESPACE, key, value),
+            )?;
+            Ok(())
+        })?;
         Ok(HostAccessToken {
             token,
             expires_at_unix,
@@ -1456,29 +1489,6 @@ impl AuthService {
             active.sort_unstable();
             for (_, key) in active.into_iter().take(evictions) {
                 self.state.delete(SESSIONS_NAMESPACE, &key)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn prune_host_access_tokens(&self, now: u64) -> Result<()> {
-        let mut active = Vec::new();
-        for (key, value) in self.state.list(HOST_ACCESS_TOKENS_NAMESPACE)? {
-            let token: StoredHostAccessToken = serde_json::from_str(&value)
-                .context("stored host filesystem elevation token is invalid")?;
-            if token.expires_at_unix <= now {
-                self.state.delete(HOST_ACCESS_TOKENS_NAMESPACE, &key)?;
-            } else {
-                active.push((token.expires_at_unix, key));
-            }
-        }
-        let evictions = active
-            .len()
-            .saturating_sub(MAX_ACTIVE_HOST_ACCESS_TOKENS - 1);
-        if evictions > 0 {
-            active.sort_unstable();
-            for (_, key) in active.into_iter().take(evictions) {
-                self.state.delete(HOST_ACCESS_TOKENS_NAMESPACE, &key)?;
             }
         }
         Ok(())
@@ -2465,6 +2475,30 @@ mod tests {
             .unwrap();
         let completed_at = now_unix().unwrap();
         assert!((issued_at + 90..=completed_at + 90).contains(&token.expires_at_unix));
+    }
+
+    #[test]
+    fn host_access_token_issuance_keeps_the_store_bounded() {
+        let auth = service();
+        let administrator = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+
+        let mut issued = Vec::new();
+        for _ in 0..(MAX_ACTIVE_HOST_ACCESS_TOKENS + 1) {
+            issued.push(
+                auth.issue_host_access_token(administrator.id, &session.token)
+                    .unwrap(),
+            );
+        }
+
+        assert_eq!(
+            auth.state.list(HOST_ACCESS_TOKENS_NAMESPACE).unwrap().len(),
+            MAX_ACTIVE_HOST_ACCESS_TOKENS
+        );
     }
 
     #[test]

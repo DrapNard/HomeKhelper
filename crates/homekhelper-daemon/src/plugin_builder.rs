@@ -979,6 +979,11 @@ fn verify_build_response_with_keys(
     {
         bail!("plugin builder response does not match the submitted request")
     }
+    if response.generation_id.is_nil()
+        || response.base_generation_id == Some(response.generation_id)
+    {
+        bail!("plugin builder must return a distinct non-nil generation ID")
+    }
     let files = decode_generation_files(response.files)?;
     let manifest_bytes = files
         .iter()
@@ -1338,10 +1343,15 @@ mod tests {
     }
 
     fn signed_response() -> (PluginBuildResponse, SigningKey, Uuid) {
+        signed_response_with_ids(Uuid::new_v4(), Some(Uuid::new_v4()))
+    }
+
+    fn signed_response_with_ids(
+        generation_id: Uuid,
+        base_generation_id: Option<Uuid>,
+    ) -> (PluginBuildResponse, SigningKey, Uuid) {
         let signing_key = SigningKey::from_bytes(&[7; 32]);
         let request_id = Uuid::new_v4();
-        let generation_id = Uuid::new_v4();
-        let base_generation_id = Some(Uuid::new_v4());
         let files = vec![GenerationArtifactFile {
             path: "generation.json".into(),
             contents: test_manifest(generation_id),
@@ -1611,6 +1621,33 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "generation.json");
         assert!(!generation_id.is_nil());
+    }
+
+    #[test]
+    fn builder_install_response_rejects_nil_or_reused_generation_ids() {
+        let base_generation_id = Uuid::new_v4();
+        for generation_id in [Uuid::nil(), base_generation_id] {
+            let (response, key, request_id) =
+                signed_response_with_ids(generation_id, Some(base_generation_id));
+            let target_os = response.target_os.clone();
+            let target_arch = response.target_arch.clone();
+            let result = verify_build_response(
+                response,
+                BuildResponseExpectation {
+                    request_id,
+                    plugin_id: "example.notify",
+                    version_requirement: "^1.2.0",
+                    base_generation_id: Some(base_generation_id),
+                    target_os: &target_os,
+                    target_arch: &target_arch,
+                    trusted_key: &key.verifying_key(),
+                },
+            );
+            assert!(
+                result.is_err(),
+                "accepted install generation ID {generation_id}"
+            );
+        }
     }
 
     #[test]
