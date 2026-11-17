@@ -673,6 +673,80 @@ async function aclPriorityDenyFlow() {
   });
 }
 
+async function appGrantPartialFailureReloadsAndCanRetry() {
+  const requests = [];
+  const rules = [];
+  const renderedRules = [];
+  const form = {
+    dataset: { ensureAppsWorkspace: 'true' },
+    values: {
+      id: 'family-media-allow',
+      priority: '100',
+      subject_kind: 'group',
+      subject_value: 'family',
+      subject_key: '',
+      resource: 'app:media',
+      action: 'app.view',
+      effect: 'allow',
+    },
+  };
+  const error = new ElementStub();
+  error.hidden = true;
+  const dialog = { closed: false, close() { this.closed = true; } };
+  let failWorkspaceGrant = true;
+  const context = vm.createContext({
+    document: {
+      querySelector(selector) {
+        if (selector === '#create-acl-rule-form') return form;
+        if (selector === '#create-acl-rule-error') return error;
+        if (selector === '#create-acl-rule-dialog') return dialog;
+        return new ElementStub();
+      },
+    },
+    FormData: FormDataStub,
+    json: async (url, options = {}) => {
+      requests.push([url, options]);
+      if (url === '/api/v1/policy/rules' && options.method === 'POST') {
+        const rule = JSON.parse(options.body);
+        if (rule.resource === 'plugin:apps.core' && failWorkspaceGrant) {
+          failWorkspaceGrant = false;
+          throw new Error('Workspace policy write failed');
+        }
+        const existing = rules.findIndex((candidate) => candidate.id === rule.id);
+        if (existing >= 0) rules[existing] = rule;
+        else rules.push(rule);
+        return rule;
+      }
+      if (url === '/api/v1/policy/rules') return structuredClone(rules);
+      throw new Error(`Unexpected request: ${url}`);
+    },
+    subjectLabel: (subject) => `${Object.keys(subject)[0]}:${Object.values(subject)[0]}`,
+    renderAclRules: (current) => renderedRules.push(structuredClone(current)),
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#create-acl-rule-form').onsubmit", 'function selectView(')}\nthis.handler = document.querySelector('#create-acl-rule-form').onsubmit;`,
+    context,
+  );
+
+  await context.handler({ currentTarget: form, preventDefault() {} });
+  assert.equal(rules.length, 1, 'the first app rule was persisted before the workspace write failed');
+  assert.equal(rules[0].resource, 'app:media');
+  assert.equal(dialog.closed, false, 'the incomplete grant remains editable');
+  assert.match(error.textContent, /App access was saved, but Apps workspace access was not/);
+  assert.match(error.textContent, /ACL list was reloaded/);
+  assert.equal(renderedRules.at(-1)[0].id, 'family-media-allow');
+  assert.equal(error.focused, true, 'the partial-save explanation receives focus');
+
+  await context.handler({ currentTarget: form, preventDefault() {} });
+  assert.equal(dialog.closed, true, 'retry closes the editor after both rules save');
+  assert.ok(rules.some((rule) => rule.resource === 'plugin:apps.core' && rule.effect === 'allow'));
+  assert.equal(error.hidden, true);
+  assert.ok(renderedRules.at(-1).some((rule) => rule.resource === 'plugin:apps.core'));
+  assert.equal(requests.filter(([, options]) => options.method === 'POST').length, 4);
+}
+
 async function aclTrustedSubjectFlow() {
   const submit = assignmentSource(
     "document.querySelector('#create-acl-rule-form').onsubmit",
@@ -1001,6 +1075,7 @@ await groupCreateDeleteFlow();
 await groupMembershipFlow();
 await partialGroupMembershipSaveReloadsCurrentState();
 await aclPriorityDenyFlow();
+await appGrantPartialFailureReloadsAndCanRetry();
 await aclTrustedSubjectFlow();
 await aclRuleEditFlow();
 await filePermissionRulesHaveIndependentIds();

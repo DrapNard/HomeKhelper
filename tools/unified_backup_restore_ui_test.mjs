@@ -61,6 +61,7 @@ const versionIds = new Map(
 const calls = [];
 let confirmCount = 0;
 let unavailableProvider = null;
+let unavailablePlanVersionsProvider = null;
 const context = vm.createContext({
   document: { createElement: (name) => new Element(name), createTextNode: (value) => value },
   visiblePluginIds: new Set(pluginIds),
@@ -104,9 +105,14 @@ const context = vm.createContext({
     const providerPlans = plans.get(plugin) || [];
     if (operation === 'list') return providerPlans;
     if (operation === 'list_versions' || operation === 'versions') {
+      if (plugin === unavailablePlanVersionsProvider) {
+        throw new Error('Remote plan is temporarily unavailable');
+      }
       const value = versionIds.get(plugin);
       const field = plugin === 'backup.sftp' ? 'id' : 'version';
-      return [{ [field]: value }];
+      const records = [{ [field]: value }];
+      if (plugin === 'backup.core') records.push({ created_at: '2026-11-17T00:00:00Z' });
+      return records;
     }
     if (operation === 'verify_manifest') return { files: 2, bytes: 2048 };
     if (operation === 'verify') return { files_verified: 3, bytes_verified: 4096 };
@@ -175,7 +181,13 @@ for (const provider of pluginIds) {
 }
 assert.match(
   descendants(root).find((element) => element.attributes.get('aria-live') === 'polite').textContent,
-  /5 provider\(s\) checked · 5 version\(s\) available · 0 provider or plan error\(s\)/,
+  /5 provider\(s\) checked · 5 version\(s\) available · 1 provider, plan, or version issue\(s\)/,
+);
+assert.ok(
+  descendants(root).some((element) =>
+    element.textContent.includes('1 version record(s) had no valid version ID and were omitted'),
+  ),
+  'malformed provider version records are reported instead of silently disappearing',
 );
 
 const verifyButtons = descendants(root).filter(
@@ -245,7 +257,21 @@ assert.ok(
 );
 assert.match(
   descendants(root).find((element) => element.attributes.get('aria-live') === 'polite').textContent,
-  /1 provider or plan error\(s\) shown below/,
+  /2 provider, plan, or version issue\(s\) shown below/,
+);
+
+unavailableProvider = null;
+unavailablePlanVersionsProvider = 'backup.sftp';
+await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});
+const scanWithPlanFailure = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Scan available versions',
+);
+await scanWithPlanFailure.onclick();
+assert.ok(
+  descendants(root).some((element) =>
+    element.textContent.includes('SFTP: Remote plan is temporarily unavailable'),
+  ),
+  'a per-plan versions failure is shown without hiding other provider inventories',
 );
 
 console.log('Unified backup restore workspace interaction checks passed');

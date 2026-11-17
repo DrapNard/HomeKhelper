@@ -3455,8 +3455,10 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
     focusAdminError(error);
     return;
   }
+  let rule = null;
+  let ruleSaveAttempted = false;
   try {
-    const rule = {
+    rule = {
       id: form.get('id').trim(),
       priority: Number(form.get('priority')),
       subject:
@@ -3470,6 +3472,7 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
       effect: form.get('effect'),
     };
     const editingId = formElement.dataset?.editing === 'true' ? rule.id : '';
+    ruleSaveAttempted = true;
     await json(
       editingId ? `/api/v1/policy/rules/${encodeURIComponent(editingId)}` : '/api/v1/policy/rules',
       {
@@ -3510,7 +3513,40 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
     renderAclRules(await json('/api/v1/policy/rules'));
     toast(editingId ? 'Access rule updated' : 'Access rule saved');
   } catch (reason) {
-    error.textContent = errorMessage(reason, 'The access rule could not be saved.');
+    let message = errorMessage(reason, 'The access rule could not be saved.');
+    if (ruleSaveAttempted) {
+      try {
+        const currentRules = await json('/api/v1/policy/rules');
+        renderAclRules(currentRules);
+        const appRulePersisted = currentRules.some(
+          (existing) =>
+            existing.id === rule.id &&
+            subjectLabel(existing.subject) === subjectLabel(rule.subject) &&
+            existing.resource === rule.resource &&
+            existing.action === rule.action &&
+            existing.effect === rule.effect,
+        );
+        const workspaceAccessPersisted = currentRules.some(
+          (existing) =>
+            subjectLabel(existing.subject) === subjectLabel(rule.subject) &&
+            existing.resource === 'plugin:apps.core' &&
+            existing.action === 'plugin.view' &&
+            existing.effect === 'allow',
+        );
+        if (
+          formElement.dataset.ensureAppsWorkspace === 'true' &&
+          appRulePersisted &&
+          !workspaceAccessPersisted
+        ) {
+          message = `App access was saved, but Apps workspace access was not. The ACL list was reloaded; this user or group cannot see the app until workspace access is saved. Retry to complete it. (${message})`;
+        } else {
+          message = `${message} Current ACL rules were reloaded.`;
+        }
+      } catch {
+        // Preserve the original save error when current policy cannot be fetched.
+      }
+    }
+    error.textContent = message;
     error.hidden = false;
     focusAdminError(error);
   }
@@ -6715,13 +6751,26 @@ function buildInstalledStackComposeDocument(stack, catalog) {
     }
     service.networks = composeNetworks;
     service.ports = [];
+    service.expose = [];
     for (const port of deployment.ports || []) {
-      if (!Number.isInteger(port.host_port) || port.protocol !== 'tcp') {
+      if (
+        (port.host_port != null &&
+          (!Number.isInteger(port.host_port) || port.host_port < 1 || port.host_port > 65535)) ||
+        !Number.isInteger(port.container_port) ||
+        port.container_port < 1 ||
+        port.container_port > 65535 ||
+        !['tcp', 'udp'].includes(port.protocol)
+      ) {
         throw new Error(
-          `Published port metadata for ${id} cannot be represented by the safe Compose subset.`,
+          `Port metadata for ${id} cannot be represented by the safe Compose subset.`,
         );
       }
-      service.ports.push(`${port.host_port}:${port.container_port}`);
+      const protocol = port.protocol === 'udp' ? '/udp' : '';
+      if (port.host_port == null) {
+        service.expose.push(`${port.container_port}${protocol}`);
+      } else {
+        service.ports.push(`${port.host_port}:${port.container_port}${protocol}`);
+      }
     }
     service.volumes = [];
     for (const volume of deployment.volumes || []) {
@@ -12323,9 +12372,13 @@ async function renderUnifiedBackupRestoreWorkspace(
           none.textContent = 'No completed versions were found.';
           planSection.append(none);
         }
+        let invalidVersionRecords = 0;
         for (const record of versions) {
           const version = unifiedRestoreVersion(provider, record);
-          if (!version) continue;
+          if (!version) {
+            invalidVersionRecords += 1;
+            continue;
+          }
           discovered += 1;
           const versionCard = ui.card([], {
             className: 'backup-version-card unified-backup-version',
@@ -12424,6 +12477,14 @@ async function renderUnifiedBackupRestoreWorkspace(
           versionCard.append(label, actions, integrityStatus, restoreForm);
           planSection.append(versionCard);
         }
+        if (invalidVersionRecords) {
+          failures += 1;
+          const invalidVersions = document.createElement('p');
+          invalidVersions.className = 'login-error';
+          invalidVersions.textContent = `${provider.label}: ${invalidVersionRecords} version record(s) had no valid version ID and were omitted.`;
+          invalidVersions.setAttribute('role', 'status');
+          planSection.append(invalidVersions);
+        }
         card.append(planSection);
       }
       for (const planResult of result.value.planResults) {
@@ -12436,7 +12497,7 @@ async function renderUnifiedBackupRestoreWorkspace(
       }
       inventory.append(card);
     }
-    status.textContent = `Inventory scan complete · ${providers.length} provider(s) checked · ${discovered} version(s) available · ${failures} provider or plan error(s) shown below.`;
+    status.textContent = `Inventory scan complete · ${providers.length} provider(s) checked · ${discovered} version(s) available · ${failures} provider, plan, or version issue(s) shown below.`;
     scan.disabled = false;
   };
 }
