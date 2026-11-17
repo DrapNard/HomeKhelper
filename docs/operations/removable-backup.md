@@ -38,3 +38,9 @@ The daemon's systemd unit grants write access only to `/mnt/homekhelper/storage`
 The device must be mounted and writable by the `homekhelper` service account for backup runs to
 succeed. The privileged mount provider installs safety options including `nodev`, `nosuid`, and
 `noexec`.
+
+Linux device detection follows sysfs backing-device links for stacked block devices such as
+device-mapper/LUKS. Every physical leaf must report `removable=1`; unknown devices and mappings
+combining removable media with fixed storage fail closed. Unplugging or unmounting the device makes
+the next backup/restore/verification request fail rather than falling through to the mountpoint's
+underlying directory.

@@ -156,10 +156,57 @@ fn removable_block_device(
     if !device.starts_with(sys_root) {
         return Ok(false);
     }
+    removable_block_device_tree(&device, sys_root, &mut std::collections::BTreeSet::new(), 0)
+}
+
+/// Inspect stacked block devices such as dm-crypt by following their `slaves` links to physical
+/// leaves. Every leaf must be removable: a multi-device mapper that combines USB and fixed media
+/// must not be treated as a safe removable-backup destination.
+#[cfg(target_os = "linux")]
+fn removable_block_device_tree(
+    device: &Path,
+    sys_root: &Path,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<bool> {
+    const MAX_BLOCK_DEVICE_DEPTH: usize = 32;
+    const MAX_BLOCK_DEVICE_SLAVES: usize = 64;
+
+    if depth >= MAX_BLOCK_DEVICE_DEPTH {
+        return Ok(false);
+    }
+    let device = fs::canonicalize(device).context("resolve block device backing path")?;
+    if !device.starts_with(sys_root) || !visited.insert(device.clone()) {
+        return Ok(false);
+    }
+
+    let slaves_path = device.join("slaves");
+    let mut slaves = match fs::read_dir(&slaves_path) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).context("inspect block device backing slaves"),
+    };
+    if slaves.len() > MAX_BLOCK_DEVICE_SLAVES {
+        return Ok(false);
+    }
+    if !slaves.is_empty() {
+        slaves.sort();
+        for slave in slaves {
+            if !removable_block_device_tree(&slave, sys_root, visited, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
     let mut current = Some(device.as_path());
     while let Some(path) = current {
-        if let Ok(value) = fs::read_to_string(path.join("removable")) {
-            return Ok(value.trim() == "1");
+        match fs::read_to_string(path.join("removable")) {
+            Ok(value) => return Ok(value.trim() == "1"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("read block device removable attribute"),
         }
         if path == sys_root {
             break;
@@ -1673,6 +1720,41 @@ mod tests {
         assert!(
             !is_removable_mount_from(&mount, &mountinfo, &sys.join("dev/block"), &sys,).unwrap()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
+    #[test]
+    fn removable_mount_inspection_follows_dm_crypt_backing_devices() {
+        use std::os::unix::fs::symlink;
+
+        let root = root("dm-removable");
+        let mount = root.join("mount/usb-crypt");
+        let sys = root.join("sys");
+        let dm = sys.join("devices/virtual/block/dm-0");
+        let usb_partition = sys.join("devices/pci0000:00/usb1/block/sda/sda1");
+        let fixed_partition = sys.join("devices/pci0000:01/block/nvme0n1/nvme0n1p1");
+        fs::create_dir_all(&mount).unwrap();
+        fs::create_dir_all(dm.join("slaves")).unwrap();
+        fs::create_dir_all(&usb_partition).unwrap();
+        fs::create_dir_all(&fixed_partition).unwrap();
+        fs::write(usb_partition.parent().unwrap().join("removable"), "1\n").unwrap();
+        fs::write(fixed_partition.parent().unwrap().join("removable"), "0\n").unwrap();
+        symlink(&usb_partition, dm.join("slaves/sda1")).unwrap();
+        fs::create_dir_all(sys.join("dev/block")).unwrap();
+        symlink(&dm, sys.join("dev/block/253:0")).unwrap();
+        let mountinfo = format!(
+            "42 1 253:0 / {} rw - ext4 /dev/mapper/backup rw\n",
+            mount.display()
+        );
+        let dev_block = sys.join("dev/block");
+
+        assert!(is_removable_mount_from(&mount, &mountinfo, &dev_block, &sys).unwrap());
+
+        // A mapper combining removable and fixed backing devices must fail closed.
+        symlink(&fixed_partition, dm.join("slaves/nvme0n1p1")).unwrap();
+        assert!(!is_removable_mount_from(&mount, &mountinfo, &dev_block, &sys).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
