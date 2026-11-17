@@ -23,9 +23,12 @@ when publication fails.
 
 IPv4 router forwarding remains manual unless PCP is explicitly enabled. IPv6 is direct: the public
 address must exactly match a stable global IPv6 address assigned to the proxy host, and no NAT
-mapping is created. The privileged helper checks the live address inventory before changing the
-firewall; wildcard, temporary, tentative, deprecated, link-local, ULA and unassigned addresses are
-refused. External HTTPS requires a configured host firewall provider: on Linux enable the
+mapping is created. Each IPv6 intent also stores a separate private or VPN bind address. Apply
+switches from that VPN listener to the public IPv6 listener; disable and rollback restore the
+explicit VPN address, never the global address in VPN-only mode. Missing or invalid fallback
+addresses are rejected. The privileged helper checks the live address inventory before changing
+the firewall; wildcard, temporary, tentative, deprecated, dynamic, link-local, ULA and unassigned
+addresses are refused. External HTTPS requires a configured host firewall provider: on Linux enable the
 privileged iptables or nftables adapter with
 `HOMEKHELPER_EXTERNAL_FIREWALL=iptables` or `HOMEKHELPER_EXTERNAL_FIREWALL=nftables`. Preflight refuses external publication with an actionable
 error while the provider is unavailable. The coordinator applies the complete HomeKhelper-managed

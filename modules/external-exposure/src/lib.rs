@@ -123,6 +123,10 @@ pub struct ExternalExposure {
     pub public_address: IpAddr,
     /// The LAN address of the machine running the reverse proxy.
     pub proxy_address: IpAddr,
+    /// Optional private/VPN bind address restored when a direct IPv6 exposure is disabled. A
+    /// public IPv6 listener is never reused as the VPN-only listener.
+    #[serde(default)]
+    pub vpn_bind_address: Option<IpAddr>,
     /// Router-facing port. Must match the proxy listener's public HTTPS port.
     pub external_port: u16,
     /// Port the proxy listens on for external HTTPS.
@@ -900,7 +904,7 @@ impl ExternalExposurePlugin {
         if !portable_id(&request.publication.id)
             || request.publication.id != request.exposure.publication_id
             || request.publication.hostname != request.exposure.hostname
-            || request.publication.bind_address.parse::<IpAddr>()? != request.exposure.proxy_address
+            || !publication_binding_matches(&request.exposure, &request.publication)?
             || request.publication.upstream_port == 0
             || !matches!(
                 request.publication.provider_id.as_deref(),
@@ -954,10 +958,7 @@ impl ExternalExposurePlugin {
                 anyhow!("external exposure references a missing proxy publication")
             })?;
             let effective_publication = if selected.is_some() {
-                Publication {
-                    mode: ExposureMode::ExternalTls,
-                    ..publication.clone()
-                }
+                external_publication(&exposure, publication)
             } else {
                 publication.clone()
             };
@@ -1188,7 +1189,9 @@ pub fn validate(exposure: &ExternalExposure) -> Result<()> {
                 && is_private_unicast(exposure.proxy_address)
         }
         IpAddr::V6(ip) => {
-            is_global_unicast_ipv6(ip) && exposure.proxy_address == exposure.public_address
+            is_global_unicast_ipv6(ip)
+                && exposure.proxy_address == exposure.public_address
+                && exposure.vpn_bind_address.is_some_and(is_vpn_bind_address)
         }
     };
     if !valid_public {
@@ -1207,6 +1210,39 @@ fn is_global_unicast_ipv6(address: std::net::Ipv6Addr) -> bool {
         && !address.is_multicast()
         && !address.is_unicast_link_local()
         && !address.is_unique_local()
+}
+
+fn is_vpn_bind_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => {
+            (ip.is_private() || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])))
+                && !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+        }
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    }
+}
+
+fn publication_binding_matches(
+    exposure: &ExternalExposure,
+    publication: &Publication,
+) -> Result<bool> {
+    let bind_address = publication.bind_address.parse::<IpAddr>()?;
+    let exact_external_bind = bind_address == exposure.proxy_address
+        && (publication.mode != ExposureMode::VpnOnly || !exposure.public_address.is_ipv6());
+    Ok(exact_external_bind
+        || (exposure.public_address.is_ipv6()
+            && publication.mode == ExposureMode::VpnOnly
+            && exposure.vpn_bind_address == Some(bind_address)))
+}
+
+fn external_publication(exposure: &ExternalExposure, publication: &Publication) -> Publication {
+    Publication {
+        mode: ExposureMode::ExternalTls,
+        bind_address: exposure.proxy_address.to_string(),
+        ..publication.clone()
+    }
 }
 
 fn is_private_unicast(address: IpAddr) -> bool {
@@ -1259,10 +1295,10 @@ impl Plugin for ExternalExposurePlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         vec![
             PluginOperation { id: "list".into(), title: "List external exposures".into(), description: "List reviewed external HTTPS exposure intents.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "upsert".into(), title: "Configure external exposure".into(), description: "Save one validated HTTPS router, proxy and DNS intent for review.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","external_port":443,"proxy_port":443,"protocol":"tcp"}) },
-            PluginOperation { id: "preflight_upsert".into(), title: "Check external exposure intent".into(), description: "Validate an external exposure intent without storing or publishing it.".into(), kind: OperationKind::Query, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","external_port":443,"proxy_port":443,"protocol":"tcp"}) },
+            PluginOperation { id: "upsert".into(), title: "Configure external exposure".into(), description: "Save an IPv4 router-forward or direct IPv6 HTTPS exposure. IPv6 requires its exact proxy address and a separate VPN fallback bind.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","vpn_bind_address":null,"external_port":443,"proxy_port":443,"protocol":"tcp"}) },
+            PluginOperation { id: "preflight_upsert".into(), title: "Check external exposure intent".into(), description: "Validate an external exposure intent without storing or publishing it.".into(), kind: OperationKind::Query, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"2001:db8::20","proxy_address":"2001:db8::20","vpn_bind_address":"fd00::10","external_port":443,"proxy_port":443,"protocol":"tcp"}) },
             PluginOperation { id: "remove".into(), title: "Remove external exposure".into(), description: "Remove one exposure intent.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
-            PluginOperation { id: "plan".into(), title: "Preview external exposure plan".into(), description: "Show the exact router port forwards and public DNS targets that match the configured ExternalTls publications.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "plan".into(), title: "Preview external exposure plan".into(), description: "Show IPv4 router forwards, direct IPv6 listener addresses, exact public DNS targets, and firewall bindings.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "apply_nat".into(), title: "Reconcile router mappings".into(), description: "Manually reconcile the complete reviewed port-forward set. PCP renewal can be scheduled only through a separate, bounded per-exposure consent.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "enable_pcp_auto_renew".into(), title: "Enable scheduled PCP renewal".into(), description: "Grant a bounded, exposure-specific consent for automatic PCP lease renewal. Requires fresh administrator step-up.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos","consent_seconds":86400}) },
             PluginOperation { id: "disable_pcp_auto_renew".into(), title: "Revoke scheduled PCP renewal".into(), description: "Revoke your consent and cancel its pending one-shot renewal job.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
@@ -1832,6 +1868,7 @@ mod tests {
             hostname: "photos.example.net".into(),
             public_address: "203.0.113.10".parse().unwrap(),
             proxy_address: "192.168.1.10".parse().unwrap(),
+            vpn_bind_address: None,
             external_port: 443,
             proxy_port: 443,
             protocol: TransportProtocol::Tcp,
@@ -2038,6 +2075,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn direct_ipv6_requires_one_exact_global_proxy_destination() {
+        let mut item = exposure();
+        item.public_address = "2001:db8::20".parse().unwrap();
+        item.proxy_address = item.public_address;
+        item.vpn_bind_address = Some("fd00::10".parse().unwrap());
+        assert!(validate(&item).is_ok());
+        item.vpn_bind_address = None;
+        assert!(
+            validate(&item).is_err(),
+            "IPv6 must declare its VPN fallback"
+        );
+        item.vpn_bind_address = Some("fd00::10".parse().unwrap());
+        for fallback in ["::1", "fe80::1", "2001:db8::30", "0.0.0.0"] {
+            item.vpn_bind_address = Some(fallback.parse().unwrap());
+            assert!(
+                validate(&item).is_err(),
+                "accepted unsafe VPN fallback {fallback}"
+            );
+        }
+        item.vpn_bind_address = Some("fd00::10".parse().unwrap());
+
+        item.proxy_address = "2001:db8::21".parse().unwrap();
+        assert!(
+            validate(&item).is_err(),
+            "must not permit a different destination"
+        );
+
+        item.proxy_address = item.public_address;
+        for address in [
+            "::",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:192.0.2.1",
+        ] {
+            item.public_address = address.parse().unwrap();
+            item.proxy_address = item.public_address;
+            assert!(
+                validate(&item).is_err(),
+                "accepted unusable IPv6 address {address}"
+            );
+        }
+
+        item.public_address = "2001:db8::20".parse().unwrap();
+        item.proxy_address = "192.168.1.10".parse().unwrap();
+        item.vpn_bind_address = Some("fd00::10".parse().unwrap());
+        assert!(
+            validate(&item).is_err(),
+            "must not NAT a global IPv6 exposure"
+        );
+    }
+
+    #[test]
+    fn ipv6_publication_transitions_require_external_or_explicit_vpn_bind() {
+        let mut item = exposure();
+        item.public_address = "2001:db8::20".parse().unwrap();
+        item.proxy_address = item.public_address;
+        item.vpn_bind_address = Some("fd00::10".parse().unwrap());
+        let publication = Publication {
+            id: item.publication_id.clone(),
+            app_id: "photos".into(),
+            provider_id: Some("vpn.reverse-proxy.caddy".into()),
+            hostname: item.hostname.clone(),
+            bind_address: "fd00::10".into(),
+            upstream_port: 8080,
+            mode: ExposureMode::VpnOnly,
+        };
+        assert!(publication_binding_matches(&item, &publication).unwrap());
+
+        let external = external_publication(&item, &publication);
+        assert_eq!(external.mode, ExposureMode::ExternalTls);
+        assert_eq!(external.bind_address, "2001:db8::20");
+        assert!(publication_binding_matches(&item, &external).unwrap());
+
+        let stale_public_vpn = Publication {
+            bind_address: "2001:db8::20".into(),
+            ..publication.clone()
+        };
+        assert!(!publication_binding_matches(&item, &stale_public_vpn).unwrap());
+        let no_fallback_public_vpn = ExternalExposure {
+            vpn_bind_address: None,
+            ..item.clone()
+        };
+        assert!(!publication_binding_matches(&no_fallback_public_vpn, &stale_public_vpn).unwrap());
+        let wrong_vpn = Publication {
+            bind_address: "fd00::11".into(),
+            ..publication
+        };
+        assert!(!publication_binding_matches(&item, &wrong_vpn).unwrap());
+    }
+
     #[tokio::test]
     async fn plan_matches_publication_and_apply_uses_mock_nat_only() {
         let state = StateStore::open(":memory:").unwrap();
@@ -2182,6 +2312,7 @@ mod tests {
         item.publication_id = "photos-v6".into();
         item.public_address = "2001:db8::20".parse().unwrap();
         item.proxy_address = item.public_address;
+        item.vpn_bind_address = Some("fd00::10".parse().unwrap());
         plugin
             .invoke("upsert", serde_json::to_value(&item).unwrap())
             .await

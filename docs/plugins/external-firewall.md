@@ -6,8 +6,8 @@ needs its configured privileged-helper socket. The exposed operation accepts onl
 HomeKhelper external HTTPS bindings: private LAN addresses or exact global IPv6 destinations
 currently assigned to this host, TCP 443, and portable exposure identifiers. It does not accept
 wildcards, arbitrary ports, chains, commands, or rule fragments. IPv6 addresses are checked through
-the fixed local `ip -j -6 address show` inventory and temporary, tentative, deprecated, link-local,
-ULA, or unassigned addresses fail closed.
+the fixed local `ip -j -6 address show` inventory and temporary, tentative, deprecated, dynamic,
+link-local, ULA, or unassigned addresses fail closed.
 
 The root helper owns only INPUT rules carrying the fixed
 `homekhelper-managed-exposure:` comment marker. It reads the active IPv4 and IPv6 filter tables,

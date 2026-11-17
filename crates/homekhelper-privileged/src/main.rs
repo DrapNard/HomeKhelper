@@ -2149,7 +2149,12 @@ fn parse_local_global_ipv6_addresses(
             if flags.iter().any(|flag| {
                 matches!(
                     *flag,
-                    "temporary" | "tentative" | "deprecated" | "dadfailed"
+                    "temporary"
+                        | "tentative"
+                        | "deprecated"
+                        | "dadfailed"
+                        | "dynamic"
+                        | "mngtmpaddr"
                 )
             }) {
                 continue;
@@ -12297,6 +12302,7 @@ mod tests {
                 "addr_info": [
                     {"family":"inet6","scope":"global","local":"2001:db8::20","flags":[]},
                     {"family":"inet6","scope":"global","local":"2001:db8::21","flags":["temporary"]},
+                    {"family":"inet6","scope":"global","local":"2001:db8::22","flags":["dynamic"]},
                     {"family":"inet6","scope":"link","local":"fe80::1","flags":[]}
                 ]
             }

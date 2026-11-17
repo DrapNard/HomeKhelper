@@ -182,14 +182,46 @@ impl CoreExternalExposureIntegration {
     }
 
     fn validate_publication(exposure: &ExternalExposure, publication: &Publication) -> Result<()> {
+        let bind_address = publication.bind_address.parse::<std::net::IpAddr>()?;
+        let exact_external_bind = bind_address == exposure.proxy_address
+            && (publication.mode != ExposureMode::VpnOnly || !exposure.public_address.is_ipv6());
+        let exact_vpn_fallback = exposure.public_address.is_ipv6()
+            && publication.mode == ExposureMode::VpnOnly
+            && exposure.vpn_bind_address == Some(bind_address);
         if publication.id != exposure.publication_id
             || publication.hostname != exposure.hostname
-            || publication.bind_address.parse::<std::net::IpAddr>()? != exposure.proxy_address
+            || !(exact_external_bind || exact_vpn_fallback)
             || publication.upstream_port == 0
         {
             bail!("external exposure no longer matches its reverse-proxy publication")
         }
         Ok(())
+    }
+
+    fn external_publication(exposure: &ExternalExposure, publication: &Publication) -> Publication {
+        Publication {
+            mode: ExposureMode::ExternalTls,
+            bind_address: exposure.proxy_address.to_string(),
+            ..publication.clone()
+        }
+    }
+
+    fn vpn_only_publication(
+        exposure: &ExternalExposure,
+        publication: &Publication,
+    ) -> Result<Publication> {
+        let bind_address = if exposure.public_address.is_ipv6() {
+            exposure
+                .vpn_bind_address
+                .context("disabling direct IPv6 exposure requires an explicit VPN bind address")?
+        } else {
+            exposure.proxy_address
+        };
+        Ok(Publication {
+            mode: ExposureMode::VpnOnly,
+            bind_address: bind_address.to_string(),
+            ..publication.clone()
+        })
     }
 
     fn proxy_provider(publication: &Publication) -> Result<&'static str> {
@@ -338,10 +370,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
             (
                 PROXY_PLUGIN,
                 "upsert",
-                serde_json::to_value(Publication {
-                    mode: ExposureMode::ExternalTls,
-                    ..publication.clone()
-                })?,
+                serde_json::to_value(Self::external_publication(exposure, publication))?,
             ),
             (proxy_provider, "apply", json!({})),
         ];
@@ -391,10 +420,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
             provider_id: Some(public_dns_provider.to_owned()),
         });
         snapshot.provider_id = Some(public_dns_provider.to_owned());
-        let desired_publication = Publication {
-            mode: ExposureMode::ExternalTls,
-            ..publication.clone()
-        };
+        let desired_publication = Self::external_publication(exposure, &publication);
         let desired_dns = Self::desired_dns(exposure);
         let operations = [
             (DNS_PLUGIN, "upsert", serde_json::to_value(&desired_dns)?),
@@ -536,10 +562,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         {
             bail!("external exposure is owned by a different public DNS provider")
         }
-        let disabled_publication = Publication {
-            mode: ExposureMode::VpnOnly,
-            ..publication.clone()
-        };
+        let disabled_publication = Self::vpn_only_publication(exposure, &publication)?;
         let mut operations = vec![
             (
                 PROXY_PLUGIN,
@@ -935,10 +958,36 @@ mod tests {
             hostname: "photos.example.test".into(),
             public_address: address.parse().unwrap(),
             proxy_address: "192.168.1.10".parse().unwrap(),
+            vpn_bind_address: None,
             external_port: 443,
             proxy_port: 443,
             protocol: homekhelper_module_external_exposure::TransportProtocol::Tcp,
         }
+    }
+
+    fn fixture_ipv6_exposure() -> (ExternalExposure, Publication, ExternalFirewallBinding) {
+        let address: std::net::IpAddr = "2001:db8::20".parse().unwrap();
+        let exposure = ExternalExposure {
+            id: "photos".into(),
+            publication_id: "photos-public".into(),
+            hostname: "photos.example.test".into(),
+            public_address: address,
+            proxy_address: address,
+            vpn_bind_address: Some("fd00::10".parse().unwrap()),
+            external_port: 443,
+            proxy_port: 443,
+            protocol: homekhelper_module_external_exposure::TransportProtocol::Tcp,
+        };
+        let publication = Publication {
+            bind_address: "fd00::10".into(),
+            ..fixture_publication()
+        };
+        let firewall = ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address,
+            port: 443,
+        };
+        (exposure, publication, firewall)
     }
 
     fn fixture_forward() -> PortForward {
@@ -1151,6 +1200,172 @@ mod tests {
         );
         assert!(fixture.dns.lock().unwrap().is_empty());
         assert!(fixture.nat_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_ipv6_apply_uses_aaaa_and_disables_without_nat_forwarding() {
+        let (integration, fixture, context) = setup(true, true).await;
+        let (exposure, publication, firewall) = fixture_ipv6_exposure();
+        *fixture.publication.lock().unwrap() = Some(publication);
+
+        ExternalExposureIntegration::apply(
+            &integration,
+            &exposure,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![firewall.clone()],
+            context.clone(),
+        )
+        .await
+        .unwrap();
+
+        let managed_dns = fixture.dns.lock().unwrap().clone();
+        assert_eq!(managed_dns.len(), 1);
+        assert_eq!(managed_dns[0].record_type, RecordType::Aaaa);
+        assert_eq!(managed_dns[0].value, "2001:db8::20");
+        assert!(fixture.nat_mappings.lock().unwrap().is_empty());
+        assert_eq!(
+            *fixture.firewall_bindings.lock().unwrap(),
+            [firewall.clone()]
+        );
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::ExternalTls
+        );
+        assert_eq!(
+            fixture
+                .publication
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bind_address,
+            "2001:db8::20"
+        );
+        homekhelper_module_reverse_proxy::validate(
+            fixture.publication.lock().unwrap().as_ref().unwrap(),
+        )
+        .unwrap();
+
+        ExternalExposureIntegration::disable(
+            &integration,
+            &exposure,
+            Vec::new(),
+            Vec::new(),
+            vec![firewall],
+            Vec::new(),
+            context,
+        )
+        .await
+        .unwrap();
+        assert!(fixture.dns.lock().unwrap().is_empty());
+        assert!(fixture.nat_mappings.lock().unwrap().is_empty());
+        assert!(fixture.firewall_bindings.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::VpnOnly
+        );
+        assert_eq!(
+            fixture
+                .publication
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bind_address,
+            "fd00::10"
+        );
+        homekhelper_module_reverse_proxy::validate(
+            fixture.publication.lock().unwrap().as_ref().unwrap(),
+        )
+        .unwrap();
+        ExternalExposureIntegration::apply(
+            &integration,
+            &exposure,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![firewall.clone()],
+            context.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fixture
+                .publication
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bind_address,
+            "2001:db8::20"
+        );
+        ExternalExposureIntegration::disable(
+            &integration,
+            &exposure,
+            Vec::new(),
+            Vec::new(),
+            vec![firewall],
+            Vec::new(),
+            context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fixture
+                .publication
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bind_address,
+            "fd00::10"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_ipv6_partial_firewall_failure_restores_dns_proxy_and_empty_nat_state() {
+        let (integration, fixture, context) = setup(true, true).await;
+        let (exposure, publication, firewall) = fixture_ipv6_exposure();
+        *fixture.publication.lock().unwrap() = Some(publication);
+        fixture.fail_firewall_once.store(true, Ordering::SeqCst);
+
+        let error = ExternalExposureIntegration::apply(
+            &integration,
+            &exposure,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![firewall],
+            context,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("fixture firewall apply failed"));
+        assert!(fixture.dns.lock().unwrap().is_empty());
+        assert!(fixture.nat_mappings.lock().unwrap().is_empty());
+        assert!(fixture.nat_calls.lock().unwrap().contains(&"compensate"));
+        assert!(fixture.firewall_bindings.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::VpnOnly
+        );
+        assert_eq!(
+            fixture
+                .publication
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bind_address,
+            "fd00::10"
+        );
+        homekhelper_module_reverse_proxy::validate(
+            fixture.publication.lock().unwrap().as_ref().unwrap(),
+        )
+        .unwrap();
+        assert!(integration.snapshot(&exposure.id).unwrap().is_none());
     }
 
     #[tokio::test]

@@ -14168,7 +14168,7 @@ async function renderExternalExposureWorkspace(root) {
   const intentHelp = document.createElement('p');
   intentHelp.className = 'hint';
   intentHelp.textContent =
-    'Each intent binds one proxy publication to a public IPv4 address and private LAN proxy address on TCP 443. Apply publishes through the explicitly selected public DNS provider; IPv6 is not supported here. PCP is optional, and router forwarding stays manual when PCP is not enabled.';
+    'IPv4 uses a private proxy address and an explicit router forward. IPv6 is direct: enter the exact stable global address on the proxy and a separate private/VPN address to restore when disabled. IPv6 never uses NAT or PCP.';
   const intentStatus = document.createElement('p');
   intentStatus.className = 'hint';
   intentStatus.setAttribute('role', 'status');
@@ -14184,11 +14184,17 @@ async function renderExternalExposureWorkspace(root) {
   publicAddressInput.required = true;
   publicAddressInput.type = 'text';
   publicAddressInput.inputMode = 'decimal';
-  publicAddressInput.placeholder = 'Public IPv4 address';
-  publicAddressInput.setAttribute('aria-label', 'Public IPv4 address');
+  publicAddressInput.placeholder = 'Public IPv4 or IPv6 address';
+  publicAddressInput.setAttribute('aria-label', 'Public IPv4 or IPv6 address');
+  const vpnBindAddressInput = document.createElement('input');
+  vpnBindAddressInput.type = 'text';
+  vpnBindAddressInput.inputMode = 'text';
+  vpnBindAddressInput.placeholder = 'VPN fallback address for IPv6';
+  vpnBindAddressInput.setAttribute('aria-label', 'VPN fallback address for IPv6');
+  vpnBindAddressInput.hidden = true;
   const saveIntent = ui.button('Save exposure intent', { variant: 'primary' });
   saveIntent.type = 'submit';
-  intentForm.append(publicationSelect, publicAddressInput, saveIntent);
+  intentForm.append(publicationSelect, publicAddressInput, vpnBindAddressInput, saveIntent);
   const intentData = { exposures: [], publications: [] };
   const renderIntents = async () => {
     intentStatus.textContent = 'Loading exposure intents…';
@@ -14305,16 +14311,35 @@ async function renderExternalExposureWorkspace(root) {
     publicAddressInput.dataset.hostname = publication.hostname;
     publicAddressInput.dataset.proxyAddress = publication.bind_address;
   };
+  publicAddressInput.oninput = () => {
+    const ipv6 = publicAddressInput.value.includes(':');
+    vpnBindAddressInput.hidden = !ipv6;
+    vpnBindAddressInput.required = ipv6;
+    if (ipv6 && !vpnBindAddressInput.value) {
+      const selected = intentData.publications.find(
+        (item) => item.id === publicationSelect.value,
+      );
+      const vpnPublication = intentData.publications.find(
+        (item) =>
+          item.mode === 'vpn_only' &&
+          item.app_id === selected?.app_id &&
+          item.hostname === selected?.hostname,
+      );
+      vpnBindAddressInput.value = vpnPublication?.bind_address || '';
+    }
+  };
   intentForm.onsubmit = async (event) => {
     event.preventDefault();
     const publication = intentData.publications.find((item) => item.id === publicationSelect.value);
     if (!publication) return;
+    const publicAddress = publicAddressInput.value.trim();
     const exposure = {
       id: publication.id,
       publication_id: publication.id,
       hostname: publication.hostname,
-      public_address: publicAddressInput.value.trim(),
-      proxy_address: publication.bind_address,
+      public_address: publicAddress,
+      proxy_address: publicAddress.includes(':') ? publicAddress : publication.bind_address,
+      vpn_bind_address: publicAddress.includes(':') ? vpnBindAddressInput.value.trim() : null,
       external_port: 443,
       proxy_port: 443,
       protocol: 'tcp',
@@ -14323,6 +14348,9 @@ async function renderExternalExposureWorkspace(root) {
     try {
       await pluginOperation('network.external-exposure', 'upsert', exposure);
       publicAddressInput.value = '';
+      vpnBindAddressInput.value = '';
+      vpnBindAddressInput.hidden = true;
+      vpnBindAddressInput.required = false;
       await renderIntents();
       await renderPlan();
     } catch (error) {
