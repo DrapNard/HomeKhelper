@@ -517,6 +517,24 @@ impl NodesPlugin {
         }
     }
 
+    fn validate_configuration_transition(
+        previous: Option<&NodeConfiguration>,
+        next: &NodeConfiguration,
+    ) -> Result<()> {
+        if let Some(previous) = previous
+            && previous.mode == NodeMode::MasterSlave
+            && previous.master_node_id.as_deref() != Some(previous.local_node_id.as_str())
+            && (next.mode != NodeMode::MasterSlave
+                || next.local_node_id != previous.local_node_id
+                || next.master_node_id != previous.master_node_id)
+        {
+            bail!(
+                "a configured secondary cannot change or promote its policy authority locally; restore the configured primary to change cluster authority"
+            )
+        }
+        Ok(())
+    }
+
     fn validate_peer(&self, peer: &NodePeer) -> Result<()> {
         validate_node_id(&peer.node_id)?;
         validate_public_key(&peer.identity_public_key)?;
@@ -4293,7 +4311,9 @@ impl Plugin for NodesPlugin {
             "configure" => {
                 let configuration: NodeConfiguration = serde_json::from_value(input)?;
                 Self::validate_configuration(&configuration)?;
-                if let Some(previous) = self.configuration()? {
+                let previous = self.configuration()?;
+                Self::validate_configuration_transition(previous.as_ref(), &configuration)?;
+                if let Some(previous) = previous {
                     let previous_primary = if previous.mode == NodeMode::MasterSlave
                         && previous.master_node_id.as_deref()
                             != Some(previous.local_node_id.as_str())
@@ -8756,6 +8776,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_secondary_cannot_promote_or_change_primary_authority() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let secondary = serde_json::json!({
+            "mode":"master_slave",
+            "local_node_id":"node-b",
+            "master_node_id":"node-a"
+        });
+        plugin.invoke("configure", secondary.clone()).await.unwrap();
+
+        assert!(
+            plugin
+                .invoke(
+                    "configure",
+                    serde_json::json!({
+                        "mode":"master_slave",
+                        "local_node_id":"node-b",
+                        "master_node_id":"node-b"
+                    })
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "configure",
+                    serde_json::json!({
+                        "mode":"mesh",
+                        "local_node_id":"node-b",
+                        "master_node_id":null
+                    })
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "configure",
+                    serde_json::json!({
+                        "mode":"master_slave",
+                        "local_node_id":"node-b",
+                        "master_node_id":"node-c"
+                    })
+                )
+                .await
+                .is_err()
+        );
+
+        assert_eq!(
+            plugin.invoke("configure", secondary.clone()).await.unwrap(),
+            secondary
+        );
+        assert_eq!(
+            configured_mode(&state)
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("node-a")
+        );
+    }
+
+    #[tokio::test]
     async fn secondary_imports_only_new_signed_primary_policy_without_deleting_local_rules() {
         let now = now_unix_seconds().unwrap();
         let primary_key = SigningKey::from_bytes(&[21; 32]);
@@ -8766,10 +8858,6 @@ mod tests {
                 events: EventBus::default(),
                 state: state.clone(),
             })
-            .await
-            .unwrap();
-        plugin
-            .invoke("configure", serde_json::json!({"mode":"master_slave","local_node_id":"secondary","master_node_id":"primary"}))
             .await
             .unwrap();
         plugin
@@ -8793,6 +8881,10 @@ mod tests {
                 action: "*".into(),
                 effect: AclEffect::Allow,
             })
+            .unwrap();
+        plugin
+            .invoke("configure", serde_json::json!({"mode":"master_slave","local_node_id":"secondary","master_node_id":"primary"}))
+            .await
             .unwrap();
         let source_rule = AclRule {
             id: "family-files".into(),
@@ -8878,8 +8970,9 @@ mod tests {
                 .all(|rule| !rule.id.starts_with("node-policy."))
         );
 
-        // Switching the configured primary replaces, rather than accumulating, the previous
-        // authority's policy namespace.
+        // A secondary cannot locally switch authorities: that could let it create a competing
+        // primary while the configured primary is merely offline. A new authority requires an
+        // out-of-band cluster reconfiguration path, which is intentionally not claimed here.
         let replacement_key = SigningKey::from_bytes(&[22; 32]);
         plugin
             .invoke(
@@ -8892,17 +8985,19 @@ mod tests {
             )
             .await
             .unwrap();
-        plugin
-            .invoke(
-                "configure",
-                serde_json::json!({
-                    "mode":"master_slave",
-                    "local_node_id":"secondary",
-                    "master_node_id":"primary-next"
-                }),
-            )
-            .await
-            .unwrap();
+        assert!(
+            plugin
+                .invoke(
+                    "configure",
+                    serde_json::json!({
+                        "mode":"master_slave",
+                        "local_node_id":"secondary",
+                        "master_node_id":"primary-next"
+                    }),
+                )
+                .await
+                .is_err()
+        );
         let replacement_snapshot = policy_snapshot(
             &replacement_key,
             "primary-next",
@@ -8917,13 +9012,23 @@ mod tests {
                 effect: AclEffect::Allow,
             }],
         );
-        plugin
-            .invoke(
-                "apply_policy_snapshot",
-                serde_json::to_value(replacement_snapshot).unwrap(),
-            )
-            .await
-            .unwrap();
+        assert!(
+            plugin
+                .invoke(
+                    "apply_policy_snapshot",
+                    serde_json::to_value(replacement_snapshot).unwrap(),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            configured_mode(&state)
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("primary")
+        );
         let final_rules = policy.rules().unwrap();
         assert!(
             final_rules
@@ -8931,15 +9036,14 @@ mod tests {
                 .any(|rule| rule.id == "local-break-glass")
         );
         assert!(
-            final_rules
-                .iter()
-                .any(|rule| rule.id == replicated_rule_id("primary-next", "replacement-policy"))
+            final_rules.iter().all(|rule| {
+                rule.id != replicated_rule_id("primary-next", "replacement-policy")
+            })
         );
         assert!(
             final_rules
                 .iter()
-                .all(|rule| !rule.id.starts_with("node-policy.")
-                    || rule.id == replicated_rule_id("primary-next", "replacement-policy"))
+                .all(|rule| !rule.id.starts_with("node-policy."))
         );
 
         plugin

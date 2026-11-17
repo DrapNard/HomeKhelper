@@ -21,6 +21,7 @@ readonly known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-$vm_root/known_hosts}"
 readonly remote_root="/tmp/homekhelper-verified-install-e2e-$RANDOM-$$"
 readonly temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-verified-install-e2e.XXXXXXXX")
 readonly version="0.0.0-e2e.$(date -u +%Y%m%d%H%M%S)"
+readonly upgrade_version="$version.upgrade"
 readonly package_name="homekhelper-$version-linux-x86_64"
 readonly package_root="$temporary_root/stage/$package_name"
 component_worker_enabled=0
@@ -148,6 +149,9 @@ if [[ -e $artifact_directory/homekhelper-wasm-component-worker \
 fi
 for binary in "${binaries[@]}"; do
     candidate="$artifact_directory/$binary"
+    if [[ $binary == homekhelperd ]]; then
+        candidate="$candidate_root/target/release/homekhelperd"
+    fi
     [[ -f $candidate && ! -L $candidate && -x $candidate ]] \
         || fail "missing executable in artifact directory: $binary"
     install -m 0755 -- "$candidate" "$package_root/artifacts/$binary"
@@ -181,6 +185,23 @@ chmod 0755 "$temporary_root/broken-stage/$package_name/artifacts/homekhelperd"
 cpu2 "$candidate_packaging/homekhelper-reproducible-archive.sh" \
     "$temporary_root/broken-stage" "$temporary_root/broken-release.tar" "$package_name"
 
+# A second signed package exercises a successful versioned upgrade from the exact same verified
+# candidate payload. Only release metadata changes; every installed binary and unit remains
+# byte-for-byte bound to the candidate inventory.
+readonly upgrade_package_name="homekhelper-$upgrade_version-linux-x86_64"
+readonly upgrade_stage="$temporary_root/upgrade-stage"
+mkdir -- "$upgrade_stage"
+cp -a -- "$package_root" "$upgrade_stage/$upgrade_package_name"
+{
+    printf 'format homekhelper-release-package-v1\n'
+    printf 'version %s\ntarget linux-x86_64\ncommit %s\ntag v%s' \
+        "$upgrade_version" "$source_commit" "$upgrade_version"
+} > "$upgrade_stage/$upgrade_package_name/RELEASE-METADATA.txt"
+cmp --silent -- "$package_root/ARTIFACTS.sha256" \
+    "$upgrade_stage/$upgrade_package_name/ARTIFACTS.sha256"
+cpu2 "$candidate_packaging/homekhelper-reproducible-archive.sh" \
+    "$upgrade_stage" "$temporary_root/upgrade-release.tar" "$upgrade_package_name"
+
 cpu2 openssl genpkey -algorithm ED25519 -out "$temporary_root/operator-test-key.pem"
 chmod 0600 "$temporary_root/operator-test-key.pem"
 cpu2 openssl pkey -in "$temporary_root/operator-test-key.pem" -pubout \
@@ -193,6 +214,10 @@ cpu2 openssl pkey -in "$temporary_root/operator-test-key.pem" -pubout \
     "$temporary_root/broken-release.tar" "$temporary_root/broken-release.manifest" \
     "$temporary_root/broken-release.sig" "$temporary_root/operator-test-key.pem" \
     e2e-test "$version" linux-x86_64 "$source_commit"
+"$release_attester" sign \
+    "$temporary_root/upgrade-release.tar" "$temporary_root/upgrade-release.manifest" \
+    "$temporary_root/upgrade-release.sig" "$temporary_root/operator-test-key.pem" \
+    e2e-test "$upgrade_version" linux-x86_64 "$source_commit"
 
 ssh_vm "install --directory --mode 0700 '$remote_root/bootstrap' '$remote_root/input'"
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
@@ -200,6 +225,8 @@ scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     "$temporary_root/release.tar" "$temporary_root/release.manifest" \
     "$temporary_root/release.sig" "$temporary_root/broken-release.tar" \
     "$temporary_root/broken-release.manifest" "$temporary_root/broken-release.sig" \
+    "$temporary_root/upgrade-release.tar" "$temporary_root/upgrade-release.manifest" \
+    "$temporary_root/upgrade-release.sig" \
     "$temporary_root/operator-test-key.pub.pem" \
     "$ssh_target:$remote_root/input/"
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
@@ -216,11 +243,12 @@ scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     "$release_attester" \
     "$ssh_target:$remote_root/bootstrap/homekhelper-release-attest.sh"
 
-ssh_vm "bash -s -- '$remote_root' '$version' '$component_worker_enabled'" <<'REMOTE'
+ssh_vm "bash -s -- '$remote_root' '$version' '$component_worker_enabled' '$upgrade_version'" <<'REMOTE'
 set -Eeuo pipefail
 readonly root=$1
 readonly version=$2
 readonly component_worker_enabled=$3
+readonly upgrade_version=$4
 readonly input="$root/input"
 readonly bootstrap="$root/bootstrap"
 readonly package_name="homekhelper-$version-linux-x86_64"
@@ -330,6 +358,27 @@ if [[ $component_worker_enabled == 1 ]]; then
     test "${installed_unit_modes[homekhelper-wasm-component-worker.service]}" = root:root:644
     test "${installed_unit_modes[homekhelper-wasm-component-worker.socket]}" = root:root:644
 fi
+
+# Validate the signed upgrade package before the negative-update rollback case. It carries the
+# same candidate binaries and systemd files as the first install, under a monotonically newer
+# release version.
+"$wrapper" --archive "$input/upgrade-release.tar" \
+    --manifest "$input/upgrade-release.manifest" \
+    --signature "$input/upgrade-release.sig" --trust-directory "$trust" --enable \
+    --allow-unsupported-filesystem > "$root/successful-upgrade.log" 2>&1
+grep --fixed-strings --quiet 'HomeKhelper installation completed.' "$root/successful-upgrade.log"
+for binary in "${binaries[@]}"; do
+    test "$(sha256sum "/usr/bin/$binary" | cut -d ' ' -f 1)" = "${installed_hashes[$binary]}"
+done
+for unit in "${!installed_unit_hashes[@]}"; do
+    test "$(sha256sum "/etc/systemd/system/$unit" | cut -d ' ' -f 1)" = "${installed_unit_hashes[$unit]}"
+done
+systemctl is-active --quiet homekhelper-privileged.service
+systemctl is-active --quiet homekhelperd.service
+printf 'Post-upgrade service health (%s): ' "$upgrade_version"
+wait_for_health
+"$root/diagnostics.sh" > "$root/diagnostics-upgraded.log"
+grep --fixed-strings --quiet 'installed artifacts: verified (' "$root/diagnostics-upgraded.log"
 readonly installed_recovery_hash=$(sha256sum /usr/lib/homekhelper/recover-debian-install.sh | cut -d ' ' -f 1)
 test "$(stat --format '%U:%G:%a' /usr/lib/homekhelper/recover-debian-install.sh)" = root:root:755
 temp_before=$(find /var/tmp -mindepth 1 -maxdepth 1 -name 'homekhelper-install.*' -printf '%f\n' | sort)
@@ -506,7 +555,7 @@ wait_for_health
 "$root/diagnostics.sh" > "$root/diagnostics-recovered.log"
 grep --fixed-strings --quiet 'health: ok' "$root/diagnostics-recovered.log"
 test -z "$(find /var/tmp -mindepth 1 -maxdepth 1 -name 'homekhelper-installer-rollback.*' -print -quit)"
-printf '%s\n' 'signed candidate install, diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery passed'
+printf '%s\n' 'signed candidate install, same-payload successful upgrade, diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery passed'
 REMOTE
 
 printf '%s\n' 'Signed verified installer Debian VM E2E passed.'

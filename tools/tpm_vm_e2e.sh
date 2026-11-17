@@ -87,7 +87,7 @@ EOF
     }
 fi
 
-env CARGO_BUILD_JOBS=1 cargo build --locked -p homectl
+nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build --offline --locked --jobs 1 -p homectl
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
     target/debug/homectl "$ssh_target:$remote_homectl"

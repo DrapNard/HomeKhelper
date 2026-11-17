@@ -3,7 +3,23 @@ set -euo pipefail
 
 readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 readonly temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-reproducible-build.XXXXXXXX")
-trap 'rm -rf -- "$temporary_root"' EXIT
+readonly remote_target=${HOMEKHELPER_REPRODUCIBLE_SSH_TARGET:-}
+remote_temporary_root=''
+
+cleanup() {
+    if [[ -n $remote_target && $remote_temporary_root =~ ^/tmp/homekhelper-reproducible-build\.[A-Za-z0-9]+$ ]]; then
+        ssh -o BatchMode=yes "$remote_target" \
+            "python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1])' '$remote_temporary_root'" \
+            >/dev/null 2>&1 || true
+    fi
+    rm -rf -- "$temporary_root"
+}
+trap cleanup EXIT
+
+if [[ -n $remote_target && ! $remote_target =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$ ]]; then
+    printf '%s\n' 'HOMEKHELPER_REPRODUCIBLE_SSH_TARGET must be a simple SSH user@host or host value' >&2
+    exit 2
+fi
 
 readonly archive="$temporary_root/source.tar"
 readonly source_a="$temporary_root/workspace-a"
@@ -30,7 +46,7 @@ build_release_pair() {
             CARGO_TARGET_DIR="$target" \
             RUSTFLAGS="--remap-path-prefix=$workspace=/homekhelper/source" \
             SOURCE_DATE_EPOCH=1 \
-            cargo build --locked --release -p homekhelperd -p corec
+            cargo build --offline --locked --release -p homekhelperd -p corec
     ) >"$log" 2>&1; then
         cat -- "$log" >&2
         return 1
@@ -56,3 +72,72 @@ if [[ ${return_code:-0} != 0 ]]; then
     exit "$return_code"
 fi
 printf '%s\n' 'independent-path release builds are byte-identical for homekhelperd and corec'
+
+if [[ -z $remote_target ]]; then
+    printf '%s\n' \
+        'cross-host reproducibility NOT VERIFIED; set HOMEKHELPER_REPRODUCIBLE_SSH_TARGET=user@host to compare a second build host'
+    exit 0
+fi
+
+readonly source_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
+readonly local_rustc=$(rustc --version)
+readonly local_cargo=$(cargo --version)
+readonly local_host=$(rustc -vV | sed -n 's/^host: //p')
+readonly local_rustc_b64=$(printf '%s' "$local_rustc" | base64 | tr -d '\n')
+readonly local_cargo_b64=$(printf '%s' "$local_cargo" | base64 | tr -d '\n')
+[[ $source_archive_sha256 =~ ^[a-f0-9]{64}$ && -n $local_host ]]
+
+remote_temporary_root=$(ssh -o BatchMode=yes "$remote_target" \
+    'mktemp -d /tmp/homekhelper-reproducible-build.XXXXXXXX')
+if [[ ! $remote_temporary_root =~ ^/tmp/homekhelper-reproducible-build\.[A-Za-z0-9]+$ ]]; then
+    printf 'remote host returned an unsafe temporary path: %s\n' "$remote_temporary_root" >&2
+    exit 1
+fi
+scp -o BatchMode=yes -- "$archive" "$remote_target:$remote_temporary_root/source.tar"
+
+remote_hashes=$(ssh -o BatchMode=yes "$remote_target" bash -s -- \
+    "$remote_temporary_root" "$source_archive_sha256" \
+    "$local_rustc_b64" "$local_cargo_b64" "$local_host" <<'REMOTE_BUILD'
+set -euo pipefail
+temporary_root=$1
+expected_archive_sha256=$2
+expected_rustc=$(printf '%s' "$3" | base64 --decode)
+expected_cargo=$(printf '%s' "$4" | base64 --decode)
+expected_host=$5
+archive="$temporary_root/source.tar"
+workspace="$temporary_root/source"
+target="$temporary_root/target"
+
+actual_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
+[[ $actual_archive_sha256 == "$expected_archive_sha256" ]]
+[[ $(rustc --version) == "$expected_rustc" ]]
+[[ $(cargo --version) == "$expected_cargo" ]]
+[[ $(rustc -vV | sed -n 's/^host: //p') == "$expected_host" ]]
+mkdir -m 0700 -- "$workspace" "$target"
+tar --extract --file "$archive" --directory "$workspace"
+(
+    cd -- "$workspace"
+    CARGO_BUILD_JOBS=1 \
+        CARGO_TARGET_DIR="$target" \
+        RUSTFLAGS="--remap-path-prefix=$workspace=/homekhelper/source" \
+        SOURCE_DATE_EPOCH=1 \
+        cargo build --offline --locked --release -p homekhelperd -p corec
+)
+for binary in homekhelperd corec; do
+    printf 'REMOTE_ARTIFACT %s ' "$binary"
+    sha256sum -- "$target/release/$binary" | cut -d ' ' -f1
+done
+REMOTE_BUILD
+)
+
+for binary in homekhelperd corec; do
+    local_hash=$(sha256sum -- "$target_a/release/$binary" | cut -d ' ' -f1)
+    remote_hash=$(awk -v name="$binary" '$1 == "REMOTE_ARTIFACT" && $2 == name { print $3 }' <<<"$remote_hashes")
+    if [[ ! $remote_hash =~ ^[a-f0-9]{64}$ || $local_hash != "$remote_hash" ]]; then
+        printf 'cross-host release mismatch: %s\n  local:  %s\n  remote: %s\n' \
+            "$binary" "$local_hash" "${remote_hash:-missing}" >&2
+        exit 1
+    fi
+    printf 'cross-host identical %s %s\n' "$binary" "$local_hash"
+done
+printf '%s\n' 'independent-host release builds are byte-identical for homekhelperd and corec'

@@ -100,7 +100,6 @@ source_loop=''
 target_loop=''
 guest_clock_changed=false
 guest_original_epoch=''
-guest_original_ntp=''
 
 cleanup() {
   status=$?
@@ -108,17 +107,10 @@ cleanup() {
   trap - EXIT
   set +e
   if [[ $guest_clock_changed == true ]]; then
-    timedatectl set-ntp false >/dev/null 2>&1
     if ! date --set="@$guest_original_epoch" >/dev/null 2>&1; then
       printf '%s\n' 'could not restore the disposable guest clock; preserving the guest stage' >&2
       status=1
       preserve_stage=true
-    fi
-    if [[ $guest_original_ntp == yes ]]; then
-      timedatectl set-ntp true >/dev/null 2>&1 || {
-        status=1
-        preserve_stage=true
-      }
     fi
     guest_clock_changed=false
   fi
@@ -950,14 +942,14 @@ PY
   test -d "$orphan_snapshot_path"
   test "$(btrfs property get "$orphan_snapshot_path" ro | cut -d= -f2)" = true
 
-  # Isolate time mutation to this disposable Debian QEMU/KVM guest. The EXIT trap restores the
-  # recorded epoch and the previous NTP setting even when the age assertion or cleanup fails.
+  # Isolate time mutation to this disposable Debian QEMU/KVM guest. Do not use timedatectl here:
+  # headless cloud guests may have no reachable system bus, and this test does not need to change
+  # the guest's NTP configuration. Verify the clock stays advanced before relying on the age
+  # assertion. The EXIT trap restores the recorded epoch even when an assertion or cleanup fails.
   guest_original_epoch=$(date +%s)
-  guest_original_ntp=$(timedatectl show -p NTP --value)
-  [[ $guest_original_ntp == yes || $guest_original_ntp == no ]]
-  timedatectl set-ntp false
   guest_clock_changed=true
   date --set="@$((guest_original_epoch + 25 * 60 * 60))" >/dev/null
+  [[ $(date +%s) -ge $((guest_original_epoch + 24 * 60 * 60)) ]]
   printf '%s\n' 'Cleaning the same orphan after advancing only the disposable guest clock.'
   "$helper" apply < "$stage/orphan-cleanup-request.json" > "$stage/orphan-aged-cleanup-response.json"
   python3 - "$stage/orphan-aged-cleanup-response.json" "$source_root_id" "$orphan_lease_id" <<'PY'

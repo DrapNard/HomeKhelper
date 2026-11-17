@@ -447,6 +447,12 @@ expect_status() {
     fi
     [[ $actual == "$wanted" ]] || { echo "ACL fixture expected HTTP $wanted from $endpoint, got $actual" >&2; exit 1; }
 }
+expect_admin_status() {
+    local wanted=$1 endpoint=$2 body=$3 actual
+    actual=$(curl -sS -o /dev/null -w '%{http_code}' -b "$admin_jar" -H "x-csrf-token: $csrf" \
+        -H content-type:application/json --data "$body" "http://127.0.0.1:9080$endpoint")
+    [[ $actual == "$wanted" ]] || { echo "admin fixture expected HTTP $wanted from $endpoint, got $actual" >&2; exit 1; }
+}
 create_user_and_group() {
     local username=$1 group=$2
     admin_post /api/v1/users "$(python3 - "$username" <<'PY'
@@ -551,6 +557,33 @@ PY
     assert_visible_apps replicated-allowed
     expect_status 200 "$user_jar" /api/v1/plugins/files.core/operations/read_text '{"path":"replicated/allowed.txt"}'
     expect_status 403 "$user_jar" /api/v1/plugins/files.core/operations/read_text '{"path":"replicated/denied.txt"}'
+    ;;
+  secondary-fail-closed)
+    # A secondary keeps the last signed policy if the primary disappears, but cannot create a
+    # local authority or promote itself. Check through real authenticated API routes.
+    user_login replicated-user
+    assert_visible_apps replicated-allowed
+    expect_status 200 "$user_jar" /api/v1/plugins/files.core/operations/read_text '{"path":"replicated/allowed.txt"}'
+    expect_status 403 "$user_jar" /api/v1/plugins/files.core/operations/read_text '{"path":"replicated/denied.txt"}'
+    expect_admin_status 400 /api/v1/policy/rules \
+      '{"id":"secondary-local-forbidden","priority":200,"subject":{"group":"replicated-family"},"resource":"app:replicated-denied","action":"app.view","effect":"allow"}'
+    expect_admin_status 400 /api/v1/plugins/nodes.core/operations/configure \
+      '{"mode":"master_slave","local_node_id":"node-b","master_node_id":"node-b"}'
+    node_status=$(admin_post /api/v1/plugins/nodes.core/operations/status '{}')
+    printf '%s' "$node_status" | python3 -c '
+import json,sys
+status=json.load(sys.stdin)
+configuration=status["configuration"]
+assert configuration == {"mode":"master_slave","local_node_id":"node-b","master_node_id":"node-a"}, configuration
+'
+    rules=$(curl -fsS -b "$admin_jar" "http://127.0.0.1:9080/api/v1/policy/rules")
+    printf '%s' "$rules" | python3 -c '
+import json,sys
+rules=json.load(sys.stdin)
+ids={rule["id"] for rule in rules}
+assert "secondary-local-forbidden" not in ids, ids
+assert "primary-app-denied" in ids and "primary-files-deny" in ids, ids
+'
     ;;
   primary-policy)
     # Rules here are signed by node A and transported only after the independent-mesh test.
@@ -1039,6 +1072,20 @@ run_acl_fixture "$vm_a" "$port_a" primary-policy
 if post "$vm_b" "$port_b" sync_policy_to_peer '{"node_id":"node-c","sequence":2}' >/dev/null 2>&1; then echo 'secondary unexpectedly became a policy authority' >&2; exit 1; fi
 wait_for_policy_replication "$vm_b" "$port_b"
 wait_for_policy_replication "$vm_c" "$port_c"
+
+# Simulate primary loss after both secondaries have accepted its signed snapshot. The existing
+# ACL remains enforced while ordinary policy writes and local authority promotion fail closed.
+ssh_vm "$vm_a" "$port_a" 'systemctl stop homekhelperd.service'
+run_acl_fixture "$vm_b" "$port_b" secondary-fail-closed
+run_acl_fixture "$vm_c" "$port_c" secondary-fail-closed
+ssh_vm "$vm_a" "$port_a" 'systemctl start homekhelperd.service'
+for _ in $(seq 1 20); do
+    if ssh_vm "$vm_a" "$port_a" 'curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null' 2>/dev/null; then
+        break
+    fi
+    sleep 1
+done
+ssh_vm "$vm_a" "$port_a" 'curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null'
 
 # Store custom DNS and two separately-labelled proxy publications in desired state. The real
 # dnsmasq/nginx reachability checks remain private-LAN-only; "external_tls" here means an

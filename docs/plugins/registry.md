@@ -225,6 +225,14 @@ must authenticate this envelope, and its request ID, selector, target and base g
 match. The API checks safe relative paths, duplicate names, the generation ID and artifact digest,
 and bounds the response to 4096 files, 64 MiB decoded, and 90 MiB encoded.
 
+`tools/reproducible_build_check.sh` builds the daemon and `corec` twice from the same deterministic
+source archive in separate local paths. That checks path-independent output on one host only. To
+compare a second Linux host with the same Rust/Cargo versions and target triple, set
+`HOMEKHELPER_REPRODUCIBLE_SSH_TARGET=user@host`; the script transfers the exact archive over SSH,
+verifies the archive digest and toolchain identity, builds with the same path remapping, and compares
+the output SHA-256 digests. Without that variable, the script explicitly reports that cross-host
+reproducibility was not verified.
+
 The signed bundle then enters the same daemon-owned staging and fixed privileged deployment path
 as a manually imported generation. Before dispatching it, the daemon confirms that the staged
 generation contains the requested plugin at a version satisfying the submitted selector and, when

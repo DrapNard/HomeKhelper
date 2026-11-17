@@ -39,6 +39,8 @@ jar="\$(mktemp)"
 csrf=''
 smb_user='hkh-e2e'
 smb_secret_key='hkh-e2e-password'
+smb_rotated_secret_key='hkh-e2e-password-rotated'
+smb_rotated_password=''
 smb_auth_file="\$(mktemp)"
 wrong_smb_auth_file="\$(mktemp)"
 smb_response_file="\$(mktemp)"
@@ -91,6 +93,7 @@ cleanup() {
   fi
   smbpasswd -x "\$smb_user" >/dev/null 2>&1 || true
   userdel "\$smb_user" >/dev/null 2>&1 || true
+  runuser -u homekhelper -- /usr/bin/homectl secret delete shares.samba "\$smb_rotated_secret_key" --state-path /var/lib/homekhelper/homekhelper.db --i-understand-this-deletes-the-secret >/dev/null 2>&1 || true
   if [ "\$samba_include_added" = true ]; then
     sed -i "\\|^\$samba_marker\\$|d;\\|^\$samba_include\\$|d" "\$samba_main"
     systemctl reload smbd 2>/dev/null || true
@@ -291,6 +294,38 @@ if smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -A "\$wrong_smb_auth_file
   echo 'SMB accepted an invalid account password' >&2
   exit 1
 fi
+printf '%s\n' 'Rotating the Samba password through the SecretStore-backed account operation.'
+smb_rotated_password=\$(openssl rand -base64 24 | tr -d '\n' | tr '/+' 'BZ')
+printf '%s' "\$smb_rotated_password" | runuser -u homekhelper -- /usr/bin/homectl secret put shares.samba "\$smb_rotated_secret_key" --state-path /var/lib/homekhelper/homekhelper.db >/dev/null
+rotate_samba_status=\$(curl -q --silent --show-error --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"password_secret_key\":\"\$smb_rotated_secret_key\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/rotate_samba_account)
+if [ "\$rotate_samba_status" != 200 ]; then
+  cat "\$smb_response_file" >&2
+  printf 'Samba password rotation returned HTTP %s.\n' "\$rotate_samba_status" >&2
+  exit 1
+fi
+rotated_account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
+printf '%s' "\$rotated_account_list" | grep --fixed-strings --quiet "\$smb_rotated_secret_key"
+! printf '%s' "\$rotated_account_list" | grep --fixed-strings --quiet "\$smb_rotated_password"
+test -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
+test -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_rotated_secret_key.secret"
+printf 'username = %s\npassword = %s\ndomain = WORKGROUP\n' "\$smb_user" "\$smb_rotated_password" > "\$smb_auth_file"
+printf 'username = %s\npassword = %s\ndomain = WORKGROUP\n' "\$smb_user" "\$smb_password" > "\$wrong_smb_auth_file"
+if smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -A "\$wrong_smb_auth_file" -c 'ls' >/dev/null 2>&1; then
+  echo 'SMB accepted the previous password after rotation' >&2
+  exit 1
+fi
+smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -A "\$smb_auth_file" -c 'ls' >/dev/null
+disable_samba_status=\$(curl -q --silent --show-error --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"enabled\":false}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/set_samba_account_enabled)
+test "\$disable_samba_status" = 200
+if smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -A "\$smb_auth_file" -c 'ls' >/dev/null 2>&1; then
+  echo 'Disabled Samba account still authenticated over SMB' >&2
+  exit 1
+fi
+enable_samba_status=\$(curl -q --silent --show-error --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"enabled\":true}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/set_samba_account_enabled)
+test "\$enable_samba_status" = 200
+smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -A "\$smb_auth_file" -c 'ls' >/dev/null
+smb_password="\$smb_rotated_password"
+printf '%s\n' 'Samba password rotation invalidated the prior password; disable and re-enable changed real SMB authentication.'
 printf '%s\n' 'SMB provider passed.'
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove
 # Make passdb inspection fail once in this disposable guest. Removal must fail closed and keep

@@ -36,6 +36,22 @@ already-authorized local launcher URL. The destination must have a matching loca
 rule. This handoff flow does **not** proxy application traffic or create a persistent destination
 session.
 
+## Primary-secondary policy authority and outage behavior
+
+Primary-secondary mode has one fixed policy authority; it does not currently elect or promote a
+replacement primary. A secondary applies only a valid, newer, primary-signed ACL snapshot and keeps
+its last accepted snapshot if the primary becomes unreachable. That retained policy continues to
+authorize local requests, including explicit deny rules. Ordinary ACL create, update, delete, and
+provider replacement writes are rejected on a secondary. A secondary also cannot locally change
+its configured primary or switch itself into mesh/primary mode. The operator must restore the
+configured primary before changing cluster authority or delivering a newer policy snapshot.
+
+Application endpoint failover is a separate mechanism: an unreachable advertised app endpoint can
+be withdrawn and another authorized route selected, but this does not transfer primary authority.
+If the primary is permanently lost, the cluster remains fail-closed for policy administration;
+automatic leadership transfer and conflict resolution between competing primaries are not yet
+implemented.
+
 ## Same-origin HTTP and WebSocket application proxy
 
 For browser clients that cannot directly reach the selected node, the API exposes a same-origin

@@ -1278,6 +1278,7 @@ dependencies = [
  "homekhelper-platform",
  "homekhelper-plugin-api",
  "homekhelper-state",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

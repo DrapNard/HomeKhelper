@@ -8,6 +8,7 @@ use homekhelper_plugin_api::{
     validate_plugin_package_version,
 };
 use homekhelper_state::StateStore;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -20,6 +21,11 @@ use uuid::Uuid;
 const ACL_NAMESPACE: &str = "policy.acl";
 const ACL_REVISION_NAMESPACE: &str = "policy.metadata";
 const ACL_REVISION_KEY: &str = "revision";
+// Stable node-authority state contract shared with modules/nodes. Keeping the check in the
+// central policy writer means HTTP, CLI, and plugin callers cannot bypass secondary read-only
+// policy mode by avoiding the Nodes operation API.
+const NODE_CONFIGURATION_NAMESPACE: &str = "nodes.config";
+const NODE_CONFIGURATION_KEY: &str = "current";
 const AUDIT_NAMESPACE: &str = "audit.records";
 const AUDIT_RETENTION: usize = 10_000;
 const MAX_AUDIT_SUBJECT_CHARS: usize = 128;
@@ -373,6 +379,55 @@ pub struct PolicyEngine {
     events: EventBus,
 }
 
+/// Primary-secondary replicas may evaluate their last authenticated policy snapshot while the
+/// primary is unreachable, but they must never create a competing policy authority. This check
+/// runs inside the same SQLite transaction as each ordinary ACL mutation, so a concurrent node
+/// mode change cannot race a write through the guard. Signed snapshots use the dedicated atomic
+/// replacement API after the Nodes provider verifies their authority and sequence.
+fn ensure_policy_mutation_authority(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+    let configuration: Option<String> = transaction
+        .query_row(
+            "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+            (NODE_CONFIGURATION_NAMESPACE, NODE_CONFIGURATION_KEY),
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(configuration) = configuration else {
+        return Ok(());
+    };
+    let configuration: serde_json::Value = serde_json::from_str(&configuration)
+        .context("stored Nodes authority configuration is invalid; ACL writes are disabled")?;
+    let mode = configuration
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .context("stored Nodes mode is invalid; ACL writes are disabled")?;
+    match mode {
+        "mesh" => Ok(()),
+        "master_slave" => {
+            let local_node_id = configuration
+                .get("local_node_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .context("stored local node identity is invalid; ACL writes are disabled")?;
+            let primary_node_id = configuration
+                .get("master_node_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .context("stored primary node identity is invalid; ACL writes are disabled")?;
+            if local_node_id == primary_node_id {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "ACL policy is read-only on secondary node {local_node_id}; configured primary {primary_node_id} is the sole policy authority"
+                ))
+            }
+        }
+        _ => Err(anyhow!(
+            "stored Nodes mode is unsupported; ACL writes are disabled"
+        )),
+    }
+}
+
 impl PolicyEngine {
     pub fn new(state: StateStore) -> Self {
         Self::with_events(state, EventBus::default())
@@ -390,6 +445,7 @@ impl PolicyEngine {
         validate_acl_rule(rule)?;
         let serialized = serde_json::to_string(rule)?;
         let revision = self.state.transaction(|transaction| {
+            ensure_policy_mutation_authority(transaction)?;
             transaction.execute(
                 "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
                 (ACL_NAMESPACE, &rule.id, serialized),
@@ -417,6 +473,7 @@ impl PolicyEngine {
 
     pub fn remove_rule(&self, id: &str) -> Result<()> {
         let revision = self.state.transaction(|transaction| {
+            ensure_policy_mutation_authority(transaction)?;
             let changed = transaction.execute(
                 "DELETE FROM kv WHERE namespace=?1 AND key=?2",
                 (ACL_NAMESPACE, id),
@@ -555,6 +612,8 @@ impl PolicyEngine {
                         "policy snapshot revision is not newer than the applied revision"
                     ));
                 }
+            } else {
+                ensure_policy_mutation_authority(transaction)?;
             }
 
             let existing = {
@@ -1223,6 +1282,79 @@ mod tests {
         let second = receiver.recv().await.unwrap();
         assert_eq!(second.payload["revision"], 2);
         assert_eq!(policy.revision().unwrap(), 2);
+    }
+
+    #[test]
+    fn secondary_keeps_replica_policy_but_rejects_local_acl_mutations() {
+        let state = StateStore::open(":memory:").unwrap();
+        let policy = PolicyEngine::new(state.clone());
+        let primary_rule = AclRule {
+            id: "node-policy.primary-allow".into(),
+            priority: 100,
+            subject: AclSubject::Group("family".into()),
+            resource: "app:photos".into(),
+            action: "app.view".into(),
+            effect: AclEffect::Allow,
+        };
+        // Seed policy before the node is configured as a secondary, as if it had received the
+        // last valid signed snapshot while the primary was online.
+        policy.upsert_rule(&primary_rule).unwrap();
+        let previous_revision = policy.revision().unwrap();
+        state
+            .put(
+                NODE_CONFIGURATION_NAMESPACE,
+                NODE_CONFIGURATION_KEY,
+                r#"{"mode":"master_slave","local_node_id":"node-b","master_node_id":"node-a"}"#,
+            )
+            .unwrap();
+
+        let local_write = AclRule {
+            id: "local-secondary-allow".into(),
+            priority: 200,
+            subject: AclSubject::Everyone,
+            resource: "app:private".into(),
+            action: "app.view".into(),
+            effect: AclEffect::Allow,
+        };
+        assert!(policy.upsert_rule(&local_write).is_err());
+        assert!(policy.remove_rule(&primary_rule.id).is_err());
+        assert!(
+            policy
+                .replace_rules_with_id_prefix("local-", std::slice::from_ref(&local_write))
+                .is_err()
+        );
+        assert_eq!(policy.revision().unwrap(), previous_revision);
+        let retained = policy.rules().unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, primary_rule.id);
+
+        // A verified, monotonic primary snapshot remains the only way to update replica ACLs.
+        let replacement = AclRule {
+            id: "node-policy.primary-deny".into(),
+            priority: 100,
+            subject: AclSubject::Group("family".into()),
+            resource: "app:photos".into(),
+            action: "app.view".into(),
+            effect: AclEffect::Deny,
+        };
+        policy
+            .replace_rules_with_id_prefix_at_revision(
+                "node-policy.",
+                std::slice::from_ref(&replacement),
+                "nodes.policy-sync",
+                "node-a",
+                1,
+            )
+            .unwrap();
+        let updated = policy.rules().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].id, replacement.id);
+
+        // Corrupt/unknown authority state cannot silently reopen the policy writer.
+        state
+            .put(NODE_CONFIGURATION_NAMESPACE, NODE_CONFIGURATION_KEY, "{}")
+            .unwrap();
+        assert!(policy.upsert_rule(&local_write).is_err());
     }
 
     struct TestPlugin {
