@@ -18,7 +18,7 @@ const gateway = source.slice(
   source.indexOf('function runtimePluginId('),
 );
 const imageUpdate = source.slice(
-  source.indexOf('async function updateCatalogWorkloadWithRollback('),
+  source.indexOf('function managedVolumeRootMigrations('),
   source.indexOf('function renderComposeImportEditor('),
 );
 const composeReconciliation = source.slice(

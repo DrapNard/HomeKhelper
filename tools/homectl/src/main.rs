@@ -1395,6 +1395,7 @@ async fn main() -> Result<()> {
             auth.update_user(
                 &username,
                 UserUpdate {
+                    display_name: None,
                     enabled: None,
                     password: Some(password),
                     administrator: None,

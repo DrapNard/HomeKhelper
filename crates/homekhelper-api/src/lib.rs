@@ -730,7 +730,9 @@ struct CreateUserRequest {
     administrator: bool,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateUserRequest {
+    display_name: Option<String>,
     enabled: Option<bool>,
     password: Option<String>,
     administrator: Option<bool>,
@@ -738,6 +740,11 @@ struct UpdateUserRequest {
 #[derive(Deserialize)]
 struct CreateGroupRequest {
     name: String,
+    display_name: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateGroupRequest {
     display_name: String,
 }
 #[derive(Deserialize)]
@@ -3884,6 +3891,7 @@ async fn update_user(
     match state.core.auth.update_user(
         &username,
         UserUpdate {
+            display_name: request.display_name,
             enabled: request.enabled,
             password: request.password,
             administrator: request.administrator,
@@ -4030,6 +4038,47 @@ async fn delete_group(
                 false,
             );
             ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not delete group").into_response()
+        }
+    }
+}
+
+async fn update_group(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(group): Path<String>,
+    Json(request): Json<UpdateGroupRequest>,
+) -> Response {
+    let subject = match authorize_mutating(
+        &state,
+        &headers,
+        &format!("group:{group}"),
+        "groups.manage",
+    )
+    .await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    match state.core.auth.update_group(&group, &request.display_name) {
+        Ok(updated) => match record_operation_outcome(
+            &state,
+            &subject,
+            &format!("group:{}", updated.name),
+            "groups.update",
+            true,
+        ) {
+            Ok(()) => Json(updated).into_response(),
+            Err(error) => error.into_response(),
+        },
+        Err(_) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                &format!("group:{group}"),
+                "groups.update",
+                false,
+            );
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update group").into_response()
         }
     }
 }
@@ -6770,7 +6819,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/users/{username}/groups", put(set_user_groups))
         .route("/api/v1/groups", get(groups).post(create_group))
-        .route("/api/v1/groups/{group}", delete(delete_group))
+        .route(
+            "/api/v1/groups/{group}",
+            patch(update_group).delete(delete_group),
+        )
         .route("/api/v1/groups/{group}/members", post(set_membership))
         .route("/api/v1/policy/rules", get(acl_rules).post(upsert_acl_rule))
         .route(
@@ -6886,6 +6938,113 @@ mod tests {
     struct StaticInvocationAuthorizer {
         results: BTreeMap<(String, String), bool>,
         calls: Mutex<Vec<(String, String)>>,
+    }
+
+    #[tokio::test]
+    async fn directory_display_name_edits_require_admin_csrf_and_are_audited() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        core.auth
+            .create_user("member", "Member", "member password is long enough", false)
+            .unwrap();
+        core.auth.create_group("family", "Family").unwrap();
+        let administrator = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let member = core
+            .auth
+            .authenticate_password("member", "member password is long enough")
+            .unwrap();
+        let headers_for = |session: &homekhelper_auth::Session, csrf: bool| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "cookie",
+                HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+            );
+            if csrf {
+                headers.insert(
+                    "x-csrf-token",
+                    HeaderValue::from_str(&session.csrf_token).unwrap(),
+                );
+            }
+            headers
+        };
+        let state = State(ApiState::new(core.clone(), false, true));
+
+        let missing_csrf = update_group(
+            state.clone(),
+            headers_for(&administrator, false),
+            Path("family".into()),
+            Json(UpdateGroupRequest {
+                display_name: "Household".into(),
+            }),
+        )
+        .await;
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+        let member_denied = update_user(
+            state.clone(),
+            headers_for(&member, true),
+            Path("member".into()),
+            Json(UpdateUserRequest {
+                display_name: Some("Member Changed".into()),
+                enabled: None,
+                password: None,
+                administrator: None,
+            }),
+        )
+        .await;
+        assert_eq!(member_denied.status(), StatusCode::FORBIDDEN);
+
+        let group_response = update_group(
+            state.clone(),
+            headers_for(&administrator, true),
+            Path("family".into()),
+            Json(UpdateGroupRequest {
+                display_name: "Household".into(),
+            }),
+        )
+        .await;
+        assert_eq!(group_response.status(), StatusCode::OK);
+        let group_body = to_bytes(group_response.into_body(), 4096).await.unwrap();
+        let group: homekhelper_auth::GroupRecord = serde_json::from_slice(&group_body).unwrap();
+        assert_eq!(group.name, "family");
+        assert_eq!(group.display_name, "Household");
+
+        let user_response = update_user(
+            state,
+            headers_for(&administrator, true),
+            Path("member".into()),
+            Json(UpdateUserRequest {
+                display_name: Some("Member Changed".into()),
+                enabled: None,
+                password: None,
+                administrator: None,
+            }),
+        )
+        .await;
+        assert_eq!(user_response.status(), StatusCode::OK);
+        let user_body = to_bytes(user_response.into_body(), 4096).await.unwrap();
+        let user: homekhelper_auth::UserRecord = serde_json::from_slice(&user_body).unwrap();
+        assert_eq!(user.username, "member");
+        assert_eq!(user.display_name, "Member Changed");
+
+        let records = core.audit.list(20).unwrap();
+        assert!(records.iter().any(|record| {
+            record.subject == "admin"
+                && record.resource == "group:family"
+                && record.action == "groups.update"
+                && record.allowed
+        }));
+        assert!(records.iter().any(|record| {
+            record.subject == "admin"
+                && record.resource == "user:member"
+                && record.action == "users.update"
+                && record.allowed
+        }));
     }
 
     #[async_trait]

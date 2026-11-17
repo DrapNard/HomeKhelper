@@ -2780,6 +2780,13 @@ function renderServerUsers(users) {
         toast(errorMessage(error, 'The administrator role could not be changed.'));
       }
     };
+    const editName = document.createElement('button');
+    editName.className = 'ui-button ui-button--ghost';
+    editName.type = 'button';
+    editName.textContent = 'Edit name';
+    editName.setAttribute('aria-label', `Edit display name for ${user.username}`);
+    editName.onclick = () =>
+      openDirectoryDisplayNameEditor('user', user.username, user.display_name);
     const remove = document.createElement('button');
     remove.className = 'ui-button ui-button--danger';
     remove.type = 'button';
@@ -2800,7 +2807,7 @@ function renderServerUsers(users) {
         toast(errorMessage(error, 'The user could not be deleted.'));
       }
     };
-    actions.append(membership, password, enabled, administratorRole, remove);
+    actions.append(membership, password, enabled, administratorRole, editName, remove);
     row.append(details, actions);
     root.append(row);
   }
@@ -2816,6 +2823,65 @@ function openPasswordReset(user) {
   document.querySelector('#reset-user-password-error').hidden = true;
   dialog.showModal();
 }
+
+function openDirectoryDisplayNameEditor(kind, identifier, displayName) {
+  const dialog = document.querySelector('#edit-directory-label-dialog');
+  const input = document.querySelector('#directory-label-input');
+  const error = document.querySelector('#directory-label-error');
+  const title = document.querySelector('#directory-label-title');
+  const label = document.querySelector('#directory-label-field-label');
+  dialog.dataset.kind = kind;
+  dialog.dataset.identifier = identifier;
+  input.value = displayName;
+  error.hidden = true;
+  title.textContent = kind === 'user' ? `Edit user · ${identifier}` : `Edit group · ${identifier}`;
+  label.textContent = kind === 'user' ? 'Display name' : 'Group display name';
+  dialog.showModal();
+  input.focus();
+  input.select();
+}
+
+document.querySelectorAll('[data-action="close-directory-label"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#edit-directory-label-dialog').close();
+});
+async function submitDirectoryDisplayNameEdit(event) {
+  event.preventDefault();
+  const dialog = document.querySelector('#edit-directory-label-dialog');
+  const input = document.querySelector('#directory-label-input');
+  const error = document.querySelector('#directory-label-error');
+  const submit = event.currentTarget.querySelector('[type="submit"]');
+  const kind = dialog.dataset.kind;
+  const identifier = dialog.dataset.identifier;
+  const resourceKey = kind === 'user' ? 'username' : 'groupName';
+  const root = document.querySelector(kind === 'user' ? '#server-users' : '#server-groups');
+  error.hidden = true;
+  submit.disabled = true;
+  try {
+    await json(
+      `/api/v1/${kind === 'user' ? 'users' : 'groups'}/${encodeURIComponent(identifier)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ display_name: input.value.trim() }),
+      },
+    );
+    dialog.close();
+    await refreshServerDirectory();
+    const actionLabel =
+      kind === 'user'
+        ? `Edit display name for ${identifier}`
+        : `Edit display name for group ${identifier}`;
+    focusAdminNamedAction(root, resourceKey, identifier, actionLabel);
+    toast(kind === 'user' ? 'User name updated' : 'Group name updated');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'The display name could not be updated.');
+    error.hidden = false;
+    focusAdminError(error);
+  } finally {
+    submit.disabled = false;
+  }
+}
+document.querySelector('#edit-directory-label-form').onsubmit = submitDirectoryDisplayNameEdit;
 
 document.querySelectorAll('[data-action="close-reset-password"]').forEach((button) => {
   button.onclick = () => document.querySelector('#reset-user-password-dialog').close();
@@ -2936,6 +3002,13 @@ function renderServerGroups(groups) {
     manageMembers.textContent = 'Members';
     manageMembers.setAttribute('aria-label', `Manage members of ${group.display_name}`);
     manageMembers.onclick = () => openGroupMembersEditor(group);
+    const editName = document.createElement('button');
+    editName.className = 'ui-button ui-button--ghost';
+    editName.type = 'button';
+    editName.textContent = 'Edit name';
+    editName.setAttribute('aria-label', `Edit display name for group ${group.name}`);
+    editName.onclick = () =>
+      openDirectoryDisplayNameEditor('group', group.name, group.display_name);
     const remove = document.createElement('button');
     remove.className = 'ui-button ui-button--danger';
     remove.type = 'button';
@@ -2963,7 +3036,7 @@ function renderServerGroups(groups) {
     const identifier = document.createElement('span');
     identifier.className = 'ui-badge';
     identifier.textContent = id.textContent;
-    actions.append(identifier, manageMembers, remove);
+    actions.append(identifier, manageMembers, editName, remove);
     row.append(details, actions);
     root.append(row);
   }
@@ -16113,7 +16186,8 @@ async function renderLuksBootUnlockManager(operations, target) {
       code.textContent = phrase;
       confirmationHint.append(code);
     }
-    confirmationInput.placeholder = phrase || 'Select a device and mount id to see the required text';
+    confirmationInput.placeholder =
+      phrase || 'Select a device and mount id to see the required text';
     confirmationInput.value = '';
     submit.disabled = !device.value;
   };
@@ -16144,10 +16218,21 @@ async function renderLuksBootUnlockManager(operations, target) {
     loading.remove();
     device.disabled = device.options.length <= 1;
     if (device.disabled) {
-      section.append(ui.emptyState('No eligible devices', 'Storage did not report any attached block device with a live identity.', { icon: 'folder' }));
+      section.append(
+        ui.emptyState(
+          'No eligible devices',
+          'Storage did not report any attached block device with a live identity.',
+          { icon: 'folder' },
+        ),
+      );
     }
   } catch (error) {
-    loading.replaceWith(ui.alert(errorMessage(error, 'Live storage inventory is unavailable.'), { variant: 'danger', icon: 'warning' }));
+    loading.replaceWith(
+      ui.alert(errorMessage(error, 'Live storage inventory is unavailable.'), {
+        variant: 'danger',
+        icon: 'warning',
+      }),
+    );
   }
 
   form.onsubmit = async (event) => {
@@ -16156,16 +16241,26 @@ async function renderLuksBootUnlockManager(operations, target) {
     const isEnable = action.value === 'enable_boot_unlock';
     const id = mountId.value.trim();
     const phrase = `${isEnable ? 'ENABLE' : 'DISABLE'} LUKS BOOT UNLOCK ${id} ON /dev/${device.value} MOUNT ${id}`;
-    if (!selected?.dataset.identity || !validLuksSecretReference(secretKey.value.trim()) && isEnable) {
-      feedback.replaceChildren(ui.alert('Choose a valid device and SecretStore reference.', { variant: 'danger' }));
+    if (
+      !selected?.dataset.identity ||
+      (!validLuksSecretReference(secretKey.value.trim()) && isEnable)
+    ) {
+      feedback.replaceChildren(
+        ui.alert('Choose a valid device and SecretStore reference.', { variant: 'danger' }),
+      );
       return;
     }
     if (confirmationInput.value !== phrase) {
-      feedback.replaceChildren(ui.alert('The confirmation text does not match this device and mount.', { variant: 'danger' }));
+      feedback.replaceChildren(
+        ui.alert('The confirmation text does not match this device and mount.', {
+          variant: 'danger',
+        }),
+      );
       confirmationInput.focus();
       return;
     }
-    if (!window.confirm(`${isEnable ? 'Enable' : 'Disable'} TPM-backed boot unlock for ${id}?`)) return;
+    if (!window.confirm(`${isEnable ? 'Enable' : 'Disable'} TPM-backed boot unlock for ${id}?`))
+      return;
     submit.disabled = true;
     try {
       const input = {
@@ -16182,10 +16277,20 @@ async function renderLuksBootUnlockManager(operations, target) {
         });
       }
       await pluginOperation('storage.luks', action.value, input);
-      feedback.replaceChildren(ui.alert(`Boot unlock ${isEnable ? 'enabled' : 'disabled'} for ${id}.`, { variant: 'success', icon: 'check' }));
+      feedback.replaceChildren(
+        ui.alert(`Boot unlock ${isEnable ? 'enabled' : 'disabled'} for ${id}.`, {
+          variant: 'success',
+          icon: 'check',
+        }),
+      );
       toast(`Boot unlock ${isEnable ? 'enabled' : 'disabled'}`);
     } catch (error) {
-      feedback.replaceChildren(ui.alert(errorMessage(error, 'The boot-unlock action could not be completed.'), { variant: 'danger', icon: 'warning' }));
+      feedback.replaceChildren(
+        ui.alert(errorMessage(error, 'The boot-unlock action could not be completed.'), {
+          variant: 'danger',
+          icon: 'warning',
+        }),
+      );
     } finally {
       submit.disabled = false;
     }

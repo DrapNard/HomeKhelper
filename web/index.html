@@ -584,6 +584,39 @@
         </div>
       </form>
     </dialog>
+    <dialog id="edit-directory-label-dialog">
+      <form id="edit-directory-label-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Accounts</div>
+            <h2 id="directory-label-title">Edit display name</h2>
+          </div>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close display name editor"
+            data-action="close-directory-label"
+          >
+            ×
+          </button>
+        </div>
+        <p class="hint">
+          The username or group ID stays the same, so sign-ins, memberships and ACL rules remain
+          attached.
+        </p>
+        <p id="directory-label-error" class="login-error" hidden></p>
+        <label class="field-label" id="directory-label-field-label" for="directory-label-input"
+          >Display name</label
+        >
+        <input id="directory-label-input" name="display_name" maxlength="128" required />
+        <div class="dialog-actions">
+          <button class="link-button" type="button" data-action="close-directory-label">
+            Cancel
+          </button>
+          <button class="soft-button" type="submit">Save name</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="reset-user-password-dialog">
       <form id="reset-user-password-form">
         <div class="dialog-head">

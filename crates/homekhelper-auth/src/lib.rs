@@ -88,6 +88,7 @@ pub struct GroupRecord {
 
 #[derive(Clone, Debug, Default)]
 pub struct UserUpdate {
+    pub display_name: Option<String>,
     pub enabled: Option<bool>,
     pub password: Option<String>,
     pub administrator: Option<bool>,
@@ -335,12 +336,9 @@ impl AuthService {
 
     pub fn create_group(&self, name: &str, display_name: &str) -> Result<GroupRecord> {
         let name = normalize_group(name)?;
-        if display_name.trim().is_empty() || display_name.len() > 128 {
-            bail!("group display name must contain between 1 and 128 characters")
-        }
         let group = GroupRecord {
             name: name.clone(),
-            display_name: display_name.trim().into(),
+            display_name: normalize_display_name(display_name)?,
         };
         if !self
             .state
@@ -360,6 +358,29 @@ impl AuthService {
             .collect::<Result<_>>()?;
         groups.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(groups)
+    }
+
+    /// Change the human-readable label while keeping the stable group identifier unchanged.
+    /// Membership and ACL subjects therefore continue to refer to the same group.
+    pub fn update_group(&self, name: &str, display_name: &str) -> Result<GroupRecord> {
+        let name = normalize_group(name)?;
+        let display_name = normalize_display_name(display_name)?;
+        self.state.transaction(|transaction| {
+            let value: String = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (GROUPS_NAMESPACE, &name),
+                    |row| row.get(0),
+                )
+                .context("group does not exist")?;
+            let mut group: GroupRecord = serde_json::from_str(&value)?;
+            group.display_name = display_name;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (GROUPS_NAMESPACE, &name, serde_json::to_string(&group)?),
+            )?;
+            Ok(group)
+        })
     }
 
     /// Delete a local group and atomically remove it from every local account. The group record
@@ -485,9 +506,7 @@ impl AuthService {
         administrator: bool,
     ) -> Result<UserRecord> {
         let username = normalize_username(username)?;
-        if display_name.trim().is_empty() || display_name.len() > 128 {
-            bail!("display name must contain between 1 and 128 characters")
-        }
+        let display_name = normalize_display_name(display_name)?;
         validate_password(password)?;
 
         let password_hash = hash_password(password)?;
@@ -498,7 +517,7 @@ impl AuthService {
         let user = UserRecord {
             id: Uuid::new_v4(),
             username: username.clone(),
-            display_name: display_name.trim().into(),
+            display_name,
             enabled: true,
             groups: BTreeSet::new(),
             roles,
@@ -530,9 +549,18 @@ impl AuthService {
     }
 
     pub fn update_user(&self, username: &str, update: UserUpdate) -> Result<UserRecord> {
-        if update.enabled.is_none() && update.password.is_none() && update.administrator.is_none() {
+        if update.display_name.is_none()
+            && update.enabled.is_none()
+            && update.password.is_none()
+            && update.administrator.is_none()
+        {
             bail!("user update contains no changes")
         }
+        let display_name = update
+            .display_name
+            .as_deref()
+            .map(normalize_display_name)
+            .transpose()?;
         let password_changed = update.password.is_some();
         let password_hash = update
             .password
@@ -577,6 +605,9 @@ impl AuthService {
             }
             if let Some(enabled) = update.enabled {
                 stored.user.enabled = enabled;
+            }
+            if let Some(display_name) = &display_name {
+                stored.user.display_name.clone_from(display_name);
             }
             if let Some(administrator) = update.administrator {
                 if administrator {
@@ -1650,6 +1681,17 @@ fn normalize_group(group: &str) -> Result<String> {
     Ok(group)
 }
 
+fn normalize_display_name(display_name: &str) -> Result<String> {
+    let display_name = display_name.trim();
+    if display_name.is_empty()
+        || display_name.chars().count() > 128
+        || display_name.chars().any(char::is_control)
+    {
+        bail!("display name must contain between 1 and 128 printable characters")
+    }
+    Ok(display_name.into())
+}
+
 fn validate_password(password: &str) -> Result<()> {
     let length = password.chars().count();
     if !(MIN_PASSWORD_CHARS..=MAX_PASSWORD_CHARS).contains(&length) {
@@ -1791,6 +1833,7 @@ mod tests {
         auth.update_user(
             "admin",
             UserUpdate {
+                display_name: None,
                 enabled: None,
                 password: Some("new correct horse battery staple".into()),
                 administrator: None,
@@ -2179,6 +2222,75 @@ mod tests {
     }
 
     #[test]
+    fn display_name_edits_keep_stable_ids_memberships_and_sessions() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let user = auth
+            .create_user("alice", "Alice", "correct horse battery staple", false)
+            .unwrap();
+        let group = auth.create_group("family", "Family").unwrap();
+        auth.set_group_membership("alice", "family", true).unwrap();
+        let session = auth
+            .authenticate_password("alice", "correct horse battery staple")
+            .unwrap();
+
+        let updated_user = auth
+            .update_user(
+                "alice",
+                UserUpdate {
+                    display_name: Some("  Alice Example  ".into()),
+                    ..UserUpdate::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated_user.id, user.id);
+        assert_eq!(updated_user.username, "alice");
+        assert_eq!(updated_user.display_name, "Alice Example");
+        assert_eq!(updated_user.groups, BTreeSet::from(["family".into()]));
+        assert!(auth.authenticate_session(&session.token).is_ok());
+
+        let updated_group = auth.update_group("family", "  Household  ").unwrap();
+        assert_eq!(updated_group.name, group.name);
+        assert_eq!(updated_group.display_name, "Household");
+        let groups = auth.list_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "family");
+        assert_eq!(groups[0].display_name, "Household");
+        assert_eq!(
+            auth.authenticate_session(&session.token).unwrap().groups,
+            BTreeSet::from(["family".into()])
+        );
+
+        let too_long = "x".repeat(129);
+        assert!(normalize_display_name(&"🙂".repeat(128)).is_ok());
+        assert!(normalize_display_name(&"🙂".repeat(129)).is_err());
+        for invalid in ["", "  ", "bad\nlabel", too_long.as_str()] {
+            assert!(auth.update_group("family", invalid).is_err());
+            assert!(
+                auth.update_user(
+                    "alice",
+                    UserUpdate {
+                        display_name: Some(invalid.into()),
+                        ..UserUpdate::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(auth.list_groups().unwrap()[0].display_name, "Household");
+        assert_eq!(
+            auth.list_users()
+                .unwrap()
+                .into_iter()
+                .find(|candidate| candidate.username == "alice")
+                .unwrap()
+                .display_name,
+            "Alice Example"
+        );
+    }
+
+    #[test]
     fn existing_sessions_resolve_current_group_membership() {
         let auth = service();
         auth.create_user("alice", "Alice", "correct horse battery staple", false)
@@ -2416,6 +2528,7 @@ mod tests {
         auth.update_user(
             &first.subject.username,
             UserUpdate {
+                display_name: None,
                 enabled: Some(false),
                 password: None,
                 administrator: None,
@@ -2494,6 +2607,7 @@ mod tests {
         auth.update_user(
             "alice",
             UserUpdate {
+                display_name: None,
                 enabled: None,
                 password: Some("new correct horse battery staple".into()),
                 administrator: None,
@@ -2511,6 +2625,7 @@ mod tests {
         auth.update_user(
             "alice",
             UserUpdate {
+                display_name: None,
                 enabled: Some(false),
                 password: None,
                 administrator: None,
@@ -2540,6 +2655,7 @@ mod tests {
             auth.update_user(
                 "admin",
                 UserUpdate {
+                    display_name: None,
                     enabled: Some(false),
                     password: None,
                     administrator: None,
@@ -2554,6 +2670,7 @@ mod tests {
             auth.update_user(
                 "admin",
                 UserUpdate {
+                    display_name: None,
                     enabled: Some(false),
                     password: None,
                     administrator: None,

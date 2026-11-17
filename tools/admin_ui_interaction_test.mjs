@@ -207,6 +207,7 @@ async function userEditDeleteFlow() {
     roles: [],
   };
   const root = new ElementStub();
+  let openedEditor;
   const document = {
     querySelector: (selector) => (selector === '#server-users' ? root : new ElementStub()),
     createElement: (tag) => new ElementStub(tag),
@@ -241,6 +242,9 @@ async function userEditDeleteFlow() {
       throw new Error(`Unexpected API request: ${url}`);
     },
     openMembershipEditor() {},
+    openDirectoryDisplayNameEditor: (...args) => {
+      openedEditor = args;
+    },
     openPasswordReset() {},
     toast() {},
     errorMessage: (error) => error.message,
@@ -253,6 +257,8 @@ async function userEditDeleteFlow() {
   assert.equal(root.children[1].attributes.role, 'group');
   assert.match(root.children[1].attributes['aria-label'], /User Casey, casey/);
   let controls = root.children[1].children[1].children;
+  await controls.find((button) => button.textContent === 'Edit name').onclick();
+  assert.deepEqual(openedEditor, ['user', 'casey', 'Casey']);
   assert.equal(controls[3].textContent, 'Make administrator');
   assert.equal(controls[3].attributes['aria-label'], 'Grant administrator role to casey');
   context.window.confirm = () => false;
@@ -493,6 +499,7 @@ async function groupCreateDeleteFlow() {
 
   groups = [{ name: 'family', display_name: 'Family' }];
   const root = new ElementStub();
+  let openedEditor;
   const removeContext = vm.createContext({
     document: {
       querySelector: (selector) => (selector === '#server-groups' ? root : new ElementStub()),
@@ -512,6 +519,9 @@ async function groupCreateDeleteFlow() {
       throw new Error(`Unexpected API request: ${url}`);
     },
     openGroupMembersEditor() {},
+    openDirectoryDisplayNameEditor: (...args) => {
+      openedEditor = args;
+    },
     renderServerUsers() {},
     renderServerGroups() {},
     toast() {},
@@ -526,6 +536,8 @@ async function groupCreateDeleteFlow() {
   assert.equal(root.children[1].attributes.role, 'group');
   assert.match(root.children[1].attributes['aria-label'], /Group Family, family, 1 member/);
   const remove = actions.find((button) => button.textContent === 'Delete');
+  await actions.find((button) => button.textContent === 'Edit name').onclick();
+  assert.deepEqual(openedEditor, ['group', 'family', 'Family']);
   assert.equal(remove.attributes['aria-label'], 'Delete group Family');
   await remove.onclick();
   assert.ok(
@@ -540,6 +552,65 @@ async function groupCreateDeleteFlow() {
     true,
     'focus returns to Create group after deletion',
   );
+}
+
+async function directoryDisplayNameEditFlow() {
+  for (const [kind, identifier, url, resourceKey] of [
+    ['user', 'casey', '/api/v1/users/casey', 'username'],
+    ['group', 'family', '/api/v1/groups/family', 'groupName'],
+  ]) {
+    const requests = [];
+    const dialog = {
+      dataset: { kind, identifier },
+      closed: false,
+      close() {
+        this.closed = true;
+      },
+    };
+    const input = { value: '  New display name  ' };
+    const error = { hidden: true };
+    const submit = { disabled: false };
+    const root = new ElementStub();
+    const focused = [];
+    const notices = [];
+    const document = {
+      querySelector(selector) {
+        return {
+          '#edit-directory-label-dialog': dialog,
+          '#directory-label-input': input,
+          '#directory-label-error': error,
+          '#server-users': root,
+          '#server-groups': root,
+        }[selector];
+      },
+    };
+    const context = vm.createContext({
+      document,
+      json: async (requestUrl, options) => {
+        requests.push([requestUrl, options]);
+        return {};
+      },
+      refreshServerDirectory: async () => {},
+      focusAdminNamedAction: (...args) => focused.push(args),
+      toast: (message) => notices.push(message),
+      errorMessage: (reason) => reason.message,
+    });
+    vm.runInContext(
+      `${asyncFunctionSource('submitDirectoryDisplayNameEdit')}\nthis.submit = submitDirectoryDisplayNameEdit;`,
+      context,
+    );
+    await context.submit({ currentTarget: { querySelector: () => submit }, preventDefault() {} });
+    assert.equal(requests[0][0], url);
+    assert.equal(requests[0][1].method, 'PATCH');
+    assert.equal(requests[0][1].headers['content-type'], 'application/json');
+    assert.deepEqual(JSON.parse(requests[0][1].body), { display_name: 'New display name' });
+    assert.equal(dialog.closed, true);
+    assert.equal(submit.disabled, false);
+    assert.equal(error.hidden, true);
+    assert.equal(focused[0][1], resourceKey);
+    assert.equal(focused[0][2], identifier);
+    assert.equal(notices.length, 1);
+  }
 }
 
 async function aclRuleRemovalFlow() {
@@ -1072,6 +1143,7 @@ async function sftpWorkspaceShowsLoadingState() {
 await createUserFlow();
 await userEditDeleteFlow();
 await groupCreateDeleteFlow();
+await directoryDisplayNameEditFlow();
 await groupMembershipFlow();
 await partialGroupMembershipSaveReloadsCurrentState();
 await aclPriorityDenyFlow();
