@@ -13,6 +13,7 @@ Usage:
   sudo packaging/homekhelper-builder-setup.sh client \
     --endpoint HTTPS_URL --token-file PRIVATE_TOKEN --response-public-key PUBLIC_KEY \
     [--ca-certificate PEM]
+  sudo packaging/homekhelper-builder-setup.sh client-remove
 
 The server command enables only the loopback builder service. Expose it through a reviewed HTTPS
 reverse proxy with an explicit client allowlist. The client command is separately opt-in.
@@ -56,7 +57,7 @@ PY
 }
 validate_token_file() {
     local token
-    [[ -f $1 && ! -L $1 ]] || fail 'token input must be a regular non-symlink file'
+    require_private_file "$1"
     token=$(<"$1")
     token=${token%$'\n'}
     [[ $token =~ ^[A-Za-z0-9_-]{43}$ ]] || fail 'token must be a 43-character base64url credential'
@@ -315,33 +316,182 @@ EOF
             && ! -e /etc/homekhelper/builder-response.pub && ! -L /etc/homekhelper/builder-response.pub \
             && ! -e /etc/homekhelper/builder-ca.pem && ! -L /etc/homekhelper/builder-ca.pem ]] \
             || fail 'a builder client is already configured; remove nothing until its keys are preserved'
+        setup_stage=$(mktemp -d /etc/homekhelper/.builder-client-setup.XXXXXXXX)
+        client_setup_complete=0
+        client_setup_public_key_created=0
+        client_setup_token_created=0
+        client_setup_ca_created=0
+        client_setup_environment_created=0
+        client_setup_restart_attempted=0
+        client_setup_cleanup() {
+            local status=$?
+            local rollback_failed=0
+            if [[ ${client_setup_complete:-0} != 1 ]]; then
+                if [[ ${client_setup_environment_created:-0} == 1 ]]; then
+                    rm -f -- /etc/homekhelper/builder-client.env || rollback_failed=1
+                fi
+                if [[ ${client_setup_token_created:-0} == 1 ]]; then
+                    rm -f -- /etc/homekhelper/builder.token || rollback_failed=1
+                fi
+                if [[ ${client_setup_public_key_created:-0} == 1 ]]; then
+                    rm -f -- /etc/homekhelper/builder-response.pub || rollback_failed=1
+                fi
+                if [[ ${client_setup_ca_created:-0} == 1 ]]; then
+                    rm -f -- /etc/homekhelper/builder-ca.pem || rollback_failed=1
+                fi
+                if [[ ${client_setup_restart_attempted:-0} == 1 && $rollback_failed == 0 ]]; then
+                    systemctl daemon-reload >/dev/null 2>&1 || true
+                    if systemctl restart homekhelperd.service >/dev/null 2>&1 \
+                        && systemctl is-active --quiet homekhelperd.service; then
+                        printf '%s\n' 'Builder client setup failed; the daemon was restarted with builder access disabled.' >&2
+                    else
+                        printf '%s\n' 'Builder client setup rollback removed the new credentials, but the daemon needs manual recovery.' >&2
+                    fi
+                elif ((rollback_failed)); then
+                    printf '%s\n' 'Builder client setup rollback could not remove every created file; inspect /etc/homekhelper before retrying.' >&2
+                fi
+            fi
+            if [[ -n ${setup_stage:-} && -d $setup_stage ]]; then
+                rm -rf -- "$setup_stage" \
+                    || printf 'Builder client setup staging data remains at %s\n' "$setup_stage" >&2
+            fi
+            exit "$status"
+        }
+        trap client_setup_cleanup EXIT
         if [[ -n $ca_certificate ]]; then
             require_public_file "$ca_certificate"
-            install --owner root --group root --mode 0644 "$ca_certificate" /etc/homekhelper/builder-ca.pem
+            install --owner root --group root --mode 0644 "$ca_certificate" "$setup_stage/builder-ca.pem"
         fi
         install --owner root --group root --mode 0644 "$response_public_key" \
-            /etc/homekhelper/builder-response.pub
+            "$setup_stage/builder-response.pub"
         install --owner homekhelper --group homekhelper --mode 0600 "$token_file" \
-            /etc/homekhelper/builder.token
+            "$setup_stage/builder.token"
         if [[ -n $ca_certificate ]]; then
-            atomic_write /etc/homekhelper/builder-client.env 0600 root root <<EOF
+            atomic_write "$setup_stage/builder-client.env" 0600 root root <<EOF
 HOMEKHELPER_PLUGIN_BUILDER_URL=$endpoint
 HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY=/etc/homekhelper/builder-response.pub
 HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token
 HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE=/etc/homekhelper/builder-ca.pem
 EOF
         else
-            atomic_write /etc/homekhelper/builder-client.env 0600 root root <<EOF
+            atomic_write "$setup_stage/builder-client.env" 0600 root root <<EOF
 HOMEKHELPER_PLUGIN_BUILDER_URL=$endpoint
 HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY=/etc/homekhelper/builder-response.pub
 HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token
 EOF
         fi
+        if [[ -n $ca_certificate ]]; then
+            mv -- "$setup_stage/builder-ca.pem" /etc/homekhelper/builder-ca.pem
+            client_setup_ca_created=1
+        fi
+        mv -- "$setup_stage/builder-response.pub" /etc/homekhelper/builder-response.pub
+        client_setup_public_key_created=1
+        mv -- "$setup_stage/builder.token" /etc/homekhelper/builder.token
+        client_setup_token_created=1
+        mv -- "$setup_stage/builder-client.env" /etc/homekhelper/builder-client.env
+        client_setup_environment_created=1
         systemctl daemon-reload
+        client_setup_restart_attempted=1
         systemctl restart homekhelperd.service
         systemctl is-active --quiet homekhelperd.service \
             || fail 'daemon did not become active after builder configuration; inspect its journal'
+        client_setup_complete=1
         printf 'Optional signed remote builder client: configured (%s)\n' "$endpoint"
+        ;;
+    client-remove)
+        need_root
+        client_directory=/etc/homekhelper
+        client_environment="$client_directory/builder-client.env"
+        client_token="$client_directory/builder.token"
+        client_public_key="$client_directory/builder-response.pub"
+        client_ca="$client_directory/builder-ca.pem"
+        [[ -d $client_directory && ! -L $client_directory ]] \
+            || fail '/etc/homekhelper must be a real configuration directory'
+        [[ -f $client_environment && ! -L $client_environment ]] \
+            || fail 'managed builder client configuration is missing or is not a regular file'
+        [[ $(stat --format='%U:%G:%a' -- "$client_environment") == root:root:600 ]] \
+            || fail 'builder client configuration ownership or mode differs from the managed setup'
+        mapfile -t client_environment_lines < "$client_environment"
+        [[ ${#client_environment_lines[@]} == 3 || ${#client_environment_lines[@]} == 4 ]] \
+            || fail 'builder client configuration has an unexpected format; preserve it and inspect manually'
+        [[ ${client_environment_lines[0]} == HOMEKHELPER_PLUGIN_BUILDER_URL=* \
+            && ${client_environment_lines[1]} == HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY=/etc/homekhelper/builder-response.pub \
+            && ${client_environment_lines[2]} == HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token ]] \
+            || fail 'builder client configuration is not in the managed format; preserve it and inspect manually'
+        endpoint=${client_environment_lines[0]#*=}
+        validate_https_url "$endpoint"
+        has_client_ca=0
+        if ((${#client_environment_lines[@]} == 4)); then
+            [[ ${client_environment_lines[3]} == HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE=/etc/homekhelper/builder-ca.pem ]] \
+                || fail 'builder client CA configuration is not in the managed format'
+            has_client_ca=1
+        fi
+        [[ -f $client_token && ! -L $client_token \
+            && $(stat --format='%U:%G:%a' -- "$client_token") == homekhelper:homekhelper:600 ]] \
+            || fail 'managed builder token is missing or has unexpected ownership or mode'
+        [[ -f $client_public_key && ! -L $client_public_key \
+            && $(stat --format='%U:%G:%a' -- "$client_public_key") == root:root:644 ]] \
+            || fail 'managed builder public key is missing or has unexpected ownership or mode'
+        if ((has_client_ca)); then
+            [[ -f $client_ca && ! -L $client_ca \
+                && $(stat --format='%U:%G:%a' -- "$client_ca") == root:root:644 ]] \
+                || fail 'managed builder CA is missing or has unexpected ownership or mode'
+        elif [[ -e $client_ca || -L $client_ca ]]; then
+            fail 'an unmanaged builder CA file exists; preserve it and inspect manually'
+        fi
+        command -v systemctl >/dev/null || fail 'systemd is required'
+        [[ -x /usr/bin/homekhelperd ]] || fail 'HomeKhelper is not installed'
+        backup_directory=$(mktemp -d "$client_directory/.builder-client-remove.XXXXXXXX")
+        chmod 0700 "$backup_directory"
+        client_remove_complete=0
+        client_remove_cleanup() {
+            local status=$?
+            local restore_failed=0
+            if [[ ${client_remove_complete:-0} != 1 && -n ${backup_directory:-} \
+                && -d $backup_directory && ! -L $backup_directory ]]; then
+                for name in builder-client.env builder.token builder-response.pub builder-ca.pem; do
+                    if [[ -e $backup_directory/$name || -L $backup_directory/$name ]]; then
+                        if [[ -e $client_directory/$name || -L $client_directory/$name ]]; then
+                            restore_failed=1
+                        elif ! mv -- "$backup_directory/$name" "$client_directory/$name"; then
+                            restore_failed=1
+                        fi
+                    fi
+                done
+                if ((restore_failed == 0)); then
+                    systemctl daemon-reload || restore_failed=1
+                    systemctl restart homekhelperd.service || restore_failed=1
+                    systemctl is-active --quiet homekhelperd.service || restore_failed=1
+                fi
+                if ((restore_failed == 0)); then
+                    rmdir -- "$backup_directory" 2>/dev/null || true
+                    printf '%s\n' 'Builder client removal failed; the original configuration was restored.' >&2
+                else
+                    printf 'Builder client removal rollback needs recovery; preserved files in %s\n' \
+                        "$backup_directory" >&2
+                fi
+            fi
+            exit "$status"
+        }
+        trap client_remove_cleanup EXIT
+        for name in builder-client.env builder.token builder-response.pub; do
+            mv -- "$client_directory/$name" "$backup_directory/$name"
+        done
+        if ((has_client_ca)); then
+            mv -- "$client_ca" "$backup_directory/builder-ca.pem"
+        fi
+        systemctl daemon-reload
+        systemctl restart homekhelperd.service \
+            || fail 'daemon restart failed; restoring the previous builder client configuration'
+        systemctl is-active --quiet homekhelperd.service \
+            || fail 'daemon is not active after removing builder client; restoring its previous configuration'
+        client_remove_complete=1
+        if rm -rf -- "$backup_directory"; then
+            printf '%s\n' 'Optional signed remote builder client: removed; daemon restarted without builder access.'
+        else
+            printf 'Builder access is disabled, but root-only credential backup remains at %s\n' \
+                "$backup_directory" >&2
+        fi
         ;;
     *) usage ;;
 esac

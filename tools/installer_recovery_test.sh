@@ -4,10 +4,36 @@ set -Eeuo pipefail
 
 readonly repository_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly recovery_helper="$repository_root/packaging/recover-debian-install.sh"
+readonly installer_script="$repository_root/packaging/install-debian.sh"
 readonly temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-installer-recovery.XXXXXXXX")
 readonly stubs="$temporary_root/stubs"
 trap 'rm -rf -- "$temporary_root"' EXIT
 mkdir -p -- "$stubs"
+
+# The update transaction may start replacing system files only after the recovery copies, the
+# inventory, and the complete journal have been flushed in the required order.
+line_for() {
+    local match
+    match=$(grep -nF -- "$1" "$installer_script")
+    printf '%s\n' "${match%%:*}"
+}
+snapshot_flush_line=$(line_for 'sync -f "$rollback_directory/$key"')
+inventory_flush_line=$(line_for 'sync -f "$inventory_source"')
+manifest_flush_line=$(line_for 'sync -f "$manifest_temporary"')
+manifest_rename_line=$(line_for 'mv -f -- "$manifest_temporary" "$rollback_directory/manifest"')
+first_replacement_line=$(line_for 'install_atomically "$recovery_helper" "$recovery_target" 0755')
+mapfile -t journal_directory_flush_lines < <(
+    grep -nF -- 'sync -f "$rollback_directory"' "$installer_script" | cut -d: -f1
+)
+[[ ${#journal_directory_flush_lines[@]} == 2 ]] \
+    || { printf '%s\n' 'installer must durably flush rollback directory before and after journal rename' >&2; exit 1; }
+(( snapshot_flush_line < journal_directory_flush_lines[0] \
+    && journal_directory_flush_lines[0] < inventory_flush_line \
+    && inventory_flush_line < manifest_flush_line \
+    && manifest_flush_line < manifest_rename_line \
+    && manifest_rename_line < journal_directory_flush_lines[1] \
+    && journal_directory_flush_lines[1] < first_replacement_line )) \
+    || { printf '%s\n' 'installer can replace targets before its recovery snapshot is durable' >&2; exit 1; }
 
 cat > "$stubs/systemctl" <<'STUB'
 #!/usr/bin/env bash

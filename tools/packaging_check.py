@@ -151,6 +151,20 @@ def check_optional_builder_deployment() -> None:
         "HOMEKHELPER_BUILDER_REGISTRY_CA_CERTIFICATE",
         "root-owned and not group/world-writable",
         "--mode 0640",
+        "require_private_file \"$1\"",
+        "setup_stage=$(mktemp -d /etc/homekhelper/.builder-client-setup.XXXXXXXX)",
+        "client_setup_cleanup()",
+        "client_setup_restart_attempted=1",
+        "Builder client setup failed; the daemon was restarted with builder access disabled.",
+        "Builder client setup staging data remains at",
+        "client-remove)",
+        "builder client configuration has an unexpected format",
+        "builder-client.env builder.token builder-response.pub builder-ca.pem",
+        "client_remove_complete=0",
+        "client_remove_cleanup()",
+        "systemctl restart homekhelperd.service",
+        "Builder client removal failed; the original configuration was restored.",
+        "root-only credential backup remains at",
     ):
         if required not in setup:
             raise RuntimeError(f"explicit builder deployment flow is missing {required}")
@@ -163,6 +177,11 @@ def check_optional_builder_deployment() -> None:
         raise RuntimeError("builder bootstrap must track the base only after a successful import")
     if setup.index("builder_service_activation_attempted=1") > setup.index("systemctl enable --now homekhelper-builder.service"):
         raise RuntimeError("builder bootstrap must arm rollback before enabling the service")
+    client_setup_flow = setup.split("    client)", 1)[1].split("    client-remove)", 1)[0]
+    if client_setup_flow.index("client_setup_restart_attempted=1") > client_setup_flow.rindex("systemctl restart homekhelperd.service"):
+        raise RuntimeError("builder client setup must arm rollback before restarting the daemon")
+    if client_setup_flow.index("mv -- \"$setup_stage/builder-client.env\"") > client_setup_flow.rindex("systemctl restart homekhelperd.service"):
+        raise RuntimeError("builder client setup must publish the complete config before restarting the daemon")
     setup_gate_path = ROOT / "tools/builder_setup_vm_e2e.sh"
     if not setup_gate_path.is_file():
         raise RuntimeError("optional builder guest bootstrap/rollback E2E is missing")

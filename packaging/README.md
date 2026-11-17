@@ -165,6 +165,14 @@ CA. This writes the daemon-owned token copy and root-owned public trust anchor, 
 on a dedicated build host. `homekhelper-diagnostics.sh` reports whether the optional service is
 active and whether the client is configured; it never prints endpoints, keys or credentials.
 
+To remove a client configuration created by this setup flow, run
+`sudo packaging/homekhelper-builder-setup.sh client-remove`. It accepts only the exact managed
+configuration shape and expected ownership/modes, stages the config and credentials under a
+root-only temporary directory, and restarts the daemon without builder settings. If the restart
+fails, it restores the staged files and retries the daemon with the original configuration. If
+automatic recovery also fails, it leaves the root-only staging directory in place and prints its
+path for manual recovery.
+
 The required environment values are:
 
 ```text

@@ -334,6 +334,15 @@ for target in "${install_targets[@]}"; do
         target_was_present[$target]=false
     fi
 done
+# A recovery manifest must never become durable before the bytes it references. Persist each
+# captured file and the directory entries before preparing the journal's ready marker.
+for target in "${install_targets[@]}"; do
+    if [[ ${target_was_present[$target]} == true ]]; then
+        key=${target//\//_}
+        sync -f "$rollback_directory/$key"
+    fi
+done
+sync -f "$rollback_directory"
 state_units=(homekhelper-privileged.service homekhelperd.service homekhelper-builder.service)
 if [[ $worker_units_present == true ]]; then
     state_units+=(homekhelper-wasm-component-worker.service homekhelper-wasm-component-worker.socket)
@@ -358,6 +367,7 @@ inventory_source="$rollback_directory/installed-artifacts.sha256.source"
     done
 } > "$inventory_source"
 chmod 0600 "$inventory_source"
+sync -f "$inventory_source"
 target_sources[$installed_inventory]="$inventory_source"
 
 manifest_temporary="$rollback_directory/manifest.tmp"
@@ -381,7 +391,9 @@ manifest_temporary="$rollback_directory/manifest.tmp"
     done
     printf '%s\n' ready
 } > "$manifest_temporary"
+sync -f "$manifest_temporary"
 mv -f -- "$manifest_temporary" "$rollback_directory/manifest"
+sync -f "$rollback_directory"
 
 finish_install() {
     local status=$1 rollback_failed=false unit target key temporary_restore enabled_state
