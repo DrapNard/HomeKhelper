@@ -93,6 +93,11 @@ readonly offline_mode
 for required in openssl qemu-img; do command -v "$required" >/dev/null || { echo "missing $required" >&2; exit 1; }; done
 [[ ! -e $vm_a && ! -e $vm_b && ! -e $vm_c ]] || { echo 'refusing to reuse a three-node test directory' >&2; exit 2; }
 if [[ $offline_mode == 1 ]]; then
+    verified_base_sha256=$("$root_directory/tools/nodes_offline_base.sh" verify "$offline_base_image" | cut -d ' ' -f 1)
+    [[ ${verified_base_sha256,,} == ${offline_base_image_sha256,,} ]] || {
+        echo 'offline Debian image SHA-256 does not match the verified package-complete image' >&2
+        exit 2
+    }
     [[ ! -e $offline_preflight_root ]] || { echo 'refusing to reuse an offline preflight VM directory' >&2; exit 2; }
     [[ $offline_preflight_port != "$port_a" && $offline_preflight_port != "$port_b" && $offline_preflight_port != "$port_c" ]] || {
         echo 'offline preflight SSH port must differ from all three guest ports' >&2

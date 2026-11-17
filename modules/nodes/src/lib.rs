@@ -50,6 +50,8 @@ pub const APP_PROXY_TICKET_VERSION: u32 = 2;
 pub const EMPTY_APP_PROXY_BODY_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_ENDPOINT_LIFETIME_SECONDS: u64 = 300;
+const ENDPOINT_DISCOVERY_REFRESH_MARGIN_SECONDS: u64 = 30;
+const MAX_ENDPOINT_DISCOVERY_RETRY_SECONDS: u64 = 300;
 const MAX_ENDPOINT_OBSERVATION_AGE_SECONDS: u64 = 30;
 const MAX_FAILED_ENDPOINT_RETRY_SECONDS: u64 = 10;
 const MAX_ENDPOINT_OBSERVATIONS: usize = 4_096;
@@ -1495,24 +1497,27 @@ impl NodesPlugin {
     }
 
     fn known_endpoint_discovery_resources(&self) -> Result<Vec<String>> {
-        let now = now_unix_seconds()?;
+        let store = self.store()?;
+        let peers = self.peers()?;
         let mut resources = BTreeSet::new();
-        for peer in self
-            .peers()?
-            .into_iter()
-            .filter(|peer| !peer.revoked)
-            .take(MAX_ENDPOINT_PROBES)
-        {
+        let mut peers_with_transport = 0usize;
+        for peer in peers {
+            if peer.revoked
+                || store
+                    .get(TRANSPORT_CONFIG_NAMESPACE, &peer.node_id)?
+                    .is_none()
+            {
+                continue;
+            }
+            peers_with_transport += 1;
+            if peers_with_transport > MAX_ENDPOINT_PROBES {
+                break;
+            }
             for advertisement in self.endpoint_advertisements(&peer.node_id)? {
-                if advertisement.expires_at_unix_seconds <= now
-                    || validate_advertisement(&advertisement, &peer, now).is_err()
-                    || self.endpoint_revision_is_quarantined(
-                        &peer.node_id,
-                        &advertisement.resource,
-                        advertisement.sequence,
-                        now,
-                    )?
-                {
+                // Expired and quarantined records still identify a resource worth refreshing.
+                // They are never returned as routes: this list is only a bounded query hint for
+                // peers whose identity and transport have already been configured locally.
+                if validate_resource(&advertisement.resource).is_err() {
                     continue;
                 }
                 resources.insert(advertisement.resource);
@@ -1524,18 +1529,26 @@ impl NodesPlugin {
         Ok(resources.into_iter().collect())
     }
 
-    async fn discover_known_endpoint_resources(&self) {
+    async fn discover_known_endpoint_resources(&self) -> (bool, bool) {
         let resources = match self.known_endpoint_discovery_resources() {
             Ok(resources) => resources,
             Err(error) => {
                 tracing::warn!(%error, "could not enumerate known node endpoint resources after a membership event");
-                return;
+                // The state read failed, rather than returning an empty inventory. Retry at a
+                // bounded backoff so a temporary SQLite error does not strand discovery until
+                // the next membership event.
+                return (true, false);
             }
         };
+        if resources.is_empty() {
+            return (false, true);
+        }
+        let mut complete = true;
         for resource in resources {
             match self.discover_endpoint_advertisements(&resource).await {
                 Ok(result) if result["complete"] == true => {}
                 Ok(result) => {
+                    complete = false;
                     tracing::debug!(
                         resource = %resource,
                         peers_queried = result["peers_queried"].as_u64().unwrap_or_default(),
@@ -1543,9 +1556,34 @@ impl NodesPlugin {
                     );
                 }
                 Err(error) => {
+                    complete = false;
                     tracing::debug!(%resource, %error, "event-driven node endpoint discovery failed");
                 }
             }
+        }
+        (true, complete)
+    }
+
+    fn endpoint_discovery_retry_delay(
+        has_resources: bool,
+        complete: bool,
+        backoff: u64,
+    ) -> Option<Duration> {
+        if !has_resources {
+            return None;
+        }
+        let seconds = if complete {
+            MAX_ENDPOINT_LIFETIME_SECONDS.saturating_sub(ENDPOINT_DISCOVERY_REFRESH_MARGIN_SECONDS)
+        } else {
+            backoff.clamp(1, MAX_ENDPOINT_DISCOVERY_RETRY_SECONDS)
+        };
+        Some(Duration::from_secs(seconds))
+    }
+
+    async fn wait_for_endpoint_discovery_retry(deadline: Option<tokio::time::Instant>) {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending::<()>().await,
         }
     }
 
@@ -1827,12 +1865,26 @@ impl NodesPlugin {
     ) {
         let mut pending = self.policy_replication_pending().unwrap_or(false);
         let mut endpoint_discovery_pending = false;
+        let mut endpoint_discovery_retry_at = None;
+        let mut endpoint_discovery_retry_seconds = 1_u64;
         let mut retry_seconds = 1_u64;
         loop {
             if endpoint_discovery_pending {
                 endpoint_discovery_pending = false;
-                self.discover_known_endpoint_resources().await;
-                continue;
+                let (had_resources, complete) = self.discover_known_endpoint_resources().await;
+                endpoint_discovery_retry_at = Self::endpoint_discovery_retry_delay(
+                    had_resources,
+                    complete,
+                    endpoint_discovery_retry_seconds,
+                )
+                .map(|delay| tokio::time::Instant::now() + delay);
+                if !had_resources || complete {
+                    endpoint_discovery_retry_seconds = 1;
+                } else {
+                    endpoint_discovery_retry_seconds = endpoint_discovery_retry_seconds
+                        .saturating_mul(2)
+                        .min(MAX_ENDPOINT_DISCOVERY_RETRY_SECONDS);
+                }
             }
 
             if pending {
@@ -1851,11 +1903,17 @@ impl NodesPlugin {
                     _ = tokio::time::sleep(Duration::from_secs(retry_seconds)) => {
                         retry_seconds = (retry_seconds.saturating_mul(2)).min(300);
                     }
+                    _ = Self::wait_for_endpoint_discovery_retry(endpoint_discovery_retry_at) => {
+                        endpoint_discovery_retry_at = None;
+                        endpoint_discovery_pending = true;
+                    }
                     received = events.recv() => match received {
                         Ok(event) if matches!(event.topic.as_str(), POLICY_CHANGED_TOPIC | NODES_CHANGED_TOPIC) => {
                             if event.topic == NODES_CHANGED_TOPIC {
                                 pending = self.is_local_primary().unwrap_or(true);
                                 endpoint_discovery_pending = true;
+                                endpoint_discovery_retry_at = None;
+                                endpoint_discovery_retry_seconds = 1;
                             }
                             retry_seconds = 1;
                         }
@@ -1863,6 +1921,8 @@ impl NodesPlugin {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             retry_seconds = 1;
                             endpoint_discovery_pending = true;
+                            endpoint_discovery_retry_at = None;
+                            endpoint_discovery_retry_seconds = 1;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -1872,6 +1932,10 @@ impl NodesPlugin {
 
             tokio::select! {
                 _ = &mut shutdown => break,
+                _ = Self::wait_for_endpoint_discovery_retry(endpoint_discovery_retry_at) => {
+                    endpoint_discovery_retry_at = None;
+                    endpoint_discovery_pending = true;
+                }
                 received = events.recv() => match received {
                     Ok(event) if matches!(event.topic.as_str(), POLICY_CHANGED_TOPIC | NODES_CHANGED_TOPIC) => {
                         pending = if event.topic == NODES_CHANGED_TOPIC {
@@ -1880,12 +1944,18 @@ impl NodesPlugin {
                             self.policy_replication_pending().unwrap_or(true)
                         };
                         endpoint_discovery_pending = event.topic == NODES_CHANGED_TOPIC;
+                        if endpoint_discovery_pending {
+                            endpoint_discovery_retry_at = None;
+                            endpoint_discovery_retry_seconds = 1;
+                        }
                         retry_seconds = 1;
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         pending = self.is_local_primary().unwrap_or(true);
                         endpoint_discovery_pending = true;
+                        endpoint_discovery_retry_at = None;
+                        endpoint_discovery_retry_seconds = 1;
                         retry_seconds = 1;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -7009,7 +7079,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_discovery_resources_are_fresh_trusted_and_bounded() {
+    async fn event_discovery_resources_are_trusted_bounded_and_keep_expired_refresh_hints() {
         let plugin = NodesPlugin::default();
         plugin
             .init(PluginContext {
@@ -7039,6 +7109,21 @@ mod tests {
             .await
             .unwrap();
 
+        plugin
+            .store()
+            .unwrap()
+            .put(
+                TRANSPORT_CONFIG_NAMESPACE,
+                "mesh-b",
+                &serde_json::to_string(&NodeTransportConfiguration {
+                    node_id: "mesh-b".into(),
+                    endpoint: "https://mesh-b.api.test/".into(),
+                    credential_secret_key: "peer-token".into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
         let now = now_unix_seconds().unwrap();
         for index in 0..MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES + 2 {
             let resource = format!("app:service-{index:02}");
@@ -7057,7 +7142,7 @@ mod tests {
             .upsert_endpoint_advertisement(advertisement(
                 &peer_key,
                 "mesh-b",
-                "app:expired",
+                "app:000-expired",
                 "https://mesh-b.test/expired",
                 1,
                 now.saturating_sub(1),
@@ -7068,10 +7153,36 @@ mod tests {
         assert_eq!(resources.len(), MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES);
         assert_eq!(
             resources.first().map(String::as_str),
-            Some("app:service-00")
+            Some("app:000-expired")
         );
-        assert_eq!(resources.last().map(String::as_str), Some("app:service-07"));
-        assert!(!resources.iter().any(|resource| resource == "app:expired"));
+        assert_eq!(resources.last().map(String::as_str), Some("app:service-06"));
+        assert!(
+            resources
+                .iter()
+                .any(|resource| resource == "app:000-expired")
+        );
+    }
+
+    #[test]
+    fn automatic_endpoint_discovery_backoff_and_refresh_are_bounded() {
+        assert_eq!(
+            NodesPlugin::endpoint_discovery_retry_delay(false, false, 600),
+            None
+        );
+        assert_eq!(
+            NodesPlugin::endpoint_discovery_retry_delay(true, true, 1),
+            Some(Duration::from_secs(
+                MAX_ENDPOINT_LIFETIME_SECONDS - ENDPOINT_DISCOVERY_REFRESH_MARGIN_SECONDS
+            ))
+        );
+        assert_eq!(
+            NodesPlugin::endpoint_discovery_retry_delay(true, false, 2),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            NodesPlugin::endpoint_discovery_retry_delay(true, false, u64::MAX),
+            Some(Duration::from_secs(MAX_ENDPOINT_DISCOVERY_RETRY_SECONDS))
+        );
     }
 
     #[tokio::test]
@@ -7167,6 +7278,16 @@ mod tests {
             assert_eq!(calls[0].2, "list_endpoint_advertisements");
             assert_eq!(calls[0].3, serde_json::json!({"resource":"app:photos"}));
         }
+        tokio::time::timeout(Duration::from_millis(1_500), async {
+            loop {
+                if transport.0.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed discovery should retry after its bounded backoff");
         plugin.stop().await.unwrap();
     }
 
