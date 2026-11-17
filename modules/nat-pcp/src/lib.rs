@@ -643,8 +643,10 @@ mod tests {
         let provider = PcpNatProvider::for_loopback_test(config(), state, address.port());
 
         provider.apply(vec![forward("media")]).await.unwrap();
-        // The gateway may grant less than the requested hour. A subsequent explicit apply
-        // renews (or recreates after expiration) the same mapping instead of inventing a nonce.
+        // The gateway may grant less than the requested hour. Wait beyond this fixture's
+        // one-second lease so the next explicit apply exercises recovery after expiry, not just
+        // an immediate renewal of an active mapping.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
         provider.apply(vec![forward("media")]).await.unwrap();
 
         let requests = worker.await.unwrap();

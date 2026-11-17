@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import re
+import subprocess
 
 import yaml
 
@@ -23,6 +24,42 @@ def main() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
     parsed = yaml.load(workflow, Loader=yaml.BaseLoader)
     assert isinstance(parsed, dict) and isinstance(parsed.get("jobs"), dict)
+
+    local_gate = WORKFLOW.parents[2] / "tools/linux_ci_local.sh"
+    local_plan = subprocess.run(
+        ["bash", str(local_gate), "--plan"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    subprocess.run(["bash", "-n", str(local_gate)], check=True)
+    for check in (
+        "cargo fmt",
+        "cargo clippy",
+        "cargo test",
+        "cargo build",
+        "packaging check",
+        "API E2E",
+        "plugin-generation E2E",
+        "npm ci",
+        "Prettier",
+        "performance",
+        "reproducible-release-binaries",
+        "cargo audit",
+        "independent GitHub runner A/B",
+        "native ARM64 runner",
+    ):
+        assert check.lower() in local_plan.lower(), f"local Linux gate plan omits {check}"
+    for required in (
+        "CARGO_BUILD_JOBS=1",
+        "RUST_TEST_THREADS=1",
+        "taskset -c",
+        "cargo fetch --locked",
+        "make reproducibility-check",
+    ):
+        assert required in local_gate.read_text(encoding="utf-8"), (
+            f"local Linux gate does not enforce/include {required}"
+        )
 
     rust_matrix = parsed["jobs"]["rust"]["strategy"]["matrix"]["os"]
     assert rust_matrix == ["ubuntu-latest"], "default Rust CI must not start macOS jobs"

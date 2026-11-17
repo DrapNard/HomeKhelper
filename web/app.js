@@ -14243,13 +14243,20 @@ async function renderRemovableBackupsManager(root) {
       status.className = 'hint';
       status.setAttribute('role', 'status');
       status.setAttribute('aria-live', 'polite');
-      status.textContent = plan.enabled
-        ? 'Ready when the removable drive is mounted.'
-        : 'Disabled; no backup will run until enabled.';
+      status.textContent =
+        plan.mount_available === false
+          ? 'Drive offline · connect the configured drive to run this backup.'
+          : plan.mount_available === true
+            ? plan.enabled
+              ? 'Drive connected · ready for an on-demand backup.'
+              : 'Drive connected · backup plan disabled.'
+            : plan.enabled
+              ? 'Drive status unavailable · refresh to check the connection.'
+              : 'Disabled; no backup will run until enabled.';
       const controls = document.createElement('div');
       controls.className = 'app-manager-controls';
       const run = ui.button('Run now', { variant: 'primary', icon: 'play' });
-      run.disabled = !plan.enabled;
+      run.disabled = !plan.enabled || plan.mount_available === false;
       run.onclick = async () => {
         if (!window.confirm(`Run ${plan.name} on the currently mounted removable drive?`)) return;
         run.disabled = true;
@@ -14261,7 +14268,7 @@ async function renderRemovableBackupsManager(root) {
         } catch (error) {
           status.textContent = errorMessage(error, 'The removable-drive backup did not complete.');
         } finally {
-          run.disabled = !plan.enabled;
+          run.disabled = !plan.enabled || plan.mount_available === false;
         }
       };
       const versionsButton = ui.button('Versions', { variant: 'ghost', icon: 'archive' });

@@ -6280,6 +6280,18 @@ mod tests {
             ),
         };
         assert!(validate_managed_volume_copy_rollback(&rollback).is_ok());
+        for invalid_receipt in [
+            uuid::Uuid::nil().to_string(),
+            receipt.to_ascii_uppercase(),
+            "not-a-subvolume-uuid".to_owned(),
+        ] {
+            rollback.target_subvolume_uuid = invalid_receipt.clone();
+            assert!(
+                validate_managed_volume_copy_rollback(&rollback).is_err(),
+                "rollback accepted a non-canonical or nil destination receipt: {invalid_receipt}"
+            );
+        }
+        rollback.target_subvolume_uuid = receipt.into();
         for invalid_container in [".", ".."] {
             rollback.container = invalid_container.into();
             assert!(validate_managed_volume_copy_rollback(&rollback).is_err());
@@ -6307,6 +6319,18 @@ mod tests {
             confirmation: "RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage UUID 123e4567-e89b-42d3-a456-426614174000".into(),
         };
         assert!(validate_managed_volume_retirement(&retirement).is_ok());
+        for invalid_receipt in [
+            uuid::Uuid::nil().to_string(),
+            "123E4567-E89B-42D3-A456-426614174000".to_owned(),
+            "not-a-subvolume-uuid".to_owned(),
+        ] {
+            retirement.target_subvolume_uuid = invalid_receipt.clone();
+            assert!(
+                validate_managed_volume_retirement(&retirement).is_err(),
+                "retirement accepted a non-canonical or nil destination receipt: {invalid_receipt}"
+            );
+        }
+        retirement.target_subvolume_uuid = "123e4567-e89b-42d3-a456-426614174000".into();
 
         for invalid_container in [".", ".."] {
             retirement.container = invalid_container.into();

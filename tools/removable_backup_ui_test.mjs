@@ -25,6 +25,12 @@ class Element {
     this.checked = false;
     this.readOnly = false;
   }
+  get firstElementChild() {
+    return this.children.find((child) => child instanceof Element);
+  }
+  get lastElementChild() {
+    return this.children.findLast((child) => child instanceof Element);
+  }
   append(...children) {
     for (const child of children) {
       if (child instanceof Element) child.parent = this;
@@ -54,6 +60,10 @@ function descendants(node) {
 }
 
 const requests = [];
+let operationHandler = async (...args) => {
+  requests.push(args);
+  return {};
+};
 let confirmResult = true;
 let confirmCount = 0;
 const context = vm.createContext({
@@ -65,6 +75,16 @@ const context = vm.createContext({
     },
   },
   ui: {
+    card(children = []) {
+      const card = new Element('article');
+      card.append(...children);
+      return card;
+    },
+    emptyState(title, description) {
+      const state = new Element('div');
+      state.textContent = `${title} ${description}`;
+      return state;
+    },
     button(label, options = {}) {
       const button = new Element('button');
       button.textContent = label;
@@ -85,10 +105,23 @@ const context = vm.createContext({
       return field.value;
     }
   },
-  pluginOperation: async (...args) => {
-    requests.push(args);
-    return {};
+  pluginOperation: (...args) => operationHandler(...args),
+  icon: (name) => {
+    const result = new Element('span');
+    result.textContent = name;
+    return result;
   },
+  managerHeading: (_eyebrow, title, actionLabel, onAction) => {
+    const heading = new Element('header');
+    const titleElement = new Element('h2');
+    titleElement.textContent = title;
+    const action = new Element('button');
+    action.textContent = actionLabel;
+    action.onclick = onAction;
+    heading.append(titleElement, action);
+    return heading;
+  },
+  renderUnifiedBackupRestoreWorkspace: async () => {},
   applyAppsFormPrimitives(form) {
     assert.equal(form.tagName, 'form');
   },
@@ -206,4 +239,43 @@ for (const operation of ['list', 'upsert', 'remove', 'run', 'list_versions', 've
 }
 assert.ok(manager.includes('overwrite: false'));
 assert.ok(manager.includes('Stored versions on the drive will remain'));
+vm.runInContext(manager, context);
+
+const removablePlan = {
+  id: 'usb-documents',
+  name: 'USB Documents',
+  mount_id: 'usb1',
+  source: 'files/documents',
+  destination: 'backups/documents',
+  enabled: true,
+  keep_versions: null,
+};
+operationHandler = async (plugin, operation) => {
+  assert.equal(plugin, 'backup.removable');
+  assert.equal(operation, 'list');
+  return [{ ...removablePlan, mount_available: mountState }];
+};
+const managerRoot = new Element('main');
+let mountState = true;
+const renderAndReadMountState = async () => {
+  await context.renderRemovableBackupsManager(managerRoot);
+  const rendered = descendants(managerRoot);
+  return {
+    status: rendered.find(
+      (element) => element.attributes.get('aria-live') === 'polite',
+    ).textContent,
+    runDisabled: rendered.find((element) => element.textContent === 'Run now').disabled,
+  };
+};
+let mountView = await renderAndReadMountState();
+assert.match(mountView.status, /Drive connected/);
+assert.equal(mountView.runDisabled, false);
+mountState = false;
+mountView = await renderAndReadMountState();
+assert.match(mountView.status, /Drive offline/);
+assert.equal(mountView.runDisabled, true, 'offline media cannot be started from the UI');
+mountState = true;
+mountView = await renderAndReadMountState();
+assert.match(mountView.status, /Drive connected/);
+assert.equal(mountView.runDisabled, false, 'reconnected media can be used after refreshing the list');
 console.log('Removable backup plan editor and operation wiring checks passed');

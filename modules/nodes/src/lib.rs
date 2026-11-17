@@ -3122,8 +3122,14 @@ impl NodesPlugin {
         mut events: tokio::sync::broadcast::Receiver<Event>,
         mut shutdown: tokio::sync::oneshot::Receiver<()>,
     ) {
-        let mut pending = self.policy_replication_pending().unwrap_or(false);
-        let mut endpoint_discovery_pending = false;
+        // An unreadable or corrupt acknowledgement must be treated as pending, never as proof
+        // that remote policy is current. Retry at the bounded worker backoff until SQLite can be
+        // read and every configured secondary has accepted a snapshot.
+        let mut pending = self.policy_replication_pending().unwrap_or(true);
+        // Reconcile persisted discovery hints once when the worker starts. A daemon restart may
+        // have missed membership events while offline, but this stays event-driven afterwards:
+        // with no known resources the scan is a local no-op and schedules no timer.
+        let mut endpoint_discovery_pending = true;
         let mut endpoint_discovery_retry_at = None;
         let mut endpoint_discovery_retry_seconds = 1_u64;
         let mut retry_seconds = 1_u64;
@@ -8651,7 +8657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatic_endpoint_discovery_waits_for_membership_event_and_is_not_periodic() {
+    async fn automatic_endpoint_discovery_reconciles_on_restart_and_retries_with_backoff() {
         let now = now_unix_seconds().unwrap();
         let peer_key = SigningKey::from_bytes(&[62; 32]);
         let secrets = Arc::new(TestSecrets::default());
@@ -8722,10 +8728,6 @@ mod tests {
             .unwrap();
 
         plugin.start().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(transport.0.lock().unwrap().is_empty());
-
-        plugin.publish_nodes_changed();
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 if !transport.0.lock().unwrap().is_empty() {
@@ -8735,7 +8737,7 @@ mod tests {
             }
         })
         .await
-        .expect("membership event should trigger one discovery pass");
+        .expect("a restarted node should reconcile its persisted resource hints");
         tokio::time::sleep(Duration::from_millis(50)).await;
         {
             let calls = transport.0.lock().unwrap();
@@ -8753,6 +8755,19 @@ mod tests {
         })
         .await
         .expect("failed discovery should retry after its bounded backoff");
+        plugin.publish_nodes_changed();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if transport.0.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a membership event should wake discovery without waiting for the retry timer");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(transport.0.lock().unwrap().len(), 3);
         plugin.stop().await.unwrap();
     }
 
@@ -10970,6 +10985,86 @@ mod tests {
         .await
         .expect("newly configured secondary should receive the current snapshot");
         plugin.stop().await.unwrap();
+
+        // A daemon restart must reconcile a durable policy revision even though its change event
+        // happened while the replication worker was stopped. A corrupted checkpoint must also
+        // fail closed and trigger a full reconciliation. The export sequence stays monotonic and
+        // a new acknowledgement is written only after delivery completes.
+        PolicyEngine::new(state.clone())
+            .upsert_rule(&AclRule {
+                id: "family-photos".into(),
+                priority: 20,
+                subject: AclSubject::Group("family".into()),
+                resource: "app:photos".into(),
+                action: "app.open".into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+        state
+            .put(
+                POLICY_REPLICATION_ACK_NAMESPACE,
+                POLICY_REPLICATION_ACK_KEY,
+                "corrupt-checkpoint",
+            )
+            .unwrap();
+        let prior_sequence = transport
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.2 == "apply_policy_snapshot")
+            .filter_map(|call| serde_json::from_value::<NodePolicySnapshot>(call.3.clone()).ok())
+            .map(|snapshot| snapshot.sequence)
+            .max()
+            .unwrap();
+        let restarted_events = EventBus::default();
+        let restarted = NodesPlugin::with_secret_store_and_transport(secrets, transport.clone());
+        restarted
+            .init(PluginContext {
+                events: restarted_events,
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        restarted.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if state
+                    .get(POLICY_REPLICATION_ACK_NAMESPACE, POLICY_REPLICATION_ACK_KEY)
+                    .unwrap()
+                    .as_deref()
+                    == Some("2")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("restart must reconcile a policy change made while the worker was stopped");
+        let latest_after_restart: NodePolicySnapshot = serde_json::from_value(
+            transport
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|call| call.2 == "apply_policy_snapshot")
+                .unwrap()
+                .3
+                .clone(),
+        )
+        .unwrap();
+        assert!(latest_after_restart.sequence > prior_sequence);
+        assert_eq!(
+            latest_after_restart
+                .rules
+                .iter()
+                .map(|rule| rule.id.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["family-media", "family-photos"])
+        );
+        restarted.stop().await.unwrap();
     }
 
     #[tokio::test]

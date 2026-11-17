@@ -77,6 +77,15 @@ evidence that the production Gitpod image or the complete Caddy HTTPS route comp
 handshake. The full browser E2E remains unvalidated until its guest reaches the production editor
 and the test records those live WebSocket handshakes.
 
+The targeted Rust test
+`cargo test -p homekhelperd --lib browser_ticket_session_loads_protected_assets_through_local_https_proxy`
+uses installed Chromium, an ephemeral self-signed certificate, a local TLS terminator, the real
+gateway router, a one-use ticket/session fixture, and a fake editor page. It verifies the browser
+redirect and Secure cookie flow and then loads a protected same-origin script asset. It uses only
+loopback services and makes no image pulls. This proves the gateway's browser cookie/session
+contract against a fixture; it does not verify the production OpenVSCode image, Caddy's own
+configuration/certificate, or the authenticated HomeKhelper API launch path.
+
 `tools/openvscode_full_vm_e2e.sh` and `tools/openvscode_browser_vm_e2e.py` prepare a separate
 guest-only full-path check against a pinned Gitpod OpenVSCode image. It configures a temporary
 Caddy internal wildcard route, exercises the authenticated API and browser editor, then checks

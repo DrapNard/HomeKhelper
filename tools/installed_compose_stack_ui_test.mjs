@@ -326,6 +326,110 @@ assert.deepEqual(retirementEvents, [
   'outer-route-restore:1',
 ]);
 
+const removeRoutesStart = source.indexOf('async function removeAppProxyRoutePlan(');
+const restoreRoutesEnd = source.indexOf(
+  '\nasync function createCatalogWorkload(',
+  removeRoutesStart,
+);
+assert.ok(removeRoutesStart >= 0 && restoreRoutesEnd > removeRoutesStart);
+const proxyRetirementStart = source.indexOf('async function retireComposeWorkload(');
+const proxyRetirementEnd = source.indexOf(
+  '\nfunction composeRetirementMetadataIsAbsent(',
+  proxyRetirementStart,
+);
+const proxyRetirementEvents = [];
+const initialAppRoute = {
+  id: 'media-old-vpn',
+  app_id: 'media-old',
+  provider_id: 'vpn.reverse-proxy.caddy',
+  hostname: 'old.example.test',
+  upstream_port: 8080,
+  mode: 'vpn_only',
+};
+let appRoutes = [initialAppRoute];
+let providerApplyAttempts = 0;
+let runtimeRemoveAttempts = 0;
+const retainedVolumeData = new Map([['media-old/web-data', 'user-data-sentinel']]);
+const proxyRetirementContext = vm.createContext({
+  pluginOperation: async (plugin, operation, input) => {
+    proxyRetirementEvents.push(`${plugin}/${operation}`);
+    if (plugin === 'vpn.reverse-proxy' && operation === 'list') return appRoutes;
+    if (plugin === 'vpn.reverse-proxy' && operation === 'remove') {
+      appRoutes = appRoutes.filter((route) => route.id !== input.id);
+      return {};
+    }
+    if (plugin === 'vpn.reverse-proxy' && operation === 'upsert') {
+      appRoutes = [...appRoutes.filter((route) => route.id !== input.id), input];
+      return input;
+    }
+    if (plugin === 'vpn.reverse-proxy.caddy' && operation === 'apply') {
+      providerApplyAttempts += 1;
+      if (providerApplyAttempts === 1) throw new Error('provider reload failed');
+      return {};
+    }
+    if (plugin === 'containers.docker' && operation === 'list') {
+      return { output: JSON.stringify([{ Names: ['media-old'], State: 'running' }]) };
+    }
+    if (plugin === 'containers.docker' && operation === 'remove') {
+      runtimeRemoveAttempts += 1;
+      return {};
+    }
+    if (plugin === 'apps.core' && operation === 'list_catalog') {
+      return [proxyRetiringWorkload.previous];
+    }
+    throw new Error(`Unexpected proxy-retirement operation ${plugin}/${operation}`);
+  },
+  removeRuntimeWorkloadWithCompensation: async () => {
+    runtimeRemoveAttempts += 1;
+    throw new Error('runtime removal must not run when proxy apply fails');
+  },
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(
+  source.slice(removeRoutesStart, restoreRoutesEnd) +
+    '\n' +
+    source.slice(proxyRetirementStart, proxyRetirementEnd),
+  proxyRetirementContext,
+);
+const proxyRetiringVolume = {
+  name: 'web-data',
+  mount_path: '/data',
+  storage_root: '/srv/apps/media-old',
+};
+const proxyRetiringWorkload = {
+  id: 'media-old',
+  previous: {
+    id: 'media-old',
+    runtime: 'docker',
+    package: {
+      image: 'example.invalid/old@sha256:abc',
+      deployment: { volumes: [proxyRetiringVolume] },
+    },
+  },
+  proxyPlan: [{ previous: initialAppRoute, providerId: initialAppRoute.provider_id }],
+  runtimePresent: true,
+  state: 'running',
+  app: null,
+  memberships: [],
+};
+await assert.rejects(
+  proxyRetirementContext.retireComposeWorkload(proxyRetiringWorkload, 'containers.docker'),
+  /provider reload failed/,
+  'a provider reload failure aborts app removal after route compensation',
+);
+assert.deepEqual(appRoutes, [initialAppRoute], 'the app proxy route is restored');
+assert.equal(providerApplyAttempts, 3, 'the helper and enclosing transaction both reapply Caddy');
+assert.equal(runtimeRemoveAttempts, 0, 'the runtime workload is retained after the proxy failure');
+assert.equal(
+  retainedVolumeData.get('media-old/web-data'),
+  'user-data-sentinel',
+  'managed volume data remains untouched when app removal aborts',
+);
+assert.ok(
+  !proxyRetirementEvents.some((event) => event.includes('retire_managed_volume')),
+  'app removal never invokes managed-volume retirement',
+);
+
 const editorStart = source.indexOf('async function renderInstalledStackComposeEditor(');
 const editorEnd = source.indexOf('\nfunction renderComposeImportEditor(', editorStart);
 const editor = source.slice(editorStart, editorEnd);

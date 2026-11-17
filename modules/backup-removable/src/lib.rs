@@ -304,6 +304,27 @@ impl BackupRemovablePlugin {
         Ok(plans)
     }
 
+    /// Add the current mount availability to the on-demand plan listing. Plans remain persisted
+    /// independently from hotplug state, so an unplugged drive stays visible and can recover
+    /// automatically when the same configured mount becomes available again. This deliberately
+    /// exposes only availability, never the host mount path or inspector diagnostics.
+    fn list_with_mount_status(&self) -> Result<Vec<serde_json::Value>> {
+        self.list()?
+            .into_iter()
+            .map(|plan| {
+                let mount_available =
+                    removable_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())
+                        .is_ok();
+                let mut entry = serde_json::to_value(plan)?;
+                let object = entry
+                    .as_object_mut()
+                    .context("removable-media backup plan is not an object")?;
+                object.insert("mount_available".into(), mount_available.into());
+                Ok(entry)
+            })
+            .collect()
+    }
+
     fn plan(&self, id: &str) -> Result<RemovableBackupPlan> {
         if !portable_identifier(id) {
             bail!("removable-media backup plan id is invalid")
@@ -1378,7 +1399,7 @@ impl Plugin for BackupRemovablePlugin {
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
-            "list" => Ok(serde_json::to_value(self.list()?)?),
+            "list" => Ok(serde_json::to_value(self.list_with_mount_status()?)?),
             "upsert" => {
                 let plan: RemovableBackupPlan = serde_json::from_value(input)?;
                 validate_plan(&plan)?;
@@ -1601,6 +1622,13 @@ mod tests {
     impl RemovableMountInspector for Unmounted {
         fn is_removable_mount(&self, _: &Path) -> Result<bool> {
             Ok(false)
+        }
+    }
+
+    struct HotplugMountInspector(AtomicBool);
+    impl RemovableMountInspector for HotplugMountInspector {
+        fn is_removable_mount(&self, _: &Path) -> Result<bool> {
+            Ok(self.0.load(Ordering::Acquire))
         }
     }
 
@@ -2181,6 +2209,46 @@ mod tests {
         let listed = plugin.invoke("list", serde_json::json!({})).await.unwrap();
         assert_eq!(listed[0]["mount_id"], "usb1");
         assert!(listed[0].get("mount_path").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removable_backup_listing_tracks_hotplug_without_dropping_plans() {
+        let root = root("hotplug-listing");
+        fs::create_dir_all(root.join("source/documents")).unwrap();
+        fs::create_dir_all(root.join("mounts/usb1")).unwrap();
+        let inspector = Arc::new(HotplugMountInspector(AtomicBool::new(true)));
+        let plugin = BackupRemovablePlugin::with_mount_inspector(
+            root.join("source"),
+            root.join("mounts"),
+            inspector.clone(),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+
+        let online = plugin.invoke("list", serde_json::json!({})).await.unwrap();
+        assert_eq!(online[0]["mount_available"], true);
+        assert_eq!(online[0]["id"], "usb-documents");
+
+        inspector.0.store(false, Ordering::Release);
+        let unplugged = plugin.invoke("list", serde_json::json!({})).await.unwrap();
+        assert_eq!(unplugged[0]["mount_available"], false);
+        assert_eq!(unplugged[0]["id"], "usb-documents");
+        assert!(!unplugged.to_string().contains("/mounts/usb1"));
+
+        inspector.0.store(true, Ordering::Release);
+        let reconnected = plugin.invoke("list", serde_json::json!({})).await.unwrap();
+        assert_eq!(reconnected[0]["mount_available"], true);
+        assert_eq!(reconnected[0]["id"], "usb-documents");
         fs::remove_dir_all(root).unwrap();
     }
 

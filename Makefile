@@ -24,6 +24,7 @@ check:
 	node tools/managed_volume_purge_ui_test.mjs
 	node tools/plugin_component_tree_ui_test.mjs
 	node tools/admin_ui_interaction_test.mjs
+	node tools/system_power_ui_contract_test.mjs
 
 packaging-check:
 	python3 tools/packaging_check.py

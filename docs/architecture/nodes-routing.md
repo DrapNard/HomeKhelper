@@ -80,6 +80,20 @@ authority lease and epoch into the primary signature. No concrete quorum/fencing
 registered, so automatic/crash failover remains unsupported. The voluntary handover rejects
 clusters with these provider leases configured rather than mixing authority models.
 
+This gap cannot be closed by treating peer reachability, signed acknowledgements, or replicated
+SQLite rows as a quorum. The current NodeTransport authenticates and moves requests but does not
+provide a linearizable, durable cluster-wide epoch log. During a network partition, a reachable
+secondary cannot distinguish a crashed primary from a primary that can still serve its local
+clients. Promoting based on a timeout or local majority view could therefore create two policy
+authorities. A usable crash-failover provider must supply both (1) durable quorum-backed monotonic
+epoch/lease decisions that every node checks before policy writes and authority actions, and (2) a
+persistent fence such as BMC, hypervisor, or equivalent STONITH control that prevents the old
+primary from resuming after reboot until an explicitly authorized release. The fencing record and
+new epoch also need a recovery/activation protocol that survives a crash between fencing and
+replication. No such service, device integration, or shared consensus store exists in the current
+Linux implementation, so the API keeps crash failover disabled instead of inferring safety from
+the existing node mesh.
+
 ## Same-origin HTTP and WebSocket application proxy
 
 For browser clients that cannot directly reach the selected node, the API exposes a same-origin

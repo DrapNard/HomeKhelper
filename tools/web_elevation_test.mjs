@@ -970,6 +970,7 @@ function imageUpdateFixture({
   failStop = false,
   failRemove = false,
   failVolumeCopy = false,
+  failVolumeCopyAfterCommit = false,
   initiallyExists = true,
   proxyPublications = [],
   failProxyApply = false,
@@ -1025,6 +1026,7 @@ function imageUpdateFixture({
   let catalogFailurePending = failCatalogBeforeCommit || failCatalogAfterCommit;
   let proxyFailurePending = failProxyApply;
   const currentProxyPublications = JSON.parse(JSON.stringify(proxyPublications));
+  const committedVolumeCopies = [];
   const context = vm.createContext({
     URL,
     crypto: {
@@ -1061,6 +1063,10 @@ function imageUpdateFixture({
       }
       if (plugin === 'storage.core' && operation === 'copy_managed_volume') {
         if (failVolumeCopy) throw new Error('volume copy failed');
+        if (failVolumeCopyAfterCommit) {
+          committedVolumeCopies.push(JSON.parse(JSON.stringify(input)));
+          throw new Error('copy response lost after commit');
+        }
         return {
           ...input,
           target_subvolume_uuid: '123e4567-e89b-42d3-a456-426614174000',
@@ -1184,6 +1190,7 @@ function imageUpdateFixture({
       return updated;
     },
     events,
+    committedVolumeCopies,
     state,
     proxyPublications: () => JSON.parse(JSON.stringify(currentProxyPublications)),
     catalog: () => catalogEntry,
@@ -1443,6 +1450,37 @@ assert.equal(
   failedStorageRootEdit.events.some((event) => event.operation === 'rollback_managed_volume_copy'),
   false,
   'a failed copy without a returned receipt is never treated as a completed destination eligible for deletion',
+);
+
+const lostVolumeCopyResponse = imageUpdateFixture({ failVolumeCopyAfterCommit: true });
+const copyResponseLostDefinition = lostVolumeCopyResponse.withImage(
+  lostVolumeCopyResponse.digest('b'),
+);
+copyResponseLostDefinition.package.deployment.volumes[0].storage_root = 'archive-btrfs';
+await assert.rejects(
+  lostVolumeCopyResponse.context.updateCatalogWorkloadWithRollback(
+    lostVolumeCopyResponse.entry,
+    copyResponseLostDefinition,
+    'containers.docker',
+  ),
+  /copy response lost after commit.*previous workload.*restored/,
+  'a lost copy response restores the original workload without guessing the destination receipt',
+);
+assert.equal(lostVolumeCopyResponse.state.running, true);
+assert.equal(lostVolumeCopyResponse.state.writableLayer, 'original-writable-layer');
+assert.equal(lostVolumeCopyResponse.committedVolumeCopies.length, 1);
+assert.ok(
+  lostVolumeCopyResponse.events.some(
+    (event) => event.operation === 'recover_managed_volume_copies',
+  ),
+  'a response-lost copy runs the helper cleanup for interrupted staging before workload recovery',
+);
+assert.equal(
+  lostVolumeCopyResponse.events.some(
+    (event) => event.operation === 'rollback_managed_volume_copy',
+  ),
+  false,
+  'without the returned UUID receipt the app layer must not request deletion of a potentially committed destination',
 );
 
 const cancelledBeforeCopy = imageUpdateFixture({ failStop: true });

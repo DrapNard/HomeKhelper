@@ -5110,6 +5110,7 @@ mod tests {
     struct TestActivationHooks {
         events: Vec<String>,
         fail_snapshot: bool,
+        fail_journal: bool,
         fail_migrations: bool,
         fail_health: bool,
         fail_recovery_health: bool,
@@ -5175,6 +5176,9 @@ mod tests {
             _: &Self::Snapshot,
         ) -> Result<()> {
             self.events.push(format!("journal:{target}"));
+            if self.fail_journal {
+                bail!("activation snapshot journal failed")
+            }
             Ok(())
         }
 
@@ -6028,6 +6032,84 @@ mod tests {
         assert_eq!(read_pointer(&root, "current").unwrap(), Some(prior));
         assert_eq!(read_pointer(&root, "previous").unwrap(), None);
         assert!(read_activation_journal(&root).unwrap().is_none());
+        fs::remove_dir_all(prior_source).unwrap();
+        fs::remove_dir_all(target_source).unwrap();
+        remove_install_root(&root);
+    }
+
+    #[test]
+    fn interrupted_activation_recovery_refuses_unexpected_pointer_changes() {
+        let prior_source = temp_dir("activation-recovery-conflict-prior");
+        let target_source = temp_dir("activation-recovery-conflict-target");
+        let unexpected_source = temp_dir("activation-recovery-conflict-unexpected");
+        let root = temp_dir("activation-recovery-conflict-root");
+        fs::create_dir_all(&prior_source).unwrap();
+        fs::create_dir_all(&target_source).unwrap();
+        fs::create_dir_all(&unexpected_source).unwrap();
+        fs::write(prior_source.join("daemon"), b"prior").unwrap();
+        fs::write(target_source.join("daemon"), b"target").unwrap();
+        fs::write(unexpected_source.join("daemon"), b"unexpected").unwrap();
+        let prior = build(&prior_source, &key(), false).unwrap();
+        let target = build(&target_source, &key(), false).unwrap();
+        let unexpected = build(&unexpected_source, &key(), false).unwrap();
+        install_generation(&root, &prior_source, &key().verifying_key()).unwrap();
+        install_generation(&root, &target_source, &key().verifying_key()).unwrap();
+        install_generation(&root, &unexpected_source, &key().verifying_key()).unwrap();
+        activate(&root, prior).unwrap();
+        activate(&root, target).unwrap();
+        write_pointer(&root, "current", unexpected).unwrap();
+        write_activation_intent(&root, target, Some(prior), None).unwrap();
+
+        assert!(
+            recover_systemd_activation(
+                &root,
+                Path::new("unused-state-subvolume"),
+                Path::new("unused-managed-parent"),
+                Path::new("unused-snapshots"),
+            )
+            .is_err()
+        );
+        assert_eq!(read_pointer(&root, "current").unwrap(), Some(unexpected));
+        assert_eq!(read_pointer(&root, "previous").unwrap(), Some(prior));
+        assert!(read_activation_journal(&root).unwrap().is_some());
+
+        fs::remove_dir_all(prior_source).unwrap();
+        fs::remove_dir_all(target_source).unwrap();
+        fs::remove_dir_all(unexpected_source).unwrap();
+        remove_install_root(&root);
+    }
+
+    #[test]
+    fn activation_snapshot_journal_failure_rolls_back_before_migrations() {
+        let prior_source = temp_dir("activation-journal-failure-prior-source");
+        let target_source = temp_dir("activation-journal-failure-target-source");
+        let root = temp_dir("activation-journal-failure-root");
+        fs::create_dir_all(&prior_source).unwrap();
+        fs::create_dir_all(&target_source).unwrap();
+        fs::write(prior_source.join("daemon"), b"prior").unwrap();
+        fs::write(target_source.join("daemon"), b"target").unwrap();
+        let prior = build(&prior_source, &key(), false).unwrap();
+        let target = build(&target_source, &key(), false).unwrap();
+        install_generation(&root, &prior_source, &key().verifying_key()).unwrap();
+        install_generation(&root, &target_source, &key().verifying_key()).unwrap();
+        activate(&root, prior).unwrap();
+
+        let mut hooks = TestActivationHooks {
+            fail_journal: true,
+            ..Default::default()
+        };
+        assert!(activate_transactionally(&root, target, &mut hooks).is_err());
+        assert_eq!(read_pointer(&root, "current").unwrap(), Some(prior));
+        assert_eq!(read_pointer(&root, "previous").unwrap(), None);
+        assert!(
+            !hooks
+                .events
+                .iter()
+                .any(|event| event.starts_with("migrate:"))
+        );
+        assert!(hooks.events.contains(&"journal-clear".to_owned()));
+        assert!(hooks.events.contains(&"commit:managed-state".to_owned()));
+
         fs::remove_dir_all(prior_source).unwrap();
         fs::remove_dir_all(target_source).unwrap();
         remove_install_root(&root);

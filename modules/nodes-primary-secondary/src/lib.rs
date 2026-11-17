@@ -47,6 +47,8 @@ impl NodesPrimarySecondaryPlugin {
             "graceful_handover_crash_window": "after_local_commit_before_peer_certificate_delivery",
             "graceful_handover_recovery": "restore_old_primary_state_then_repair",
             "crash_failover_supported": false,
+            "remote_power_supported": false,
+            "remote_power_reason": "peer_transport_has_no_delegated_subject_or_target_bound_confirmation",
             "transfer_supported": readiness.transfer_supported,
             "transfer_state": readiness.transfer_state,
             "fencing_provider_contract": "PrimaryFencingProvider",
@@ -199,6 +201,11 @@ mod tests {
             "online_unanimous_prepare_commit"
         );
         assert_eq!(status["leadership"]["crash_failover_supported"], false);
+        assert_eq!(status["leadership"]["remote_power_supported"], false);
+        assert_eq!(
+            status["leadership"]["remote_power_reason"],
+            "peer_transport_has_no_delegated_subject_or_target_bound_confirmation"
+        );
         assert_eq!(
             status["leadership"]["graceful_handover_crash_window"],
             "after_local_commit_before_peer_certificate_delivery"

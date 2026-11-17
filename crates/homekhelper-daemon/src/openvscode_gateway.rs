@@ -618,7 +618,12 @@ mod tests {
     use super::*;
     use axum::routing::get;
     use futures_util::stream;
-    use std::sync::Mutex;
+    use std::{
+        fs,
+        process::Stdio,
+        sync::Mutex,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[tokio::test]
     async fn bounded_body_stream_rejects_an_oversized_chunk_without_collecting_the_body() {
@@ -895,6 +900,227 @@ mod tests {
             .unwrap();
         assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
 
+        gateway_task.abort();
+        upstream_task.abort();
+    }
+
+    /// Exercises the browser boundary that unit-level HTTP tests cannot cover: an HTTPS
+    /// reverse-proxy terminator, one-time ticket redirect, Secure/HttpOnly cookie storage,
+    /// and subsequent same-origin asset fetches through the real gateway router.
+    ///
+    /// This intentionally uses a fixture editor page, not the production OpenVSCode image.
+    #[tokio::test]
+    async fn browser_ticket_session_loads_protected_assets_through_local_https_proxy() {
+        let browser = ["chromium", "chromium-browser", "google-chrome"]
+            .into_iter()
+            .find_map(|name| {
+                std::env::var_os("PATH").and_then(|path| {
+                    std::env::split_paths(&path)
+                        .map(|directory| directory.join(name))
+                        .find(|candidate| candidate.is_file())
+                })
+            });
+        let openssl = ["openssl"].into_iter().find_map(|name| {
+            std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|directory| directory.join(name))
+                    .find(|candidate| candidate.is_file())
+            })
+        });
+        let (Some(browser), Some(openssl)) = (browser, openssl) else {
+            eprintln!("skipping browser OpenVSCode gateway test: Chromium or OpenSSL unavailable");
+            return;
+        };
+
+        struct TempDirectory(std::path::PathBuf);
+        impl Drop for TempDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temporary = TempDirectory(std::env::temp_dir().join(format!(
+            "homekhelper-openvscode-browser-{}-{unique}",
+            std::process::id()
+        )));
+        fs::create_dir(&temporary.0).unwrap();
+        let key_pem = temporary.0.join("key.pem");
+        let certificate_pem = temporary.0.join("certificate.pem");
+        let certificate_der = temporary.0.join("certificate.der");
+        let key_der = temporary.0.join("key.der");
+        let certificate = tokio::process::Command::new(&openssl)
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout"])
+            .arg(&key_pem)
+            .args(["-out"])
+            .arg(&certificate_pem)
+            .args([
+                "-days",
+                "1",
+                "-subj",
+                "/CN=editor.example.test",
+                "-addext",
+                "subjectAltName=DNS:*.editor.example.test",
+            ])
+            .output()
+            .await
+            .expect("run OpenSSL to create an ephemeral local test certificate");
+        assert!(
+            certificate.status.success(),
+            "OpenSSL certificate generation failed: {}",
+            String::from_utf8_lossy(&certificate.stderr)
+        );
+        for (args, input, output) in [
+            (vec!["x509", "-in"], &certificate_pem, &certificate_der),
+            (vec!["pkey", "-in"], &key_pem, &key_der),
+        ] {
+            let converted = tokio::process::Command::new(&openssl)
+                .args(args)
+                .arg(input)
+                .args(["-outform", "DER", "-out"])
+                .arg(output)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                converted.status.success(),
+                "OpenSSL DER conversion failed: {}",
+                String::from_utf8_lossy(&converted.stderr)
+            );
+        }
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let upstream_app = Router::new()
+            .route(
+                "/",
+                get(|| async {
+                    axum::response::Html(
+                        r#"<!doctype html><meta charset="utf-8"><title>Editor fixture</title>
+                        <p id="result">PENDING</p>
+                        <script>
+                        fetch('/fixture.js').then(r => r.text()).then(code => {
+                          const script = document.createElement('script');
+                          script.textContent = code;
+                          document.body.append(script);
+                        }).catch(() => { document.querySelector('#result').textContent = 'ASSET_DENIED'; });
+                        </script>"#,
+                    )
+                }),
+            )
+            .route(
+                "/fixture.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/javascript")],
+                        "document.querySelector('#result').textContent = 'BROWSER_AUTH_OK';",
+                    )
+                }),
+            );
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(upstream, upstream_app).await.unwrap();
+        });
+
+        let id = Uuid::new_v4();
+        let sessions = Arc::new(MockSessions {
+            ticket: Mutex::new(Some("browser-one-use-ticket".to_owned())),
+            cookie: "e".repeat(64),
+            target: upstream_address,
+        });
+        let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_address = tls_listener.local_addr().unwrap();
+        let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway_listener.local_addr().unwrap();
+        let gateway_task = tokio::spawn(async move {
+            axum::serve(
+                gateway_listener,
+                OpenVsCodeGateway::new("editor.example.test", tls_address.port(), sessions)
+                    .unwrap()
+                    .router(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let certificate =
+            rustls::pki_types::CertificateDer::from(fs::read(certificate_der).unwrap());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(fs::read(key_der).unwrap()),
+        );
+        let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+        let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+        let tls_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = tls_listener.accept().await else {
+                    break;
+                };
+                let acceptor = tls_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut gateway_stream) =
+                        tokio::net::TcpStream::connect(gateway_address).await
+                    else {
+                        return;
+                    };
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut tls_stream, &mut gateway_stream).await;
+                });
+            }
+        });
+
+        let host = format!("{id}.editor.example.test:{}", tls_address.port());
+        let url = format!("https://{host}/?{TICKET_QUERY}=browser-one-use-ticket");
+        let profile = temporary.0.join("chromium-profile");
+        let child = tokio::process::Command::new(browser)
+            .args([
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--ignore-certificate-errors",
+                "--no-proxy-server",
+                "--host-resolver-rules=MAP *.editor.example.test 127.0.0.1",
+                "--virtual-time-budget=5000",
+                "--dump-dom",
+            ])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(&url)
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("launch installed Chromium against the loopback HTTPS fixture");
+        let result = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+            .await
+            .expect("Chromium browser fixture timed out")
+            .expect("wait for Chromium browser fixture");
+        assert!(
+            result.status.success(),
+            "Chromium failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let dom = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            dom.contains("BROWSER_AUTH_OK"),
+            "browser did not load its cookie-protected same-origin asset; DOM: {dom}; stderr: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        tls_task.abort();
         gateway_task.abort();
         upstream_task.abort();
     }
