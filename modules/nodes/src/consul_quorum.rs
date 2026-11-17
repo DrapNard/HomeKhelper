@@ -2,7 +2,15 @@
 //!
 //! This module deliberately does not implement or register [`super::PrimaryQuorumLeaseProvider`].
 //! A Consul CAS record can serialize durable epoch updates, but does not prove cluster activation,
-//! rollout, or that every policy writer honors lease expiry. Readiness therefore remains disabled.
+//! rollout, or that every policy writer honors lease expiry. Nodes currently have no authoritative,
+//! cluster-wide signed membership revision: the peer table is local SQLite, while the signed
+//! handover membership digest is scoped to one voluntary handover. The caller-provided enrolled-key
+//! map is therefore not a proof of current membership, and transfer readiness remains disabled.
+//!
+//! Lease expiry is checked against a local wall clock with a five-second margin. The in-process
+//! guard detects clock steps relative to monotonic time, but the repository has no durable trusted
+//! time/anti-rollback source across daemon restart. A provider cannot claim crash-safe leases until
+//! that clock invariant and a signed durable membership revision are supplied.
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -13,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
 
@@ -22,6 +30,52 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const CONSUL_TOKEN_NAMESPACE: &str = "nodes.quorum.consul";
 const EPOCH_TRANSITION_CLOCK_SKEW_SECONDS: u64 = 5;
+const MAX_TRANSFER_RECEIPT_AGE_SECONDS: u64 = 120;
+
+#[derive(Clone, Copy)]
+struct ClockSample {
+    wall_unix_seconds: u64,
+    monotonic: Instant,
+}
+
+/// Runtime-only protection against wall-clock jumps. The first sample trusts the OS clock; after
+/// restart, expiry remains unprovable until a platform-provided persistent trusted clock exists.
+#[derive(Default)]
+pub struct LeaseClockGuard {
+    last: Mutex<Option<ClockSample>>,
+}
+
+impl LeaseClockGuard {
+    pub fn now_unix_seconds(&self) -> Result<u64> {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock predates Unix epoch")?
+            .as_secs();
+        self.observe(wall, Instant::now())
+    }
+
+    fn observe(&self, wall_unix_seconds: u64, monotonic: Instant) -> Result<u64> {
+        let mut last = self
+            .last
+            .lock()
+            .map_err(|_| anyhow!("Consul lease clock guard lock poisoned"))?;
+        if let Some(previous) = *last {
+            let elapsed = monotonic
+                .checked_duration_since(previous.monotonic)
+                .ok_or_else(|| anyhow!("monotonic clock moved backwards"))?
+                .as_secs();
+            let expected = previous.wall_unix_seconds.saturating_add(elapsed);
+            if wall_unix_seconds.abs_diff(expected) > EPOCH_TRANSITION_CLOCK_SKEW_SECONDS {
+                bail!("local wall clock stepped beyond the lease safety margin")
+            }
+        }
+        *last = Some(ClockSample {
+            wall_unix_seconds,
+            monotonic,
+        });
+        Ok(wall_unix_seconds)
+    }
+}
 
 /// Non-secret Consul endpoint and credential reference. Token contents are resolved on demand
 /// from SecretStore and are never persisted in node configuration or emitted in diagnostics.
@@ -104,7 +158,20 @@ impl ConsulAuthorityRecord {
     /// Verify both the provider signature and a conservative live-lease deadline before the
     /// record is turned into a policy authority state. Expired/near-expiry records may still be
     /// inspected for CAS recovery but must never authorize a mutation.
-    pub fn to_policy_authority_state_at(
+    pub fn to_policy_authority_state(
+        &self,
+        expected_cluster_id: &str,
+        verifying_key: &VerifyingKey,
+        clock: &LeaseClockGuard,
+    ) -> Result<super::PolicyAuthorityState> {
+        self.to_policy_authority_state_at(
+            expected_cluster_id,
+            verifying_key,
+            clock.now_unix_seconds()?,
+        )
+    }
+
+    fn to_policy_authority_state_at(
         &self,
         expected_cluster_id: &str,
         verifying_key: &VerifyingKey,
@@ -207,20 +274,26 @@ impl ConsulTransferReceipt {
         Ok(receipt)
     }
 
-    /// The key map must be the exact enrolled membership from the authoritative Nodes registry,
-    /// not a subset selected from the acknowledgement or Consul payload.
+    /// The key map must come from a future signed membership revision, not directly from the
+    /// current local peer table or a subset selected from the acknowledgements. Nodes does not yet
+    /// provide that signed revision; this contract cannot authorize a transfer until it does.
     pub fn verify(
         &self,
         request: &super::PrimaryTransferFenceRequest,
         enrolled_public_keys: &BTreeMap<String, String>,
-        now_unix_seconds: u64,
+        clock: &LeaseClockGuard,
         verifying_key: &VerifyingKey,
     ) -> Result<()> {
         self.validate_fields()?;
         if self.cluster_id != request.cluster_id || self.operation_id != request.operation_id {
             bail!("Consul transfer receipt binding does not match the request")
         }
-        self.validate_members(request, enrolled_public_keys, now_unix_seconds, true)?;
+        self.validate_members(
+            request,
+            enrolled_public_keys,
+            clock.now_unix_seconds()?,
+            true,
+        )?;
         let signature = decode_hex::<64>(&self.signature, "Consul transfer signature")?;
         verifying_key
             .verify(&self.signing_bytes(), &Signature::from_bytes(&signature))
@@ -265,6 +338,12 @@ impl ConsulTransferReceipt {
             || self.operation_id != request.operation_id
         {
             bail!("Consul transfer receipt does not match its transfer request")
+        }
+        if self.issued_at_unix_seconds > now_unix_seconds
+            || now_unix_seconds.saturating_sub(self.issued_at_unix_seconds)
+                > MAX_TRANSFER_RECEIPT_AGE_SECONDS
+        {
+            bail!("Consul transfer receipt is future-dated or expired")
         }
         let mut unique = BTreeSet::new();
         for acknowledgement in &self.member_acknowledgements {
@@ -335,6 +414,7 @@ pub struct ConsulQuorumKvClient {
     secrets: Arc<dyn SecretStore>,
     client: Client,
     origin: Url,
+    clock: LeaseClockGuard,
 }
 
 impl ConsulQuorumKvClient {
@@ -356,6 +436,7 @@ impl ConsulQuorumKvClient {
             secrets,
             client,
             origin,
+            clock: LeaseClockGuard::default(),
         })
     }
 
@@ -380,7 +461,7 @@ impl ConsulQuorumKvClient {
 
     /// Consistent read for one cluster's durable authority record. The signature is verified
     /// here. Expired records are still returned so a coordinator can safely advance their epoch;
-    /// callers must use `to_policy_authority_state_at` before treating a record as a live lease.
+    /// callers must use `to_policy_authority_state` before treating a record as a live lease.
     /// HTTP errors and malformed records fail closed.
     pub async fn read_authority(
         &self,
@@ -428,7 +509,10 @@ impl ConsulQuorumKvClient {
     ) -> Result<bool> {
         record.verify(&record.cluster_id, verifying_key)?;
         if record.lease_expires_at_unix_seconds
-            <= unix_time_seconds()?.saturating_add(EPOCH_TRANSITION_CLOCK_SKEW_SECONDS)
+            <= self
+                .clock
+                .now_unix_seconds()?
+                .saturating_add(EPOCH_TRANSITION_CLOCK_SKEW_SECONDS)
         {
             bail!("new Consul authority lease expires too soon")
         }
@@ -446,7 +530,7 @@ impl ConsulQuorumKvClient {
                         .value
                         .lease_expires_at_unix_seconds
                         .saturating_add(EPOCH_TRANSITION_CLOCK_SKEW_SECONDS)
-                        <= unix_time_seconds()? =>
+                        <= self.clock.now_unix_seconds()? =>
             {
                 self.compare_and_swap(
                     &self.kv_key(&format!("authority/{}", record.cluster_id)),
@@ -475,15 +559,9 @@ impl ConsulQuorumKvClient {
         receipt: &ConsulTransferReceipt,
         request: &super::PrimaryTransferFenceRequest,
         enrolled_public_keys: &BTreeMap<String, String>,
-        now_unix_seconds: u64,
         verifying_key: &VerifyingKey,
     ) -> Result<bool> {
-        receipt.verify(
-            request,
-            enrolled_public_keys,
-            now_unix_seconds,
-            verifying_key,
-        )?;
+        receipt.verify(request, enrolled_public_keys, &self.clock, verifying_key)?;
         let key = self.kv_key(&format!(
             "transfers/{}/{}",
             receipt.cluster_id, receipt.operation_id
@@ -499,7 +577,6 @@ impl ConsulQuorumKvClient {
         operation_id: &str,
         request: &super::PrimaryTransferFenceRequest,
         enrolled_public_keys: &BTreeMap<String, String>,
-        now_unix_seconds: u64,
         verifying_key: &VerifyingKey,
     ) -> Result<Option<ConsulKvRecord<ConsulTransferReceipt>>> {
         super::validate_node_id(cluster_id)?;
@@ -533,12 +610,7 @@ impl ConsulQuorumKvClient {
             bail!("Consul transfer receipt exceeds its size limit")
         }
         let receipt: ConsulTransferReceipt = serde_json::from_slice(&bytes)?;
-        receipt.verify(
-            request,
-            enrolled_public_keys,
-            now_unix_seconds,
-            verifying_key,
-        )?;
+        receipt.verify(request, enrolled_public_keys, &self.clock, verifying_key)?;
         if receipt.cluster_id != cluster_id || receipt.operation_id != operation_id {
             bail!("Consul transfer receipt identity does not match the requested key")
         }
@@ -1041,19 +1113,30 @@ mod tests {
                 encode_hex(&member_c.verifying_key().to_bytes()),
             ),
         ]);
+        let clock = LeaseClockGuard::default();
         receipt
-            .verify(&request, &enrolled, now, &key.verifying_key())
+            .verify(&request, &enrolled, &clock, &key.verifying_key())
             .expect("verify member majority and transfer receipt");
         assert!(
             receipt
-                .verify(&request, &BTreeMap::new(), now, &key.verifying_key())
+                .validate_members(
+                    &request,
+                    &enrolled,
+                    now + MAX_TRANSFER_RECEIPT_AGE_SECONDS + 1,
+                    true
+                )
+                .is_err()
+        );
+        assert!(
+            receipt
+                .verify(&request, &BTreeMap::new(), &clock, &key.verifying_key())
                 .is_err()
         );
         let mut forged = receipt.clone();
         forged.member_acknowledgements[0].signature = encode_hex(&[0; 64]);
         assert!(
             forged
-                .verify(&request, &enrolled, now, &key.verifying_key())
+                .verify(&request, &enrolled, &clock, &key.verifying_key())
                 .is_err()
         );
         let replay = super::super::PrimaryTransferFenceRequest {
@@ -1062,7 +1145,7 @@ mod tests {
         };
         assert!(
             receipt
-                .verify(&replay, &enrolled, now, &key.verifying_key())
+                .verify(&replay, &enrolled, &clock, &key.verifying_key())
                 .is_err()
         );
     }
@@ -1081,5 +1164,26 @@ mod tests {
         invalid.api_origin = "https://consul.example".into();
         invalid.key_prefix = "homekhelper/../escape".into();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn lease_clock_guard_fails_closed_on_wall_clock_rollback_or_large_step() {
+        let guard = LeaseClockGuard::default();
+        let start = Instant::now();
+        assert_eq!(
+            guard.observe(1_000, start).expect("initial trusted sample"),
+            1_000
+        );
+        assert_eq!(
+            guard
+                .observe(1_010, start + Duration::from_secs(10))
+                .expect("wall clock tracks monotonic time"),
+            1_010
+        );
+        assert!(
+            guard
+                .observe(1_000, start + Duration::from_secs(15))
+                .is_err()
+        );
     }
 }
