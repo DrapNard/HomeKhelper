@@ -681,7 +681,7 @@ impl MdRaidAssembleCommand {
                 self.level.minimum_members()
             )
         }
-        if self.level == MdRaidLevel::Raid10 && self.members.len() % 2 != 0 {
+        if self.level == MdRaidLevel::Raid10 && !self.members.len().is_multiple_of(2) {
             bail!("md RAID10 assembly requires an even number of members")
         }
         let mut previous: Option<&Path> = None;
@@ -847,7 +847,7 @@ impl MdRaidCreateCommand {
                 self.level.minimum_members()
             )
         }
-        if self.level == MdRaidLevel::Raid10 && self.members.len() % 2 != 0 {
+        if self.level == MdRaidLevel::Raid10 && !self.members.len().is_multiple_of(2) {
             bail!("md RAID10 requires an even number of member devices")
         }
         let mut previous: Option<&Path> = None;

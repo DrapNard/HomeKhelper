@@ -247,7 +247,13 @@ tools/unbound_vm_e2e.sh
 tools/openvpn_vm_e2e.sh
 tools/wireguard_tunnel_vm_e2e.sh
 tools/caddy_vm_e2e.sh
+make luks-boot-unlock-vm-e2e
 ```
+
+The LUKS boot-unlock gate uses a fresh offline Debian guest and swtpm state, formats only a
+guest-created loop device, and verifies provision, unlock after reboot, key rotation, unlock after
+rotation, revocation, and refusal to unlock after revocation. It removes its temporary VM on
+success and preserves it for diagnosis on failure.
 
 For a generation-capable release, also run the signed Btrfs activation/rollback test with its
 explicit virtual disk selection:

@@ -10223,7 +10223,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn boot_unlock_support_is_enabled_on_linux_after_vm_gate_passes() {
+    fn boot_unlock_provision_command_validates_on_linux() {
         let command = LuksBootUnlockProvisionCommand {
             id: "archive".into(),
             device: PathBuf::from("/dev/vdb"),
@@ -10238,8 +10238,6 @@ mod tests {
             },
             confirmation: "ENABLE LUKS BOOT UNLOCK archive ON /dev/vdb MOUNT archive".into(),
         };
-        assert!(command.validate().is_ok());
-        assert!(LUKS_BOOT_UNLOCK_SUPPORTED);
         assert!(command.validate().is_ok());
     }
 

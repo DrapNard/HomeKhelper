@@ -78,7 +78,7 @@ EOF
             HOMEKHELPER_VM_KNOWN_HOSTS="$ssh_known_hosts" \
             HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
             HOMEKHELPER_VM_REUSE_BUILD_ARTIFACTS=0 \
-            HOMEKHELPER_VM_OFFLINE=0 \
+            HOMEKHELPER_VM_OFFLINE=1 \
             "$source_root/tools/install_vm_e2e.sh"
     )
     guest_has_privileged_services || {
@@ -119,13 +119,11 @@ test -x "$homectl"
 test -c /dev/tpm0
 test -c /dev/tpmrm0
 command -v systemd-creds >/dev/null
-if ! command -v tpm2_getcap >/dev/null; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update >/dev/null
-  apt-get install --yes tpm2-tools >/dev/null
-fi
-tpm_properties=$(tpm2_getcap properties-fixed)
-grep --fixed-strings --quiet TPM2_PT_FAMILY_INDICATOR <<<"$tpm_properties"
+stage='TPM2 credential round trip'
+printf '%s' 'disposable HomeKhelper TPM probe' \
+  | systemd-creds encrypt --with-key=tpm2 --name=homekhelper-vm-tpm-probe - - \
+  | systemd-creds decrypt - - \
+  | cmp - <(printf '%s' 'disposable HomeKhelper TPM probe')
 
 # The daemon must not see TPM devices. The fixed typed operations run only in the root-owned
 # privileged helper, whose already-reviewed host namespace can access the TPM.
@@ -141,14 +139,18 @@ getent passwd homekhelper >/dev/null || {
   exit 1
 }
 install --directory --owner=homekhelper --group=homekhelper --mode=0700 \
-  "$root/source" "$root/restored"
+  "$root/source" "$root/restored" "$root/reimported"
 chown homekhelper:homekhelper "$root"
 readonly source_state="$root/source/homekhelper.db"
 readonly source_secret="$root/source/secrets/integration/e2e.cred"
 readonly recovery_package="$root/recovery-package"
+readonly rotated_recovery_package="$root/recovery-package-after-rotation"
 readonly restored_state="$root/restored/homekhelper.db"
 readonly restored_secret="$root/restored/secrets/integration/e2e.secret"
+readonly reimported_state="$root/reimported/homekhelper.db"
+readonly reimported_secret="$root/reimported/secrets/integration/e2e.secret"
 readonly recovery_key=$(openssl rand -hex 32)
+readonly replacement_recovery_key=$(openssl rand -hex 32)
 secret=$(openssl rand -hex 32)
 rotated_secret=$(openssl rand -hex 32)
 
@@ -212,6 +214,58 @@ printf '%s' "$probe_secret" | runuser -u homekhelper -- "$homectl" secret put in
 test -f "$root/restored/secrets/integration/probe.secret"
 ! grep -R -F -- "$probe_secret" "$root"
 ! grep -R -F -- "$rotated_secret" "$root"
+
+# Rotate the independent wrapper on the imported dual-wrapped vault. The old key must no longer
+# export any record, while the replacement key must authenticate, export and restore the same
+# encrypted records into a second TPM-backed vault.
+stage='dual-wrapper recovery-key rotation'
+printf '%s%s' "$recovery_key" "$replacement_recovery_key" \
+  | python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' \
+  | runuser -u homekhelper -- "$homectl" secret recovery-key-rotate \
+    --state-path "$restored_state" >/dev/null 2>>"$root/homectl.log"
+
+stage='old dual-wrapper recovery-key rejection'
+if printf '%s' "$recovery_key" \
+  | python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' \
+  | runuser -u homekhelper -- "$homectl" secret recovery-export \
+    "$root/old-key-must-fail" --state-path "$restored_state" \
+    --i-understand-this-exports-all-secrets >/dev/null 2>>"$root/homectl.log"; then
+  printf '%s\n' 'The old recovery key still opened the rotated TPM vault.' >&2
+  exit 1
+fi
+test ! -e "$root/old-key-must-fail"
+
+stage='replacement dual-wrapper recovery export and verification'
+printf '%s' "$replacement_recovery_key" \
+  | python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' \
+  | runuser -u homekhelper -- "$homectl" secret recovery-export \
+    "$rotated_recovery_package" --state-path "$restored_state" \
+    --i-understand-this-exports-all-secrets >/dev/null 2>>"$root/homectl.log"
+printf '%s' "$replacement_recovery_key" \
+  | python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' \
+  | runuser -u homekhelper -- "$homectl" secret recovery-verify \
+    "$rotated_recovery_package" >/dev/null 2>>"$root/homectl.log"
+! grep -R -F -- "$secret" "$rotated_recovery_package"
+! grep -R -F -- "$probe_secret" "$rotated_recovery_package"
+
+stage='replacement dual-wrapper recovery import and verification'
+printf '%s' "$replacement_recovery_key" \
+  | python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' \
+  | runuser -u homekhelper -- "$homectl" secret recovery-import \
+    "$rotated_recovery_package" --state-path "$reimported_state" --tpm-wrapped \
+    >/dev/null 2>>"$root/homectl.log"
+test -f "$reimported_secret"
+printf '%s' "$secret" | runuser -u homekhelper -- "$homectl" secret verify \
+  integration e2e --state-path "$reimported_state" >/dev/null 2>>"$root/homectl.log"
+printf '%s' "$probe_secret" | runuser -u homekhelper -- "$homectl" secret verify \
+  integration probe --state-path "$reimported_state" >/dev/null 2>>"$root/homectl.log"
+reimported_probe_secret=$(openssl rand -hex 32)
+printf '%s' "$reimported_probe_secret" | runuser -u homekhelper -- "$homectl" secret put \
+  integration reimport-probe --state-path "$reimported_state" >/dev/null 2>>"$root/homectl.log"
+test -f "$root/reimported/secrets/integration/reimport-probe.secret"
+! grep -R -F -- "$secret" "$root"
+! grep -R -F -- "$probe_secret" "$root"
+! grep -R -F -- "$reimported_probe_secret" "$root"
 REMOTE
 
 printf '%s\n' 'TPM2 SecretStore and recovery VM integration test passed.'

@@ -347,15 +347,15 @@ new mapper was opened, it attempts to close that mapper; if the mapper had alrea
 leaves it open and reports the mount failure. Unmount the managed volume before using the regular
 LUKS close operation.
 
-This interactive flow does not configure boot-time unlock. A Linux implementation now stages a
-named, TPM-encrypted `systemd-creds` credential, a root-only registry containing only its opaque
+This interactive flow does not configure boot-time unlock. The optional Linux implementation stages
+a named, TPM-encrypted `systemd-creds` credential, a root-only registry containing only its opaque
 SecretStore reference and mount metadata, and a fixed one-shot systemd template. Key rotation
 updates an enrolled boot credential only after the replacement key has been verified and before
 old keyslots are removed. The installer includes the fixed template but never enables a volume
-instance. Provisioning and revocation requests remain explicitly gated off until the full
-disposable-VM lifecycle has passed. Therefore boot unlock is not currently available: after
-reboot, unlock and mount the volume explicitly. No LUKS key is written to crypttab, a unit file,
-an environment variable, or a plaintext key file.
+instance. Provisioning, reboot unlock, rotation, revocation, and refusal after revocation passed
+`make luks-boot-unlock-vm-e2e` on 2026-11-17 in an offline disposable Debian VM with a fresh swtpm
+and a loop device created inside the guest. No LUKS key is written to crypttab, a unit file, an
+environment variable, or a plaintext key file. The feature remains Linux-only and optional.
 
 The opt-in disposable guest test is `make luks-vm-e2e`; it formats only a fresh sparse image and
 loop device inside the selected Debian test VM. The recorded 2026-11-02 run passed format,
