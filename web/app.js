@@ -3560,6 +3560,7 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
     return;
   }
   let rule = null;
+  let editingId = '';
   let ruleSaveAttempted = false;
   try {
     rule = {
@@ -3575,7 +3576,7 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
       action: form.get('action').trim(),
       effect: form.get('effect'),
     };
-    const editingId = formElement.dataset?.editing === 'true' ? rule.id : '';
+    editingId = formElement.dataset?.editing === 'true' ? rule.id : '';
     ruleSaveAttempted = true;
     await json(
       editingId ? `/api/v1/policy/rules/${encodeURIComponent(editingId)}` : '/api/v1/policy/rules',
@@ -3626,6 +3627,7 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
           (existing) =>
             existing.id === rule.id &&
             subjectLabel(existing.subject) === subjectLabel(rule.subject) &&
+            existing.priority === rule.priority &&
             existing.resource === rule.resource &&
             existing.action === rule.action &&
             existing.effect === rule.effect,
@@ -3637,6 +3639,14 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
             existing.action === 'plugin.view' &&
             existing.effect === 'allow',
         );
+        if (
+          appRulePersisted &&
+          (formElement.dataset.ensureAppsWorkspace !== 'true' || workspaceAccessPersisted)
+        ) {
+          document.querySelector('#create-acl-rule-dialog').close();
+          toast(editingId ? 'Access rule updated' : 'Access rule saved');
+          return;
+        }
         if (
           formElement.dataset.ensureAppsWorkspace === 'true' &&
           appRulePersisted &&
@@ -11706,13 +11716,19 @@ function renderComposeImportEditor(root) {
         document: await file.text(),
       });
       const runtimePlugin = runtimePluginId(selectedRuntime);
-      const [catalog, apps, stacks, inventory, networks] = await Promise.all([
+      const [catalog, apps, stacks, inventory, networks, proxyRoutes] = await Promise.all([
         pluginOperation('apps.core', 'list_catalog', {}),
         pluginOperation('apps.core', 'list', {}),
         pluginOperation('apps.core', 'list_stacks', {}),
         pluginOperation(runtimePlugin, 'list', {}),
         pluginOperation(runtimePlugin, 'list_networks', {}),
+        visiblePluginIds?.has('vpn.reverse-proxy')
+          ? pluginOperation('vpn.reverse-proxy', 'list', {})
+          : Promise.resolve([]),
       ]);
+      if (visiblePluginIds?.has('vpn.reverse-proxy') && !Array.isArray(proxyRoutes)) {
+        throw new Error('Reverse proxy returned an invalid publication list.');
+      }
       reconciliationPlan = planComposeWorkloadChanges(
         entries,
         selectedRuntime,
@@ -11755,6 +11771,15 @@ function renderComposeImportEditor(root) {
             placeholder: 'https://service.example',
           });
           row.append(url);
+        }
+        const currentRoutes = (proxyRoutes || []).filter((route) => route?.app_id === item.id);
+        if (currentRoutes.length) {
+          const routeNote = document.createElement('p');
+          routeNote.className = 'hint';
+          routeNote.textContent =
+            'Existing reverse-proxy routes are retained and synchronized with published ports. Edit their hostname or exposure in the reverse-proxy manager.';
+          row.append(routeNote);
+        } else {
           const proxyEditor = renderComposeProxyFields(item);
           if (proxyEditor) {
             row.append(proxyEditor.fieldset);
@@ -11807,9 +11832,9 @@ function renderComposeImportEditor(root) {
             if (item.action === 'create' && !item.app) {
               const input = preview.querySelector(`[name="launcher-${CSS.escape(item.id)}"]`);
               launcherUrls.set(item.id, input?.value.trim() || '');
-              const proxyEditor = proxyEditors.get(item.id);
-              if (proxyEditor) proxyConfigurations.set(item.id, proxyEditor.read());
             }
+            const proxyEditor = proxyEditors.get(item.id);
+            if (proxyEditor) proxyConfigurations.set(item.id, proxyEditor.read());
           }
           const selectedRemovals = new Set(
             [...preview.querySelectorAll('[data-compose-removal]:checked')].map(

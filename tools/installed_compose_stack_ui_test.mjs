@@ -301,9 +301,25 @@ assert.ok(
   'the explicit confirmation gates all workload mutation',
 );
 assert.ok(
-  editor.indexOf('await reconcileComposeWorkloads(') <
-    editor.indexOf('await verifyComposeReconciliationApplied('),
-  'runtime and provider state is verified after apply',
+  editor.includes('await reconcileComposeWorkloads('),
+  'the confirmed editor applies changes through the shared Compose reconciliation path',
+);
+const reconcileStart = source.indexOf('async function reconcileComposeWorkloads(');
+const reconcileEnd = source.indexOf('\nfunction ', reconcileStart + 1);
+assert.ok(reconcileStart >= 0 && reconcileEnd > reconcileStart);
+const reconcile = source.slice(reconcileStart, reconcileEnd);
+assert.ok(
+  reconcile.indexOf('await verifyComposeLauncherUpdates(plan)') <
+    reconcile.indexOf(
+      'await verifyComposeReconciliationApplied(plan, pluginOperation, selectedRemovals)',
+    ),
+  'runtime and provider state is verified after launcher and stack changes have been applied',
+);
+assert.ok(
+  reconcile.indexOf(
+    'await verifyComposeReconciliationApplied(plan, pluginOperation, selectedRemovals)',
+  ) < reconcile.indexOf('return {'),
+  'the shared reconciliation path returns success only after runtime and provider verification',
 );
 assert.ok(editor.includes('This editor never purges volume data'));
 assert.ok(editor.includes('Omitted managed volumes are retained'));

@@ -62,6 +62,7 @@ const calls = [];
 let confirmCount = 0;
 let unavailableProvider = null;
 let unavailablePlanVersionsProvider = null;
+let failedRestoreProvider = null;
 const context = vm.createContext({
   document: { createElement: (name) => new Element(name), createTextNode: (value) => value },
   visiblePluginIds: new Set(pluginIds),
@@ -116,7 +117,10 @@ const context = vm.createContext({
     }
     if (operation === 'verify_manifest') return { files: 2, bytes: 2048 };
     if (operation === 'verify') return { files_verified: 3, bytes_verified: 4096 };
-    if (operation === 'restore') return { files_restored: 3 };
+    if (operation === 'restore') {
+      if (plugin === failedRestoreProvider) throw new Error('restore destination is unavailable');
+      return { files_restored: 3 };
+    }
     throw new Error(`unexpected operation ${plugin}.${operation}`);
   },
   displayBytes: (value) => `${value} bytes`,
@@ -244,6 +248,32 @@ for (const [index, provider] of pluginIds.entries()) {
     assert.equal(restoreCall.input.destination.includes('/'), false);
   }
 }
+
+failedRestoreProvider = 'backup.smb';
+await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});
+const restoreFailureScan = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Scan available versions',
+);
+await restoreFailureScan.onclick();
+const smbRestoreForm = descendants(root).filter((element) => element.tagName === 'form')[
+  pluginIds.indexOf('backup.smb')
+];
+const smbRestoreDestination = descendants(smbRestoreForm).find(
+  (element) => element.tagName === 'input',
+);
+smbRestoreDestination.value = 'files/retry-after-failure';
+const smbRestoreStatus = descendants(smbRestoreForm).find(
+  (element) => element.attributes.get('aria-live') === 'polite',
+);
+const smbRestoreButton = descendants(smbRestoreForm).find(
+  (element) => element.tagName === 'button',
+);
+await smbRestoreForm.onsubmit({ preventDefault() {} });
+assert.match(smbRestoreStatus.textContent, /restore destination is unavailable/);
+assert.equal(smbRestoreButton.disabled, false, 'a failed restore can be retried');
+failedRestoreProvider = null;
+await smbRestoreForm.onsubmit({ preventDefault() {} });
+assert.match(smbRestoreStatus.textContent, /Restored 3 file\(s\)/);
 
 unavailableProvider = 'backup.removable';
 await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});

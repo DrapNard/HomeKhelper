@@ -879,6 +879,68 @@ async function appGrantPartialFailureReloadsAndCanRetry() {
   assert.equal(requests.filter(([, options]) => options.method === 'POST').length, 4);
 }
 
+async function aclGrantResponseLossIsVerifiedFromServer() {
+  const rules = [];
+  const renderedRules = [];
+  const form = {
+    dataset: { ensureAppsWorkspace: 'true' },
+    values: {
+      id: 'family-media-allow',
+      priority: '100',
+      subject_kind: 'group',
+      subject_value: 'family',
+      subject_key: '',
+      resource: 'app:media',
+      action: 'app.view',
+      effect: 'allow',
+    },
+  };
+  const error = new ElementStub();
+  error.hidden = true;
+  const dialog = { closed: false, close() { this.closed = true; } };
+  const toasts = [];
+  const context = vm.createContext({
+    document: {
+      querySelector(selector) {
+        if (selector === '#create-acl-rule-form') return form;
+        if (selector === '#create-acl-rule-error') return error;
+        if (selector === '#create-acl-rule-dialog') return dialog;
+        return new ElementStub();
+      },
+    },
+    FormData: FormDataStub,
+    json: async (url, options = {}) => {
+      if (url === '/api/v1/policy/rules' && options.method === 'POST') {
+        const rule = JSON.parse(options.body);
+        const existing = rules.findIndex((candidate) => candidate.id === rule.id);
+        if (existing >= 0) rules[existing] = rule;
+        else rules.push(rule);
+        if (rule.resource === 'plugin:apps.core') {
+          throw new Error('response lost after commit');
+        }
+        return rule;
+      }
+      if (url === '/api/v1/policy/rules') return structuredClone(rules);
+      throw new Error(`Unexpected request: ${url}`);
+    },
+    subjectLabel: (subject) => `${Object.keys(subject)[0]}:${Object.values(subject)[0]}`,
+    renderAclRules: (current) => renderedRules.push(structuredClone(current)),
+    toast: (message) => toasts.push(message),
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#create-acl-rule-form').onsubmit", 'function selectView(')}\nthis.handler = document.querySelector('#create-acl-rule-form').onsubmit;`,
+    context,
+  );
+
+  await context.handler({ currentTarget: form, preventDefault() {} });
+  assert.equal(rules.length, 2, 'both the app and Apps workspace rules committed');
+  assert.equal(dialog.closed, true, 'a lost second-write response is verified as completed');
+  assert.equal(error.hidden, true, 'a verified write does not leave a false error in the form');
+  assert.deepEqual(toasts, ['Access rule saved']);
+  assert.equal(renderedRules.at(-1).length, 2, 'the UI shows the verified persisted ACL rules');
+}
+
 async function aclTrustedSubjectFlow() {
   const submit = assignmentSource(
     "document.querySelector('#create-acl-rule-form').onsubmit",
@@ -1209,6 +1271,7 @@ await groupMembershipFlow();
 await partialGroupMembershipSaveReloadsCurrentState();
 await aclPriorityDenyFlow();
 await appGrantPartialFailureReloadsAndCanRetry();
+await aclGrantResponseLossIsVerifiedFromServer();
 await aclTrustedSubjectFlow();
 await aclRuleEditFlow();
 await filePermissionRulesHaveIndependentIds();
