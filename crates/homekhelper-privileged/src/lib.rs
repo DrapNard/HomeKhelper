@@ -3650,6 +3650,9 @@ pub fn apply(
     paths: &HelperPaths,
     actions: &dyn SystemActions,
 ) -> Result<()> {
+    // Validate and render the complete desired state before querying the live passdb. This keeps
+    // malformed or oversized share input from causing privileged account-list subprocesses.
+    let plan = plan(request, paths)?;
     if let PrivilegedRequest::ApplyShares { shares } = request {
         // `valid users` is only meaningful when it names an account in Samba's passdb. Verify
         // it in the root helper immediately before publishing the configuration, so stale or
@@ -3665,7 +3668,6 @@ pub fn apply(
             }
         }
     }
-    let plan = plan(request, paths)?;
     let mut changed_files = Vec::new();
     for file in &plan.files {
         if file_needs_update(file)? {
@@ -5612,6 +5614,9 @@ mod tests {
 
     struct TestActions {
         samba_reloads: Cell<u8>,
+        samba_account_checks: Cell<u8>,
+        samba_account_present: Cell<bool>,
+        fail_samba_account_lookup: Cell<bool>,
         samba_removals: Cell<u8>,
         nfs_reloads: Cell<u8>,
         webdav_updates: Cell<u8>,
@@ -5634,6 +5639,9 @@ mod tests {
         fn stable() -> Self {
             Self {
                 samba_reloads: Cell::new(0),
+                samba_account_checks: Cell::new(0),
+                samba_account_present: Cell::new(false),
+                fail_samba_account_lookup: Cell::new(false),
                 samba_removals: Cell::new(0),
                 nfs_reloads: Cell::new(0),
                 webdav_updates: Cell::new(0),
@@ -5686,6 +5694,15 @@ mod tests {
                 bail!("intentional Samba reload failure")
             }
             Ok(())
+        }
+
+        fn samba_account_exists(&self, _: &str) -> Result<bool> {
+            self.samba_account_checks
+                .set(self.samba_account_checks.get() + 1);
+            if self.fail_samba_account_lookup.get() {
+                bail!("injected Samba passdb lookup failure")
+            }
+            Ok(self.samba_account_present.get())
         }
 
         fn remove_samba_accounts(&self, _: &[String]) -> Result<()> {
@@ -7440,6 +7457,84 @@ mod tests {
             .is_err()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_samba_passdb_user_blocks_share_apply_before_any_config_or_reload() {
+        let paths = paths("samba-missing-passdb-user");
+        fs::write(&paths.samba_include, "previous managed Samba config\n").unwrap();
+        let actions = TestActions::stable();
+        let mut definition = share(ShareProvider::Smb);
+        definition.allowed_users = vec!["family".into()];
+        let request = PrivilegedRequest::ApplyShares {
+            shares: vec![definition],
+        };
+
+        let error = apply(&request, &paths, &actions).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Samba account family does not exist")
+        );
+        assert_eq!(actions.samba_account_checks.get(), 1);
+        assert_eq!(actions.samba_validations.get(), 0);
+        assert_eq!(actions.samba_reloads.get(), 0);
+        assert_eq!(
+            fs::read_to_string(&paths.samba_include).unwrap(),
+            "previous managed Samba config\n"
+        );
+        assert!(!paths.nfs_exports.exists());
+        assert!(!paths.webdav_config.exists());
+
+        // Invalid restrictions are rejected by the pure plan validator before invoking the
+        // passdb lookup, and still cannot touch provider files.
+        let mut malformed = share(ShareProvider::Smb);
+        malformed.allowed_users = vec!["family\ninclude = /etc/shadow".into()];
+        assert!(
+            apply(
+                &PrivilegedRequest::ApplyShares {
+                    shares: vec![malformed],
+                },
+                &paths,
+                &actions,
+            )
+            .is_err()
+        );
+        assert_eq!(actions.samba_account_checks.get(), 1);
+        assert_eq!(actions.samba_validations.get(), 0);
+        assert_eq!(actions.samba_reloads.get(), 0);
+        assert_eq!(
+            fs::read_to_string(&paths.samba_include).unwrap(),
+            "previous managed Samba config\n"
+        );
+
+        // A failed passdb inspection is an error, never permission to publish `valid users` based
+        // on stale or unverifiable account state.
+        actions.fail_samba_account_lookup.set(true);
+        let mut lookup_failure = share(ShareProvider::Smb);
+        lookup_failure.allowed_users = vec!["family".into()];
+        let error = apply(
+            &PrivilegedRequest::ApplyShares {
+                shares: vec![lookup_failure],
+            },
+            &paths,
+            &actions,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected Samba passdb lookup failure")
+        );
+        assert_eq!(actions.samba_account_checks.get(), 2);
+        assert_eq!(actions.samba_validations.get(), 0);
+        assert_eq!(actions.samba_reloads.get(), 0);
+        assert_eq!(
+            fs::read_to_string(&paths.samba_include).unwrap(),
+            "previous managed Samba config\n"
+        );
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
     #[test]
