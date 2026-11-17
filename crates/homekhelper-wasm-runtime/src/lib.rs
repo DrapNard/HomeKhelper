@@ -1475,6 +1475,18 @@ mod tests {
     }
 
     #[test]
+    fn source_wit_declares_the_flattened_state_imports_provided_by_the_runtime() {
+        let wit = include_str!("../../homekhelper-wasm-sdk/wit/homekhelper-guest.wit");
+        for import in [
+            "state-get: func(\n        key-pointer: s32,\n        key-length: s32,\n        value-pointer: s32,\n        value-capacity: s32,\n    ) -> s32;",
+            "state-set: func(\n        key-pointer: s32,\n        key-length: s32,\n        value-pointer: s32,\n        value-length: s32,\n    ) -> s32;",
+            "state-delete: func(key-pointer: s32, key-length: s32) -> s32;",
+        ] {
+            assert!(wit.contains(import), "WIT contract is missing {import}");
+        }
+    }
+
+    #[test]
     fn invokes_a_small_import_free_plugin() {
         let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
         runtime

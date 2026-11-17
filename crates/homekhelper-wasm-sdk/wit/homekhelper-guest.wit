@@ -18,6 +18,31 @@ interface host {
     /// Write one UTF-8 diagnostic message using the flattened core-module byte-buffer ABI.
     /// Requires capability code 3 (`logging`); returns zero on acceptance, otherwise nonzero.
     log: func(level: s32, message-pointer: s32, message-length: s32) -> s32;
+
+    /// Read one plugin/user/operation-private UTF-8 value into guest memory.
+    /// Requires the signed `plugin.state` capability and `plugin.state.read` authorization.
+    /// Returns the byte count, `-2` when absent, `-3` when the guest buffer is too small,
+    /// or another negative error code.
+    state-get: func(
+        key-pointer: s32,
+        key-length: s32,
+        value-pointer: s32,
+        value-capacity: s32,
+    ) -> s32;
+
+    /// Store one bounded UTF-8 value in plugin/user/operation-private state.
+    /// Requires `plugin.state` and `plugin.state.write`; returns zero on success, otherwise
+    /// a negative error code.
+    state-set: func(
+        key-pointer: s32,
+        key-length: s32,
+        value-pointer: s32,
+        value-length: s32,
+    ) -> s32;
+
+    /// Delete one plugin/user/operation-private state key.
+    /// Requires `plugin.state` and `plugin.state.delete`; missing keys succeed as a no-op.
+    state-delete: func(key-pointer: s32, key-length: s32) -> s32;
 }
 
 /// Typed semantic operation values carried by the versioned JSON byte ABI below.

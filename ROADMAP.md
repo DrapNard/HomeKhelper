@@ -75,7 +75,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 - **Partial:** native callbacks receive bounded, callback-scoped central-authorizer decisions;
   signed WASM manifests can bind input resources to central ACL checks before guest dispatch.
-  Further least-privilege native host-service negotiation and end-to-end package coverage remain.
+  Optional native `log` and `unix_time` callbacks now also require central ACL grants for the
+  plugin resource; denial hides the callback and authorizer failure blocks invocation. End-to-end
+  signed package coverage remains.
 - **Partial:** ABI v3 WIT components can return typed, bounded UI trees and the component worker
   executes and validates a real `run-ui` component. Signed WASM packages now carry bounded,
   data-only UI contributions through install/enable/disable/remove. The SDK includes bounded JSON
@@ -153,7 +155,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   refused, reviewed catalog bundles can be imported, and lifecycle integrity prevents deleting
   catalog or launcher entries still referenced by a stack. The installed-stack editor now adds and
   explicitly retires services, confirms removals, retains volumes, reconciles proxy routes and
-  verifies catalog/runtime/stack state. Broader deployment, update and recovery UX remains.
+  verifies catalog/runtime/stack state. A failed apply now exposes read-only runtime/catalog/stack
+  inspection and requires a fresh preview before retry. The remaining gap is end-to-end validation
+  against a signed installed candidate with the real container runtime and proxy.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and
