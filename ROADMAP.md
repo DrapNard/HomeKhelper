@@ -292,7 +292,12 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   not been exercised yet. An optional helper primitive can fence an allowlisted local libvirt VM
   only with a short-lived, quorum-threshold Ed25519 grant verified against root-owned keys; it is
   not registered as a Nodes provider and does not enable failover. Broader conflict resolution
-  remains. The latest discovery refresh changes still need the updated signed three-node VM gate.
+  remains. An optional Consul KV client now provides consistent reads, monotonic CAS epochs and
+  signed transfer receipts with enrolled-member majority checks, but it is not registered as a
+  quorum provider. Its five focused loopback/configuration tests now pass. Durable cluster
+  activation, binding the supplied member keys to a signed membership revision, bridging quorum
+  receipts to the root helper's fencing grant, cross-host fencing, and the latest signed three-node
+  VM gate remain outstanding.
 - **Done:** `tools/nodes_three_vm_e2e.sh` is an opt-in isolated three-node QEMU
   acceptance gate. It provisions a full private three-edge topology through loopback-bound QEMU
   sockets, gives each node a separate disposable QCOW2 Btrfs disk, and cleans all VM artefacts on

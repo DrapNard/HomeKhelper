@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub mod consul_quorum;
 mod handover;
 use handover::{Commit as GracefulHandoverCommit, Prepare as GracefulHandoverPrepare};
 

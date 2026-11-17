@@ -1,0 +1,1085 @@
+//! Optional Consul KV primitives for a future nodes quorum adapter.
+//!
+//! This module deliberately does not implement or register [`super::PrimaryQuorumLeaseProvider`].
+//! A Consul CAS record can serialize durable epoch updates, but does not prove cluster activation,
+//! rollout, or that every policy writer honors lease expiry. Readiness therefore remains disabled.
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use homekhelper_secrets::SecretStore;
+use reqwest::{Client, StatusCode, Url, header::HeaderValue};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const CONSUL_TOKEN_NAMESPACE: &str = "nodes.quorum.consul";
+const EPOCH_TRANSITION_CLOCK_SKEW_SECONDS: u64 = 5;
+
+/// Non-secret Consul endpoint and credential reference. Token contents are resolved on demand
+/// from SecretStore and are never persisted in node configuration or emitted in diagnostics.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsulQuorumConfig {
+    pub api_origin: String,
+    /// Relative Consul KV prefix, for example `homekhelper/authority/v1`.
+    pub key_prefix: String,
+    pub bearer_secret_key: String,
+}
+
+impl ConsulQuorumConfig {
+    fn validate(&self) -> Result<()> {
+        let origin = Url::parse(&self.api_origin).context("parse Consul API origin")?;
+        if origin.scheme() != "https"
+            || origin.host_str().is_none()
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+            || origin.path() != "/"
+        {
+            bail!("Consul API origin must be a bare HTTPS origin")
+        }
+        validate_key_path(&self.key_prefix)?;
+        validate_secret_reference(&self.bearer_secret_key)?;
+        Ok(())
+    }
+}
+
+/// Signed durable epoch value stored under a cluster-specific Consul KV key.
+///
+/// Consul's `ModifyIndex` is used internally for CAS. A contender may only write the next epoch
+/// after the current lease expires. The signature binds the complete
+/// identity and epoch tuple, but does not itself fence the old primary.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsulAuthorityRecord {
+    pub version: u32,
+    pub cluster_id: String,
+    pub primary_node_id: String,
+    pub authority_epoch: u64,
+    pub lease_expires_at_unix_seconds: u64,
+    pub signature: String,
+}
+
+impl ConsulAuthorityRecord {
+    pub fn sign(
+        cluster_id: String,
+        primary_node_id: String,
+        authority_epoch: u64,
+        lease_expires_at_unix_seconds: u64,
+        signing_key: &SigningKey,
+    ) -> Result<Self> {
+        let mut record = Self {
+            version: 1,
+            cluster_id,
+            primary_node_id,
+            authority_epoch,
+            lease_expires_at_unix_seconds,
+            signature: String::new(),
+        };
+        record.validate_fields()?;
+        record.signature = encode_hex(&signing_key.sign(&record.signing_bytes()).to_bytes());
+        Ok(record)
+    }
+
+    pub fn verify(&self, expected_cluster_id: &str, verifying_key: &VerifyingKey) -> Result<()> {
+        self.validate_fields()?;
+        if self.cluster_id != expected_cluster_id {
+            bail!("Consul authority record belongs to another cluster")
+        }
+        let signature = decode_hex::<64>(&self.signature, "Consul authority signature")?;
+        verifying_key
+            .verify(&self.signing_bytes(), &Signature::from_bytes(&signature))
+            .map_err(|_| anyhow!("Consul authority record signature is invalid"))
+    }
+
+    /// Verify both the provider signature and a conservative live-lease deadline before the
+    /// record is turned into a policy authority state. Expired/near-expiry records may still be
+    /// inspected for CAS recovery but must never authorize a mutation.
+    pub fn to_policy_authority_state_at(
+        &self,
+        expected_cluster_id: &str,
+        verifying_key: &VerifyingKey,
+        now_unix_seconds: u64,
+    ) -> Result<super::PolicyAuthorityState> {
+        self.verify(expected_cluster_id, verifying_key)?;
+        if self.lease_expires_at_unix_seconds
+            <= now_unix_seconds.saturating_add(EPOCH_TRANSITION_CLOCK_SKEW_SECONDS)
+        {
+            bail!("Consul authority lease is expired or within the clock-skew margin")
+        }
+        Ok(super::PolicyAuthorityState {
+            version: 1,
+            cluster_id: self.cluster_id.clone(),
+            local_node_id: self.primary_node_id.clone(),
+            authority_epoch: self.authority_epoch,
+            lease_expires_at_unix_seconds: self.lease_expires_at_unix_seconds,
+            provider_id: "quorum.consul".into(),
+            provider_proof: self.signature.clone(),
+        })
+    }
+
+    pub fn from_policy_authority_state(lease: &super::PolicyAuthorityState) -> Result<Self> {
+        if lease.version != 1 || lease.provider_id != "quorum.consul" {
+            bail!("policy authority lease is not a Consul quorum lease")
+        }
+        let record = Self {
+            version: 1,
+            cluster_id: lease.cluster_id.clone(),
+            primary_node_id: lease.local_node_id.clone(),
+            authority_epoch: lease.authority_epoch,
+            lease_expires_at_unix_seconds: lease.lease_expires_at_unix_seconds,
+            signature: lease.provider_proof.clone(),
+        };
+        record.validate_fields()?;
+        Ok(record)
+    }
+
+    fn validate_fields(&self) -> Result<()> {
+        super::validate_node_id(&self.cluster_id)?;
+        super::validate_node_id(&self.primary_node_id)?;
+        if self.version != 1 || self.authority_epoch == 0 || self.lease_expires_at_unix_seconds == 0
+        {
+            bail!("Consul authority record fields are invalid")
+        }
+        Ok(())
+    }
+
+    fn signing_bytes(&self) -> Vec<u8> {
+        format!(
+            "homekhelper/consul-authority/v1\n{}\n{}\n{}\n{}",
+            self.cluster_id,
+            self.primary_node_id,
+            self.authority_epoch,
+            self.lease_expires_at_unix_seconds
+        )
+        .into_bytes()
+    }
+}
+
+/// Durable signed record containing each enrolled member's signed approval for one proposed epoch.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsulTransferReceipt {
+    pub version: u32,
+    pub cluster_id: String,
+    pub current_primary_id: String,
+    pub replacement_primary_id: String,
+    pub current_epoch: u64,
+    pub next_epoch: u64,
+    pub operation_id: String,
+    pub member_acknowledgements: Vec<super::PrimaryTransferMemberAcknowledgement>,
+    pub issued_at_unix_seconds: u64,
+    pub signature: String,
+}
+
+impl ConsulTransferReceipt {
+    pub fn sign(
+        request: &super::PrimaryTransferFenceRequest,
+        member_acknowledgements: Vec<super::PrimaryTransferMemberAcknowledgement>,
+        issued_at_unix_seconds: u64,
+        signing_key: &SigningKey,
+    ) -> Result<Self> {
+        request.validate()?;
+        let mut receipt = Self {
+            version: 1,
+            cluster_id: request.cluster_id.clone(),
+            current_primary_id: request.current_primary_id.clone(),
+            replacement_primary_id: request.replacement_primary_id.clone(),
+            current_epoch: request.next_authority_epoch - 1,
+            next_epoch: request.next_authority_epoch,
+            operation_id: request.operation_id.clone(),
+            member_acknowledgements,
+            issued_at_unix_seconds,
+            signature: String::new(),
+        };
+        receipt.validate_fields()?;
+        receipt.validate_members(request, &BTreeMap::new(), issued_at_unix_seconds, false)?;
+        receipt.signature = encode_hex(&signing_key.sign(&receipt.signing_bytes()).to_bytes());
+        Ok(receipt)
+    }
+
+    /// The key map must be the exact enrolled membership from the authoritative Nodes registry,
+    /// not a subset selected from the acknowledgement or Consul payload.
+    pub fn verify(
+        &self,
+        request: &super::PrimaryTransferFenceRequest,
+        enrolled_public_keys: &BTreeMap<String, String>,
+        now_unix_seconds: u64,
+        verifying_key: &VerifyingKey,
+    ) -> Result<()> {
+        self.validate_fields()?;
+        if self.cluster_id != request.cluster_id || self.operation_id != request.operation_id {
+            bail!("Consul transfer receipt binding does not match the request")
+        }
+        self.validate_members(request, enrolled_public_keys, now_unix_seconds, true)?;
+        let signature = decode_hex::<64>(&self.signature, "Consul transfer signature")?;
+        verifying_key
+            .verify(&self.signing_bytes(), &Signature::from_bytes(&signature))
+            .map_err(|_| anyhow!("Consul transfer receipt signature is invalid"))
+    }
+
+    fn validate_fields(&self) -> Result<()> {
+        super::validate_node_id(&self.cluster_id)?;
+        super::validate_node_id(&self.current_primary_id)?;
+        super::validate_node_id(&self.replacement_primary_id)?;
+        if self.version != 1
+            || self.current_primary_id == self.replacement_primary_id
+            || self.current_epoch == 0
+            || self.next_epoch != self.current_epoch.saturating_add(1)
+            || self.issued_at_unix_seconds == 0
+            || self.operation_id.is_empty()
+            || self.operation_id.len() > 128
+            || !self
+                .operation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            bail!("Consul transfer receipt fields are invalid")
+        }
+        Ok(())
+    }
+
+    fn validate_members(
+        &self,
+        request: &super::PrimaryTransferFenceRequest,
+        enrolled_public_keys: &BTreeMap<String, String>,
+        now_unix_seconds: u64,
+        verify_signatures: bool,
+    ) -> Result<()> {
+        self.validate_fields()?;
+        request.validate()?;
+        if self.cluster_id != request.cluster_id
+            || self.current_primary_id != request.current_primary_id
+            || self.replacement_primary_id != request.replacement_primary_id
+            || self.current_epoch.saturating_add(1) != request.next_authority_epoch
+            || self.next_epoch != request.next_authority_epoch
+            || self.operation_id != request.operation_id
+        {
+            bail!("Consul transfer receipt does not match its transfer request")
+        }
+        let mut unique = BTreeSet::new();
+        for acknowledgement in &self.member_acknowledgements {
+            acknowledgement.validate_binding(request, now_unix_seconds)?;
+            if !unique.insert(acknowledgement.node_id.as_str()) {
+                bail!("Consul transfer receipt contains duplicate member acknowledgements")
+            }
+            if verify_signatures {
+                let enrolled_key = enrolled_public_keys
+                    .get(&acknowledgement.node_id)
+                    .ok_or_else(|| {
+                        anyhow!("transfer acknowledgement is not from an enrolled member")
+                    })?;
+                acknowledgement.verify_signature(enrolled_key)?;
+            }
+        }
+        if !unique.contains(request.current_primary_id.as_str())
+            || !unique.contains(request.replacement_primary_id.as_str())
+        {
+            bail!("Consul transfer receipt lacks current or replacement primary approval")
+        }
+        if verify_signatures {
+            let majority = enrolled_public_keys.len() / 2 + 1;
+            if enrolled_public_keys.is_empty() || unique.len() < majority {
+                bail!("Consul transfer receipt does not contain an enrolled-member majority")
+            }
+        } else if unique.len() < 2 {
+            bail!("Consul transfer receipt requires at least two member acknowledgements")
+        }
+        Ok(())
+    }
+
+    fn signing_bytes(&self) -> Vec<u8> {
+        let mut digest = Sha256::new();
+        for acknowledgement in &self.member_acknowledgements {
+            let ack_bytes = acknowledgement.signing_bytes();
+            digest.update((ack_bytes.len() as u64).to_be_bytes());
+            digest.update(ack_bytes);
+            digest.update((acknowledgement.signature.len() as u64).to_be_bytes());
+            digest.update(acknowledgement.signature.as_bytes());
+        }
+        let acknowledgements_digest = encode_hex(&digest.finalize());
+        format!(
+            "homekhelper/consul-transfer/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            self.cluster_id,
+            self.current_primary_id,
+            self.replacement_primary_id,
+            self.current_epoch,
+            self.next_epoch,
+            self.operation_id,
+            acknowledgements_digest,
+            self.issued_at_unix_seconds
+        )
+        .into_bytes()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsulKvRecord<T> {
+    pub modify_index: u64,
+    pub value: T,
+}
+
+/// Typed, bounded Consul KV client. It implements consistent reads and compare-and-swap only;
+/// no background refresh, failover, fencing, or readiness registration is performed.
+pub struct ConsulQuorumKvClient {
+    config: ConsulQuorumConfig,
+    secrets: Arc<dyn SecretStore>,
+    client: Client,
+    origin: Url,
+}
+
+impl ConsulQuorumKvClient {
+    pub fn new(config: ConsulQuorumConfig, secrets: Arc<dyn SecretStore>) -> Result<Self> {
+        config.validate()?;
+        Self::build(config, secrets)
+    }
+
+    fn build(config: ConsulQuorumConfig, secrets: Arc<dyn SecretStore>) -> Result<Self> {
+        let origin = Url::parse(&config.api_origin)?;
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()?;
+        Ok(Self {
+            config,
+            secrets,
+            client,
+            origin,
+        })
+    }
+
+    #[cfg(test)]
+    fn for_test_loopback(
+        config: ConsulQuorumConfig,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Result<Self> {
+        let origin = Url::parse(&config.api_origin)?;
+        if origin.scheme() != "http"
+            || !origin
+                .host_str()
+                .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|address| address.is_loopback())
+        {
+            bail!("test Consul origin must use loopback HTTP")
+        }
+        validate_key_path(&config.key_prefix)?;
+        validate_secret_reference(&config.bearer_secret_key)?;
+        Self::build(config, secrets)
+    }
+
+    /// Consistent read for one cluster's durable authority record. The signature is verified
+    /// here. Expired records are still returned so a coordinator can safely advance their epoch;
+    /// callers must use `to_policy_authority_state_at` before treating a record as a live lease.
+    /// HTTP errors and malformed records fail closed.
+    pub async fn read_authority(
+        &self,
+        cluster_id: &str,
+        verifying_key: &VerifyingKey,
+    ) -> Result<Option<ConsulKvRecord<ConsulAuthorityRecord>>> {
+        super::validate_node_id(cluster_id)?;
+        let key = self.kv_key(&format!("authority/{cluster_id}"));
+        let response = self
+            .authorized(self.client.get(self.endpoint(&key, Some("consistent"))?))
+            .await?
+            .send()
+            .await
+            .context("read Consul authority record")?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = self.checked_response(response).await?;
+        let entries: Vec<ConsulWireEntry> = serde_json::from_slice(&response)?;
+        if entries.len() != 1 || entries[0].modify_index == 0 || entries[0].key != key {
+            bail!("Consul authority response does not match the requested KV key")
+        }
+        let bytes = BASE64
+            .decode(&entries[0].value)
+            .context("decode Consul authority value")?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            bail!("Consul authority record exceeds its size limit")
+        }
+        let record: ConsulAuthorityRecord = serde_json::from_slice(&bytes)?;
+        record.verify(cluster_id, verifying_key)?;
+        Ok(Some(ConsulKvRecord {
+            modify_index: entries[0].modify_index,
+            value: record,
+        }))
+    }
+
+    /// Persist a signed authority epoch only if the KV ModifyIndex still equals the caller's
+    /// observation. Use index zero only for first creation. A successful CAS does not establish
+    /// policy rollout or primary fencing and must never toggle transfer readiness.
+    pub async fn advance_authority(
+        &self,
+        record: &ConsulAuthorityRecord,
+        expected_previous_epoch: u64,
+        verifying_key: &VerifyingKey,
+    ) -> Result<bool> {
+        record.verify(&record.cluster_id, verifying_key)?;
+        if record.lease_expires_at_unix_seconds
+            <= unix_time_seconds()?.saturating_add(EPOCH_TRANSITION_CLOCK_SKEW_SECONDS)
+        {
+            bail!("new Consul authority lease expires too soon")
+        }
+        let current = self
+            .read_authority(&record.cluster_id, verifying_key)
+            .await?;
+        let expected_next_epoch = expected_previous_epoch
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Consul authority epoch overflow"))?;
+        match current {
+            Some(current)
+                if current.value.authority_epoch == expected_previous_epoch
+                    && record.authority_epoch == expected_next_epoch
+                    && current
+                        .value
+                        .lease_expires_at_unix_seconds
+                        .saturating_add(EPOCH_TRANSITION_CLOCK_SKEW_SECONDS)
+                        <= unix_time_seconds()? =>
+            {
+                self.compare_and_swap(
+                    &self.kv_key(&format!("authority/{}", record.cluster_id)),
+                    current.modify_index,
+                    record,
+                )
+                .await
+            }
+            None if expected_previous_epoch == 0 && record.authority_epoch == 1 => {
+                self.compare_and_swap(
+                    &self.kv_key(&format!("authority/{}", record.cluster_id)),
+                    0,
+                    record,
+                )
+                .await
+            }
+            _ => bail!("Consul authority epoch is stale, overlapping, skipped, or not monotonic"),
+        }
+    }
+
+    /// Persist a signed transfer receipt under an operation-specific immutable key. CAS index
+    /// zero prevents accidental overwrite or replay. This validates the quorum signature, every
+    /// enrolled-member signature, the request binding and the strict-majority requirement first.
+    pub async fn persist_transfer_receipt(
+        &self,
+        receipt: &ConsulTransferReceipt,
+        request: &super::PrimaryTransferFenceRequest,
+        enrolled_public_keys: &BTreeMap<String, String>,
+        now_unix_seconds: u64,
+        verifying_key: &VerifyingKey,
+    ) -> Result<bool> {
+        receipt.verify(
+            request,
+            enrolled_public_keys,
+            now_unix_seconds,
+            verifying_key,
+        )?;
+        let key = self.kv_key(&format!(
+            "transfers/{}/{}",
+            receipt.cluster_id, receipt.operation_id
+        ));
+        self.compare_and_swap(&key, 0, receipt).await
+    }
+
+    /// Read a previously persisted receipt and verify both the quorum signature and the enrolled
+    /// members' signatures before returning it to a caller.
+    pub async fn read_transfer_receipt(
+        &self,
+        cluster_id: &str,
+        operation_id: &str,
+        request: &super::PrimaryTransferFenceRequest,
+        enrolled_public_keys: &BTreeMap<String, String>,
+        now_unix_seconds: u64,
+        verifying_key: &VerifyingKey,
+    ) -> Result<Option<ConsulKvRecord<ConsulTransferReceipt>>> {
+        super::validate_node_id(cluster_id)?;
+        if operation_id.is_empty()
+            || operation_id.len() > 128
+            || !operation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            bail!("Consul transfer operation ID is invalid")
+        }
+        let key = self.kv_key(&format!("transfers/{cluster_id}/{operation_id}"));
+        let response = self
+            .authorized(self.client.get(self.endpoint(&key, Some("consistent"))?))
+            .await?
+            .send()
+            .await
+            .context("read Consul transfer receipt")?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = self.checked_response(response).await?;
+        let entries: Vec<ConsulWireEntry> = serde_json::from_slice(&body)?;
+        if entries.len() != 1 || entries[0].modify_index == 0 || entries[0].key != key {
+            bail!("Consul transfer receipt response does not match the requested KV key")
+        }
+        let bytes = BASE64
+            .decode(&entries[0].value)
+            .context("decode Consul transfer receipt value")?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            bail!("Consul transfer receipt exceeds its size limit")
+        }
+        let receipt: ConsulTransferReceipt = serde_json::from_slice(&bytes)?;
+        receipt.verify(
+            request,
+            enrolled_public_keys,
+            now_unix_seconds,
+            verifying_key,
+        )?;
+        if receipt.cluster_id != cluster_id || receipt.operation_id != operation_id {
+            bail!("Consul transfer receipt identity does not match the requested key")
+        }
+        Ok(Some(ConsulKvRecord {
+            modify_index: entries[0].modify_index,
+            value: receipt,
+        }))
+    }
+
+    async fn compare_and_swap<T: Serialize>(
+        &self,
+        key: &str,
+        expected_modify_index: u64,
+        value: &T,
+    ) -> Result<bool> {
+        let cas = expected_modify_index.to_string();
+        let encoded = serde_json::to_vec(value)?;
+        if encoded.len() > MAX_RESPONSE_BYTES {
+            bail!("Consul KV value exceeds its size limit")
+        }
+        let endpoint = self.endpoint(key, Some(&format!("cas={cas}")))?;
+        let request = self.authorized(self.client.put(endpoint)).await?;
+        let response = request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(encoded)
+            .send()
+            .await
+            .context("write Consul KV value with CAS")?;
+        let body = self.checked_response(response).await?;
+        match std::str::from_utf8(&body).context("decode Consul CAS response")? {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => bail!("Consul CAS response is not a boolean"),
+        }
+    }
+
+    async fn authorized(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
+        let token = self
+            .secrets
+            .get(CONSUL_TOKEN_NAMESPACE, &self.config.bearer_secret_key)
+            .await?
+            .ok_or_else(|| anyhow!("Consul bearer credential is missing from SecretStore"))?;
+        let token = Zeroizing::new(token);
+        if token.is_empty() || token.len() > 4_096 {
+            bail!("Consul bearer credential has invalid length")
+        }
+        let value = HeaderValue::from_bytes(&token)
+            .context("Consul bearer credential is not a valid HTTP header value")?;
+        Ok(request.header("X-Consul-Token", value))
+    }
+
+    async fn checked_response(&self, response: reqwest::Response) -> Result<Vec<u8>> {
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Consul API returned HTTP {status}")
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
+            bail!("Consul response exceeds its size limit")
+        }
+        let mut body = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await.context("read Consul response")? {
+            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                bail!("Consul response exceeds its size limit")
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    fn kv_key(&self, suffix: &str) -> String {
+        format!("{}/{suffix}", self.config.key_prefix)
+    }
+
+    fn endpoint(&self, key: &str, query: Option<&str>) -> Result<Url> {
+        let mut url = self.origin.clone();
+        url.set_path(&format!("/v1/kv/{key}"));
+        url.set_query(query);
+        Ok(url)
+    }
+}
+
+#[derive(Deserialize)]
+struct ConsulWireEntry {
+    #[serde(rename = "Key")]
+    key: String,
+    #[serde(rename = "Value")]
+    value: String,
+    #[serde(rename = "ModifyIndex")]
+    modify_index: u64,
+}
+
+fn validate_key_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.len() > 256
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == ".." || !safe_component(part))
+    {
+        bail!("Consul KV prefix is invalid")
+    }
+    Ok(())
+}
+
+fn validate_secret_reference(reference: &str) -> Result<()> {
+    if reference.is_empty()
+        || reference.len() > 128
+        || !reference
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("Consul bearer SecretStore reference is invalid")
+    }
+    Ok(())
+}
+
+fn safe_component(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn decode_hex<const N: usize>(value: &str, name: &str) -> Result<[u8; N]> {
+    if value.len() != N * 2 || !value.is_ascii() {
+        bail!("{name} has an invalid encoding")
+    }
+    let mut output = [0_u8; N];
+    for (index, byte) in output.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .with_context(|| format!("{name} has an invalid encoding"))?;
+    }
+    Ok(output)
+}
+
+fn unix_time_seconds() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock predates Unix epoch")?
+        .as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use homekhelper_secrets::SecretBackendKind;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    struct FixtureSecrets;
+
+    #[async_trait]
+    impl SecretStore for FixtureSecrets {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::Unavailable
+        }
+
+        async fn put(&self, _namespace: &str, _key: &str, _secret: &[u8]) -> Result<()> {
+            bail!("fixture is read-only")
+        }
+
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            Ok((namespace == CONSUL_TOKEN_NAMESPACE && key == "test-token")
+                .then(|| b"loopback-token".to_vec()))
+        }
+
+        async fn delete(&self, _namespace: &str, _key: &str) -> Result<()> {
+            bail!("fixture is read-only")
+        }
+    }
+
+    fn test_config(origin: String) -> ConsulQuorumConfig {
+        ConsulQuorumConfig {
+            api_origin: origin,
+            key_prefix: "homekhelper/authority/v1".into(),
+            bearer_secret_key: "test-token".into(),
+        }
+    }
+
+    async fn respond(stream: &mut tokio::net::TcpStream, status: &str, body: &[u8]) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write fixture response header");
+        stream
+            .write_all(body)
+            .await
+            .expect("write fixture response");
+    }
+
+    #[tokio::test]
+    async fn consistent_read_verifies_signed_cluster_epoch_and_secretstore_bearer() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let origin = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let signing_key = SigningKey::from_bytes(&[7; 32]);
+        let record = ConsulAuthorityRecord::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            12,
+            4_000_000_000,
+            &signing_key,
+        )
+        .expect("sign record");
+        let encoded = BASE64.encode(serde_json::to_vec(&record).expect("serialize record"));
+        let value = serde_json::json!([{
+            "Key": "homekhelper/authority/v1/authority/cluster-a",
+            "Value": encoded,
+            "ModifyIndex": 19
+        }]);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let (headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "GET /v1/kv/homekhelper/authority/v1/authority/cluster-a?consistent "
+            ));
+            assert!(
+                headers
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("X-Consul-Token: loopback-token"))
+            );
+            respond(&mut stream, "200 OK", value.to_string().as_bytes()).await;
+        });
+        let client =
+            ConsulQuorumKvClient::for_test_loopback(test_config(origin), Arc::new(FixtureSecrets))
+                .expect("build loopback-only fixture client");
+        let result = client
+            .read_authority("cluster-a", &signing_key.verifying_key())
+            .await
+            .expect("read verified authority");
+        server.await.expect("fixture completes");
+        let result = result.expect("authority entry exists");
+        assert_eq!(result.modify_index, 19);
+        assert_eq!(result.value.authority_epoch, 12);
+        let live_lease = result
+            .value
+            .to_policy_authority_state_at("cluster-a", &signing_key.verifying_key(), 3_999_999_900)
+            .expect("live verified record converts to policy authority state");
+        assert_eq!(live_lease.local_node_id, "node-a");
+        assert!(
+            result
+                .value
+                .to_policy_authority_state_at(
+                    "cluster-a",
+                    &signing_key.verifying_key(),
+                    4_000_000_000
+                )
+                .is_err()
+        );
+        assert!(
+            result
+                .value
+                .to_policy_authority_state_at(
+                    "cluster-b",
+                    &signing_key.verifying_key(),
+                    3_999_999_900
+                )
+                .is_err()
+        );
+        assert!(
+            record
+                .verify("cluster-b", &signing_key.verifying_key())
+                .is_err()
+        );
+    }
+
+    async fn fixture_request_from_stream(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let mut received = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0_u8; 1024];
+            let length = stream.read(&mut chunk).await.expect("read request");
+            assert_ne!(length, 0);
+            received.extend_from_slice(&chunk[..length]);
+            if let Some(index) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8(received[..header_end].to_vec()).expect("headers");
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("content length"))
+            })
+            .unwrap_or(0);
+        while received.len() - header_end < content_length {
+            let mut chunk = [0_u8; 1024];
+            let length = stream.read(&mut chunk).await.expect("read HTTP body");
+            assert_ne!(length, 0, "client closed before sending body");
+            received.extend_from_slice(&chunk[..length]);
+        }
+        (
+            headers,
+            received[header_end..header_end + content_length].to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn authority_cas_is_bound_to_modify_index_and_signed_epoch() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let origin = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let signing_key = SigningKey::from_bytes(&[8; 32]);
+        let record = ConsulAuthorityRecord::sign(
+            "cluster-a".into(),
+            "node-b".into(),
+            13,
+            4_000_000_000,
+            &signing_key,
+        )
+        .expect("sign record");
+        // Exercise a consistent read followed by CAS using one isolated loopback fixture.
+        let expected_body = serde_json::to_vec(&record).expect("serialize record");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept consistent read");
+            let (read_headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(read_headers.starts_with(
+                "GET /v1/kv/homekhelper/authority/v1/authority/cluster-a?consistent "
+            ));
+            let prior = ConsulAuthorityRecord::sign(
+                "cluster-a".into(),
+                "node-a".into(),
+                12,
+                1,
+                &SigningKey::from_bytes(&[8; 32]),
+            )
+            .expect("sign prior record");
+            let prior = BASE64.encode(serde_json::to_vec(&prior).expect("serialize prior"));
+            let response = serde_json::json!([{
+                "Key": "homekhelper/authority/v1/authority/cluster-a",
+                "Value": prior,
+                "ModifyIndex": 19
+            }]);
+            respond(&mut stream, "200 OK", response.to_string().as_bytes()).await;
+            let (mut stream, _) = listener.accept().await.expect("accept CAS write");
+            let (headers, body) = fixture_request_from_stream(&mut stream).await;
+            assert!(
+                headers
+                    .starts_with("PUT /v1/kv/homekhelper/authority/v1/authority/cluster-a?cas=19 ")
+            );
+            assert!(
+                headers
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("X-Consul-Token: loopback-token"))
+            );
+            assert_eq!(body, expected_body);
+            respond(&mut stream, "200 OK", b"true").await;
+        });
+        let client =
+            ConsulQuorumKvClient::for_test_loopback(test_config(origin), Arc::new(FixtureSecrets))
+                .expect("build loopback fixture client");
+        assert!(
+            client
+                .advance_authority(&record, 12, &signing_key.verifying_key())
+                .await
+                .expect("CAS write")
+        );
+        server.await.expect("fixture completes");
+    }
+
+    #[tokio::test]
+    async fn authority_cas_lost_to_concurrent_writer_fails_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let origin = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let signing_key = SigningKey::from_bytes(&[10; 32]);
+        let record = ConsulAuthorityRecord::sign(
+            "cluster-a".into(),
+            "node-b".into(),
+            13,
+            unix_time_seconds().expect("clock") + 60,
+            &signing_key,
+        )
+        .expect("sign next epoch");
+        let server_key = signing_key.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept consistent read");
+            let (headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "GET /v1/kv/homekhelper/authority/v1/authority/cluster-a?consistent "
+            ));
+            let prior = ConsulAuthorityRecord::sign(
+                "cluster-a".into(),
+                "node-a".into(),
+                12,
+                1,
+                &server_key,
+            )
+            .expect("sign prior");
+            let prior = BASE64.encode(serde_json::to_vec(&prior).expect("serialize prior"));
+            let response = serde_json::json!([{
+                "Key": "homekhelper/authority/v1/authority/cluster-a",
+                "Value": prior,
+                "ModifyIndex": 19
+            }]);
+            respond(&mut stream, "200 OK", response.to_string().as_bytes()).await;
+            let (mut stream, _) = listener.accept().await.expect("accept contended CAS");
+            let (headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(
+                headers
+                    .starts_with("PUT /v1/kv/homekhelper/authority/v1/authority/cluster-a?cas=19 ")
+            );
+            respond(&mut stream, "200 OK", b"false").await;
+        });
+        let client =
+            ConsulQuorumKvClient::for_test_loopback(test_config(origin), Arc::new(FixtureSecrets))
+                .expect("build loopback fixture client");
+        assert!(
+            !client
+                .advance_authority(&record, 12, &signing_key.verifying_key())
+                .await
+                .expect("a lost CAS is represented as false")
+        );
+        server.await.expect("fixture completes");
+    }
+
+    #[test]
+    fn transfer_receipt_rejects_binding_replay_and_duplicate_acknowledgements() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let member_a = SigningKey::from_bytes(&[11; 32]);
+        let member_b = SigningKey::from_bytes(&[12; 32]);
+        let member_c = SigningKey::from_bytes(&[13; 32]);
+        let now = unix_time_seconds().expect("clock");
+        let request = super::super::PrimaryTransferFenceRequest {
+            version: 1,
+            cluster_id: "cluster-a".into(),
+            current_primary_id: "node-a".into(),
+            replacement_primary_id: "node-b".into(),
+            next_authority_epoch: 21,
+            operation_id: "transfer-21".into(),
+        };
+        let signed_ack = |node_id: &str, signing_key: &SigningKey| {
+            let mut acknowledgement = super::super::PrimaryTransferMemberAcknowledgement {
+                version: 1,
+                node_id: node_id.into(),
+                cluster_id: request.cluster_id.clone(),
+                current_primary_id: request.current_primary_id.clone(),
+                replacement_primary_id: request.replacement_primary_id.clone(),
+                authority_epoch: request.next_authority_epoch,
+                operation_id: request.operation_id.clone(),
+                issued_at_unix_seconds: now,
+                signature: String::new(),
+            };
+            acknowledgement.signature = encode_hex(
+                &signing_key
+                    .sign(&acknowledgement.signing_bytes())
+                    .to_bytes(),
+            );
+            acknowledgement
+        };
+        let receipt = ConsulTransferReceipt::sign(
+            &request,
+            vec![
+                signed_ack("node-a", &member_a),
+                signed_ack("node-b", &member_b),
+            ],
+            now,
+            &key,
+        )
+        .expect("sign transfer receipt");
+        let enrolled = BTreeMap::from([
+            (
+                "node-a".into(),
+                encode_hex(&member_a.verifying_key().to_bytes()),
+            ),
+            (
+                "node-b".into(),
+                encode_hex(&member_b.verifying_key().to_bytes()),
+            ),
+            (
+                "node-c".into(),
+                encode_hex(&member_c.verifying_key().to_bytes()),
+            ),
+        ]);
+        receipt
+            .verify(&request, &enrolled, now, &key.verifying_key())
+            .expect("verify member majority and transfer receipt");
+        assert!(
+            receipt
+                .verify(&request, &BTreeMap::new(), now, &key.verifying_key())
+                .is_err()
+        );
+        let mut forged = receipt.clone();
+        forged.member_acknowledgements[0].signature = encode_hex(&[0; 64]);
+        assert!(
+            forged
+                .verify(&request, &enrolled, now, &key.verifying_key())
+                .is_err()
+        );
+        let replay = super::super::PrimaryTransferFenceRequest {
+            operation_id: "transfer-replay".into(),
+            ..request.clone()
+        };
+        assert!(
+            receipt
+                .verify(&replay, &enrolled, now, &key.verifying_key())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn production_config_requires_https_and_safe_key_and_secret_references() {
+        let https = ConsulQuorumConfig {
+            api_origin: "https://consul.example:8501".into(),
+            key_prefix: "homekhelper/authority/v1".into(),
+            bearer_secret_key: "consul-token".into(),
+        };
+        https.validate().expect("valid HTTPS config");
+        let mut invalid = https;
+        invalid.api_origin = "http://consul.example:8500".into();
+        assert!(invalid.validate().is_err());
+        invalid.api_origin = "https://consul.example".into();
+        invalid.key_prefix = "homekhelper/../escape".into();
+        assert!(invalid.validate().is_err());
+    }
+}

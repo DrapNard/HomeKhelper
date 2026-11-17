@@ -113,6 +113,15 @@ not consult the authority lease or quorum, and plugin, host-service, and applica
 not universally wrapped in an epoch-aware commit gate. An isolated former primary can therefore
 continue serving local applications and performing effects outside those ACL storage transactions.
 
+`modules/nodes/src/consul_quorum.rs` now contains a bounded, HTTPS-only Consul KV client that reads
+signed authority records consistently, advances epochs with `ModifyIndex` CAS, and stores transfer
+receipts containing enrolled-member acknowledgements. The bearer is fetched from SecretStore; test
+transport accepts HTTP only on loopback. This is a low-level provider building block, not a registered
+`PrimaryQuorumLeaseProvider`: its caller must supply the exact enrolled membership keys, the policy
+lease must be checked for expiry before use, and its receipt is not yet convertible to the helper's
+root-trusted libvirt fencing grant. The five focused loopback/config tests pass, but no cross-node
+Consul service or crash-failover path is enabled.
+
 A purely software quorum protocol could replace physical fencing only for a deliberately narrower
 service whose complete state and effects are all mediated by an epoch-enforcing resource gateway. It
 would need durable majority decisions, a monotonically increasing epoch, fail-closed checks on every
