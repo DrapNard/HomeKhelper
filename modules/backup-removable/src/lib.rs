@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupSource};
+use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupOperationGate, BackupSource};
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
     PluginTier,
@@ -198,6 +198,7 @@ pub struct BackupRemovablePlugin {
     inspector: Arc<dyn RemovableMountInspector>,
     state: RwLock<Option<StateStore>>,
     snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>>,
+    operation_gate: BackupOperationGate,
 }
 
 impl BackupRemovablePlugin {
@@ -221,6 +222,7 @@ impl BackupRemovablePlugin {
             inspector,
             state: RwLock::new(None),
             snapshot_manager: None,
+            operation_gate: BackupOperationGate::default(),
         }
     }
 
@@ -266,6 +268,7 @@ impl BackupRemovablePlugin {
     }
 
     async fn run(&self, id: &str) -> Result<serde_json::Value> {
+        let _operation = self.operation_gate.enter()?;
         let plan = self.plan(id)?;
         if !plan.enabled {
             bail!("removable-media backup plan is disabled")
@@ -1353,6 +1356,7 @@ impl Plugin for BackupRemovablePlugin {
                 self.run(id).await
             }
             "list_versions" => {
+                let _operation = self.operation_gate.enter()?;
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -1380,6 +1384,7 @@ impl Plugin for BackupRemovablePlugin {
                 Ok(serde_json::to_value(versions)?)
             }
             "verify" => {
+                let _operation = self.operation_gate.enter()?;
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -1430,6 +1435,7 @@ impl Plugin for BackupRemovablePlugin {
         if operation != "restore" {
             return self.invoke(operation, input).await;
         }
+        let _operation = self.operation_gate.enter()?;
         let id = input
             .get("id")
             .and_then(serde_json::Value::as_str)

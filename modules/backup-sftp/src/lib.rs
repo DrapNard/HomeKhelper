@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use getrandom::fill as random_fill;
-use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupSource};
+use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupOperationGate, BackupSource};
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
     PluginTier, UiContribution,
@@ -1706,6 +1706,7 @@ pub struct BackupSftpPlugin {
     adapter: Option<Arc<dyn SftpTransferAdapter>>,
     snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>>,
     manifest_key_lock: tokio::sync::Mutex<()>,
+    operation_gate: BackupOperationGate,
 }
 
 impl Default for BackupSftpPlugin {
@@ -1718,6 +1719,7 @@ impl Default for BackupSftpPlugin {
             adapter: None,
             snapshot_manager: None,
             manifest_key_lock: tokio::sync::Mutex::new(()),
+            operation_gate: BackupOperationGate::default(),
         }
     }
 }
@@ -1739,6 +1741,7 @@ impl BackupSftpPlugin {
             adapter: Some(adapter),
             snapshot_manager: None,
             manifest_key_lock: tokio::sync::Mutex::new(()),
+            operation_gate: BackupOperationGate::default(),
         }
     }
 
@@ -1784,6 +1787,7 @@ impl BackupSftpPlugin {
     }
 
     async fn run(&self, id: &str, source: &str, max_bytes: u64) -> Result<SftpTransferReport> {
+        let _operation = self.operation_gate.enter()?;
         if !(1..=MAX_TRANSFER_BYTES).contains(&max_bytes) {
             bail!("SFTP transfer byte limit must be between 1 and {MAX_TRANSFER_BYTES}")
         }
@@ -2062,6 +2066,7 @@ impl BackupSftpPlugin {
         version_id: &str,
         confirmation: &str,
     ) -> Result<()> {
+        let _operation = self.operation_gate.enter()?;
         if !valid_version_id(version_id)
             || confirmation != format!("recover-sftp-staging:{version_id}")
         {
@@ -2108,6 +2113,7 @@ impl BackupSftpPlugin {
     }
 
     async fn versions(&self, id: &str) -> Result<Vec<SftpRemoteVersion>> {
+        let _operation = self.operation_gate.enter()?;
         let plan = self.plan(id)?;
         validate_plan(&plan)?;
         if !plan.enabled {
@@ -2146,6 +2152,7 @@ impl BackupSftpPlugin {
     }
 
     async fn verify_manifest(&self, id: &str, version_id: &str) -> Result<serde_json::Value> {
+        let _operation = self.operation_gate.enter()?;
         if !valid_version_id(version_id) {
             bail!("SFTP version id is invalid")
         }
@@ -2220,6 +2227,7 @@ impl BackupSftpPlugin {
         max_bytes: u64,
         context: &InvocationContext,
     ) -> Result<serde_json::Value> {
+        let _operation = self.operation_gate.enter()?;
         if !valid_version_id(version_id) {
             bail!("SFTP version id is invalid")
         }

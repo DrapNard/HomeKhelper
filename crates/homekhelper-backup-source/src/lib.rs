@@ -15,10 +15,38 @@
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[cfg(unix)]
 pub mod unix_helper;
+
+/// Fail-fast guard for a provider's mutable version store. It prevents overlapping run, verify,
+/// restore, and retention operations from observing or deleting partially published versions.
+#[derive(Clone, Default)]
+pub struct BackupOperationGate(Arc<AtomicBool>);
+
+pub struct BackupOperationLease(Arc<AtomicBool>);
+
+impl BackupOperationGate {
+    pub fn enter(&self) -> Result<BackupOperationLease> {
+        self.0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| anyhow::anyhow!("another backup data operation is already running"))?;
+        Ok(BackupOperationLease(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for BackupOperationLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// One exact managed application volume selected for backup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +355,15 @@ fn canonical_uuid(value: &str) -> bool {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn operation_gate_rejects_overlap_and_reopens_after_drop() {
+        let gate = BackupOperationGate::default();
+        let lease = gate.enter().unwrap();
+        assert!(gate.enter().is_err());
+        drop(lease);
+        assert!(gate.enter().is_ok());
+    }
 
     struct MockSnapshotManager {
         calls: Mutex<Vec<String>>,

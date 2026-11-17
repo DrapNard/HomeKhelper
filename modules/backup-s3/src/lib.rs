@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
-use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupSource};
+use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupOperationGate, BackupSource};
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
     PluginTier, UiContribution,
@@ -144,6 +144,7 @@ pub struct BackupS3Plugin {
     client: Option<Arc<OnceLock<Client>>>,
     custom_ca_pem: Option<Vec<u8>>,
     snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>>,
+    operation_gate: BackupOperationGate,
 }
 
 impl Default for BackupS3Plugin {
@@ -156,6 +157,7 @@ impl Default for BackupS3Plugin {
             client: None,
             custom_ca_pem: None,
             snapshot_manager: None,
+            operation_gate: BackupOperationGate::default(),
         }
     }
 }
@@ -209,6 +211,7 @@ impl BackupS3Plugin {
             client: Some(Arc::new(OnceLock::new())),
             custom_ca_pem,
             snapshot_manager: None,
+            operation_gate: BackupOperationGate::default(),
         })
     }
 
@@ -307,6 +310,7 @@ impl BackupS3Plugin {
     }
 
     async fn run(&self, id: &str, source: &str) -> Result<S3TransferReport> {
+        let _operation = self.operation_gate.enter()?;
         let plan = self.plan(id)?;
         validate_plan(&plan)?;
         if !plan.enabled {
@@ -444,6 +448,7 @@ impl BackupS3Plugin {
     }
 
     async fn versions(&self, id: &str) -> Result<Vec<S3BackupVersion>> {
+        let _operation = self.operation_gate.enter()?;
         let plan = self.plan(id)?;
         validate_plan(&plan)?;
         let endpoint = endpoint_from_plan(&plan)?;
@@ -502,6 +507,7 @@ impl BackupS3Plugin {
     }
 
     async fn verify(&self, id: &str, version: &str) -> Result<serde_json::Value> {
+        let _operation = self.operation_gate.enter()?;
         if !valid_version(version) {
             bail!("S3 backup version id is invalid")
         }
@@ -572,6 +578,7 @@ impl BackupS3Plugin {
         destination: &str,
         context: &InvocationContext,
     ) -> Result<serde_json::Value> {
+        let _operation = self.operation_gate.enter()?;
         if !valid_version(version) {
             bail!("S3 backup version id is invalid")
         }
