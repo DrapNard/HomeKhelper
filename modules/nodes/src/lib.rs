@@ -5156,7 +5156,7 @@ impl Plugin for NodesPlugin {
             PluginOperation {
                 id: "start_graceful_handover".into(),
                 title: "Hand over primary leadership".into(),
-                description: "Voluntary online handover. Requires every active enrolled member to durably prepare and sign the same membership epoch; the current primary demotes itself before publishing the commit. This does not provide crash failover.".into(),
+                description: "Voluntary online handover. Every active enrolled member must prepare and sign the same membership epoch. The old primary commits its demotion before sending the certificate. If it crashes before any peer receives that certificate, recovery requires restoring its durable state. This does not provide crash failover.".into(),
                 kind: OperationKind::Command,
                 capability: "nodes.handover.manage".into(),
                 input_example: serde_json::json!({"replacement_primary_id":"home-secondary"}),
@@ -5180,7 +5180,7 @@ impl Plugin for NodesPlugin {
             PluginOperation {
                 id: "repair_graceful_handover".into(),
                 title: "Repair handover propagation".into(),
-                description: "Idempotently re-send the durable commit certificate to members that did not receive it. Any member with the committed journal may repair propagation.".into(),
+                description: "Idempotently re-send the durable commit certificate to members that did not receive it. A node can repair only if it retained that certificate; if the old primary crashed before any peer received it, restore the old primary's durable state first.".into(),
                 kind: OperationKind::Command,
                 capability: "nodes.handover.manage".into(),
                 input_example: serde_json::json!({}),

@@ -33,9 +33,9 @@ impl NodesPrimarySecondaryPlugin {
         }
     }
 
-    /// Leadership is deliberately fixed until the cluster has a real, independently enforced
-    /// fencing provider. Local SQLite state cannot safely arbitrate authority after a partition:
-    /// two isolated nodes could otherwise both believe they are the primary.
+    /// Crash failover is deliberately unavailable until an independently enforced durable quorum
+    /// and fencing provider exist. The separate graceful online handover is unanimous but has a
+    /// recovery window if the old primary crashes before peers receive its committed certificate.
     fn leadership_status(&self) -> Result<serde_json::Value> {
         let readiness = self.authority_registry.readiness()?;
         Ok(serde_json::json!({
@@ -44,9 +44,8 @@ impl NodesPrimarySecondaryPlugin {
             "manual_fencing_first": true,
             "graceful_handover_supported": true,
             "graceful_handover_mode": "online_unanimous_prepare_commit",
-            "crash_failover_supported": false,
-            "graceful_handover_supported": true,
-            "graceful_handover_mode": "online_unanimous_prepare_commit",
+            "graceful_handover_crash_window": "after_local_commit_before_peer_certificate_delivery",
+            "graceful_handover_recovery": "restore_old_primary_state_then_repair",
             "crash_failover_supported": false,
             "transfer_supported": readiness.transfer_supported,
             "transfer_state": readiness.transfer_state,
@@ -123,7 +122,7 @@ impl Plugin for NodesPrimarySecondaryPlugin {
         vec![PluginOperation {
             id: "status".into(),
             title: "Primary-secondary status".into(),
-            description: "Show the fixed policy authority and failover readiness. Transfer stays disabled until durable fencing, quorum, persistent activation, and member rollout are implemented.".into(),
+            description: "Show policy authority and transfer readiness. Online unanimous handover is available but has a crash-recovery window; crash failover remains disabled until durable quorum, fencing, and member activation exist.".into(),
             kind: OperationKind::Query,
             capability: "nodes.view".into(),
             input_example: serde_json::json!({}),
@@ -200,6 +199,14 @@ mod tests {
             "online_unanimous_prepare_commit"
         );
         assert_eq!(status["leadership"]["crash_failover_supported"], false);
+        assert_eq!(
+            status["leadership"]["graceful_handover_crash_window"],
+            "after_local_commit_before_peer_certificate_delivery"
+        );
+        assert_eq!(
+            status["leadership"]["graceful_handover_recovery"],
+            "restore_old_primary_state_then_repair"
+        );
         assert_eq!(status["leadership"]["transfer_supported"], false);
         assert_eq!(
             status["leadership"]["transfer_state"],
