@@ -279,3 +279,21 @@ Keep the previously verified portable package until the new live recovery key ha
 export and verify a replacement package. The old live recovery key stops working after rotation.
 A copy of a package or live vault plus its external recovery key grants access to its secrets; keep
 them protected separately.
+
+If the live dual-wrapped vault remains on disk but its TPM wrapper is missing or belongs to a lost
+TPM, provision the replacement host's TPM wrapper directly from the external recovery key. Stop
+the daemon first; this writes only a replacement wrapper and leaves the encrypted secret records
+and recovery wrapper untouched:
+
+```sh
+sudo systemctl stop homekhelperd
+sudo -u homekhelper homectl secret recovery-tpm-rebind \
+  --state-path /var/lib/homekhelper/homekhelper.db \
+  < /secure/offline/homekhelper-recovery.key
+sudo systemctl start homekhelperd
+```
+
+The command stages and decrypt-verifies the new TPM credential before atomically publishing it,
+then verifies that both wrappers contain the same DEK. A wrong recovery key or unusable replacement
+TPM leaves the existing recovery wrapper available. This applies only to the versioned dual-wrapped
+format; legacy `.cred` stores still require an earlier recovery export.

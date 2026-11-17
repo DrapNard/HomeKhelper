@@ -129,6 +129,12 @@ enum SecretCommand {
         #[arg(long, default_value = "./homekhelper.db")]
         state_path: PathBuf,
     },
+    /// Recreate the live TPM wrapper from the external recovery key; the key is read from stdin.
+    RecoveryTpmRebind {
+        /// Database path used by the daemon; its parent contains the SecretStore directory.
+        #[arg(long, default_value = "./homekhelper.db")]
+        state_path: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -889,6 +895,15 @@ async fn main() -> Result<()> {
                 "rotated live TPM vault recovery wrapper in {}",
                 root.display()
             );
+        }
+        Command::Secret {
+            command: SecretCommand::RecoveryTpmRebind { state_path },
+        } => {
+            require_secret_store_owner(&state_path)?;
+            let recovery_key = read_recovery_key_stdin()?;
+            let root = secret_store_root(&state_path);
+            RecoverableTpmVaultStore::rebind_tpm_wrapper(&root, &recovery_key)?;
+            eprintln!("rebound the SecretStore TPM wrapper in {}", root.display());
         }
         Command::App {
             command:
@@ -1726,6 +1741,21 @@ mod tests {
             live_rotation.command,
             Command::Secret {
                 command: SecretCommand::RecoveryKeyRotate { .. }
+            }
+        ));
+
+        let tpm_rebind = Cli::try_parse_from([
+            "homectl",
+            "secret",
+            "recovery-tpm-rebind",
+            "--state-path",
+            "/var/lib/homekhelper/homekhelper.db",
+        ])
+        .unwrap();
+        assert!(matches!(
+            tpm_rebind.command,
+            Command::Secret {
+                command: SecretCommand::RecoveryTpmRebind { .. }
             }
         ));
     }
