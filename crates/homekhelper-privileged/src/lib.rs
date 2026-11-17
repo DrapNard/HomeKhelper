@@ -3419,6 +3419,7 @@ fn validate_container_volumes(volumes: &[ContainerVolume]) -> Result<()> {
         bail!("too many managed container volumes")
     }
     let mut names = std::collections::BTreeSet::new();
+    let mut mount_paths = std::collections::BTreeSet::new();
     for volume in volumes {
         if !valid_managed_volume_identifier(&volume.name)
             || !names.insert(&volume.name)
@@ -3430,7 +3431,12 @@ fn validate_container_volumes(volumes: &[ContainerVolume]) -> Result<()> {
             || volume.mount_path == "/"
             || volume.mount_path.len() > 512
             || volume.mount_path.contains("//")
-            || volume.mount_path.split('/').any(|part| part == "..")
+            || volume.mount_path.ends_with('/')
+            || volume
+                .mount_path
+                .split('/')
+                .any(|part| matches!(part, "." | ".."))
+            || !mount_paths.insert(&volume.mount_path)
         {
             bail!("managed container volume is invalid")
         }
@@ -7024,6 +7030,25 @@ mod tests {
         };
         assert!(validate_container_volumes(std::slice::from_ref(&safe)).is_ok());
         assert!(validate_container_volumes(&[safe.clone(), safe]).is_err());
+        assert!(
+            validate_container_volumes(&[
+                ContainerVolume {
+                    name: "config".into(),
+                    mount_path: "/var/lib/app".into(),
+                    read_only: false,
+                    storage_root: None,
+                    btrfs_compression: None,
+                },
+                ContainerVolume {
+                    name: "state".into(),
+                    mount_path: "/var/lib/app".into(),
+                    read_only: false,
+                    storage_root: None,
+                    btrfs_compression: None,
+                },
+            ])
+            .is_err()
+        );
         for invalid_name in [
             ".",
             "..",
@@ -7061,6 +7086,18 @@ mod tests {
             }])
             .is_err()
         );
+        for mount_path in ["/var/lib/app/", "/var/./lib/app"] {
+            assert!(
+                validate_container_volumes(&[ContainerVolume {
+                    name: "app-data".into(),
+                    mount_path: mount_path.into(),
+                    read_only: false,
+                    storage_root: None,
+                    btrfs_compression: None,
+                }])
+                .is_err()
+            );
+        }
     }
 
     #[test]

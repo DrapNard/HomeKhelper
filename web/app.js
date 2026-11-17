@@ -9030,12 +9030,20 @@ function composeReconciliationEntry(previous, desired, stacks) {
 
 function composeProxyPublicationInputs(item, configuration) {
   if (!configuration?.enabled) return [];
-  const publishedPort = catalogPublishedPorts(item.next.package?.deployment || {}).find(
+  const publishedPorts = catalogPublishedPorts(item.next.package?.deployment || {}).filter(
     (port) => port.protocol === 'tcp',
   );
-  if (!publishedPort) {
+  if (!publishedPorts.length) {
     throw new Error(`${item.id} has no published host port for a reverse-proxy route.`);
   }
+  const selectedHostPort = configuration.upstreamPort ?? publishedPorts[0].host_port;
+  const matchingPorts = publishedPorts.filter((port) => port.host_port === selectedHostPort);
+  if (matchingPorts.length !== 1) {
+    throw new Error(
+      `${item.id} must select one unambiguous published TCP port for its reverse-proxy route.`,
+    );
+  }
+  const [publishedPort] = matchingPorts;
   const providerId = configuration.providerId;
   if (!['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'].includes(providerId)) {
     throw new Error('Choose an installed Caddy or Traefik provider.');
@@ -9168,7 +9176,8 @@ function renderComposeProxyFields(item) {
   legend.textContent = 'Reverse proxy';
   const hint = document.createElement('p');
   hint.className = 'hint';
-  hint.textContent = `Optional. The route targets the first published port (${publishedPorts[0].host_port}). External HTTPS publication requires an explicitly selected public DNS provider and applies DNS before the proxy route.`;
+  hint.textContent =
+    'Optional. Choose the published TCP port that serves this app. External HTTPS publication requires an explicitly selected public DNS provider and applies DNS before the proxy route.';
   const enabled = document.createElement('input');
   enabled.type = 'checkbox';
   const enabledLabel = document.createElement('label');
@@ -9177,6 +9186,18 @@ function renderComposeProxyFields(item) {
     enabled,
     document.createTextNode(' Publish this service through reverse proxy'),
   );
+  const upstreamPort = document.createElement('select');
+  upstreamPort.name = 'proxy_upstream_port';
+  for (const port of publishedPorts) {
+    const option = document.createElement('option');
+    option.value = String(port.host_port);
+    option.textContent = `${port.host_port} → ${port.container_port} (${port.protocol.toUpperCase()})`;
+    upstreamPort.append(option);
+  }
+  const upstreamPortLabel = document.createElement('label');
+  upstreamPortLabel.className = 'ui-field';
+  upstreamPortLabel.textContent = 'Published app port';
+  upstreamPortLabel.append(upstreamPort);
   const provider = document.createElement('select');
   for (const [id, name] of providers) {
     const option = document.createElement('option');
@@ -9221,9 +9242,18 @@ function renderComposeProxyFields(item) {
     '',
     { placeholder: '203.0.113.10' },
   );
-  const fields = [providerLabel, exposureLabel, hostname, vpnBind, externalBind, publicAddress];
+  const fields = [
+    upstreamPortLabel,
+    providerLabel,
+    exposureLabel,
+    hostname,
+    vpnBind,
+    externalBind,
+    publicAddress,
+  ];
   const updateVisibility = () => {
     for (const field of fields) field.hidden = !enabled.checked;
+    upstreamPort.required = enabled.checked;
     hostname.querySelector('input').required = enabled.checked;
     vpnBind.hidden = !enabled.checked || exposure.value === 'external';
     vpnBind.querySelector('input').required = enabled.checked && exposure.value !== 'external';
@@ -9241,6 +9271,7 @@ function renderComposeProxyFields(item) {
     enabled,
     read: () => ({
       enabled: enabled.checked,
+      upstreamPort: Number(upstreamPort.value),
       providerId: provider.value,
       exposure: exposure.value,
       hostname: hostname.querySelector('input').value.trim(),

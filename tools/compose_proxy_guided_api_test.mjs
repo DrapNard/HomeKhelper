@@ -80,6 +80,7 @@ function chooseThroughGuidedEditor(appId, providerId, exposure) {
         deployment: {
           ports: [
             { host_port: 18080, container_port: 8080, protocol: 'tcp' },
+            { host_port: 19090, container_port: 9090, protocol: 'tcp' },
             { host_port: 5353, container_port: 5353, protocol: 'udp' },
           ],
         },
@@ -95,8 +96,9 @@ function chooseThroughGuidedEditor(appId, providerId, exposure) {
   inputs[2].value = '100.64.0.10';
   inputs[3].value = '0.0.0.0';
   inputs[4].value = '203.0.113.10';
-  selects[0].value = providerId;
-  selects[1].value = exposure;
+  selects[0].value = '19090';
+  selects[1].value = providerId;
+  selects[2].value = exposure;
   const configuration = editor.read();
   const itemForRoutes = { id: appId, next: item.next };
   return {
@@ -212,7 +214,7 @@ for (const providerId of providers) {
     const guided = chooseThroughGuidedEditor(appId, providerId, exposure);
     assert.ok(guided.configuration.enabled);
     assert.equal(guided.publications[0].provider_id, providerId);
-    assert.equal(guided.publications[0].upstream_port, 18080);
+    assert.equal(guided.publications[0].upstream_port, 19090);
     assert.equal(
       guided.publications.length,
       exposure === 'both' ? 2 : 1,
@@ -251,5 +253,29 @@ for (const providerId of providers) {
     assert.equal(fixture.exposureApplyCount(), exposure === 'vpn' ? 0 : 1);
   }
 }
+
+const invalidPortItem = {
+  id: 'compose-invalid-port',
+  next: {
+    package: {
+      deployment: {
+        ports: [{ host_port: 18080, container_port: 8080, protocol: 'tcp' }],
+      },
+    },
+  },
+};
+assert.throws(
+  () =>
+    context.composeProxyPublicationInputs(invalidPortItem, {
+      enabled: true,
+      upstreamPort: 19090,
+      providerId: providers[0],
+      exposure: 'vpn',
+      hostname: 'web.example.test',
+      vpnBind: '100.64.0.10',
+    }),
+  /unambiguous published TCP port/,
+  'a stale selected port is rejected instead of publishing the wrong service port',
+);
 
 console.log('Compose proxy guided/API fixture: Caddy and Traefik VPN, external HTTPS, both, and rollback passed.');

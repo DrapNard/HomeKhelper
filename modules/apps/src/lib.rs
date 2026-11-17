@@ -415,8 +415,12 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             return Err(anyhow!("Compose service has too many ports"));
         }
         let mut volumes = Vec::with_capacity(service.volumes.len());
+        let mut mount_paths = BTreeSet::new();
         for volume in service.volumes {
             let mut volume = parse_compose_managed_volume(&volume)?;
+            if !mount_paths.insert(volume.mount_path.clone()) {
+                bail!("Compose service maps multiple managed volumes to one container path")
+            }
             if !declared_volumes.contains(&volume.name) {
                 return Err(anyhow!(
                     "Compose service references an undeclared managed volume"
@@ -1033,6 +1037,7 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
     }
 
     let mut volume_names = BTreeSet::new();
+    let mut volume_mount_paths = BTreeSet::new();
     let mut apfs_ids = BTreeSet::new();
     for volume in &deployment.volumes {
         if let Some(apfs) = &volume.apfs {
@@ -1047,6 +1052,7 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         if !portable_identifier(&volume.name)
             || !volume_names.insert(&volume.name)
             || !valid_container_path(&volume.mount_path)
+            || !volume_mount_paths.insert(&volume.mount_path)
             || volume
                 .storage_root
                 .as_deref()
@@ -1156,11 +1162,12 @@ fn valid_container_path(value: &str) -> bool {
         && value.len() <= 512
         && value.starts_with('/')
         && !value.contains('\0')
-        && !value.split('/').any(|segment| segment == "..")
-        && !matches!(
-            value,
-            "/proc" | "/proc/" | "/sys" | "/sys/" | "/dev" | "/dev/"
-        )
+        && !value.contains("//")
+        && !value.ends_with('/')
+        && !value
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
+        && !matches!(value, "/proc" | "/sys" | "/dev")
 }
 
 fn valid_environment_name(value: &str) -> bool {
@@ -1756,6 +1763,24 @@ mod tests {
         unsafe_package.deployment.as_mut().unwrap().volumes[0].mount_path = "/proc".into();
         assert!(validate_app_package(&unsafe_package).is_err());
 
+        let mut colliding_volumes = package.clone();
+        colliding_volumes
+            .deployment
+            .as_mut()
+            .unwrap()
+            .volumes
+            .push(ManagedVolume {
+                name: "app-state".into(),
+                mount_path: "/var/lib/app".into(),
+                read_only: false,
+                storage_root: None,
+                btrfs_compression: None,
+                apfs: None,
+            });
+        assert!(validate_app_package(&colliding_volumes).is_err());
+        assert!(!valid_container_path("/var/lib/app/"));
+        assert!(!valid_container_path("/var/./lib/app"));
+
         unsafe_package = package;
         unsafe_package
             .deployment
@@ -2277,6 +2302,10 @@ mod tests {
         assert!(import.services[0].volumes[0].read_only);
         let undeclared = managed_volume.replace("volumes:\n  app-data: {}\n", "");
         assert!(parse_compose_subset(&undeclared).is_err());
+        let colliding_volumes = format!(
+            "services:\n  web:\n    image: {image}\n    volumes: [\"config:/var/lib/web\", \"state:/var/lib/web\"]\nvolumes:\n  config: {{}}\n  state: {{}}\n"
+        );
+        assert!(parse_compose_subset(&colliding_volumes).is_err());
 
         let unsafe_document =
             format!("services:\n  web:\n    image: {image}\n    privileged: true\n");
