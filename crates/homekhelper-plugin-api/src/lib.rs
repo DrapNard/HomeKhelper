@@ -2166,6 +2166,27 @@ pub struct PluginContext {
 pub trait InvocationAuthorizer: Send + Sync {
     async fn can(&self, resource: &str, action: &str) -> Result<bool>;
 
+    /// Schedule a bounded, one-shot plugin command for the current subject. Scheduling is
+    /// default-deny; the API implementation must validate the target operation and ACL.
+    async fn schedule_plugin_operation(
+        &self,
+        _request: PluginOperationScheduleRequest,
+    ) -> Result<String> {
+        Err(anyhow!("scheduled plugin operations are unavailable"))
+    }
+
+    /// Cancel a job owned by the current subject. Implementations must not permit cross-user
+    /// cancellation. Cancellation is default-deny for authorizers that do not implement it.
+    async fn cancel_scheduled_plugin_operation(&self, _job_id: &str) -> Result<()> {
+        Err(anyhow!("scheduled plugin operations are unavailable"))
+    }
+
+    /// Return whether a pending operation belongs to the current user. The result intentionally
+    /// exposes only presence, never another user's identifier or job payload.
+    async fn scheduled_plugin_operation_pending(&self, _job_id: &str) -> Result<bool> {
+        Err(anyhow!("scheduled plugin operation status is unavailable"))
+    }
+
     /// Evaluate a nested authorization check with the same immutable, server-verified request
     /// context that was used at the API boundary. Implementations may ignore it only when their
     /// policy backend has no contextual rules. The context is never deserialized from plugin
@@ -2178,6 +2199,35 @@ pub trait InvocationAuthorizer: Send + Sync {
     ) -> Result<bool> {
         self.can(resource, action).await
     }
+}
+
+/// A request from plugin code to run one declared command once in the future. The invoking
+/// plugin does not choose an owner, resource, or capability; those are resolved and authorized
+/// by the host from the selected plugin operation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginOperationScheduleRequest {
+    pub plugin_id: String,
+    pub operation_id: String,
+    pub input: serde_json::Value,
+    pub run_at_unix: u64,
+}
+
+/// Strict persisted job payload. Host code derives resource and capability from the registered
+/// operation both when accepting a schedule and immediately before execution.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledPluginOperation {
+    pub version: u32,
+    pub plugin_id: String,
+    pub operation_id: String,
+    pub resource: String,
+    pub capability: String,
+    pub input: serde_json::Value,
+}
+
+impl ScheduledPluginOperation {
+    pub const VERSION: u32 = 1;
 }
 
 /// A nested resource check requested by a plugin before its operation executes. The API resolves
@@ -2340,6 +2390,27 @@ impl InvocationContext {
             .await
     }
 
+    /// Request a one-shot scheduled operation through the central host authorizer. The returned
+    /// identifier can be retained by the plugin for later cancellation by the same user.
+    pub async fn schedule_plugin_operation(
+        &self,
+        request: PluginOperationScheduleRequest,
+    ) -> Result<String> {
+        self.authorizer.schedule_plugin_operation(request).await
+    }
+
+    pub async fn cancel_scheduled_plugin_operation(&self, job_id: &str) -> Result<()> {
+        self.authorizer
+            .cancel_scheduled_plugin_operation(job_id)
+            .await
+    }
+
+    pub async fn scheduled_plugin_operation_pending(&self, job_id: &str) -> Result<bool> {
+        self.authorizer
+            .scheduled_plugin_operation_pending(job_id)
+            .await
+    }
+
     /// Read immutable request attributes verified by the host, such as the source IP. Plugins
     /// may use these for request scoping or diagnostics, but callers cannot supply or mutate them.
     pub fn trusted_context(&self) -> &TrustedPolicyContext {
@@ -2367,6 +2438,11 @@ pub trait Plugin: Send + Sync {
     }
     fn operations(&self) -> Vec<PluginOperation> {
         Vec::new()
+    }
+    /// Explicitly opt a command into host-managed one-shot scheduling. Operations are not
+    /// schedulable unless they are declared as commands and this method returns true.
+    fn allows_scheduled_operation(&self, _operation: &str) -> bool {
+        false
     }
     /// Optional schema for an operation's untrusted JSON input. The host validates declared
     /// schemas before resource resolution or invocation. `None` preserves the legacy contract.

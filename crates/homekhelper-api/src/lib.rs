@@ -18,7 +18,7 @@ use homekhelper_auth::{
     AuthService, BrowserSession, HostAccessPolicy, HostAccessToken, SecondFactorRequirement,
     Session, Subject, UserUpdate,
 };
-use homekhelper_core::{AclRule, Core, PolicyRequest};
+use homekhelper_core::{AclRule, Core, PolicyRequest, ScheduledJob};
 use homekhelper_oidc::{OidcHttpClient, OidcProviderConfig, OidcService};
 use homekhelper_oidc_provider::{
     AuthorizationRequest as ProviderAuthorizationRequest, OidcProviderService, RegisterClient,
@@ -27,7 +27,8 @@ use homekhelper_oidc_provider::{
 use homekhelper_plugin_api::{
     FileOpenAccess, FileOpenTarget, InvocationAuthorizationDecision,
     InvocationAuthorizationRequest, InvocationAuthorizer, InvocationContext,
-    MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, TrustedPolicyContext, UiContribution,
+    MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, PluginOperationScheduleRequest,
+    ScheduledPluginOperation, TrustedPolicyContext, UiContribution,
 };
 use homekhelper_webauthn::PasskeyService;
 use serde::{Deserialize, Serialize};
@@ -453,6 +454,9 @@ const MAX_APP_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROXY_HEADER_COUNT: usize = 64;
 const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
 const PROXY_SERVICE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_SCHEDULED_JOBS_PER_USER: usize = 64;
+const MAX_SCHEDULE_AHEAD_SECONDS: u64 = 366 * 24 * 60 * 60;
+const MAX_SCHEDULED_OPERATION_INPUT_BYTES: usize = 8 * 1024;
 // This header is stripped and rebuilt by `trusted_request_context` for every routed request. It
 // is never accepted from the network as evidence of client identity.
 const TRUSTED_SOURCE_IP_HEADER: &str = "x-homekhelper-trusted-source-ip";
@@ -471,6 +475,16 @@ struct LoginThrottleEntry {
 struct ApiInvocationAuthorizer {
     core: Arc<Core>,
     subject: Subject,
+}
+
+/// Construct the central, server-side policy authorizer for a trusted internal invocation such
+/// as the scheduled-operation dispatcher. Callers must supply a locally resolved subject; this
+/// authorizer reloads the enabled account before scheduling and evaluates current ACL policy.
+pub fn core_invocation_authorizer(
+    core: Arc<Core>,
+    subject: Subject,
+) -> Arc<dyn InvocationAuthorizer> {
+    Arc::new(ApiInvocationAuthorizer { core, subject })
 }
 
 #[async_trait]
@@ -500,6 +514,244 @@ impl InvocationAuthorizer for ApiInvocationAuthorizer {
             .await
             .allowed)
     }
+
+    async fn schedule_plugin_operation(
+        &self,
+        request: PluginOperationScheduleRequest,
+    ) -> anyhow::Result<String> {
+        let user = self.core.auth.user_by_id(self.subject.id)?;
+        anyhow::ensure!(user.enabled, "disabled users cannot schedule operations");
+        anyhow::ensure!(
+            request.run_at_unix > scheduler_now_unix()
+                && request.run_at_unix
+                    <= scheduler_now_unix().saturating_add(MAX_SCHEDULE_AHEAD_SECONDS),
+            "scheduled time must be in the future and within one year"
+        );
+        anyhow::ensure!(
+            request.plugin_id.len() <= 128
+                && request.operation_id.len() <= 128
+                && !request.plugin_id.is_empty()
+                && !request.operation_id.is_empty()
+                && request.plugin_id.is_ascii()
+                && request.operation_id.is_ascii()
+                && !request
+                    .plugin_id
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control())
+                && !request
+                    .operation_id
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control()),
+            "scheduled operation identifier is invalid"
+        );
+        let plugin = self
+            .core
+            .plugins
+            .get(&request.plugin_id)
+            .ok_or_else(|| anyhow::anyhow!("scheduled plugin is unavailable"))?;
+        anyhow::ensure!(
+            plugin.allows_scheduled_operation(&request.operation_id),
+            "plugin operation has not opted into scheduling"
+        );
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == request.operation_id)
+            .ok_or_else(|| anyhow::anyhow!("scheduled operation is unavailable"))?;
+        anyhow::ensure!(
+            matches!(operation.kind, OperationKind::Command),
+            "only command operations can be scheduled"
+        );
+        anyhow::ensure!(
+            !operation_requires_administrator_elevation(
+                &request.plugin_id,
+                &request.operation_id,
+                &request.input
+            ),
+            "administrator-elevated operations cannot be scheduled"
+        );
+        anyhow::ensure!(
+            serde_json::to_vec(&request.input)?.len() <= MAX_SCHEDULED_OPERATION_INPUT_BYTES,
+            "scheduled operation input exceeds its bound"
+        );
+        if let Some(schema) = plugin.operation_input_schema(&request.operation_id) {
+            homekhelper_plugin_api::validate_operation_input(&schema, &request.input)?;
+        }
+        let resource = plugin.operation_resource(&request.operation_id, &request.input)?;
+        anyhow::ensure!(
+            resource.len() <= 512 && operation.capability.len() <= 128,
+            "scheduled operation authorization scope is too large"
+        );
+        let subject = Subject {
+            id: user.id,
+            username: user.username.clone(),
+            groups: user.groups,
+            roles: user.roles,
+            capabilities: user.capabilities,
+        };
+        let decision = self
+            .core
+            .policy
+            .evaluate(
+                &subject,
+                &PolicyRequest {
+                    resource: resource.clone(),
+                    action: operation.capability.clone(),
+                    context: BTreeMap::new(),
+                },
+            )
+            .await;
+        if !decision.allowed {
+            let _ = self.core.audit.record(
+                &subject.username,
+                &resource,
+                "scheduler.schedule",
+                false,
+                "current ACL denied scheduled operation",
+            );
+            anyhow::bail!("current ACL denies this scheduled operation")
+        }
+        let owner = subject.id.to_string();
+        let owner_jobs = self
+            .core
+            .scheduler
+            .jobs()?
+            .iter()
+            .filter(|job| job.owner == owner)
+            .count();
+        anyhow::ensure!(
+            owner_jobs < MAX_SCHEDULED_JOBS_PER_USER,
+            "per-user scheduled job limit reached"
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let payload = ScheduledPluginOperation {
+            version: ScheduledPluginOperation::VERSION,
+            plugin_id: request.plugin_id,
+            operation_id: request.operation_id,
+            resource: resource.clone(),
+            capability: operation.capability,
+            input: request.input,
+        };
+        let job = ScheduledJob {
+            id: id.clone(),
+            owner,
+            run_at_unix: request.run_at_unix,
+            payload: serde_json::to_value(payload)?,
+        };
+        self.core.audit.record(
+            &subject.username,
+            &resource,
+            "scheduler.schedule.intent",
+            true,
+            "authorized schedule intent recorded before persistence",
+        )?;
+        if let Err(error) = self.core.scheduler.schedule(job) {
+            self.core.audit.record(
+                &subject.username,
+                &resource,
+                "scheduler.schedule.result",
+                false,
+                "scheduler rejected the authorized schedule request",
+            )?;
+            return Err(error).context("persist scheduled plugin operation");
+        }
+        self.core.audit.record(
+            subject.username,
+            resource,
+            "scheduler.schedule.result",
+            true,
+            "user-authorized one-shot plugin operation persisted",
+        )?;
+        Ok(id)
+    }
+
+    async fn cancel_scheduled_plugin_operation(&self, job_id: &str) -> anyhow::Result<()> {
+        let user = self.core.auth.user_by_id(self.subject.id)?;
+        anyhow::ensure!(
+            user.enabled,
+            "disabled users cannot cancel scheduled operations"
+        );
+        let owner = user.id.to_string();
+        let job = self
+            .core
+            .scheduler
+            .jobs()?
+            .into_iter()
+            .find(|job| job.id == job_id)
+            .ok_or_else(|| anyhow::anyhow!("scheduled job does not exist"))?;
+        anyhow::ensure!(job.owner == owner, "scheduled job belongs to another user");
+        let payload: ScheduledPluginOperation = serde_json::from_value(job.payload)?;
+        anyhow::ensure!(
+            payload.version == ScheduledPluginOperation::VERSION,
+            "scheduled job payload version is unsupported"
+        );
+        self.core.audit.record(
+            &user.username,
+            &payload.resource,
+            "scheduler.cancel.intent",
+            true,
+            "owner cancellation intent recorded before mutation",
+        )?;
+        if let Err(error) = self.core.scheduler.cancel(job_id) {
+            self.core.audit.record(
+                &user.username,
+                &payload.resource,
+                "scheduler.cancel.result",
+                false,
+                "scheduler rejected the cancellation request",
+            )?;
+            return Err(error).context("cancel scheduled plugin operation");
+        }
+        self.core.audit.record(
+            user.username,
+            payload.resource,
+            "scheduler.cancel.result",
+            true,
+            "job cancelled by its owner",
+        )?;
+        Ok(())
+    }
+
+    async fn scheduled_plugin_operation_pending(&self, job_id: &str) -> anyhow::Result<bool> {
+        let user = self.core.auth.user_by_id(self.subject.id)?;
+        anyhow::ensure!(
+            user.enabled,
+            "disabled users cannot inspect scheduled operations"
+        );
+        anyhow::ensure!(
+            !job_id.is_empty()
+                && job_id.len() <= 128
+                && job_id.is_ascii()
+                && !job_id.bytes().any(|byte| byte.is_ascii_control()),
+            "scheduled job identifier is invalid"
+        );
+        let Some(job) = self
+            .core
+            .scheduler
+            .jobs()?
+            .into_iter()
+            .find(|job| job.id == job_id)
+        else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            job.owner == user.id.to_string(),
+            "scheduled job belongs to another user"
+        );
+        let payload: ScheduledPluginOperation = serde_json::from_value(job.payload)?;
+        anyhow::ensure!(
+            payload.version == ScheduledPluginOperation::VERSION,
+            "scheduled job payload version is unsupported"
+        );
+        Ok(true)
+    }
+}
+
+fn scheduler_now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 #[derive(Debug)]
@@ -6519,7 +6771,7 @@ fn ensure_file_opener_extension(path: &str, extensions: &[String]) -> anyhow::Re
     Ok(())
 }
 
-fn operation_requires_administrator_elevation(
+pub fn operation_requires_administrator_elevation(
     plugin_id: &str,
     operation_id: &str,
     input: &serde_json::Value,
@@ -6540,7 +6792,12 @@ fn operation_requires_administrator_elevation(
         || (plugin_id == "network.external-exposure"
             && matches!(
                 operation_id,
-                "apply_nat" | "apply_firewall" | "rollback_firewall" | "apply" | "disable"
+                "apply_nat"
+                    | "apply_firewall"
+                    | "rollback_firewall"
+                    | "apply"
+                    | "disable"
+                    | "enable_pcp_auto_renew"
             ))
         || (plugin_id == "vpn.wireguard" && matches!(operation_id, "apply_plan" | "stop_interface"))
         || (plugin_id == "vpn.openvpn"
@@ -7517,6 +7774,347 @@ mod tests {
     struct StaticInvocationAuthorizer {
         results: BTreeMap<(String, String), bool>,
         calls: Mutex<Vec<(String, String)>>,
+    }
+
+    struct SchedulerOptInFixture {
+        plugin_id: &'static str,
+        operation_id: &'static str,
+        opted_in: bool,
+    }
+
+    #[async_trait]
+    impl Plugin for SchedulerOptInFixture {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: self.plugin_id.into(),
+                name: "Scheduler fixture".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![PluginOperation {
+                id: self.operation_id.into(),
+                title: "Scheduled fixture operation".into(),
+                description: "Test only".into(),
+                kind: OperationKind::Command,
+                capability: if self.plugin_id == "network.external-exposure" {
+                    "network.exposure.apply".into()
+                } else {
+                    "scheduler.test.run".into()
+                },
+                input_example: serde_json::json!({}),
+            }]
+        }
+
+        fn allows_scheduled_operation(&self, operation: &str) -> bool {
+            self.opted_in && operation == self.operation_id
+        }
+
+        async fn invoke(
+            &self,
+            _operation: &str,
+            _input: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::json!({"ok": true}))
+        }
+    }
+
+    fn scheduler_authorizer(core: Arc<Core>, subject: Subject) -> ApiInvocationAuthorizer {
+        ApiInvocationAuthorizer { core, subject }
+    }
+
+    fn scheduler_request(
+        plugin_id: &str,
+        operation_id: &str,
+        run_at_unix: u64,
+    ) -> PluginOperationScheduleRequest {
+        PluginOperationScheduleRequest {
+            plugin_id: plugin_id.into(),
+            operation_id: operation_id.into(),
+            input: serde_json::json!({}),
+            run_at_unix,
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_operation_creation_is_acl_bounded_opt_in_and_owner_scoped() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let owner = core
+            .auth
+            .create_user(
+                "schedule-owner",
+                "Schedule Owner",
+                "owner password long enough",
+                false,
+            )
+            .unwrap();
+        let other = core
+            .auth
+            .create_user(
+                "schedule-other",
+                "Schedule Other",
+                "other password long enough",
+                false,
+            )
+            .unwrap();
+        core.plugins
+            .register(Arc::new(SchedulerOptInFixture {
+                plugin_id: "scheduler.test",
+                operation_id: "run",
+                opted_in: true,
+            }))
+            .await
+            .unwrap();
+        core.plugins
+            .register(Arc::new(SchedulerOptInFixture {
+                plugin_id: "scheduler.unlisted",
+                operation_id: "run",
+                opted_in: false,
+            }))
+            .await
+            .unwrap();
+        core.plugins
+            .register(Arc::new(SchedulerOptInFixture {
+                plugin_id: "network.external-exposure",
+                operation_id: "enable_pcp_auto_renew",
+                opted_in: true,
+            }))
+            .await
+            .unwrap();
+        let owner_subject = Subject {
+            id: owner.id,
+            username: owner.username.clone(),
+            groups: owner.groups.clone(),
+            roles: owner.roles.clone(),
+            capabilities: owner.capabilities.clone(),
+        };
+        let owner_api = scheduler_authorizer(core.clone(), owner_subject.clone());
+        let other_api = scheduler_authorizer(
+            core.clone(),
+            Subject {
+                id: other.id,
+                username: other.username.clone(),
+                groups: other.groups.clone(),
+                roles: other.roles.clone(),
+                capabilities: other.capabilities.clone(),
+            },
+        );
+        let allow_rule = AclRule {
+            id: "scheduler-test-allow".into(),
+            priority: 10,
+            subject: homekhelper_core::AclSubject::User(owner.username.clone()),
+            resource: "plugin:scheduler.test".into(),
+            action: "scheduler.test.run".into(),
+            effect: homekhelper_core::AclEffect::Allow,
+        };
+        let deny_rule = AclRule {
+            id: "scheduler-test-deny".into(),
+            priority: 20,
+            subject: homekhelper_core::AclSubject::User(owner.username.clone()),
+            resource: "plugin:scheduler.test".into(),
+            action: "scheduler.test.run".into(),
+            effect: homekhelper_core::AclEffect::Deny,
+        };
+        core.policy.upsert_rule(&allow_rule).unwrap();
+        core.policy.upsert_rule(&deny_rule).unwrap();
+        let future = scheduler_now_unix() + 60;
+
+        assert!(
+            owner_api
+                .schedule_plugin_operation(scheduler_request("scheduler.test", "run", future))
+                .await
+                .is_err()
+        );
+        assert!(core.scheduler.jobs().unwrap().is_empty());
+        assert!(core.audit.list(50).unwrap().iter().any(|record| {
+            record.subject == owner.username
+                && record.action == "scheduler.schedule"
+                && !record.allowed
+        }));
+
+        core.policy.remove_rule(&deny_rule.id).unwrap();
+        assert!(
+            owner_api
+                .schedule_plugin_operation(scheduler_request("scheduler.unlisted", "run", future))
+                .await
+                .is_err()
+        );
+        assert!(
+            owner_api
+                .schedule_plugin_operation(scheduler_request(
+                    "network.external-exposure",
+                    "enable_pcp_auto_renew",
+                    future,
+                ))
+                .await
+                .is_err()
+        );
+        assert!(
+            owner_api
+                .schedule_plugin_operation(scheduler_request(
+                    "scheduler.test",
+                    "run",
+                    scheduler_now_unix() - 1
+                ))
+                .await
+                .is_err()
+        );
+        assert!(
+            owner_api
+                .schedule_plugin_operation(scheduler_request(
+                    "scheduler.test",
+                    "run",
+                    scheduler_now_unix() + MAX_SCHEDULE_AHEAD_SECONDS + 1,
+                ))
+                .await
+                .is_err()
+        );
+        let mut oversized_input = scheduler_request("scheduler.test", "run", future);
+        oversized_input.input = serde_json::json!({
+            "value": "x".repeat(MAX_SCHEDULED_OPERATION_INPUT_BYTES + 1)
+        });
+        assert!(
+            owner_api
+                .schedule_plugin_operation(oversized_input)
+                .await
+                .is_err()
+        );
+        assert!(core.scheduler.jobs().unwrap().is_empty());
+
+        let job_id = owner_api
+            .schedule_plugin_operation(scheduler_request("scheduler.test", "run", future))
+            .await
+            .unwrap();
+        assert!(
+            owner_api
+                .scheduled_plugin_operation_pending(&job_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            other_api
+                .scheduled_plugin_operation_pending(&job_id)
+                .await
+                .is_err()
+        );
+        assert!(
+            other_api
+                .cancel_scheduled_plugin_operation(&job_id)
+                .await
+                .is_err()
+        );
+        assert_eq!(core.scheduler.jobs().unwrap().len(), 1);
+        assert!(core.audit.list(50).unwrap().iter().any(|record| {
+            record.subject == owner.username
+                && record.action == "scheduler.schedule.result"
+                && record.allowed
+        }));
+        let claimed = core.scheduler.claim_due(future).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, job_id);
+        assert!(core.scheduler.claim_due(future).unwrap().is_empty());
+        assert!(
+            !owner_api
+                .scheduled_plugin_operation_pending(&job_id)
+                .await
+                .unwrap()
+        );
+        core.plugins.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduled_job_mutations_fail_closed_when_intent_audit_fails() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store.clone()));
+        let owner = core
+            .auth
+            .create_user(
+                "audit-owner",
+                "Audit Owner",
+                "owner password long enough",
+                false,
+            )
+            .unwrap();
+        core.plugins
+            .register(Arc::new(SchedulerOptInFixture {
+                plugin_id: "scheduler.test",
+                operation_id: "run",
+                opted_in: true,
+            }))
+            .await
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "scheduler-audit-allow".into(),
+                priority: 10,
+                subject: homekhelper_core::AclSubject::User(owner.username.clone()),
+                resource: "plugin:scheduler.test".into(),
+                action: "scheduler.test.run".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let authorizer = scheduler_authorizer(
+            core.clone(),
+            Subject {
+                id: owner.id,
+                username: owner.username.clone(),
+                groups: owner.groups.clone(),
+                roles: owner.roles.clone(),
+                capabilities: owner.capabilities.clone(),
+            },
+        );
+        store
+            .transaction(|transaction| {
+                transaction.execute_batch(
+                    "CREATE TRIGGER reject_audit_writes BEFORE INSERT ON kv \
+                     WHEN NEW.namespace = 'audit.records' \
+                     BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(
+            authorizer
+                .schedule_plugin_operation(scheduler_request(
+                    "scheduler.test",
+                    "run",
+                    scheduler_now_unix() + 60,
+                ))
+                .await
+                .is_err()
+        );
+        assert!(core.scheduler.jobs().unwrap().is_empty());
+
+        let id = uuid::Uuid::new_v4().to_string();
+        core.scheduler
+            .schedule(ScheduledJob {
+                id: id.clone(),
+                owner: owner.id.to_string(),
+                run_at_unix: scheduler_now_unix() + 60,
+                payload: serde_json::to_value(ScheduledPluginOperation {
+                    version: ScheduledPluginOperation::VERSION,
+                    plugin_id: "scheduler.test".into(),
+                    operation_id: "run".into(),
+                    resource: "plugin:scheduler.test".into(),
+                    capability: "scheduler.test.run".into(),
+                    input: serde_json::json!({}),
+                })
+                .unwrap(),
+            })
+            .unwrap();
+        assert!(
+            authorizer
+                .cancel_scheduled_plugin_operation(&id)
+                .await
+                .is_err()
+        );
+        assert_eq!(core.scheduler.jobs().unwrap().len(), 1);
+        core.plugins.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ mod external_exposure;
 mod openvscode;
 mod openvscode_gateway;
 mod plugin_builder;
+mod scheduler_dispatch;
 
 use anyhow::{Context, Result};
 use application_proxy::NodeApplicationProxy;
@@ -2803,6 +2804,12 @@ async fn main() -> Result<()> {
         None
     };
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let scheduler_core = Arc::clone(&core);
+    let scheduler_dispatch_task = tokio::spawn(async move {
+        if let Err(error) = scheduler_dispatch::run(scheduler_core).await {
+            error!(error = %error, "scheduled-operation dispatcher stopped");
+        }
+    });
     let openvscode_reaper = openvscode_sessions
         .as_ref()
         .map(OpenVsCodeSessions::spawn_expiry_reaper);
@@ -2825,6 +2832,8 @@ async fn main() -> Result<()> {
         task.abort();
         let _ = task.await;
     }
+    scheduler_dispatch_task.abort();
+    let _ = scheduler_dispatch_task.await;
     if let Some(sessions) = openvscode_sessions.as_ref()
         && let Err(error) = sessions.shutdown_all().await
     {

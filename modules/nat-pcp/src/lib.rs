@@ -249,6 +249,59 @@ impl PcpNatProvider {
             })
             .collect())
     }
+
+    async fn renew_mapping(&self, forward: PortForward) -> Result<NatLeaseStatus> {
+        self.prepare(std::slice::from_ref(&forward))?;
+        let exposure_id = forward.exposure_id.clone();
+        if !self.active_exposures()?.contains(&exposure_id) {
+            bail!("PCP mapping is not in the managed mapping inventory")
+        }
+        let mut records = self.lease_records()?;
+        let current = records
+            .get_mut(&exposure_id)
+            .ok_or_else(|| anyhow::anyhow!("PCP mapping has no confirmed lease state"))?;
+        if current.expires_at_unix.is_none() || current.renewal_pending {
+            bail!("PCP mapping lease state is unknown; reconcile it manually first")
+        }
+        current.renewal_pending = true;
+        self.store_lease_records(&records)?;
+
+        let IpAddr::V4(public_address) = forward.public_address else {
+            unreachable!("prepare rejects non-IPv4 PCP addresses")
+        };
+        let request_started_at = unix_time_seconds();
+        let granted_lifetime =
+            match self.send_mapping(&exposure_id, public_address, false).await {
+                Ok(lifetime) => lifetime,
+                Err(error) => {
+                    if error.downcast_ref::<PcpPublicAddressMismatch>().is_some() {
+                        let cleanup = self
+                            .send_mapping(&exposure_id, Ipv4Addr::UNSPECIFIED, true)
+                            .await;
+                        return match cleanup {
+                            Ok(_) => Err(error),
+                            Err(cleanup) => Err(error
+                                .context(format!("PCP mapping cleanup also failed: {cleanup:#}"))),
+                        };
+                    }
+                    return Err(error);
+                }
+            };
+        records.insert(
+            exposure_id.clone(),
+            PcpLeaseRecord {
+                expires_at_unix: Some(
+                    request_started_at.saturating_add(u64::from(granted_lifetime)),
+                ),
+                renewal_pending: false,
+            },
+        );
+        self.store_lease_records(&records)?;
+        self.lease_status()?
+            .into_iter()
+            .find(|status| status.exposure_id == exposure_id)
+            .ok_or_else(|| anyhow::anyhow!("renewed PCP mapping disappeared from its inventory"))
+    }
 }
 
 #[async_trait]
@@ -349,6 +402,10 @@ impl NatProvider for PcpNatProvider {
         Ok(())
     }
 
+    async fn renew_one(&self, forward: PortForward) -> Result<NatLeaseStatus> {
+        self.renew_mapping(forward).await
+    }
+
     async fn disable(&self, desired_forwards: Vec<PortForward>) -> Result<()> {
         self.apply(desired_forwards).await
     }
@@ -363,6 +420,13 @@ impl NatProvider for PcpNatProvider {
 
     fn id(&self) -> &'static str {
         "router.pcp"
+    }
+
+    fn renewal_scope(&self) -> String {
+        format!(
+            "router.pcp|gateway={}|client={}|owner={}",
+            self.config.gateway, self.config.client, self.config.owner_id
+        )
     }
 }
 
@@ -585,6 +649,85 @@ mod tests {
         assert_eq!(&packets[0][24..36], &packets[2][24..36]);
         assert_eq!(&packets[0][24..36], &packets[3][24..36]);
         assert_eq!(&packets[0][24..36], &packets[4][24..36]);
+    }
+
+    #[tokio::test]
+    async fn scoped_renewal_changes_only_the_selected_mapping() {
+        let (address, gateway) = fake_gateway(1).await;
+        let state = StateStore::open(":memory:").unwrap();
+        let provider = PcpNatProvider::for_loopback_test(config(), state, address.port());
+        let expiry = unix_time_seconds().saturating_add(u64::from(LEASE_SECONDS));
+        provider
+            .store_active(&BTreeSet::from(["media".to_owned(), "photos".to_owned()]))
+            .unwrap();
+        provider
+            .store_lease_records(&std::collections::BTreeMap::from([
+                (
+                    "media".to_owned(),
+                    PcpLeaseRecord {
+                        expires_at_unix: Some(expiry),
+                        renewal_pending: false,
+                    },
+                ),
+                (
+                    "photos".to_owned(),
+                    PcpLeaseRecord {
+                        expires_at_unix: Some(expiry),
+                        renewal_pending: false,
+                    },
+                ),
+            ]))
+            .unwrap();
+
+        provider.renew_one(forward("media")).await.unwrap();
+
+        let packets = gateway.await.unwrap();
+        assert_eq!(
+            packets.len(),
+            1,
+            "one mapping renewal sends one MAP request"
+        );
+        assert_eq!(packets[0][1], PCP_MAP_OPCODE);
+        assert_eq!(&packets[0][4..8], &LEASE_SECONDS.to_be_bytes());
+        assert_eq!(
+            provider.active_exposures().unwrap(),
+            BTreeSet::from(["media".to_owned(), "photos".to_owned()]),
+            "scoped renewal must not reconcile away unrelated mappings"
+        );
+        assert_eq!(provider.lease_status().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn manual_apply_reconciles_an_ambiguous_lease_back_to_active() {
+        let (address, gateway) = fake_gateway(1).await;
+        let state = StateStore::open(":memory:").unwrap();
+        let provider = PcpNatProvider::for_loopback_test(config(), state, address.port());
+        provider
+            .store_active(&BTreeSet::from(["media".to_owned()]))
+            .unwrap();
+        provider
+            .store_lease_records(&std::collections::BTreeMap::from([(
+                "media".to_owned(),
+                PcpLeaseRecord {
+                    expires_at_unix: Some(unix_time_seconds().saturating_add(3_600)),
+                    renewal_pending: true,
+                },
+            )]))
+            .unwrap();
+        assert_eq!(
+            provider.lease_status().unwrap()[0].state,
+            NatLeaseState::ExpiryUnknown
+        );
+
+        provider.apply(vec![forward("media")]).await.unwrap();
+
+        let packets = gateway.await.unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(
+            provider.lease_status().unwrap()[0].state,
+            NatLeaseState::Active
+        );
+        assert!(provider.lease_status().unwrap()[0].expires_at_unix.unwrap() > unix_time_seconds());
     }
 
     #[tokio::test]

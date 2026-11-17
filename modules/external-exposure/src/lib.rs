@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use homekhelper_module_reverse_proxy::{ExposureMode, Publication, load_publications};
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
-    PluginTier, UiContribution,
+    PluginOperationScheduleRequest, PluginTier, UiContribution,
 };
 use homekhelper_privileged::{ExternalFirewallBinding, PrivilegedRequest, PrivilegedResponse};
 use homekhelper_state::StateStore;
@@ -19,12 +19,22 @@ use std::{
     net::IpAddr,
     path::PathBuf,
     sync::{Arc, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const NAMESPACE: &str = "network.external-exposures";
 const DNS_SNAPSHOT_NAMESPACE: &str = "network.external-exposures.dns-snapshots";
+const PCP_AUTO_RENEW_NAMESPACE: &str = "network.external-exposures.pcp-auto-renew";
 const MAX_EXPOSURES: usize = 128;
+const PCP_AUTO_RENEW_VERSION: u32 = 1;
+const MIN_PCP_AUTO_RENEW_CONSENT_SECONDS: u64 = 3_600;
+const MAX_PCP_AUTO_RENEW_CONSENT_SECONDS: u64 = 30 * 24 * 60 * 60;
+const MAX_PCP_LEASE_SECONDS: u64 = 3_600;
+const MIN_PCP_AUTO_RENEW_LEASE_SECONDS: u64 = 600;
+const PCP_RENEWAL_LEAD_SECONDS: u64 = 600;
+const MIN_PCP_RENEWAL_DELAY_SECONDS: u64 = 30;
+const PCP_RENEWAL_COMPLETION_GRACE_SECONDS: u64 = 120;
 
 #[async_trait]
 pub trait ExternalExposureIntegration: Send + Sync {
@@ -172,10 +182,67 @@ pub struct ExposurePlan {
     /// Current lease status for configured NAT mappings. Providers without leases return none.
     #[serde(default)]
     pub nat_lease_status: Vec<NatLeaseStatus>,
+    /// Durable, owner-scoped PCP renewal consents. These never expose scheduler job IDs.
+    #[serde(default)]
+    pub pcp_auto_renewals: Vec<PcpAutoRenewalStatus>,
     pub port_forwards: Vec<PortForward>,
     pub firewall_bindings: Vec<ExternalFirewallBinding>,
     pub dns_targets: Vec<DnsTarget>,
     pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PcpAutoRenewalStatus {
+    pub exposure_id: String,
+    pub lease_expires_at_unix: u64,
+    pub consent_expires_at_unix: u64,
+    pub scheduled_at_unix: u64,
+    pub state: PcpAutoRenewalState,
+    pub attention: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PcpAutoRenewalState {
+    #[default]
+    Scheduled,
+    ConsentExpired,
+    NeedsAttention,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PcpAutoRenewConsent {
+    version: u32,
+    owner_id: String,
+    provider_scope: String,
+    mapping: PortForward,
+    lease_expires_at_unix: u64,
+    consent_expires_at_unix: u64,
+    #[serde(default)]
+    scheduled_at_unix: u64,
+    scheduled_job_id: String,
+    #[serde(default)]
+    state: PcpAutoRenewalState,
+    #[serde(default)]
+    attention: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PcpAutoRenewRequest {
+    id: String,
+    consent_seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PcpAutoRenewJobInput {
+    id: String,
+    provider_scope: String,
+    mapping: PortForward,
+    lease_expires_at_unix: u64,
+    consent_expires_at_unix: u64,
 }
 
 #[async_trait]
@@ -186,6 +253,15 @@ pub trait NatProvider: Send + Sync {
     }
     /// Apply only the complete, validated set of HomeKhelper-managed port forwards.
     async fn apply(&self, forwards: Vec<PortForward>) -> Result<()>;
+    /// Renew one already-managed mapping without reconciling or deleting other exposures.
+    /// Providers that cannot prove single-mapping semantics remain fail-closed by default.
+    async fn renew_one(&self, _: PortForward) -> Result<NatLeaseStatus> {
+        bail!("this NAT provider does not support scoped lease renewal")
+    }
+    /// Stable identity for the exact provider endpoint/configuration to which consent applies.
+    fn renewal_scope(&self) -> String {
+        self.id().to_owned()
+    }
     /// Remove mappings absent from the new complete set.
     async fn disable(&self, desired_forwards: Vec<PortForward>) -> Result<()> {
         self.apply(desired_forwards).await
@@ -428,6 +504,367 @@ impl ExternalExposurePlugin {
         Ok(entries)
     }
 
+    fn auto_renew_consent(&self, exposure_id: &str) -> Result<Option<PcpAutoRenewConsent>> {
+        self.store()?
+            .get(PCP_AUTO_RENEW_NAMESPACE, exposure_id)?
+            .map(|raw| {
+                let consent: PcpAutoRenewConsent =
+                    serde_json::from_str(&raw).context("decode PCP auto-renew consent")?;
+                if consent.version != PCP_AUTO_RENEW_VERSION
+                    || consent.mapping.exposure_id != exposure_id
+                    || !portable_id(exposure_id)
+                    || consent.owner_id.is_empty()
+                    || consent.owner_id.len() > 64
+                    || consent.provider_scope.is_empty()
+                    || consent.provider_scope.len() > 256
+                    || (consent.state == PcpAutoRenewalState::Scheduled
+                        && consent.scheduled_job_id.is_empty())
+                    || consent.scheduled_job_id.len() > 128
+                    || consent
+                        .attention
+                        .as_ref()
+                        .is_some_and(|text| text.len() > 256)
+                {
+                    bail!("stored PCP auto-renew consent is invalid")
+                }
+                Ok(consent)
+            })
+            .transpose()
+    }
+
+    fn save_auto_renew_consent(
+        &self,
+        exposure_id: &str,
+        consent: &PcpAutoRenewConsent,
+    ) -> Result<()> {
+        self.store()?.put(
+            PCP_AUTO_RENEW_NAMESPACE,
+            exposure_id,
+            &serde_json::to_string(consent)?,
+        )
+    }
+
+    fn delete_auto_renew_consent(&self, exposure_id: &str) -> Result<()> {
+        self.store()?.delete(PCP_AUTO_RENEW_NAMESPACE, exposure_id)
+    }
+
+    fn mark_auto_renew_attention(&self, exposure_id: &str, reason: &str) -> Result<()> {
+        if let Some(mut consent) = self.auto_renew_consent(exposure_id)? {
+            consent.state = PcpAutoRenewalState::NeedsAttention;
+            consent.attention = Some(reason.chars().take(256).collect());
+            consent.scheduled_at_unix = 0;
+            consent.scheduled_job_id.clear();
+            self.save_auto_renew_consent(exposure_id, &consent)?;
+        }
+        Ok(())
+    }
+
+    fn has_auto_renew_consents(&self) -> Result<bool> {
+        Ok(!self.store()?.list(PCP_AUTO_RENEW_NAMESPACE)?.is_empty())
+    }
+
+    fn auto_renew_statuses(&self) -> Result<Vec<PcpAutoRenewalStatus>> {
+        let entries = self.store()?.list(PCP_AUTO_RENEW_NAMESPACE)?;
+        if entries.len() > MAX_EXPOSURES {
+            bail!("PCP auto-renew consent inventory exceeds its limit")
+        }
+        let now = unix_time_seconds();
+        let mut statuses = entries
+            .into_iter()
+            .map(|(exposure_id, raw)| {
+                let consent: PcpAutoRenewConsent =
+                    serde_json::from_str(&raw).context("decode PCP auto-renew consent")?;
+                if consent.version != PCP_AUTO_RENEW_VERSION
+                    || consent.mapping.exposure_id != exposure_id
+                    || !portable_id(&exposure_id)
+                {
+                    bail!("stored PCP auto-renew consent is invalid")
+                }
+                Ok(PcpAutoRenewalStatus {
+                    exposure_id,
+                    lease_expires_at_unix: consent.lease_expires_at_unix,
+                    consent_expires_at_unix: consent.consent_expires_at_unix,
+                    scheduled_at_unix: consent.scheduled_at_unix,
+                    state: if consent.state == PcpAutoRenewalState::NeedsAttention {
+                        PcpAutoRenewalState::NeedsAttention
+                    } else if consent.consent_expires_at_unix > now {
+                        consent.state
+                    } else {
+                        PcpAutoRenewalState::ConsentExpired
+                    },
+                    attention: consent.attention,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        statuses.sort_by(|left, right| left.exposure_id.cmp(&right.exposure_id));
+        Ok(statuses)
+    }
+
+    fn confirmed_lease_expiration(&self, exposure_id: &str) -> Result<u64> {
+        self.nat
+            .lease_status()?
+            .into_iter()
+            .find(|status| status.exposure_id == exposure_id)
+            .filter(|status| status.state == NatLeaseState::Active)
+            .and_then(|status| status.expires_at_unix)
+            .ok_or_else(|| anyhow!("PCP lease is not active with a confirmed expiry"))
+    }
+
+    fn renewal_time(lease_expiry: u64, consent_expiry: u64, now: u64) -> Result<Option<u64>> {
+        let remaining = lease_expiry.saturating_sub(now);
+        if !(MIN_PCP_AUTO_RENEW_LEASE_SECONDS..=MAX_PCP_LEASE_SECONDS).contains(&remaining) {
+            bail!("PCP lease expiry is outside the automatic renewal window")
+        }
+        let run_at = lease_expiry
+            .saturating_sub(PCP_RENEWAL_LEAD_SECONDS)
+            .max(now.saturating_add(MIN_PCP_RENEWAL_DELAY_SECONDS));
+        Ok((run_at < consent_expiry).then_some(run_at))
+    }
+
+    async fn enable_pcp_auto_renew(
+        &self,
+        input: serde_json::Value,
+        context: &InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let request: PcpAutoRenewRequest = serde_json::from_value(input)?;
+        if self.nat.id() != "router.pcp" {
+            bail!("scheduled renewal is available only for the PCP provider")
+        }
+        if self.auto_renew_consent(&request.id)?.is_some() {
+            bail!("PCP auto-renewal is already enabled for this exposure")
+        }
+        let mapping = self.current_active_forward(&request.id)?;
+        let lease_expiry = self.confirmed_lease_expiration(&request.id)?;
+        let now = unix_time_seconds();
+        let consent_expiry = now.saturating_add(request.consent_seconds);
+        let run_at = Self::renewal_time(lease_expiry, consent_expiry, now)?
+            .ok_or_else(|| anyhow!("PCP lease does not expire before this consent ends"))?;
+        let job_id = context
+            .schedule_plugin_operation(PluginOperationScheduleRequest {
+                plugin_id: "network.external-exposure".into(),
+                operation_id: "renew_pcp".into(),
+                input: serde_json::to_value(PcpAutoRenewJobInput {
+                    id: request.id.clone(),
+                    provider_scope: self.nat.renewal_scope(),
+                    mapping: mapping.clone(),
+                    lease_expires_at_unix: lease_expiry,
+                    consent_expires_at_unix: consent_expiry,
+                })?,
+                run_at_unix: run_at,
+            })
+            .await?;
+        let consent = PcpAutoRenewConsent {
+            version: PCP_AUTO_RENEW_VERSION,
+            owner_id: context.subject.id.to_string(),
+            provider_scope: self.nat.renewal_scope(),
+            mapping,
+            lease_expires_at_unix: lease_expiry,
+            consent_expires_at_unix: consent_expiry,
+            scheduled_at_unix: run_at,
+            scheduled_job_id: job_id.clone(),
+            state: PcpAutoRenewalState::Scheduled,
+            attention: None,
+        };
+        if let Err(error) = self.save_auto_renew_consent(&request.id, &consent) {
+            let _ = context.cancel_scheduled_plugin_operation(&job_id).await;
+            return Err(error);
+        }
+        Ok(serde_json::json!({
+            "enabled": true,
+            "id": request.id,
+            "lease_expires_at_unix": lease_expiry,
+            "consent_expires_at_unix": consent_expiry,
+        }))
+    }
+
+    async fn disable_pcp_auto_renew(
+        &self,
+        input: serde_json::Value,
+        context: &InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let id = input
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("id is required"))?;
+        let consent = self
+            .auto_renew_consent(id)?
+            .ok_or_else(|| anyhow!("PCP auto-renew consent does not exist"))?;
+        if consent.owner_id != context.subject.id.to_string() {
+            bail!("only the user who granted PCP auto-renew consent may revoke it")
+        }
+        // Delete durable consent first: a worker racing with cancellation will fail closed before
+        // it contacts the router.
+        self.delete_auto_renew_consent(id)?;
+        let cancelled = !consent.scheduled_job_id.is_empty()
+            && context
+                .cancel_scheduled_plugin_operation(&consent.scheduled_job_id)
+                .await
+                .is_ok();
+        Ok(serde_json::json!({"revoked":true,"job_cancelled":cancelled}))
+    }
+
+    async fn renew_pcp(
+        &self,
+        input: serde_json::Value,
+        context: &InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let request: PcpAutoRenewJobInput = serde_json::from_value(input)?;
+        let Some(mut consent) = self.auto_renew_consent(&request.id)? else {
+            bail!("PCP renewal consent was revoked")
+        };
+        let now = unix_time_seconds();
+        if consent.owner_id != context.subject.id.to_string() {
+            bail!("scheduled PCP renewal owner does not match its consent")
+        }
+        if consent.state != PcpAutoRenewalState::Scheduled {
+            bail!("PCP renewal consent is not in the scheduled state")
+        }
+        if now >= consent.consent_expires_at_unix {
+            consent.state = PcpAutoRenewalState::ConsentExpired;
+            consent.scheduled_at_unix = 0;
+            consent.scheduled_job_id.clear();
+            self.save_auto_renew_consent(&request.id, &consent)?;
+            bail!("PCP renewal consent has expired")
+        }
+        if self.nat.id() != "router.pcp"
+            || consent.provider_scope != self.nat.renewal_scope()
+            || consent.provider_scope != request.provider_scope
+            || consent.mapping != request.mapping
+            || consent.lease_expires_at_unix != request.lease_expires_at_unix
+            || consent.consent_expires_at_unix != request.consent_expires_at_unix
+        {
+            self.mark_auto_renew_attention(&request.id, "Provider or scheduled consent changed")?;
+            bail!("PCP renewal consent no longer matches this job")
+        }
+        let current_mapping = match self.current_active_forward(&request.id) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                self.mark_auto_renew_attention(
+                    &request.id,
+                    "Published mapping is no longer active",
+                )?;
+                return Err(error.context("PCP publication changed; renewal consent revoked"));
+            }
+        };
+        let current_expiry = match self.confirmed_lease_expiration(&request.id) {
+            Ok(expiry) => expiry,
+            Err(error) => {
+                self.mark_auto_renew_attention(
+                    &request.id,
+                    "PCP lease state is no longer confirmed",
+                )?;
+                return Err(
+                    error.context("PCP lease state is no longer confirmed; consent revoked")
+                );
+            }
+        };
+        if current_mapping != consent.mapping || current_expiry != consent.lease_expires_at_unix {
+            self.mark_auto_renew_attention(&request.id, "Mapping or confirmed lease changed")?;
+            bail!("PCP mapping or lease changed; automatic renewal consent was revoked")
+        }
+        let allowed = context
+            .can(
+                &format!("external-exposure:{}", request.id),
+                "network.exposure.apply",
+            )
+            .await;
+        if !matches!(allowed, Ok(true)) {
+            self.mark_auto_renew_attention(&request.id, "Current policy denied renewal")?;
+            bail!("current policy denies PCP renewal")
+        }
+        let renewed = match self.nat.renew_one(consent.mapping.clone()).await {
+            Ok(renewed) => renewed,
+            Err(error) => {
+                self.mark_auto_renew_attention(
+                    &request.id,
+                    "PCP renewal failed; lease needs reconciliation",
+                )?;
+                return Err(error.context("PCP renewal failed; automatic renewal consent revoked"));
+            }
+        };
+        if renewed.exposure_id != request.id
+            || renewed.state != NatLeaseState::Active
+            || renewed.expires_at_unix.is_none()
+        {
+            self.mark_auto_renew_attention(&request.id, "Provider returned an unconfirmed lease")?;
+            bail!("PCP provider returned an invalid renewed lease; consent was revoked")
+        }
+        let new_expiry = renewed.expires_at_unix.expect("validated as present");
+        let next_run = match Self::renewal_time(
+            new_expiry,
+            consent.consent_expires_at_unix,
+            unix_time_seconds(),
+        ) {
+            Ok(next_run) => next_run,
+            Err(error) => {
+                self.mark_auto_renew_attention(
+                    &request.id,
+                    "Renewed lease is outside policy bounds",
+                )?;
+                return Err(error.context("renewed PCP lease is outside policy; consent revoked"));
+            }
+        };
+        let Some(next_run) = next_run else {
+            consent.state = PcpAutoRenewalState::ConsentExpired;
+            consent.scheduled_at_unix = 0;
+            consent.scheduled_job_id.clear();
+            self.save_auto_renew_consent(&request.id, &consent)?;
+            return Ok(serde_json::json!({"renewed":true,"scheduled":false}));
+        };
+        consent.lease_expires_at_unix = new_expiry;
+        let next_job_id = match context
+            .schedule_plugin_operation(PluginOperationScheduleRequest {
+                plugin_id: "network.external-exposure".into(),
+                operation_id: "renew_pcp".into(),
+                input: serde_json::to_value(PcpAutoRenewJobInput {
+                    id: request.id.clone(),
+                    provider_scope: consent.provider_scope.clone(),
+                    mapping: consent.mapping.clone(),
+                    lease_expires_at_unix: new_expiry,
+                    consent_expires_at_unix: consent.consent_expires_at_unix,
+                })?,
+                run_at_unix: next_run,
+            })
+            .await
+        {
+            Ok(job_id) => job_id,
+            Err(error) => {
+                self.mark_auto_renew_attention(
+                    &request.id,
+                    "Could not schedule the next PCP renewal",
+                )?;
+                return Err(error.context("could not schedule next PCP renewal; consent revoked"));
+            }
+        };
+        consent.scheduled_job_id = next_job_id.clone();
+        consent.scheduled_at_unix = next_run;
+        consent.state = PcpAutoRenewalState::Scheduled;
+        consent.attention = None;
+        if let Err(error) = self.save_auto_renew_consent(&request.id, &consent) {
+            let _ = context
+                .cancel_scheduled_plugin_operation(&next_job_id)
+                .await;
+            let _ = self.mark_auto_renew_attention(
+                &request.id,
+                "Could not persist the next PCP renewal job",
+            );
+            return Err(error);
+        }
+        Ok(serde_json::json!({
+            "renewed": true,
+            "scheduled": true,
+            "lease_expires_at_unix": new_expiry,
+        }))
+    }
+
+    fn current_active_forward(&self, exposure_id: &str) -> Result<PortForward> {
+        self.plan()?
+            .port_forwards
+            .into_iter()
+            .find(|forward| forward.exposure_id == exposure_id)
+            .ok_or_else(|| anyhow!("exposure is not currently active for external HTTPS"))
+    }
+
     fn preflight_target(
         &self,
         input: &serde_json::Value,
@@ -601,11 +1038,59 @@ impl ExternalExposurePlugin {
                 .public_dns_provider_id()
                 .unwrap_or_else(|| "dns.unconfigured".into()),
             nat_lease_status: self.nat.lease_status()?,
+            pcp_auto_renewals: self.auto_renew_statuses()?,
             port_forwards: forwards,
             firewall_bindings,
             dns_targets: dns,
             notes,
         })
+    }
+
+    async fn plan_with_context(&self, context: &InvocationContext) -> Result<ExposurePlan> {
+        let plan = self.plan()?;
+        let now = unix_time_seconds();
+        for status in &plan.pcp_auto_renewals {
+            if status.state != PcpAutoRenewalState::Scheduled
+                || status.scheduled_at_unix == 0
+                || now
+                    <= status
+                        .scheduled_at_unix
+                        .saturating_add(PCP_RENEWAL_COMPLETION_GRACE_SECONDS)
+            {
+                continue;
+            }
+            let Some(consent) = self.auto_renew_consent(&status.exposure_id)? else {
+                continue;
+            };
+            if consent.owner_id != context.subject.id.to_string()
+                || consent.state != PcpAutoRenewalState::Scheduled
+                || consent.scheduled_job_id.is_empty()
+            {
+                continue;
+            }
+            if !context
+                .scheduled_plugin_operation_pending(&consent.scheduled_job_id)
+                .await?
+            {
+                self.mark_auto_renew_attention(
+                    &status.exposure_id,
+                    "Scheduled PCP renewal did not complete; reconcile the lease and re-enable consent",
+                )?;
+            }
+        }
+        let mut plan = self.plan()?;
+        let owner_id = context.subject.id.to_string();
+        let mut own_renewals = Vec::new();
+        for status in plan.pcp_auto_renewals {
+            if self
+                .auto_renew_consent(&status.exposure_id)?
+                .is_some_and(|consent| consent.owner_id == owner_id)
+            {
+                own_renewals.push(status);
+            }
+        }
+        plan.pcp_auto_renewals = own_renewals;
+        Ok(plan)
     }
 
     fn firewall_bindings_with_override(
@@ -739,7 +1224,10 @@ impl Plugin for ExternalExposurePlugin {
             PluginOperation { id: "preflight_upsert".into(), title: "Check external exposure intent".into(), description: "Validate an external exposure intent without storing or publishing it.".into(), kind: OperationKind::Query, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","external_port":443,"proxy_port":443,"protocol":"tcp"}) },
             PluginOperation { id: "remove".into(), title: "Remove external exposure".into(), description: "Remove one exposure intent.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
             PluginOperation { id: "plan".into(), title: "Preview external exposure plan".into(), description: "Show the exact router port forwards and public DNS targets that match the configured ExternalTls publications.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "apply_nat".into(), title: "Renew router mappings".into(), description: "Manually renew or reconcile the complete reviewed port-forward set. PCP leases are not renewed in the background.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "apply_nat".into(), title: "Reconcile router mappings".into(), description: "Manually reconcile the complete reviewed port-forward set. PCP renewal can be scheduled only through a separate, bounded per-exposure consent.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "enable_pcp_auto_renew".into(), title: "Enable scheduled PCP renewal".into(), description: "Grant a bounded, exposure-specific consent for automatic PCP lease renewal. Requires fresh administrator step-up.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos","consent_seconds":86400}) },
+            PluginOperation { id: "disable_pcp_auto_renew".into(), title: "Revoke scheduled PCP renewal".into(), description: "Revoke your consent and cancel its pending one-shot renewal job.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
+            PluginOperation { id: "renew_pcp".into(), title: "Renew one PCP mapping".into(), description: "Renew exactly one previously consented PCP mapping; the scheduler rechecks current ACL and consent.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos","provider_scope":"router.pcp|gateway=192.168.1.1|client=192.168.1.20|owner=homekhelper","mapping":{"exposure_id":"photos","protocol":"tcp","public_address":"203.0.113.10","external_port":443,"internal_address":"192.168.1.10","internal_port":443},"lease_expires_at_unix":1893456000,"consent_expires_at_unix":1896048000}) },
             PluginOperation { id: "apply_firewall".into(), title: "Apply host firewall rules".into(), description: "Apply the exact private-address TCP 443 rules through the explicitly enabled Linux firewall provider.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "rollback_firewall".into(), title: "Remove managed host firewall rules".into(), description: "Remove only HomeKhelper-managed external HTTPS host firewall rules; administrator-owned rules remain untouched.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "apply".into(), title: "Publish external service".into(), description: "Apply the selected reverse-proxy publication, optional PCP mapping, and public DNS record through configured providers.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos"}) },
@@ -753,6 +1241,44 @@ impl Plugin for ExternalExposurePlugin {
                 if input == &serde_json::json!({}) =>
             {
                 Ok("plugin:network.external-exposure".into())
+            }
+            "enable_pcp_auto_renew" => {
+                let request: PcpAutoRenewRequest = serde_json::from_value(input.clone())?;
+                if !portable_id(&request.id)
+                    || input.as_object().is_none_or(|object| object.len() != 2)
+                    || !(MIN_PCP_AUTO_RENEW_CONSENT_SECONDS..=MAX_PCP_AUTO_RENEW_CONSENT_SECONDS)
+                        .contains(&request.consent_seconds)
+                {
+                    bail!("PCP auto-renew consent request is invalid")
+                }
+                Ok(format!("external-exposure:{}", request.id))
+            }
+            "disable_pcp_auto_renew" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("id is required"))?;
+                if !portable_id(id) || input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("PCP auto-renew exposure identifier is invalid")
+                }
+                Ok(format!("external-exposure:{id}"))
+            }
+            "renew_pcp" => {
+                let request: PcpAutoRenewJobInput = serde_json::from_value(input.clone())?;
+                if !portable_id(&request.id)
+                    || request.provider_scope.is_empty()
+                    || request.provider_scope.len() > 256
+                    || !request.provider_scope.is_ascii()
+                    || request
+                        .provider_scope
+                        .bytes()
+                        .any(|byte| byte.is_ascii_control())
+                    || request.mapping.exposure_id != request.id
+                    || input.as_object().is_none_or(|object| object.len() != 5)
+                {
+                    bail!("PCP renewal job input is invalid")
+                }
+                Ok(format!("external-exposure:{}", request.id))
             }
             "apply" | "disable" => {
                 let id = input
@@ -802,15 +1328,23 @@ impl Plugin for ExternalExposurePlugin {
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         let _operation_guard = match operation {
-            "upsert" | "remove" | "apply_nat" | "apply_firewall" | "rollback_firewall" => {
-                Some(self.operation_gate.lock().await)
-            }
+            "upsert"
+            | "remove"
+            | "apply_nat"
+            | "enable_pcp_auto_renew"
+            | "disable_pcp_auto_renew"
+            | "renew_pcp"
+            | "apply_firewall"
+            | "rollback_firewall" => Some(self.operation_gate.lock().await),
             _ => None,
         };
         match operation {
             "list" if input == serde_json::json!({}) => Ok(serde_json::to_value(self.list()?)?),
             "plan" if input == serde_json::json!({}) => Ok(serde_json::to_value(self.plan()?)?),
             "apply_nat" if input == serde_json::json!({}) => {
+                if self.has_auto_renew_consents()? {
+                    bail!("revoke PCP auto-renew consent before reconciling all router mappings")
+                }
                 let plan = self.plan()?;
                 self.nat.prepare(&plan.port_forwards)?;
                 self.nat.apply(plan.port_forwards).await?;
@@ -835,6 +1369,9 @@ impl Plugin for ExternalExposurePlugin {
             "upsert" => {
                 let item: ExternalExposure = serde_json::from_value(input)?;
                 validate(&item)?;
+                if self.auto_renew_consent(&item.id)?.is_some() {
+                    bail!("revoke PCP auto-renew consent before changing this exposure")
+                }
                 if self
                     .store()?
                     .get(DNS_SNAPSHOT_NAMESPACE, &item.id)?
@@ -854,6 +1391,9 @@ impl Plugin for ExternalExposurePlugin {
                 if !portable_id(id) {
                     bail!("external exposure identifier is invalid")
                 };
+                if self.auto_renew_consent(id)?.is_some() {
+                    bail!("revoke PCP auto-renew consent before removing this exposure")
+                }
                 if self.store()?.get(DNS_SNAPSHOT_NAMESPACE, id)?.is_some() {
                     bail!("disable this exposure before removing its configuration")
                 }
@@ -870,6 +1410,24 @@ impl Plugin for ExternalExposurePlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        if operation == "plan" && input == serde_json::json!({}) {
+            let _operation_guard = self.operation_gate.lock().await;
+            return Ok(serde_json::to_value(
+                self.plan_with_context(&context).await?,
+            )?);
+        }
+        if operation == "enable_pcp_auto_renew" {
+            let _operation_guard = self.operation_gate.lock().await;
+            return self.enable_pcp_auto_renew(input, &context).await;
+        }
+        if operation == "disable_pcp_auto_renew" {
+            let _operation_guard = self.operation_gate.lock().await;
+            return self.disable_pcp_auto_renew(input, &context).await;
+        }
+        if operation == "renew_pcp" {
+            let _operation_guard = self.operation_gate.lock().await;
+            return self.renew_pcp(input, &context).await;
+        }
         if operation == "preflight_apply" {
             let (exposure, publication) = self.preflight_target(&input)?;
             let id = exposure.id.as_str();
@@ -904,6 +1462,9 @@ impl Plugin for ExternalExposurePlugin {
             .into_iter()
             .find(|item| item.id == id)
             .ok_or_else(|| anyhow!("external exposure does not exist"))?;
+        if self.auto_renew_consent(id)?.is_some() {
+            bail!("revoke PCP auto-renew consent before changing this publication")
+        }
         let previous_forwards = self.nat_forwards(None)?;
         let previous_firewall = self.plan()?.firewall_bindings;
         if operation == "apply" {
@@ -936,6 +1497,17 @@ impl Plugin for ExternalExposurePlugin {
             Ok(serde_json::json!({"disabled":true,"id":id}))
         }
     }
+
+    fn allows_scheduled_operation(&self, operation: &str) -> bool {
+        operation == "renew_pcp"
+    }
+}
+
+fn unix_time_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1119,6 +1691,79 @@ mod tests {
         }
         fn id(&self) -> &'static str {
             "test.mock-router"
+        }
+    }
+
+    #[derive(Default)]
+    struct LoopbackPcpNat {
+        lease_expiry: Mutex<u64>,
+        renewals: Mutex<Vec<PortForward>>,
+    }
+
+    #[async_trait]
+    impl NatProvider for LoopbackPcpNat {
+        async fn apply(&self, _: Vec<PortForward>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn renew_one(&self, forward: PortForward) -> Result<NatLeaseStatus> {
+            self.renewals.lock().unwrap().push(forward.clone());
+            let expiry = unix_time_seconds().saturating_add(MAX_PCP_LEASE_SECONDS);
+            *self.lease_expiry.lock().unwrap() = expiry;
+            Ok(NatLeaseStatus {
+                exposure_id: forward.exposure_id,
+                expires_at_unix: Some(expiry),
+                state: NatLeaseState::Active,
+            })
+        }
+
+        fn lease_status(&self) -> Result<Vec<NatLeaseStatus>> {
+            Ok(vec![NatLeaseStatus {
+                exposure_id: "photos".into(),
+                expires_at_unix: Some(*self.lease_expiry.lock().unwrap()),
+                state: NatLeaseState::Active,
+            }])
+        }
+
+        fn id(&self) -> &'static str {
+            "router.pcp"
+        }
+
+        fn renewal_scope(&self) -> String {
+            "router.pcp|loopback-fixture".into()
+        }
+    }
+
+    #[derive(Default)]
+    struct LoopbackScheduler {
+        jobs: Mutex<Vec<PluginOperationScheduleRequest>>,
+        pending: Mutex<std::collections::BTreeSet<String>>,
+    }
+
+    #[async_trait]
+    impl homekhelper_plugin_api::InvocationAuthorizer for LoopbackScheduler {
+        async fn can(&self, _: &str, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn schedule_plugin_operation(
+            &self,
+            request: PluginOperationScheduleRequest,
+        ) -> Result<String> {
+            let mut jobs = self.jobs.lock().unwrap();
+            let job_id = format!("loopback-job-{}", jobs.len() + 1);
+            jobs.push(request);
+            self.pending.lock().unwrap().insert(job_id.clone());
+            Ok(job_id)
+        }
+
+        async fn cancel_scheduled_plugin_operation(&self, job_id: &str) -> Result<()> {
+            self.pending.lock().unwrap().remove(job_id);
+            Ok(())
+        }
+
+        async fn scheduled_plugin_operation_pending(&self, job_id: &str) -> Result<bool> {
+            Ok(self.pending.lock().unwrap().contains(job_id))
         }
     }
 
@@ -1383,6 +2028,9 @@ mod tests {
                 "remove",
                 "plan",
                 "apply_nat",
+                "enable_pcp_auto_renew",
+                "disable_pcp_auto_renew",
+                "renew_pcp",
                 "apply_firewall",
                 "rollback_firewall",
                 "apply",
@@ -1432,7 +2080,7 @@ mod tests {
             .find(|operation| operation.id == "apply_nat")
             .unwrap();
         assert_eq!(renew.capability, "network.exposure.apply");
-        assert!(renew.title.to_ascii_lowercase().contains("renew"));
+        assert_eq!(renew.title, "Reconcile router mappings");
         plugin
             .invoke("apply_nat", serde_json::json!({}))
             .await
@@ -1638,6 +2286,132 @@ mod tests {
         core.plugins.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn pcp_consent_invocation_renews_one_mapping_and_schedules_next_job_locally() {
+        use homekhelper_auth::Subject;
+        use homekhelper_plugin_api::InvocationContext;
+
+        let state = StateStore::open(":memory:").unwrap();
+        let proxy = ReverseProxyPlugin::default();
+        proxy
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        proxy
+            .invoke(
+                "upsert",
+                serde_json::json!({
+                    "id":"photos-public",
+                    "app_id":"photos",
+                    "hostname":"photos.example.net",
+                    "bind_address":"192.168.1.10",
+                    "upstream_port":2283,
+                    "mode":"external_tls"
+                }),
+            )
+            .await
+            .unwrap();
+        let nat = Arc::new(LoopbackPcpNat::default());
+        *nat.lease_expiry.lock().unwrap() =
+            unix_time_seconds().saturating_add(MAX_PCP_LEASE_SECONDS);
+        let plugin = ExternalExposurePlugin::with_firewall(
+            nat.clone(),
+            Arc::new(RecordingFirewall::default()),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(exposure()).unwrap())
+            .await
+            .unwrap();
+        let scheduler = Arc::new(LoopbackScheduler::default());
+        let context = InvocationContext::new(Subject::bootstrap_admin(), scheduler.clone());
+
+        plugin
+            .invoke_with_context(
+                "enable_pcp_auto_renew",
+                serde_json::json!({"id":"photos","consent_seconds":3_600}),
+                context.clone(),
+            )
+            .await
+            .unwrap();
+        let first_job = scheduler.jobs.lock().unwrap()[0].clone();
+        assert_eq!(first_job.plugin_id, "network.external-exposure");
+        assert_eq!(first_job.operation_id, "renew_pcp");
+        assert_eq!(
+            first_job.input["provider_scope"],
+            "router.pcp|loopback-fixture"
+        );
+        assert!(first_job.run_at_unix > unix_time_seconds());
+
+        scheduler.pending.lock().unwrap().remove("loopback-job-1");
+        plugin
+            .invoke_with_context("renew_pcp", first_job.input, context.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            nat.renewals.lock().unwrap().as_slice(),
+            &[{
+                let item = exposure();
+                PortForward {
+                    exposure_id: item.id,
+                    protocol: item.protocol,
+                    public_address: item.public_address,
+                    external_port: item.external_port,
+                    internal_address: item.proxy_address,
+                    internal_port: item.proxy_port,
+                }
+            }]
+        );
+        {
+            let jobs = scheduler.jobs.lock().unwrap();
+            assert_eq!(
+                jobs.len(),
+                2,
+                "successful renewal must schedule one successor"
+            );
+            assert!(
+                jobs[1].run_at_unix < jobs[1].input["consent_expires_at_unix"].as_u64().unwrap()
+            );
+        }
+        let plan = plugin
+            .invoke_with_context("plan", serde_json::json!({}), context)
+            .await
+            .unwrap();
+        assert_eq!(plan["pcp_auto_renewals"][0]["state"], "scheduled");
+        assert_eq!(plan["nat_lease_status"][0]["state"], "active");
+
+        let mut consent = plugin.auto_renew_consent("photos").unwrap().unwrap();
+        consent.scheduled_at_unix = unix_time_seconds()
+            .saturating_sub(PCP_RENEWAL_COMPLETION_GRACE_SECONDS.saturating_add(1));
+        plugin.save_auto_renew_consent("photos", &consent).unwrap();
+        scheduler.pending.lock().unwrap().remove("loopback-job-2");
+        let plan = plugin
+            .invoke_with_context(
+                "plan",
+                serde_json::json!({}),
+                InvocationContext::new(Subject::bootstrap_admin(), scheduler),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan["pcp_auto_renewals"][0]["state"], "needs_attention");
+        assert!(
+            plan["pcp_auto_renewals"][0]["attention"]
+                .as_str()
+                .unwrap()
+                .contains("did not complete")
+        );
+    }
+
     #[test]
     fn unconfigured_nat_preflight_allows_empty_plan_and_rejects_mapping() {
         let provider = ReadOnlyNatProvider;
@@ -1654,5 +2428,21 @@ mod tests {
         };
         let error = provider.prepare(&[forward]).unwrap_err().to_string();
         assert!(error.contains("no router NAT provider is configured"));
+    }
+
+    #[test]
+    fn pcp_auto_renew_time_is_bounded_and_precedes_consent_expiry() {
+        let now = 10_000;
+        assert_eq!(
+            ExternalExposurePlugin::renewal_time(now + 3_600, now + 86_400, now).unwrap(),
+            Some(now + 3_000)
+        );
+        assert!(ExternalExposurePlugin::renewal_time(now + 599, now + 86_400, now).is_err());
+        assert!(ExternalExposurePlugin::renewal_time(now + 3_601, now + 86_400, now).is_err());
+        assert_eq!(
+            ExternalExposurePlugin::renewal_time(now + 3_600, now + 2_999, now).unwrap(),
+            None,
+            "do not create a job that outlives the fixed consent window"
+        );
     }
 }

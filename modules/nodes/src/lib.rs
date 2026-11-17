@@ -5644,6 +5644,14 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"issuer_node_id":"home-a","source_subject_id":"<source user UUID>"}),
             },
             PluginOperation {
+                id: "list_remote_user_mappings".into(),
+                title: "List linked peer users".into(),
+                description: "List administrator-approved source-to-local user UUID mappings. This inventory is restricted to nodes.manage and is not included in nodes.view status.".into(),
+                kind: OperationKind::Query,
+                capability: "nodes.manage".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
                 id: "remote_reboot".into(),
                 title: "Restart another node".into(),
                 description: "Send a short-lived, one-use node-signed request. The destination resolves its local user, checks its own node and host power ACLs, audits, and schedules the restart.".into(),
@@ -5949,6 +5957,12 @@ impl Plugin for NodesPlugin {
                 validate_node_id(issuer_node_id)?;
                 Ok(format!("node:{issuer_node_id}"))
             }
+            "list_remote_user_mappings" => {
+                if input != &serde_json::json!({}) {
+                    bail!("list_remote_user_mappings accepts no input")
+                }
+                Ok("nodes".into())
+            }
             "apply_policy_snapshot" => {
                 let authority = input
                     .get("authority_node_id")
@@ -6155,10 +6169,15 @@ impl Plugin for NodesPlugin {
                 "configuration": self.configuration()?,
                 "peers": self.peers()?,
                 "transports": self.transport_status()?,
-                "remote_user_mappings": self.remote_user_mappings()?,
                 "remote_power_supported": self.transport.is_some(),
                 "remote_power_identity_mapping_required": true,
             })),
+            "list_remote_user_mappings" => {
+                if input != serde_json::json!({}) {
+                    bail!("list_remote_user_mappings accepts no input")
+                }
+                Ok(serde_json::to_value(self.remote_user_mappings()?)?)
+            }
             "configure" => {
                 let configuration: NodeConfiguration = serde_json::from_value(input)?;
                 Self::validate_configuration(&configuration)?;
@@ -8597,6 +8616,74 @@ mod tests {
             status["peers"][0]["identity_public_key"],
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_user_mappings_are_hidden_from_status_and_require_nodes_manage_query() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = node_plugin_with_identity(state.clone(), "node-b", [124; 32]);
+        let source_key = SigningKey::from_bytes(&[125; 32]);
+        let peer = NodePeer {
+            node_id: "node-a".into(),
+            identity_public_key: hex_encode(&source_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        state
+            .put(
+                PEERS_NAMESPACE,
+                "node-a",
+                &serde_json::to_string(&peer).unwrap(),
+            )
+            .unwrap();
+        let source_subject_id = uuid::Uuid::new_v4();
+        let target_user_id = uuid::Uuid::new_v4();
+        plugin
+            .set_remote_user_mapping(
+                "node-a",
+                &source_subject_id.to_string(),
+                &target_user_id.to_string(),
+            )
+            .unwrap();
+
+        let status = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(status.get("remote_user_mappings").is_none());
+
+        let query = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "list_remote_user_mappings")
+            .expect("mapping inventory must have a dedicated operation");
+        assert!(matches!(query.kind, OperationKind::Query));
+        assert_eq!(query.capability, "nodes.manage");
+        assert_eq!(
+            plugin
+                .operation_resource("list_remote_user_mappings", &serde_json::json!({}))
+                .unwrap(),
+            "nodes"
+        );
+        assert!(
+            plugin
+                .operation_resource(
+                    "list_remote_user_mappings",
+                    &serde_json::json!({"include_secrets":true})
+                )
+                .is_err()
+        );
+
+        let mappings = plugin
+            .invoke("list_remote_user_mappings", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(mappings.as_array().unwrap().len(), 1);
+        assert_eq!(mappings[0]["issuer_node_id"], "node-a");
+        assert_eq!(
+            mappings[0]["source_subject_id"],
+            source_subject_id.to_string()
+        );
+        assert_eq!(mappings[0]["target_user_id"], target_user_id.to_string());
     }
 
     #[tokio::test]
