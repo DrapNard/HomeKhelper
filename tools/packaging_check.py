@@ -266,14 +266,21 @@ def check_optional_builder_deployment() -> None:
     if "location / {\n        return 404;" not in proxy:
         raise RuntimeError("builder health diagnostics must remain local-only in the HTTPS example")
     corec = (ROOT / "tools/corec/src/main.rs").read_text()
+    corec_builder = (ROOT / "tools/corec/src/builder_server.rs").read_text()
     if 'default_value = "127.0.0.1:9444"' not in corec:
         raise RuntimeError("remote builder default bind must remain loopback-only")
     if (
         "fn load_registry_ca_certificate(" not in corec
         or "private registry CA certificate must be root-owned" not in corec
-        or "add_root_certificate(load_registry_ca_certificate(path)?)" not in corec
+        or "super::load_registry_ca_certificate(path)?;" not in corec_builder
     ):
-        raise RuntimeError("optional builder registry CA must remain pinned and additive to default TLS roots")
+        raise RuntimeError("builder-service registry CA must remain root-owned and validated")
+    if (
+        "fn load_local_registry_ca_certificate(" not in corec
+        or "registry CA certificate must be a bounded regular PEM file" not in corec
+        or "add_root_certificate(load_local_registry_ca_certificate(path)?)" not in corec
+    ):
+        raise RuntimeError("CLI registry CA must be bounded and additive to default TLS roots")
     builder_install_gate = ROOT / "tools/builder_service_install_fixture.py"
     if not builder_install_gate.is_file():
         raise RuntimeError("real corec builder-service plugin install fixture is missing")

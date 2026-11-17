@@ -89,6 +89,12 @@ builder, which revalidates its package metadata and dependency graph. `--reprodu
 generation ID and signed manifest deterministic for identical inputs. It does not attest that the
 plugin payload or compiler output was independently reproduced.
 
+For a self-hosted HTTPS registry signed by a private CA, both fetch commands also accept
+`--registry-ca-certificate /path/to/registry-root.pem`. The certificate is added to the normal
+system trust roots; TLS hostname checks remain enabled. The certificate must be a regular PEM file
+no larger than 1 MiB. The builder service has a separate stricter rule requiring its configured CA
+file to be root-owned and not group/world-writable.
+
 For a plugin with dependencies, use `registry-fetch-closure` to resolve and stage the full package
 closure from one signed index snapshot:
 

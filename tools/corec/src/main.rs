@@ -108,6 +108,10 @@ enum Command {
         version: String,
         #[arg(long)]
         output: PathBuf,
+        /// Additional CA certificate for a self-hosted HTTPS registry. The system trust store
+        /// remains enabled; hostname verification is never disabled.
+        #[arg(long)]
+        registry_ca_certificate: Option<PathBuf>,
         /// Permit HTTP only for an explicit localhost/loopback registry used in tests.
         #[arg(long)]
         allow_insecure_loopback: bool,
@@ -124,6 +128,10 @@ enum Command {
         version: String,
         #[arg(long)]
         output: PathBuf,
+        /// Additional CA certificate for a self-hosted HTTPS registry. The system trust store
+        /// remains enabled; hostname verification is never disabled.
+        #[arg(long)]
+        registry_ca_certificate: Option<PathBuf>,
         #[arg(long)]
         allow_insecure_loopback: bool,
     },
@@ -665,6 +673,18 @@ fn load_registry_ca_certificate(path: &Path) -> Result<reqwest::Certificate> {
         .context("parse private registry CA certificate PEM")
 }
 
+fn load_local_registry_ca_certificate(path: &Path) -> Result<reqwest::Certificate> {
+    let metadata = fs::symlink_metadata(path).context("inspect registry CA certificate")?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() == 0
+        || metadata.len() > 1024 * 1024
+    {
+        bail!("registry CA certificate must be a bounded regular PEM file")
+    }
+    reqwest::Certificate::from_pem(&fs::read(path)?).context("parse registry CA certificate PEM")
+}
+
 fn registry_resource_url(index_url: &Url, relative_path: &str) -> Result<Url> {
     validate_registry_path(relative_path)?;
     let path = index_url.path();
@@ -815,6 +835,7 @@ async fn fetch_registry_package(
     version_requirement: &str,
     output: &Path,
     allow_insecure_loopback: bool,
+    registry_ca_certificate: Option<&Path>,
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
 
@@ -828,10 +849,15 @@ async fn fetch_registry_package(
         .iter()
         .map(|path| verifying_key(path))
         .collect::<Result<Vec<_>>>()?;
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(path) = registry_ca_certificate {
+        client_builder =
+            client_builder.add_root_certificate(load_local_registry_ca_certificate(path)?);
+    }
+    let client = client_builder
         .build()
         .context("build signed plugin registry client")?;
     let registry_bytes = response_bytes_bounded(
@@ -1175,7 +1201,8 @@ async fn fetch_registry_closure(
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none());
     if let Some(path) = registry_ca_certificate {
-        client_builder = client_builder.add_root_certificate(load_registry_ca_certificate(path)?);
+        client_builder =
+            client_builder.add_root_certificate(load_local_registry_ca_certificate(path)?);
     }
     let client = client_builder
         .build()
@@ -3567,6 +3594,7 @@ fn main() -> Result<()> {
             plugin,
             version,
             output,
+            registry_ca_certificate,
             allow_insecure_loopback,
         } => {
             tokio::runtime::Builder::new_current_thread()
@@ -3579,6 +3607,7 @@ fn main() -> Result<()> {
                     &version,
                     &output,
                     allow_insecure_loopback,
+                    registry_ca_certificate.as_deref(),
                 ))?;
         }
         Command::RegistryFetchClosure {
@@ -3587,6 +3616,7 @@ fn main() -> Result<()> {
             plugin,
             version,
             output,
+            registry_ca_certificate,
             allow_insecure_loopback,
         } => {
             tokio::runtime::Builder::new_current_thread()
@@ -3599,7 +3629,7 @@ fn main() -> Result<()> {
                     &version,
                     &output,
                     allow_insecure_loopback,
-                    None,
+                    registry_ca_certificate.as_deref(),
                 ))?;
         }
         Command::RegistryPublish {
@@ -4072,6 +4102,7 @@ mod tests {
             "^1.0.0",
             &output,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -4330,10 +4361,13 @@ mod tests {
             "demo.plugin",
             "--output",
             "package",
+            "--registry-ca-certificate",
+            "./test-ca.pem",
         ])
         .unwrap();
         let Command::RegistryFetch {
             trusted_public_keys,
+            registry_ca_certificate,
             ..
         } = cli.command
         else {
@@ -4345,6 +4379,10 @@ mod tests {
                 PathBuf::from("registry-old.pub"),
                 PathBuf::from("registry-new.pub")
             ]
+        );
+        assert_eq!(
+            registry_ca_certificate,
+            Some(PathBuf::from("./test-ca.pem"))
         );
     }
 
@@ -4392,12 +4430,15 @@ mod tests {
             "^2.0",
             "--output",
             "closure",
+            "--registry-ca-certificate",
+            "./test-ca.pem",
         ])
         .unwrap();
         let Command::RegistryFetchClosure {
             trusted_public_keys,
             plugin,
             version,
+            registry_ca_certificate,
             ..
         } = cli.command
         else {
@@ -4406,6 +4447,10 @@ mod tests {
         assert_eq!(trusted_public_keys.len(), 2);
         assert_eq!(plugin, "demo.app");
         assert_eq!(version, "^2.0");
+        assert_eq!(
+            registry_ca_certificate,
+            Some(PathBuf::from("./test-ca.pem"))
+        );
     }
 
     #[test]
