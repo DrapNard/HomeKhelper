@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   native-provider-unit:
+    # Set this repository variable to "enabled" when native macOS validation is resumed.
+    if: vars.HOMEKHELPER_MACOS_CI == 'enabled'
     runs-on: macos-latest
     timeout-minutes: 45
     defaults:

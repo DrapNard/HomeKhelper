@@ -15,9 +15,21 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - SMB, removable, S3 and SFTP backup data operations now share a fail-fast per-provider gate so
   overlapping transfers, verification, restore, retention and staging recovery cannot race. The
   six backup crate suites passed with one Cargo job, including loopback S3 integration tests.
+- Linux managed-volume creation now shares the storage-root registry lock with root removal and
+  migration, preventing an in-flight create from leaving a subvolume beneath a renamed root. SMB
+  account/share mutations use one async gate to prevent account-removal races. Regressions cover
+  both serialized paths.
+- Compose reconciliation now confirms catalog writes by read-back before deciding whether an
+  operation needs compensation; route and external-exposure intents are included in final-state
+  verification. Admin user/group rename flows also reconcile the server state after a lost PATCH
+  response instead of reporting a committed change as failed.
+- The Cloudflare HTTP adapter now tests that foreign ownership markers block PUT/DELETE at the real
+  transport boundary. `corec registry-fetch` accepts an optional bounded private CA while retaining
+  system roots and hostname checks; the builder service continues to require a root-owned CA.
 - OpenVSCode failure diagnostics now include bounded, redacted helper/container state. Its focused
-  redaction test passes, but the browser-to-editor guest E2E remains unverified because no offline
-  VM with the pinned OCI images and signed candidate is prepared.
+  HTTP proxy now streams requests/responses under a 64 MiB limit rather than buffering each body in
+  memory per active request. The production browser-to-editor guest E2E remains unverified because
+  no offline VM with the pinned OCI images and signed candidate is prepared.
 - On the current Linux worktree, `make test` and `make check` pass with Cargo limited to one job
   and CPU work pinned to one logical core. This includes all workspace unit/doc tests, 53 acceptance
   harness tests, four nodes WebSocket diagnostic tests, strict workspace Clippy including the
@@ -38,13 +50,18 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   work/tests are intentionally off for this pass.
 - The extended SecretStore recovery VM attempt could not pass its first TPM exchange: the disposable
   `swtpm` profile lacks the AES-128-CFB capability required by `systemd-creds --with-key=tpm2`, so
-  recovery-key import/rotation could not be exercised there. No host TPM was used. OpenVSCode's
+  recovery-key import/rotation could not be exercised there. Its gate now checks that TPM capability
+  before installing or mutating the guest and refuses non-loopback SSH targets. No host TPM was
+  used. OpenVSCode's
   local CDP WebSocket fixture passes and its offline preflight test now reports missing prerequisites
   before VM creation, but its production guest browser E2E remains unverified because the pinned
   offline image/candidate is unavailable.
-- A fresh single-core optimized daemon build and enforced performance budget pass: startup 24.45 ms
+- A previous single-core optimized daemon build and enforced performance budget pass: startup 24.45 ms
   median (33.04 ms maximum), 18.31 MiB RSS and 145,774 gzip shell bytes. This build started before
   the latest nodes coordinator edit, so a release rebuild is still needed after final integration.
+- CI defaults now run the Linux target only. macOS and Windows jobs require explicit repository
+  variables (`HOMEKHELPER_MACOS_CI=enabled`, `HOMEKHELPER_WINDOWS_CI=enabled`); their native
+  validation remains paused. The workflow checks enforce these opt-ins.
 
 ## Focused Linux completion pass — 2026-11-17
 

@@ -24,6 +24,30 @@ def main() -> None:
     parsed = yaml.load(workflow, Loader=yaml.BaseLoader)
     assert isinstance(parsed, dict) and isinstance(parsed.get("jobs"), dict)
 
+    rust_matrix = parsed["jobs"]["rust"]["strategy"]["matrix"]["os"]
+    assert rust_matrix == ["ubuntu-latest"], "default Rust CI must not start macOS jobs"
+    windows_job = parsed["jobs"]["windows-portability"]
+    assert windows_job["runs-on"] == "windows-latest"
+    assert windows_job["if"] == "vars.HOMEKHELPER_WINDOWS_CI == 'enabled'"
+    for job_name, job in parsed["jobs"].items():
+        if isinstance(job.get("runs-on"), str) and job["runs-on"].startswith("macos-"):
+            assert job.get("if") == "vars.HOMEKHELPER_MACOS_CI == 'enabled'", (
+                f"macOS CI job {job_name} must require explicit repository-variable opt-in"
+            )
+
+    macos_workflow_path = WORKFLOW.parent / "macos-native.yml"
+    macos_workflow = yaml.load(
+        macos_workflow_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+    macos_jobs = macos_workflow["jobs"]
+    assert macos_jobs["native-provider-unit"]["runs-on"] == "macos-latest"
+    assert macos_jobs["native-provider-unit"]["if"] == "vars.HOMEKHELPER_MACOS_CI == 'enabled'"
+    assert all(
+        job.get("if") == "vars.HOMEKHELPER_MACOS_CI == 'enabled'"
+        for job in macos_jobs.values()
+        if isinstance(job.get("runs-on"), str) and job["runs-on"].startswith("macos-")
+    )
+
     local = job_block(workflow, "reproducible-release-binaries")
     assert local.index("cargo fetch --locked") < local.index("make reproducibility-check")
     assert "Compare independent source copies" in local
@@ -122,7 +146,7 @@ def main() -> None:
                 assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", action), action
 
     print(
-        "CI workflow parses; serial independent-runner comparison, optional SSH check, ARM64 provenance, and action pins are valid"
+        "CI workflow parses; macOS is opt-in, serial independent-runner comparison, optional SSH check, ARM64 provenance, and action pins are valid"
     )
 
 
