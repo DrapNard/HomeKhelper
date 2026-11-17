@@ -4,6 +4,26 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Focused completion follow-up — 2026-11-17
 
+- Managed Docker/Podman volumes now accept optional numeric UID/GID ownership from Compose and
+  the deployment editor. The privileged helper uses `O_DIRECTORY|O_NOFOLLOW` plus `fchown` on
+  the opened inode, and only for a volume created by that request; retained-volume owner changes
+  are denied, and no recursive ownership changes are performed. `cargo check` and focused tests
+  passed: homectl 14, apps 36, privileged library 92, privileged binary 96; the Compose UI test
+  passed.
+- Remote node restart/shutdown now uses a short-lived signed one-use handoff with an explicit
+  destination-local identity mapping. The destination maps the source subject UUID and current peer
+  key to an enabled local account, checks its own node and host-power ACLs, atomically consumes the
+  request before auditing and invoking `system.core`; no bearer credential is forwarded. API/Nodes
+  tests passed 73 and 62, primary-secondary 2, and targeted strict Clippy passed. Crash failover
+  remains disabled without durable quorum and fencing.
+- PCP exposure plans now show the last confirmed lease deadline and distinguish active,
+  renewal-required, and unknown-expiry states. Renew/reconcile remains an explicit ACL-checked
+  action because no background scheduler worker currently executes jobs with the required current
+  authorization and audit context. PCP/exposure tests passed 9 and 12.
+- The exact recent source changes were committed locally as `15da554`, `071515f`, `4178d3c`, and
+  `f2a57b1`. The current-source full signed VM acceptance matrix has not been rerun; the most recent
+  complete candidate record remains an earlier source state.
+
 - A durable Linux generation-activation journal is now written before stopping the daemon. The
   systemd pre-start recovery command verifies signed generations, restores prior generation/state
   pointers, and restores the Btrfs snapshot when one was recorded. All 82 `corec` tests pass,
