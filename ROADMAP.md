@@ -42,15 +42,22 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   central authorizer and SecretStore; a disposable Debian VM validates discovery/JWKS, CSRF-bound
   consent, Authorization Code + PKCE, EdDSA tokens, single-use code rejection, consent revocation
   and relying-party removal.
-- **Partial:** TPM2/systemd-creds recovery/export policy and real TPM host coverage.
+- **Done:** recoverable SecretStore export/import, key rotation and TPM-replacement
+  rebind are implemented; the focused recoverable-secret tests pass. The project owner also ran a
+  successful systemd-creds round trip against the host TPM. Broader replacement-device recovery
+  remains a deployment/integration check, not a missing vault implementation.
 - **Done:** passkey account-management UI for registration, listing and self-revocation; the
   HTTPS Chromium virtual-authenticator gate verifies registration and subsequent login from a
   freshly provisioned Debian VM.
 - **Done:** physical local-account recovery through root-only `homectl recovery reset-password`.
   Its disposable-VM gate proves that reset revokes the prior browser session and password before
   accepting the replacement credential.
-- **Planned:** browser-delivered recovery flow and full elevation/2FA policy.
-- **Planned:** broader TLS proxy, rate-limit and session deployment testing.
+- **Partial:** browser-delivered account recovery is implemented with a one-use challenge, CSRF,
+  throttling and session/token revocation. API/auth/UI tests cover the flow, including fail-closed
+  audit errors; a complete authenticated-browser run against the Debian release VM remains.
+- **Partial:** elevation tokens are session-bound, bounded and revoked with their session. A
+  unified step-up policy with configurable 2FA for sensitive actions and broader TLS-proxy,
+  rate-limit and session deployment testing remain.
 
 ## Phase 2 — plugin and generation trust
 
@@ -162,9 +169,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   tests; the ordinary managed ZIP round-trip and descriptor-pinned host ZIP tests pass. A local
   HTTPS Chromium fixture covers the OpenVSCode gateway ticket, secure cookie and protected asset
   flow. The production OpenVSCode image/browser/Caddy path and real media playback remain
-  unverified. New
-  viewers should continue to use declared openers or bounded managed-file handles with central
-  ACL checks; archive creation itself is no longer a planned feature.
+  unverified. New viewers should continue to use declared openers or bounded managed-file handles
+  with central ACL checks; archive creation itself is no longer a planned feature.
 
 ## Phase 5 — shares, backups and reverse proxy
 
@@ -325,6 +331,9 @@ V0 needs all of the following:
   artifact and candidate digest as part of an actual release sign-off.
 
 ## macOS implementation and cross-platform acceptance
+
+This section records prior macOS evidence. macOS testing is excluded from the current Linux
+finalization effort; these results are not being rerun or extended as part of that work.
 
 Verified on the macOS test host, 2026-10-05:
 

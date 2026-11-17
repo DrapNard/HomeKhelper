@@ -84,6 +84,66 @@ verify_linux_install_inventory() {
     printf 'installed artifacts: verified (%s files)\n' "${#seen[@]}"
 }
 
+verify_builder_client_install() {
+    local root=$1
+    local directory="${root%/}/etc/homekhelper"
+    local client_config="$directory/builder-client.env"
+    local token_file="$directory/builder.token"
+    local response_key="$directory/builder-response.pub"
+    local ca_certificate="$directory/builder-ca.pem"
+    local service_uid service_gid path
+
+    if [[ ! -e $client_config && ! -L $client_config ]]; then
+        for path in "$token_file" "$response_key" "$ca_certificate"; do
+            [[ ! -e $path && ! -L $path ]] \
+                || fail 'remote builder credential files exist without builder-client.env; inspect /etc/homekhelper'
+        done
+        printf '%s\n' 'optional remote builder client: disabled'
+        return
+    fi
+
+    [[ -d $directory && ! -L $directory ]] \
+        || fail 'remote builder configuration directory is unsafe'
+    [[ -f $client_config && ! -L $client_config ]] \
+        || fail 'remote builder client configuration is missing or unsafe'
+    [[ $(stat --format '%u:%g:%a' "$client_config") == 0:0:600 ]] \
+        || fail 'remote builder client configuration must be root-owned mode 0600'
+
+    service_uid=$(id -u homekhelper 2>/dev/null) \
+        || fail 'homekhelper service account is missing while the builder client is configured'
+    service_gid=$(id -g homekhelper 2>/dev/null) \
+        || fail 'homekhelper service group is missing while the builder client is configured'
+    [[ $service_uid =~ ^[0-9]+$ && $service_gid =~ ^[0-9]+$ ]] \
+        || fail 'homekhelper service identity is invalid'
+
+    [[ -f $token_file && ! -L $token_file ]] \
+        || fail 'remote builder token is missing or unsafe'
+    [[ $(stat --format '%u:%g:%a' "$token_file") == "$service_uid:$service_gid:600" ]] \
+        || fail 'remote builder token must be owned by homekhelper mode 0600'
+    [[ -f $response_key && ! -L $response_key ]] \
+        || fail 'remote builder response key is missing or unsafe'
+    [[ $(stat --format '%u:%g:%a' "$response_key") == 0:0:644 ]] \
+        || fail 'remote builder response key must be root-owned mode 0644'
+
+    if grep -Fqx 'HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE=/etc/homekhelper/builder-ca.pem' \
+        "$client_config"; then
+        [[ -f $ca_certificate && ! -L $ca_certificate ]] \
+            || fail 'remote builder CA certificate is missing or unsafe'
+        [[ $(stat --format '%u:%g:%a' "$ca_certificate") == 0:0:644 ]] \
+            || fail 'remote builder CA certificate must be root-owned mode 0644'
+    elif [[ -e $ca_certificate || -L $ca_certificate ]]; then
+        fail 'remote builder CA certificate exists but is not referenced by its configuration'
+    fi
+
+    grep -Eq '^HOMEKHELPER_PLUGIN_BUILDER_URL=https://[^[:space:]]+$' "$client_config" \
+        || fail 'remote builder URL is missing or is not HTTPS'
+    grep -Fqx 'HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY=/etc/homekhelper/builder-response.pub' \
+        "$client_config" || fail 'remote builder response key path is invalid'
+    grep -Fqx 'HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token' \
+        "$client_config" || fail 'remote builder token path is invalid'
+    printf '%s\n' 'optional remote builder client: configured (credential metadata verified)'
+}
+
 case "$platform" in
     Linux)
         diagnostics_root=${HOMEKHELPER_DIAGNOSTICS_ROOT:-/}
@@ -110,12 +170,7 @@ case "$platform" in
         else
             printf '%s\n' 'optional remote builder service: disabled'
         fi
-        client_config="${diagnostics_root%/}/etc/homekhelper/builder-client.env"
-        if [[ -f $client_config && ! -L $client_config ]]; then
-            printf '%s\n' 'optional remote builder client: configured'
-        else
-            printf '%s\n' 'optional remote builder client: disabled'
-        fi
+        verify_builder_client_install "$diagnostics_root"
         ;;
     Darwin)
         command -v launchctl >/dev/null 2>&1 || fail 'launchctl is unavailable'

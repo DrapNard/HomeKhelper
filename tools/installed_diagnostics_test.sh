@@ -53,6 +53,14 @@ cat > "$stubs/launchctl" <<'STUB'
 #!/usr/bin/env bash
 [[ ${TEST_SERVICE_STATE:-active} == active ]]
 STUB
+cat > "$stubs/id" <<'STUB'
+#!/usr/bin/env bash
+[[ $# == 2 && $2 == homekhelper ]] || exit 1
+case "$1" in
+    -u|-g) printf '%s\n' 991 ;;
+    *) exit 1 ;;
+esac
+STUB
 cat > "$stubs/curl" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "${TEST_HEALTH:-{\"status\":\"ok\",\"platform\":{\"os\":\"linux\",\"architecture\":\"x86_64\",\"support_level\":\"experimental\"}}}"
@@ -62,6 +70,24 @@ cat > "$stubs/stat" <<'STUB'
 #!/usr/bin/env bash
 if [[ "$1" == --format && "$2" == %u:%g:%a ]]; then
     mode=$(/usr/bin/stat --format '%a' "$3")
+    case "$3" in
+        */builder-client.env)
+            printf '%s\n' "${TEST_BUILDER_CONFIG_METADATA:-0:0:600}"
+            exit 0
+            ;;
+        */builder.token)
+            printf '%s\n' "${TEST_BUILDER_TOKEN_METADATA:-991:991:600}"
+            exit 0
+            ;;
+        */builder-response.pub)
+            printf '%s\n' "${TEST_BUILDER_KEY_METADATA:-0:0:644}"
+            exit 0
+            ;;
+        */builder-ca.pem)
+            printf '%s\n' "${TEST_BUILDER_CA_METADATA:-0:0:644}"
+            exit 0
+            ;;
+    esac
     owner_group=0:0
     if [[ -n $TEST_INSTALLED_OWNER_GROUP ]]; then owner_group=$TEST_INSTALLED_OWNER_GROUP; fi
     printf '%s:%s\n' "$owner_group" "$mode"
@@ -97,11 +123,37 @@ fi
 grep -Fq 'optional remote builder service is enabled but inactive' \
     "$temporary_directory/builder-enabled-inactive.out"
 install -d "$diagnostics_root/etc/homekhelper"
-printf '%s\n' 'test-only optional builder configuration' \
-    > "$diagnostics_root/etc/homekhelper/builder-client.env"
+builder_directory="$diagnostics_root/etc/homekhelper"
+cat > "$builder_directory/builder-client.env" <<'EOF'
+HOMEKHELPER_PLUGIN_BUILDER_URL=https://builder.example
+HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY=/etc/homekhelper/builder-response.pub
+HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token
+EOF
+printf '%s\n' 'test-only builder token' > "$builder_directory/builder.token"
+printf '%s\n' 'test-only builder response key' > "$builder_directory/builder-response.pub"
+chmod 0600 "$builder_directory/builder-client.env" "$builder_directory/builder.token"
+chmod 0644 "$builder_directory/builder-response.pub"
 HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-client.out"
-grep -Fxq 'optional remote builder client: configured' "$temporary_directory/builder-client.out"
+grep -Fxq 'optional remote builder client: configured (credential metadata verified)' \
+    "$temporary_directory/builder-client.out"
+mv -- "$builder_directory/builder.token" "$temporary_directory/builder.token"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-missing-token.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted builder configuration with a missing token' >&2
+    exit 1
+fi
+grep -Fq 'remote builder token is missing or unsafe' \
+    "$temporary_directory/builder-missing-token.out"
+mv -- "$temporary_directory/builder.token" "$builder_directory/builder.token"
+if TEST_BUILDER_TOKEN_METADATA=991:991:644 \
+    HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-insecure-token.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted a world-readable builder token' >&2
+    exit 1
+fi
+grep -Fq 'remote builder token must be owned by homekhelper mode 0600' \
+    "$temporary_directory/builder-insecure-token.out"
 rm -rf -- "$diagnostics_root/etc/homekhelper"
 TEST_PLATFORM=Darwin PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/macos.out"
