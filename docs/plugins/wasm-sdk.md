@@ -56,7 +56,11 @@ not package or sign the component artifact, which remains the generation builder
 
 The component WIT host interface also exposes typed `state_get`, `state_set`, and `state_delete`
 calls when the signed manifest grants `plugin.state`. The SDK's `component_model` module provides
-matching Rust helpers and typed errors. State is scoped to the plugin ID, operation ID, and
+matching Rust helpers and typed errors, including `state_get_json`/`state_set_json` for bounded
+serde records, plus `log` through the generated host binding when `logging` is granted. The
+component SDK's `has_capability` helper fails closed on incompatible host versions and malformed
+grant results. Capability discovery is informational; the worker checks each service call again.
+State is scoped to the plugin ID, operation ID, and
 authenticated user. Each operation's state read/write/delete ACL (`plugin.state.read`,
 `plugin.state.write`, `plugin.state.delete`) is evaluated by the daemon before dispatch. The worker
 receives only that user's snapshot when read is allowed and returns a bounded delta; the daemon
@@ -133,6 +137,9 @@ imports or let the guest issue new authorization checks. A WASM plugin still nee
 The source-level WIT contract is in
 [`crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit`](../../crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit).
 The Wasmi adapter accepts **core WebAssembly modules** using the flattened import mapping above.
+Those core imports intentionally use the hand-written pointer/length ABI in the SDK: WIT
+component-model generation produces canonical-ABI bindings and would change this established core
+module contract. Generated bindings are used for the separate component-model worlds instead.
 Component-model binaries use the separate `homekhelper-wasm-component-worker` executable and the
 fixed WIT world in
 [`crates/homekhelper-wasm-component-worker/wit/plugin-component.wit`](../../crates/homekhelper-wasm-component-worker/wit/plugin-component.wit).

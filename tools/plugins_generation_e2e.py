@@ -177,6 +177,31 @@ def main() -> None:
         manifest = json.loads((generation / "generation.json").read_text())
         public_key = root / "generation.public"
         public_key.write_text(manifest["signing_public_key"] + "\n")
+
+        # A package payload change must invalidate the signed generation before the valid
+        # artifact is installed or invoked. Keep the tamper isolated to a disposable copy.
+        tampered_generation = root / "generation-tampered"
+        shutil.copytree(generation, tampered_generation)
+        tampered_payload = tampered_generation / "plugins/payloads/generation.wasm.wasm"
+        payload_bytes = tampered_payload.read_bytes()
+        tampered_payload.write_bytes(bytes([payload_bytes[0] ^ 1]) + payload_bytes[1:])
+        verification = subprocess.run(
+            [
+                str(COREC),
+                "verify",
+                str(tampered_generation),
+                "--trusted-public-key",
+                str(public_key),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if verification.returncode == 0 or "payload hashes do not match" not in verification.stderr:
+            raise RuntimeError(
+                "corec did not reject a plugin payload changed after generation signing"
+            )
+
         generation_root = root / "installed"
         subprocess.run(
             [str(COREC), "install", str(generation), "--root", str(generation_root), "--trusted-public-key", str(public_key)],

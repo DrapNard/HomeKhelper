@@ -14,8 +14,9 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use homekhelper_wasm_sdk::{
-    BadgeTone, Component, StackDirection, TextTone,
+    BadgeTone, Component, LogLevel, StackDirection, TextTone,
     component_model::{self, ComponentTree, Guest},
+    serde::{Deserialize, Serialize},
 };
 
 const HEAP_BYTES: usize = 64 * 1024;
@@ -65,17 +66,31 @@ unsafe impl GlobalAlloc for FixedAllocator {
 #[global_allocator]
 static ALLOCATOR: FixedAllocator = FixedAllocator;
 
+#[derive(Deserialize, Serialize)]
+struct ExampleStatus {
+    status: String,
+}
+
 struct Plugin;
 
 impl Guest for Plugin {
     fn run_ui(_input: String) -> ComponentTree {
         // Exercise the callback-scoped, capability-checked WIT state interface. A failed read is
         // rendered as unavailable; it never prevents a plugin from returning its normal UI.
-        let saved_state = component_model::state_get("example.status")
+        let saved_state = component_model::state_get_json::<ExampleStatus>("example.status")
             .ok()
             .flatten()
+            .map(|state| state.status)
             .unwrap_or_else(|| String::from("unavailable"));
-        let _ = component_model::state_set("example.status", "updated");
+        let _ = component_model::state_set_json(
+            "example.status",
+            &ExampleStatus {
+                status: String::from("updated"),
+            },
+        );
+        if component_model::has_capability(homekhelper_wasm_sdk::Capability::Logging) {
+            let _ = component_model::log(LogLevel::Info, "rendered the typed plugin UI");
+        }
 
         let tree = Component::Card {
             title: String::from("HomeKhelper component plugin"),

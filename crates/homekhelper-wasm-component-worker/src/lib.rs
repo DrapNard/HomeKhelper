@@ -1783,13 +1783,14 @@ mod tests {
         request.max_instances = MAX_COMPONENT_INSTANCES;
         request.max_tables = MAX_COMPONENT_TABLES;
         request.input = serde_json::json!("fixture invocation");
+        request.capabilities = vec![1, 3];
         request.plugin_state = Some(PluginStateSeed {
             read_allowed: true,
             write_allowed: true,
             delete_allowed: false,
             entries: vec![PluginStateEntry {
                 key: "example.status".into(),
-                value: "seeded".into(),
+                value: r#"{"status":"seeded"}"#.into(),
             }],
         });
         let (result, mutations) =
@@ -1815,7 +1816,7 @@ mod tests {
             mutations,
             Some(vec![PluginStateMutation {
                 key: "example.status".into(),
-                value: Some("updated".into()),
+                value: Some(r#"{"status":"updated"}"#.into()),
             }])
         );
     }

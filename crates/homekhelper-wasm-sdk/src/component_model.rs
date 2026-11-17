@@ -21,6 +21,83 @@ use homekhelper::guest::ui as wit;
 /// Result errors returned by the callback-scoped component plugin-state interface.
 pub use homekhelper::guest::host::PluginStateError as HostStateError;
 
+/// Errors returned by the component guest's bounded diagnostic host call.
+pub type HostLogError = crate::HostLogError;
+
+/// Log one bounded diagnostic message through the generated WIT host binding.
+///
+/// This call is available only with the signed `logging` grant. The host checks the grant and
+/// message bounds again when it receives the call.
+pub fn log(level: crate::LogLevel, message: &str) -> Result<(), HostLogError> {
+    if wit_host::host_api_version() != crate::GUEST_API_VERSION {
+        return Err(HostLogError::IncompatibleHost);
+    }
+    if !has_capability(crate::Capability::Logging) {
+        return Err(HostLogError::CapabilityDenied);
+    }
+    validate_log_message(message)?;
+    if wit_host::log(level as u32, message) == 0 {
+        Ok(())
+    } else {
+        Err(HostLogError::CapabilityDenied)
+    }
+}
+
+fn validate_log_message(message: &str) -> Result<(), HostLogError> {
+    if message.is_empty() || message.chars().any(char::is_control) {
+        return Err(HostLogError::InvalidMessage);
+    }
+    if message.len() > crate::MAX_HOST_LOG_BYTES {
+        return Err(HostLogError::MessageTooLong);
+    }
+    Ok(())
+}
+
+/// Errors while reading or writing JSON through the component plugin-state host service.
+#[derive(Debug, PartialEq, Eq)]
+pub enum JsonStateError {
+    Host(HostStateError),
+    InvalidJson,
+    SerializationFailed,
+    ValueTooLong,
+}
+
+/// Read one JSON value from component state and decode it into a typed guest record.
+pub fn state_get_json<T: crate::serde::de::DeserializeOwned>(
+    key: &str,
+) -> Result<Option<T>, JsonStateError> {
+    let Some(value) = state_get(key).map_err(JsonStateError::Host)? else {
+        return Ok(None);
+    };
+    decode_json_state(&value).map(Some)
+}
+
+/// Serialize a typed guest record and store it as bounded component state.
+pub fn state_set_json<T: crate::serde::Serialize>(
+    key: &str,
+    value: &T,
+) -> Result<(), JsonStateError> {
+    let value = encode_json_state(value)?;
+    state_set(key, &value).map_err(JsonStateError::Host)
+}
+
+fn encode_json_state<T: crate::serde::Serialize>(value: &T) -> Result<String, JsonStateError> {
+    let encoded = serde_json::to_string(value).map_err(|_| JsonStateError::SerializationFailed)?;
+    if encoded.len() > crate::MAX_PLUGIN_STATE_VALUE_BYTES {
+        return Err(JsonStateError::ValueTooLong);
+    }
+    Ok(encoded)
+}
+
+fn decode_json_state<T: crate::serde::de::DeserializeOwned>(
+    value: &str,
+) -> Result<T, JsonStateError> {
+    if value.len() > crate::MAX_PLUGIN_STATE_VALUE_BYTES {
+        return Err(JsonStateError::ValueTooLong);
+    }
+    serde_json::from_str(value).map_err(|_| JsonStateError::InvalidJson)
+}
+
 /// Query whether a known capability is active for this invocation.
 ///
 /// A missing/incompatible host and malformed host response both fail closed. This is only a
@@ -39,7 +116,8 @@ fn capability_grant_is_active(host_version: i32, required_version: i32, response
 
 #[cfg(test)]
 mod capability_tests {
-    use super::capability_grant_is_active;
+    use super::{capability_grant_is_active, validate_log_message};
+    use crate::HostLogError;
 
     #[test]
     fn component_capability_discovery_fails_closed() {
@@ -49,6 +127,46 @@ mod capability_tests {
         assert!(!capability_grant_is_active(1, 1, 0));
         assert!(!capability_grant_is_active(1, 1, -1));
         assert!(!capability_grant_is_active(1, 1, 2));
+    }
+
+    #[test]
+    fn component_log_message_validation_is_bounded_and_rejects_controls() {
+        assert_eq!(validate_log_message("ready"), Ok(()));
+        assert_eq!(validate_log_message(""), Err(HostLogError::InvalidMessage));
+        assert_eq!(
+            validate_log_message("line\nbreak"),
+            Err(HostLogError::InvalidMessage)
+        );
+        assert_eq!(
+            validate_log_message(&"x".repeat(crate::MAX_HOST_LOG_BYTES + 1)),
+            Err(HostLogError::MessageTooLong)
+        );
+    }
+}
+
+#[cfg(test)]
+mod json_state_tests {
+    use super::{JsonStateError, decode_json_state, encode_json_state};
+    use crate::serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct StateRecord {
+        ready: bool,
+    }
+
+    #[test]
+    fn typed_component_state_json_is_bounded_and_round_trips() {
+        let expected = StateRecord { ready: true };
+        let encoded = encode_json_state(&expected).unwrap();
+        assert_eq!(decode_json_state::<StateRecord>(&encoded), Ok(expected));
+        assert_eq!(
+            decode_json_state::<StateRecord>("not-json"),
+            Err(JsonStateError::InvalidJson)
+        );
+        assert_eq!(
+            encode_json_state(&"x".repeat(crate::MAX_PLUGIN_STATE_VALUE_BYTES)),
+            Err(JsonStateError::ValueTooLong)
+        );
     }
 }
 
