@@ -4,6 +4,7 @@ extern crate alloc;
 
 use alloc::{
     alloc::{GlobalAlloc, Layout},
+    format,
     string::String,
     vec,
 };
@@ -68,6 +69,14 @@ struct Plugin;
 
 impl Guest for Plugin {
     fn run_ui(_input: String) -> ComponentTree {
+        // Exercise the callback-scoped, capability-checked WIT state interface. A failed read is
+        // rendered as unavailable; it never prevents a plugin from returning its normal UI.
+        let saved_state = component_model::state_get("example.status")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| String::from("unavailable"));
+        let _ = component_model::state_set("example.status", "updated");
+
         let tree = Component::Card {
             title: String::from("HomeKhelper component plugin"),
             children: vec![
@@ -78,7 +87,7 @@ impl Guest for Plugin {
                 Component::Stack {
                     direction: StackDirection::Vertical,
                     children: vec![Component::Text {
-                        text: String::from("This tree is returned through typed WIT."),
+                        text: format!("Typed WIT state read: {saved_state}"),
                         tone: TextTone::Body,
                     }],
                 },

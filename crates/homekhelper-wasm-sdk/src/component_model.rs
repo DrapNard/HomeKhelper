@@ -27,7 +27,7 @@ pub fn state_get(key: &str) -> Result<Option<String>, HostStateError> {
     if !valid_state_key(key) {
         return Err(HostStateError::Invalid);
     }
-    wit_host::state_get(String::from(key))
+    wit_host::state_get(key)
 }
 
 /// Write one bounded UTF-8 value. The daemon validates the `plugin.state.write` ACL and quotas.
@@ -35,7 +35,7 @@ pub fn state_set(key: &str, value: &str) -> Result<(), HostStateError> {
     if !valid_state_key(key) || value.len() > crate::MAX_PLUGIN_STATE_VALUE_BYTES {
         return Err(HostStateError::Invalid);
     }
-    wit_host::state_set(String::from(key), String::from(value))
+    wit_host::state_set(key, value)
 }
 
 /// Delete one key. The daemon validates the `plugin.state.delete` ACL.
@@ -43,7 +43,7 @@ pub fn state_delete(key: &str) -> Result<(), HostStateError> {
     if !valid_state_key(key) {
         return Err(HostStateError::Invalid);
     }
-    wit_host::state_delete(String::from(key))
+    wit_host::state_delete(key)
 }
 
 fn valid_state_key(key: &str) -> bool {

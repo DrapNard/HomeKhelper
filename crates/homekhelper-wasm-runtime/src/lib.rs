@@ -953,9 +953,12 @@ mod component_worker {
             input,
             fuel,
             max_memory_bytes,
-            max_tables: 1,
+            // wit-bindgen's canonical-ABI adapter may add one table alongside the guest table.
+            max_tables: 2,
             max_table_elements: 10_000,
-            max_instances: 1,
+            // The WIT component toolchain may instantiate up to three bounded core modules for
+            // the guest and generated canonical-ABI adapters. The worker independently caps this.
+            max_instances: 3,
             max_component_handles: 1024,
             max_hostcall_fuel: super::WASM_MAX_INVOCATION_BYTES,
             capabilities: &capabilities,

@@ -19,6 +19,11 @@ pub const MAX_PLUGIN_STATE_ENTRIES: usize = 64;
 pub const MAX_PLUGIN_STATE_KEY_BYTES: usize = 128;
 pub const MAX_PLUGIN_STATE_VALUE_BYTES: usize = 4096;
 pub const MAX_PLUGIN_STATE_TOTAL_BYTES: usize = 32 * 1024;
+/// Component-model adapters may require three core instances (guest and generated ABI adapters).
+/// Keep the count exact and small; plugins cannot choose a larger resource budget.
+pub const MAX_COMPONENT_INSTANCES: usize = 3;
+/// wit-bindgen may emit one table for the guest plus one for the canonical-ABI adapter.
+pub const MAX_COMPONENT_TABLES: usize = 2;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -78,9 +83,9 @@ pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
         || !matches!(request.invocation_abi_version, 2 | 3)
         || request.max_memory_bytes < 64 * 1024
         || request.max_memory_bytes > 256 * 1024 * 1024
-        || request.max_tables > 1
+        || request.max_tables > MAX_COMPONENT_TABLES
         || request.max_table_elements > 10_000
-        || request.max_instances != 1
+        || !(1..=MAX_COMPONENT_INSTANCES).contains(&request.max_instances)
         || request.max_component_handles > 1024
         || request.max_hostcall_fuel > MAX_INVOCATION_BYTES
         || request.capabilities.len() > 16
@@ -646,15 +651,6 @@ enum StateCallError {
     Denied,
     Invalid,
     QuotaExceeded,
-}
-
-#[cfg(feature = "worker")]
-fn valid_state_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= MAX_PLUGIN_STATE_KEY_BYTES
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 #[cfg(feature = "worker")]
@@ -1759,7 +1755,7 @@ mod tests {
 
     #[test]
     #[ignore = "build the SDK WIT guest first with tools/wasm_component_sdk_ui_test.sh"]
-    fn sdk_wit_guest_executes_run_ui_and_returns_validated_renderer_tree() {
+    fn sdk_wit_guest_executes_typed_ui_and_capability_scoped_state() {
         let guest_path = std::env::var_os("HOMEKHELPER_TYPED_UI_GUEST_WASM")
             .expect("test script sets HOMEKHELPER_TYPED_UI_GUEST_WASM");
         let guest_module = std::fs::read(guest_path).expect("read compiled SDK guest module");
@@ -1779,8 +1775,20 @@ mod tests {
         // small and explicit rather than weakening the worker's production memory policy.
         let mut request = request(&component, 1_000_000, 2 * 1024 * 1024);
         request.invocation_abi_version = 3;
+        request.max_instances = MAX_COMPONENT_INSTANCES;
+        request.max_tables = MAX_COMPONENT_TABLES;
         request.input = serde_json::json!("fixture invocation");
-        let result = execute_component(&request).expect("execute typed run-ui export");
+        request.plugin_state = Some(PluginStateSeed {
+            read_allowed: true,
+            write_allowed: true,
+            delete_allowed: false,
+            entries: vec![PluginStateEntry {
+                key: "example.status".into(),
+                value: "seeded".into(),
+            }],
+        });
+        let (result, mutations) =
+            execute_component_with_state(&request).expect("execute typed run-ui export");
 
         assert_eq!(
             result["component_tree"]["type"],
@@ -1796,7 +1804,14 @@ mod tests {
         );
         assert_eq!(
             result["component_tree"]["children"][1]["children"][0]["text"],
-            serde_json::Value::String("This tree is returned through typed WIT.".into())
+            serde_json::Value::String("Typed WIT state read: seeded".into())
+        );
+        assert_eq!(
+            mutations,
+            Some(vec![PluginStateMutation {
+                key: "example.status".into(),
+                value: Some("updated".into()),
+            }])
         );
     }
 
@@ -2058,7 +2073,7 @@ mod tests {
         assert!(decode_request_component(&invalid).is_err());
 
         let mut invalid = request(&component, 100_000, 64 * 1024);
-        invalid.max_instances = 2;
+        invalid.max_instances = MAX_COMPONENT_INSTANCES + 1;
         assert!(decode_request_component(&invalid).is_err());
 
         let mut invalid = request(&component, 100_000, 64 * 1024);

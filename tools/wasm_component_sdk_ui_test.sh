@@ -26,4 +26,4 @@ HOMEKHELPER_TYPED_UI_GUEST_WASM="$guest_module" \
         --features worker \
         --lib \
         -- \
-        --ignored sdk_wit_guest_executes_run_ui_and_returns_validated_renderer_tree
+        --ignored sdk_wit_guest_executes_typed_ui_and_capability_scoped_state

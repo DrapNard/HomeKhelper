@@ -47,8 +47,9 @@ builder validates the same bounded renderer rules, flattens the tree into the WI
 constructing an unchecked recursive WIT value; the worker independently rejects invalid indices,
 duplicate parents, cycles, unreachable nodes, over-deep trees and oversized output.
 
-`examples/minimal_component_guest.rs` implements the generated `Guest::run_ui` export and returns a
-typed card with a badge and text. Component guests select `export: "run-ui"` and
+`examples/minimal_component_guest.rs` implements the generated `Guest::run_ui` export, reads and
+updates invocation-scoped plugin state, and returns a typed card with a badge and text. Component
+guests select `export: "run-ui"` and
 `invocation_abi_version: 3` in the signed manifest. Existing ABI v2 component plugins keep using
 the JSON-string `run` export. This SDK feature supplies guest bindings and a source example; it does
 not package or sign the component artifact, which remains the generation builder's responsibility.
@@ -168,8 +169,9 @@ candidate-artifact and install-VM build scripts into compiling it. Without a wor
 component invocation fails with an explicit optional-worker error; flat core-WASM plugins keep
 working.
 
-The worker code applies per-invocation fuel, memory, table, instance, component-handle, host-call
-fuel, input, output, and frame limits. Component bytes remain covered by the signed generation
+The worker code applies per-invocation fuel, memory, table (at most two for the guest and
+canonical-ABI adapters), instance (at most three for the guest and generated adapters), component-handle, host-call fuel,
+input, output, and frame limits. Component bytes remain covered by the signed generation
 manifest before they are passed over the private Unix socket. The focused feature-gated unit suite
 is not runnable from this host's current offline dependency cache because `addr2line 0.26.1` is
 absent. The separate Debian 13 systemd VM E2E has passed daemon-to-worker API calls, rejection of
@@ -245,9 +247,14 @@ field is accepted, while a JSON `null` is still rejected by the host schema vali
 integer types and other unsupported forms are rejected instead of guessing at JSON range semantics.
 The host validates nested objects recursively and rejects unknown nested keys. This generator is for
 the bounded core-Wasm byte ABI. Component plugins use the separate fixed WIT world above; arbitrary
-WIT worlds, WASI, and plugin-specific host interfaces are unsupported. Capability checks are
-discovery hints only. The component host provides no plugin-state storage or notifications; its
-only service call is explicitly granted bounded diagnostics.
+WIT worlds and WASI are unsupported. The fixed component world supports explicitly granted bounded
+diagnostics and callback-scoped plugin state (`state-get`, `state-set`, `state-delete`). Before a
+component invocation, the daemon resolves the plugin/user/operation namespace, checks the current
+`plugin.state.read`, `plugin.state.write`, or `plugin.state.delete` ACL, and passes only the bounded
+state snapshot and per-call grants to the worker. The worker returns bounded mutations for the
+daemon to commit; plugin state is not direct database access. No notification, network, filesystem,
+process, or secret-store interface is linked to component guests. Capability probes report grants
+for this invocation; they do not replace the daemon's per-call authorization checks.
 
 The safe UI result contract can be JSON carried by a core-WASM or ABI v2 operation result, or a
 typed WIT component result for ABI v3 component-model plugins. The default core-WASM path uses Wasmi
