@@ -1591,8 +1591,8 @@ pub struct PluginOperation {
 }
 
 /// Validate a JSON value against the bounded plugin operation schema subset used by guest
-/// bindings. Schemas must be closed objects containing only primitive fields and arrays of
-/// primitives. This is deliberately narrower than general JSON Schema.
+/// bindings. Schemas are closed objects and may contain bounded nested closed objects, primitive
+/// fields, and arrays of primitives. This is deliberately narrower than general JSON Schema.
 pub fn validate_operation_input_schema(schema: &serde_json::Value) -> Result<()> {
     if serde_json::to_vec(schema)?.len() > 64 * 1024 {
         return Err(anyhow!("plugin input schema exceeds 64 KiB"));
@@ -1686,7 +1686,19 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
     let object = schema
         .as_object()
         .context("plugin input property schema must be an object")?;
-    ensure_schema_keys(object, &["description", "enum", "items", "type"])?;
+    ensure_schema_keys(
+        object,
+        &[
+            "additionalProperties",
+            "description",
+            "enum",
+            "items",
+            "properties",
+            "required",
+            "title",
+            "type",
+        ],
+    )?;
     match object.get("type").and_then(serde_json::Value::as_str) {
         Some("string" | "boolean" | "integer" | "number") => {
             if object.contains_key("items") {
@@ -1716,6 +1728,54 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
                 return Err(anyhow!("plugin input arrays must contain primitive values"));
             }
             validate_input_property_schema(item, depth + 1)?;
+        }
+        Some("object") => {
+            if object
+                .get("additionalProperties")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+            {
+                return Err(anyhow!("nested plugin input objects must be closed"));
+            }
+            if object.contains_key("enum") || object.contains_key("items") {
+                return Err(anyhow!(
+                    "nested plugin input object schema has invalid keywords"
+                ));
+            }
+            let properties = object
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .context("nested plugin input object must declare properties")?;
+            if properties.len() > 256
+                || properties
+                    .keys()
+                    .any(|name| name.is_empty() || name.len() > 128)
+            {
+                return Err(anyhow!("nested plugin input object properties are invalid"));
+            }
+            let required = match object.get("required") {
+                None => Vec::new(),
+                Some(serde_json::Value::Array(names)) => names
+                    .iter()
+                    .map(|name| {
+                        name.as_str()
+                            .context("nested plugin input required entries must be strings")
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Some(_) => {
+                    return Err(anyhow!(
+                        "nested plugin input object required must be an array"
+                    ));
+                }
+            };
+            if required.iter().any(|name| !properties.contains_key(*name)) {
+                return Err(anyhow!(
+                    "nested plugin input object requires an undeclared property"
+                ));
+            }
+            for property in properties.values() {
+                validate_input_property_schema(property, depth + 1)?;
+            }
         }
         _ => return Err(anyhow!("plugin input schema declares an unsupported type")),
     }
@@ -2735,6 +2795,54 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn declared_operation_schema_validates_bounded_nested_objects() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["endpoint"],
+            "properties": {
+                "endpoint": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["host"],
+                    "properties": {
+                        "host": {"type": "string"},
+                        "port": {"type": "integer"}
+                    }
+                }
+            }
+        });
+        validate_operation_input_schema(&schema).unwrap();
+        validate_operation_input(
+            &schema,
+            &serde_json::json!({"endpoint":{"host":"node.local","port":443}}),
+        )
+        .unwrap();
+        for input in [
+            serde_json::json!({}),
+            serde_json::json!({"endpoint":{"port":443}}),
+            serde_json::json!({"endpoint":{"host":"node.local","unknown":true}}),
+            serde_json::json!({"endpoint":{"host":false}}),
+        ] {
+            assert!(
+                validate_operation_input(&schema, &input).is_err(),
+                "{input}"
+            );
+        }
+        let open_nested_object = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "endpoint": {
+                    "type": "object",
+                    "properties": {"host": {"type": "string"}}
+                }
+            }
+        });
+        assert!(validate_operation_input_schema(&open_nested_object).is_err());
     }
 
     #[test]

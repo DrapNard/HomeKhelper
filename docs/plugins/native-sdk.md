@@ -84,6 +84,14 @@ must keep each referenced buffer alive through the callback. The corresponding R
 `NativeAbiString::borrowed_utf8`, `NativeAbiBytes::from_slice`, `NativePluginRequestV1::new`, and
 `NativePluginResponseV1::new` have the same borrowed-pointer rule.
 
+The C/C++ helpers `homekhelper_plugin_request_v1_validate`,
+`homekhelper_plugin_request_v1_operation_is`, and `homekhelper_plugin_response_v1_write` validate
+request structure, ASCII operation IDs, nullable empty payloads, the 1 MiB operation buffer ceiling,
+and response capacity before copying bytes. Callback return values report ABI-call success/failure;
+`response.status` remains plugin-defined operation status. The C11 behavior test covers malformed
+pointer/length pairs, operation matching, and output-capacity refusal. `native_echo_v4.c` uses these
+helpers and is compiled and loaded by the Linux digest-verified runtime test.
+
 The callback's return value reports whether the ABI call itself succeeded. A zero return means the
 host may validate and consume the response; a nonzero return makes the host discard it. The separate
 `response.status` is plugin-defined operation status data. The header and Rust SDK name the shared

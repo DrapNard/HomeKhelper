@@ -26,6 +26,8 @@ extern "C" {
 #define HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V3 UINT32_C(3)
 #define HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V4 UINT32_C(4)
 #define HOMEKHELPER_PLUGIN_AUTHORIZATION_TABLE_ABI_V1 UINT32_C(1)
+#define HOMEKHELPER_PLUGIN_MAX_OPERATION_ID_BYTES_V1 UINT32_C(1024)
+#define HOMEKHELPER_PLUGIN_MAX_OPERATION_BYTES_V1 UINT32_C(1048576)
 #define HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG UINT64_C(1)
 #define HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME UINT64_C(2)
 #define HOMEKHELPER_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS UINT64_C(4)
@@ -146,6 +148,64 @@ static inline homekhelper_plugin_response_v1 homekhelper_plugin_response_v1_make
     return response;
 }
 
+/* Validate borrowed request fields before reading them. Empty payloads may use a null pointer. */
+static inline int32_t homekhelper_plugin_request_v1_validate(
+    const homekhelper_plugin_request_v1 *request) {
+    if (request == NULL || request->struct_size != (uint32_t)sizeof(*request) ||
+        request->operation.ptr == NULL || request->operation.len == 0 ||
+        request->operation.len > HOMEKHELPER_PLUGIN_MAX_OPERATION_ID_BYTES_V1 ||
+        request->payload.len > HOMEKHELPER_PLUGIN_MAX_OPERATION_BYTES_V1 ||
+        (request->payload.len != 0 && request->payload.ptr == NULL)) {
+        return HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1;
+    }
+    for (size_t index = 0; index < request->operation.len; ++index) {
+        if (request->operation.ptr[index] > UINT8_C(0x7f)) {
+            return HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1;
+        }
+    }
+    return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1;
+}
+
+/* Compare an operation id without reading beyond either bounded view. */
+static inline int32_t homekhelper_plugin_request_v1_operation_is(
+    const homekhelper_plugin_request_v1 *request,
+    const uint8_t *operation,
+    size_t operation_len) {
+    if (homekhelper_plugin_request_v1_validate(request) !=
+            HOMEKHELPER_PLUGIN_CALLBACK_OK_V1 ||
+        operation == NULL || operation_len == 0 ||
+        operation_len > HOMEKHELPER_PLUGIN_MAX_OPERATION_ID_BYTES_V1) {
+        return HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1;
+    }
+    return request->operation.len == operation_len &&
+                   memcmp(request->operation.ptr, operation, operation_len) == 0
+               ? 1
+               : 0;
+}
+
+/* Write a response only when the host-provided capacity and ABI limit permit it. */
+static inline int32_t homekhelper_plugin_response_v1_write(
+    homekhelper_plugin_response_v1 *response,
+    uint8_t *output,
+    size_t output_capacity,
+    int32_t status,
+    const uint8_t *payload,
+    size_t payload_len) {
+    if (response == NULL || response->struct_size != (uint32_t)sizeof(*response) ||
+        output_capacity > HOMEKHELPER_PLUGIN_MAX_OPERATION_BYTES_V1 ||
+        payload_len > output_capacity ||
+        payload_len > HOMEKHELPER_PLUGIN_MAX_OPERATION_BYTES_V1 ||
+        (payload_len != 0 && (output == NULL || payload == NULL))) {
+        return HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1;
+    }
+    if (payload_len != 0) {
+        memmove(output, payload, payload_len);
+    }
+    response->status = status;
+    response->payload_len = payload_len;
+    return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1;
+}
+
 typedef int32_t (*homekhelper_plugin_operation_v1_fn)(
     const homekhelper_plugin_request_v1 *request,
     homekhelper_plugin_response_v1 *response,
@@ -217,6 +277,15 @@ typedef struct homekhelper_plugin_operations_v4 {
 } homekhelper_plugin_operations_v4_t;
 
 typedef const homekhelper_plugin_operations_v4_t *(*homekhelper_plugin_operations_v4_fn)(void);
+
+static inline homekhelper_plugin_operations_v4_t
+homekhelper_plugin_operations_v4_make(homekhelper_plugin_operation_v4_fn invoke) {
+    homekhelper_plugin_operations_v4_t operations;
+    operations.abi_version = HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V4;
+    operations.struct_size = (uint32_t)sizeof(operations);
+    operations.invoke = invoke;
+    return operations;
+}
 
 static inline int32_t homekhelper_plugin_authorization_table_v1_validate(
     const homekhelper_plugin_authorization_table_v1_t *table) {
@@ -405,6 +474,9 @@ homekhelper_plugin_operations_v2(void);
 
 HOMEKHELPER_PLUGIN_EXPORT const homekhelper_plugin_operations_v3_t *
 homekhelper_plugin_operations_v3(void);
+
+HOMEKHELPER_PLUGIN_EXPORT const homekhelper_plugin_operations_v4_t *
+homekhelper_plugin_operations_v4(void);
 
 #ifdef __cplusplus
 }

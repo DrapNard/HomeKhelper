@@ -17,6 +17,7 @@ TESTS = ROOT / "crates/homekhelper-plugin-api/tests"
 EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo.c"
 V2_EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo_v2.c"
 V3_EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo_v3.c"
+V4_EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_echo_v4.c"
 MISMATCH_EXAMPLE = ROOT / "crates/homekhelper-plugin-runtime/examples/native_bad_operations_v2.c"
 
 
@@ -79,6 +80,28 @@ def check_host_table_v3_runtime() -> None:
         check([str(executable)], "C11 V3 authorization allow/deny/missing behavior")
 
 
+def check_operation_helpers_runtime() -> None:
+    with tempfile.TemporaryDirectory(prefix="homekhelper-native-operation-") as directory:
+        executable = Path(directory) / "operation-helpers-test"
+        check(
+            compiler("CC", "cc")
+            + [
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-I",
+                str(INCLUDE),
+                str(TESTS / "native_abi_operation_helpers_test.c"),
+                "-o",
+                str(executable),
+            ],
+            "C11 bounded request/response helpers compile",
+        )
+        check([str(executable)], "C11 bounded request/response helper behavior")
+
+
 def main() -> None:
     common = ["-Wall", "-Wextra", "-Werror", "-pedantic", "-fsyntax-only", "-I", str(INCLUDE)]
     check(
@@ -100,6 +123,10 @@ def main() -> None:
         "C11 V3 negotiated host-function example",
     )
     check(
+        compiler("CC", "cc") + ["-std=c11", *common, str(V4_EXAMPLE)],
+        "C11 V4 authorization and bounded response example",
+    )
+    check(
         compiler("CC", "cc") + ["-std=c11", *common, str(MISMATCH_EXAMPLE)],
         "C11 ABI-mismatch fixture",
     )
@@ -110,6 +137,7 @@ def main() -> None:
     )
     check_host_table_v2_runtime()
     check_host_table_v3_runtime()
+    check_operation_helpers_runtime()
 
 
 if __name__ == "__main__":

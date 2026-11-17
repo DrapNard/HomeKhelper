@@ -1,7 +1,5 @@
 #include "homekhelper_plugin_v1.h"
 
-#include <string.h>
-
 static int32_t lifecycle(void) { return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1; }
 
 static int32_t invoke_v4(const homekhelper_plugin_host_functions_v3_t *host,
@@ -14,19 +12,16 @@ static int32_t invoke_v4(const homekhelper_plugin_host_functions_v3_t *host,
     static const uint8_t result[] = "{\"allowed\":true,\"missing\":false}";
     if (homekhelper_plugin_host_functions_v3_validate(host) !=
             HOMEKHELPER_PLUGIN_CALLBACK_OK_V1 ||
-        request == NULL || response == NULL || request->operation.ptr == NULL ||
-        request->operation.len != 5 || memcmp(request->operation.ptr, "check", 5) != 0 ||
-        output == NULL || output_capacity < sizeof(result) - 1 ||
+        homekhelper_plugin_request_v1_operation_is(request,
+                                                    (const uint8_t *)"check", 5) != 1 ||
         homekhelper_plugin_host_functions_v3_can(
             host, resource, sizeof(resource) - 1, action, sizeof(action) - 1) != 1 ||
         homekhelper_plugin_host_functions_v3_can(
             host, unknown, sizeof(unknown) - 1, action, sizeof(action) - 1) != 0) {
         return HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1;
     }
-    memcpy(output, result, sizeof(result) - 1);
-    response->status = 0;
-    response->payload_len = sizeof(result) - 1;
-    return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1;
+    return homekhelper_plugin_response_v1_write(
+        response, output, output_capacity, 0, result, sizeof(result) - 1);
 }
 
 static const homekhelper_plugin_descriptor_v1_t descriptor = {

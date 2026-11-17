@@ -40,6 +40,14 @@ static int32_t invoke_v3(const homekhelper_plugin_host_functions_v2_t *host,
     return invoke(request, response, output, output_capacity);
 }
 
+static int32_t invoke_v4(const homekhelper_plugin_host_functions_v3_t *host,
+                         const homekhelper_plugin_request_v1 *request,
+                         homekhelper_plugin_response_v1 *response, uint8_t *output,
+                         size_t output_capacity) {
+    (void)host;
+    return invoke(request, response, output, output_capacity);
+}
+
 int native_abi_header_smoke(void) {
     static const uint8_t payload[] = {1, 2, 3};
     const homekhelper_abi_string_v1 id = HOMEKHELPER_ABI_STRING_LITERAL_V1("sample.native");
@@ -62,6 +70,8 @@ int native_abi_header_smoke(void) {
         host_log, unix_time_ms);
     const homekhelper_plugin_operations_v3_t operations_v3 =
         homekhelper_plugin_operations_v3_make(invoke_v3);
+    const homekhelper_plugin_operations_v4_t operations_v4 =
+        homekhelper_plugin_operations_v4_make(invoke_v4);
     const homekhelper_plugin_response_v1 response = homekhelper_plugin_response_v1_make();
     return request.struct_size == sizeof(request) &&
                    descriptor.abi_version == HOMEKHELPER_PLUGIN_ABI_V1 &&
@@ -77,6 +87,8 @@ int native_abi_header_smoke(void) {
                                             HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME) &&
                    operations_v3.abi_version == HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V3 &&
                    operations_v3.struct_size == sizeof(operations_v3) &&
+                   operations_v4.abi_version == HOMEKHELPER_PLUGIN_OPERATIONS_ABI_V4 &&
+                   operations_v4.struct_size == sizeof(operations_v4) &&
                    response.struct_size == sizeof(response)
                ? 0
                : 1;

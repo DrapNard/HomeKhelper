@@ -205,12 +205,15 @@ structure and bounded values; they do not replace plugin-specific semantic valid
 checks, or authorization.
 
 The WIT generator accepts record fields composed of `string`, `bool`, `s64`, `f64`, simple named
-`enum` types, and lists of the primitive types. An enum has 1–32 unique identifier values and maps to
-a closed string enum in JSON Schema and a serde enum in Rust. `option<T>` fields become optional
-Rust `Option<T>` fields and are omitted from the JSON Schema `required` list; an absent field is
-accepted, while a JSON `null` is still rejected by the host schema validator. Nested options,
-nested lists, enum lists, narrower integer, named record, or otherwise unsupported types are rejected
-instead of guessing at JSON range semantics. This generator is for
+`enum` types, lists of primitive or enum values, and references to other named records. Named record
+references become closed nested JSON objects and generated no-std Rust structs; recursive or more
+than eight levels of nested records are rejected. A nested record may be optional, but lists of
+records and nested lists/options remain unsupported. An enum has 1–32 unique identifier values and
+maps to a closed string enum in JSON Schema and a serde enum in Rust. `option<T>` fields become
+optional Rust `Option<T>` fields and are omitted from the JSON Schema `required` list; an absent
+field is accepted, while a JSON `null` is still rejected by the host schema validator. Narrower
+integer types and other unsupported forms are rejected instead of guessing at JSON range semantics.
+The host validates nested objects recursively and rejects unknown nested keys. This generator is for
 the bounded core-Wasm byte ABI. Component plugins use the separate fixed WIT world above; arbitrary
 WIT worlds, WASI, and plugin-specific host interfaces are unsupported. Capability checks are
 discovery hints only. The component host provides no plugin-state storage or notifications; its
