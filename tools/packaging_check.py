@@ -223,6 +223,18 @@ def check_optional_builder_deployment() -> None:
     if "make builder-setup-vm-e2e" not in acceptance or \
         'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"' not in acceptance:
         raise RuntimeError("Linux acceptance must run the optional builder gate on its signed candidate")
+    compiler_docs = (ROOT / "docs/architecture/core-compiler.md").read_text()
+    for required in (
+        "## Optional remote-builder deployment",
+        "packaging/homekhelper-builder-setup.sh server",
+        "`homekhelper-builder`",
+        "`127.0.0.1:9444`",
+        "packaging/README.md#optional-remote-plugin-builder",
+        "`make builder-setup-vm-e2e`",
+        "None of these steps are run by the default installer.",
+    ):
+        if required not in compiler_docs:
+            raise RuntimeError(f"core compiler documentation is missing {required}")
     proxy = (ROOT / "packaging/reverse-proxy/nginx/homekhelper-builder.conf").read_text()
     for required in ("listen 443 ssl", "allow 203.0.113.10/32", "deny all", "127.0.0.1:9444"):
         if required not in proxy:
