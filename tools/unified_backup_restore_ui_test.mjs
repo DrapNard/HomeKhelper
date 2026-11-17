@@ -1,0 +1,251 @@
+#!/usr/bin/env node
+// Exercise unified backup discovery, provider-specific validation and safe restore dispatch.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const between = (startText, endText) => {
+  const start = source.indexOf(startText);
+  const end = source.indexOf(endText, start);
+  assert.ok(start >= 0 && end > start, `expected source section: ${startText}`);
+  return source.slice(start, end);
+};
+
+class Element {
+  constructor(tagName) {
+    this.tagName = tagName;
+    this.children = [];
+    this.attributes = new Map();
+    this.textContent = '';
+    this.className = '';
+    this.value = '';
+    this.disabled = false;
+    this.hidden = false;
+  }
+  append(...children) {
+    for (const child of children) {
+      if (child instanceof Element) child.parent = this;
+      this.children.push(child);
+    }
+  }
+  replaceChildren(...children) {
+    this.children = [];
+    this.append(...children);
+  }
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+  focus() {
+    this.focused = true;
+  }
+}
+
+function descendants(node) {
+  return [
+    node,
+    ...node.children.flatMap((child) => (child instanceof Element ? descendants(child) : [])),
+  ];
+}
+
+const pluginIds = ['backup.core', 'backup.sftp', 'backup.smb', 'backup.s3', 'backup.removable'];
+const plans = new Map(
+  pluginIds.map((provider, index) => [
+    provider,
+    [{ id: `plan-${index}`, name: `${provider} copy`, source: 'files/photos', enabled: true }],
+  ]),
+);
+const versionIds = new Map(
+  pluginIds.map((provider, index) => [provider, `version-${index}-abc123`]),
+);
+const calls = [];
+let confirmCount = 0;
+let unavailableProvider = null;
+const context = vm.createContext({
+  document: { createElement: (name) => new Element(name), createTextNode: (value) => value },
+  visiblePluginIds: new Set(pluginIds),
+  window: {
+    confirm: () => {
+      confirmCount += 1;
+      return true;
+    },
+  },
+  ui: {
+    button(label, options = {}) {
+      const button = new Element('button');
+      button.textContent = label;
+      button.type = options.type || 'button';
+      button.disabled = Boolean(options.disabled);
+      button.onclick = options.onClick;
+      return button;
+    },
+    card(children = [], options = {}) {
+      const card = new Element('article');
+      card.className = options.className || '';
+      card.append(...children);
+      return card;
+    },
+    emptyState(title, description) {
+      const state = new Element('div');
+      state.textContent = `${title} ${description}`;
+      return state;
+    },
+    alert(message) {
+      const alert = new Element('p');
+      alert.textContent = String(message);
+      return alert;
+    },
+  },
+  pluginOperation: async (plugin, operation, input) => {
+    calls.push({ plugin, operation, input });
+    if (plugin === unavailableProvider && operation === 'list') {
+      throw new Error('USB drive is disconnected');
+    }
+    const providerPlans = plans.get(plugin) || [];
+    if (operation === 'list') return providerPlans;
+    if (operation === 'list_versions' || operation === 'versions') {
+      const value = versionIds.get(plugin);
+      const field = plugin === 'backup.sftp' ? 'id' : 'version';
+      return [{ [field]: value }];
+    }
+    if (operation === 'verify_manifest') return { files: 2, bytes: 2048 };
+    if (operation === 'verify') return { files_verified: 3, bytes_verified: 4096 };
+    if (operation === 'restore') return { files_restored: 3 };
+    throw new Error(`unexpected operation ${plugin}.${operation}`);
+  },
+  displayBytes: (value) => `${value} bytes`,
+  errorMessage: (error) => String(error?.message || error),
+  renderPluginError: () => {},
+  renderBackupsManager: async () => {},
+});
+
+vm.runInContext(between('const unifiedRestoreProviders = [', 'function backupEditor('), context);
+vm.runInContext(
+  between('function validSftpRestoreDestination(', 'async function renderSftpBackupsManager('),
+  context,
+);
+vm.runInContext(
+  between('function validS3RestoreDestination(', 'function s3DestinationEditor('),
+  context,
+);
+const providerDescriptors = vm.runInContext('unifiedRestoreProviders', context);
+
+assert.equal(
+  context.unifiedRestoreDestinationValid(
+    vm.runInContext(
+      "unifiedRestoreProviders.find((provider) => provider.id === 'backup.smb')",
+      context,
+    ),
+    'files/restored/photos',
+  ),
+  true,
+);
+assert.equal(
+  context.unifiedRestoreDestinationValid(
+    vm.runInContext(
+      "unifiedRestoreProviders.find((provider) => provider.id === 'backup.smb')",
+      context,
+    ),
+    'restored/photos',
+  ),
+  false,
+  'SMB restore is limited to the Files root',
+);
+assert.equal(
+  context.unifiedRestoreDestinationValid(
+    vm.runInContext(
+      "unifiedRestoreProviders.find((provider) => provider.id === 'backup.s3')",
+      context,
+    ),
+    'files/restored/photos',
+  ),
+  false,
+  'S3 only accepts a single destination folder',
+);
+
+const root = new Element('main');
+await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});
+const scan = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Scan available versions',
+);
+assert.ok(scan, 'the restore center exposes an explicit inventory scan');
+await scan.onclick();
+for (const provider of pluginIds) {
+  assert.ok(calls.some((call) => call.plugin === provider && call.operation === 'list'));
+}
+assert.match(
+  descendants(root).find((element) => element.attributes.get('aria-live') === 'polite').textContent,
+  /5 provider\(s\) checked · 5 version\(s\) available · 0 provider or plan error\(s\)/,
+);
+
+const verifyButtons = descendants(root).filter(
+  (element) => element.tagName === 'button' && element.textContent === 'Verify integrity',
+);
+assert.equal(verifyButtons.length, pluginIds.length);
+for (const verify of verifyButtons) await verify.onclick();
+for (const provider of pluginIds) {
+  const descriptor = providerDescriptors.find((item) => item.id === provider);
+  assert.ok(
+    calls.some((call) => call.plugin === provider && call.operation === descriptor.verify),
+    `${provider} uses its declared integrity verification operation`,
+  );
+}
+
+const restoreForms = descendants(root).filter((element) => element.tagName === 'form');
+assert.equal(restoreForms.length, pluginIds.length);
+const localDestination = descendants(restoreForms[0]).find(
+  (element) => element.tagName === 'input',
+);
+localDestination.value = '/etc/passwd';
+await restoreForms[0].onsubmit({ preventDefault() {} });
+assert.equal(
+  calls.some((call) => call.plugin === 'backup.core' && call.operation === 'restore'),
+  false,
+  'absolute host paths are rejected before invoking restore',
+);
+
+for (const [index, form] of restoreForms.entries()) {
+  const provider = pluginIds[index];
+  const destination = descendants(form).find((element) => element.tagName === 'input');
+  destination.value =
+    provider === 'backup.s3'
+      ? 'restored-photos'
+      : provider === 'backup.smb'
+        ? 'files/restored-photos'
+        : 'files/restored/photos';
+  await form.onsubmit({ preventDefault() {} });
+}
+assert.equal(confirmCount, pluginIds.length, 'each provider restore requires confirmation');
+for (const [index, provider] of pluginIds.entries()) {
+  const descriptor = providerDescriptors.find((item) => item.id === provider);
+  const restoreCall = calls.find(
+    (call) => call.plugin === provider && call.operation === descriptor.restore,
+  );
+  assert.ok(restoreCall, `${provider} dispatches a restore operation`);
+  assert.equal(restoreCall.input[descriptor.restoreField], versionIds.get(provider));
+  assert.ok(!restoreCall.input.destination.startsWith('/'), 'restore path stays relative');
+  assert.equal(Object.hasOwn(restoreCall.input, 'overwrite'), false);
+  if (provider === 'backup.smb') {
+    assert.ok(restoreCall.input.destination.startsWith('files/'));
+  }
+  if (provider === 'backup.s3') {
+    assert.equal(restoreCall.input.destination.includes('/'), false);
+  }
+}
+
+unavailableProvider = 'backup.removable';
+await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});
+const refreshWithFailure = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Scan available versions',
+);
+await refreshWithFailure.onclick();
+assert.ok(
+  descendants(root).some((element) => element.textContent.includes('USB drive is disconnected')),
+  'a provider failure is shown by name without hiding other provider inventories',
+);
+assert.match(
+  descendants(root).find((element) => element.attributes.get('aria-live') === 'polite').textContent,
+  /1 provider or plan error\(s\) shown below/,
+);
+
+console.log('Unified backup restore workspace interaction checks passed');

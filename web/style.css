@@ -1687,6 +1687,29 @@ dialog form {
   font-size: 12px;
   font-weight: 400;
 }
+.backup-restore-inventory {
+  grid-template-columns: minmax(0, 1fr);
+}
+.backup-restore-provider-card {
+  display: grid;
+  gap: 14px;
+}
+.backup-restore-provider-card > h3,
+.backup-restore-plan > h4 {
+  margin: 0;
+}
+.backup-restore-plan + .backup-restore-plan {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+.unified-backup-version {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
+}
+.unified-backup-version .app-manager-controls {
+  margin-top: 0;
+}
 .manager-editor .manager-form .ui-field-control,
 .manager-editor .manager-fieldset .ui-field-control {
   box-sizing: border-box;

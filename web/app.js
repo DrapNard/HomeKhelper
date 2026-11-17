@@ -12093,6 +12093,323 @@ async function renderSharesManager(root) {
   root.append(shell);
 }
 
+const unifiedRestoreProviders = [
+  {
+    id: 'backup.core',
+    label: 'Local',
+    list: 'list',
+    versions: 'list_versions',
+    verify: 'verify',
+    restore: 'restore',
+    versionField: 'version',
+    verifyField: 'version',
+    restoreField: 'version',
+    destinationRule: 'managed',
+  },
+  {
+    id: 'backup.sftp',
+    label: 'SFTP',
+    list: 'list',
+    versions: 'versions',
+    verify: 'verify_manifest',
+    restore: 'restore',
+    versionField: 'id',
+    verifyField: 'version_id',
+    restoreField: 'version_id',
+    destinationRule: 'managed',
+  },
+  {
+    id: 'backup.smb',
+    label: 'SMB',
+    list: 'list',
+    versions: 'list_versions',
+    verify: 'verify',
+    restore: 'restore',
+    versionField: 'version',
+    verifyField: 'version',
+    restoreField: 'version',
+    destinationRule: 'files',
+  },
+  {
+    id: 'backup.s3',
+    label: 'S3-compatible',
+    list: 'list',
+    versions: 'versions',
+    verify: 'verify',
+    restore: 'restore',
+    versionField: 'version',
+    verifyField: 'version',
+    restoreField: 'version',
+    destinationRule: 'single-folder',
+  },
+  {
+    id: 'backup.removable',
+    label: 'Removable drive',
+    list: 'list',
+    versions: 'list_versions',
+    verify: 'verify',
+    restore: 'restore',
+    versionField: 'version',
+    verifyField: 'version',
+    restoreField: 'version',
+    destinationRule: 'managed',
+  },
+];
+
+function unifiedRestoreVersion(provider, record) {
+  const value = record?.[provider.versionField];
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : null;
+}
+
+function unifiedRestoreDestinationValid(provider, value) {
+  const destination = String(value || '').trim();
+  if (provider.destinationRule === 'files' && !destination.startsWith('files/')) return false;
+  if (provider.destinationRule === 'single-folder') return validS3RestoreDestination(destination);
+  return validSftpRestoreDestination(destination);
+}
+
+function unifiedRestoreDefaultDestination(provider, plan, version) {
+  const safePlan = String(plan.id || 'backup')
+    .replace(/[^A-Za-z0-9._-]/g, '-')
+    .slice(0, 48);
+  const safeVersion = String(version)
+    .replace(/[^A-Za-z0-9._-]/g, '-')
+    .slice(-16);
+  const prefix =
+    provider.destinationRule === 'files' || plan.source?.startsWith('files/') ? 'files/' : '';
+  return `${prefix}restore-${safePlan}-${safeVersion}`;
+}
+
+async function renderUnifiedBackupRestoreWorkspace(
+  root,
+  onBack = () => renderBackupsManager(root),
+) {
+  root.replaceChildren();
+  const shell = document.createElement('section');
+  shell.className = 'apps-manager ui-animate-in';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Restore center';
+  const back = ui.button('Back to backups', {
+    variant: 'ghost',
+    onClick: () => onBack().catch((error) => renderPluginError(root, error)),
+  });
+  const scan = ui.button('Scan available versions', { variant: 'primary', icon: 'refresh' });
+  heading.append(title, back, scan);
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  intro.textContent =
+    'Choose a provider and version, verify its contents, then restore into a new managed folder. SMB restores go to Files. Existing data is never replaced; access is checked again by the server for every operation.';
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.textContent = 'Scanning runs only when requested and may contact remote backup providers.';
+  const inventory = document.createElement('div');
+  inventory.className = 'backup-restore-inventory apps-manager-grid';
+  inventory.append(
+    ui.emptyState(
+      'Backup providers are ready to scan',
+      'Select “Scan available versions” to query installed providers. A disconnected removable drive or unavailable remote destination will be shown with its own error.',
+      { icon: 'archive' },
+    ),
+  );
+  shell.append(heading, intro, status, inventory);
+  root.append(shell);
+
+  const providers = unifiedRestoreProviders.filter((provider) =>
+    visiblePluginIds?.has(provider.id),
+  );
+  if (!providers.length) {
+    scan.disabled = true;
+    status.textContent = 'No backup provider is currently available to this account.';
+    return;
+  }
+
+  scan.onclick = async () => {
+    scan.disabled = true;
+    status.textContent = 'Querying installed backup providers and their version inventories…';
+    inventory.setAttribute('aria-busy', 'true');
+    inventory.replaceChildren();
+    const providerResults = await Promise.allSettled(
+      providers.map(async (provider) => {
+        const plans = await pluginOperation(provider.id, provider.list, {});
+        if (!Array.isArray(plans)) throw new Error('Provider returned an invalid plan inventory.');
+        const planResults = await Promise.allSettled(
+          plans.map(async (plan) => {
+            const versions = await pluginOperation(provider.id, provider.versions, { id: plan.id });
+            if (!Array.isArray(versions))
+              throw new Error('Provider returned an invalid version inventory.');
+            return { plan, versions };
+          }),
+        );
+        return { provider, plans, planResults };
+      }),
+    );
+    inventory.replaceChildren();
+    inventory.setAttribute('aria-busy', 'false');
+    let discovered = 0;
+    let failures = 0;
+    for (let index = 0; index < providerResults.length; index += 1) {
+      const result = providerResults[index];
+      const provider = providers[index];
+      const card = ui.card([], { className: 'backup-restore-provider-card' });
+      const providerTitle = document.createElement('h3');
+      providerTitle.textContent = provider.label;
+      card.append(providerTitle);
+      if (result.status === 'rejected') {
+        failures += 1;
+        card.append(
+          ui.alert(errorMessage(result.reason, `${provider.label} inventory is unavailable.`), {
+            variant: 'danger',
+            icon: 'warning',
+          }),
+        );
+        inventory.append(card);
+        continue;
+      }
+      if (!result.value.plans.length) {
+        const empty = document.createElement('p');
+        empty.className = 'hint';
+        empty.textContent = 'No configured backup destinations or jobs.';
+        card.append(empty);
+      }
+      for (const planResult of result.value.planResults) {
+        if (planResult.status === 'rejected') continue;
+        const { plan, versions } = planResult.value;
+        const planSection = document.createElement('section');
+        planSection.className = 'backup-restore-plan';
+        const planTitle = document.createElement('h4');
+        planTitle.textContent = plan.name || plan.id || provider.label;
+        const planDetail = document.createElement('p');
+        planDetail.className = 'hint';
+        planDetail.textContent = `${provider.label} · ${plan.enabled === false ? 'disabled plan' : 'available'} · ${versions.length} version(s)`;
+        planSection.append(planTitle, planDetail);
+        if (!versions.length) {
+          const none = document.createElement('p');
+          none.className = 'hint';
+          none.textContent = 'No completed versions were found.';
+          planSection.append(none);
+        }
+        for (const record of versions) {
+          const version = unifiedRestoreVersion(provider, record);
+          if (!version) continue;
+          discovered += 1;
+          const versionCard = ui.card([], {
+            className: 'backup-version-card unified-backup-version',
+          });
+          const label = document.createElement('strong');
+          label.textContent = `Version ${version}`;
+          const actions = document.createElement('div');
+          actions.className = 'app-manager-controls';
+          const verify = ui.button('Verify integrity', { variant: 'ghost' });
+          const integrityStatus = document.createElement('p');
+          integrityStatus.className = 'hint';
+          integrityStatus.setAttribute('role', 'status');
+          integrityStatus.setAttribute('aria-live', 'polite');
+          verify.onclick = async () => {
+            verify.disabled = true;
+            integrityStatus.textContent = 'Verifying this version…';
+            try {
+              const verifyVersion = await pluginOperation(provider.id, provider.verify, {
+                id: plan.id,
+                [provider.verifyField]: version,
+              });
+              if (provider.id === 'backup.sftp') {
+                integrityStatus.textContent = `Signed manifest verified · ${verifyVersion.files} file(s) · payload files are verified during restore.`;
+              } else {
+                const files = verifyVersion.files_verified ?? verifyVersion.files;
+                integrityStatus.textContent =
+                  files === undefined
+                    ? 'Content integrity verified.'
+                    : `Content integrity verified · ${files} file(s)${verifyVersion.bytes_verified || verifyVersion.bytes ? ` · ${displayBytes(verifyVersion.bytes_verified ?? verifyVersion.bytes)}` : ''}.`;
+              }
+            } catch (error) {
+              integrityStatus.textContent = errorMessage(
+                error,
+                `${provider.label} verification failed.`,
+              );
+            } finally {
+              verify.disabled = false;
+            }
+          };
+          actions.append(verify);
+          const restoreForm = document.createElement('form');
+          restoreForm.className = 'manager-form backup-restore-form';
+          const destinationLabel = document.createElement('label');
+          destinationLabel.className = 'ui-field';
+          destinationLabel.append(document.createTextNode('New managed folder'));
+          const destination = document.createElement('input');
+          destination.className = 'ui-field-control';
+          destination.required = true;
+          destination.maxLength = 512;
+          destination.value = unifiedRestoreDefaultDestination(provider, plan, version);
+          destinationLabel.append(destination);
+          const restoreStatus = document.createElement('p');
+          restoreStatus.className = 'hint backup-restore-feedback';
+          restoreStatus.setAttribute('role', 'status');
+          restoreStatus.setAttribute('aria-live', 'polite');
+          const restore = ui.button('Restore to new folder', {
+            variant: 'primary',
+            type: 'submit',
+          });
+          restoreForm.append(destinationLabel, restoreStatus, restore);
+          restoreForm.onsubmit = async (event) => {
+            event.preventDefault();
+            const target = destination.value.trim();
+            if (!unifiedRestoreDestinationValid(provider, target)) {
+              restoreStatus.textContent =
+                provider.destinationRule === 'files'
+                  ? 'Enter a new Files path such as files/restored-data.'
+                  : provider.destinationRule === 'single-folder'
+                    ? 'Enter one new folder name, optionally prefixed with files/.'
+                    : 'Enter a normalized relative managed folder path without . or .. segments.';
+              destination.focus();
+              return;
+            }
+            if (
+              !window.confirm(
+                `Verify and restore ${provider.label} version ${version} into “${target}”? Existing data will not be overwritten.`,
+              )
+            ) {
+              return;
+            }
+            restore.disabled = true;
+            restoreStatus.textContent = 'Verifying and restoring into a new managed folder…';
+            try {
+              const restored = await pluginOperation(provider.id, provider.restore, {
+                id: plan.id,
+                [provider.restoreField]: version,
+                destination: target,
+              });
+              restoreStatus.textContent = `Restored ${restored.files_restored ?? restored.files ?? 0} file(s) into ${target}.`;
+            } catch (error) {
+              restoreStatus.textContent = errorMessage(error, `${provider.label} restore failed.`);
+            } finally {
+              restore.disabled = false;
+            }
+          };
+          versionCard.append(label, actions, integrityStatus, restoreForm);
+          planSection.append(versionCard);
+        }
+        card.append(planSection);
+      }
+      for (const planResult of result.value.planResults) {
+        if (planResult.status === 'fulfilled') continue;
+        failures += 1;
+        const planError = document.createElement('p');
+        planError.className = 'login-error';
+        planError.textContent = `${provider.label}: ${errorMessage(planResult.reason, 'could not list versions for a configured plan.')}`;
+        card.append(planError);
+      }
+      inventory.append(card);
+    }
+    status.textContent = `Inventory scan complete · ${providers.length} provider(s) checked · ${discovered} version(s) available · ${failures} provider or plan error(s) shown below.`;
+    scan.disabled = false;
+  };
+}
+
 function backupEditor(root, existing = null) {
   const editor = document.createElement('section');
   editor.className = 'ui-card ui-animate-in manager-editor';
@@ -12178,9 +12495,22 @@ async function renderBackupsManager(root) {
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
-  shell.append(
-    managerHeading('Protected copies', 'Backups', '+ Create backup job', () => backupEditor(root)),
+  const heading = managerHeading('Protected copies', 'Backups', '+ Create backup job', () =>
+    backupEditor(root),
   );
+  const createJob = heading.lastElementChild;
+  const headingActions = document.createElement('div');
+  headingActions.className = 'file-browser-actions';
+  headingActions.append(
+    ui.button('Restore center', {
+      variant: 'ghost',
+      icon: 'archive',
+      onClick: () => renderUnifiedBackupRestoreWorkspace(root),
+    }),
+    createJob,
+  );
+  heading.replaceChildren(heading.firstElementChild, headingActions);
+  shell.append(heading);
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
@@ -12799,11 +13129,26 @@ async function renderRemovableBackupsManager(root) {
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
-  shell.append(
-    managerHeading('Data protection', 'Removable-drive backups', '+ Add backup plan', () =>
-      removableBackupPlanEditor(root),
-    ),
+  const heading = managerHeading(
+    'Data protection',
+    'Removable-drive backups',
+    '+ Add backup plan',
+    () => removableBackupPlanEditor(root),
   );
+  const addPlan = heading.lastElementChild;
+  const headingActions = document.createElement('div');
+  headingActions.className = 'file-browser-actions';
+  headingActions.append(
+    ui.button('Restore center', {
+      variant: 'ghost',
+      icon: 'archive',
+      onClick: () =>
+        renderUnifiedBackupRestoreWorkspace(root, () => renderRemovableBackupsManager(root)),
+    }),
+    addPlan,
+  );
+  heading.replaceChildren(heading.firstElementChild, headingActions);
+  shell.append(heading);
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
@@ -13054,7 +13399,15 @@ async function renderSftpBackupsManager(root) {
   heading.className = 'section-title';
   const title = document.createElement('h2');
   title.textContent = 'SFTP backup destinations';
-  heading.append(title);
+  heading.append(
+    title,
+    ui.button('Restore center', {
+      variant: 'ghost',
+      icon: 'archive',
+      onClick: () =>
+        renderUnifiedBackupRestoreWorkspace(root, () => renderSftpBackupsManager(root)),
+    }),
+  );
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
@@ -15001,6 +15354,18 @@ async function renderPluginWorkspace(pluginId, pageTitle, target) {
   description.className = 'workspace-intro';
   description.textContent = pluginToolDescription(pluginId, pageTitle);
   host.append(heading, description);
+  if (pluginId.startsWith('backup.') && pluginId !== 'backup.core') {
+    host.append(
+      ui.button('Open restore center', {
+        variant: 'ghost',
+        icon: 'archive',
+        onClick: () =>
+          renderUnifiedBackupRestoreWorkspace(target, async () =>
+            renderPluginWorkspace(pluginId, pageTitle, target),
+          ),
+      }),
+    );
+  }
   if (pluginId === 'vpn.core') {
     await renderVpnProviderSummary(host);
   } else {
