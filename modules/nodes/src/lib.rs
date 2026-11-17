@@ -41,6 +41,7 @@ const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
 const POLICY_EXPORT_SEQUENCE_NAMESPACE: &str = "nodes.policy-export-sequences";
 const POLICY_REPLICATION_ACK_NAMESPACE: &str = "nodes.policy-replication-ack";
 const POLICY_REPLICATION_ACK_KEY: &str = "last-acked-revision";
+const POLICY_REPLICATION_TOPOLOGY_KEY: &str = "last-acked-topology-sha256";
 const POLICY_CHANGED_TOPIC: &str = "policy.changed";
 const NODES_CHANGED_TOPIC: &str = "nodes.changed";
 const APP_OPEN_HANDOFF_NONCES_NAMESPACE: &str = "nodes.app-open-handoff-nonces";
@@ -3192,7 +3193,34 @@ impl NodesPlugin {
         let acknowledged = acknowledged
             .parse::<u64>()
             .context("stored policy replication acknowledgment is invalid")?;
-        Ok(self.current_policy_revision()? != acknowledged)
+        if self.current_policy_revision()? != acknowledged {
+            return Ok(true);
+        }
+        let Some(acknowledged_topology) = store.get(
+            POLICY_REPLICATION_ACK_NAMESPACE,
+            POLICY_REPLICATION_TOPOLOGY_KEY,
+        )?
+        else {
+            // Older versions only checkpointed the policy revision. Reconcile once after upgrade
+            // so a peer added while the daemon was stopped cannot miss the current ACL snapshot.
+            return Ok(true);
+        };
+        Ok(self.policy_replication_topology_digest()? != acknowledged_topology)
+    }
+
+    fn policy_replication_topology_digest(&self) -> Result<String> {
+        let state = self.store()?;
+        let configuration = self.configuration()?;
+        let mut members = Vec::new();
+        for peer in self.peers()? {
+            let transport = state
+                .get(TRANSPORT_CONFIG_NAMESPACE, &peer.node_id)?
+                .map(|value| serde_json::from_str::<NodeTransportConfiguration>(&value))
+                .transpose()?;
+            members.push((peer, transport));
+        }
+        let encoded = serde_json::to_vec(&(configuration, members))?;
+        Ok(hex_encode(&Sha256::digest(encoded)))
     }
 
     fn publish_nodes_changed(&self) {
@@ -3432,6 +3460,7 @@ impl NodesPlugin {
     async fn sync_policy_to_secondaries(&self) -> Result<serde_json::Value> {
         let store = self.store()?;
         let revision = PolicyEngine::new(store.clone()).revision()?;
+        let topology_digest = self.policy_replication_topology_digest()?;
         let sequence = self.reserve_policy_export_sequence(None)?;
         let snapshot = self.create_policy_snapshot(sequence).await?;
         let mut results = Vec::new();
@@ -3463,13 +3492,30 @@ impl NodesPlugin {
             .iter()
             .all(|result| result["success"].as_bool() == Some(true));
         let policy_changed_during_sync = PolicyEngine::new(store.clone()).revision()? != revision;
-        let complete = all_peers_succeeded && !policy_changed_during_sync;
+        let topology_changed_during_sync =
+            self.policy_replication_topology_digest()? != topology_digest;
+        let complete =
+            all_peers_succeeded && !policy_changed_during_sync && !topology_changed_during_sync;
         if complete {
-            store.put(
-                POLICY_REPLICATION_ACK_NAMESPACE,
-                POLICY_REPLICATION_ACK_KEY,
-                &revision.to_string(),
-            )?;
+            store.transaction(|transaction| {
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (
+                        POLICY_REPLICATION_ACK_NAMESPACE,
+                        POLICY_REPLICATION_ACK_KEY,
+                        revision.to_string(),
+                    ),
+                )?;
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (
+                        POLICY_REPLICATION_ACK_NAMESPACE,
+                        POLICY_REPLICATION_TOPOLOGY_KEY,
+                        topology_digest,
+                    ),
+                )?;
+                Ok(())
+            })?;
         }
         Ok(serde_json::json!({
             "authority_node_id": self.configuration()?.context("nodes.core must be configured")?.local_node_id,
@@ -3477,6 +3523,7 @@ impl NodesPlugin {
             "secondaries_attempted": results.len(),
             "complete": complete,
             "policy_changed_during_sync": policy_changed_during_sync,
+            "topology_changed_during_sync": topology_changed_during_sync,
             "results": results,
         }))
     }
@@ -11855,6 +11902,8 @@ mod tests {
         })
         .await
         .expect("policy event should be replicated and acknowledged");
+        assert!(!plugin.policy_replication_pending().unwrap());
+        plugin.stop().await.unwrap();
 
         let calls = transport.0.lock().unwrap().clone();
         assert!(calls.iter().any(|call| call.2 == "apply_policy_snapshot"));
@@ -11897,23 +11946,43 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(
+            plugin.policy_replication_pending().unwrap(),
+            "a new peer added while the worker is stopped must invalidate the durable sync checkpoint"
+        );
+        let topology_restarted_events = EventBus::default();
+        let topology_restarted =
+            NodesPlugin::with_secret_store_and_transport(secrets.clone(), transport.clone());
+        topology_restarted
+            .init(PluginContext {
+                events: topology_restarted_events,
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        topology_restarted.start().await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if transport
-                    .0
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|call| call.0 == "https://secondary-b.test/")
-                {
+                let delivered = transport.0.lock().unwrap().iter().any(|call| {
+                    call.0 == "https://secondary-b.test/" && call.2 == "apply_policy_snapshot"
+                });
+                if delivered && !topology_restarted.policy_replication_pending().unwrap() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("newly configured secondary should receive the current snapshot");
-        plugin.stop().await.unwrap();
+        .expect("restart must replicate current policy to a peer enrolled while stopped");
+        assert_eq!(
+            state
+                .get(POLICY_REPLICATION_ACK_NAMESPACE, POLICY_REPLICATION_ACK_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "topology reconciliation should not require an ACL revision change"
+        );
+        topology_restarted.stop().await.unwrap();
 
         // A daemon restart must reconcile a durable policy revision even though its change event
         // happened while the replication worker was stopped. A corrupted checkpoint must also
