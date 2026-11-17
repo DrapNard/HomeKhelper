@@ -78,8 +78,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** native callbacks receive bounded, callback-scoped central-authorizer decisions;
   signed WASM manifests can bind input resources to central ACL checks before guest dispatch.
   Optional native `log` and `unix_time` callbacks now also require central ACL grants for the
-  plugin resource; denial hides the callback and authorizer failure blocks invocation. End-to-end
-  signed package coverage remains.
+  plugin resource; denial hides the callback and authorizer failure blocks invocation. A signed
+  generation → native manifest → operation → central-ACL test now covers a real loaded plugin.
+  Broader native/WASM signed package and generated guest-binding coverage remains.
 - **Partial:** ABI v3 WIT components can return typed, bounded UI trees and the component worker
   executes and validates a real `run-ui` component. Signed WASM packages now carry bounded,
   data-only UI contributions through install/enable/disable/remove. The SDK includes bounded JSON
@@ -161,9 +162,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   refused, reviewed catalog bundles can be imported, and lifecycle integrity prevents deleting
   catalog or launcher entries still referenced by a stack. The installed-stack editor now adds and
   explicitly retires services, confirms removals, retains volumes, reconciles proxy routes and
-  verifies catalog/runtime/stack state. A failed apply now exposes read-only runtime/catalog/stack
-  inspection and requires a fresh preview before retry. The remaining gap is end-to-end validation
-  against a signed installed candidate with the real container runtime and proxy.
+  verifies catalog/runtime/stack state. Helper-owned container networks now carry a HomeKhelper
+  label; create/remove refuses unowned networks and serializes mutations per network ID. A failed
+  apply exposes read-only runtime/catalog/stack inspection and requires a fresh preview before
+  retry. End-to-end validation against a signed installed candidate and real proxy remains.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and
@@ -232,13 +234,15 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   (`dns.cloudflare`), opt-in router PCP v2 port mappings, and opt-in host firewall bindings via
   the privileged helper (`iptables` or `nftables`). PCP and firewall default to read-only/manual;
   none is enabled implicitly. The Cloudflare adapter manages only HomeKhelper-owned DNS-only
-  records inside one configured zone. `dnsmasq` and Unbound implement private/split DNS and are
-  not public authoritative DNS providers. Unit/loopback protocol tests and fake-provider saga
-  tests cover contracts and rollback; no live router, host firewall, public DNS account, public
-  TLS reachability, or external network has been tested. PCP renewal is available only after fresh
-  administrator step-up and bounded per-exposure consent; the scheduler rechecks current ACL and
-  provider/lease state, and failure requires manual reconciliation. Other router/firewall/DNS
-  providers, IPv6 ingress, and a macOS live-ingress provider remain planned.
+  records inside one configured zone. Direct IPv6 publishing now emits AAAA records without NAT;
+  helper preflight/apply accepts only an exact, stable global IPv6 address assigned to this host,
+  then scopes the firewall rule to that destination. `dnsmasq` and Unbound implement private/split
+  DNS and are not public authoritative DNS providers. Unit/loopback protocol tests and fake-provider
+  saga tests cover contracts and rollback; no live router, host firewall, public DNS account,
+  public TLS reachability, or external network has been tested. PCP renewal is available only after
+  fresh administrator step-up and bounded per-exposure consent; the scheduler rechecks current ACL
+  and provider/lease state, and failure requires manual reconciliation. Other router/firewall/DNS
+  providers and a macOS live-ingress provider remain planned.
   A reverse-proxy publication alone never implies public exposure.
 
 ## Phase 6 — VPN, DNS and nodes
@@ -280,10 +284,15 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   is quarantined with its route removed. Startup reconciles persisted discovery hints, retries with
   bounded backoff, and retries ACL replication after an invalid checkpoint. Crash failover remains
   disabled: current transport and per-node SQLite do not provide durable quorum or fencing, so
-  automatic promotion would risk split brain. Remote power control is also unsupported until signed
-  delegation binds the acting user, ACL resource, target node, confirmation and audit ID. Broader
-  conflict resolution remains. The latest discovery refresh changes still need the updated signed
-  three-node VM gate.
+  automatic promotion would risk split brain. Remote power handoff now signs the acting user,
+  target node, action, exact confirmation, request ID and one-use nonce. The receiver requires an
+  explicit local user UUID mapping, independently checks both node and host-power ACLs, consumes
+  the handoff once, audits the decision, and dispatches through `system.core`; node unit tests and
+  an API handler test with a mock power provider cover these checks. Inter-VM power delivery has
+  not been exercised yet. An optional helper primitive can fence an allowlisted local libvirt VM
+  only with a short-lived, quorum-threshold Ed25519 grant verified against root-owned keys; it is
+  not registered as a Nodes provider and does not enable failover. Broader conflict resolution
+  remains. The latest discovery refresh changes still need the updated signed three-node VM gate.
 - **Done:** `tools/nodes_three_vm_e2e.sh` is an opt-in isolated three-node QEMU
   acceptance gate. It provisions a full private three-edge topology through loopback-bound QEMU
   sockets, gives each node a separate disposable QCOW2 Btrfs disk, and cleans all VM artefacts on
