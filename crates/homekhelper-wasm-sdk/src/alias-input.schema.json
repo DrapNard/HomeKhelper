@@ -12,6 +12,7 @@
       "type": "string"
     },
     "retries": {
+      "format": "int64",
       "type": "integer"
     },
     "tags": {

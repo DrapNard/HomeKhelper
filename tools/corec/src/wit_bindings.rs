@@ -363,7 +363,7 @@ fn parse_record_names(tokens: &[String]) -> Result<BTreeSet<String>> {
 enum ValueType {
     String,
     Boolean,
-    Integer,
+    Integer(IntegerWidth),
     Number,
     Enum(Vec<String>),
     Record(String),
@@ -371,12 +371,39 @@ enum ValueType {
     Optional(Box<ValueType>),
 }
 
+#[derive(Clone, Copy, Debug)]
+enum IntegerWidth {
+    Signed8,
+    Signed16,
+    Signed32,
+    Signed64,
+    Unsigned8,
+    Unsigned16,
+    Unsigned32,
+    Unsigned64,
+}
+
+impl IntegerWidth {
+    const fn schema_format(self) -> &'static str {
+        match self {
+            Self::Signed8 => "int8",
+            Self::Signed16 => "int16",
+            Self::Signed32 => "int32",
+            Self::Signed64 => "int64",
+            Self::Unsigned8 => "uint8",
+            Self::Unsigned16 => "uint16",
+            Self::Unsigned32 => "uint32",
+            Self::Unsigned64 => "uint64",
+        }
+    }
+}
+
 impl ValueType {
     fn json_schema_name(&self) -> &'static str {
         match self {
             Self::String => "string",
             Self::Boolean => "boolean",
-            Self::Integer => "integer",
+            Self::Integer(_) => "integer",
             Self::Number => "number",
             Self::Enum(_) => "string",
             Self::Record(_) => "object",
@@ -399,6 +426,10 @@ fn value_type_schema(
         })),
         ValueType::Optional(_) => unreachable!("optional fields are represented by omission"),
         ValueType::Enum(values) => Ok(json!({"type": "string", "enum": values})),
+        ValueType::Integer(width) => Ok(json!({
+            "type": "integer",
+            "format": width.schema_format(),
+        })),
         ValueType::Record(name) => record_schema(name, records, visiting, depth + 1),
         primitive => Ok(json!({"type": primitive.json_schema_name()})),
     }
@@ -416,9 +447,14 @@ fn parse_field_type(
     let primitive = match token.as_str() {
         "string" => Some(ValueType::String),
         "bool" => Some(ValueType::Boolean),
-        // The JSON schema subset maps integer to i64 and number to f64. Accept only matching WIT
-        // widths so the generated guest type and host-side range validation cannot disagree.
-        "s64" => Some(ValueType::Integer),
+        "s8" => Some(ValueType::Integer(IntegerWidth::Signed8)),
+        "s16" => Some(ValueType::Integer(IntegerWidth::Signed16)),
+        "s32" => Some(ValueType::Integer(IntegerWidth::Signed32)),
+        "s64" => Some(ValueType::Integer(IntegerWidth::Signed64)),
+        "u8" => Some(ValueType::Integer(IntegerWidth::Unsigned8)),
+        "u16" => Some(ValueType::Integer(IntegerWidth::Unsigned16)),
+        "u32" => Some(ValueType::Integer(IntegerWidth::Unsigned32)),
+        "u64" => Some(ValueType::Integer(IntegerWidth::Unsigned64)),
         "f64" => Some(ValueType::Number),
         _ => None,
     };
@@ -710,6 +746,61 @@ mod tests {
         let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
         assert_eq!(schema["properties"]["tags"]["items"]["type"], "string");
         assert_eq!(schema["properties"]["retries"]["type"], "integer");
+    }
+
+    #[test]
+    fn generates_exact_signed_and_unsigned_wit_integer_bindings() {
+        let wit = "package x:y; interface i { record input { signed-byte: s8, signed-word: s16, signed-long: s32, signed-wide: s64, unsigned-byte: u8, unsigned-word: u16, unsigned-long: u32, unsigned-wide: u64, maybe: option<u8>, samples: list<u16>, } }";
+        let (rust, schema) = generate_record(wit, "input").unwrap();
+        for field in [
+            "pub signed_byte: i8",
+            "pub signed_word: i16",
+            "pub signed_long: i32",
+            "pub signed_wide: i64",
+            "pub unsigned_byte: u8",
+            "pub unsigned_word: u16",
+            "pub unsigned_long: u32",
+            "pub unsigned_wide: u64",
+            "pub maybe: Option<u8>",
+            "pub samples: Vec<u16>",
+        ] {
+            assert!(rust.contains(field), "missing generated field {field}");
+        }
+        let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+        assert_eq!(schema["properties"]["signed-byte"]["format"], "int8");
+        assert_eq!(schema["properties"]["signed-wide"]["format"], "int64");
+        assert_eq!(schema["properties"]["unsigned-long"]["format"], "uint32");
+        assert_eq!(schema["properties"]["samples"]["items"]["format"], "uint16");
+        homekhelper_plugin_api::validate_operation_input_schema(&schema).unwrap();
+        homekhelper_plugin_api::validate_operation_input(
+            &schema,
+            &serde_json::json!({
+                "signed-byte": -128,
+                "signed-word": 32767,
+                "signed-long": -2147483648,
+                "signed-wide": i64::MAX,
+                "unsigned-byte": 255,
+                "unsigned-word": 65535,
+                "unsigned-long": 4294967295u64,
+                "unsigned-wide": u64::MAX,
+                "samples": [0, 65535]
+            }),
+        )
+        .unwrap();
+        assert!(
+            homekhelper_plugin_api::validate_operation_input(
+                &schema,
+                &serde_json::json!({"unsigned-byte": -1}),
+            )
+            .is_err()
+        );
+        assert!(
+            homekhelper_plugin_api::validate_operation_input(
+                &schema,
+                &serde_json::json!({"signed-byte": 128}),
+            )
+            .is_err()
+        );
     }
 
     #[test]

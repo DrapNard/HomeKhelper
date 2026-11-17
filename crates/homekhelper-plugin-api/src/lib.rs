@@ -1873,6 +1873,7 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
             "additionalProperties",
             "description",
             "enum",
+            "format",
             "items",
             "properties",
             "required",
@@ -1880,6 +1881,18 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
             "type",
         ],
     )?;
+    if let Some(format) = object.get("format") {
+        if object.get("type").and_then(serde_json::Value::as_str) != Some("integer")
+            || !matches!(
+                format.as_str(),
+                Some(
+                    "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
+                )
+            )
+        {
+            return Err(anyhow!("plugin input integer format is unsupported"));
+        }
+    }
     match object.get("type").and_then(serde_json::Value::as_str) {
         Some("string" | "boolean" | "integer" | "number") => {
             if object.contains_key("items") {
@@ -2046,7 +2059,7 @@ fn validate_input_value(
     match object.get("type").and_then(serde_json::Value::as_str) {
         Some("string") if input.as_str().is_some_and(|value| value.len() <= 65_536) => Ok(()),
         Some("boolean") if input.is_boolean() => Ok(()),
-        Some("integer") if input.as_i64().is_some() || input.as_u64().is_some() => Ok(()),
+        Some("integer") if integer_input_matches_format(input, object) => Ok(()),
         Some("number") if input.as_f64().is_some() => Ok(()),
         Some("array") => {
             let values = input
@@ -2068,6 +2081,42 @@ fn validate_input_value(
         _ => Err(anyhow!(
             "plugin operation input field has the wrong type or exceeds limits"
         )),
+    }
+}
+
+fn integer_input_matches_format(
+    input: &serde_json::Value,
+    schema: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let format = schema.get("format").and_then(serde_json::Value::as_str);
+    let signed_bounds = match format {
+        None | Some("int64") => None,
+        Some("int8") => Some((i8::MIN as i64, i8::MAX as i64)),
+        Some("int16") => Some((i16::MIN as i64, i16::MAX as i64)),
+        Some("int32") => Some((i32::MIN as i64, i32::MAX as i64)),
+        _ => None,
+    };
+    if let Some(value) = input.as_i64() {
+        return match format {
+            Some("uint8") => (0..=u8::MAX as i64).contains(&value),
+            Some("uint16") => (0..=u16::MAX as i64).contains(&value),
+            Some("uint32") => (0..=u32::MAX as i64).contains(&value),
+            Some("uint64") => value >= 0,
+            _ => {
+                signed_bounds.is_none_or(|(minimum, maximum)| (minimum..=maximum).contains(&value))
+            }
+        };
+    }
+    let Some(value) = input.as_u64() else {
+        return false;
+    };
+    match format {
+        Some("uint8") => value <= u8::MAX as u64,
+        Some("uint16") => value <= u16::MAX as u64,
+        Some("uint32") => value <= u32::MAX as u64,
+        Some("uint64") => true,
+        None | Some("int8" | "int16" | "int32" | "int64") => false,
+        _ => false,
     }
 }
 
@@ -3107,6 +3156,46 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn declared_integer_formats_enforce_signedness_and_wit_widths() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "signed": {"type": "integer", "format": "int8"},
+                "unsigned": {"type": "integer", "format": "uint32"},
+                "wide": {"type": "integer", "format": "uint64"},
+                "default_signed": {"type": "integer"}
+            }
+        });
+        validate_operation_input_schema(&schema).unwrap();
+        for input in [
+            serde_json::json!({"signed": -128, "unsigned": 0, "wide": u64::MAX}),
+            serde_json::json!({"signed": 127, "unsigned": 4_294_967_295u64, "wide": 9}),
+        ] {
+            validate_operation_input(&schema, &input).unwrap();
+        }
+        for input in [
+            serde_json::json!({"signed": -129}),
+            serde_json::json!({"signed": 128}),
+            serde_json::json!({"unsigned": -1}),
+            serde_json::json!({"unsigned": 4_294_967_296u64}),
+            serde_json::json!({"wide": -1}),
+            serde_json::json!({"default_signed": 9_223_372_036_854_775_808u64}),
+        ] {
+            assert!(
+                validate_operation_input(&schema, &input).is_err(),
+                "{input}"
+            );
+        }
+        let invalid_format = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"name": {"type": "string", "format": "int32"}}
+        });
+        assert!(validate_operation_input_schema(&invalid_format).is_err());
     }
 
     #[test]

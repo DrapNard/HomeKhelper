@@ -166,6 +166,7 @@ fn schema_rust_type(
         "additionalProperties",
         "description",
         "enum",
+        "format",
         "items",
         "properties",
         "required",
@@ -214,7 +215,17 @@ fn schema_rust_type(
             None => Ok("String".into()),
         },
         Some("boolean") => Ok("bool".into()),
-        Some("integer") => Ok("i64".into()),
+        Some("integer") => match object.get("format").and_then(Value::as_str) {
+            None | Some("int64") => Ok("i64".into()),
+            Some("int8") => Ok("i8".into()),
+            Some("int16") => Ok("i16".into()),
+            Some("int32") => Ok("i32".into()),
+            Some("uint8") => Ok("u8".into()),
+            Some("uint16") => Ok("u16".into()),
+            Some("uint32") => Ok("u32".into()),
+            Some("uint64") => Ok("u64".into()),
+            Some(format) => bail!("unsupported integer format {format:?}"),
+        },
         Some("number") => Ok("f64".into()),
         Some("array") => {
             let item = object
@@ -387,6 +398,24 @@ mod tests {
         assert!(generated.contains("#[serde(rename = \"volume-id\")]"));
         assert!(generated.contains("homekhelper_wasm_sdk::serde::Serialize"));
         assert!(generated.contains("extern crate alloc;"));
+    }
+
+    #[test]
+    fn preserves_wit_integer_widths_in_generated_guest_types() {
+        let schema = br#"{
+          "title":"Numeric request",
+          "type":"object",
+          "additionalProperties":false,
+          "properties":{
+            "signed":{"type":"integer","format":"int32"},
+            "unsigned":{"type":"integer","format":"uint32"},
+            "samples":{"type":"array","items":{"type":"integer","format":"int16"}}
+          }
+        }"#;
+        let generated = generate_rust(schema).unwrap();
+        assert!(generated.contains("pub signed: Option<i32>"));
+        assert!(generated.contains("pub unsigned: Option<u32>"));
+        assert!(generated.contains("pub samples: Option<Vec<i16>>"));
     }
 
     #[test]
