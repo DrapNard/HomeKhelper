@@ -23,7 +23,8 @@ for relative in \
     etc/systemd/system/homekhelper-buildd@.service \
     etc/systemd/system/homekhelper-builder.service \
     etc/systemd/system/homekhelper-openvpn@.service \
-    etc/systemd/system/homekhelper-openvpn-client@.service; do
+    etc/systemd/system/homekhelper-openvpn-client@.service \
+    etc/systemd/system/homekhelper-luks-boot@.service; do
     printf 'diagnostic fixture: %s\n' "$relative" > "$diagnostics_root/$relative"
     if [[ $relative == usr/bin/* ]]; then chmod 0755 "$diagnostics_root/$relative"; else chmod 0644 "$diagnostics_root/$relative"; fi
     digest=$(sha256sum -- "$diagnostics_root/$relative" | cut -d' ' -f1)
@@ -74,9 +75,17 @@ HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" \
     > "$temporary_directory/linux.out"
 grep -Fxq 'health: ok' "$temporary_directory/linux.out"
-grep -Fxq 'installed artifacts: verified (15 files)' "$temporary_directory/linux.out"
+grep -Fxq 'installed artifacts: verified (16 files)' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder service: disabled' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder client: disabled' "$temporary_directory/linux.out"
+luks_unit="$diagnostics_root/etc/systemd/system/homekhelper-luks-boot@.service"
+mv -- "$luks_unit" "$temporary_directory/homekhelper-luks-boot@.service"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics accepted an installation missing its managed LUKS boot unit' >&2
+    exit 1
+fi
+mv -- "$temporary_directory/homekhelper-luks-boot@.service" "$luks_unit"
 TEST_BUILDER_STATE=active HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-active.out"
 grep -Fxq 'optional remote builder service: active' "$temporary_directory/builder-active.out"

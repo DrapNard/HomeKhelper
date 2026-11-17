@@ -67,7 +67,7 @@ if [[ -n $remote_target ]]; then
     remote_machine_id=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
         'cat /etc/machine-id')
     if [[ ! $remote_machine_id =~ ^[a-f0-9]{32}$ || $remote_machine_id == "$local_machine_id" ]]; then
-        printf '%s\n' 'cross-host reproducibility NOT VERIFIED; SSH target does not identify a distinct Linux machine' >&2
+        printf '%s\n' 'SSH builder comparison NOT VERIFIED; target does not identify a distinct Linux machine' >&2
         exit 1
     fi
 
@@ -146,7 +146,7 @@ printf '%s\n' 'independent-path release builds are byte-identical for homekhelpe
 
 if [[ -z $remote_target ]]; then
     printf '%s\n' \
-        'cross-host reproducibility NOT VERIFIED; set HOMEKHELPER_REPRODUCIBLE_SSH_TARGET=user@host to compare a second build host'
+        'optional SSH builder comparison NOT CONFIGURED; set HOMEKHELPER_REPRODUCIBLE_SSH_TARGET=user@host to compare a deployed builder'
     exit 0
 fi
 
@@ -184,6 +184,11 @@ mkdir -m 0700 -- "$workspace" "$target"
 tar --extract --file "$archive" --directory "$workspace"
 (
     cd -- "$workspace"
+    if ! cargo fetch --offline --locked; then
+        printf '%s\n' \
+            'remote builder Rust dependency cache is incomplete; prefetch the committed Cargo.lock graph before running the offline comparison' >&2
+        exit 1
+    fi
     taskset -c "$remote_cpu" env \
         CARGO_BUILD_JOBS=1 \
         CARGO_TARGET_DIR="$target" \

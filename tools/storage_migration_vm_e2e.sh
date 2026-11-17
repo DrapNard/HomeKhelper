@@ -526,8 +526,115 @@ PY
 test -f "$source_data/config.txt"
 test ! -e "$target_data"
 
-# A confirmed move uses the copy receipt to retire exactly the old source. A changed destination
-# UUID must keep both subvolumes intact, while the matching receipt may remove only the source.
+# Replace a copied destination at the same path with a new subvolume. Both destructive requests
+# must compare the receipt with the live Btrfs UUID and preserve the replacement and source.
+readonly replacement_container_id="${container_id}-replace"
+readonly replacement_source_container="$source_mount/.homekhelper/containers/$replacement_container_id"
+readonly replacement_target_container="$target_mount/.homekhelper/containers/$replacement_container_id"
+readonly replacement_source_data="$replacement_source_container/$volume_name"
+readonly replacement_target_data="$replacement_target_container/$volume_name"
+btrfs subvolume create "$replacement_source_container" >/dev/null
+btrfs subvolume create "$replacement_target_container" >/dev/null
+btrfs subvolume create "$replacement_source_data" >/dev/null
+printf 'receipt replacement fixture %s\n' "$token" > "$replacement_source_data/original.txt"
+python3 - "$stage/replacement-copy-request.json" "$replacement_container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+path, container, source, target = sys.argv[1:]
+copy = {
+    "runtime": "docker",
+    "container": container,
+    "volume": "config",
+    "source_root": source,
+    "target_root": target,
+    "confirmation": f"COPY MANAGED VOLUME {container}/config FROM {source} TO {target}",
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump({"copy_managed_volume": {"copy": copy}}, output, separators=(",", ":"))
+PY
+"$helper" apply < "$stage/replacement-copy-request.json" > "$stage/replacement-copy-response.json"
+replacement_receipt=$(python3 - "$stage/replacement-copy-response.json" "$replacement_container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+response = json.load(open(sys.argv[1], encoding="utf-8"))
+result = response.get("managed_volume_copied")
+if not isinstance(result, dict) or any(
+    result.get(key) != value
+    for key, value in zip(("container", "source_root", "target_root"), sys.argv[2:])
+):
+    raise SystemExit(f"unexpected replacement fixture copy result: {response!r}")
+receipt = result.get("target_subvolume_uuid")
+if not isinstance(receipt, str):
+    raise SystemExit("replacement fixture copy omitted its UUID receipt")
+print(receipt)
+PY
+)
+[[ $replacement_receipt =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]
+btrfs subvolume delete "$replacement_target_data" >/dev/null
+btrfs subvolume create "$replacement_target_data" >/dev/null
+printf 'replacement data must survive stale receipts %s\n' "$token" > "$replacement_target_data/replacement.txt"
+replacement_uuid=$(btrfs subvolume show "$replacement_target_data" | awk '$1 == "UUID:" { print $2 }')
+[[ $replacement_uuid =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]
+[[ $replacement_uuid != "$replacement_receipt" ]]
+python3 - "$stage" "$replacement_container_id" "$source_root_id" "$target_root_id" "$replacement_receipt" <<'PY'
+import json
+import sys
+
+directory, container, source, target, receipt = sys.argv[1:]
+rollback = {
+    "runtime": "docker",
+    "container": container,
+    "volume": "config",
+    "source_root": source,
+    "target_root": target,
+    "target_subvolume_uuid": receipt,
+    "confirmation": f"ROLL BACK MANAGED VOLUME COPY {container}/config FROM {source} TO {target} UUID {receipt}",
+}
+retirement = {
+    "runtime": "docker",
+    "container": container,
+    "volume": "config",
+    "source_root": source,
+    "target_root": target,
+    "target_subvolume_uuid": receipt,
+    "confirmation": f"RETIRE OLD MANAGED VOLUME {container}/config FROM {source} AFTER COPY TO {target} UUID {receipt}",
+}
+with open(f"{directory}/stale-rollback_managed_volume_copy-request.json", "x", encoding="utf-8") as output:
+    json.dump({"rollback_managed_volume_copy": {"rollback": rollback}}, output, separators=(",", ":"))
+with open(f"{directory}/stale-retire_managed_volume-request.json", "x", encoding="utf-8") as output:
+    json.dump({"retire_managed_volume": {"retirement": retirement}}, output, separators=(",", ":"))
+PY
+for operation in rollback_managed_volume_copy retire_managed_volume; do
+  case "$operation" in
+    rollback_managed_volume_copy)
+      expected_rejection='remove only the destination identified by the copy receipt'
+      ;;
+    retire_managed_volume)
+      expected_rejection='retire old managed application volume after receipt-verified migration'
+      ;;
+  esac
+  if "$helper" apply < "$stage/stale-$operation-request.json" > "$stage/stale-$operation-response.json" 2>&1; then
+    printf 'managed-volume %s unexpectedly accepted a receipt for a replaced target\n' "$operation" >&2
+    exit 1
+  fi
+  # The helper exposes the outer operation context; its focused unit tests separately assert the
+  # inner UUID-mismatch error. Here also prove the replacement reaches the destructive guard.
+  if ! grep -Fq "$expected_rejection" "$stage/stale-$operation-response.json"; then
+    printf 'managed-volume %s was rejected for an unexpected reason:\n' "$operation" >&2
+    cat "$stage/stale-$operation-response.json" >&2
+    exit 1
+  fi
+  test -f "$replacement_source_data/original.txt"
+  test -f "$replacement_target_data/replacement.txt"
+done
+btrfs subvolume delete "$replacement_target_data" >/dev/null
+btrfs subvolume delete "$replacement_source_data" >/dev/null
+btrfs subvolume delete "$replacement_target_container" >/dev/null
+btrfs subvolume delete "$replacement_source_container" >/dev/null
+
+# A confirmed move may retire only the old source after the matching receipt is verified.
 btrfs subvolume create "$source_mount/.homekhelper/containers/$retirement_container_id" >/dev/null
 btrfs subvolume create "$target_mount/.homekhelper/containers/$retirement_container_id" >/dev/null
 btrfs subvolume create "$retirement_source_data" >/dev/null

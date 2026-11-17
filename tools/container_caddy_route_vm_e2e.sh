@@ -61,20 +61,41 @@ guest_ssh() {
 }
 
 if [[ $image_mode == offline ]]; then
-  : "${HOMEKHELPER_VM_BASE_IMAGE:?offline mode requires a preinstalled Debian 13 cloud QCOW2 via HOMEKHELPER_VM_BASE_IMAGE}"
-  : "${HOMEKHELPER_VM_BASE_IMAGE_SHA256:?offline mode requires HOMEKHELPER_VM_BASE_IMAGE_SHA256}"
-  [[ -f $HOMEKHELPER_VM_BASE_IMAGE && ! -L $HOMEKHELPER_VM_BASE_IMAGE ]] || {
-    printf '%s\n' 'offline base image must be a regular, non-symlink file.' >&2
+  offline_preflight_missing=()
+  if [[ -z ${HOMEKHELPER_VM_BASE_IMAGE:-} ]]; then
+    offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE: path to the self-contained Debian 13 QCOW2')
+  elif [[ ! -f $HOMEKHELPER_VM_BASE_IMAGE || -L $HOMEKHELPER_VM_BASE_IMAGE ]]; then
+    offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE: must be a regular, non-symlink QCOW2 file')
+  fi
+  if [[ -z ${HOMEKHELPER_VM_BASE_IMAGE_SHA256:-} ]]; then
+    offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE_SHA256: exact SHA-256 for that QCOW2')
+  elif [[ ! $HOMEKHELPER_VM_BASE_IMAGE_SHA256 =~ ^[[:xdigit:]]{64}$ ]]; then
+    offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE_SHA256: must be exactly 64 hexadecimal characters')
+  elif [[ -n ${HOMEKHELPER_VM_BASE_IMAGE:-} && -f $HOMEKHELPER_VM_BASE_IMAGE && ! -L $HOMEKHELPER_VM_BASE_IMAGE ]] \
+    && [[ $(sha256sum -- "$HOMEKHELPER_VM_BASE_IMAGE" | cut -d ' ' -f 1) != "${HOMEKHELPER_VM_BASE_IMAGE_SHA256,,}" ]]; then
+    offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE_SHA256: configured digest does not match the QCOW2')
+  fi
+  if [[ -z $candidate_directory ]]; then
+    offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: signed candidate built from the current HEAD')
+  elif [[ ! -d $candidate_directory || -L $candidate_directory ]]; then
+    offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: must name a regular candidate directory')
+  fi
+  for executable in qemu-system-x86_64 qemu-img ssh scp taskset chromium python3 openssl; do
+    command -v "$executable" >/dev/null 2>&1 || offline_preflight_missing+=("host executable: $executable")
+  done
+  if ((${#offline_preflight_missing[@]})); then
+    printf '%s\n' \
+      'OpenVSCode full E2E offline preflight failed; no VM has been created and guest networking remains disabled.' \
+      'Provide or install each missing host prerequisite:' >&2
+    printf '  - %s\n' "${offline_preflight_missing[@]}" >&2
+    printf '%s\n' \
+      'The offline QCOW2 must already contain Docker, Podman, Caddy, Chromium, acl, iptables, docker-registry, and these images in both runtimes:' \
+      '  docker.io/library/nginx:1.27.2-alpine' \
+      '  docker.io/library/nginx:1.27.3-alpine' \
+      '  gitpod/openvscode-server@sha256:5e7b8750749f282940a799ed59ccd02fac698ef6744f9113ac01c0ef8e76485e' \
+      'The guest-side preflight verifies those packages/images before the installer or test can pull anything.' >&2
     exit 2
-  }
-  [[ $HOMEKHELPER_VM_BASE_IMAGE_SHA256 =~ ^[[:xdigit:]]{64}$ ]] || {
-    printf '%s\n' 'HOMEKHELPER_VM_BASE_IMAGE_SHA256 must contain exactly 64 hexadecimal characters.' >&2
-    exit 2
-  }
-  [[ $(sha256sum -- "$HOMEKHELPER_VM_BASE_IMAGE" | cut -d ' ' -f 1) == "${HOMEKHELPER_VM_BASE_IMAGE_SHA256,,}" ]] || {
-    printf '%s\n' 'offline Debian base image does not match its configured SHA-256.' >&2
-    exit 2
-  }
+  fi
 fi
 for network_setting in HOMEKHELPER_VM_LAN_MODE HOMEKHELPER_VM_LAN_PORT HOMEKHELPER_VM_LAN_ADDRESS \
   HOMEKHELPER_VM_LAN_MAC HOMEKHELPER_VM_LAN_LINKS; do

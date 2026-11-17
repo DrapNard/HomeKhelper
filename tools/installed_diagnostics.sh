@@ -22,6 +22,7 @@ verify_linux_install_inventory() {
         etc/systemd/system/homekhelper-builder.service
         etc/systemd/system/homekhelper-openvpn@.service
         etc/systemd/system/homekhelper-openvpn-client@.service
+        etc/systemd/system/homekhelper-luks-boot@.service
     )
 
     [[ -f $inventory && ! -L $inventory ]] \
@@ -50,7 +51,8 @@ verify_linux_install_inventory() {
             etc/systemd/system/homekhelper-buildd@.service|\
             etc/systemd/system/homekhelper-builder.service|\
             etc/systemd/system/homekhelper-openvpn@.service|\
-            etc/systemd/system/homekhelper-openvpn-client@.service)
+            etc/systemd/system/homekhelper-openvpn-client@.service|\
+            etc/systemd/system/homekhelper-luks-boot@.service)
                 expected_mode=644
                 ;;
             etc/systemd/system/homekhelper-wasm-component-worker.service)

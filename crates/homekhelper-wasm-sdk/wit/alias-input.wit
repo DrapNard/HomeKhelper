@@ -1,0 +1,20 @@
+package homekhelper:guest@1.0.0;
+
+interface plugin-operation {
+    enum mode {
+        safe,
+        fast,
+    }
+
+    type operation-name = string;
+    type retry-count = s64;
+    type tag-list = list<string>;
+    type execution-mode = mode;
+
+    record operation-input {
+        name: operation-name,
+        retries: option<retry-count>,
+        tags: tag-list,
+        mode: execution-mode,
+    }
+}

@@ -12,6 +12,7 @@ check:
 	$(MAKE) docs-check
 	$(MAKE) packaging-check
 	cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
+	node tools/wit_ui_schema_fixture_test.mjs
 	node --check web/app.js
 	python3 tools/browser_cdp_test.py
 	node tools/web_elevation_test.mjs
@@ -33,12 +34,14 @@ packaging-check:
 	bash tools/candidate_artifact_test.sh
 	bash tools/verified_install_aarch64_qemu_test.sh
 	bash tools/openvscode_diagnostics_test.sh
+	bash tools/openvscode_offline_preflight_test.sh
 
 docs-check:
 	python3 tools/docs_check.py
 
 # Compare optimized daemon and generation-builder binaries from independent source directories.
 reproducibility-check:
+	python3 tools/reproducible_workflow_test.py
 	bash tools/reproducible_build_check_test.sh
 	bash tools/reproducible_build_check.sh
 

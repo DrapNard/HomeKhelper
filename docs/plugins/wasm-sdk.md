@@ -204,6 +204,11 @@ corec wit-rust \
   --schema-output input-schema.json
 ```
 
+Named `type` aliases resolve through the same bounded WIT type subset as direct field types. Add
+`--ui-input` when the input will use the shell-generated operation form; this rejects nested
+object shapes and other schemas that the declarative renderer cannot display. Without the flag,
+valid nested record bindings remain available to non-form plugin clients.
+
 Put the generated schema in the plugin manifest's `input_schema` field. It is allowed only with
 invocation ABI v2. The schema is signed with the generation, checked during generation assembly,
 loaded by the daemon from that signed manifest, and enforced before API resource resolution or guest

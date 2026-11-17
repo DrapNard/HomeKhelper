@@ -68,6 +68,13 @@ OpenVSCode image and does not validate the operator's Caddy certificate, wildcar
 full browser-to-editor HTTPS path. Confirm the configured production image starts with the
 read-only root filesystem and bounded `/tmp` before enabling the feature for users.
 
+The loopback CDP iframe/worker smoke at `tools/openvscode_cdp_iframe_smoke.py` verifies that the
+browser observes HTTP 101 handshakes for the page, iframe, and worker WebSockets and attaches to
+their live CDP targets. This is an instrumentation check against its local fixture; it is not
+evidence that the production Gitpod image or the complete Caddy HTTPS route completed that
+handshake. The full browser E2E remains unvalidated until its guest reaches the production editor
+and the test records those live WebSocket handshakes.
+
 `tools/openvscode_full_vm_e2e.sh` and `tools/openvscode_browser_vm_e2e.py` prepare a separate
 guest-only full-path check against a pinned Gitpod OpenVSCode image. It configures a temporary
 Caddy internal wildcard route, exercises the authenticated API and browser editor, then checks
@@ -84,6 +91,29 @@ the only host forwarding is the SSH port explicitly bound to `127.0.0.1`. The ru
 active QEMU process arguments before guest package installation and again after HomeKhelper
 installation; it fails closed if the NIC, forward, disk, or pidfile differs from the expected
 disposable-VM profile.
+
+The offline host preflight aggregates missing inputs before making a VM: the QCOW2 path and
+matching digest, a signed candidate for the current checkout, and the host QEMU/SSH/Chromium tools.
+It prints the guest package and image inventory needed in **both** Docker and Podman. To prepare
+the inputs, place a preloaded Debian 13 QCOW2 on disk, set its path and digest, and create/verify a
+signed candidate for the same checkout with `tools/candidate_artifact.sh create /path/to/candidate`
+and `tools/candidate_artifact.sh verify /path/to/candidate`. Then run:
+
+```bash
+export HOMEKHELPER_VM_BASE_IMAGE=/path/to/debian13-preloaded.qcow2
+export HOMEKHELPER_VM_BASE_IMAGE_SHA256="$(sha256sum "$HOMEKHELPER_VM_BASE_IMAGE" | cut -d ' ' -f 1)"
+export HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate
+tools/openvscode_offline_preflight_test.sh
+HOMEKHELPER_RUN_CONTAINER_CADDY_VM_E2E=1 \
+  HOMEKHELPER_VM_IMAGE_MODE=offline \
+  HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=0 \
+  tools/container_caddy_route_vm_e2e.sh
+```
+
+The preflight test deliberately clears those inputs and confirms that the harness exits before
+creating a VM. Run it without preparing or launching a guest to check the diagnostic path. If the
+QCOW2 or current signed candidate is unavailable, the full E2E cannot be completed offline; do not
+enable guest egress just to make the test green.
 
 External guest networking is a separate, deliberate opt-in. To permit it, set both
 `HOMEKHELPER_VM_IMAGE_MODE=online` and `HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1`. In this mode,

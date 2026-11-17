@@ -234,10 +234,22 @@ def main() -> None:
                     for event in page_close_events
                 )
                 if iframe_ok and worker_ok and page_is_not_candidate and page_close_metadata:
+                    handshake_evidence = [
+                        {
+                            "path": path,
+                            "target_type": value.get("target_type"),
+                            "status": value.get("handshake_status"),
+                            "closed": value.get("closed"),
+                            "frame_error": value.get("frame_error"),
+                        }
+                        for path in ("/page", "/iframe-socket", "/worker-socket")
+                        for _, value in exact[path]
+                    ]
                     print(
                         json.dumps(
                             {
                                 "targets": sorted(targets),
+                                "websocket_handshakes": handshake_evidence,
                                 "closed_page_frame_code_visible": any(
                                     value.get("close_code") is not None
                                     for _, value in exact["/page"]

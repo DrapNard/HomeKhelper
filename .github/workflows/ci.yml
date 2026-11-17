@@ -92,7 +92,262 @@ jobs:
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
         with:
           toolchain: 1.97.1
-      - run: CARGO_BUILD_JOBS=1 nice -n 19 taskset -c 0 make reproducibility-check
+      # The source copies are compiled with Cargo offline. Fetch the exact lockfile graph before
+      # entering that hermetic build so a fresh GitHub runner does not fail for an empty cache.
+      - name: Fetch locked Rust dependencies
+        run: cargo fetch --locked
+      - name: Compare independent source copies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          runner_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, cpus, /[-,]/); print cpus[1] }' /proc/self/status)
+          [[ $runner_cpu =~ ^[0-9]+$ ]]
+          nice -n 19 taskset -c "$runner_cpu" env CARGO_BUILD_JOBS=1 make reproducibility-check
+
+  reproducible-independent-runner-a:
+    # A fresh GitHub-hosted runner builds the daemon from the exact pushed source.
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.identity.outputs.commit }}
+      image: ${{ steps.identity.outputs.image }}
+      machine_id_sha256: ${{ steps.identity.outputs.machine_id_sha256 }}
+      daemon_sha256: ${{ steps.build.outputs.daemon_sha256 }}
+      corec_sha256: ${{ steps.build.outputs.corec_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: 1.97.1
+      - name: Fetch locked Rust dependencies
+        run: cargo fetch --locked
+      - name: Build and hash homekhelperd and corec
+        id: build
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          runner_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, cpus, /[-,]/); print cpus[1] }' /proc/self/status)
+          [[ $runner_cpu =~ ^[0-9]+$ ]]
+          nice -n 19 taskset -c "$runner_cpu" env \
+            CARGO_BUILD_JOBS=1 \
+            CARGO_TARGET_DIR="$RUNNER_TEMP/homekhelper-repro-target" \
+            RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/homekhelper/source" \
+            SOURCE_DATE_EPOCH=1 \
+            cargo build --offline --locked --release --jobs 1 -p homekhelperd -p corec
+          daemon_sha256=$(sha256sum "$RUNNER_TEMP/homekhelper-repro-target/release/homekhelperd" | cut -d ' ' -f1)
+          corec_sha256=$(sha256sum "$RUNNER_TEMP/homekhelper-repro-target/release/corec" | cut -d ' ' -f1)
+          [[ $daemon_sha256 =~ ^[a-f0-9]{64}$ ]]
+          [[ $corec_sha256 =~ ^[a-f0-9]{64}$ ]]
+          echo "daemon_sha256=$daemon_sha256" >>"$GITHUB_OUTPUT"
+          echo "corec_sha256=$corec_sha256" >>"$GITHUB_OUTPUT"
+          printf '## Independent GitHub runner A\n\n| Binary | SHA-256 |\n| --- | --- |\n| `homekhelperd` | `%s` |\n| `corec` | `%s` |\n' \
+            "$daemon_sha256" "$corec_sha256" >>"$GITHUB_STEP_SUMMARY"
+      - name: Record runner identity
+        id: identity
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          machine_id_sha256=$(sha256sum /etc/machine-id | cut -d ' ' -f1)
+          [[ $machine_id_sha256 =~ ^[a-f0-9]{64}$ ]]
+          echo "commit=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+          echo "image=${ImageOS:-unknown}/${ImageVersion:-unknown}" >>"$GITHUB_OUTPUT"
+          echo "machine_id_sha256=$machine_id_sha256" >>"$GITHUB_OUTPUT"
+
+  reproducible-independent-runner-b:
+    # `needs` forces this second one-core build to run after runner A has finished.
+    needs: [reproducible-independent-runner-a]
+    runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.identity.outputs.image }}
+      machine_id_sha256: ${{ steps.identity.outputs.machine_id_sha256 }}
+      daemon_sha256: ${{ steps.build.outputs.daemon_sha256 }}
+      corec_sha256: ${{ steps.build.outputs.corec_sha256 }}
+      comparison: ${{ steps.compare.outputs.result }}
+    env:
+      EXPECTED_COMMIT: ${{ needs.reproducible-independent-runner-a.outputs.commit }}
+      EXPECTED_IMAGE: ${{ needs.reproducible-independent-runner-a.outputs.image }}
+      EXPECTED_MACHINE_ID_SHA256: ${{ needs.reproducible-independent-runner-a.outputs.machine_id_sha256 }}
+      EXPECTED_DAEMON_SHA256: ${{ needs.reproducible-independent-runner-a.outputs.daemon_sha256 }}
+      EXPECTED_COREC_SHA256: ${{ needs.reproducible-independent-runner-a.outputs.corec_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: 1.97.1
+      - name: Fetch locked Rust dependencies
+        run: cargo fetch --locked
+      - name: Build and hash homekhelperd and corec independently
+        id: build
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          runner_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, cpus, /[-,]/); print cpus[1] }' /proc/self/status)
+          [[ $runner_cpu =~ ^[0-9]+$ ]]
+          nice -n 19 taskset -c "$runner_cpu" env \
+            CARGO_BUILD_JOBS=1 \
+            CARGO_TARGET_DIR="$RUNNER_TEMP/homekhelper-repro-target" \
+            RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/homekhelper/source" \
+            SOURCE_DATE_EPOCH=1 \
+            cargo build --offline --locked --release --jobs 1 -p homekhelperd -p corec
+          daemon_sha256=$(sha256sum "$RUNNER_TEMP/homekhelper-repro-target/release/homekhelperd" | cut -d ' ' -f1)
+          corec_sha256=$(sha256sum "$RUNNER_TEMP/homekhelper-repro-target/release/corec" | cut -d ' ' -f1)
+          [[ $daemon_sha256 =~ ^[a-f0-9]{64}$ ]]
+          [[ $corec_sha256 =~ ^[a-f0-9]{64}$ ]]
+          echo "daemon_sha256=$daemon_sha256" >>"$GITHUB_OUTPUT"
+          echo "corec_sha256=$corec_sha256" >>"$GITHUB_OUTPUT"
+      - name: Record runner identity
+        id: identity
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          machine_id_sha256=$(sha256sum /etc/machine-id | cut -d ' ' -f1)
+          [[ $machine_id_sha256 =~ ^[a-f0-9]{64}$ ]]
+          echo "image=${ImageOS:-unknown}/${ImageVersion:-unknown}" >>"$GITHUB_OUTPUT"
+          echo "machine_id_sha256=$machine_id_sha256" >>"$GITHUB_OUTPUT"
+      - name: Compare independent runner evidence
+        id: compare
+        env:
+          ACTUAL_IMAGE: ${{ steps.identity.outputs.image }}
+          ACTUAL_MACHINE_ID_SHA256: ${{ steps.identity.outputs.machine_id_sha256 }}
+          ACTUAL_DAEMON_SHA256: ${{ steps.build.outputs.daemon_sha256 }}
+          ACTUAL_COREC_SHA256: ${{ steps.build.outputs.corec_sha256 }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          actual_commit=$(git rev-parse HEAD)
+          [[ $actual_commit == "$EXPECTED_COMMIT" ]] || {
+            echo "source commit mismatch: runner A=$EXPECTED_COMMIT runner B=$actual_commit" >&2
+            exit 1
+          }
+          [[ $ACTUAL_IMAGE == "$EXPECTED_IMAGE" ]] || {
+            echo "runner image mismatch: runner A=$EXPECTED_IMAGE runner B=$ACTUAL_IMAGE" >&2
+            exit 1
+          }
+          [[ $ACTUAL_MACHINE_ID_SHA256 != "$EXPECTED_MACHINE_ID_SHA256" ]] || {
+            echo 'runner A and runner B have the same machine identity; independent-host evidence is invalid' >&2
+            exit 1
+          }
+          [[ $ACTUAL_DAEMON_SHA256 == "$EXPECTED_DAEMON_SHA256" ]] || {
+            printf 'homekhelperd reproducibility mismatch\n  runner A: %s\n  runner B: %s\n' \
+              "$EXPECTED_DAEMON_SHA256" "$ACTUAL_DAEMON_SHA256" >&2
+            exit 1
+          }
+          [[ $ACTUAL_COREC_SHA256 == "$EXPECTED_COREC_SHA256" ]] || {
+            printf 'corec reproducibility mismatch\n  runner A: %s\n  runner B: %s\n' \
+              "$EXPECTED_COREC_SHA256" "$ACTUAL_COREC_SHA256" >&2
+            exit 1
+          }
+          echo 'result=VERIFIED' >>"$GITHUB_OUTPUT"
+          printf '## Independent GitHub runner B\n\n| Binary | SHA-256 |\n| --- | --- |\n| `homekhelperd` | `%s` |\n| `corec` | `%s` |\n\nRunner identities differ and both builds used commit `%s` on image `%s`.\n' \
+            "$ACTUAL_DAEMON_SHA256" "$ACTUAL_COREC_SHA256" "$actual_commit" "$ACTUAL_IMAGE" \
+            >>"$GITHUB_STEP_SUMMARY"
+
+  reproducible-independent-runner-status:
+    if: always()
+    needs: [reproducible-independent-runner-a, reproducible-independent-runner-b]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Record independent-runner result
+        env:
+          RUNNER_A_RESULT: ${{ needs.reproducible-independent-runner-a.result }}
+          RUNNER_B_RESULT: ${{ needs.reproducible-independent-runner-b.result }}
+          COMPARISON: ${{ needs.reproducible-independent-runner-b.outputs.comparison }}
+          DAEMON_HASH_A: ${{ needs.reproducible-independent-runner-a.outputs.daemon_sha256 }}
+          DAEMON_HASH_B: ${{ needs.reproducible-independent-runner-b.outputs.daemon_sha256 }}
+          COREC_HASH_A: ${{ needs.reproducible-independent-runner-a.outputs.corec_sha256 }}
+          COREC_HASH_B: ${{ needs.reproducible-independent-runner-b.outputs.corec_sha256 }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ $RUNNER_A_RESULT == success && $RUNNER_B_RESULT == success && $COMPARISON == VERIFIED ]]; then
+            printf '## GitHub-hosted independent-runner reproducibility: VERIFIED\n\nA: `%s`\n\nB: `%s`\n' \
+              "homekhelperd=$DAEMON_HASH_A; corec=$COREC_HASH_A" \
+              "homekhelperd=$DAEMON_HASH_B; corec=$COREC_HASH_B" >>"$GITHUB_STEP_SUMMARY"
+          else
+            printf '## GitHub-hosted independent-runner reproducibility: FAILED\n\nRunner A: `%s`; runner B: `%s`; comparison: `%s`.\n' \
+              "$RUNNER_A_RESULT" "$RUNNER_B_RESULT" "${COMPARISON:-not-run}" \
+              >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  reproducible-ssh-builder:
+    # SSH credentials are used only for trusted pushes/scheduled runs in the canonical repository.
+    # This is a separate deployment-builder check; GitHub runners above provide the CI cross-host gate.
+    if: github.repository == 'DrapNard/HomeKhelper' && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && vars.HOMEKHELPER_REPRODUCIBLE_SSH_TARGET != ''
+    runs-on: ubuntu-24.04
+    env:
+      HOMEKHELPER_REPRODUCIBLE_SSH_TARGET: ${{ vars.HOMEKHELPER_REPRODUCIBLE_SSH_TARGET }}
+      HOMEKHELPER_REPRODUCIBLE_SSH_PRIVATE_KEY: ${{ secrets.HOMEKHELPER_REPRODUCIBLE_SSH_PRIVATE_KEY }}
+      HOMEKHELPER_REPRODUCIBLE_SSH_KNOWN_HOSTS: ${{ secrets.HOMEKHELPER_REPRODUCIBLE_SSH_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: 1.97.1
+      - name: Fetch locked Rust dependencies
+        run: cargo fetch --locked
+      - name: Configure pinned SSH identity
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ -n $HOMEKHELPER_REPRODUCIBLE_SSH_PRIVATE_KEY ]] || {
+            echo 'HOMEKHELPER_REPRODUCIBLE_SSH_PRIVATE_KEY is required when the SSH target is configured' >&2
+            exit 2
+          }
+          [[ -n $HOMEKHELPER_REPRODUCIBLE_SSH_KNOWN_HOSTS ]] || {
+            echo 'HOMEKHELPER_REPRODUCIBLE_SSH_KNOWN_HOSTS is required; host keys are never scanned dynamically' >&2
+            exit 2
+          }
+          install -d -m 0700 "$HOME/.ssh"
+          printf '%s\n' "$HOMEKHELPER_REPRODUCIBLE_SSH_PRIVATE_KEY" >"$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$HOMEKHELPER_REPRODUCIBLE_SSH_KNOWN_HOSTS" >"$HOME/.ssh/known_hosts"
+          chmod 0600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$HOMEKHELPER_REPRODUCIBLE_SSH_TARGET" true
+      - name: Compare release builds on the independent SSH builder
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          runner_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, cpus, /[-,]/); print cpus[1] }' /proc/self/status)
+          [[ $runner_cpu =~ ^[0-9]+$ ]]
+          nice -n 19 taskset -c "$runner_cpu" env CARGO_BUILD_JOBS=1 \
+            HOMEKHELPER_REPRODUCIBLE_SSH_TARGET="$HOMEKHELPER_REPRODUCIBLE_SSH_TARGET" \
+            make reproducibility-check
+
+  reproducible-ssh-builder-status:
+    if: always() && github.repository == 'DrapNard/HomeKhelper'
+    needs: [reproducible-ssh-builder]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Record cross-host verification status
+        env:
+          SSH_BUILDER_RESULT: ${{ needs.reproducible-ssh-builder.result }}
+          SSH_TARGET: ${{ vars.HOMEKHELPER_REPRODUCIBLE_SSH_TARGET }}
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ $SSH_BUILDER_RESULT == skipped && -z $SSH_TARGET ]]; then
+            printf '%s\n' \
+              '## Optional SSH builder check: NOT CONFIGURED / NOT VERIFIED' \
+              '' \
+              'No `HOMEKHELPER_REPRODUCIBLE_SSH_TARGET` repository variable is configured.' \
+              'GitHub-hosted independent-runner reproducibility is reported separately.' \
+              '' \
+              'Configure the repository variable and pinned SSH key/known-host secrets only to test the optional deployed SSH builder.' \
+              >>"$GITHUB_STEP_SUMMARY"
+            echo '::notice title=Optional SSH builder::NOT CONFIGURED; GitHub-hosted independent-runner check is separate'
+          elif [[ $SSH_BUILDER_RESULT == skipped && $EVENT_NAME == pull_request ]]; then
+            printf '%s\n' \
+              '## Optional SSH builder check: NOT RUN (pull request credentials withheld)' \
+              '' \
+              'GitHub-hosted independent-runner reproducibility is reported separately.' \
+              >>"$GITHUB_STEP_SUMMARY"
+          elif [[ $SSH_BUILDER_RESULT == success ]]; then
+            printf '%s\n' '## Optional SSH builder check: VERIFIED' >>"$GITHUB_STEP_SUMMARY"
+          else
+            printf '## Optional SSH builder check: FAILED (%s)\n' "$SSH_BUILDER_RESULT" \
+              >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
   linux-aarch64-release-staging:
     # Build and package on native ARM64 so this validates the release target rather than merely
@@ -137,6 +392,57 @@ jobs:
           package="$RUNNER_TEMP/homekhelper-package-check/homekhelper-$RELEASE_VERSION-linux-aarch64"
           grep --fixed-strings --quiet 'target linux-aarch64' "$package/RELEASE-METADATA.txt"
           (cd "$package" && sha256sum --check --strict ARTIFACTS.sha256)
+          sha256sum "$archive" >"$archive.sha256"
+          sha256sum --check --strict "$archive.sha256"
+          printf '## ARM64 staging package uploaded\n\n`%s`\n\nSHA-256: `%s`\n\nGitHub build provenance is a separate opt-in job and requires a GitHub plan that supports attestations for this repository visibility.\n' \
+            "$(basename "$archive")" "$(cut -d ' ' -f 1 "$archive.sha256")" \
+            >>"$GITHUB_STEP_SUMMARY"
+      - name: Upload ARM64 staging archive and checksum
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: homekhelper-linux-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/homekhelper-0.0.0-ci.${{ github.run_id }}.${{ github.run_attempt }}-linux-aarch64.tar
+            ${{ runner.temp }}/homekhelper-0.0.0-ci.${{ github.run_id }}.${{ github.run_attempt }}-linux-aarch64.tar.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  linux-aarch64-staging-provenance:
+    # GitHub artifact attestations for private repositories require GitHub Enterprise Cloud.
+    # This explicit repository variable makes the plan/visibility requirement a deliberate opt-in.
+    # No long-lived signing key is used: actions/attest obtains a short-lived Sigstore identity via OIDC.
+    if: >-
+      github.repository == 'DrapNard/HomeKhelper' &&
+      vars.HOMEKHELPER_ENABLE_PRIVATE_ARTIFACT_ATTESTATIONS == 'true' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule')
+    needs: [linux-aarch64-release-staging]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download ARM64 staging archive
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: homekhelper-linux-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/homekhelper-linux-aarch64
+      - name: Validate checksum before attesting
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP/homekhelper-linux-aarch64"
+          shopt -s nullglob
+          archives=(homekhelper-*-linux-aarch64.tar)
+          [[ ${#archives[@]} == 1 ]] || {
+            printf 'expected one ARM64 staging archive, found %s\n' "${#archives[@]}" >&2
+            exit 1
+          }
+          sha256sum --check --strict "${archives[0]}.sha256"
+      - name: Attest ARM64 staging archive provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/homekhelper-linux-aarch64/homekhelper-*-linux-aarch64.tar
 
   security-audit:
     runs-on: ubuntu-latest
