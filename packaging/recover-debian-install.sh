@@ -135,13 +135,17 @@ declare -a target_paths=() target_presence=() target_source_hashes=() target_bac
 declare -a service_names=() service_active_states=() service_enable_states=()
 declare -A seen_targets=() seen_services=()
 format_seen=false
+format_version=''
 ready_seen=false
 while IFS=' ' read -r record field_a field_b field_c field_d extra; do
     [[ -z ${extra:-} ]] || fail 'recovery manifest contains extra fields'
     case "$record" in
         format)
-            [[ $format_seen == false && $field_a == homekhelper-installer-recovery-v1 \
+            [[ $format_seen == false \
+                && ( $field_a == homekhelper-installer-recovery-v1 \
+                    || $field_a == homekhelper-installer-recovery-v2 ) \
                 && -z ${field_b:-}${field_c:-}${field_d:-} ]] || fail 'recovery manifest format is invalid'
+            format_version=$field_a
             format_seen=true
             ;;
         file)
@@ -162,6 +166,7 @@ while IFS=' ' read -r record field_a field_b field_c field_d extra; do
                 etc/systemd/system/homekhelper-builder.service|\
                 etc/systemd/system/homekhelper-openvpn@.service|\
                 etc/systemd/system/homekhelper-openvpn-client@.service|\
+                etc/systemd/system/homekhelper-luks-boot@.service|\
                 etc/systemd/system/mnt-homekhelper-storage.mount|\
                 etc/systemd/system/homekhelper-wasm-component-worker.service|\
                 etc/systemd/system/homekhelper-wasm-component-worker.socket|\
@@ -191,6 +196,12 @@ while IFS=' ' read -r record field_a field_b field_c field_d extra; do
             case "$unit" in
                 homekhelper-privileged.service|homekhelperd.service|homekhelper-builder.service|\
                 homekhelper-wasm-component-worker.service|homekhelper-wasm-component-worker.socket) ;;
+                homekhelper-luks-boot@*.service)
+                    luks_boot_id=${unit#homekhelper-luks-boot@}
+                    luks_boot_id=${luks_boot_id%.service}
+                    [[ $luks_boot_id =~ ^[a-z][a-z0-9-]{0,31}$ ]] \
+                        || fail "recovery manifest contains an invalid LUKS boot unit: $unit"
+                    ;;
                 *) fail "recovery manifest contains an unmanaged unit: $unit" ;;
             esac
             [[ -z ${seen_services[$unit]+x} ]] || fail 'recovery manifest contains a duplicate unit'
@@ -216,10 +227,14 @@ while IFS=' ' read -r record field_a field_b field_c field_d extra; do
 done < "$manifest"
 [[ $format_seen == true && $ready_seen == true && ${#target_paths[@]} -gt 0 ]] \
     || fail 'recovery manifest is incomplete'
-for required_target in usr/bin/homekhelperd usr/bin/homekhelper-privileged \
+required_targets=(usr/bin/homekhelperd usr/bin/homekhelper-privileged \
     etc/systemd/system/homekhelperd.service \
     etc/systemd/system/homekhelper-privileged.service \
-    usr/lib/homekhelper/recover-debian-install.sh; do
+    usr/lib/homekhelper/recover-debian-install.sh)
+if [[ $format_version == homekhelper-installer-recovery-v2 ]]; then
+    required_targets+=(etc/systemd/system/homekhelper-luks-boot@.service)
+fi
+for required_target in "${required_targets[@]}"; do
     [[ -n ${seen_targets[$required_target]+x} ]] \
         || fail "recovery manifest omits a mandatory target: $required_target"
 done

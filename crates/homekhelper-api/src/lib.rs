@@ -5939,7 +5939,17 @@ fn operation_requires_administrator_elevation(
     input: &serde_json::Value,
 ) -> bool {
     matches!(plugin_id, "files.host" | "storage.format" | "storage.mount")
-        || (plugin_id == "storage.raid" && operation_id == "create_array")
+        || (plugin_id == "storage.raid"
+            && matches!(operation_id, "create_array" | "assemble_array"))
+        || (plugin_id == "storage.core"
+            && matches!(
+                operation_id,
+                "copy_managed_volume"
+                    | "rollback_managed_volume_copy"
+                    | "retire_managed_volume"
+                    | "recover_managed_volume_copies"
+                    | "cleanup_backup_snapshot_lease"
+            ))
         || (plugin_id == "network.external-exposure"
             && matches!(
                 operation_id,
@@ -10847,11 +10857,13 @@ mod tests {
 
     #[test]
     fn raid_array_creation_requires_fresh_administrator_elevation() {
-        assert!(operation_requires_administrator_elevation(
-            "storage.raid",
-            "create_array",
-            &serde_json::json!({"array_device":"/dev/md0"})
-        ));
+        for operation in ["create_array", "assemble_array"] {
+            assert!(operation_requires_administrator_elevation(
+                "storage.raid",
+                operation,
+                &serde_json::json!({"array_device":"/dev/md0"})
+            ));
+        }
         assert!(!operation_requires_administrator_elevation(
             "storage.raid",
             "list_arrays",
@@ -10897,6 +10909,27 @@ mod tests {
         assert!(!operation_requires_administrator_elevation(
             "storage.core",
             "list_filesystems",
+            &serde_json::json!({})
+        ));
+        for operation in [
+            "copy_managed_volume",
+            "rollback_managed_volume_copy",
+            "retire_managed_volume",
+            "recover_managed_volume_copies",
+            "cleanup_backup_snapshot_lease",
+        ] {
+            assert!(
+                operation_requires_administrator_elevation(
+                    "storage.core",
+                    operation,
+                    &serde_json::json!({})
+                ),
+                "{operation} changes or deletes managed Btrfs data and requires elevation"
+            );
+        }
+        assert!(!operation_requires_administrator_elevation(
+            "storage.core",
+            "preflight_managed_volume_copy",
             &serde_json::json!({})
         ));
     }
@@ -10948,7 +10981,13 @@ mod tests {
             "status",
             &serde_json::json!({"device":"/dev/vdb"})
         ));
-        for operation in ["format", "open", "close"] {
+        for operation in [
+            "format",
+            "open",
+            "close",
+            "enable_boot_unlock",
+            "disable_boot_unlock",
+        ] {
             assert!(operation_requires_administrator_elevation(
                 "storage.luks",
                 operation,

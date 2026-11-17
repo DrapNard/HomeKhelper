@@ -129,6 +129,25 @@ make_fixture() {
     chmod 0600 "$directory/manifest"
 }
 
+make_v2_luks_fixture() {
+    local root=$1 transaction=$2 directory unit_target unit_hash
+    make_fixture "$root" "$transaction"
+    directory="$root/var/tmp/$transaction"
+    unit_target="$root/etc/systemd/system/homekhelper-luks-boot@.service"
+    cp -- "$repository_root/packaging/systemd/homekhelper-luks-boot@.service" "$unit_target"
+    chmod 0644 "$unit_target"
+    unit_hash=$(sha "$unit_target")
+    sed -i 's/format homekhelper-installer-recovery-v1/format homekhelper-installer-recovery-v2/' \
+        "$directory/manifest"
+    sed -i '$d' "$directory/manifest"
+    printf 'file etc/systemd/system/homekhelper-luks-boot@.service absent %s -\n' \
+        "$unit_hash" >> "$directory/manifest"
+    printf '%s\n' 'service homekhelper-luks-boot@archive.service inactive enabled' \
+        >> "$directory/manifest"
+    printf '%s\n' ready >> "$directory/manifest"
+    chmod 0600 "$directory/manifest"
+}
+
 export TEST_SYSTEMCTL_LOG="$temporary_root/systemctl.log"
 export TEST_SYNC_LOG="$temporary_root/sync.log"
 export TEST_REAL_SYNC=$(command -v sync)
@@ -195,6 +214,17 @@ grep -Fxq 'stop homekhelper-privileged.service' "$TEST_SYSTEMCTL_LOG"
 grep -Fxq -- "-f -- $success_root/usr/bin/homekhelperd" "$TEST_SYNC_LOG"
 grep -Fxq -- "-f -- $success_root/etc/systemd/system" "$TEST_SYNC_LOG"
 grep -Fxq -- "-f -- $success_root/var/tmp" "$TEST_SYNC_LOG"
+
+# Version two recovery journals require the installed LUKS template and accept only validated
+# per-volume unit instances. The template remains uninstalled/disabled if it was originally absent.
+readonly v2_root="$temporary_root/v2-root"
+readonly v2_transaction='homekhelper-installer-rollback.v2'
+mkdir -p -- "$v2_root"
+make_v2_luks_fixture "$v2_root" "$v2_transaction"
+"$recovery_helper" --recover --root "$v2_root" > "$temporary_root/v2-recovery.out"
+[[ ! -e $v2_root/etc/systemd/system/homekhelper-luks-boot@.service ]]
+grep -Fxq 'enable homekhelper-luks-boot@archive.service' "$TEST_SYSTEMCTL_LOG"
+[[ ! -e $v2_root/var/tmp/$v2_transaction ]]
 
 # If systemd cannot stop the running daemon, recovery must not replace its executable or discard
 # the journal. The operator can retry once the stop failure is resolved.

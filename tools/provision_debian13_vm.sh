@@ -11,7 +11,8 @@ set -euo pipefail
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
 readonly vm_name="${HOMEKHELPER_VM_NAME:-homekhelper-debian13}"
 readonly vm_hostname="${HOMEKHELPER_VM_HOSTNAME:-$vm_name}"
-readonly image_mode="${HOMEKHELPER_VM_IMAGE_MODE:-online}"
+readonly image_mode="${HOMEKHELPER_VM_IMAGE_MODE:-offline}"
+readonly allow_guest_external_network="${HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0}"
 readonly provided_base_image="${HOMEKHELPER_VM_BASE_IMAGE:-}"
 readonly provided_base_image_sha256="${HOMEKHELPER_VM_BASE_IMAGE_SHA256:-}"
 readonly image_name='debian-13-genericcloud-amd64.qcow2'
@@ -47,6 +48,20 @@ readonly pid_file="$vm_root/qemu.pid"
 readonly tpm_state="$vm_root/swtpm-state"
 readonly tpm_socket="$vm_root/swtpm.sock"
 readonly tpm_pid_file="$vm_root/swtpm.pid"
+
+[[ $allow_guest_external_network == 0 || $allow_guest_external_network == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK must be 0 or 1' >&2
+    exit 2
+}
+if [[ $image_mode == online && $allow_guest_external_network != 1 ]]; then
+    printf '%s\n' 'Online guest provisioning requires HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1.' >&2
+    exit 2
+fi
+if [[ $image_mode == online ]]; then
+    printf '%s\n' \
+        'WARNING: the guest can contact configured Debian mirrors and other external network services.' \
+        'This includes package downloads and any OCI pulls performed by later guest tests.' >&2
+fi
 
 required_commands=(prlimit qemu-img qemu-system-x86_64 ssh ssh-keygen ssh-keyscan xorriso sha256sum python3 cp cut realpath)
 if [[ $image_mode == online && -z $provided_base_image ]]; then required_commands+=(curl); fi

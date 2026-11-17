@@ -70,6 +70,7 @@ test -x "$extracted_package/packaging/verify-release.sh"
 test -x "$extracted_package/packaging/homekhelper-builder-setup.sh"
 test -f "$extracted_package/packaging/reverse-proxy/nginx/homekhelper-builder.conf"
 test -x "$extracted_package/packaging/homekhelper-release-attest.sh"
+test -f "$extracted_package/packaging/systemd/homekhelper-luks-boot@.service"
 test -f "$extracted_package/LICENSE"
 (
     cd -- "$extracted_package"

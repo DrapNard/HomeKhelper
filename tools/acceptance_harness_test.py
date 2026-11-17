@@ -30,9 +30,11 @@ VERIFIED_INSTALL_VM = (Path(__file__).parent / "verified_install_vm_e2e.sh").rea
 CANDIDATE_GATE = (Path(__file__).parent / "verified_install_candidate_vm_e2e.sh").read_text()
 CANDIDATE_ARTIFACT_TEST = (Path(__file__).parent / "candidate_artifact_test.sh").read_text()
 CONTAINER_UI_GATE = (Path(__file__).parent / "container_ui_vm_e2e.sh").read_text()
+EXTERNAL_FIREWALL_GATE = (Path(__file__).parent / "external_firewall_vm_e2e.sh").read_text()
 CONTAINER_BROWSER_GATE = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_text()
 PROVISION_VM_GATE = (Path(__file__).parent / "provision_debian13_vm.sh").read_text()
 OPENVSCODE_FULL_GATE = (Path(__file__).parent / "openvscode_full_vm_e2e.sh").read_text()
+OPENVSCODE_RUNTIME_GATE = (Path(__file__).parent / "openvscode_runtime_vm_e2e.sh").read_text()
 OPENVSCODE_VM_DRIVER = (Path(__file__).parent / "container_caddy_route_vm_e2e.sh").read_text()
 OPENVSCODE_BROWSER = (Path(__file__).parent / "openvscode_browser_vm_e2e.py").read_text()
 UI_BROWSER = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_text()
@@ -252,6 +254,34 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("== tmpfs", OPENVSCODE_VM_DRIVER)
         self.assertIn("Refusing to place the disposable VM on tmpfs", OPENVSCODE_VM_DRIVER)
         self.assertIn("vm_storage_available_bytes < 17179869184", OPENVSCODE_VM_DRIVER)
+
+    def test_openvscode_vm_guest_network_and_package_gates_default_closed(self) -> None:
+        self.assertIn('HOMEKHELPER_VM_IMAGE_MODE:-offline', PROVISION_VM_GATE)
+        self.assertIn('HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0', PROVISION_VM_GATE)
+        self.assertIn('HOMEKHELPER_VM_OFFLINE:-1', CONTAINER_UI_GATE)
+        self.assertIn('HOMEKHELPER_VM_OFFLINE:-1', EXTERNAL_FIREWALL_GATE)
+        self.assertIn('HOMEKHELPER_VM_OFFLINE:-1', OPENVSCODE_FULL_GATE)
+        self.assertIn('HOMEKHELPER_VM_IMAGE_MODE:-offline', OPENVSCODE_VM_DRIVER)
+        self.assertIn('HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1', CONTAINER_UI_GATE)
+        self.assertIn('HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1', EXTERNAL_FIREWALL_GATE)
+        self.assertIn('HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1', OPENVSCODE_FULL_GATE)
+        self.assertIn('HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK=1', OPENVSCODE_VM_DRIVER)
+        self.assertIn('apt-get update --quiet', CONTAINER_UI_GATE)
+        self.assertIn('if test "$offline_mode" = 1; then', CONTAINER_UI_GATE)
+        self.assertIn('Offline OpenVSCode E2E requires the pinned image preloaded', OPENVSCODE_FULL_GATE)
+        self.assertIn('Offline OpenVSCode runtime E2E requires the nginx base image preloaded', OPENVSCODE_RUNTIME_GATE)
+
+    def test_openvscode_vm_runner_verifies_live_qemu_network_before_guest_mutations(self) -> None:
+        verifier = OPENVSCODE_VM_DRIVER[OPENVSCODE_VM_DRIVER.index('verify_qemu_network_argv()'):]
+        self.assertIn('mapfile -d \'\' -t qemu_argv < "/proc/$guest_pid/cmdline"', verifier)
+        self.assertIn('[[ $nic_value == "$expected_nic" ]]', verifier)
+        self.assertIn('readonly expected_restrict=\'restrict=on\'', OPENVSCODE_VM_DRIVER)
+        self.assertIn('expected_nic="user,${expected_restrict:+$expected_restrict,}model=virtio-net-pci,hostfwd=tcp:127.0.0.1:', verifier)
+        self.assertIn('Refusing to continue: additional QEMU network backend', verifier)
+        self.assertIn('verify_qemu_network_argv \'package installation\'', OPENVSCODE_VM_DRIVER)
+        self.assertIn('verify_qemu_network_argv \'HomeKhelper installation\'', OPENVSCODE_VM_DRIVER)
+        self.assertIn('HOMEKHELPER_VM_LAN_LINKS', OPENVSCODE_VM_DRIVER)
+        self.assertIn('SSH port explicitly bound to `127.0.0.1`', (Path(__file__).parents[1] / 'docs/plugins/openvscode.md').read_text())
 
     def test_openvscode_guest_cleanup_builds_valid_privileged_remove_json(self) -> None:
         self.assertIn(
@@ -608,6 +638,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
             "packaging/recover-debian-install.sh",
             "packaging/systemd/homekhelperd.service",
             "packaging/systemd/homekhelper-privileged.service",
+            "packaging/systemd/homekhelper-luks-boot@.service",
         ):
             with self.subTest(relative_path=relative_path):
                 self.assertIn(relative_path, CANDIDATE_ARTIFACT_TEST)

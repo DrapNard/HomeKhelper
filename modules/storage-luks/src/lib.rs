@@ -8,8 +8,9 @@ use homekhelper_plugin_api::{
     UiContribution,
 };
 use homekhelper_privileged::{
-    LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksKeyMaterial,
-    LuksOpenAndMountCommand, LuksOpenCommand, LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand,
+    LuksBootUnlockProvisionCommand, LuksBootUnlockRevokeCommand, LuksCloseCommand,
+    LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksKeyMaterial, LuksOpenAndMountCommand,
+    LuksOpenCommand, LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand,
     LuksRotateRecoveryKeyCommand, LuksStatusCommand, PrivilegedRequest, PrivilegedResponse,
     StorageMountCommand,
 };
@@ -32,6 +33,8 @@ pub trait LuksManager: Send + Sync {
     async fn close(&self, command: LuksCloseCommand) -> Result<bool>;
     async fn status(&self, command: LuksStatusCommand) -> Result<bool>;
     async fn rotate_key(&self, command: LuksRotateKeyCommand) -> Result<()>;
+    async fn provision_boot_unlock(&self, command: LuksBootUnlockProvisionCommand) -> Result<()>;
+    async fn revoke_boot_unlock(&self, command: LuksBootUnlockRevokeCommand) -> Result<()>;
     async fn enroll_recovery_key(&self, command: LuksEnrollRecoveryKeyCommand) -> Result<()>;
     async fn remove_recovery_key(&self, command: LuksRemoveRecoveryKeyCommand) -> Result<()>;
     async fn rotate_recovery_key(&self, command: LuksRotateRecoveryKeyCommand) -> Result<()>;
@@ -146,6 +149,26 @@ impl LuksManager for UnixSocketLuksManager {
         {
             PrivilegedResponse::LuksKeyRotated { .. } => Ok(()),
             _ => bail!("privileged helper returned an unexpected LUKS rotation response"),
+        }
+    }
+
+    async fn provision_boot_unlock(&self, command: LuksBootUnlockProvisionCommand) -> Result<()> {
+        match self
+            .request(PrivilegedRequest::EnableLuksBootUnlock { command })
+            .await?
+        {
+            PrivilegedResponse::LuksBootUnlockEnabled { .. } => Ok(()),
+            _ => bail!("privileged helper returned an unexpected LUKS boot-enable response"),
+        }
+    }
+
+    async fn revoke_boot_unlock(&self, command: LuksBootUnlockRevokeCommand) -> Result<()> {
+        match self
+            .request(PrivilegedRequest::DisableLuksBootUnlock { command })
+            .await?
+        {
+            PrivilegedResponse::LuksBootUnlockDisabled { .. } => Ok(()),
+            _ => bail!("privileged helper returned an unexpected LUKS boot-disable response"),
         }
     }
 
@@ -284,6 +307,15 @@ impl StorageLuksPlugin {
         Ok(command)
     }
 
+    fn boot_mount_command(input: &serde_json::Value) -> Result<StorageMountCommand> {
+        let mut mount_input = input.clone();
+        mount_input
+            .as_object_mut()
+            .context("LUKS boot enrollment input must be an object")?
+            .remove("confirmation");
+        Self::mount_command(&mount_input)
+    }
+
     async fn load_key(&self, input: &serde_json::Value, field: &str) -> Result<LuksKeyMaterial> {
         let key = Self::secret_key(input, field)?;
         let mut bytes = self
@@ -378,6 +410,35 @@ impl Plugin for StorageLuksPlugin {
                 input_example: serde_json::json!({"device":"/dev/vdb","device_identity":"252:16","old_secret_key":"disk-key-old","new_secret_key":"disk-key-new","confirmation":"ROTATE LUKS KEY /dev/vdb"}),
             },
             PluginOperation {
+                id: "enable_boot_unlock".into(),
+                title: "Enable TPM-backed boot unlock".into(),
+                description: "Enroll a verified SecretStore key as a systemd TPM-encrypted credential for this registered LUKS mount. Requires storage and secret-use ACLs, administrator step-up, and exact confirmation.".into(),
+                kind: OperationKind::Command,
+                capability: "storage.manage".into(),
+                input_example: serde_json::json!({
+                    "device":"/dev/vdb",
+                    "device_identity":"252:16",
+                    "secret_key":"disk-key",
+                    "mount_id":"encrypted-media",
+                    "filesystem_uuid":"12345678-abcd-90ef-1234-567890abcdef",
+                    "filesystem":"btrfs",
+                    "confirmation":"ENABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media"
+                }),
+            },
+            PluginOperation {
+                id: "disable_boot_unlock".into(),
+                title: "Disable TPM-backed boot unlock".into(),
+                description: "Disable the fixed per-volume systemd unit and remove its encrypted credential. The currently mounted volume remains available; the SecretStore entry is preserved.".into(),
+                kind: OperationKind::Command,
+                capability: "storage.manage".into(),
+                input_example: serde_json::json!({
+                    "device":"/dev/vdb",
+                    "device_identity":"252:16",
+                    "mount_id":"encrypted-media",
+                    "confirmation":"DISABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media"
+                }),
+            },
+            PluginOperation {
                 id: "enroll_recovery_key".into(),
                 title: "Enroll recovery key".into(),
                 description: "Add a separate SecretStore recovery key without replacing the current passphrase. The current and recovery keys must be distinct; retries are safe if the response is lost.".into(),
@@ -404,6 +465,39 @@ impl Plugin for StorageLuksPlugin {
         ]
     }
 
+    fn operation_input_schema(&self, operation: &str) -> Option<serde_json::Value> {
+        let string =
+            |description: &str| serde_json::json!({"type":"string","description":description});
+        match operation {
+            "enable_boot_unlock" => Some(serde_json::json!({
+                "type":"object",
+                "required":["device","device_identity","secret_key","mount_id","filesystem_uuid","filesystem","confirmation"],
+                "additionalProperties":false,
+                "properties":{
+                    "device":string("Live /dev device name reported by Storage."),
+                    "device_identity":string("Current Linux major:minor identity."),
+                    "secret_key":string("Opaque SecretStore reference; never enter a key value here."),
+                    "mount_id":string("Already registered HomeKhelper storage mount id."),
+                    "filesystem_uuid":string("Filesystem UUID registered for this mount."),
+                    "filesystem":{"type":"string","enum":["btrfs","ext4","ntfs3"]},
+                    "confirmation":string("Exact phrase displayed in the guided confirmation.")
+                }
+            })),
+            "disable_boot_unlock" => Some(serde_json::json!({
+                "type":"object",
+                "required":["device","device_identity","mount_id","confirmation"],
+                "additionalProperties":false,
+                "properties":{
+                    "device":string("Live /dev device name reported by Storage."),
+                    "device_identity":string("Current Linux major:minor identity."),
+                    "mount_id":string("HomeKhelper storage mount id whose boot credential is removed."),
+                    "confirmation":string("Exact phrase displayed in the guided confirmation.")
+                }
+            })),
+            _ => None,
+        }
+    }
+
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         if !matches!(
             operation,
@@ -416,16 +510,59 @@ impl Plugin for StorageLuksPlugin {
                 | "enroll_recovery_key"
                 | "remove_recovery_key"
                 | "rotate_recovery_key"
+                | "enable_boot_unlock"
+                | "disable_boot_unlock"
         ) {
             bail!("unknown LUKS operation")
         }
         let (device, _, _) = Self::selected_device(input)?;
-        if matches!(operation, "format" | "open" | "open_and_mount") {
+        if matches!(
+            operation,
+            "format" | "open" | "open_and_mount" | "enable_boot_unlock"
+        ) {
             Self::secret_key(input, "secret_key")?;
         }
-        if operation == "open_and_mount" {
-            let mount = Self::mount_command(input)?;
+        if matches!(operation, "open_and_mount" | "enable_boot_unlock") {
+            let mount = if operation == "enable_boot_unlock" {
+                Self::boot_mount_command(input)?
+            } else {
+                Self::mount_command(input)?
+            };
+            if operation == "enable_boot_unlock" {
+                let confirmation = input
+                    .get("confirmation")
+                    .and_then(serde_json::Value::as_str)
+                    .context("exact boot-unlock confirmation is required")?;
+                let expected = format!(
+                    "ENABLE LUKS BOOT UNLOCK {} ON {} MOUNT {}",
+                    mount.id,
+                    device.display(),
+                    mount.id
+                );
+                if confirmation != expected {
+                    bail!("LUKS boot-unlock confirmation does not match the selected volume")
+                }
+            }
             return Ok(format!("storage:volume:{}", mount.id));
+        }
+        if operation == "disable_boot_unlock" {
+            let mount_id = input
+                .get("mount_id")
+                .and_then(serde_json::Value::as_str)
+                .context("mount_id is required to disable boot unlock")?;
+            homekhelper_privileged::validate_storage_mount_id(mount_id)?;
+            let confirmation = input
+                .get("confirmation")
+                .and_then(serde_json::Value::as_str)
+                .context("exact boot-unlock confirmation is required")?;
+            let expected = format!(
+                "DISABLE LUKS BOOT UNLOCK {mount_id} ON {} MOUNT {mount_id}",
+                device.display()
+            );
+            if confirmation != expected {
+                bail!("LUKS boot-unlock confirmation does not match the selected volume")
+            }
+            return Ok(format!("storage:volume:{mount_id}"));
         }
         if matches!(
             operation,
@@ -463,6 +600,7 @@ impl Plugin for StorageLuksPlugin {
             "format"
                 | "open"
                 | "open_and_mount"
+                | "enable_boot_unlock"
                 | "rotate_key"
                 | "enroll_recovery_key"
                 | "remove_recovery_key"
@@ -484,6 +622,7 @@ impl Plugin for StorageLuksPlugin {
             "format"
                 | "open"
                 | "open_and_mount"
+                | "enable_boot_unlock"
                 | "rotate_key"
                 | "enroll_recovery_key"
                 | "remove_recovery_key"
@@ -620,16 +759,86 @@ impl StorageLuksPlugin {
                 }
                 let old_key = self.load_key(&input, "old_secret_key").await?;
                 let new_key = self.load_key(&input, "new_secret_key").await?;
+                let old_secret_key = input
+                    .get("old_secret_key")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("old SecretStore reference is required"))?
+                    .to_owned();
+                let new_secret_key = input
+                    .get("new_secret_key")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("new SecretStore reference is required"))?
+                    .to_owned();
                 self.manager
                     .rotate_key(LuksRotateKeyCommand {
                         device: device.clone(),
                         device_identity,
+                        old_secret_key,
+                        new_secret_key,
                         old_key,
                         new_key,
                         confirmation,
                     })
                     .await?;
                 Ok(serde_json::json!({"device":device,"rotated":true}))
+            }
+            "enable_boot_unlock" => {
+                let mount = Self::boot_mount_command(&input)?;
+                let confirmation = input
+                    .get("confirmation")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("exact boot-unlock confirmation is required"))?
+                    .to_owned();
+                let expected = format!(
+                    "ENABLE LUKS BOOT UNLOCK {} ON {} MOUNT {}",
+                    mount.id,
+                    device.display(),
+                    mount.id
+                );
+                if confirmation != expected {
+                    bail!("LUKS boot-unlock confirmation does not match the selected volume")
+                }
+                let command = LuksBootUnlockProvisionCommand {
+                    id: mount.id.clone(),
+                    device: device.clone(),
+                    device_identity,
+                    mapper,
+                    secret_key: Self::secret_key(&input, "secret_key")?.to_owned(),
+                    key: self.load_key(&input, "secret_key").await?,
+                    mount,
+                    confirmation,
+                };
+                self.manager.provision_boot_unlock(command).await?;
+                Ok(serde_json::json!({"device":device,"boot_unlock_enabled":true}))
+            }
+            "disable_boot_unlock" => {
+                let mount_id = input
+                    .get("mount_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("mount_id is required"))?
+                    .to_owned();
+                let confirmation = input
+                    .get("confirmation")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("exact boot-unlock confirmation is required"))?
+                    .to_owned();
+                let expected = format!(
+                    "DISABLE LUKS BOOT UNLOCK {mount_id} ON {} MOUNT {mount_id}",
+                    device.display()
+                );
+                if confirmation != expected {
+                    bail!("LUKS boot-unlock confirmation does not match the selected volume")
+                }
+                self.manager
+                    .revoke_boot_unlock(LuksBootUnlockRevokeCommand {
+                        id: mount_id.clone(),
+                        mount_id,
+                        device: device.clone(),
+                        device_identity,
+                        confirmation,
+                    })
+                    .await?;
+                Ok(serde_json::json!({"device":device,"boot_unlock_enabled":false}))
             }
             "enroll_recovery_key" => {
                 let confirmation = input
@@ -874,6 +1083,24 @@ mod tests {
             Ok(())
         }
 
+        async fn provision_boot_unlock(
+            &self,
+            command: LuksBootUnlockProvisionCommand,
+        ) -> Result<()> {
+            self.0.lock().unwrap().push("enable-boot-unlock".into());
+            assert_eq!(command.key.0, b"test passphrase");
+            assert_eq!(command.secret_key, "disk-key");
+            assert_eq!(command.mount.id, "encrypted-media");
+            assert!(!format!("{command:?}").contains("test passphrase"));
+            Ok(())
+        }
+
+        async fn revoke_boot_unlock(&self, command: LuksBootUnlockRevokeCommand) -> Result<()> {
+            self.0.lock().unwrap().push("disable-boot-unlock".into());
+            assert_eq!(command.mount_id, "encrypted-media");
+            Ok(())
+        }
+
         async fn enroll_recovery_key(&self, command: LuksEnrollRecoveryKeyCommand) -> Result<()> {
             self.0.lock().unwrap().push("enroll-recovery".into());
             assert_eq!(command.current_key.0, b"old test passphrase");
@@ -918,6 +1145,22 @@ mod tests {
             input["confirmation"] = serde_json::json!("FORMAT LUKS /dev/vdb");
         }
         input
+    }
+
+    fn boot_unlock_input(enable: bool) -> serde_json::Value {
+        serde_json::json!({
+            "device":"/dev/vdb",
+            "device_identity":"252:16",
+            "secret_key":"disk-key",
+            "mount_id":"encrypted-media",
+            "filesystem_uuid":"12345678-abcd-90ef-1234-567890abcdef",
+            "filesystem":"btrfs",
+            "confirmation": if enable {
+                "ENABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media"
+            } else {
+                "DISABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media"
+            }
+        })
     }
 
     fn rotation_input() -> serde_json::Value {
@@ -1075,6 +1318,89 @@ mod tests {
         );
         assert_eq!(secrets.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(*manager.0.lock().unwrap(), ["open-and-mount"]);
+    }
+
+    #[tokio::test]
+    async fn boot_unlock_operations_are_volume_scoped_secret_checked_and_step_up_ready() {
+        let manager = Arc::new(TestManager::default());
+        let secrets = Arc::new(TestSecrets {
+            value: b"test passphrase".to_vec(),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let plugin = StorageLuksPlugin::new(secrets.clone(), manager.clone());
+        let operations = plugin.operations();
+        let enable = operations
+            .iter()
+            .find(|operation| operation.id == "enable_boot_unlock")
+            .unwrap();
+        let disable = operations
+            .iter()
+            .find(|operation| operation.id == "disable_boot_unlock")
+            .unwrap();
+        assert_eq!(enable.capability, "storage.manage");
+        assert_eq!(disable.capability, "storage.manage");
+        assert!(
+            plugin
+                .operation_input_schema("enable_boot_unlock")
+                .is_some()
+        );
+        assert!(
+            plugin
+                .operation_input_schema("disable_boot_unlock")
+                .is_some()
+        );
+
+        let input = boot_unlock_input(true);
+        assert_eq!(
+            plugin
+                .operation_resource("enable_boot_unlock", &input)
+                .unwrap(),
+            "storage:volume:encrypted-media"
+        );
+        let mut invalid_confirmation = input.clone();
+        invalid_confirmation["confirmation"] =
+            serde_json::json!("ENABLE LUKS BOOT UNLOCK other ON /dev/vdb MOUNT other");
+        assert!(
+            plugin
+                .operation_resource("enable_boot_unlock", &invalid_confirmation)
+                .is_err()
+        );
+        let denied = plugin
+            .invoke_with_context(
+                "enable_boot_unlock",
+                input.clone(),
+                context_allowing_old_key_only(),
+            )
+            .await;
+        assert!(denied.is_err());
+        assert_eq!(secrets.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        plugin
+            .invoke_with_context("enable_boot_unlock", input, context(true))
+            .await
+            .unwrap();
+        let mut disable_input = boot_unlock_input(false);
+        disable_input.as_object_mut().unwrap().remove("secret_key");
+        disable_input
+            .as_object_mut()
+            .unwrap()
+            .remove("filesystem_uuid");
+        disable_input.as_object_mut().unwrap().remove("filesystem");
+        assert_eq!(
+            plugin
+                .operation_resource("disable_boot_unlock", &disable_input)
+                .unwrap(),
+            "storage:volume:encrypted-media"
+        );
+        plugin
+            .invoke_with_context("disable_boot_unlock", disable_input, context(true))
+            .await
+            .unwrap();
+        assert_eq!(secrets.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            *manager.0.lock().unwrap(),
+            ["enable-boot-unlock", "disable-boot-unlock"]
+        );
     }
 
     #[tokio::test]

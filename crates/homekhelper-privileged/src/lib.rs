@@ -1,8 +1,8 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
     io::{Read, Write},
     net::IpAddr,
@@ -607,6 +607,27 @@ impl MdRaidLevel {
         }
     }
 
+    pub const fn metadata_name(self) -> &'static str {
+        match self {
+            Self::Raid0 => "raid0",
+            Self::Raid1 => "raid1",
+            Self::Raid5 => "raid5",
+            Self::Raid6 => "raid6",
+            Self::Raid10 => "raid10",
+        }
+    }
+
+    fn from_metadata_name(value: &str) -> Result<Self> {
+        match value {
+            "raid0" | "0" => Ok(Self::Raid0),
+            "raid1" | "1" => Ok(Self::Raid1),
+            "raid5" | "5" => Ok(Self::Raid5),
+            "raid6" | "6" => Ok(Self::Raid6),
+            "raid10" | "10" => Ok(Self::Raid10),
+            _ => bail!("md RAID member metadata has an unsupported level"),
+        }
+    }
+
     const fn minimum_members(self) -> usize {
         match self {
             Self::Raid0 | Self::Raid1 => 2,
@@ -614,6 +635,182 @@ impl MdRaidLevel {
             Self::Raid6 | Self::Raid10 => 4,
         }
     }
+}
+
+/// Member identity supplied during explicit assembly and independently verified from md metadata.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MdRaidAssemblyMember {
+    pub device: PathBuf,
+    pub member_uuid: String,
+}
+
+/// Assemble one stopped, existing md array. No metadata is created or updated by this request.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MdRaidAssembleCommand {
+    pub array_device: PathBuf,
+    pub level: MdRaidLevel,
+    pub array_uuid: String,
+    pub members: Vec<MdRaidAssemblyMember>,
+    pub confirmation: String,
+}
+
+impl MdRaidAssembleCommand {
+    pub fn confirmation_phrase(&self) -> String {
+        format!(
+            "ASSEMBLE MD RAID{} {} UUID {} FROM {}",
+            self.level.mdadm_name(),
+            self.array_device.display(),
+            self.array_uuid,
+            self.members
+                .iter()
+                .map(|member| format!("{}={}", member.device.display(), member.member_uuid))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_md_array_device(&self.array_device)?;
+        validate_md_uuid(&self.array_uuid)?;
+        if self.members.len() < self.level.minimum_members() || self.members.len() > 8 {
+            bail!(
+                "md RAID{} assembly requires between {} and 8 members",
+                self.level.mdadm_name(),
+                self.level.minimum_members()
+            )
+        }
+        if self.level == MdRaidLevel::Raid10 && self.members.len() % 2 != 0 {
+            bail!("md RAID10 assembly requires an even number of members")
+        }
+        let mut previous: Option<&Path> = None;
+        let mut member_uuids = BTreeSet::new();
+        for member in &self.members {
+            validate_md_member_device(&member.device)?;
+            validate_md_uuid(&member.member_uuid)?;
+            if member.device == self.array_device {
+                bail!("md array target cannot also be a member device")
+            }
+            if previous.is_some_and(|previous| previous >= member.device.as_path()) {
+                bail!("md RAID assembly members must be unique and sorted by device path")
+            }
+            if !member_uuids.insert(member.member_uuid.to_ascii_lowercase()) {
+                bail!("md RAID assembly contains a duplicate member UUID")
+            }
+            previous = Some(&member.device);
+        }
+        if self.confirmation != self.confirmation_phrase() {
+            bail!("md RAID assembly confirmation does not match the selected array and members")
+        }
+        Ok(())
+    }
+}
+
+fn validate_md_uuid(value: &str) -> Result<()> {
+    let groups = value.split(':').collect::<Vec<_>>();
+    if !((groups.len() == 1 && groups[0].len() == 32)
+        || (groups.len() == 4 && groups.iter().all(|group| group.len() == 8)))
+        || groups
+            .iter()
+            .any(|group| !group.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        bail!("md RAID UUID must contain only hexadecimal digits and colons")
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MdRaidMemberIdentity {
+    pub array_uuid: String,
+    pub member_uuid: String,
+    pub level: MdRaidLevel,
+    pub device_count: usize,
+    pub device_slot: usize,
+}
+
+/// Parse the bounded key/value output of `mdadm --examine --export`. Missing identities and
+/// duplicate keys fail closed; unrelated future keys are ignored.
+pub fn parse_md_raid_member_identity(output: &str) -> Result<MdRaidMemberIdentity> {
+    let mut values = BTreeMap::new();
+    for line in output.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            if !key.is_ascii()
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
+            {
+                bail!("mdadm member export contains an invalid key")
+            }
+            if values.insert(key, value).is_some() {
+                bail!("mdadm member export contains a duplicate key")
+            }
+        }
+    }
+    let array_uuid = values
+        .get("MD_UUID")
+        .copied()
+        .ok_or_else(|| anyhow!("mdadm member export omitted array UUID"))?;
+    let member_uuid = values
+        .get("MD_DEV_UUID")
+        .copied()
+        .ok_or_else(|| anyhow!("mdadm member export omitted member UUID"))?;
+    let level = MdRaidLevel::from_metadata_name(
+        values
+            .get("MD_LEVEL")
+            .copied()
+            .ok_or_else(|| anyhow!("mdadm member export omitted RAID level"))?,
+    )?;
+    validate_md_uuid(array_uuid)?;
+    validate_md_uuid(member_uuid)?;
+    let device_count = values
+        .get("MD_DEVICES")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|count| (2..=8).contains(count))
+        .ok_or_else(|| anyhow!("mdadm member export has an invalid device count"))?;
+    let device_slot = values
+        .get("MD_DEVICE")
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|slot| *slot < device_count)
+        .ok_or_else(|| anyhow!("mdadm member export has an invalid device slot"))?;
+    Ok(MdRaidMemberIdentity {
+        array_uuid: array_uuid.to_ascii_lowercase(),
+        member_uuid: member_uuid.to_ascii_lowercase(),
+        level,
+        device_count,
+        device_slot,
+    })
+}
+
+/// Bind each live examine result to the member path and UUID confirmed by the caller, and require
+/// the complete, unique slot set so `mdadm --run` can never be asked to assemble degraded data.
+pub fn validate_md_raid_member_identities(
+    command: &MdRaidAssembleCommand,
+    identities: &[MdRaidMemberIdentity],
+) -> Result<()> {
+    command.validate()?;
+    if identities.len() != command.members.len() {
+        bail!("RAID assembly metadata count does not match the selected member list")
+    }
+    let mut slots = BTreeSet::new();
+    for (member, identity) in command.members.iter().zip(identities) {
+        if !identity
+            .array_uuid
+            .eq_ignore_ascii_case(&command.array_uuid)
+            || !identity
+                .member_uuid
+                .eq_ignore_ascii_case(&member.member_uuid)
+            || identity.level != command.level
+            || identity.device_count != command.members.len()
+            || !slots.insert(identity.device_slot)
+        {
+            bail!("RAID member metadata does not match the confirmed array identity")
+        }
+    }
+    if slots.len() != command.members.len() || slots.iter().copied().ne(0..command.members.len()) {
+        bail!("RAID assembly requires exactly one verified member for every array slot")
+    }
+    Ok(())
 }
 
 /// One intentionally destructive Linux md creation request. Members must be canonical direct
@@ -723,6 +920,25 @@ pub fn md_raid_create_arguments(command: &MdRaidCreateCommand) -> Result<Vec<Str
             .members
             .iter()
             .map(|device| device.display().to_string()),
+    );
+    Ok(arguments)
+}
+
+/// Assemble an existing array only by its verified metadata UUID. Member paths and level are
+/// checked separately against read-only `mdadm --examine --export` results before execution.
+pub fn md_raid_assemble_arguments(command: &MdRaidAssembleCommand) -> Result<Vec<String>> {
+    command.validate()?;
+    let mut arguments = vec![
+        "--assemble".into(),
+        "--run".into(),
+        format!("--uuid={}", command.array_uuid),
+        command.array_device.display().to_string(),
+    ];
+    arguments.extend(
+        command
+            .members
+            .iter()
+            .map(|member| member.device.display().to_string()),
     );
     Ok(arguments)
 }
@@ -876,6 +1092,166 @@ pub struct LuksOpenAndMountCommand {
     pub mount: StorageMountCommand,
 }
 
+/// Provision one TPM-sealed systemd credential for a managed LUKS mount. The password is sent
+/// only over the local privileged socket and is encrypted by the helper before it reaches disk.
+/// `secret_key` is an opaque reference used to synchronize future SecretStore rotations.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LuksBootUnlockProvisionCommand {
+    pub id: String,
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub mapper: String,
+    pub secret_key: String,
+    pub key: LuksKeyMaterial,
+    pub mount: StorageMountCommand,
+    pub confirmation: String,
+}
+
+impl std::fmt::Debug for LuksBootUnlockProvisionCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LuksBootUnlockProvisionCommand")
+            .field("id", &self.id)
+            .field("device", &self.device)
+            .field("device_identity", &self.device_identity)
+            .field("mapper", &self.mapper)
+            .field("secret_key", &self.secret_key)
+            .field("key", &"[REDACTED]")
+            .field("mount", &self.mount)
+            .field("confirmation", &self.confirmation)
+            .finish()
+    }
+}
+
+impl Drop for LuksBootUnlockProvisionCommand {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.secret_key.zeroize();
+    }
+}
+
+impl LuksBootUnlockProvisionCommand {
+    pub fn confirmation_phrase(&self) -> String {
+        format!(
+            "ENABLE LUKS BOOT UNLOCK {} ON {} MOUNT {}",
+            self.id,
+            self.device.display(),
+            self.mount.id
+        )
+    }
+
+    pub fn credential_name(&self) -> Result<String> {
+        validate_luks_boot_unlock_id(&self.id)?;
+        Ok(format!("homekhelper-luks-{}", self.id))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_luks_boot_unlock_id(&self.id)?;
+        validate_luks_device(&self.device, &self.device_identity, &self.mapper)?;
+        validate_luks_key(&self.key)?;
+        self.mount.validate()?;
+        if self.mapper != luks_mapper_for_device(&self.device)? {
+            bail!("LUKS boot-unlock mapper does not match the selected device")
+        }
+        if !valid_secret_reference(&self.secret_key) {
+            bail!("LUKS boot-unlock SecretStore reference is invalid")
+        }
+        if self.confirmation != self.confirmation_phrase() {
+            bail!("LUKS boot-unlock confirmation does not match the selected volume")
+        }
+        Ok(())
+    }
+}
+
+/// Revoke only the future-boot credential associated with an exact managed LUKS device.
+/// An already mounted filesystem is left available until it is separately unmounted.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LuksBootUnlockRevokeCommand {
+    pub id: String,
+    pub mount_id: String,
+    pub device: PathBuf,
+    pub device_identity: String,
+    pub confirmation: String,
+}
+
+impl LuksBootUnlockRevokeCommand {
+    pub fn confirmation_phrase(&self) -> String {
+        format!(
+            "DISABLE LUKS BOOT UNLOCK {} ON {} MOUNT {}",
+            self.id,
+            self.device.display(),
+            self.mount_id
+        )
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_luks_boot_unlock_id(&self.id)?;
+        validate_storage_mount_id(&self.mount_id)?;
+        validate_luks_device(
+            &self.device,
+            &self.device_identity,
+            &luks_mapper_for_device(&self.device)?,
+        )?;
+        if self.confirmation != self.confirmation_phrase() {
+            bail!("LUKS boot-unlock revocation confirmation does not match the selected volume")
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_luks_boot_unlock_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 32
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        || !id.as_bytes()[0].is_ascii_lowercase()
+    {
+        bail!("LUKS boot-unlock id is invalid")
+    }
+    Ok(())
+}
+
+/// Validate the non-secret parts of a boot enrollment when reading its root-owned registry.
+pub fn validate_luks_boot_record_fields(
+    device: &Path,
+    device_identity: &str,
+    mapper: &str,
+    mount: &StorageMountCommand,
+) -> Result<()> {
+    validate_luks_device(device, device_identity, mapper)?;
+    if mapper != luks_mapper_for_device(device)? {
+        bail!("LUKS boot-unlock mapper does not match the selected device")
+    }
+    mount.validate()
+}
+
+fn valid_secret_reference(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference.len() <= 128
+        && reference
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+pub fn luks_mapper_for_device(device: &Path) -> Result<String> {
+    let name = device
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("LUKS device must have a portable name")?;
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        bail!("LUKS device name is invalid")
+    }
+    Ok(format!("hkh-{}", name.to_ascii_lowercase()))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct LuksCloseCommand {
     pub device: PathBuf,
@@ -896,6 +1272,10 @@ pub struct LuksStatusCommand {
 pub struct LuksRotateKeyCommand {
     pub device: PathBuf,
     pub device_identity: String,
+    /// Opaque SecretStore references let the privileged helper rotate any enrolled boot
+    /// credential in the same transaction without retaining either plaintext key.
+    pub old_secret_key: String,
+    pub new_secret_key: String,
     pub old_key: LuksKeyMaterial,
     pub new_key: LuksKeyMaterial,
     pub confirmation: String,
@@ -1434,6 +1814,10 @@ pub enum PrivilegedRequest {
     CreateMdRaid {
         command: MdRaidCreateCommand,
     },
+    /// Assemble a stopped md array only when every selected member's live on-disk identity matches.
+    AssembleMdRaid {
+        command: MdRaidAssembleCommand,
+    },
     /// Mount/unmount requests are routed through systemd's host manager by the isolated storage
     /// provider. They cannot contain a source path, mountpoint, executable, or mount options.
     MountStorage {
@@ -1453,6 +1837,14 @@ pub enum PrivilegedRequest {
     },
     LuksOpenAndMount {
         command: LuksOpenAndMountCommand,
+    },
+    /// Stage a TPM-sealed systemd credential and enable the fixed per-volume boot unit.
+    EnableLuksBootUnlock {
+        command: LuksBootUnlockProvisionCommand,
+    },
+    /// Disable and remove one previously registered boot credential by exact device identity.
+    DisableLuksBootUnlock {
+        command: LuksBootUnlockRevokeCommand,
     },
     LuksClose {
         command: LuksCloseCommand,
@@ -1571,6 +1963,12 @@ pub enum PrivilegedResponse {
         level: MdRaidLevel,
         members: Vec<PathBuf>,
     },
+    MdRaidAssembled {
+        array_device: PathBuf,
+        level: MdRaidLevel,
+        array_uuid: String,
+        members: Vec<MdRaidAssemblyMember>,
+    },
     StorageMounted {
         id: String,
         mount_path: PathBuf,
@@ -1604,6 +2002,13 @@ pub enum PrivilegedResponse {
         mount_path: PathBuf,
         already_open: bool,
         already_mounted: bool,
+    },
+    LuksBootUnlockEnabled {
+        id: String,
+        credential_name: String,
+    },
+    LuksBootUnlockDisabled {
+        id: String,
     },
     LuksClosed {
         device: PathBuf,
@@ -1985,6 +2390,9 @@ pub trait SystemActions {
     fn create_md_raid(&self, _: &MdRaidCreateCommand) -> Result<()> {
         bail!("Linux md RAID creation is unavailable")
     }
+    fn assemble_md_raid(&self, _: &MdRaidAssembleCommand) -> Result<()> {
+        bail!("Linux md RAID assembly is unavailable")
+    }
     fn mount_storage(&self, _: &StorageMountCommand) -> Result<PathBuf> {
         bail!("storage mounting is unavailable")
     }
@@ -2005,6 +2413,12 @@ pub trait SystemActions {
     }
     fn open_luks_and_mount(&self, _: &LuksOpenAndMountCommand) -> Result<(PathBuf, bool, bool)> {
         bail!("LUKS encrypted mounting is unavailable")
+    }
+    fn enable_luks_boot_unlock(&self, _: &LuksBootUnlockProvisionCommand) -> Result<()> {
+        bail!("LUKS boot unlock is unavailable")
+    }
+    fn disable_luks_boot_unlock(&self, _: &LuksBootUnlockRevokeCommand) -> Result<()> {
+        bail!("LUKS boot unlock is unavailable")
     }
     fn close_luks(&self, _: &LuksCloseCommand) -> Result<bool> {
         bail!("LUKS storage is unavailable")
@@ -2767,6 +3181,20 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::AssembleMdRaid { command } => match command
+            .validate()
+            .and_then(|()| actions.assemble_md_raid(command))
+        {
+            Ok(()) => PrivilegedResponse::MdRaidAssembled {
+                array_device: command.array_device.clone(),
+                level: command.level,
+                array_uuid: command.array_uuid.clone(),
+                members: command.members.clone(),
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
         PrivilegedRequest::MountStorage { command } => match command
             .validate()
             .and_then(|()| actions.mount_storage(command))
@@ -2862,6 +3290,34 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::EnableLuksBootUnlock { command } => match command
+            .validate()
+            .and_then(|()| actions.enable_luks_boot_unlock(command))
+        {
+            Ok(()) => match command.credential_name() {
+                Ok(credential_name) => PrivilegedResponse::LuksBootUnlockEnabled {
+                    id: command.id.clone(),
+                    credential_name,
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::DisableLuksBootUnlock { command } => match command
+            .validate()
+            .and_then(|()| actions.disable_luks_boot_unlock(command))
+        {
+            Ok(()) => PrivilegedResponse::LuksBootUnlockDisabled {
+                id: command.id.clone(),
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
         PrivilegedRequest::LuksClose { command } => match validate_luks_close(command) {
             Ok(()) => match actions.close_luks(command) {
                 Ok(already_closed) => PrivilegedResponse::LuksClosed {
@@ -3059,7 +3515,7 @@ fn validate_luks_device(device: &Path, identity: &str, mapper: &str) -> Result<(
     Ok(())
 }
 
-fn validate_luks_key(key: &LuksKeyMaterial) -> Result<()> {
+pub fn validate_luks_key(key: &LuksKeyMaterial) -> Result<()> {
     if !(8..=4096).contains(&key.0.len()) || key.0.contains(&0) {
         bail!("LUKS key material must contain 8 to 4096 non-NUL bytes")
     }
@@ -3127,6 +3583,12 @@ fn validate_luks_rotate_key(command: &LuksRotateKeyCommand) -> Result<()> {
     )?;
     validate_luks_key(&command.old_key)?;
     validate_luks_key(&command.new_key)?;
+    if !valid_secret_reference(&command.old_secret_key)
+        || !valid_secret_reference(&command.new_secret_key)
+        || command.old_secret_key == command.new_secret_key
+    {
+        bail!("LUKS rotation SecretStore references are invalid")
+    }
     if command.old_key.0 == command.new_key.0 {
         bail!("replacement LUKS key must differ from the current key")
     }
@@ -5528,6 +5990,127 @@ mod tests {
         assert!(too_many.validate().is_err());
     }
 
+    #[test]
+    fn md_raid_assembly_requires_exact_uuid_member_identity_and_fixed_argv() {
+        let mut command = MdRaidAssembleCommand {
+            array_device: "/dev/md3".into(),
+            level: MdRaidLevel::Raid1,
+            array_uuid: "01234567:89abcdef:01234567:89abcdef".into(),
+            members: vec![
+                MdRaidAssemblyMember {
+                    device: "/dev/sdb".into(),
+                    member_uuid: "00000000:00000000:00000000:00000001".into(),
+                },
+                MdRaidAssemblyMember {
+                    device: "/dev/sdc".into(),
+                    member_uuid: "00000000:00000000:00000000:00000002".into(),
+                },
+            ],
+            confirmation: String::new(),
+        };
+        command.confirmation = command.confirmation_phrase();
+        command.validate().unwrap();
+        assert_eq!(
+            md_raid_assemble_arguments(&command).unwrap(),
+            [
+                "--assemble",
+                "--run",
+                "--uuid=01234567:89abcdef:01234567:89abcdef",
+                "/dev/md3",
+                "/dev/sdb",
+                "/dev/sdc",
+            ]
+        );
+        let mut invalid = command.clone();
+        invalid.array_uuid = "bad-uuid".into();
+        assert!(invalid.validate().is_err());
+        invalid = command.clone();
+        invalid.members[1].member_uuid = invalid.members[0].member_uuid.clone();
+        invalid.confirmation = invalid.confirmation_phrase();
+        assert!(invalid.validate().is_err());
+        invalid = command.clone();
+        invalid.members.reverse();
+        assert!(invalid.validate().is_err());
+        invalid = command.clone();
+        invalid.confirmation.push('!');
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn md_raid_examine_parser_requires_stable_bounded_identity_fields() {
+        let output = concat!(
+            "MD_LEVEL=raid1\n",
+            "MD_DEVICES=2\n",
+            "MD_UUID=01234567:89abcdef:01234567:89abcdef\n",
+            "MD_DEV_UUID=00000000:00000000:00000000:00000001\n",
+            "MD_DEVICE=0\n",
+        );
+        let identity = parse_md_raid_member_identity(output).unwrap();
+        assert_eq!(identity.level, MdRaidLevel::Raid1);
+        assert_eq!(identity.device_count, 2);
+        assert_eq!(identity.device_slot, 0);
+        assert!(
+            parse_md_raid_member_identity(&output.replace("MD_DEVICE=0", "MD_DEVICE=2")).is_err()
+        );
+        assert!(
+            parse_md_raid_member_identity(
+                &output.replace("MD_UUID=01234567:89abcdef:01234567:89abcdef", "MD_UUID=bad")
+            )
+            .is_err()
+        );
+        assert!(
+            parse_md_raid_member_identity(
+                &(output.to_owned() + "MD_UUID=01234567:89abcdef:01234567:89abcdef\n")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn md_raid_assembly_rejects_wrong_uuid_level_or_incomplete_slots() {
+        let command = MdRaidAssembleCommand {
+            array_device: "/dev/md3".into(),
+            level: MdRaidLevel::Raid1,
+            array_uuid: "01234567:89abcdef:01234567:89abcdef".into(),
+            members: vec![
+                MdRaidAssemblyMember {
+                    device: "/dev/sdb".into(),
+                    member_uuid: "00000000:00000000:00000000:00000001".into(),
+                },
+                MdRaidAssemblyMember {
+                    device: "/dev/sdc".into(),
+                    member_uuid: "00000000:00000000:00000000:00000002".into(),
+                },
+            ],
+            confirmation: "ASSEMBLE MD RAID1 /dev/md3 UUID 01234567:89abcdef:01234567:89abcdef FROM /dev/sdb=00000000:00000000:00000000:00000001,/dev/sdc=00000000:00000000:00000000:00000002".into(),
+        };
+        let identity = |member_uuid: &str, device_slot| MdRaidMemberIdentity {
+            array_uuid: command.array_uuid.clone(),
+            member_uuid: member_uuid.into(),
+            level: MdRaidLevel::Raid1,
+            device_count: 2,
+            device_slot,
+        };
+        let identities = vec![
+            identity("00000000:00000000:00000000:00000001", 0),
+            identity("00000000:00000000:00000000:00000002", 1),
+        ];
+        validate_md_raid_member_identities(&command, &identities).unwrap();
+        assert!(validate_md_raid_member_identities(&command, &identities[..1]).is_err());
+        let mut wrong_member = identities.clone();
+        wrong_member[1].member_uuid = "00000000:00000000:00000000:00000003".into();
+        assert!(validate_md_raid_member_identities(&command, &wrong_member).is_err());
+        let mut duplicate_slot = identities.clone();
+        duplicate_slot[1].device_slot = 0;
+        assert!(validate_md_raid_member_identities(&command, &duplicate_slot).is_err());
+        let mut wrong_level = identities.clone();
+        wrong_level[1].level = MdRaidLevel::Raid0;
+        assert!(validate_md_raid_member_identities(&command, &wrong_level).is_err());
+        let mut wrong_array = identities;
+        wrong_array[1].array_uuid = "fedcba98:76543210:fedcba98:76543210".into();
+        assert!(validate_md_raid_member_identities(&command, &wrong_array).is_err());
+    }
+
     fn paths(label: &str) -> HelperPaths {
         let root = std::env::temp_dir().join(format!(
             "homekhelper-privileged-{label}-{}",
@@ -6950,10 +7533,66 @@ mod tests {
     }
 
     #[test]
+    fn luks_boot_enrollment_is_bound_to_a_fixed_credential_and_explicit_confirmation() {
+        let command = LuksBootUnlockProvisionCommand {
+            id: "archive".into(),
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            mapper: "hkh-vdb".into(),
+            secret_key: "archive-key".into(),
+            key: LuksKeyMaterial(b"correct horse".to_vec()),
+            mount: StorageMountCommand {
+                id: "archive".into(),
+                filesystem_uuid: "12345678-abcd-90ef-1234-567890abcdef".into(),
+                filesystem: ManagedStorageFilesystem::Btrfs,
+            },
+            confirmation: "ENABLE LUKS BOOT UNLOCK archive ON /dev/vdb MOUNT archive".into(),
+        };
+        assert_eq!(
+            command.credential_name().unwrap(),
+            "homekhelper-luks-archive"
+        );
+        assert!(command.validate().is_ok());
+        let request = PrivilegedRequest::EnableLuksBootUnlock {
+            command: command.clone(),
+        };
+        assert!(!format!("{request:?}").contains("correct horse"));
+        assert_eq!(
+            serde_json::from_str::<PrivilegedRequest>(&serde_json::to_string(&request).unwrap())
+                .unwrap(),
+            request
+        );
+
+        let mut invalid = command.clone();
+        invalid.id = "../outside".into();
+        assert!(invalid.validate().is_err());
+        let mut invalid = command.clone();
+        invalid.secret_key = "key;--name=attacker".into();
+        assert!(invalid.validate().is_err());
+        let mut invalid = command;
+        invalid.confirmation = "ENABLE LUKS BOOT UNLOCK archive ON /dev/vdb MOUNT other".into();
+        assert!(invalid.validate().is_err());
+
+        let revoke = LuksBootUnlockRevokeCommand {
+            id: "archive".into(),
+            mount_id: "archive".into(),
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            confirmation: "DISABLE LUKS BOOT UNLOCK archive ON /dev/vdb MOUNT archive".into(),
+        };
+        assert!(revoke.validate().is_ok());
+        let mut invalid = revoke;
+        invalid.confirmation = "DISABLE LUKS BOOT UNLOCK archive ON /dev/vda MOUNT archive".into();
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
     fn luks_key_rotation_requires_distinct_secrets_and_exact_confirmation() {
         let command = LuksRotateKeyCommand {
             device: PathBuf::from("/dev/vdb"),
             device_identity: "252:16".into(),
+            old_secret_key: "luks-old".into(),
+            new_secret_key: "luks-new".into(),
             old_key: LuksKeyMaterial(b"old passphrase".to_vec()),
             new_key: LuksKeyMaterial(b"new passphrase".to_vec()),
             confirmation: "ROTATE LUKS KEY /dev/vdb".into(),

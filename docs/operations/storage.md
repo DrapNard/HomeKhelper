@@ -15,7 +15,17 @@ unused and each member is a writable whole disk with no partitions, recognized f
 partition-table signature, mount/swap use, or sysfs holders. Any uncertainty rejects the request.
 Array creation is destructive: all selected members must be disposable. The UI must make that
 consequence clear before requesting elevation. Existing arrays are not assembled, stopped, or
-reconfigured by this operation. macOS remains inventory-only through AppleRAID discovery.
+reconfigured by this operation.
+
+`assemble_array` starts an existing stopped array explicitly. The caller supplies the array UUID,
+level, each member path, and each member UUID, then confirms that exact set. Before assembly, the
+helper rejects an active target, mounted or held member, non-md signatures, partitions, missing or
+duplicate slots, and any mismatch in array UUID, member UUID, level, or expected member count. It
+uses read-only `mdadm --examine --export` for each selected member and then fixed
+`mdadm --assemble --run --uuid=…` arguments. It never uses `--force`, `--update`, or scan mode. The
+API checks `storage.raid.assemble` on the array and every member device and also requires a fresh
+administrator elevation token. Assembly is only an explicit request; HomeKhelper does not enable
+automatic assembly at boot. macOS remains inventory-only through AppleRAID discovery.
 
 `storage.core` reports live devices and mounted filesystems on demand. Its
 `inspect_workload_target` query accepts exactly one absolute `path`, for example:
@@ -337,12 +347,15 @@ new mapper was opened, it attempts to close that mapper; if the mapper had alrea
 leaves it open and reports the mount failure. Unmount the managed volume before using the regular
 LUKS close operation.
 
-This interactive flow does not configure boot-time unlock. No persistent key reference or key
-material is added to the mount registry, and the current systemd mount restoration boundary cannot
-read SecretStore credentials. After reboot, unlock and mount the volume explicitly. Automatic
-boot unlock remains unsupported until a dedicated, bounded service lifecycle is designed and
-tested; HomeKhelper never writes a LUKS key into crypttab, a unit file, an environment variable,
-or a key file.
+This interactive flow does not configure boot-time unlock. A Linux implementation now stages a
+named, TPM-encrypted `systemd-creds` credential, a root-only registry containing only its opaque
+SecretStore reference and mount metadata, and a fixed one-shot systemd template. Key rotation
+updates an enrolled boot credential only after the replacement key has been verified and before
+old keyslots are removed. The installer includes the fixed template but never enables a volume
+instance. Provisioning and revocation requests remain explicitly gated off until the full
+disposable-VM lifecycle has passed. Therefore boot unlock is not currently available: after
+reboot, unlock and mount the volume explicitly. No LUKS key is written to crypttab, a unit file,
+an environment variable, or a plaintext key file.
 
 The opt-in disposable guest test is `make luks-vm-e2e`; it formats only a fresh sparse image and
 loop device inside the selected Debian test VM. The recorded 2026-11-02 run passed format,

@@ -164,6 +164,9 @@ fi
 [[ -f $package_root/packaging/systemd/mnt-homekhelper-storage.mount \
     && ! -L $package_root/packaging/systemd/mnt-homekhelper-storage.mount ]] \
     || fail 'shared storage propagation mount unit is missing from the signed package'
+[[ -f $package_root/packaging/systemd/homekhelper-luks-boot@.service \
+    && ! -L $package_root/packaging/systemd/homekhelper-luks-boot@.service ]] \
+    || fail 'TPM-backed LUKS boot unlock unit is missing from the signed package'
 if [[ -n ${listed_artifacts[artifacts/homekhelper-wasm-component-worker]+x} ]]; then
     for unit in homekhelper-wasm-component-worker.service homekhelper-wasm-component-worker.socket; do
         [[ -f $package_root/packaging/systemd/$unit \

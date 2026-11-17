@@ -1,0 +1,37 @@
+[Unit]
+Description=HomeKhelper TPM-backed LUKS unlock for volume %i
+Documentation=https://github.com/HomeKhelper/HomeKhelper
+After=local-fs.target systemd-cryptsetup.target
+Before=homekhelper-privileged.service homekhelperd.service
+ConditionPathExists=/var/lib/homekhelper-privileged/luks-boot/registry.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+LoadCredentialEncrypted=homekhelper-luks-%i:/var/lib/homekhelper-privileged/luks-boot/credentials/%i.cred
+ExecStart=/usr/bin/homekhelper-privileged luks-boot-unlock %i
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/homekhelper
+ReadWritePaths=/var/lib/homekhelper-privileged/luks-boot
+ReadWritePaths=/mnt/homekhelper/storage/%i
+ProtectHome=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+
+[Install]
+WantedBy=multi-user.target

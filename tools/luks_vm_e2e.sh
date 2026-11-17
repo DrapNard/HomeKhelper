@@ -394,3 +394,8 @@ printf '%s' "{\"luks_close\":{\"command\":{\"device\":\"$loop\",\"device_identit
 REMOTE
 
 printf '%s\n' 'LUKS VM integration test passed.'
+
+if [[ ${HOMEKHELPER_RUN_LUKS_BOOT_UNLOCK_VM_E2E:-0} == 1 ]]; then
+    HOMEKHELPER_RUN_LUKS_BOOT_UNLOCK_VM_E2E=1 \
+        "$PWD/tools/luks_boot_unlock_vm_e2e.sh"
+fi

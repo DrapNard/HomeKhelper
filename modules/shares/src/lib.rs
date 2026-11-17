@@ -282,6 +282,7 @@ impl ShareApplier for UnixSocketShareApplier {
                 | PrivilegedResponse::StorageMountRecovered { .. }
                 | PrivilegedResponse::StorageMounts { .. }
                 | PrivilegedResponse::MdRaidCreated { .. }
+                | PrivilegedResponse::MdRaidAssembled { .. }
                 | PrivilegedResponse::LuksFormatted { .. }
                 | PrivilegedResponse::LuksOpened { .. }
                 | PrivilegedResponse::LuksMounted { .. }
@@ -291,6 +292,8 @@ impl ShareApplier for UnixSocketShareApplier {
                 | PrivilegedResponse::LuksRecoveryKeyEnrolled { .. }
                 | PrivilegedResponse::LuksRecoveryKeyRemoved { .. }
                 | PrivilegedResponse::LuksRecoveryKeyRotated { .. }
+                | PrivilegedResponse::LuksBootUnlockEnabled { .. }
+                | PrivilegedResponse::LuksBootUnlockDisabled { .. }
                 | PrivilegedResponse::ApfsVolumeManaged { .. }
                 | PrivilegedResponse::ManagedVolumeRoots { .. }
                 | PrivilegedResponse::ManagedVolumeCopied { .. }

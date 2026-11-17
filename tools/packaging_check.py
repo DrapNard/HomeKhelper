@@ -417,7 +417,11 @@ def check_debian_installer() -> None:
         "systemctl restart homekhelperd.service",
         'recovery_helper="$template_directory/recover-debian-install.sh"',
         '"$recovery_helper" --recover',
-        "format homekhelper-installer-recovery-v1",
+        "format homekhelper-installer-recovery-v2",
+        "homekhelper-luks-boot@.service",
+        "homekhelper-luks-boot@*.service",
+        "systemctl list-unit-files --type=service --no-legend 'homekhelper-luks-boot@*.service'",
+        "systemctl list-units --all --type=service --no-legend 'homekhelper-luks-boot@*.service'",
         "Preserved recovery snapshot:",
         "install_atomically \"$recovery_helper\" \"$recovery_target\" 0755",
         "readonly rollback_directory=$(mktemp -d /var/tmp/homekhelper-installer-rollback.XXXXXXXX)",
@@ -496,6 +500,10 @@ def check_privileged_state_boundary() -> None:
         "homekhelper-container-root-migration-v1",
         "legacy_container=\"$root_directory/var/lib/homekhelper/privileged-containers\"",
         "new_container=\"$root_directory/var/lib/homekhelper-privileged/containers\"",
+        "homekhelper-installer-recovery-v1",
+        "homekhelper-installer-recovery-v2",
+        "etc/systemd/system/homekhelper-luks-boot@.service",
+        "homekhelper-luks-boot@*.service",
     ):
         if expected not in recovery:
             raise RuntimeError(f"installer recovery is missing container-state migration: {expected}")
@@ -571,6 +579,39 @@ def check_storage_mount_propagation() -> None:
         raise RuntimeError("installer recovery must recognize the storage propagation mount unit")
 
 
+def check_luks_boot_unlock_packaging() -> None:
+    """Install the per-volume TPM unit without enrolling or enabling any volume."""
+    unit = (ROOT / "packaging/systemd/homekhelper-luks-boot@.service").read_text()
+    installer = (ROOT / "packaging/install-debian.sh").read_text()
+    recovery = (ROOT / "packaging/recover-debian-install.sh").read_text()
+    verifier = (ROOT / "packaging/verify-release.sh").read_text()
+    for expected in (
+        "LoadCredentialEncrypted=homekhelper-luks-%i:/var/lib/homekhelper-privileged/luks-boot/credentials/%i.cred",
+        "ExecStart=/usr/bin/homekhelper-privileged luks-boot-unlock %i",
+        "ProtectSystem=strict",
+        "ReadWritePaths=/etc/homekhelper",
+        "ReadWritePaths=/var/lib/homekhelper-privileged/luks-boot",
+        "ReadWritePaths=/mnt/homekhelper/storage/%i",
+        "Before=homekhelper-privileged.service homekhelperd.service",
+        "ConditionPathExists=/var/lib/homekhelper-privileged/luks-boot/registry.json",
+    ):
+        if expected not in unit:
+            raise RuntimeError(f"LUKS boot unit is missing its restricted credential lifecycle: {expected}")
+    if "homekhelper-luks-boot@.service" not in installer:
+        raise RuntimeError("Debian installer must manage and verify the optional LUKS boot unit")
+    if "homekhelper-installer-recovery-v2" not in installer:
+        raise RuntimeError("installer recovery journal must include the LUKS boot template")
+    if "homekhelper-luks-boot@*.service" not in installer or "homekhelper-luks-boot@*.service" not in recovery:
+        raise RuntimeError("installer rollback must snapshot only validated enrolled LUKS unit instances")
+    if "etc/systemd/system/homekhelper-luks-boot@.service" not in recovery:
+        raise RuntimeError("installer recovery must allowlist and require the LUKS boot template")
+    if "TPM-backed LUKS boot unlock unit is missing from the signed package" not in verifier:
+        raise RuntimeError("signed Debian release must require the LUKS boot unit template")
+    enable_services = installer.split("if [[ $enable_services == true ]]; then", 1)[-1]
+    if "enable homekhelper-luks-boot@" in enable_services:
+        raise RuntimeError("ordinary installation must not enroll or enable a LUKS volume")
+
+
 def check_daemon_unit_in_isolated_root() -> None:
     """Parse the service against a temporary root, never the host filesystem."""
     analyzer = shutil.which("systemd-analyze")
@@ -580,23 +621,34 @@ def check_daemon_unit_in_isolated_root() -> None:
     with tempfile.TemporaryDirectory(prefix="homekhelper-systemd-root-") as directory:
         root = Path(directory)
         unit_path = root / "etc/systemd/system/homekhelperd.service"
+        privileged_unit_path = root / "etc/systemd/system/homekhelper-privileged.service"
+        luks_unit_path = root / "etc/systemd/system/homekhelper-luks-boot@.service"
         mount_unit_path = root / "etc/systemd/system/mnt-homekhelper-storage.mount"
         resolver = root / "usr/bin/homekhelper-generation-resolver"
+        helper = root / "usr/bin/homekhelper-privileged"
         mountpoint = root / "mnt/homekhelper/storage"
         unit_path.parent.mkdir(parents=True)
         resolver.parent.mkdir(parents=True)
         mountpoint.mkdir(parents=True)
+        (mountpoint / "archive").mkdir()
         (root / "var/lib/homekhelper").mkdir(parents=True)
+        (root / "var/lib/homekhelper-privileged/luks-boot/credentials").mkdir(parents=True)
         shutil.copy2(unit, unit_path)
+        shutil.copy2(ROOT / "packaging/systemd/homekhelper-privileged.service", privileged_unit_path)
+        shutil.copy2(ROOT / "packaging/systemd/homekhelper-luks-boot@.service", luks_unit_path)
         shutil.copy2(ROOT / "packaging/systemd/mnt-homekhelper-storage.mount", mount_unit_path)
         resolver.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         resolver.chmod(0o755)
+        helper.chmod(0o755)
         result = subprocess.run(
             [
                 analyzer,
                 f"--root={root}",
                 "verify",
                 "/etc/systemd/system/homekhelperd.service",
+                "/etc/systemd/system/homekhelper-privileged.service",
+                "/etc/systemd/system/homekhelper-luks-boot@.service",
                 "/etc/systemd/system/mnt-homekhelper-storage.mount",
             ],
             capture_output=True,
@@ -674,6 +726,7 @@ def check_verified_debian_release_path() -> None:
         "archive contains duplicate members",
         "release target $release_target does not match this Linux host",
         "component worker binary requires both its service and socket units",
+        "packaging/systemd/homekhelper-luks-boot@.service",
         'sha256sum --check --strict ARTIFACTS.sha256',
     ):
         if expected not in verifier:
@@ -757,7 +810,7 @@ def check_verified_debian_release_path() -> None:
         "interrupted install snapshot exists",
         'homekhelper-reproducible-archive.sh',
         "/usr/lib/homekhelper/recover-debian-install.sh --recover",
-        "signed candidate install, diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery passed",
+        "signed candidate install, same-payload successful upgrade, diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery passed",
     ):
         if expected not in vm_test:
             raise RuntimeError(f"signed installer VM coverage is missing: {expected}")
@@ -899,6 +952,7 @@ def main() -> None:
     check_privileged_state_boundary()
     check_daemon_storage_mountpoint()
     check_storage_mount_propagation()
+    check_luks_boot_unlock_packaging()
     check_daemon_unit_in_isolated_root()
     check_release_trust_root()
     check_verified_debian_release_path()

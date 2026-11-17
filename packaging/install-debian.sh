@@ -187,7 +187,8 @@ fi
 managed_units=(homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service \
     mnt-homekhelper-storage.mount \
     homekhelper-buildd@.service homekhelper-builder.service \
-    homekhelper-openvpn@.service homekhelper-openvpn-client@.service)
+    homekhelper-openvpn@.service homekhelper-openvpn-client@.service \
+    homekhelper-luks-boot@.service)
 worker_units_present=false
 worker_service="$template_directory/systemd/homekhelper-wasm-component-worker.service"
 worker_socket="$template_directory/systemd/homekhelper-wasm-component-worker.socket"
@@ -344,6 +345,19 @@ for target in "${install_targets[@]}"; do
 done
 sync -f "$rollback_directory"
 state_units=(homekhelper-privileged.service homekhelperd.service homekhelper-builder.service)
+declare -A seen_luks_boot_units=()
+while read -r luks_boot_unit luks_boot_state luks_boot_preset; do
+    [[ $luks_boot_unit =~ ^homekhelper-luks-boot@[a-z0-9-]+\.service$ ]] || continue
+    [[ -z ${seen_luks_boot_units[$luks_boot_unit]+x} ]] || continue
+    seen_luks_boot_units[$luks_boot_unit]=1
+    state_units+=("$luks_boot_unit")
+done < <(systemctl list-unit-files --type=service --no-legend 'homekhelper-luks-boot@*.service' 2>/dev/null || true)
+while read -r luks_boot_unit luks_boot_load luks_boot_active luks_boot_sub; do
+    [[ $luks_boot_unit =~ ^homekhelper-luks-boot@[a-z0-9-]+\.service$ ]] || continue
+    [[ -z ${seen_luks_boot_units[$luks_boot_unit]+x} ]] || continue
+    seen_luks_boot_units[$luks_boot_unit]=1
+    state_units+=("$luks_boot_unit")
+done < <(systemctl list-units --all --type=service --no-legend 'homekhelper-luks-boot@*.service' 2>/dev/null || true)
 if [[ $worker_units_present == true ]]; then
     state_units+=(homekhelper-wasm-component-worker.service homekhelper-wasm-component-worker.socket)
 fi
@@ -372,7 +386,7 @@ target_sources[$installed_inventory]="$inventory_source"
 
 manifest_temporary="$rollback_directory/manifest.tmp"
 {
-    printf '%s\n' 'format homekhelper-installer-recovery-v1'
+    printf '%s\n' 'format homekhelper-installer-recovery-v2'
     for target in "${install_targets[@]}"; do
         relative_target=${target#/}
         key=${target//\//_}
@@ -550,7 +564,8 @@ systemd-analyze verify "$unit_directory/homekhelperd.service" \
     "$unit_directory/homekhelper-privileged.service" \
     "$unit_directory/homekhelper-builder.service" \
     "$unit_directory/homekhelper-webdav.service" \
-    "$unit_directory/mnt-homekhelper-storage.mount"
+    "$unit_directory/mnt-homekhelper-storage.mount" \
+    "$unit_directory/homekhelper-luks-boot@.service"
 if [[ -x /usr/sbin/openvpn ]]; then
     systemd-analyze verify "$unit_directory/homekhelper-openvpn@.service" "$unit_directory/homekhelper-openvpn-client@.service"
 fi

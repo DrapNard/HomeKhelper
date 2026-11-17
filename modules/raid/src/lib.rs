@@ -5,7 +5,8 @@ use homekhelper_plugin_api::{
     PluginTier, UiContribution,
 };
 use homekhelper_privileged::{
-    MdRaidCreateCommand, MdRaidLevel, PrivilegedRequest, PrivilegedResponse,
+    MdRaidAssembleCommand, MdRaidAssemblyMember, MdRaidCreateCommand, MdRaidLevel,
+    PrivilegedRequest, PrivilegedResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,6 +27,7 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(130);
 #[async_trait]
 pub trait RaidManager: Send + Sync {
     async fn create(&self, command: MdRaidCreateCommand) -> Result<()>;
+    async fn assemble(&self, command: MdRaidAssembleCommand) -> Result<()>;
 }
 
 pub struct UnixSocketRaidManager {
@@ -86,6 +88,53 @@ impl RaidManager for UnixSocketRaidManager {
         .await
         .context("privileged RAID helper timed out")?
     }
+
+    async fn assemble(&self, command: MdRaidAssembleCommand) -> Result<()> {
+        command.validate()?;
+        let request = serde_json::to_vec(&PrivilegedRequest::AssembleMdRaid {
+            command: command.clone(),
+        })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("RAID assembly request exceeds the privileged helper limit")
+        }
+        tokio::time::timeout(HELPER_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .context("connect to privileged RAID helper")?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                bail!("privileged RAID response exceeds its limit")
+            }
+            match serde_json::from_slice::<PrivilegedResponse>(&response)
+                .context("decode privileged RAID response")?
+            {
+                PrivilegedResponse::MdRaidAssembled {
+                    array_device,
+                    level,
+                    array_uuid,
+                    members,
+                } if array_device == command.array_device
+                    && level == command.level
+                    && array_uuid.eq_ignore_ascii_case(&command.array_uuid)
+                    && members == command.members =>
+                {
+                    Ok(())
+                }
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged RAID assembly rejected: {message}")
+                }
+                _ => bail!("privileged helper returned an unexpected RAID response"),
+            }
+        })
+        .await
+        .context("privileged RAID helper timed out")?
+    }
 }
 
 pub struct RaidPlugin {
@@ -116,6 +165,16 @@ struct CreateArrayInput {
     confirmation: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssembleArrayInput {
+    array_device: PathBuf,
+    level: MdRaidLevel,
+    array_uuid: String,
+    members: Vec<MdRaidAssemblyMember>,
+    confirmation: String,
+}
+
 fn create_command(input: Value) -> Result<MdRaidCreateCommand> {
     let input: CreateArrayInput =
         serde_json::from_value(input).context("invalid RAID creation input")?;
@@ -126,6 +185,23 @@ fn create_command(input: Value) -> Result<MdRaidCreateCommand> {
         confirmation: input.confirmation,
     };
     command.members.sort();
+    command.validate()?;
+    Ok(command)
+}
+
+fn assemble_command(input: Value) -> Result<MdRaidAssembleCommand> {
+    let input: AssembleArrayInput =
+        serde_json::from_value(input).context("invalid RAID assembly input")?;
+    let mut command = MdRaidAssembleCommand {
+        array_device: input.array_device,
+        level: input.level,
+        array_uuid: input.array_uuid,
+        members: input.members,
+        confirmation: input.confirmation,
+    };
+    command
+        .members
+        .sort_by(|left, right| left.device.cmp(&right.device));
     command.validate()?;
     Ok(command)
 }
@@ -375,6 +451,23 @@ impl Plugin for RaidPlugin {
                     "confirmation": "CREATE MD RAID1 /dev/md0 FROM /dev/sdb,/dev/sdc"
                 }),
             });
+            operations.push(PluginOperation {
+                id: "assemble_array".into(),
+                title: "Assemble existing RAID array".into(),
+                description: "Start a stopped Linux md array only after every selected disk's array UUID, RAID level, member UUID, and slot identity match the request. Mounted, held, ambiguous, partial, or already-active arrays are refused; metadata is not created or updated.".into(),
+                kind: OperationKind::Command,
+                capability: "storage.raid.assemble".into(),
+                input_example: serde_json::json!({
+                    "array_device": "/dev/md0",
+                    "level": "raid1",
+                    "array_uuid": "01234567:89abcdef:01234567:89abcdef",
+                    "members": [
+                        {"device":"/dev/sdb", "member_uuid":"00000000:00000000:00000000:00000001"},
+                        {"device":"/dev/sdc", "member_uuid":"00000000:00000000:00000000:00000002"}
+                    ],
+                    "confirmation": "ASSEMBLE MD RAID1 /dev/md0 UUID 01234567:89abcdef:01234567:89abcdef FROM /dev/sdb=00000000:00000000:00000000:00000001,/dev/sdc=00000000:00000000:00000000:00000002"
+                }),
+            });
         }
         operations
     }
@@ -384,6 +477,9 @@ impl Plugin for RaidPlugin {
             Ok("plugin:storage.raid".into())
         } else if operation == "create_array" {
             let command = create_command(input.clone())?;
+            Ok(format!("storage-array:{}", command.array_device.display()))
+        } else if operation == "assemble_array" {
+            let command = assemble_command(input.clone())?;
             Ok(format!("storage-array:{}", command.array_device.display()))
         } else {
             bail!("unknown RAID operation or invalid input")
@@ -395,6 +491,17 @@ impl Plugin for RaidPlugin {
         operation: &str,
         input: &serde_json::Value,
     ) -> Result<Vec<InvocationAuthorizationRequest>> {
+        if operation == "assemble_array" {
+            let command = assemble_command(input.clone())?;
+            return Ok(command
+                .members
+                .iter()
+                .map(|member| InvocationAuthorizationRequest {
+                    resource: format!("storage-device:{}", member.device.display()),
+                    action: "storage.raid.assemble".into(),
+                })
+                .collect());
+        }
         if operation != "create_array" {
             return Ok(Vec::new());
         }
@@ -426,6 +533,21 @@ impl Plugin for RaidPlugin {
                 "level": command.level,
                 "members": command.members,
                 "state": "creating"
+            }));
+        }
+        if operation == "assemble_array" {
+            let command = assemble_command(input)?;
+            let manager = self
+                .manager
+                .as_ref()
+                .ok_or_else(|| anyhow!("privileged RAID helper is not configured"))?;
+            manager.assemble(command.clone()).await?;
+            return Ok(serde_json::json!({
+                "array_device": command.array_device,
+                "level": command.level,
+                "array_uuid": command.array_uuid,
+                "members": command.members,
+                "state": "active"
             }));
         }
         #[cfg(target_os = "linux")]
@@ -628,6 +750,54 @@ mod tests {
         assert!(
             plugin
                 .authorization_requirements("create_array", &input)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn assemble_array_requires_permission_for_every_member() {
+        let plugin = RaidPlugin::new(None);
+        let input = json!({
+            "array_device": "/dev/md3",
+            "level": "raid1",
+            "array_uuid": "01234567:89abcdef:01234567:89abcdef",
+            "members": [
+                {"device":"/dev/sdb", "member_uuid":"00000000:00000000:00000000:00000001"},
+                {"device":"/dev/sdc", "member_uuid":"00000000:00000000:00000000:00000002"}
+            ],
+            "confirmation": "ASSEMBLE MD RAID1 /dev/md3 UUID 01234567:89abcdef:01234567:89abcdef FROM /dev/sdb=00000000:00000000:00000000:00000001,/dev/sdc=00000000:00000000:00000000:00000002"
+        });
+        let requirements = plugin
+            .authorization_requirements("assemble_array", &input)
+            .await
+            .unwrap();
+        assert_eq!(requirements.len(), 2);
+        assert_eq!(requirements[0].resource, "storage-device:/dev/sdb");
+        assert_eq!(requirements[1].resource, "storage-device:/dev/sdc");
+        assert!(
+            requirements
+                .iter()
+                .all(|item| item.action == "storage.raid.assemble")
+        );
+    }
+
+    #[tokio::test]
+    async fn assemble_array_rejects_wrong_uuid_or_confirmation() {
+        let plugin = RaidPlugin::new(None);
+        let input = json!({
+            "array_device": "/dev/md3",
+            "level": "raid1",
+            "array_uuid": "01234567:89abcdef:01234567:89abcdef",
+            "members": [
+                {"device":"/dev/sdb", "member_uuid":"00000000:00000000:00000000:00000001"},
+                {"device":"/dev/sdc", "member_uuid":"00000000:00000000:00000000:00000002"}
+            ],
+            "confirmation": "ASSEMBLE MD RAID1 /dev/md3 UUID fedcba98:76543210:fedcba98:76543210 FROM /dev/sdb=00000000:00000000:00000000:00000001,/dev/sdc=00000000:00000000:00000000:00000002"
+        });
+        assert!(
+            plugin
+                .authorization_requirements("assemble_array", &input)
                 .await
                 .is_err()
         );
