@@ -70,8 +70,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   Further least-privilege native host-service negotiation and end-to-end package coverage remain.
 - **Partial:** ABI v3 WIT components can return typed, bounded UI trees and the component worker
   executes and validates a real `run-ui` component. Signed WASM packages now carry bounded,
-  data-only UI contributions through install/enable/disable/remove. The SDK now includes bounded
-  JSON state helpers for generated serde records; broader generated guest host bindings remain.
+  data-only UI contributions through install/enable/disable/remove. The SDK includes bounded JSON
+  state helpers and a fail-closed `has_capability` helper through generated WIT bindings; the
+  worker rejects duplicate capability grants. Broader generated guest host bindings remain.
 - **Partial:** signed package registry, dependency solver and deterministic generation manifests
   are implemented. A resource-capped optional remote builder client exists; production remote
   builder deployment and cross-host hermetic reproducibility remain.
@@ -152,8 +153,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   UI result, and signed WASM package UI contributions follow install/enable/disable/remove. A
   standalone custom WASM UI module remains unsupported; there is no arbitrary browser code.
 - **Partial:** the archive creator and document/media viewer paths are implemented and have local
-  tests; the ordinary managed ZIP round-trip and descriptor-pinned host ZIP tests pass. The
-  production OpenVSCode image/browser/Caddy path and real media playback remain unverified. New
+  tests; the ordinary managed ZIP round-trip and descriptor-pinned host ZIP tests pass. A local
+  HTTPS Chromium fixture covers the OpenVSCode gateway ticket, secure cookie and protected asset
+  flow. The production OpenVSCode image/browser/Caddy path and real media playback remain
+  unverified. New
   viewers should continue to use declared openers or bounded managed-file handles with central
   ACL checks; archive creation itself is no longer a planned feature.
 
@@ -181,7 +184,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 - **Partial:** Samba accounts are provisioned from SecretStore references and `allowed_users` is
   validated by both core and helper. VM coverage verifies secret provisioning and rejects missing
-  identities; broader administration UX and failure coverage remain.
+  identities. The admin UI now creates/removes accounts and edits SecretStore references without
+  exposing a password field; retry/error states have UI coverage. Live browser coverage against a
+  provisioned Samba service remains.
 - **Partial:** SMB backup publication now syncs staged directories bottom-up and the destination
   parent before retention; failures skip retention, with ordering and failure-injection tests.
   SFTP has a hardened OpenSSH vertical path and a live isolated-server integration
@@ -190,9 +195,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   destinations beneath a fixed mount root and publishes version directories atomically. Its
   disposable Debian gate provisions a temporary authenticated Samba service and CIFS mount, then
   verifies API/session/CSRF transfer and remote retention. `backup.s3` has its own provider and
-  Garage integration coverage. `backup.removable` now has plan, version, integrity-check and safe
-  restore controls in its dedicated UI. Other cloud-provider adapters and a unified cross-provider
-  restore workspace remain planned.
+  Garage integration coverage. `backup.removable` has plan, version, integrity-check and safe
+  restore controls in its dedicated UI. The provider reports whether the configured removable
+  volume is currently mounted; the UI shows connected/offline state and disables backup while
+  offline without polling. Other cloud-provider adapters and a unified cross-provider restore
+  workspace remain planned.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.
 - **Partial:** explicit external-exposure providers exist, but are intentionally narrow. On Linux,
@@ -243,8 +250,13 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   source IP as well as user and app, so separate client networks can choose distinct nearby nodes;
   affinity affects routing only, never authorization. Newly imported signed endpoint revisions now
   relay through configured peers, duplicate revisions stop cycles, and equivocation at one sequence
-  is quarantined with its route removed. Broader conflict resolution remains. The latest discovery
-  refresh changes still need the updated signed three-node VM gate.
+  is quarantined with its route removed. Startup reconciles persisted discovery hints, retries with
+  bounded backoff, and retries ACL replication after an invalid checkpoint. Crash failover remains
+  disabled: current transport and per-node SQLite do not provide durable quorum or fencing, so
+  automatic promotion would risk split brain. Remote power control is also unsupported until signed
+  delegation binds the acting user, ACL resource, target node, confirmation and audit ID. Broader
+  conflict resolution remains. The latest discovery refresh changes still need the updated signed
+  three-node VM gate.
 - **Done:** `tools/nodes_three_vm_e2e.sh` is an opt-in isolated three-node QEMU
   acceptance gate. It provisions a full private three-edge topology through loopback-bound QEMU
   sockets, gives each node a separate disposable QCOW2 Btrfs disk, and cleans all VM artefacts on
@@ -284,6 +296,11 @@ V0 needs all of the following:
 - `make docs-check` validates the public operational documentation and release preflight inputs.
 - A release-readiness runbook records required clean-tree, signature, package, recovery and
   performance checks before publishing an artifact.
+- `tools/linux_ci_local.sh --plan` lists the Linux CI checks available locally and explicitly marks
+  independent GitHub runner and ARM64 evidence as unverified. The script pins work to one CPU;
+  the complete script has not been run on this worktree.
+- Source-only activation tests cover an unexpected generation pointer and journal write failure
+  after snapshot; they do not replace the Btrfs crash/rollback VM gate.
 
 ### Remaining
 
