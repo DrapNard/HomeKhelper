@@ -45,17 +45,20 @@ const POLICY_CHANGED_TOPIC: &str = "policy.changed";
 const NODES_CHANGED_TOPIC: &str = "nodes.changed";
 const APP_OPEN_HANDOFF_NONCES_NAMESPACE: &str = "nodes.app-open-handoff-nonces";
 const APP_PROXY_TICKET_NONCES_NAMESPACE: &str = "nodes.app-proxy-ticket-nonces";
+const REMOTE_POWER_HANDOFF_NONCES_NAMESPACE: &str = "nodes.remote-power-handoff-nonces";
 const ENROLLMENT_REQUEST_NONCES_NAMESPACE: &str = "nodes.enrollment-request-nonces";
 const IDENTITY_SECRET_NAMESPACE: &str = "nodes.core";
 const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
 const TRANSPORT_SECRET_NAMESPACE: &str = "nodes.transport";
 const TRANSPORT_CONFIG_NAMESPACE: &str = "nodes.transport.config";
+const REMOTE_USER_MAPPING_NAMESPACE: &str = "nodes.remote-user-mappings";
 pub const CONFIG_KEY: &str = "current";
 pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 3;
 pub const ENROLLMENT_REQUEST_VERSION: u32 = 1;
 pub const POLICY_SNAPSHOT_VERSION: u32 = 2;
 pub const APP_OPEN_HANDOFF_VERSION: u32 = 1;
 pub const APP_PROXY_TICKET_VERSION: u32 = 2;
+pub const REMOTE_POWER_HANDOFF_VERSION: u32 = 1;
 pub const EMPTY_APP_PROXY_BODY_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_ENDPOINT_LIFETIME_SECONDS: u64 = 300;
@@ -85,6 +88,8 @@ const MAX_APP_OPEN_HANDOFF_LIFETIME_SECONDS: u64 = 30;
 const MAX_ACTIVE_APP_OPEN_HANDOFFS: i64 = 4_096;
 const MAX_APP_PROXY_TICKET_LIFETIME_SECONDS: u64 = 30;
 const MAX_ACTIVE_APP_PROXY_TICKETS: i64 = 4_096;
+const MAX_REMOTE_POWER_HANDOFF_LIFETIME_SECONDS: u64 = 30;
+const MAX_ACTIVE_REMOTE_POWER_HANDOFFS: i64 = 4_096;
 const MAX_APP_PROXY_TARGET_BYTES: usize = 4_096;
 const MAX_POLICY_SNAPSHOT_RULES: usize = 4_096;
 /// A node message is a short signed control-plane document, never a bulk-transfer channel.
@@ -135,6 +140,16 @@ pub trait NodeTransport: Send + Sync {
         operation: &str,
         input: serde_json::Value,
     ) -> Result<serde_json::Value>;
+
+    /// Deliver a node-signed, one-use power authorization without forwarding a bearer token.
+    /// Transports that cannot preserve this contract must fail closed.
+    async fn deliver_remote_power_handoff(
+        &self,
+        _endpoint: &url::Url,
+        _handoff: RemotePowerAuthorizationHandoff,
+    ) -> Result<serde_json::Value> {
+        bail!("signed remote power delivery is unavailable for this transport")
+    }
 }
 
 /// HTTPS implementation used by the daemon. Redirects are forbidden so a node credential cannot
@@ -177,6 +192,13 @@ impl HttpsNodeTransport {
         endpoint
             .join(&format!("api/v1/plugins/nodes.core/operations/{operation}"))
             .context("construct nodes peer API URL")
+    }
+
+    fn remote_power_handoff_url(endpoint: &url::Url) -> Result<url::Url> {
+        validate_transport_endpoint(endpoint.as_str())?;
+        endpoint
+            .join("api/v1/nodes/power/handoff")
+            .context("construct signed remote power handoff URL")
     }
 }
 
@@ -224,6 +246,50 @@ impl NodeTransport for HttpsNodeTransport {
             body.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&body).context("decode nodes peer response")
+    }
+
+    async fn deliver_remote_power_handoff(
+        &self,
+        endpoint: &url::Url,
+        handoff: RemotePowerAuthorizationHandoff,
+    ) -> Result<serde_json::Value> {
+        let url = Self::remote_power_handoff_url(endpoint)?;
+        let mut response = self
+            .client
+            .post(url)
+            .json(&handoff)
+            .send()
+            .await
+            .context("send signed remote power handoff")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!(
+                "signed remote power handoff failed with HTTP {}",
+                status.as_u16()
+            )
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_TRANSPORT_RESPONSE_BYTES as u64)
+        {
+            bail!("signed remote power response exceeds the control-plane size limit")
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("read remote power response")?
+        {
+            let new_len = body
+                .len()
+                .checked_add(chunk.len())
+                .context("remote power response length overflow")?;
+            if new_len > MAX_TRANSPORT_RESPONSE_BYTES {
+                bail!("signed remote power response exceeds the control-plane size limit")
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).context("decode signed remote power response")
     }
 }
 
@@ -1452,6 +1518,38 @@ pub struct AppOpenAuthorizationHandoff {
     pub signature: String,
 }
 
+/// One-use authorization for a source user to power one enrolled node. The signature proves
+/// which trusted source node asserted the authenticated user; the destination still resolves an
+/// enabled local account and evaluates its own ACL before executing the action.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RemotePowerAuthorizationHandoff {
+    pub version: u32,
+    pub issuer_node_id: String,
+    pub audience_node_id: String,
+    pub subject_id: String,
+    pub subject_username: String,
+    pub resource: String,
+    pub action: String,
+    pub confirmation: String,
+    pub request_id: String,
+    pub issued_at_unix_seconds: u64,
+    pub expires_at_unix_seconds: u64,
+    pub nonce: String,
+    pub signature: String,
+}
+
+/// Locally approved identity binding. Source account IDs are not assumed to match across
+/// independent node databases; the target administrator explicitly maps each source identity.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RemoteUserMapping {
+    issuer_node_id: String,
+    source_subject_id: String,
+    issuer_identity_public_key: String,
+    target_user_id: String,
+}
+
 /// A short-lived per-request authorization ticket for the node application data plane. This is
 /// separate from the browser handoff: it binds the exact method and origin-form request target
 /// and is consumed once by the destination node.
@@ -1521,6 +1619,14 @@ struct ValidateAppProxyTicketRequest {
     path_and_query: String,
     #[serde(default = "empty_app_proxy_body_sha256")]
     body_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemotePowerRequest {
+    node_id: String,
+    request_id: String,
+    confirmation: String,
 }
 
 fn empty_app_proxy_body_sha256() -> String {
@@ -1752,6 +1858,96 @@ impl NodesPlugin {
             });
         }
         Ok(entries)
+    }
+
+    fn remote_user_mappings(&self) -> Result<Vec<RemoteUserMapping>> {
+        self.store()?
+            .list(REMOTE_USER_MAPPING_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
+            .collect()
+    }
+
+    fn remote_user_mapping_key(issuer_node_id: &str, source_subject_id: &str) -> String {
+        format!("{issuer_node_id}:{source_subject_id}")
+    }
+
+    fn resolve_remote_user_mapping(
+        &self,
+        issuer_node_id: &str,
+        source_subject_id: &str,
+    ) -> Result<uuid::Uuid> {
+        validate_node_id(issuer_node_id)?;
+        let source_subject_id = uuid::Uuid::parse_str(source_subject_id)
+            .map_err(|_| anyhow!("remote user source subject id is invalid"))?
+            .to_string();
+        let peer = self.peer(issuer_node_id)?;
+        if peer.revoked {
+            bail!("revoked node peers cannot assert a remote user identity")
+        }
+        let value = self
+            .store()?
+            .get(
+                REMOTE_USER_MAPPING_NAMESPACE,
+                &Self::remote_user_mapping_key(issuer_node_id, &source_subject_id),
+            )?
+            .context("remote user identity has no local administrator-approved mapping")?;
+        let mapping: RemoteUserMapping = serde_json::from_str(&value)?;
+        if mapping.issuer_node_id != issuer_node_id
+            || mapping.source_subject_id != source_subject_id
+            || mapping.issuer_identity_public_key != peer.identity_public_key
+        {
+            bail!("remote user mapping is stale or bound to another peer identity")
+        }
+        uuid::Uuid::parse_str(&mapping.target_user_id)
+            .map_err(|_| anyhow!("remote user mapping target id is invalid"))
+    }
+
+    fn set_remote_user_mapping(
+        &self,
+        issuer_node_id: &str,
+        source_subject_id: &str,
+        target_user_id: &str,
+    ) -> Result<RemoteUserMapping> {
+        validate_node_id(issuer_node_id)?;
+        let source_subject_id = uuid::Uuid::parse_str(source_subject_id)
+            .map_err(|_| anyhow!("remote user source subject id is invalid"))?
+            .to_string();
+        let target_user_id = uuid::Uuid::parse_str(target_user_id)
+            .map_err(|_| anyhow!("local user target id is invalid"))?
+            .to_string();
+        let peer = self.peer(issuer_node_id)?;
+        if peer.revoked {
+            bail!("revoked node peers cannot be mapped to local users")
+        }
+        let mapping = RemoteUserMapping {
+            issuer_node_id: issuer_node_id.to_owned(),
+            source_subject_id: source_subject_id.clone(),
+            issuer_identity_public_key: peer.identity_public_key,
+            target_user_id,
+        };
+        self.store()?.put(
+            REMOTE_USER_MAPPING_NAMESPACE,
+            &Self::remote_user_mapping_key(issuer_node_id, &source_subject_id),
+            &serde_json::to_string(&mapping)?,
+        )?;
+        Ok(mapping)
+    }
+
+    fn remove_remote_user_mapping(
+        &self,
+        issuer_node_id: &str,
+        source_subject_id: &str,
+    ) -> Result<bool> {
+        validate_node_id(issuer_node_id)?;
+        let source_subject_id = uuid::Uuid::parse_str(source_subject_id)
+            .map_err(|_| anyhow!("remote user source subject id is invalid"))?
+            .to_string();
+        let store = self.store()?;
+        let key = Self::remote_user_mapping_key(issuer_node_id, &source_subject_id);
+        let existed = store.get(REMOTE_USER_MAPPING_NAMESPACE, &key)?.is_some();
+        store.delete(REMOTE_USER_MAPPING_NAMESPACE, &key)?;
+        Ok(existed)
     }
 
     fn validate_transport_configuration(
@@ -3081,6 +3277,10 @@ impl NodesPlugin {
                 "DELETE FROM kv WHERE namespace=?1 AND key=?2",
                 (POLICY_SYNC_NAMESPACE, node_id),
             )?;
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND substr(key,1,length(?2))=?2",
+                (REMOTE_USER_MAPPING_NAMESPACE, format!("{node_id}:")),
+            )?;
             for key in observation_keys {
                 transaction.execute(
                     "DELETE FROM kv WHERE namespace=?1 AND key=?2",
@@ -3438,6 +3638,139 @@ impl NodesPlugin {
                 .to_bytes(),
         );
         Ok(handoff)
+    }
+
+    async fn invoke_remote_power(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: &InvocationContext,
+    ) -> Result<serde_json::Value> {
+        use ed25519_dalek::Signer;
+
+        let request: RemotePowerRequest = serde_json::from_value(input)?;
+        let (action, expected_operation) = match operation {
+            "remote_reboot" => ("power.reboot", "reboot"),
+            "remote_shutdown" => ("power.shutdown", "poweroff"),
+            _ => bail!("remote power operation is not allowed"),
+        };
+        validate_node_id(&request.node_id)?;
+        uuid::Uuid::parse_str(&request.request_id)
+            .map_err(|_| anyhow!("remote power request id must be a UUID"))?;
+        if request.confirmation != remote_power_confirmation(action, &request.node_id)? {
+            bail!("remote power action requires its exact target confirmation")
+        }
+        let resource = format!("node:{}", request.node_id);
+        if !context.can(&resource, action).await? {
+            bail!("source node ACL denied remote power action")
+        }
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before remote power control")?;
+        if configuration.local_node_id == request.node_id {
+            bail!("remote power target must be another enrolled node")
+        }
+        let peer = self.peer(&request.node_id)?;
+        if peer.revoked {
+            bail!("revoked nodes cannot receive remote power actions")
+        }
+        let transport_configuration: NodeTransportConfiguration = self
+            .store()?
+            .get(TRANSPORT_CONFIG_NAMESPACE, &request.node_id)?
+            .context("remote power target has no configured HTTPS transport")
+            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
+        self.validate_transport_configuration(&transport_configuration)?;
+        let endpoint = url::Url::parse(&transport_configuration.endpoint)?;
+        let transport = self
+            .transport
+            .as_ref()
+            .context("signed remote power transport is unavailable")?;
+        let now = now_unix_seconds()?;
+        let key = self.identity_signing_key().await?;
+        let mut nonce = [0_u8; 32];
+        getrandom::fill(&mut nonce)
+            .map_err(|error| anyhow!("generate remote power handoff nonce: {error}"))?;
+        let mut handoff = RemotePowerAuthorizationHandoff {
+            version: REMOTE_POWER_HANDOFF_VERSION,
+            issuer_node_id: configuration.local_node_id,
+            audience_node_id: request.node_id.clone(),
+            subject_id: context.subject.id.to_string(),
+            subject_username: context.subject.username.clone(),
+            resource,
+            action: action.into(),
+            confirmation: request.confirmation,
+            request_id: request.request_id,
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_REMOTE_POWER_HANDOFF_LIFETIME_SECONDS,
+            nonce: hex_encode(&nonce),
+            signature: String::new(),
+        };
+        validate_handoff_username(&handoff.subject_username)?;
+        handoff.signature = hex_encode(
+            &key.sign(&remote_power_handoff_signing_bytes(&handoff))
+                .to_bytes(),
+        );
+        let response = transport
+            .deliver_remote_power_handoff(&endpoint, handoff)
+            .await?;
+        if response.get("node_id").and_then(serde_json::Value::as_str)
+            != Some(request.node_id.as_str())
+            || response
+                .get("scheduled")
+                .and_then(serde_json::Value::as_str)
+                != Some(expected_operation)
+        {
+            bail!("remote node returned an unexpected power handoff result")
+        }
+        Ok(response)
+    }
+
+    async fn authorize_remote_power_handoff(
+        &self,
+        handoff: RemotePowerAuthorizationHandoff,
+        context: &InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let configuration = self
+            .configuration()?
+            .context("nodes.core must be configured before remote power control")?;
+        let issuer = self.peer(&handoff.issuer_node_id)?;
+        let now = now_unix_seconds()?;
+        validate_remote_power_handoff(&handoff, &issuer, &configuration.local_node_id, now)?;
+        // The source username is informative only. Local ACL identity is resolved from an
+        // explicit admin-approved UUID mapping, so usernames may differ or be renamed.
+        if self.resolve_remote_user_mapping(&handoff.issuer_node_id, &handoff.subject_id)?
+            != context.subject.id
+        {
+            bail!("remote power handoff does not map to the active local user")
+        }
+        if !context.can(&handoff.resource, &handoff.action).await? {
+            bail!("target node ACL denied remote power action")
+        }
+        if !context.can("host:power", &handoff.action).await? {
+            bail!("target host power ACL denied remote power action")
+        }
+        Ok(serde_json::json!({
+            "authorized": true,
+            "node_id": configuration.local_node_id,
+            "subject_id": handoff.subject_id,
+            "subject_username": handoff.subject_username,
+            "resource": handoff.resource,
+            "action": handoff.action,
+            "request_id": handoff.request_id,
+            "confirmation": handoff.confirmation,
+        }))
+    }
+
+    async fn consume_authorized_remote_power_handoff(
+        &self,
+        handoff: RemotePowerAuthorizationHandoff,
+        context: &InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let authorization = self
+            .authorize_remote_power_handoff(handoff.clone(), context)
+            .await?;
+        consume_remote_power_handoff(&self.store()?, &handoff, now_unix_seconds()?)?;
+        Ok(authorization)
     }
 
     async fn validate_app_open_authorization_handoff(
@@ -4398,6 +4731,154 @@ pub fn app_open_handoff_signing_bytes(handoff: &AppOpenAuthorizationHandoff) -> 
     .into_bytes()
 }
 
+/// Canonical, domain-separated bytes for a one-use remote power authorization. Bind every
+/// authority, target, confirmation and replay field explicitly rather than serializing JSON.
+pub fn remote_power_handoff_signing_bytes(handoff: &RemotePowerAuthorizationHandoff) -> Vec<u8> {
+    format!(
+        "homekhelper/remote-power-handoff/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        handoff.version,
+        handoff.issuer_node_id,
+        handoff.audience_node_id,
+        handoff.subject_id,
+        handoff.subject_username,
+        handoff.resource,
+        handoff.action,
+        handoff.confirmation,
+        handoff.request_id,
+        handoff.issued_at_unix_seconds,
+        handoff.expires_at_unix_seconds,
+        handoff.nonce,
+    )
+    .into_bytes()
+}
+
+pub fn remote_power_confirmation(action: &str, node_id: &str) -> Result<String> {
+    validate_node_id(node_id)?;
+    match action {
+        "power.reboot" => Ok(format!("REBOOT NODE {node_id}")),
+        "power.shutdown" => Ok(format!("SHUT DOWN NODE {node_id}")),
+        _ => bail!("remote power action is not allowed"),
+    }
+}
+
+/// Verify the enrolled source signature and exact target/action/confirmation binding. This is
+/// identity evidence only; target ACL evaluation and one-use consumption remain separate steps.
+pub fn validate_remote_power_handoff(
+    handoff: &RemotePowerAuthorizationHandoff,
+    peer: &NodePeer,
+    local_node_id: &str,
+    now: u64,
+) -> Result<()> {
+    if peer.revoked {
+        bail!("revoked node peers cannot issue remote power handoffs")
+    }
+    validate_node_id(local_node_id)?;
+    validate_node_id(&handoff.issuer_node_id)?;
+    validate_node_id(&handoff.audience_node_id)?;
+    if handoff.version != REMOTE_POWER_HANDOFF_VERSION
+        || handoff.issuer_node_id != peer.node_id
+        || handoff.audience_node_id != local_node_id
+        || handoff.issuer_node_id == handoff.audience_node_id
+    {
+        bail!("remote power handoff has an incompatible version or node identity")
+    }
+    let expected_resource = format!("node:{local_node_id}");
+    let expected_confirmation = remote_power_confirmation(&handoff.action, local_node_id)?;
+    if handoff.resource != expected_resource || handoff.confirmation != expected_confirmation {
+        bail!("remote power handoff target or confirmation does not match")
+    }
+    uuid::Uuid::parse_str(&handoff.subject_id)
+        .map_err(|_| anyhow!("remote power handoff subject id is invalid"))?;
+    validate_handoff_username(&handoff.subject_username)?;
+    uuid::Uuid::parse_str(&handoff.request_id)
+        .map_err(|_| anyhow!("remote power handoff request id is invalid"))?;
+    if handoff.nonce.len() != 64
+        || !handoff
+            .nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        bail!("remote power handoff nonce must be lowercase 32-byte hexadecimal")
+    }
+    if handoff.issued_at_unix_seconds > now.saturating_add(5)
+        || handoff.expires_at_unix_seconds <= now
+        || handoff.expires_at_unix_seconds <= handoff.issued_at_unix_seconds
+        || handoff
+            .expires_at_unix_seconds
+            .saturating_sub(handoff.issued_at_unix_seconds)
+            > MAX_REMOTE_POWER_HANDOFF_LIFETIME_SECONDS
+        || handoff.expires_at_unix_seconds
+            > now.saturating_add(MAX_REMOTE_POWER_HANDOFF_LIFETIME_SECONDS)
+    {
+        bail!("remote power handoff expiry is invalid")
+    }
+    let public_key = decode_hex::<32>(&peer.identity_public_key, "node peer public key")?;
+    let verifying_key = VerifyingKey::from_bytes(&public_key)
+        .map_err(|_| anyhow!("node peer public key is invalid"))?;
+    let signature = decode_hex::<64>(&handoff.signature, "remote power handoff signature")?;
+    verifying_key
+        .verify(
+            &remote_power_handoff_signing_bytes(handoff),
+            &Signature::from_bytes(&signature),
+        )
+        .map_err(|_| anyhow!("remote power handoff signature does not match peer identity"))
+}
+
+fn consume_remote_power_handoff(
+    state: &StateStore,
+    handoff: &RemotePowerAuthorizationHandoff,
+    now: u64,
+) -> Result<()> {
+    let nonce_key = Sha256::digest(
+        format!(
+            "remote-power-nonce\n{}\n{}\n{}",
+            handoff.issuer_node_id, handoff.audience_node_id, handoff.nonce
+        )
+        .as_bytes(),
+    );
+    let request_key = Sha256::digest(
+        format!(
+            "remote-power-request\n{}\n{}\n{}",
+            handoff.issuer_node_id, handoff.audience_node_id, handoff.request_id
+        )
+        .as_bytes(),
+    );
+    let to_hex = |digest: &[u8]| {
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let nonce_key = to_hex(&nonce_key);
+    let request_key = to_hex(&request_key);
+    let now_sql = i64::try_from(now).context("Unix timestamp exceeds SQLite integer range")?;
+    state.transaction(|transaction| {
+        transaction.execute(
+            "DELETE FROM kv WHERE namespace=?1 AND CAST(value AS INTEGER)<=?2",
+            (REMOTE_POWER_HANDOFF_NONCES_NAMESPACE, now_sql),
+        )?;
+        let active: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM kv WHERE namespace=?1",
+            [REMOTE_POWER_HANDOFF_NONCES_NAMESPACE],
+            |row| row.get(0),
+        )?;
+        if active >= MAX_ACTIVE_REMOTE_POWER_HANDOFFS {
+            bail!("remote power handoff replay cache is at capacity")
+        }
+        let expires = handoff.expires_at_unix_seconds.to_string();
+        for key in [&nonce_key, &request_key] {
+            let inserted = transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO NOTHING",
+                (REMOTE_POWER_HANDOFF_NONCES_NAMESPACE, key, &expires),
+            )?;
+            if inserted != 1 {
+                bail!("remote power handoff was already used")
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Canonical, domain-separated bytes for one signed app proxy request. Every field is included
 /// explicitly so a ticket cannot be retargeted to another node, app, method, URI, or body.
 pub fn app_proxy_ticket_signing_bytes(ticket: &AppProxyAuthorizationTicket) -> Vec<u8> {
@@ -5147,6 +5628,38 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"node_id":"home-b"}),
             },
             PluginOperation {
+                id: "map_remote_user".into(),
+                title: "Link a peer user to a local account".into(),
+                description: "Create an explicit, locally approved identity mapping for remote node power ACL checks. The mapping is bound to the peer's current public key and does not copy roles or groups.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.manage".into(),
+                input_example: serde_json::json!({"issuer_node_id":"home-a","source_subject_id":"<source user UUID>","target_user_id":"<local user UUID>"}),
+            },
+            PluginOperation {
+                id: "unmap_remote_user".into(),
+                title: "Remove a peer user link".into(),
+                description: "Remove an explicit local mapping used by signed remote power requests.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.manage".into(),
+                input_example: serde_json::json!({"issuer_node_id":"home-a","source_subject_id":"<source user UUID>"}),
+            },
+            PluginOperation {
+                id: "remote_reboot".into(),
+                title: "Restart another node".into(),
+                description: "Send a short-lived, one-use node-signed request. The destination resolves its local user, checks its own node and host power ACLs, audits, and schedules the restart.".into(),
+                kind: OperationKind::Command,
+                capability: "power.reboot".into(),
+                input_example: serde_json::json!({"node_id":"home-b","request_id":"c7b03278-02f9-4a92-9c13-56054e2a19f4","confirmation":"REBOOT NODE home-b"}),
+            },
+            PluginOperation {
+                id: "remote_shutdown".into(),
+                title: "Shut down another node".into(),
+                description: "Send a short-lived, one-use node-signed request. The destination resolves its local user, checks its own node and host power ACLs, audits, and schedules shutdown.".into(),
+                kind: OperationKind::Command,
+                capability: "power.shutdown".into(),
+                input_example: serde_json::json!({"node_id":"home-b","request_id":"c7b03278-02f9-4a92-9c13-56054e2a19f4","confirmation":"SHUT DOWN NODE home-b"}),
+            },
+            PluginOperation {
                 id: "publish_endpoint".into(),
                 title: "Publish signed node endpoint".into(),
                 description: "Accept a peer-signed, short-lived HTTPS endpoint hint and relay a newly learned revision once across configured enrolled peers; duplicate revisions stop mesh cycles and the hint never grants resource access."
@@ -5413,6 +5926,29 @@ impl Plugin for NodesPlugin {
                 validate_app_resource(resource)?;
                 Ok(resource.into())
             }
+            "remote_reboot" | "remote_shutdown" => {
+                let request: RemotePowerRequest = serde_json::from_value(input.clone())?;
+                validate_node_id(&request.node_id)?;
+                uuid::Uuid::parse_str(&request.request_id)
+                    .map_err(|_| anyhow!("remote power request id must be a UUID"))?;
+                let action = if operation == "remote_reboot" {
+                    "power.reboot"
+                } else {
+                    "power.shutdown"
+                };
+                if request.confirmation != remote_power_confirmation(action, &request.node_id)? {
+                    bail!("remote power action requires its exact target confirmation")
+                }
+                Ok(format!("node:{}", request.node_id))
+            }
+            "map_remote_user" | "unmap_remote_user" => {
+                let issuer_node_id = input
+                    .get("issuer_node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("issuer_node_id is required")?;
+                validate_node_id(issuer_node_id)?;
+                Ok(format!("node:{issuer_node_id}"))
+            }
             "apply_policy_snapshot" => {
                 let authority = input
                     .get("authority_node_id")
@@ -5433,6 +5969,28 @@ impl Plugin for NodesPlugin {
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
         match operation {
+            "remote_reboot" | "remote_shutdown" => {
+                self.invoke_remote_power(operation, input, &context).await
+            }
+            "authorize_remote_power_handoff" => {
+                let handoff: RemotePowerAuthorizationHandoff = serde_json::from_value(
+                    input
+                        .get("handoff")
+                        .cloned()
+                        .context("remote power handoff is required")?,
+                )?;
+                self.authorize_remote_power_handoff(handoff, &context).await
+            }
+            "consume_remote_power_handoff" => {
+                let handoff: RemotePowerAuthorizationHandoff = serde_json::from_value(
+                    input
+                        .get("handoff")
+                        .cloned()
+                        .context("remote power handoff is required")?,
+                )?;
+                self.consume_authorized_remote_power_handoff(handoff, &context)
+                    .await
+            }
             // Internal host signal: deliberately omitted from `operations()` so users and
             // untrusted plugin callers cannot quarantine a peer by directly invoking an API
             // endpoint. The daemon calls this only after classifying a node transport error.
@@ -5546,6 +6104,47 @@ impl Plugin for NodesPlugin {
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
+            "validate_remote_power_handoff_claims" => {
+                let handoff: RemotePowerAuthorizationHandoff = serde_json::from_value(
+                    input
+                        .get("handoff")
+                        .cloned()
+                        .context("remote power handoff is required")?,
+                )?;
+                let configuration = self
+                    .configuration()?
+                    .context("nodes.core must be configured before remote power control")?;
+                let issuer = self.peer(&handoff.issuer_node_id)?;
+                validate_remote_power_handoff(
+                    &handoff,
+                    &issuer,
+                    &configuration.local_node_id,
+                    now_unix_seconds()?,
+                )?;
+                Ok(serde_json::json!({
+                    "issuer_node_id": handoff.issuer_node_id,
+                    "audience_node_id": handoff.audience_node_id,
+                    "subject_id": handoff.subject_id,
+                    "subject_username": handoff.subject_username,
+                    "resource": handoff.resource,
+                    "action": handoff.action,
+                    "request_id": handoff.request_id,
+                    "confirmation": handoff.confirmation,
+                }))
+            }
+            "resolve_remote_power_user" => {
+                let issuer_node_id = input
+                    .get("issuer_node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("issuer_node_id is required")?;
+                let source_subject_id = input
+                    .get("source_subject_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("source_subject_id is required")?;
+                let target_user_id =
+                    self.resolve_remote_user_mapping(issuer_node_id, source_subject_id)?;
+                Ok(serde_json::json!({"target_user_id":target_user_id}))
+            }
             "probe" => {
                 if input != serde_json::json!({}) {
                     bail!("probe does not accept input")
@@ -5556,6 +6155,9 @@ impl Plugin for NodesPlugin {
                 "configuration": self.configuration()?,
                 "peers": self.peers()?,
                 "transports": self.transport_status()?,
+                "remote_user_mappings": self.remote_user_mappings()?,
+                "remote_power_supported": self.transport.is_some(),
+                "remote_power_identity_mapping_required": true,
             })),
             "configure" => {
                 let configuration: NodeConfiguration = serde_json::from_value(input)?;
@@ -5656,6 +6258,39 @@ impl Plugin for NodesPlugin {
                 self.remove_peer_state(id)?;
                 self.publish_nodes_changed();
                 Ok(serde_json::json!({"removed": id}))
+            }
+            "map_remote_user" => {
+                let issuer_node_id = input
+                    .get("issuer_node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("issuer_node_id is required")?;
+                let source_subject_id = input
+                    .get("source_subject_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("source_subject_id is required")?;
+                let target_user_id = input
+                    .get("target_user_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("target_user_id is required")?;
+                let mapping = self.set_remote_user_mapping(
+                    issuer_node_id,
+                    source_subject_id,
+                    target_user_id,
+                )?;
+                Ok(serde_json::to_value(mapping)?)
+            }
+            "unmap_remote_user" => {
+                let issuer_node_id = input
+                    .get("issuer_node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("issuer_node_id is required")?;
+                let source_subject_id = input
+                    .get("source_subject_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("source_subject_id is required")?;
+                Ok(serde_json::json!({
+                    "removed": self.remove_remote_user_mapping(issuer_node_id, source_subject_id)?
+                }))
             }
             "publish_endpoint" => {
                 let advertisement: NodeEndpointAdvertisement = serde_json::from_value(input)?;
@@ -5904,10 +6539,26 @@ mod tests {
         allowed: bool,
     }
 
+    struct RemotePowerAuthorizer {
+        node_allowed: bool,
+        host_allowed: bool,
+    }
+
     #[async_trait]
     impl InvocationAuthorizer for HandoffAuthorizer {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
             Ok(self.allowed && resource == "app:jellyfin" && action == "app.open")
+        }
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for RemotePowerAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(match (resource, action) {
+                ("node:node-b", "power.reboot" | "power.shutdown") => self.node_allowed,
+                ("host:power", "power.reboot" | "power.shutdown") => self.host_allowed,
+                _ => false,
+            })
         }
     }
 
@@ -5916,6 +6567,54 @@ mod tests {
         subject.id = uuid::Uuid::new_v4();
         subject.username = username.into();
         InvocationContext::new(subject, Arc::new(HandoffAuthorizer { allowed }))
+    }
+
+    fn remote_power_context_for(
+        subject: homekhelper_auth::Subject,
+        node_allowed: bool,
+        host_allowed: bool,
+    ) -> InvocationContext {
+        InvocationContext::new(
+            subject,
+            Arc::new(RemotePowerAuthorizer {
+                node_allowed,
+                host_allowed,
+            }),
+        )
+    }
+
+    fn signed_remote_power_handoff(
+        signing_key: &SigningKey,
+        username: &str,
+        action: &str,
+        request_id: &str,
+        nonce_byte: u8,
+        now: u64,
+    ) -> RemotePowerAuthorizationHandoff {
+        use ed25519_dalek::Signer;
+
+        let confirmation = remote_power_confirmation(action, "node-b").unwrap();
+        let mut handoff = RemotePowerAuthorizationHandoff {
+            version: REMOTE_POWER_HANDOFF_VERSION,
+            issuer_node_id: "node-a".into(),
+            audience_node_id: "node-b".into(),
+            subject_id: uuid::Uuid::new_v4().to_string(),
+            subject_username: username.into(),
+            resource: "node:node-b".into(),
+            action: action.into(),
+            confirmation,
+            request_id: request_id.into(),
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + MAX_REMOTE_POWER_HANDOFF_LIFETIME_SECONDS,
+            nonce: hex_encode(&[nonce_byte; 32]),
+            signature: String::new(),
+        };
+        handoff.signature = hex_encode(
+            &signing_key
+                .sign(&remote_power_handoff_signing_bytes(&handoff))
+                .to_bytes(),
+        );
+        handoff
     }
 
     fn node_plugin_with_identity(
@@ -7476,6 +8175,118 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn remote_power_handoff_binds_peer_target_subject_confirmation_acl_and_replay() {
+        let source_key = SigningKey::from_bytes(&[121; 32]);
+        let peer = NodePeer {
+            node_id: "node-a".into(),
+            identity_public_key: hex_encode(&source_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        let state = StateStore::open(":memory:").unwrap();
+        let target = node_plugin_with_identity(state.clone(), "node-b", [122; 32]);
+        state
+            .put(
+                PEERS_NAMESPACE,
+                "node-a",
+                &serde_json::to_string(&peer).unwrap(),
+            )
+            .unwrap();
+        let mut target_user = homekhelper_auth::Subject::bootstrap_admin();
+        target_user.id = uuid::Uuid::new_v4();
+        target_user.username = "alice-local".into();
+        let allowed_context = remote_power_context_for(target_user.clone(), true, true);
+        let now = now_unix_seconds().unwrap();
+        let handoff = signed_remote_power_handoff(
+            &source_key,
+            "alice-source",
+            "power.reboot",
+            &uuid::Uuid::new_v4().to_string(),
+            1,
+            now,
+        );
+        let source_subject_id = handoff.subject_id.clone();
+        target
+            .set_remote_user_mapping("node-a", &handoff.subject_id, &target_user.id.to_string())
+            .unwrap();
+        validate_remote_power_handoff(&handoff, &peer, "node-b", now).unwrap();
+
+        let mut wrong_target = handoff.clone();
+        wrong_target.audience_node_id = "node-c".into();
+        assert!(validate_remote_power_handoff(&wrong_target, &peer, "node-b", now).is_err());
+        let mut altered_action = handoff.clone();
+        altered_action.action = "power.shutdown".into();
+        assert!(validate_remote_power_handoff(&altered_action, &peer, "node-b", now).is_err());
+        let mut altered_confirmation = handoff.clone();
+        altered_confirmation.confirmation = "SHUT DOWN NODE node-b".into();
+        assert!(
+            validate_remote_power_handoff(&altered_confirmation, &peer, "node-b", now).is_err()
+        );
+        let mut altered_subject = handoff.clone();
+        altered_subject.subject_id = uuid::Uuid::new_v4().to_string();
+        assert!(validate_remote_power_handoff(&altered_subject, &peer, "node-b", now).is_err());
+
+        let mut wrong_user = target_user.clone();
+        wrong_user.id = uuid::Uuid::new_v4();
+        let wrong_user_context = remote_power_context_for(wrong_user, true, true);
+        assert!(
+            target
+                .authorize_remote_power_handoff(handoff.clone(), &wrong_user_context)
+                .await
+                .is_err(),
+            "the source account must map to this exact target account UUID"
+        );
+        let denied_acl = remote_power_context_for(target_user.clone(), false, true);
+        assert!(
+            target
+                .authorize_remote_power_handoff(handoff.clone(), &denied_acl)
+                .await
+                .is_err(),
+            "the destination's own node ACL must deny the action"
+        );
+        let denied_host_acl = remote_power_context_for(target_user.clone(), true, false);
+        assert!(
+            target
+                .authorize_remote_power_handoff(handoff.clone(), &denied_host_acl)
+                .await
+                .is_err(),
+            "the destination host power ACL must also allow the action"
+        );
+
+        target
+            .consume_authorized_remote_power_handoff(handoff.clone(), &allowed_context)
+            .await
+            .unwrap();
+        assert!(
+            target
+                .consume_authorized_remote_power_handoff(handoff, &allowed_context)
+                .await
+                .is_err(),
+            "a consumed nonce/request id must reject replay"
+        );
+
+        let changed_peer = NodePeer {
+            identity_public_key: hex_encode(
+                &SigningKey::from_bytes(&[123; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            ),
+            ..peer
+        };
+        state
+            .put(
+                PEERS_NAMESPACE,
+                "node-a",
+                &serde_json::to_string(&changed_peer).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            target
+                .resolve_remote_user_mapping("node-a", &source_subject_id)
+                .is_err()
+        );
+    }
+
     fn advertisement(
         signing_key: &SigningKey,
         node_id: &str,
@@ -7641,6 +8452,12 @@ mod tests {
                 .as_str(),
             "https://node.example.test/api/v1/plugins/nodes.core/operations/list_endpoint_advertisements"
         );
+        assert_eq!(
+            HttpsNodeTransport::remote_power_handoff_url(&endpoint)
+                .unwrap()
+                .as_str(),
+            "https://node.example.test/api/v1/nodes/power/handoff"
+        );
 
         for rejected in [
             "http://node.example.test/",
@@ -7684,6 +8501,31 @@ mod tests {
                 .operation_resource("revoke_peer", &serde_json::json!({"node_id":"home-b"}))
                 .unwrap(),
             "node:home-b"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource(
+                    "remote_reboot",
+                    &serde_json::json!({
+                        "node_id":"home-b",
+                        "request_id":"c7b03278-02f9-4a92-9c13-56054e2a19f4",
+                        "confirmation":"REBOOT NODE home-b"
+                    })
+                )
+                .unwrap(),
+            "node:home-b"
+        );
+        assert!(
+            plugin
+                .operation_resource(
+                    "remote_reboot",
+                    &serde_json::json!({
+                        "node_id":"home-b",
+                        "request_id":"c7b03278-02f9-4a92-9c13-56054e2a19f4",
+                        "confirmation":"REBOOT THIS HOST"
+                    })
+                )
+                .is_err()
         );
         assert!(
             plugin

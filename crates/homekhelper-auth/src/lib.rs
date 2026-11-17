@@ -1070,6 +1070,12 @@ impl AuthService {
         Ok(self.load_user_by_username(username)?.user)
     }
 
+    /// Look up an account by its stable local ID for explicitly configured federated identity
+    /// bindings. Callers must still check `enabled` before granting access.
+    pub fn user_by_id(&self, user_id: Uuid) -> Result<UserRecord> {
+        self.load_user_by_id(user_id)
+    }
+
     /// Resolve a verified external identity to a stable local account and issue a normal HomeKhelper
     /// session. Automatic external provisioning never grants administrative roles or capabilities.
     /// External groups are refreshed on each sign-in while locally assigned groups remain intact.

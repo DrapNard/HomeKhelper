@@ -699,6 +699,14 @@ struct AppOpenRedemptionForm {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeIdentityMappingRequest {
+    issuer_node_id: String,
+    source_subject_id: String,
+    target_user_id: String,
+}
+
+#[derive(Deserialize)]
 struct PasskeyLoginStartRequest {
     username: String,
 }
@@ -5203,6 +5211,22 @@ async fn plugin_invoke(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    if plugin_id == "nodes.core" && operation_id == "map_remote_user" {
+        let target_user_id = input
+            .get("target_user_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        if target_user_id
+            .and_then(|id| state.core.auth.user_by_id(id).ok())
+            .is_none_or(|user| !user.enabled)
+        {
+            return ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "identity mapping target must be an enabled local user",
+            )
+            .into_response();
+        }
+    }
     // Device access uses a one-shot grant bound to this app and the canonical exact device plan.
     // The generic host-access token is intentionally never accepted as a substitute.
     if operation_requires_scoped_device_grant(&plugin_id, &operation_id, &input) {
@@ -5816,6 +5840,481 @@ async fn redeem_app_open(
         .into_response();
     }
     Redirect::to(endpoint).into_response()
+}
+
+/// Receive a source-node-signed one-use power request. This dedicated endpoint deliberately
+/// accepts no bearer token: the enrolled node signature authenticates the source, then an
+/// administrator-approved UUID mapping resolves the source identity to an enabled local account.
+async fn remote_power_handoff(
+    State(state): State<ApiState>,
+    Json(handoff): Json<serde_json::Value>,
+) -> Response {
+    if !state.secure_cookies {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "remote power control requires configured HTTPS",
+        )
+        .into_response();
+    }
+    let Some(nodes_plugin) = state.core.plugins.get("nodes.core") else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node routing is not installed on this destination",
+        )
+        .into_response();
+    };
+    let claims = match nodes_plugin
+        .invoke(
+            "validate_remote_power_handoff_claims",
+            serde_json::json!({"handoff":handoff.clone()}),
+        )
+        .await
+    {
+        Ok(claims) => claims,
+        Err(_) => {
+            let _ = state.core.audit.record(
+                "anonymous",
+                "node:unknown",
+                "power.remote",
+                false,
+                "invalid signed remote power handoff claims",
+            );
+            return ApiErrorResponse::new(
+                StatusCode::FORBIDDEN,
+                "destination rejected the remote power handoff",
+            )
+            .into_response();
+        }
+    };
+    let Some(username) = claims
+        .get("subject_username")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination rejected the remote power handoff",
+        )
+        .into_response();
+    };
+    let Some(resource) = claims.get("resource").and_then(serde_json::Value::as_str) else {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination rejected the remote power handoff",
+        )
+        .into_response();
+    };
+    let Some(action) = claims.get("action").and_then(serde_json::Value::as_str) else {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination rejected the remote power handoff",
+        )
+        .into_response();
+    };
+    let Some(node_id) = claims
+        .get("audience_node_id")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination rejected the remote power handoff",
+        )
+        .into_response();
+    };
+    let Some(request_id) = claims.get("request_id").and_then(serde_json::Value::as_str) else {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination rejected the remote power handoff",
+        )
+        .into_response();
+    };
+    let Some(source_subject_id) = claims.get("subject_id").and_then(serde_json::Value::as_str)
+    else {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination rejected the remote power handoff",
+        )
+        .into_response();
+    };
+    let (system_operation, system_capability, local_confirmation, scheduled) = match action {
+        "power.reboot" => ("reboot", "power.reboot", "REBOOT THIS HOST", "reboot"),
+        "power.shutdown" => (
+            "poweroff",
+            "power.shutdown",
+            "POWER OFF THIS HOST",
+            "poweroff",
+        ),
+        _ => {
+            return ApiErrorResponse::new(
+                StatusCode::FORBIDDEN,
+                "destination rejected the remote power handoff",
+            )
+            .into_response();
+        }
+    };
+    if resource != format!("node:{node_id}") {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination rejected the remote power handoff",
+        )
+        .into_response();
+    }
+    let mapping = nodes_plugin
+        .invoke(
+            "resolve_remote_power_user",
+            serde_json::json!({
+                "issuer_node_id": claims["issuer_node_id"],
+                "source_subject_id": source_subject_id,
+            }),
+        )
+        .await;
+    let local_user_id = mapping
+        .ok()
+        .and_then(|value| value.get("target_user_id").cloned())
+        .and_then(|value| serde_json::from_value::<uuid::Uuid>(value).ok());
+    let subject = match local_user_id
+        .and_then(|user_id| mapped_remote_power_subject(&state.core, username, user_id).ok())
+    {
+        Some(subject) => subject,
+        _ => {
+            let _ = state.core.audit.record(
+                username,
+                resource,
+                action,
+                false,
+                "remote power source identity has no mapping to an enabled local account",
+            );
+            return ApiErrorResponse::new(
+                StatusCode::FORBIDDEN,
+                "destination rejected the remote power handoff",
+            )
+            .into_response();
+        }
+    };
+    let context = InvocationContext::new(
+        subject.clone(),
+        Arc::new(ApiInvocationAuthorizer {
+            core: state.core.clone(),
+            subject: subject.clone(),
+        }),
+    );
+    let authorization = nodes_plugin
+        .invoke_with_context(
+            "authorize_remote_power_handoff",
+            serde_json::json!({"handoff":handoff.clone()}),
+            context.clone(),
+        )
+        .await;
+    if authorization.is_err() {
+        let _ = state.core.audit.record(
+            &subject.username,
+            resource,
+            action,
+            false,
+            "remote power handoff rejected by destination identity or ACL checks",
+        );
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination denied the remote power handoff",
+        )
+        .into_response();
+    }
+    let Some(system_plugin) = state.core.plugins.get("system.core") else {
+        let _ = state.core.audit.record(
+            &subject.username,
+            resource,
+            action,
+            false,
+            "remote power provider is not installed on destination",
+        );
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "power management is unavailable on this destination",
+        )
+        .into_response();
+    };
+    let system_input = serde_json::json!({"confirmation":local_confirmation});
+    match system_plugin.operation_resource(system_operation, &system_input) {
+        Ok(local_resource) if local_resource == "host:power" => {}
+        _ => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                resource,
+                action,
+                false,
+                "destination power operation is unavailable",
+            );
+            return ApiErrorResponse::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "power management is unavailable on this destination",
+            )
+            .into_response();
+        }
+    }
+    if !system_plugin.operations().iter().any(|operation| {
+        operation.id == system_operation && operation.capability == system_capability
+    }) {
+        let _ = state.core.audit.record(
+            &subject.username,
+            resource,
+            action,
+            false,
+            "destination power operation capability mismatch",
+        );
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "power management is unavailable on this destination",
+        )
+        .into_response();
+    }
+    if !state
+        .core
+        .auth
+        .user_by_id(subject.id)
+        .is_ok_and(|user| user.enabled)
+    {
+        let _ = state.core.audit.record(
+            &subject.username,
+            resource,
+            action,
+            false,
+            "local user was disabled before remote power execution",
+        );
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination denied the remote power handoff",
+        )
+        .into_response();
+    }
+    if nodes_plugin
+        .invoke_with_context(
+            "consume_remote_power_handoff",
+            serde_json::json!({"handoff":handoff}),
+            context.clone(),
+        )
+        .await
+        .is_err()
+    {
+        let _ = state.core.audit.record(
+            &subject.username,
+            resource,
+            action,
+            false,
+            "remote power handoff replayed or authorization changed before execution",
+        );
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "destination denied the remote power handoff",
+        )
+        .into_response();
+    }
+    if state
+        .core
+        .audit
+        .record(
+            &subject.username,
+            resource,
+            action,
+            true,
+            format!("signed remote power request {request_id} authorized"),
+        )
+        .is_err()
+    {
+        return ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "remote power action could not be audited",
+        )
+        .into_response();
+    }
+    match system_plugin
+        .invoke_with_context(system_operation, system_input, context)
+        .await
+    {
+        Ok(_) => Json(
+            serde_json::json!({"scheduled":scheduled,"node_id":node_id,"request_id":request_id}),
+        )
+        .into_response(),
+        Err(_) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                resource,
+                action,
+                false,
+                format!("signed remote power request {request_id} failed to schedule"),
+            );
+            ApiErrorResponse::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "destination could not schedule the remote power action",
+            )
+            .into_response()
+        }
+    }
+}
+
+fn mapped_remote_power_subject(
+    core: &Core,
+    _source_username: &str,
+    mapped_target_user_id: uuid::Uuid,
+) -> anyhow::Result<Subject> {
+    let user = core.auth.user_by_id(mapped_target_user_id)?;
+    if !user.enabled {
+        anyhow::bail!("remote power identity mapping points to a disabled local account")
+    }
+    Ok(user.subject())
+}
+
+async fn create_node_identity_mapping(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<NodeIdentityMappingRequest>,
+) -> Response {
+    if validate_node_user_mapping_request(&request).is_err() {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid node identity mapping")
+            .into_response();
+    }
+    let resource = format!("node:{}", request.issuer_node_id);
+    let subject = match authorize_mutating(&state, &headers, &resource, "nodes.manage").await {
+        Ok(subject) => subject,
+        Err(response) => return response.into_response(),
+    };
+    let target_user_id = match uuid::Uuid::parse_str(&request.target_user_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid local user id")
+                .into_response();
+        }
+    };
+    match state.core.auth.user_by_id(target_user_id) {
+        Ok(user) if user.enabled => {}
+        _ => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                &resource,
+                "nodes.manage",
+                false,
+                "identity mapping target must be an enabled local user",
+            );
+            return ApiErrorResponse::new(
+                StatusCode::BAD_REQUEST,
+                "identity mapping target must be an enabled local user",
+            )
+            .into_response();
+        }
+    }
+    invoke_node_identity_mapping(
+        &state,
+        &subject,
+        "map_remote_user",
+        serde_json::json!({
+            "issuer_node_id":request.issuer_node_id,
+            "source_subject_id":request.source_subject_id,
+            "target_user_id":request.target_user_id,
+        }),
+        &resource,
+    )
+    .await
+}
+
+async fn delete_node_identity_mapping(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path((issuer_node_id, source_subject_id)): Path<(String, String)>,
+) -> Response {
+    if !valid_node_identifier(&issuer_node_id) || uuid::Uuid::parse_str(&source_subject_id).is_err()
+    {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid node identity mapping")
+            .into_response();
+    }
+    let resource = format!("node:{issuer_node_id}");
+    let subject = match authorize_mutating(&state, &headers, &resource, "nodes.manage").await {
+        Ok(subject) => subject,
+        Err(response) => return response.into_response(),
+    };
+    invoke_node_identity_mapping(
+        &state,
+        &subject,
+        "unmap_remote_user",
+        serde_json::json!({
+            "issuer_node_id":issuer_node_id,
+            "source_subject_id":source_subject_id,
+        }),
+        &resource,
+    )
+    .await
+}
+
+fn validate_node_user_mapping_request(request: &NodeIdentityMappingRequest) -> anyhow::Result<()> {
+    if !valid_node_identifier(&request.issuer_node_id)
+        || uuid::Uuid::parse_str(&request.source_subject_id).is_err()
+        || uuid::Uuid::parse_str(&request.target_user_id).is_err()
+    {
+        anyhow::bail!("node identity mapping fields are invalid")
+    }
+    Ok(())
+}
+
+fn valid_node_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+async fn invoke_node_identity_mapping(
+    state: &ApiState,
+    subject: &Subject,
+    operation: &str,
+    input: serde_json::Value,
+    resource: &str,
+) -> Response {
+    let Some(plugin) = state.core.plugins.get("nodes.core") else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node identity mapping requires nodes.core",
+        )
+        .into_response();
+    };
+    let context = InvocationContext::new(
+        subject.clone(),
+        Arc::new(ApiInvocationAuthorizer {
+            core: state.core.clone(),
+            subject: subject.clone(),
+        }),
+    );
+    match plugin.invoke_with_context(operation, input, context).await {
+        Ok(result) => {
+            if state
+                .core
+                .audit
+                .record(
+                    &subject.username,
+                    resource,
+                    "nodes.manage",
+                    true,
+                    "remote node user mapping updated",
+                )
+                .is_err()
+            {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "identity mapping changed but audit could not be written",
+                )
+                .into_response();
+            }
+            Json(result).into_response()
+        }
+        Err(_) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                resource,
+                "nodes.manage",
+                false,
+                "remote node user mapping rejected",
+            );
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "identity mapping was rejected")
+                .into_response()
+        }
+    }
 }
 
 async fn invoke_via_api_operation(
@@ -6928,6 +7427,15 @@ pub fn router(state: ApiState) -> Router {
             post(commit_openvscode),
         )
         .route("/api/v1/apps/{app_id}/redeem", post(redeem_app_open))
+        .route("/api/v1/nodes/power/handoff", post(remote_power_handoff))
+        .route(
+            "/api/v1/nodes/identity-mappings",
+            post(create_node_identity_mapping),
+        )
+        .route(
+            "/api/v1/nodes/identity-mappings/{issuer_node_id}/{source_subject_id}",
+            delete(delete_node_identity_mapping),
+        )
         .route(
             "/api/v1/apps/{app_id}/proxy",
             any(app_proxy_browser_root),
@@ -6972,6 +7480,38 @@ mod tests {
         PluginOperation, PluginTier,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn remote_power_context_uses_mapped_local_uuid_not_source_username() {
+        let core = Core::new(StateStore::open(":memory:").unwrap());
+        let user = core
+            .auth
+            .create_user(
+                "local-operator",
+                "Local Operator",
+                "local-operator-password-long-enough",
+                false,
+            )
+            .unwrap();
+        let subject = mapped_remote_power_subject(&core, "different-source-name", user.id).unwrap();
+        assert_eq!(subject.id, user.id);
+        assert_eq!(subject.username, "local-operator");
+        assert!(
+            mapped_remote_power_subject(&core, "local-operator", uuid::Uuid::new_v4(),).is_err(),
+            "a matching username cannot substitute for a missing UUID mapping"
+        );
+
+        core.auth
+            .update_user(
+                "local-operator",
+                UserUpdate {
+                    enabled: Some(false),
+                    ..UserUpdate::default()
+                },
+            )
+            .unwrap();
+        assert!(mapped_remote_power_subject(&core, "different-source-name", user.id).is_err());
+    }
 
     #[derive(Default)]
     struct StaticInvocationAuthorizer {

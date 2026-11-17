@@ -36,6 +36,25 @@ already-authorized local launcher URL. The destination must have a matching loca
 rule. This handoff flow does **not** proxy application traffic or create a persistent destination
 session.
 
+## Remote node power controls
+
+Remote restart and shutdown are separate from app routing. The source checks the requesting user's
+`power.reboot` or `power.shutdown` permission on the target `node:<id>`, then sends a 30-second,
+one-use Ed25519 handoff over the enrolled HTTPS transport. The signed fields bind issuer and
+audience nodes, the source subject UUID, exact target confirmation, action, request UUID, and nonce.
+The request carries no browser session or node transport bearer token.
+
+Node user UUIDs are local to each HomeKhelper database. Before a remote user can control power on a
+destination, an administrator must create a local identity mapping for `(issuer node, source user
+UUID)` to an enabled local account. The mapping is bound to the issuer's currently enrolled public
+key; it does not copy source roles or groups. Manage mappings through `POST
+/api/v1/nodes/identity-mappings` and `DELETE
+/api/v1/nodes/identity-mappings/{issuer_node_id}/{source_subject_id}` with the `nodes.manage` ACL.
+The destination resolves the mapping by UUID, rechecks that the local account is enabled, evaluates
+its own `node:<local-id>` power ACL and `host:power` ACL, atomically consumes the request nonce and
+request UUID, records an audit event, and only then invokes its local `system.core` action. Missing
+or stale mappings, revoked peers, denied ACLs and replayed tickets fail closed.
+
 ## Primary-secondary policy authority and outage behavior
 
 Primary-secondary mode does not elect a replacement after an outage. It supports an explicit,
