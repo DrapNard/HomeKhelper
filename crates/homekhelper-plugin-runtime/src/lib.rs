@@ -280,7 +280,10 @@ impl LoadedNativePlugin {
 
     /// Invoke an optional, versioned C request/response operation. Both input and output memory
     /// remain host-owned: the plugin receives borrowed pointers only for the duration of the call.
-    pub fn invoke_operation(
+    /// This unrestricted helper exists only for low-level ABI tests. Production operation calls
+    /// must go through `NativePluginAdapter` after the API authorizes the request.
+    #[cfg(test)]
+    fn invoke_operation(
         &self,
         operation: &str,
         payload: &[u8],
@@ -292,7 +295,8 @@ impl LoadedNativePlugin {
     /// Invoke an operation with central-authorizer decisions prepared for this exact request.
     /// The V4 host table and its strings live only during the C callback; no authorization call
     /// can synchronously reach SQLite or mutate policy.
-    pub fn invoke_operation_with_authorization(
+    #[cfg(test)]
+    fn invoke_operation_with_authorization(
         &self,
         operation: &str,
         payload: &[u8],
