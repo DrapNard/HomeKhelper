@@ -6025,7 +6025,8 @@ fn operation_requires_administrator_elevation(
     operation_id: &str,
     input: &serde_json::Value,
 ) -> bool {
-    matches!(plugin_id, "files.host" | "storage.format" | "storage.mount")
+    matches!(plugin_id, "files.host" | "storage.format")
+        || (plugin_id == "storage.mount" && operation_id != "list")
         || (plugin_id == "storage.raid"
             && matches!(operation_id, "create_array" | "assemble_array"))
         || (plugin_id == "storage.core"
@@ -11496,6 +11497,14 @@ mod tests {
 
     #[test]
     fn managed_storage_mount_lifecycle_requires_fresh_administrator_elevation() {
+        assert!(
+            !operation_requires_administrator_elevation(
+                "storage.mount",
+                "list",
+                &serde_json::json!({})
+            ),
+            "read-only mount inventory requires storage.view ACL, not administrator step-up"
+        );
         for operation in ["mount", "unmount", "recover"] {
             assert!(operation_requires_administrator_elevation(
                 "storage.mount",

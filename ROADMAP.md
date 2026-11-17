@@ -91,16 +91,27 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - On-demand Linux block, SMART, RAID, LVM and ZFS inventory providers.
 - Typed Btrfs/ext4/NTFS formatting provider: exact erase confirmation, fresh elevation and helper
   mounted-device checks.
+- **Done:** Optional Linux `storage.mount` and `storage.luks` providers use typed privileged-helper
+  requests. Mount operations derive fixed targets/options and revalidate UUID, filesystem and device
+  identity; mount/recovery/unmount require server ACL plus fresh administrator elevation. LUKS
+  operations resolve opaque SecretStore references only after `secret.use`, require elevation for
+  mutations, and send zeroized key material to the helper over the local socket. The helper keeps
+  secrets out of argv, validates live device identity and refuses mounted/in-use devices. The
+  disposable Debian 13 lifecycle covers Btrfs/ext4/NTFS3 mount recovery, LUKS2 key/recovery-key
+  operations, and TPM-backed boot-unlock provision/reboot/revoke. This is Linux guest evidence;
+  physical-disk formatting and macOS are outside this validation scope.
 
 ### Remaining
 
 - **Partial:** container/app subvolume lifecycle and compression are implemented, and their
-  mutations now require per-volume `storage.manage` authorization. Disk migration and
-  backup-aware storage moves remain.
+  mutations now require per-volume `storage.manage` authorization. Linux Btrfs migration between
+  registered roots is implemented with read-only send/receive, optional destination compression,
+  a UUID-bound rollback receipt, retained source data, and separately confirmed source retirement.
+  The disposable guest migration gate verified the data and compression path; latest receipt-bound
+  rollback and failure-injection coverage still need a final full validation pass.
 - **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM. The updated orphan-
   snapshot cleanup gate passed in a disposable Debian 13 guest on 2026-11-17, including nested-
   subvolume refusal; this does not replace production-host or rescue-media validation.
-- **Planned:** encrypted volume, mount and volume-management providers via the helper.
 - **Deferred:** APFS snapshot rollback only with a safe public implementation and real macOS
   tests. Managed workload-volume deletion is implemented and covered separately; it is not a
   substitute for filesystem snapshot rollback.
@@ -184,7 +195,17 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   restore workspace remain planned.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.
-- **Planned:** explicit firewall/NAT/DNS providers; reverse proxy never implies public exposure.
+- **Partial:** explicit external-exposure providers exist, but are intentionally narrow. On Linux,
+  `network.external-exposure` can coordinate the explicitly configured public DNS provider
+  (`dns.cloudflare`), opt-in router PCP v2 port mappings, and opt-in host firewall bindings via
+  the privileged helper (`iptables` or `nftables`). PCP and firewall default to read-only/manual;
+  none is enabled implicitly. The Cloudflare adapter manages only HomeKhelper-owned DNS-only
+  records inside one configured zone. `dnsmasq` and Unbound implement private/split DNS and are
+  not public authoritative DNS providers. Unit/loopback protocol tests and fake-provider saga
+  tests cover contracts and rollback; no live router, host firewall, public DNS account, public
+  TLS reachability, or external network has been tested. Other router/firewall/DNS providers,
+  IPv6 ingress, automatic PCP lease renewal, and a macOS live-ingress provider remain planned.
+  A reverse-proxy publication alone never implies public exposure.
 
 ## Phase 6 — VPN, DNS and nodes
 

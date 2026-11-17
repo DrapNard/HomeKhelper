@@ -1216,8 +1216,87 @@ document.querySelectorAll('[data-settings-tab]').forEach((tab) => {
     next.focus();
   };
 });
+async function renderServerPower(root) {
+  root.replaceChildren();
+  if (!visiblePluginIds?.has('system.core')) return;
+
+  const section = document.createElement('section');
+  section.className = 'settings-card';
+  const title = document.createElement('h2');
+  title.textContent = 'Power management';
+  const description = document.createElement('p');
+  description.textContent = 'Restart or shut down the HomeKhelper host.';
+  section.append(title, description);
+
+  if (visiblePluginIds.has('nodes.core')) {
+    const notice = document.createElement('p');
+    notice.className = 'ui-alert';
+    notice.textContent =
+      'Node management is installed. Local host power actions are hidden until node-targeted power control is available.';
+    section.append(notice);
+    root.append(section);
+    return;
+  }
+
+  let descriptors;
+  try {
+    descriptors = await json('/api/v1/plugins/system.core/operations');
+  } catch (error) {
+    const notice = document.createElement('p');
+    notice.className = 'ui-alert';
+    notice.textContent = errorMessage(error, 'Power controls are unavailable.');
+    section.append(notice);
+    root.append(section);
+    return;
+  }
+
+  const capabilities = new Map(
+    (Array.isArray(descriptors) ? descriptors : []).map(({ operation }) => [
+      operation?.id,
+      operation?.capability,
+    ]),
+  );
+  const actions = [
+    ['reboot', 'Restart server', 'REBOOT THIS HOST', 'power.reboot'],
+    ['poweroff', 'Shut down server', 'POWER OFF THIS HOST', 'power.shutdown'],
+  ].filter(([operation, , , capability]) => capabilities.get(operation) === capability);
+  if (!actions.length) {
+    const unavailable = document.createElement('p');
+    unavailable.className = 'hint';
+    unavailable.textContent = 'Power controls are disabled for this server.';
+    section.append(unavailable);
+    root.append(section);
+    return;
+  }
+
+  const controls = document.createElement('div');
+  controls.className = 'ui-inline';
+  for (const [operation, label, confirmation, capability] of actions) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = operation === 'poweroff' ? 'ui-button ui-button--danger' : 'ui-button';
+    button.textContent = label;
+    button.onclick = async () => {
+      if (!window.confirm(`${label} now? This disconnects every user from this host.`)) return;
+      button.disabled = true;
+      try {
+        await pluginOperation('system.core', operation, { confirmation });
+        toast(operation === 'reboot' ? 'Server restart scheduled' : 'Server shutdown scheduled');
+      } catch (error) {
+        toast(errorMessage(error, `${label} was denied or could not be scheduled.`));
+        button.disabled = false;
+      }
+    };
+    button.dataset.requiredCapability = capability;
+    controls.append(button);
+  }
+  section.append(controls);
+  root.append(section);
+}
+
 document.querySelector('[data-action="settings"]').onclick = async () => {
   const root = document.querySelector('#server-settings');
+  const powerRoot = document.querySelector('#server-power');
   const usersRoot = document.querySelector('#server-users');
   const groupsRoot = document.querySelector('#server-groups');
   const aclRoot = document.querySelector('#server-acl');
@@ -1230,6 +1309,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const networkRoot = document.querySelector('#server-network');
   const oidcProviderRoot = document.querySelector('#server-oidc-provider');
   const securityRoot = document.querySelector('#server-security');
+  powerRoot.replaceChildren();
   const isAdministrator = currentSubject?.roles?.includes('administrator') === true;
   document.querySelector('[data-settings-tab="security"]').hidden = !isAdministrator;
   root.textContent = 'Loading server information…';
@@ -1294,6 +1374,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   renderApiToken(tokenRoot);
   selectSettingsTab('overview');
   document.querySelector('#server-settings-dialog').showModal();
+  await renderServerPower(powerRoot);
   try {
     const health = await json('/api/v1/health');
     root.innerHTML = `<div class="setting-row"><span>Platform</span><strong>${health.platform.os} · ${health.platform.architecture}</strong></div><div class="setting-row"><span>Secret store</span><strong>${health.platform.secret_store}</strong></div><div class="setting-row"><span>Snapshot filesystem</span><strong>${health.platform.snapshot_fs}</strong></div>`;
