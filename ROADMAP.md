@@ -113,7 +113,12 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - Docker/Podman adapters through the narrow helper: typed images, ports, networks, volumes and
   explicit device grants; sensitive device access requires fresh elevation.
 - File-explorer foundation: managed/host roots, layout modes, contextual permissions, tabs,
-  upload/download, archive opener hooks and controlled editor integration.
+  upload/download, plugin-declared file actions/openers and controlled editor integration.
+- Managed `archive.core` ZIP creation, listing and safe extraction, with server-side read/write
+  ACL checks for every archived item and no-replace publication. `files.host` also creates ZIPs
+  through the privileged descriptor-based helper after central host filesystem ACL and elevation.
+- Controlled document/media previews: office formats use the plugin opener API; PDF and built-in
+  raster/audio/video previews read bounded ACL-checked chunks and avoid active HTML/SVG content.
 - App-first shell with light/dark mode, user customization, dashboard/sidebar preferences, mobile
   interactions and declarative plugin pages.
 
@@ -135,8 +140,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   independently rejects malformed or excessive trees. ABI v3 returns a typed component-model WIT
   UI result, and signed WASM package UI contributions follow install/enable/disable/remove. A
   standalone custom WASM UI module remains unsupported; there is no arbitrary browser code.
-- **Planned:** complete editor/opener providers: OpenVSCode lifecycle, archive creation and
-  media/document viewers using only controlled file handles.
+- **Partial:** the archive creator and document/media viewer paths are implemented and have local
+  tests; the ordinary managed ZIP round-trip and descriptor-pinned host ZIP tests pass. The
+  production OpenVSCode image/browser/Caddy path and real media playback remain unverified. New
+  viewers should continue to use declared openers or bounded managed-file handles with central
+  ACL checks; archive creation itself is no longer a planned feature.
 
 ## Phase 5 — shares, backups and reverse proxy
 

@@ -18,14 +18,27 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   audit and account throttle consistently. An ACL-denial regression confirms a refused lock does
   not revoke the existing token. WebAuthn/passkey remains the configured second factor; required
   elevation fails closed without a verifier.
+- A localhost integration test now exercises the trusted HTTPS-proxy boundary end to end: trusted
+  versus direct peers, forwarded source identity, Secure/HttpOnly/SameSite cookies, HSTS, origin,
+  session CSRF, forwarded-proto downgrade handling, and recovery throttling. API tests pass 72/72.
 - Rust native ABI v4 now has an SDK trait and export macro for callback-scoped, pre-evaluated
   authorization decisions. Its integration test covers allow, deny, missing decisions, and bounded
-  output. Targeted API, SDK and nodes suites pass: 71, 25 + 1, 1, 61 and 2 tests respectively;
-  strict targeted Clippy passes.
+  output. The WASM state SDK also rejects a host-reported length larger than the guest buffer before
+  JSON slicing. Targeted plugin API, SDK and WASM suites pass: 25 + 1, 1 and 16 tests respectively.
+  Strict targeted Clippy passes.
 - The admin ACL editor now reconciles saved app/workspace rules after a lost response; Compose
   import exposes reverse-proxy configuration for existing services without a route; and backup
-  restore now has a failure-then-retry UI regression. The full `npm run check` passes, including
-  Prettier, UI interaction and Chromium component-tree checks.
+  restore now has a failure-then-retry UI regression. A combined browser test covers user/group
+  creation, membership, role change, app visibility and file ACLs. Samba account UI retry tests also
+  assert that passwords are never sent to the browser provider. Compose rollback now retains proxy
+  compensation state before dispatch. `npm run check`, admin, Samba and Compose UI tests pass.
+- Btrfs managed-volume migration now rolls back a newly published target when directory sync fails,
+  deleting only that copied target while preserving the source and pre-existing destination parent.
+  The privileged-helper suite passes 95 tests. Archive creation/extraction and files.host ACL tests
+  pass 6/6 and 5/5; the roadmap was corrected because those features already existed.
+- The three-node handover gate now models a partial commit refusal, delayed repair, ACL authority
+  transfer and convergence. Its local contract suite passes 3/3. The QEMU multi-VM scenario is
+  prepared but unrun; it does not claim crash failover, which still lacks durable quorum/fencing.
 - The local Chromium OpenVSCode gateway smoke test confirms `/page`, iframe and worker WebSocket
   handshakes, and clean page closure. This is a protocol fixture, not the production Gitpod image,
   HomeKhelper authentication and Caddy HTTPS journey.
