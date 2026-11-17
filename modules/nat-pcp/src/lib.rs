@@ -7,8 +7,11 @@
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use homekhelper_module_external_exposure::{NatProvider, PortForward, TransportProtocol};
+use homekhelper_module_external_exposure::{
+    NatLeaseState, NatLeaseStatus, NatProvider, PortForward, TransportProtocol,
+};
 use homekhelper_state::StateStore;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -19,6 +22,8 @@ use tokio::net::UdpSocket;
 
 const STATE_NAMESPACE: &str = "network.nat-pcp";
 const STATE_KEY: &str = "active-exposures";
+const LEASE_STATE_KEY: &str = "lease-expirations";
+const MAX_MANAGED_MAPPINGS: usize = 128;
 const PCP_PORT: u16 = 5351;
 const LEASE_SECONDS: u32 = 60 * 60;
 const REQUEST_LEN: usize = 60;
@@ -29,6 +34,13 @@ const MAX_REQUEST_ATTEMPTS: usize = 2;
 
 #[derive(Debug)]
 struct PcpPublicAddressMismatch;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PcpLeaseRecord {
+    expires_at_unix: Option<u64>,
+    #[serde(default)]
+    renewal_pending: bool,
+}
 
 impl std::fmt::Display for PcpPublicAddressMismatch {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -117,7 +129,7 @@ impl PcpNatProvider {
         exposure_id: &str,
         public_address: Ipv4Addr,
         delete: bool,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         let socket = UdpSocket::bind((self.config.client, 0))
             .await
             .with_context(|| format!("bind PCP client address {}", self.config.client))?;
@@ -142,8 +154,7 @@ impl PcpNatProvider {
                     if received != RESPONSE_LEN {
                         bail!("PCP gateway returned an invalid response length")
                     }
-                    validate_response(&response[..received], nonce, public_address, delete)?;
-                    return Ok(());
+                    return validate_response(&response[..received], nonce, public_address, delete);
                 }
                 Err(_) if attempt + 1 < MAX_REQUEST_ATTEMPTS => {
                     // MAP is idempotent for a stable nonce and port tuple. Retry once before
@@ -174,6 +185,9 @@ impl PcpNatProvider {
         };
         let values: Vec<String> =
             serde_json::from_str(&raw).context("decode saved PCP mappings")?;
+        if values.len() > MAX_MANAGED_MAPPINGS {
+            bail!("saved PCP mapping inventory exceeds its limit")
+        }
         let mut active = BTreeSet::new();
         for id in values {
             validate_exposure_id(&id)?;
@@ -186,11 +200,63 @@ impl PcpNatProvider {
         let value = serde_json::to_string(active).context("encode PCP mapping state")?;
         self.state.put(STATE_NAMESPACE, STATE_KEY, &value)
     }
+
+    fn lease_records(&self) -> Result<std::collections::BTreeMap<String, PcpLeaseRecord>> {
+        let Some(raw) = self.state.get(STATE_NAMESPACE, LEASE_STATE_KEY)? else {
+            return Ok(std::collections::BTreeMap::new());
+        };
+        let records: std::collections::BTreeMap<String, PcpLeaseRecord> =
+            serde_json::from_str(&raw).context("decode saved PCP lease records")?;
+        if records.len() > MAX_MANAGED_MAPPINGS {
+            bail!("saved PCP lease inventory exceeds its limit")
+        }
+        for id in records.keys() {
+            validate_exposure_id(id)?;
+        }
+        Ok(records)
+    }
+
+    fn store_lease_records(
+        &self,
+        records: &std::collections::BTreeMap<String, PcpLeaseRecord>,
+    ) -> Result<()> {
+        let value = serde_json::to_string(records).context("encode PCP lease records")?;
+        self.state.put(STATE_NAMESPACE, LEASE_STATE_KEY, &value)
+    }
+
+    fn lease_status(&self) -> Result<Vec<NatLeaseStatus>> {
+        let active = self.active_exposures()?;
+        let records = self.lease_records()?;
+        let now = unix_time_seconds();
+        Ok(active
+            .into_iter()
+            .map(|exposure_id| {
+                let record = records.get(&exposure_id);
+                let expires_at_unix = record.and_then(|record| record.expires_at_unix);
+                let state = match record {
+                    Some(record) if record.renewal_pending => NatLeaseState::ExpiryUnknown,
+                    Some(_) if expires_at_unix.is_some_and(|expiration| expiration > now) => {
+                        NatLeaseState::Active
+                    }
+                    Some(_) if expires_at_unix.is_some() => NatLeaseState::RenewalRequired,
+                    _ => NatLeaseState::ExpiryUnknown,
+                };
+                NatLeaseStatus {
+                    exposure_id,
+                    expires_at_unix,
+                    state,
+                }
+            })
+            .collect())
+    }
 }
 
 #[async_trait]
 impl NatProvider for PcpNatProvider {
     fn prepare(&self, forwards: &[PortForward]) -> Result<()> {
+        if forwards.len() > MAX_MANAGED_MAPPINGS {
+            bail!("PCP mapping set exceeds its limit")
+        }
         let mut desired = BTreeSet::new();
         for forward in forwards {
             validate_forward(forward, self.config.client)?;
@@ -214,6 +280,19 @@ impl NatProvider for PcpNatProvider {
         let mut reconciliation = previous.clone();
         reconciliation.extend(desired.iter().cloned());
         self.store_active(&reconciliation)?;
+        let mut records = self.lease_records()?;
+        for id in &desired {
+            // Preserve the last confirmed timestamp as history while marking it unusable until
+            // the renewal is acknowledged; a lost response leaves expiry explicitly unknown.
+            records
+                .entry(id.clone())
+                .and_modify(|record| record.renewal_pending = true)
+                .or_insert(PcpLeaseRecord {
+                    expires_at_unix: None,
+                    renewal_pending: true,
+                });
+        }
+        self.store_lease_records(&records)?;
 
         for id in &desired {
             let forward = forwards
@@ -224,29 +303,48 @@ impl NatProvider for PcpNatProvider {
                 IpAddr::V4(address) => address,
                 IpAddr::V6(_) => unreachable!("prepare rejects non-IPv4 PCP addresses"),
             };
-            if let Err(error) = self.send_mapping(id, public_address, false).await {
-                // Only a positively received response proving that the gateway mapped a
-                // different address warrants immediate deletion. A timeout or malformed packet
-                // is ambiguous: MAP may have succeeded, so preserve the durable reconciliation
-                // record and let a retry or transaction compensation reuse the same nonce.
-                if error.downcast_ref::<PcpPublicAddressMismatch>().is_some() {
-                    let cleanup = self.send_mapping(id, Ipv4Addr::UNSPECIFIED, true).await;
-                    return match cleanup {
-                        Ok(()) => Err(error),
-                        Err(cleanup) => {
-                            Err(error
-                                .context(format!("PCP mapping cleanup also failed: {cleanup:#}")))
-                        }
-                    };
+            // PCP starts the granted lifetime at the gateway, before its response reaches us.
+            // Use request-start time so response latency can only make the displayed deadline
+            // conservative, never later than the gateway's actual lease expiry.
+            let request_started_at = unix_time_seconds();
+            let granted_lifetime = match self.send_mapping(id, public_address, false).await {
+                Ok(lifetime) => lifetime,
+                Err(error) => {
+                    // Only a positively received response proving that the gateway mapped a
+                    // different address warrants immediate deletion. A timeout or malformed packet
+                    // is ambiguous: MAP may have succeeded, so preserve the durable reconciliation
+                    // record and let a retry or transaction compensation reuse the same nonce.
+                    if error.downcast_ref::<PcpPublicAddressMismatch>().is_some() {
+                        let cleanup = self.send_mapping(id, Ipv4Addr::UNSPECIFIED, true).await;
+                        return match cleanup {
+                            Ok(_) => Err(error),
+                            Err(cleanup) => Err(error
+                                .context(format!("PCP mapping cleanup also failed: {cleanup:#}"))),
+                        };
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
+            };
+            records.insert(
+                id.clone(),
+                PcpLeaseRecord {
+                    expires_at_unix: Some(
+                        request_started_at.saturating_add(u64::from(granted_lifetime)),
+                    ),
+                    renewal_pending: false,
+                },
+            );
+            self.store_lease_records(&records)?;
         }
         for id in previous.difference(&desired) {
             // Deletion is keyed by the stable nonce and local port. The gateway's returned
             // external address can be unspecified on lifetime-zero replies.
             self.send_mapping(id, Ipv4Addr::UNSPECIFIED, true).await?;
+            records.remove(id);
+            self.store_lease_records(&records)?;
         }
+        records.retain(|id, _| desired.contains(id));
+        self.store_lease_records(&records)?;
         self.store_active(&desired)?;
         Ok(())
     }
@@ -259,9 +357,20 @@ impl NatProvider for PcpNatProvider {
         self.apply(previous_forwards).await
     }
 
+    fn lease_status(&self) -> Result<Vec<NatLeaseStatus>> {
+        PcpNatProvider::lease_status(self)
+    }
+
     fn id(&self) -> &'static str {
         "router.pcp"
     }
+}
+
+fn unix_time_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
 }
 
 fn validate_forward(forward: &PortForward, client: Ipv4Addr) -> Result<()> {
@@ -338,7 +447,7 @@ fn validate_response(
     nonce: [u8; 12],
     expected_public_address: Ipv4Addr,
     delete: bool,
-) -> Result<()> {
+) -> Result<u32> {
     if response.len() != RESPONSE_LEN
         || response[0] != PCP_VERSION
         || response[1] != (0x80 | PCP_MAP_OPCODE)
@@ -362,7 +471,7 @@ fn validate_response(
     if (delete && lifetime != 0) || (!delete && lifetime == 0) || lifetime > LEASE_SECONDS {
         bail!("PCP gateway returned an unexpected mapping lifetime")
     }
-    Ok(())
+    Ok(lifetime)
 }
 
 #[cfg(test)]
@@ -494,6 +603,10 @@ mod tests {
         invalid = forward("private-public-address");
         invalid.public_address = "192.168.1.10".parse().unwrap();
         assert!(provider.apply(vec![invalid]).await.is_err());
+        let excessive = (0..=MAX_MANAGED_MAPPINGS)
+            .map(|index| forward(&format!("exposure-{index}")))
+            .collect::<Vec<_>>();
+        assert!(provider.prepare(&excessive).is_err());
         gateway.await.unwrap();
     }
 
@@ -554,6 +667,11 @@ mod tests {
             provider.active_exposures().unwrap(),
             BTreeSet::from(["media".into()])
         );
+        assert_eq!(
+            provider.lease_status().unwrap()[0].state,
+            NatLeaseState::Active,
+            "a successful idempotent retry records the acknowledged lease"
+        );
     }
 
     #[tokio::test]
@@ -572,6 +690,19 @@ mod tests {
         });
         let state = StateStore::open(":memory:").unwrap();
         let provider = PcpNatProvider::for_loopback_test(config(), state, address.port());
+        let previously_confirmed_expiration = unix_time_seconds().saturating_add(3_600);
+        provider
+            .store_active(&BTreeSet::from(["media".to_owned()]))
+            .unwrap();
+        provider
+            .store_lease_records(&std::collections::BTreeMap::from([(
+                "media".to_owned(),
+                PcpLeaseRecord {
+                    expires_at_unix: Some(previously_confirmed_expiration),
+                    renewal_pending: false,
+                },
+            )]))
+            .unwrap();
 
         let error = provider.apply(vec![forward("media")]).await.unwrap_err();
 
@@ -585,6 +716,16 @@ mod tests {
         assert_eq!(
             provider.active_exposures().unwrap(),
             BTreeSet::from(["media".into()])
+        );
+        assert_eq!(
+            provider.lease_status().unwrap()[0].state,
+            NatLeaseState::ExpiryUnknown,
+            "a lost acknowledgement must never leave an apparently valid old expiry"
+        );
+        assert_eq!(
+            provider.lease_status().unwrap()[0].expires_at_unix,
+            Some(previously_confirmed_expiration),
+            "retain the last confirmed expiry as history while marking it unknown"
         );
     }
 
@@ -633,7 +774,7 @@ mod tests {
                 let (length, peer) = gateway.recv_from(&mut request).await.unwrap();
                 assert_eq!(length, REQUEST_LEN);
                 requests.push(request);
-                let lifetime = if index == 0 { 1 } else { LEASE_SECONDS };
+                let lifetime = if index == 0 { 2 } else { LEASE_SECONDS };
                 let response = response_for(&request, "203.0.113.10".parse().unwrap(), lifetime);
                 gateway.send_to(&response, peer).await.unwrap();
             }
@@ -643,11 +784,23 @@ mod tests {
         let provider = PcpNatProvider::for_loopback_test(config(), state, address.port());
 
         provider.apply(vec![forward("media")]).await.unwrap();
+        let first_status = provider.lease_status().unwrap();
+        assert_eq!(first_status.len(), 1);
+        assert_eq!(first_status[0].exposure_id, "media");
+        assert_eq!(first_status[0].state, NatLeaseState::Active);
+        let first_expiration = first_status[0].expires_at_unix.unwrap();
         // The gateway may grant less than the requested hour. Wait beyond this fixture's
-        // one-second lease so the next explicit apply exercises recovery after expiry, not just
+        // two-second lease so the next explicit apply exercises recovery after expiry, not just
         // an immediate renewal of an active mapping.
-        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        assert_eq!(
+            provider.lease_status().unwrap()[0].state,
+            NatLeaseState::RenewalRequired
+        );
         provider.apply(vec![forward("media")]).await.unwrap();
+        let renewed_status = provider.lease_status().unwrap();
+        assert_eq!(renewed_status[0].state, NatLeaseState::Active);
+        assert!(renewed_status[0].expires_at_unix.unwrap() > first_expiration);
 
         let requests = worker.await.unwrap();
         assert_eq!(requests.len(), 2);

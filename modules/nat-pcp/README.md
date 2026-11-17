@@ -18,6 +18,13 @@ that are no longer represented by active external exposures. When the environmen
 absent, the end-to-end flow leaves router mappings untouched and the operator configures them
 manually.
 
+PCP leases are not renewed in the background. The external-exposure plan reports each managed
+mapping as `active`, `renewal_required`, or `expiry_unknown` with the last gateway-confirmed
+expiration time. Use the **Renew router mappings** operation (`apply_nat`) to renew/reconcile the
+complete desired set manually. It uses the same `network.exposure.apply` ACL capability and is
+audited by the normal plugin-operation boundary. A lost or malformed gateway acknowledgement
+marks the affected expiry unknown; the provider does not present stale lease metadata as current.
+
 There is no gateway discovery. The provider binds to the configured client address and sends
 PCP v2 to UDP 5351 on the configured gateway. It refuses anything except HomeKhelper exposure
 IDs mapped as TCP 443 to TCP 443 on that exact client address. It never requests a port range or

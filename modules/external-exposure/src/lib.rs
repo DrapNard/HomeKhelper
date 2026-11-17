@@ -150,10 +150,28 @@ pub struct DnsTarget {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NatLeaseState {
+    Active,
+    RenewalRequired,
+    ExpiryUnknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NatLeaseStatus {
+    pub exposure_id: String,
+    pub expires_at_unix: Option<u64>,
+    pub state: NatLeaseState,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ExposurePlan {
     pub nat_provider: String,
     pub firewall_provider: String,
     pub public_dns_provider: String,
+    /// Current lease status for configured NAT mappings. Providers without leases return none.
+    #[serde(default)]
+    pub nat_lease_status: Vec<NatLeaseStatus>,
     pub port_forwards: Vec<PortForward>,
     pub firewall_bindings: Vec<ExternalFirewallBinding>,
     pub dns_targets: Vec<DnsTarget>,
@@ -175,6 +193,10 @@ pub trait NatProvider: Send + Sync {
     /// Restore a previously active complete set after another provider step fails.
     async fn compensate(&self, previous_forwards: Vec<PortForward>) -> Result<()> {
         self.apply(previous_forwards).await
+    }
+    /// Report bounded provider-owned lease state without contacting the router.
+    fn lease_status(&self) -> Result<Vec<NatLeaseStatus>> {
+        Ok(Vec::new())
     }
     fn id(&self) -> &'static str;
 }
@@ -578,6 +600,7 @@ impl ExternalExposurePlugin {
                 .integration
                 .public_dns_provider_id()
                 .unwrap_or_else(|| "dns.unconfigured".into()),
+            nat_lease_status: self.nat.lease_status()?,
             port_forwards: forwards,
             firewall_bindings,
             dns_targets: dns,
@@ -716,7 +739,7 @@ impl Plugin for ExternalExposurePlugin {
             PluginOperation { id: "preflight_upsert".into(), title: "Check external exposure intent".into(), description: "Validate an external exposure intent without storing or publishing it.".into(), kind: OperationKind::Query, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","external_port":443,"proxy_port":443,"protocol":"tcp"}) },
             PluginOperation { id: "remove".into(), title: "Remove external exposure".into(), description: "Remove one exposure intent.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
             PluginOperation { id: "plan".into(), title: "Preview external exposure plan".into(), description: "Show the exact router port forwards and public DNS targets that match the configured ExternalTls publications.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "apply_nat".into(), title: "Apply router port forwards".into(), description: "Apply the complete reviewed port-forward set through the selected router provider.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "apply_nat".into(), title: "Renew router mappings".into(), description: "Manually renew or reconcile the complete reviewed port-forward set. PCP leases are not renewed in the background.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "apply_firewall".into(), title: "Apply host firewall rules".into(), description: "Apply the exact private-address TCP 443 rules through the explicitly enabled Linux firewall provider.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "rollback_firewall".into(), title: "Remove managed host firewall rules".into(), description: "Remove only HomeKhelper-managed external HTTPS host firewall rules; administrator-owned rules remain untouched.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "apply".into(), title: "Publish external service".into(), description: "Apply the selected reverse-proxy publication, optional PCP mapping, and public DNS record through configured providers.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos"}) },
@@ -1402,6 +1425,14 @@ mod tests {
         assert_eq!(plan["port_forwards"][0]["internal_port"], 443);
         assert_eq!(plan["firewall_provider"], "test.mock-firewall");
         assert_eq!(plan["firewall_bindings"][0]["port"], 443);
+        assert_eq!(plan["nat_lease_status"], serde_json::json!([]));
+        let renew = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "apply_nat")
+            .unwrap();
+        assert_eq!(renew.capability, "network.exposure.apply");
+        assert!(renew.title.to_ascii_lowercase().contains("renew"));
         plugin
             .invoke("apply_nat", serde_json::json!({}))
             .await
