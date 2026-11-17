@@ -51,6 +51,7 @@ const failures = new Map([
   ['provision_samba_account', 1],
   ['upsert_samba_account', 1],
   ['rotate_samba_account', 1],
+  ['set_samba_account_enabled', 1],
   ['remove_samba_account', 1],
 ]);
 
@@ -123,6 +124,11 @@ const context = vm.createContext({
         return input;
       case 'provision_samba_account':
         return { provisioned: input.username };
+      case 'set_samba_account_enabled':
+        accountPlans = accountPlans.map((plan) =>
+          plan.username === input.username ? { ...plan, enabled: input.enabled } : plan,
+        );
+        return { username: input.username, enabled: input.enabled };
       case 'rotate_samba_account':
         accountPlans = accountPlans.map((plan) =>
           plan.username === input.username
@@ -167,6 +173,37 @@ assert.equal(provision.disabled, false, 'failed provision remains retryable');
 assert.ok(messages.includes('simulated provision_samba_account failure'));
 await provision.onclick();
 assert.ok(messages.includes('Samba account password applied'));
+
+const disableFamily = byText('Disable login');
+assert.ok(disableFamily, 'enabled account exposes a disable action');
+await disableFamily.onclick();
+assert.equal(disableFamily.disabled, false, 'failed disable remains retryable');
+assert.ok(messages.includes('simulated set_samba_account_enabled failure'));
+await disableFamily.onclick();
+await render();
+assert.match(byText('Disabled · SecretStore key: family-samba').textContent, /^Disabled/);
+assert.equal(byText('Enable login').textContent, 'Enable login', 'disabled account can be enabled');
+assert.ok(
+  requests.some(
+    (request) =>
+      request.operation === 'set_samba_account_enabled' &&
+      request.input.username === 'family' &&
+      request.input.enabled === false,
+  ),
+  'disable action updates the Samba account state',
+);
+await byText('Enable login').onclick();
+await render();
+assert.match(byText('Enabled · SecretStore key: family-samba').textContent, /^Enabled/);
+assert.ok(
+  requests.some(
+    (request) =>
+      request.operation === 'set_samba_account_enabled' &&
+      request.input.username === 'family' &&
+      request.input.enabled === true,
+  ),
+  'enable action restores the Samba login',
+);
 
 let createForm = formFor('username');
 assert.ok(createForm, 'account plan creation is available in the page');
@@ -228,6 +265,8 @@ assert.ok(messages.includes('simulated remove_samba_account failure'));
 await remove.onclick();
 assert.ok(messages.includes('Samba login removed'));
 assert.deepEqual(confirmations, [
+  "Disable family's Samba login? Their local account and files will remain.",
+  "Disable family's Samba login? Their local account and files will remain.",
   'Remove guest from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.',
   'Remove guest from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.',
 ]);
@@ -255,4 +294,6 @@ assert.ok(
 );
 assert.equal(byText('guest'), undefined, 'removed Samba account disappears after list refresh');
 
-console.log('Samba account UI create, edit, provision, removal and failure flows passed.');
+console.log(
+  'Samba account UI create, edit, provision, enable/disable, removal and failure flows passed.',
+);

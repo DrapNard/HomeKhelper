@@ -486,6 +486,8 @@ assert.ok(source.includes('Owner UID and GID must be provided together.'));
 assert.ok(editor.includes('renderComposeProxyFields(item)'));
 assert.ok(editor.includes('currentRoutes.length'));
 assert.ok(editor.includes('pendingDefinitionChanges === 0'));
+assert.ok(editor.includes("composeInput.addEventListener('input', invalidateComposePreview)"));
+assert.ok(editor.includes('requestRevision !== previewRevision'));
 const preflightStart = source.indexOf('async function preflightComposeReconciliation(');
 const preflightEnd = source.indexOf(
   '\nasync function verifyComposeReconciliationApplied(',
@@ -509,11 +511,18 @@ const composeImportEnd = source.indexOf(
   composeImportStart,
 );
 const composeImport = source.slice(composeImportStart, composeImportEnd);
+assert.ok(composeImport.includes("const preview = document.createElement('section')"));
 assert.ok(
   composeImport.includes('let reconciliationPlan = null;'),
   'Compose import owns a local reconciliation plan instead of assigning an undeclared module binding',
 );
-assert.ok(composeImport.includes('reconcileComposeWorkloads(\n            reconciliationPlan'));
+assert.ok(composeImport.includes('reconcileComposeWorkloads(\n            planToApply'));
+assert.ok(composeImport.includes("chooser.addEventListener('change', invalidateComposePreview)"));
+assert.ok(composeImport.includes("runtime.addEventListener('change', invalidateComposePreview)"));
+assert.ok(
+  composeImport.includes("prefixInput.addEventListener('input', invalidateComposePreview)"),
+);
+assert.ok(composeImport.includes('requestRevision !== previewRevision'));
 assert.ok(composeImport.includes('will create the managed stack'));
 assert.ok(composeImport.includes('do not share one declared network'));
 
@@ -878,4 +887,65 @@ assert.deepEqual(compressionEvents, [
   'containers.docker/set_managed_volume_compression',
 ]);
 
-console.log('Installed Compose edit, confirmation, preflight, and post-check tests passed.');
+const inspectionStart = source.indexOf('function composeFailureInspectionRows(');
+const inspectionEnd = source.indexOf(
+  '\n// Stack metadata is intentionally separate',
+  inspectionStart,
+);
+assert.ok(inspectionStart >= 0 && inspectionEnd > inspectionStart);
+const inspectionContext = vm.createContext({
+  stackWorkloadRuntimeStatus(inventory, workloadId) {
+    const workload = inventory.find((item) => item.id === workloadId);
+    if (!workload) return 'missing';
+    if (!['running', 'stopped'].includes(workload.status)) throw new Error('unknown runtime state');
+    return workload.status;
+  },
+});
+vm.runInContext(source.slice(inspectionStart, inspectionEnd), inspectionContext);
+assert.deepEqual(
+  JSON.parse(
+    JSON.stringify(
+      inspectionContext.composeFailureInspectionRows([{ id: 'media-web' }], {
+        stackId: 'media',
+        catalog: { available: true, value: [{ id: 'media-web' }] },
+        apps: { available: true, value: [] },
+        stacks: { available: true, value: [{ id: 'media', app_ids: ['media-web'] }] },
+        runtime: { available: true, value: [{ id: 'media-web', status: 'stopped' }] },
+      }),
+    ),
+  ),
+  [
+    {
+      id: 'media-web',
+      runtime: 'stopped',
+      catalog: 'present',
+      launcher: 'missing',
+      membership: 'member',
+    },
+  ],
+  'post-failure inspection reports read-only runtime, catalog, launcher, and stack membership state',
+);
+assert.equal(
+  inspectionContext.composeFailureInspectionRows([{ id: 'media-web' }], {
+    stackId: 'media',
+    catalog: { available: false },
+    apps: { available: false },
+    stacks: { available: false },
+    runtime: { available: false },
+  })[0].runtime,
+  'unknown',
+  'unavailable providers are reported as unknown, never guessed as missing',
+);
+const composeEditorStart = source.indexOf('async function renderInstalledStackComposeEditor(');
+const composeEditorEnd = source.indexOf(
+  '\nfunction renderComposeImportEditor(',
+  composeEditorStart,
+);
+const composeEditor = source.slice(composeEditorStart, composeEditorEnd);
+assert.ok(composeEditor.includes("recoveryButton.textContent = 'Inspect current state'"));
+assert.ok(composeEditor.includes('recoveryButton.hidden = false'));
+assert.ok(composeEditor.includes('apply.disabled = true;'));
+
+console.log(
+  'Installed Compose edit, confirmation, preflight, post-check, and recovery inspection tests passed.',
+);

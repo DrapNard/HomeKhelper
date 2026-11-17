@@ -102,12 +102,54 @@ def main() -> None:
                       'updated SecretStore reference',
                     );
 
-                    const expectedConfirmation = `Remove ${{{json.dumps(account)}}} from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.`;
+                    const disableConfirmation = `Disable ${{{json.dumps(account)}}}'s Samba login? Their local account and files will remain.`;
+                    const removeConfirmation = `Remove ${{{json.dumps(account)}}} from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.`;
                     const confirmations = [];
                     window.confirm = message => {{
                       confirmations.push(message);
-                      return message === expectedConfirmation;
+                      return message === disableConfirmation || message === removeConfirmation;
                     }};
+                    const disable = [...card.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Disable login');
+                    if (!disable) throw new Error('Samba account disable action is missing');
+                    disable.click();
+                    card = await waitFor(
+                      () => {{
+                        const candidate = findAccountCard();
+                        return candidate && [...candidate.querySelectorAll('button')]
+                          .some(button => button.textContent.trim() === 'Enable login') ? candidate : null;
+                      }},
+                      'disabled Samba login',
+                    );
+                    const disabledList = await fetch('/api/v1/plugins/shares.core/operations/list_samba_accounts', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json', 'x-csrf-token': session.csrf_token}},
+                      body: '{{}}',
+                    }});
+                    const disabledPlans = disabledList.ok ? await disabledList.json() : [];
+                    if (disabledList.status !== 200 || !disabledPlans.some(plan => plan.username === {json.dumps(account)} && plan.enabled === false)) {{
+                      throw new Error('disabled account state was not persisted');
+                    }}
+                    const enable = [...card.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Enable login');
+                    enable.click();
+                    card = await waitFor(
+                      () => {{
+                        const candidate = findAccountCard();
+                        return candidate && [...candidate.querySelectorAll('button')]
+                          .some(button => button.textContent.trim() === 'Disable login') ? candidate : null;
+                      }},
+                      'enabled Samba login',
+                    );
+                    const enabledList = await fetch('/api/v1/plugins/shares.core/operations/list_samba_accounts', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json', 'x-csrf-token': session.csrf_token}},
+                      body: '{{}}',
+                    }});
+                    const enabledPlans = enabledList.ok ? await enabledList.json() : [];
+                    if (enabledList.status !== 200 || !enabledPlans.some(plan => plan.username === {json.dumps(account)} && plan.enabled === true)) {{
+                      throw new Error('enabled account state was not persisted');
+                    }}
                     const remove = [...card.querySelectorAll('button')]
                       .find(button => button.textContent.trim() === 'Remove Samba login');
                     if (!remove) throw new Error('Samba account removal action is missing');
@@ -123,7 +165,8 @@ def main() -> None:
                       login: login.status,
                       createVisible: true,
                       rotatedReferenceVisible: true,
-                      removalConfirmationMatched: confirmations.length === 1 && confirmations[0] === expectedConfirmation,
+                      enableDisableConfirmed: confirmations.length === 1 && confirmations[0] === disableConfirmation,
+                      removalConfirmationMatched: confirmations.length === 2 && confirmations[1] === removeConfirmation,
                       removedFromApi: listed.status === 200 && !plans.some(plan => plan.username === {json.dumps(account)}),
                     }});
                 }})()""",
@@ -134,12 +177,13 @@ def main() -> None:
             "login": 200,
             "createVisible": True,
             "rotatedReferenceVisible": True,
+            "enableDisableConfirmed": True,
             "removalConfirmationMatched": True,
             "removedFromApi": True,
         }
         if result != expected:
             raise RuntimeError(f"Samba account browser flow failed: {result}")
-        print("Samba account browser create, SecretStore reference edit and removal passed.")
+        print("Samba account browser create, reference rotation, enable/disable and removal passed.")
     finally:
         if devtools is not None:
             devtools.close()

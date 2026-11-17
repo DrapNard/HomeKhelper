@@ -199,6 +199,8 @@ async function createUserFlow() {
 async function userEditDeleteFlow() {
   const requests = [];
   const confirmations = [];
+  const toasts = [];
+  let loseNextUserPatchResponse = false;
   let currentUser = {
     username: 'casey',
     display_name: 'Casey',
@@ -221,6 +223,7 @@ async function userEditDeleteFlow() {
       },
     },
     serverGroups: [],
+    renderServerUsers() {},
     renderServerGroups() {},
     json: async (url, options = {}) => {
       requests.push([url, options]);
@@ -230,6 +233,10 @@ async function userEditDeleteFlow() {
         if (Object.hasOwn(update, 'enabled')) currentUser.enabled = update.enabled;
         if (Object.hasOwn(update, 'administrator')) {
           currentUser.roles = update.administrator ? ['administrator'] : [];
+        }
+        if (loseNextUserPatchResponse) {
+          loseNextUserPatchResponse = false;
+          throw new Error('The response was lost after the server committed the update.');
         }
         return currentUser;
       }
@@ -246,11 +253,11 @@ async function userEditDeleteFlow() {
       openedEditor = args;
     },
     openPasswordReset() {},
-    toast() {},
+    toast: (message) => toasts.push(message),
     errorMessage: (error) => error.message,
   });
   vm.runInContext(
-    `${functionSource('focusAdminRowAction')}\n${functionSource('focusAdminNamedAction')}\n${asyncFunctionSource('refreshServerDirectory')}\n${functionSource('renderServerUsers')}\nthis.render = renderServerUsers`,
+    `${functionSource('focusAdminRowAction')}\n${functionSource('focusAdminNamedAction')}\n${asyncFunctionSource('refreshServerDirectory')}\n${asyncFunctionSource('patchUserAndConfirm')}\n${functionSource('renderServerUsers')}\nthis.render = renderServerUsers`,
     context,
   );
   context.render([currentUser]);
@@ -268,8 +275,15 @@ async function userEditDeleteFlow() {
     confirmations.push(message);
     return true;
   };
+  loseNextUserPatchResponse = true;
   await controls[3].onclick();
   assert.deepEqual(JSON.parse(requests[0][1].body), { administrator: true });
+  assert.deepEqual(currentUser.roles, ['administrator']);
+  assert.equal(
+    toasts.at(-1),
+    'Administrator access granted',
+    'a lost response after committing a role change is confirmed from fresh server state',
+  );
   assert.match(confirmations[0], /full administrator access/);
   controls = root.children[1].children[1].children;
   assert.equal(controls[3].textContent, 'Remove administrator');
@@ -362,7 +376,12 @@ async function partialGroupMembershipSaveReloadsCurrentState() {
     ['alice', { checked: true }],
     ['bob', { checked: true }],
   ]);
-  const dialog = { dataset: { group: 'family' }, close() { this.closed = true; } };
+  const dialog = {
+    dataset: { group: 'family' },
+    close() {
+      this.closed = true;
+    },
+  };
   dialog.showModal = () => {
     dialog.open = true;
   };
@@ -824,7 +843,12 @@ async function appGrantPartialFailureReloadsAndCanRetry() {
   };
   const error = new ElementStub();
   error.hidden = true;
-  const dialog = { closed: false, close() { this.closed = true; } };
+  const dialog = {
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  };
   let failWorkspaceGrant = true;
   const context = vm.createContext({
     document: {
@@ -863,7 +887,11 @@ async function appGrantPartialFailureReloadsAndCanRetry() {
   );
 
   await context.handler({ currentTarget: form, preventDefault() {} });
-  assert.equal(rules.length, 1, 'the first app rule was persisted before the workspace write failed');
+  assert.equal(
+    rules.length,
+    1,
+    'the first app rule was persisted before the workspace write failed',
+  );
   assert.equal(rules[0].resource, 'app:media');
   assert.equal(dialog.closed, false, 'the incomplete grant remains editable');
   assert.match(error.textContent, /App access was saved, but Apps workspace access was not/);
@@ -897,7 +925,12 @@ async function aclGrantResponseLossIsVerifiedFromServer() {
   };
   const error = new ElementStub();
   error.hidden = true;
-  const dialog = { closed: false, close() { this.closed = true; } };
+  const dialog = {
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  };
   const toasts = [];
   const context = vm.createContext({
     document: {
@@ -1077,7 +1110,11 @@ async function adminUserGroupAppFileAclJourney() {
     membershipCtx,
   );
   await membershipCtx.submit({ currentTarget: membershipForm, preventDefault() {} });
-  assert.deepEqual(state.users[0].groups, ['family'], 'the user membership form updates the API state');
+  assert.deepEqual(
+    state.users[0].groups,
+    ['family'],
+    'the user membership form updates the API state',
+  );
 
   const userRoot = new ElementStub();
   const roleCtx = vm.createContext({
@@ -1088,7 +1125,10 @@ async function adminUserGroupAppFileAclJourney() {
     window: { confirm: () => true },
     serverGroups: clone(state.groups),
     json: api,
-    refreshServerDirectory: async () => ({ users: clone(state.users), groups: clone(state.groups) }),
+    refreshServerDirectory: async () => ({
+      users: clone(state.users),
+      groups: clone(state.groups),
+    }),
     openMembershipEditor() {},
     openPasswordReset() {},
     openDirectoryDisplayNameEditor() {},
@@ -1096,13 +1136,19 @@ async function adminUserGroupAppFileAclJourney() {
     toast() {},
     errorMessage: (reason) => reason.message,
   });
-  vm.runInContext(`${functionSource('renderServerUsers')}\nthis.render = renderServerUsers;`, roleCtx);
+  vm.runInContext(
+    `${asyncFunctionSource('patchUserAndConfirm')}\n${functionSource('renderServerUsers')}\nthis.render = renderServerUsers;`,
+    roleCtx,
+  );
   roleCtx.render(clone(state.users));
   const promote = userRoot.children[1].children[1].children.find((button) =>
     button.textContent.includes('administrator'),
   );
   await promote.onclick();
-  assert.ok(state.users[0].roles.includes('administrator'), 'role action updates the same user record');
+  assert.ok(
+    state.users[0].roles.includes('administrator'),
+    'role action updates the same user record',
+  );
 
   const aclForm = {
     dataset: { ensureAppsWorkspace: 'true' },
@@ -1568,7 +1614,10 @@ async function filePermissionRulesHaveIndependentIds() {
     filePolicyRuleApplies: () => false,
     openRuleDialog: (seed) => seeds.push(seed),
   });
-  vm.runInContext(`${asyncFunctionSource('openFileProperties')}\nthis.open = openFileProperties;`, context);
+  vm.runInContext(
+    `${asyncFunctionSource('openFileProperties')}\nthis.open = openFileProperties;`,
+    context,
+  );
 
   const file = { name: 'shared.txt', directory: false, bytes: 12, modified_unix: 0 };
   await context.open('family/shared.txt', file);
@@ -1694,9 +1743,15 @@ for (const evidence of [
   "rule.resource === 'app:browser-e2e-user-access'",
   '"visible": ["browser-e2e-access", "browser-e2e-user-access"]',
 ]) {
-  assert.ok(browserFlow.includes(evidence), `the same authenticated browser run asserts ${evidence}`);
+  assert.ok(
+    browserFlow.includes(evidence),
+    `the same authenticated browser run asserts ${evidence}`,
+  );
 }
-assert.ok(browserFlow.includes('return result\n    finally:'), 'normal-user results are returned after checking each profile');
+assert.ok(
+  browserFlow.includes('return result\n    finally:'),
+  'normal-user results are returned after checking each profile',
+);
 const adminAclFlowOrder = [
   'const rolePromotionSaved',
   'const roleDemotionSaved',
@@ -1708,7 +1763,9 @@ const adminAclFlowOrder = [
   'admin_acl_acceptance = {',
 ].map((marker) => browserFlow.indexOf(marker));
 assert.ok(
-  adminAclFlowOrder.every((position, index) => position >= 0 && (index === 0 || position > adminAclFlowOrder[index - 1])),
+  adminAclFlowOrder.every(
+    (position, index) => position >= 0 && (index === 0 || position > adminAclFlowOrder[index - 1]),
+  ),
   'one authenticated browser run performs role, membership, app grants, file ACL, then normal-user checks',
 );
 assert.ok(
@@ -1743,9 +1800,13 @@ assert.ok(migrationFlowStart >= 0 && migrationFlowEnd > migrationFlowStart);
 const storageMigrationFlow = app.slice(migrationFlowStart, migrationFlowEnd);
 const migrationPreflight = storageMigrationFlow.indexOf('preflightComposeReconciliation(');
 const migrationElevation = storageMigrationFlow.indexOf('await confirmAdministratorElevation()');
-const networkMutation = storageMigrationFlow.indexOf("pluginOperation(runtimePlugin, 'ensure_network'");
+const networkMutation = storageMigrationFlow.indexOf(
+  "pluginOperation(runtimePlugin, 'ensure_network'",
+);
 assert.ok(
-  migrationPreflight >= 0 && migrationElevation > migrationPreflight && networkMutation > migrationElevation,
+  migrationPreflight >= 0 &&
+    migrationElevation > migrationPreflight &&
+    networkMutation > migrationElevation,
   'Compose volume migration completes read-only preflight and fresh elevation before creating networks',
 );
 assert.ok(storageMigrationFlow.includes('updateCatalogWorkloadWithRollback('));
@@ -1755,7 +1816,9 @@ const catalogUpdateEnd = app.indexOf('\nfunction ', catalogUpdateStart);
 assert.ok(catalogUpdateStart >= 0 && catalogUpdateEnd > catalogUpdateStart);
 const catalogUpdateFlow = app.slice(catalogUpdateStart, catalogUpdateEnd);
 const storageCopyPreflight = catalogUpdateFlow.indexOf("'preflight_managed_volume_copy'");
-const elevationBeforeReplacement = catalogUpdateFlow.indexOf('await confirmAdministratorElevation()');
+const elevationBeforeReplacement = catalogUpdateFlow.indexOf(
+  'await confirmAdministratorElevation()',
+);
 const catalogWorkloadStop = catalogUpdateFlow.indexOf("pluginOperation(runtimePlugin, 'stop'");
 assert.ok(
   storageCopyPreflight >= 0 &&

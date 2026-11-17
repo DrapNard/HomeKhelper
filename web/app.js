@@ -1978,6 +1978,22 @@ function renderGenerationJobs(root, jobs) {
     status.textContent = `${job.state}${job.activate ? ' · activation requested' : ' · install only'}${job.message ? ` · ${job.message}` : ''}`;
     details.append(id, status);
     row.append(details);
+    if (job.state === 'installing') {
+      const resume = settingsLaunchButton('Resume deployment', async () => {
+        resume.disabled = true;
+        try {
+          await json(`/api/v1/generations/jobs/${encodeURIComponent(job.id)}/start`, {
+            method: 'POST',
+          });
+          renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+        } catch (error) {
+          resume.disabled = false;
+          toast(errorMessage(error, 'Deployment could not be resumed.'));
+        }
+      });
+      resume.setAttribute('aria-label', `Resume deployment ${job.id}`);
+      row.append(resume);
+    }
     root.append(row);
   }
 }
@@ -2866,6 +2882,25 @@ function focusAdminNamedAction(root, datasetKey, value, label) {
   focusAdminRowAction(root, index, label);
 }
 
+async function patchUserAndConfirm(username, patch, matchesPatch) {
+  let mutationError = null;
+  try {
+    await json(`/api/v1/users/${encodeURIComponent(username)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  } catch (error) {
+    mutationError = error;
+  }
+
+  const directory = await refreshServerDirectory();
+  if (mutationError) {
+    const updatedUser = directory.users.find((user) => user.username === username);
+    if (!updatedUser || !matchesPatch(updatedUser)) throw mutationError;
+  }
+}
+
 function focusAdminError(error) {
   error.setAttribute('tabindex', '-1');
   error.focus();
@@ -2934,12 +2969,12 @@ function renderServerUsers(users) {
         return;
       }
       try {
-        await json(`/api/v1/users/${encodeURIComponent(user.username)}`, {
-          method: 'PATCH',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ enabled: !user.enabled }),
-        });
-        await refreshServerDirectory();
+        const nextEnabled = !user.enabled;
+        await patchUserAndConfirm(
+          user.username,
+          { enabled: nextEnabled },
+          (updatedUser) => updatedUser.enabled === nextEnabled,
+        );
         focusAdminNamedAction(
           root,
           'username',
@@ -2967,12 +3002,11 @@ function renderServerUsers(users) {
         : `Remove administrator access from ${user.username}?`;
       if (!window.confirm(message)) return;
       try {
-        await json(`/api/v1/users/${encodeURIComponent(user.username)}`, {
-          method: 'PATCH',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ administrator: nextAdministrator }),
-        });
-        await refreshServerDirectory();
+        await patchUserAndConfirm(
+          user.username,
+          { administrator: nextAdministrator },
+          (updatedUser) => updatedUser.roles.includes('administrator') === nextAdministrator,
+        );
         focusAdminNamedAction(
           root,
           'username',
@@ -5427,10 +5461,7 @@ function openFileContextMenu(event, root, entry, path, invoker = null) {
     },
     true,
   );
-  const maxX = window.innerWidth - 220;
-  const maxY = window.innerHeight - 230;
-  menu.style.left = `${Math.max(8, Math.min(event.clientX, maxX))}px`;
-  menu.style.top = `${Math.max(8, Math.min(event.clientY, maxY))}px`;
+  positionFileContextMenu(menu, event.clientX, event.clientY);
   menu.onkeydown = (keyEvent) => {
     if (keyEvent.key === 'Escape') {
       keyEvent.preventDefault();
@@ -5447,8 +5478,19 @@ function openFileContextMenu(event, root, entry, path, invoker = null) {
     keyEvent.preventDefault();
     items[destination].focus();
   };
-  menu.hidden = false;
   menu.querySelector('button')?.focus();
+}
+
+function positionFileContextMenu(menu, clientX, clientY) {
+  menu.hidden = false;
+  // Measure the fully rendered menu instead of assuming every file has the same number of
+  // actions. A long menu near the bottom of a phone viewport must remain entirely reachable.
+  const bounds = menu.getBoundingClientRect();
+  const margin = 8;
+  const maxX = Math.max(margin, window.innerWidth - bounds.width - margin);
+  const maxY = Math.max(margin, window.innerHeight - bounds.height - margin);
+  menu.style.left = `${Math.max(margin, Math.min(clientX, maxX))}px`;
+  menu.style.top = `${Math.max(margin, Math.min(clientY, maxY))}px`;
 }
 
 function policyPatternMatches(pattern, resource) {
@@ -7157,6 +7199,42 @@ function stackWorkloadRuntimeStatus(inventory, workloadId) {
   const workloadNames = parseRuntimeContainerNames(inventory);
   if (!workloadNames.includes(workloadId)) return 'missing';
   return parseRuntimeContainerState(inventory, workloadId);
+}
+
+function composeFailureInspectionRows(actions, snapshot) {
+  if (!Array.isArray(actions)) return [];
+  const recordState = (result, records) => {
+    if (!result?.available || !Array.isArray(result.value)) return 'unknown';
+    return result.value.some((record) => record?.id === records) ? 'present' : 'missing';
+  };
+  return actions.map((action) => {
+    let runtime = 'unknown';
+    if (snapshot.runtime?.available) {
+      try {
+        runtime = stackWorkloadRuntimeStatus(snapshot.runtime.value, action.id);
+      } catch {
+        runtime = 'unknown';
+      }
+    }
+    let membership = 'unknown';
+    if (snapshot.stacks?.available && Array.isArray(snapshot.stacks.value)) {
+      const installedStack = snapshot.stacks.value.find(
+        (candidate) => candidate?.id === (action.stackId || snapshot.stackId),
+      );
+      membership = installedStack
+        ? installedStack.app_ids?.includes(action.id)
+          ? 'member'
+          : 'not a member'
+        : 'stack missing';
+    }
+    return {
+      id: action.id,
+      runtime,
+      catalog: recordState(snapshot.catalog, action.id),
+      launcher: recordState(snapshot.apps, action.id),
+      membership,
+    };
+  });
 }
 
 // Stack metadata is intentionally separate from runtime state. This page makes that boundary
@@ -11578,6 +11656,68 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
   const feedback = document.createElement('p');
   feedback.className = 'ui-alert ui-alert--danger';
   feedback.hidden = true;
+  const recoveryPanel = document.createElement('section');
+  recoveryPanel.className = 'manager-form';
+  recoveryPanel.hidden = true;
+  const recoveryTitle = document.createElement('h3');
+  recoveryTitle.textContent = 'Read-only recovery check';
+  const recoveryHint = document.createElement('p');
+  recoveryHint.className = 'hint';
+  recoveryHint.textContent =
+    'This check reads the runtime and HomeKhelper records. It does not change workloads. Review the result, then run Preview changes again before retrying.';
+  const recoveryResult = document.createElement('div');
+  recoveryResult.setAttribute('aria-live', 'polite');
+  const recoveryButton = document.createElement('button');
+  recoveryButton.type = 'button';
+  recoveryButton.className = 'ui-button ui-button--secondary';
+  recoveryButton.textContent = 'Inspect current state';
+  recoveryButton.hidden = true;
+  recoveryButton.onclick = async () => {
+    recoveryButton.disabled = true;
+    recoveryResult.replaceChildren();
+    const loading = document.createElement('p');
+    loading.className = 'hint';
+    loading.textContent = 'Reading HomeKhelper and runtime state…';
+    recoveryResult.append(loading);
+    const runtimePlugin = runtimePluginId(stack.runtime);
+    const [catalogResult, appsResult, stacksResult, inventoryResult] = await Promise.allSettled([
+      pluginOperation('apps.core', 'list_catalog', {}),
+      pluginOperation('apps.core', 'list', {}),
+      pluginOperation('apps.core', 'list_stacks', {}),
+      pluginOperation(runtimePlugin, 'list', {}),
+    ]);
+    const settled = (result) =>
+      result.status === 'fulfilled'
+        ? { available: true, value: result.value }
+        : { available: false, value: null };
+    const stateRows = composeFailureInspectionRows(reconciliationPlan?.actions || [], {
+      catalog: settled(catalogResult),
+      apps: settled(appsResult),
+      stacks: settled(stacksResult),
+      runtime: settled(inventoryResult),
+      stackId: stack.id,
+    });
+    recoveryResult.replaceChildren();
+    if (!stateRows.length) {
+      const empty = document.createElement('p');
+      empty.className = 'hint';
+      empty.textContent = 'No workload actions are available to inspect. Run a fresh preview.';
+      recoveryResult.append(empty);
+    }
+    for (const state of stateRows) {
+      const row = document.createElement('article');
+      row.className = 'ui-card';
+      const heading = document.createElement('strong');
+      heading.textContent = state.id;
+      const details = document.createElement('p');
+      details.className = 'hint';
+      details.textContent = `Runtime: ${state.runtime} · Catalog: ${state.catalog} · Launcher: ${state.launcher} · Stack membership: ${state.membership}`;
+      row.append(heading, details);
+      recoveryResult.append(row);
+    }
+    recoveryButton.disabled = false;
+  };
+  recoveryPanel.append(recoveryTitle, recoveryHint, recoveryResult);
   const previewButton = document.createElement('button');
   previewButton.type = 'button';
   previewButton.className = 'ui-button ui-button--secondary';
@@ -11602,9 +11742,30 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
   apply.className = 'ui-button ui-button--primary';
   apply.textContent = 'Apply stack changes';
   apply.disabled = true;
+  let previewRevision = 0;
+  const invalidateComposePreview = () => {
+    previewRevision += 1;
+    reconciliationPlan = null;
+    pendingProxyConfigurations = new Map();
+    pendingLauncherInputs = new Map();
+    pendingRemovalInputs = [];
+    pendingDefinitionChanges = 0;
+    preview.replaceChildren();
+    preview.hidden = true;
+    apply.disabled = true;
+    feedback.hidden = true;
+    previewButton.disabled = false;
+  };
+  composeInput.addEventListener('input', invalidateComposePreview);
 
   previewButton.onclick = async () => {
     if (!form.reportValidity()) return;
+    const requestRevision = ++previewRevision;
+    recoveryPanel.hidden = true;
+    recoveryResult.replaceChildren();
+    reconciliationPlan = null;
+    preview.replaceChildren();
+    preview.hidden = true;
     previewButton.disabled = true;
     feedback.hidden = true;
     apply.disabled = true;
@@ -11618,6 +11779,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
         prefix: stack.id,
         document: source,
       });
+      if (requestRevision !== previewRevision) return;
       const runtimePlugin = runtimePluginId(stack.runtime);
       const [catalog, apps, stacks, inventory, networks, proxyRoutes] = await Promise.all([
         pluginOperation('apps.core', 'list_catalog', {}),
@@ -11629,6 +11791,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
           ? pluginOperation('vpn.reverse-proxy', 'list', {})
           : Promise.resolve([]),
       ]);
+      if (requestRevision !== previewRevision) return;
       if (visiblePluginIds?.has('vpn.reverse-proxy') && !Array.isArray(proxyRoutes)) {
         throw new Error('Reverse proxy returned an invalid publication list.');
       }
@@ -11866,13 +12029,14 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
       pendingProxyConfigurations = proxyEditors;
       preview.hidden = false;
     } catch (error) {
+      if (requestRevision !== previewRevision) return;
       reconciliationPlan = null;
       preview.replaceChildren();
       preview.hidden = true;
       feedback.textContent = errorMessage(error, 'Could not preview this Compose stack.');
       feedback.hidden = false;
     } finally {
-      previewButton.disabled = false;
+      if (requestRevision === previewRevision) previewButton.disabled = false;
     }
   };
 
@@ -11905,6 +12069,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
     }
     apply.disabled = true;
     previewButton.disabled = true;
+    composeInput.disabled = true;
     feedback.hidden = true;
     migrationStatus.hidden = true;
     try {
@@ -11935,15 +12100,19 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
         'Compose update failed or its final state could not be verified. Inspect the stack before retrying.',
       );
       feedback.hidden = false;
-      apply.disabled = false;
+      // An update can fail after a provider committed but lost its response. Require a fresh
+      // read-only state check and a new preview instead of offering an immediate blind retry.
+      apply.disabled = true;
       previewButton.disabled = false;
+      composeInput.disabled = false;
+      recoveryButton.hidden = false;
     }
   };
 
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
   actions.append(cancel, previewButton, apply);
-  form.append(documentField, feedback, actions, preview);
+  form.append(documentField, feedback, recoveryButton, recoveryPanel, actions, preview);
   applyAppsFormPrimitives(form);
   editor.append(title, help, form);
   root.append(editor);
@@ -11988,6 +12157,15 @@ function renderComposeImportEditor(root) {
   const feedback = document.createElement('p');
   feedback.className = 'ui-alert ui-alert--danger';
   feedback.hidden = true;
+  const preview = document.createElement('section');
+  preview.className = 'manager-form';
+  preview.hidden = true;
+  const prefixField = managerTextField('Identifier prefix', 'prefix', '', {
+    required: true,
+    pattern: '[A-Za-z0-9._-]+',
+    placeholder: 'media',
+  });
+  const prefixInput = prefixField.querySelector('input');
   const actions = document.createElement('div');
   actions.className = 'dialog-actions';
   const cancel = document.createElement('button');
@@ -12008,6 +12186,18 @@ function renderComposeImportEditor(root) {
   // Keep the plan scoped to this editor instance; app.js is an ES module and cannot create an
   // implicit global when the user previews the Compose file.
   let reconciliationPlan = null;
+  let previewRevision = 0;
+  const invalidateComposePreview = () => {
+    previewRevision += 1;
+    reconciliationPlan = null;
+    preview.replaceChildren();
+    preview.hidden = true;
+    feedback.hidden = true;
+    previewButton.disabled = runtime.options.length === 0;
+  };
+  chooser.addEventListener('change', invalidateComposePreview);
+  runtime.addEventListener('change', invalidateComposePreview);
+  prefixInput.addEventListener('input', invalidateComposePreview);
   previewButton.onclick = async () => {
     const [file] = chooser.files || [];
     if (!file) {
@@ -12015,6 +12205,10 @@ function renderComposeImportEditor(root) {
       feedback.hidden = false;
       return;
     }
+    const requestRevision = ++previewRevision;
+    reconciliationPlan = null;
+    preview.replaceChildren();
+    preview.hidden = true;
     previewButton.disabled = true;
     feedback.hidden = true;
     try {
@@ -12027,6 +12221,7 @@ function renderComposeImportEditor(root) {
         prefix,
         document: await file.text(),
       });
+      if (requestRevision !== previewRevision) return;
       const runtimePlugin = runtimePluginId(selectedRuntime);
       const [catalog, apps, stacks, inventory, networks, proxyRoutes] = await Promise.all([
         pluginOperation('apps.core', 'list_catalog', {}),
@@ -12038,6 +12233,7 @@ function renderComposeImportEditor(root) {
           ? pluginOperation('vpn.reverse-proxy', 'list', {})
           : Promise.resolve([]),
       ]);
+      if (requestRevision !== previewRevision) return;
       if (visiblePluginIds?.has('vpn.reverse-proxy') && !Array.isArray(proxyRoutes)) {
         throw new Error('Reverse proxy returned an invalid publication list.');
       }
@@ -12147,12 +12343,19 @@ function renderComposeImportEditor(root) {
       applyButton.textContent = 'Apply reconciliation';
       applyButton.onclick = async () => {
         if (!form.reportValidity()) return;
+        const planToApply = reconciliationPlan;
+        if (!planToApply) return;
         applyButton.disabled = true;
+        chooser.disabled = true;
+        runtime.disabled = true;
+        prefixInput.disabled = true;
+        previewButton.disabled = true;
+        submit.disabled = true;
         feedback.hidden = true;
         try {
           const launcherUrls = new Map();
           const proxyConfigurations = new Map();
-          for (const item of reconciliationPlan.actions) {
+          for (const item of planToApply.actions) {
             if (item.action === 'create' && !item.app) {
               const input = preview.querySelector(`[name="launcher-${CSS.escape(item.id)}"]`);
               launcherUrls.set(item.id, input?.value.trim() || '');
@@ -12168,7 +12371,7 @@ function renderComposeImportEditor(root) {
           const confirmation =
             preview.querySelector('[name="removal-confirmation"]')?.value.trim() || '';
           const result = await reconcileComposeWorkloads(
-            reconciliationPlan,
+            planToApply,
             launcherUrls,
             selectedRemovals,
             confirmation,
@@ -12182,18 +12385,24 @@ function renderComposeImportEditor(root) {
           feedback.textContent = errorMessage(error, 'Compose reconciliation failed.');
           feedback.hidden = false;
           applyButton.disabled = false;
+          chooser.disabled = false;
+          runtime.disabled = false;
+          prefixInput.disabled = false;
+          previewButton.disabled = false;
+          submit.disabled = false;
         }
       };
       preview.append(applyButton);
       preview.hidden = false;
     } catch (error) {
+      if (requestRevision !== previewRevision) return;
       reconciliationPlan = null;
       preview.replaceChildren();
       preview.hidden = true;
       feedback.textContent = errorMessage(error, 'Could not plan Compose reconciliation.');
       feedback.hidden = false;
     } finally {
-      previewButton.disabled = false;
+      if (requestRevision === previewRevision) previewButton.disabled = false;
     }
   };
   actions.append(cancel, previewButton, submit);
@@ -12204,18 +12413,7 @@ function renderComposeImportEditor(root) {
       'Install Docker, Podman, or Apple Container before importing deployable Compose metadata.';
     form.append(unavailable);
   }
-  form.append(
-    source,
-    runtimeLabel,
-    managerTextField('Identifier prefix', 'prefix', '', {
-      required: true,
-      pattern: '[A-Za-z0-9._-]+',
-      placeholder: 'media',
-    }),
-    feedback,
-    actions,
-    preview,
-  );
+  form.append(source, runtimeLabel, prefixField, feedback, actions, preview);
   form.onsubmit = async (event) => {
     event.preventDefault();
     const [file] = chooser.files || [];

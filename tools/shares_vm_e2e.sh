@@ -457,7 +457,7 @@ if [ "\$run_samba_browser_e2e" = 1 ]; then
   id --user "\$smb_ui_user" >/dev/null
   browser_account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
   ! printf '%s' "\$browser_account_list" | grep --fixed-strings --quiet "\$smb_ui_user"
-  printf '%s\n' 'Chromium UI created and rotated a Samba account SecretStore reference, then removed the Samba identity while preserving its Unix user.'
+  printf '%s\n' 'Chromium UI created a Samba account plan, rotated its SecretStore reference, disabled and re-enabled the login, then removed the Samba identity while preserving its Unix user.'
 fi
 unset admin_password
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$nfs_id\",\"name\":\"Integration NFS E2E\",\"path\":\"\$nfs_id\",\"protocol\":\"nfs\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
