@@ -117,7 +117,9 @@ pub struct ExternalExposure {
     pub id: String,
     pub publication_id: String,
     pub hostname: String,
-    /// The public address to publish through `dns.core` and the configured DNS provider.
+    /// The public address to publish through `dns.core` and the configured DNS provider. IPv4 uses
+    /// an explicit router mapping; IPv6 is direct and must be the exact global address bound by the
+    /// proxy on this host.
     pub public_address: IpAddr,
     /// The LAN address of the machine running the reverse proxy.
     pub proxy_address: IpAddr,
@@ -960,6 +962,11 @@ impl ExternalExposurePlugin {
                 publication.clone()
             };
             validate_matches(&exposure, &effective_publication)?;
+            // IPv6 is routed directly to the assigned host address; PCP is IPv4-only and must
+            // never be asked to create an IPv6 mapping.
+            if exposure.public_address.is_ipv6() {
+                continue;
+            }
             forwards.push(PortForward {
                 exposure_id: exposure.id,
                 protocol: exposure.protocol,
@@ -995,18 +1002,17 @@ impl ExternalExposurePlugin {
                 vpn_only_intents += 1;
                 continue;
             }
-            if !exposure.public_address.is_ipv4() {
-                bail!("public IPv6 exposure is not supported by the IPv4 router-forward plan")
-            }
             validate_matches(&exposure, publication)?;
-            forwards.push(PortForward {
-                exposure_id: exposure.id.clone(),
-                protocol: exposure.protocol.clone(),
-                public_address: exposure.public_address,
-                external_port: exposure.external_port,
-                internal_address: exposure.proxy_address,
-                internal_port: exposure.proxy_port,
-            });
+            if exposure.public_address.is_ipv4() {
+                forwards.push(PortForward {
+                    exposure_id: exposure.id.clone(),
+                    protocol: exposure.protocol.clone(),
+                    public_address: exposure.public_address,
+                    external_port: exposure.external_port,
+                    internal_address: exposure.proxy_address,
+                    internal_port: exposure.proxy_port,
+                });
+            }
             firewall_bindings.push(ExternalFirewallBinding {
                 exposure_id: exposure.id.clone(),
                 address: exposure.proxy_address,
@@ -1014,14 +1020,19 @@ impl ExternalExposurePlugin {
             });
             dns.push(DnsTarget {
                 hostname: exposure.hostname,
-                record_type: "A".into(),
+                record_type: if exposure.public_address.is_ipv4() {
+                    "A"
+                } else {
+                    "AAAA"
+                }
+                .into(),
                 value: exposure.public_address.to_string(),
             });
         }
         let mut notes = vec![
-            "Forward only the listed TCP HTTPS ports; PCP applies these mappings only when explicitly enabled, otherwise configure them manually.".into(),
-            "The explicit apply operation writes the listed A records to dns.core and synchronizes them through the configured public DNS provider.".into(),
-            "Apply the matching host firewall rules only after confirming the proxy provider is configured and the router forwards TCP 443 to this private address.".into(),
+            "IPv4 exposures require the listed TCP HTTPS router forward; PCP applies IPv4 mappings only when explicitly enabled, otherwise configure them manually. IPv6 exposures bind the exact global address directly and never create NAT mappings.".into(),
+            "The explicit apply operation writes the listed A/AAAA records to dns.core and synchronizes them through the configured public DNS provider.".into(),
+            "Apply the matching host firewall rules only after confirming the proxy provider and exact destination address are configured.".into(),
             "An optional iptables or nftables provider stores only its managed rule set and the privileged helper restores it after distro firewall services on boot.".into(),
             "This plan does not open a host firewall port or change DNS by itself.".into(),
         ];
@@ -1162,27 +1173,40 @@ pub fn validate(exposure: &ExternalExposure) -> Result<()> {
     if !valid_hostname(&exposure.hostname) {
         bail!("external exposure hostname is invalid")
     }
-    if !exposure.public_address.is_ipv4() {
-        bail!("public IPv6 exposure is not supported by the IPv4 router-forward plan")
-    }
     if exposure.external_port != 443 || exposure.proxy_port != 443 {
         bail!("external HTTPS exposures must forward TCP 443 to the proxy's TCP 443 listener")
     }
-    if exposure.public_address.is_loopback()
-        || exposure.public_address.is_unspecified()
-        || exposure.public_address.is_multicast()
-        || is_private_unicast(exposure.public_address)
-        || match exposure.public_address {
-            IpAddr::V4(ip) => ip.is_link_local() || ip == std::net::Ipv4Addr::BROADCAST,
-            IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    let valid_public = match exposure.public_address {
+        IpAddr::V4(ip) => {
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_private()
+                && !ip.is_link_local()
+                && ip != std::net::Ipv4Addr::BROADCAST
+                && exposure.proxy_address.is_ipv4()
+                && is_private_unicast(exposure.proxy_address)
         }
-    {
+        IpAddr::V6(ip) => {
+            is_global_unicast_ipv6(ip) && exposure.proxy_address == exposure.public_address
+        }
+    };
+    if !valid_public {
         bail!("public DNS address must be a usable unicast address")
     }
-    if !is_private_unicast(exposure.proxy_address) {
-        bail!("proxy address must be a private LAN address")
+    if exposure.public_address.is_ipv4() && !is_private_unicast(exposure.proxy_address) {
+        bail!("IPv4 proxy address must be a private LAN address")
     }
     Ok(())
+}
+
+fn is_global_unicast_ipv6(address: std::net::Ipv6Addr) -> bool {
+    (address.segments()[0] & 0xe000) == 0x2000
+        && !address.is_loopback()
+        && !address.is_unspecified()
+        && !address.is_multicast()
+        && !address.is_unicast_link_local()
+        && !address.is_unique_local()
 }
 
 fn is_private_unicast(address: IpAddr) -> bool {
@@ -1198,7 +1222,7 @@ fn validate_matches(exposure: &ExternalExposure, publication: &Publication) -> R
         bail!("external exposure must match an ExternalTls publication with the same hostname")
     }
     if publication.bind_address.parse::<IpAddr>()? != exposure.proxy_address {
-        bail!("proxy publication must bind on the private address receiving the port forward")
+        bail!("proxy publication must bind on the exact approved receiving address")
     }
     Ok(())
 }
@@ -2117,6 +2141,61 @@ mod tests {
             .await
             .unwrap();
         assert!(firewall.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ipv6_plan_publishes_aaaa_and_never_requests_router_nat() {
+        let state = StateStore::open(":memory:").unwrap();
+        let proxy = ReverseProxyPlugin::default();
+        proxy
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        proxy
+            .invoke(
+                "upsert",
+                serde_json::json!({
+                    "id":"photos-v6",
+                    "app_id":"photos",
+                    "hostname":"photos.example.net",
+                    "bind_address":"2001:db8::20",
+                    "upstream_port":2283,
+                    "mode":"external_tls"
+                }),
+            )
+            .await
+            .unwrap();
+
+        let plugin = ExternalExposurePlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+        let mut item = exposure();
+        item.id = "photos-v6".into();
+        item.publication_id = "photos-v6".into();
+        item.public_address = "2001:db8::20".parse().unwrap();
+        item.proxy_address = item.public_address;
+        plugin
+            .invoke("upsert", serde_json::to_value(&item).unwrap())
+            .await
+            .unwrap();
+
+        assert!(plugin.nat_forwards(None).unwrap().is_empty());
+        let plan = plugin.invoke("plan", serde_json::json!({})).await.unwrap();
+        assert!(plan["port_forwards"].as_array().unwrap().is_empty());
+        assert_eq!(plan["dns_targets"][0]["record_type"], "AAAA");
+        assert_eq!(plan["dns_targets"][0]["value"], "2001:db8::20");
+        assert_eq!(plan["firewall_bindings"][0]["address"], "2001:db8::20");
+
+        item.proxy_address = "fd00::20".parse().unwrap();
+        assert!(validate(&item).is_err());
     }
 
     #[tokio::test]

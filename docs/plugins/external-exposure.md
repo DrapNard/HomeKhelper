@@ -21,8 +21,12 @@ PCP mapping, and finally applies the managed host firewall bindings. Failures tr
 for DNS, proxy, PCP, and firewall state; Compose also removes a newly created workload and its route
 when publication fails.
 
-Router forwarding remains manual unless PCP is explicitly enabled. External HTTPS requires a
-configured host firewall provider: on Linux enable the privileged iptables or nftables adapter with
+IPv4 router forwarding remains manual unless PCP is explicitly enabled. IPv6 is direct: the public
+address must exactly match a stable global IPv6 address assigned to the proxy host, and no NAT
+mapping is created. The privileged helper checks the live address inventory before changing the
+firewall; wildcard, temporary, tentative, deprecated, link-local, ULA and unassigned addresses are
+refused. External HTTPS requires a configured host firewall provider: on Linux enable the
+privileged iptables or nftables adapter with
 `HOMEKHELPER_EXTERNAL_FIREWALL=iptables` or `HOMEKHELPER_EXTERNAL_FIREWALL=nftables`. Preflight refuses external publication with an actionable
 error while the provider is unavailable. The coordinator applies the complete HomeKhelper-managed
 firewall binding set; failures restore the previous set and preserve existing exposure bindings.

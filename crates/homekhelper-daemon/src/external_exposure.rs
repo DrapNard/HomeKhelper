@@ -171,7 +171,11 @@ impl CoreExternalExposureIntegration {
         DnsRecord {
             id: Self::owned_dns_id(exposure),
             name: exposure.hostname.clone(),
-            record_type: RecordType::A,
+            record_type: if exposure.public_address.is_ipv4() {
+                RecordType::A
+            } else {
+                RecordType::Aaaa
+            },
             value: exposure.public_address.to_string(),
             ttl_seconds: 300,
         }
@@ -962,6 +966,15 @@ mod tests {
             address: "192.168.1.20".parse().unwrap(),
             port: 443,
         }
+    }
+
+    #[test]
+    fn direct_ipv6_exposure_uses_an_aaaa_record() {
+        let mut exposure = fixture_exposure("2001:db8::20");
+        exposure.proxy_address = exposure.public_address;
+        let record = CoreExternalExposureIntegration::desired_dns(&exposure);
+        assert_eq!(record.record_type, RecordType::Aaaa);
+        assert_eq!(record.value, "2001:db8::20");
     }
 
     async fn setup(

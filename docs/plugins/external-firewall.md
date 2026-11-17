@@ -3,8 +3,11 @@
 The Linux external firewall provider is disabled by default. Enable one provider explicitly with
 `HOMEKHELPER_EXTERNAL_FIREWALL=iptables` or `HOMEKHELPER_EXTERNAL_FIREWALL=nftables` in the daemon's service environment. The daemon also
 needs its configured privileged-helper socket. The exposed operation accepts only the reviewed
-HomeKhelper external HTTPS bindings: private destination addresses, TCP 443, and portable
-exposure identifiers. It does not accept arbitrary ports, chains, commands, or rule fragments.
+HomeKhelper external HTTPS bindings: private LAN addresses or exact global IPv6 destinations
+currently assigned to this host, TCP 443, and portable exposure identifiers. It does not accept
+wildcards, arbitrary ports, chains, commands, or rule fragments. IPv6 addresses are checked through
+the fixed local `ip -j -6 address show` inventory and temporary, tentative, deprecated, link-local,
+ULA, or unassigned addresses fail closed.
 
 The root helper owns only INPUT rules carrying the fixed
 `homekhelper-managed-exposure:` comment marker. It reads the active IPv4 and IPv6 filter tables,
@@ -24,7 +27,8 @@ rules** while the provider is enabled; that persists an empty set as well as rem
 rules. Unsetting the environment option alone does not erase already applied rules or saved state.
 
 Before publishing an exposure, the daemon asks the helper to run a read-only provider preflight.
-It validates the requested bindings, confirms both address-family frontends are installed, and
+It validates the requested bindings, confirms any global IPv6 destinations are stable local
+addresses, confirms both address-family frontends are installed, and
 parses the current IPv4/IPv6 filter tables to reject malformed HomeKhelper-owned rules. The check
 does not change firewall state. Apply still repeats validation and live reconciliation under the
 helper, because readiness can change between preflight and mutation.

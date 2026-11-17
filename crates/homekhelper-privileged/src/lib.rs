@@ -433,6 +433,60 @@ pub enum PowerAction {
     Reboot,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LibvirtFenceGrantClaims {
+    pub version: u32,
+    pub cluster_id: String,
+    pub node_id: String,
+    pub authority_epoch: u64,
+    pub operation_id: String,
+    pub issued_at_unix_seconds: u64,
+    pub expires_at_unix_seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LibvirtFenceGrantSignature {
+    pub key_id: String,
+    /// Lowercase or uppercase hexadecimal Ed25519 signature. The public key is never supplied
+    /// by the daemon and is resolved from the helper's root-owned trust configuration.
+    pub signature_hex: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignedLibvirtFenceGrant {
+    pub claims: LibvirtFenceGrantClaims,
+    pub signatures: Vec<LibvirtFenceGrantSignature>,
+}
+
+/// A request to fence a previously provisioned VM through the local libvirt system connection.
+/// It contains node identities and a signed, expiring grant only: the daemon cannot select a
+/// hypervisor URI, domain name, executable, domain UUID, key, or filesystem path. The privileged
+/// helper resolves the exact domain and trusted keys from root-owned configuration.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LibvirtFenceCommand {
+    pub cluster_id: String,
+    pub node_id: String,
+    pub authority_epoch: u64,
+    pub operation_id: String,
+    pub grant: SignedLibvirtFenceGrant,
+}
+
+/// Evidence returned only after libvirt reports the allowlisted domain shut off, reports
+/// autostart disabled, and the helper has durably recorded that state.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LibvirtFenceReceipt {
+    pub cluster_id: String,
+    pub node_id: String,
+    pub domain_uuid: String,
+    pub authority_epoch: u64,
+    pub operation_id: String,
+}
+
 /// Base64 wire representation for transient credential bytes. Debug output is redacted and the
 /// in-memory encoding is zeroized when dropped; callers cannot pass filenames or command args.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -1397,8 +1451,9 @@ pub struct CaddyPublication {
 }
 
 /// One narrowly scoped host-firewall exception for an externally published HTTPS proxy.
-/// The helper accepts only private interface addresses and TCP 443, never arbitrary ports or
-/// command fragments. IPv4 and IPv6 are applied through their respective iptables frontends.
+/// The helper accepts private LAN addresses or an exact global IPv6 destination already assigned
+/// to this host, and TCP 443 only. It never accepts a wildcard, arbitrary port, or command
+/// fragment. IPv4 and IPv6 are applied through their respective iptables frontends.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalFirewallBinding {
@@ -1879,6 +1934,17 @@ pub enum PrivilegedRequest {
         action: PowerAction,
         confirmation: String,
     },
+    /// Persistently fence one VM whose node-to-domain mapping is configured by the hypervisor
+    /// administrator. This action is unavailable on platforms without a reviewed libvirt
+    /// backend and never accepts arbitrary virsh arguments.
+    FenceLibvirtNode {
+        command: LibvirtFenceCommand,
+    },
+    /// Re-check the allowlisted domain and helper-owned durable fence record. A reboot-safe
+    /// receipt is not inferred from daemon state.
+    VerifyLibvirtFence {
+        command: LibvirtFenceCommand,
+    },
     /// Start the fixed systemd generation worker for an opaque job identifier. The worker owns
     /// all artifact paths and invokes only fixed corec subcommands.
     RunGenerationJob {
@@ -2043,6 +2109,12 @@ pub enum PrivilegedResponse {
     },
     PowerScheduled {
         action: PowerAction,
+    },
+    LibvirtNodeFenced {
+        receipt: LibvirtFenceReceipt,
+    },
+    LibvirtFenceVerified {
+        receipt: LibvirtFenceReceipt,
     },
     GenerationJobStarted {
         job_id: Uuid,
@@ -2449,6 +2521,14 @@ pub trait SystemActions {
     }
     fn power(&self, _: &PowerAction) -> Result<()> {
         bail!("host power management is unavailable")
+    }
+    /// Require a fixed local libvirt connection, exact root-owned node/domain allowlisting,
+    /// persistent autostart disablement, and durable receipt storage.
+    fn fence_libvirt_node(&self, _: &LibvirtFenceCommand) -> Result<LibvirtFenceReceipt> {
+        bail!("libvirt VM fencing is unavailable")
+    }
+    fn verify_libvirt_fence(&self, _: &LibvirtFenceCommand) -> Result<LibvirtFenceReceipt> {
+        bail!("libvirt VM fencing verification is unavailable")
     }
     fn run_generation_job(&self, _: Uuid) -> Result<()> {
         bail!("generation deployment is unavailable")
@@ -3428,6 +3508,32 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::FenceLibvirtNode { command } => {
+            match validate_libvirt_fence_command(command) {
+                Ok(()) => match actions.fence_libvirt_node(command) {
+                    Ok(receipt) => PrivilegedResponse::LibvirtNodeFenced { receipt },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::VerifyLibvirtFence { command } => {
+            match validate_libvirt_fence_command(command) {
+                Ok(()) => match actions.verify_libvirt_fence(command) {
+                    Ok(receipt) => PrivilegedResponse::LibvirtFenceVerified { receipt },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::RunGenerationJob { job_id } => match actions.run_generation_job(*job_id)
         {
             Ok(()) => PrivilegedResponse::GenerationJobStarted { job_id: *job_id },
@@ -3463,6 +3569,50 @@ fn validate_storage_format(command: &StorageFormatCommand) -> Result<()> {
             }))
     {
         bail!("storage format label is invalid")
+    }
+    Ok(())
+}
+
+pub fn validate_libvirt_fence_command(command: &LibvirtFenceCommand) -> Result<()> {
+    let valid_id = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    if !valid_id(&command.cluster_id) || !valid_id(&command.node_id) {
+        bail!("libvirt fencing cluster and node IDs must be portable identifiers")
+    }
+    if command.authority_epoch == 0 {
+        bail!("libvirt fencing authority epoch must be nonzero")
+    }
+    if !valid_id(&command.operation_id) {
+        bail!("libvirt fencing operation ID must be a portable identifier")
+    }
+    let claims = &command.grant.claims;
+    if claims.version != 1
+        || claims.cluster_id != command.cluster_id
+        || claims.node_id != command.node_id
+        || claims.authority_epoch != command.authority_epoch
+        || claims.operation_id != command.operation_id
+        || claims.issued_at_unix_seconds == 0
+        || claims.expires_at_unix_seconds <= claims.issued_at_unix_seconds
+        || command.grant.signatures.is_empty()
+        || command.grant.signatures.len() > 16
+    {
+        bail!("libvirt fencing grant does not bind the exact request")
+    }
+    for signature in &command.grant.signatures {
+        if !valid_id(&signature.key_id)
+            || signature.signature_hex.len() != 128
+            || !signature
+                .signature_hex
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("libvirt fencing grant signature is malformed")
+        }
     }
     Ok(())
 }
@@ -4611,18 +4761,31 @@ pub fn validate_external_firewall_bindings(bindings: &[ExternalFirewallBinding])
         if !portable_identifier(&binding.exposure_id) || binding.port != 443 {
             bail!("external firewall binding identity or port is invalid")
         }
-        let private_address = match binding.address {
+        let allowed_address = match binding.address {
             IpAddr::V4(address) => address.is_private(),
-            IpAddr::V6(address) => address.is_unique_local(),
+            IpAddr::V6(address) => address.is_unique_local() || is_global_unicast_ipv6(address),
         };
-        if !private_address || binding.address.is_loopback() || binding.address.is_unspecified() {
-            bail!("external firewall binding address must be a private unicast interface address")
+        if !allowed_address || binding.address.is_loopback() || binding.address.is_unspecified() {
+            bail!(
+                "external firewall binding address must be a private LAN address or exact global IPv6 unicast address"
+            )
         }
         if !keys.insert((binding.exposure_id.as_str(), binding.address)) {
             bail!("external firewall bindings must be unique")
         }
     }
     Ok(())
+}
+
+fn is_global_unicast_ipv6(address: std::net::Ipv6Addr) -> bool {
+    // Global unicast is 2000::/3. Require a precise unicast destination; loopback, link-local,
+    // multicast, ULA, mapped and unspecified addresses are not admitted by this branch.
+    (address.segments()[0] & 0xe000) == 0x2000
+        && !address.is_loopback()
+        && !address.is_unspecified()
+        && !address.is_multicast()
+        && !address.is_unicast_link_local()
+        && !address.is_unique_local()
 }
 
 pub fn apply_external_firewall(
@@ -7215,13 +7378,26 @@ mod tests {
     }
 
     #[test]
-    fn external_firewall_accepts_only_private_https_bindings() {
+    fn external_firewall_accepts_private_or_exact_global_ipv6_https_bindings() {
         let binding = ExternalFirewallBinding {
             exposure_id: "photos-public".into(),
             address: "192.168.1.10".parse().unwrap(),
             port: 443,
         };
         assert!(validate_external_firewall_bindings(std::slice::from_ref(&binding)).is_ok());
+        let global_ipv6 = ExternalFirewallBinding {
+            exposure_id: "photos-v6".into(),
+            address: "2001:db8::20".parse().unwrap(),
+            port: 443,
+        };
+        assert!(validate_external_firewall_bindings(std::slice::from_ref(&global_ipv6)).is_ok());
+        for address in ["::", "::1", "fe80::1", "ff02::1", "fd00::1"] {
+            let unsafe_address = ExternalFirewallBinding {
+                address: address.parse().unwrap(),
+                ..global_ipv6.clone()
+            };
+            assert!(validate_external_firewall_bindings(&[unsafe_address]).is_err());
+        }
         let actions = TestActions::stable();
         assert!(check_external_firewall(std::slice::from_ref(&binding), &actions).is_ok());
         assert_eq!(actions.external_firewall_checks.get(), 1);

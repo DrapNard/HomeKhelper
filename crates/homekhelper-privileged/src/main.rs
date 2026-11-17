@@ -5,14 +5,17 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+#[cfg(target_os = "linux")]
+use ed25519_dalek::{Signature, VerifyingKey};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerRuntime, ContainerVolume,
     ContainerVolumeBtrfsCompression, ExternalFirewallBinding, HelperPaths,
-    HostFilesystemArchiveRequest, HostFilesystemEntry, LuksBootUnlockProvisionCommand,
-    LuksBootUnlockRevokeCommand, LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand,
-    LuksKeyMaterial, LuksOpenAndMountCommand, LuksOpenCommand, LuksRemoveRecoveryKeyCommand,
-    LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand, LuksStatusCommand,
-    ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
+    HostFilesystemArchiveRequest, HostFilesystemEntry, LibvirtFenceCommand, LibvirtFenceReceipt,
+    LuksBootUnlockProvisionCommand, LuksBootUnlockRevokeCommand, LuksCloseCommand,
+    LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksKeyMaterial, LuksOpenAndMountCommand,
+    LuksOpenCommand, LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand,
+    LuksRotateRecoveryKeyCommand, LuksStatusCommand, ManagedBackupSnapshotCleanup,
+    ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
     ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
     ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback,
     ManagedVolumeRetirement, ManagedVolumeRoot, MdRaidAssembleCommand, MdRaidCreateCommand,
@@ -46,6 +49,14 @@ use std::{
 /// from daemon state: losing daemon state must never turn an administrator interface into a
 /// deletable one.
 const PRIVILEGED_STATE_DIRECTORY: &str = "/var/lib/homekhelper-privileged";
+/// Optional administrator provisioned libvirt mapping. It must be root-owned and not writable
+/// by group or other users; only this allowlist may be controlled by the helper.
+const LIBVIRT_FENCING_CONFIG_FILE: &str = "/etc/homekhelper/libvirt-fencing.json";
+const LIBVIRT_FENCING_TRUST_FILE: &str = "/etc/homekhelper/libvirt-fencing-keys.json";
+const LIBVIRT_FENCING_RECEIPTS_FILE: &str =
+    "/var/lib/homekhelper-privileged/libvirt-fencing-receipts.json";
+const LIBVIRT_FENCING_LOCK_FILE: &str = "/var/lib/homekhelper-privileged/libvirt-fencing.lock";
+const LIBVIRT_VIRSH_PATH: &str = "/usr/bin/virsh";
 const WIREGUARD_OWNERSHIP_FILE: &str = "/var/lib/homekhelper-privileged/wireguard-interfaces";
 const TAILNET_DNS_STATE_FILE: &str = "/var/lib/homekhelper-privileged/tailnet-dns.json";
 const LEGACY_WIREGUARD_OWNERSHIP_FILE: &str =
@@ -254,6 +265,50 @@ enum CommandName {
 }
 
 struct LinuxActions;
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibvirtFencingConfig {
+    clusters: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibvirtFencingTrust {
+    threshold: usize,
+    keys: BTreeMap<String, String>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct LibvirtFenceRecord {
+    cluster_id: String,
+    node_id: String,
+    domain_uuid: String,
+    authority_epoch: u64,
+    operation_id: String,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LibvirtFenceLedger {
+    fences: BTreeMap<String, LibvirtFenceRecord>,
+}
+
+#[cfg(target_os = "linux")]
+struct LibvirtFenceBackend<'a> {
+    config_path: &'a Path,
+    ledger_path: &'a Path,
+    lock_path: &'a Path,
+    trust_path: &'a Path,
+    virsh: &'a Path,
+    owner_uid: u32,
+    now_unix_seconds: u64,
+}
 
 // TPM-backed boot unlock is supported on Linux after the disposable-VM lifecycle gate passed.
 const LUKS_BOOT_UNLOCK_SUPPORTED: bool = cfg!(target_os = "linux");
@@ -2048,6 +2103,99 @@ fn firewall_save_program(ipv4: bool) -> &'static str {
     }
 }
 
+fn is_global_unicast_ipv6(address: std::net::Ipv6Addr) -> bool {
+    (address.segments()[0] & 0xe000) == 0x2000
+        && !address.is_loopback()
+        && !address.is_unspecified()
+        && !address.is_multicast()
+        && !address.is_unicast_link_local()
+        && !address.is_unique_local()
+}
+
+fn parse_local_global_ipv6_addresses(
+    value: &serde_json::Value,
+) -> Result<BTreeSet<std::net::Ipv6Addr>> {
+    let interfaces = value
+        .as_array()
+        .context("Linux IPv6 address inventory is not an array")?;
+    let mut addresses = BTreeSet::new();
+    for interface in interfaces {
+        let Some(addresses_for_interface) = interface
+            .get("addr_info")
+            .and_then(|value| value.as_array())
+        else {
+            continue;
+        };
+        for entry in addresses_for_interface {
+            if entry.get("family").and_then(|value| value.as_str()) != Some("inet6")
+                || entry.get("scope").and_then(|value| value.as_str()) != Some("global")
+            {
+                continue;
+            }
+            let Some(local) = entry.get("local").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let address = local.parse::<std::net::Ipv6Addr>()?;
+            if !is_global_unicast_ipv6(address) {
+                continue;
+            }
+            let flags = entry
+                .get("flags")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<BTreeSet<_>>();
+            if flags.iter().any(|flag| {
+                matches!(
+                    *flag,
+                    "temporary" | "tentative" | "deprecated" | "dadfailed"
+                )
+            }) {
+                continue;
+            }
+            addresses.insert(address);
+        }
+    }
+    Ok(addresses)
+}
+
+fn validate_global_ipv6_bindings_are_local(bindings: &[ExternalFirewallBinding]) -> Result<()> {
+    let requested = bindings
+        .iter()
+        .filter_map(|binding| match binding.address {
+            std::net::IpAddr::V6(address) if is_global_unicast_ipv6(address) => Some(address),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let output = system_command("/usr/sbin/ip")
+        .args(["-j", "-6", "address", "show"])
+        .output()
+        .context("inspect host IPv6 addresses before firewall apply")?;
+    if !output.status.success() {
+        bail!("could not verify the host's IPv6 destination addresses")
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("decode host IPv6 address inventory")?;
+    let local = parse_local_global_ipv6_addresses(&value)?;
+    validate_global_ipv6_destinations(&requested, &local)
+}
+
+fn validate_global_ipv6_destinations(
+    requested: &BTreeSet<std::net::Ipv6Addr>,
+    local: &BTreeSet<std::net::Ipv6Addr>,
+) -> Result<()> {
+    for address in requested {
+        if !local.contains(address) {
+            bail!("global IPv6 firewall destination is not a stable address assigned to this host")
+        }
+    }
+    Ok(())
+}
+
 fn owned_firewall_rules(program: &str, ipv4: bool) -> Result<Vec<ExternalFirewallBinding>> {
     let output = system_command(firewall_save_program(ipv4))
         .args(["-t", "filter"])
@@ -2062,6 +2210,7 @@ fn owned_firewall_rules(program: &str, ipv4: bool) -> Result<Vec<ExternalFirewal
 
 fn check_external_firewall_live(bindings: &[ExternalFirewallBinding]) -> Result<()> {
     homekhelper_privileged::validate_external_firewall_bindings(bindings)?;
+    validate_global_ipv6_bindings_are_local(bindings)?;
     for program in [
         "/usr/sbin/iptables",
         "/usr/sbin/ip6tables",
@@ -2193,6 +2342,7 @@ fn owned_nft_rules() -> Result<Vec<(ExternalFirewallBinding, u64)>> {
 
 fn check_external_nftables_live(bindings: &[ExternalFirewallBinding]) -> Result<()> {
     homekhelper_privileged::validate_external_firewall_bindings(bindings)?;
+    validate_global_ipv6_bindings_are_local(bindings)?;
     if !Path::new("/usr/sbin/nft").is_file() {
         bail!("configured Linux nftables frontend is unavailable")
     }
@@ -2226,6 +2376,7 @@ fn apply_nftables_batch(script: &str) -> Result<()> {
 
 fn apply_external_nftables_live(bindings: &[ExternalFirewallBinding]) -> Result<()> {
     homekhelper_privileged::validate_external_firewall_bindings(bindings)?;
+    validate_global_ipv6_bindings_are_local(bindings)?;
     let current = owned_nft_rules()?;
     let script = render_nftables_reconcile_script(&current, bindings)?;
     apply_nftables_batch(&script)
@@ -2442,6 +2593,7 @@ fn replace_firewall_family(
 
 fn apply_external_firewall_live(bindings: &[ExternalFirewallBinding]) -> Result<()> {
     homekhelper_privileged::validate_external_firewall_bindings(bindings)?;
+    validate_global_ipv6_bindings_are_local(bindings)?;
     let ipv4: Vec<_> = bindings
         .iter()
         .filter(|binding| binding.address.is_ipv4())
@@ -3104,6 +3256,8 @@ impl SystemActions for LinuxActions {
                 | ContainerAction::Restart
                 | ContainerAction::Remove
                 | ContainerAction::Rename
+                | ContainerAction::NetworkCreate
+                | ContainerAction::NetworkRemove
                 | ContainerAction::PurgeManagedVolumes
                 | ContainerAction::SetManagedVolumeCompression
                 | ContainerAction::RecompressManagedVolume
@@ -3186,6 +3340,13 @@ impl SystemActions for LinuxActions {
                     command.args(["image", "pull", image.expect("validated container image")]);
                 }
                 ContainerAction::Create => {
+                    if let Some(network) = network
+                        && container_network_is_homekhelper_owned(binary, network)? != Some(true)
+                    {
+                        bail!(
+                            "container network {network} is not a verified HomeKhelper-managed network"
+                        )
+                    }
                     command.args([
                         "create",
                         "--pull",
@@ -3231,17 +3392,29 @@ impl SystemActions for LinuxActions {
                 }
                 ContainerAction::NetworkCreate => {
                     let network = id.expect("validated network id");
-                    if container_network_exists(binary, network)? {
-                        return Ok(String::new());
+                    match container_network_is_homekhelper_owned(binary, network)? {
+                        Some(true) => return Ok(String::new()),
+                        Some(false) => {
+                            bail!(
+                                "container network {network} already exists but is not managed by HomeKhelper"
+                            )
+                        }
+                        None => {}
                     }
-                    command.args(["network", "create", network]);
+                    command.args(homekhelper_network_create_arguments(network));
                 }
                 ContainerAction::NetworkRemove => {
                     let network = id.expect("validated network id");
                     // Network removal is used by rollback. A lost reply after a successful
                     // removal must not turn a retry into a false failure.
-                    if !container_network_exists(binary, network)? {
-                        return Ok(String::new());
+                    match container_network_is_homekhelper_owned(binary, network)? {
+                        Some(true) => {}
+                        Some(false) => {
+                            bail!(
+                                "refusing to remove container network {network}: it is not managed by HomeKhelper"
+                            )
+                        }
+                        None => return Ok(String::new()),
                     }
                     command.args(["network", "rm", network]);
                 }
@@ -3750,6 +3923,34 @@ impl SystemActions for LinuxActions {
             bail!("host power transition request failed")
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fence_libvirt_node(&self, command: &LibvirtFenceCommand) -> Result<LibvirtFenceReceipt> {
+        let backend = LibvirtFenceBackend {
+            config_path: Path::new(LIBVIRT_FENCING_CONFIG_FILE),
+            ledger_path: Path::new(LIBVIRT_FENCING_RECEIPTS_FILE),
+            lock_path: Path::new(LIBVIRT_FENCING_LOCK_FILE),
+            trust_path: Path::new(LIBVIRT_FENCING_TRUST_FILE),
+            virsh: Path::new(LIBVIRT_VIRSH_PATH),
+            owner_uid: 0,
+            now_unix_seconds: unix_time_seconds()?,
+        };
+        fence_libvirt_domain_with(command, &backend)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_libvirt_fence(&self, command: &LibvirtFenceCommand) -> Result<LibvirtFenceReceipt> {
+        let backend = LibvirtFenceBackend {
+            config_path: Path::new(LIBVIRT_FENCING_CONFIG_FILE),
+            ledger_path: Path::new(LIBVIRT_FENCING_RECEIPTS_FILE),
+            lock_path: Path::new(LIBVIRT_FENCING_LOCK_FILE),
+            trust_path: Path::new(LIBVIRT_FENCING_TRUST_FILE),
+            virsh: Path::new(LIBVIRT_VIRSH_PATH),
+            owner_uid: 0,
+            now_unix_seconds: unix_time_seconds()?,
+        };
+        verify_libvirt_fence_with(command, &backend)
     }
 
     fn run_generation_job(&self, job_id: uuid::Uuid) -> Result<()> {
@@ -4674,6 +4875,482 @@ fn write_luks_boot_registry(volumes: &BTreeMap<String, LuksBootUnlockRecord>) ->
         bail!("LUKS boot registry exceeds its size limit")
     }
     write_root_owned_atomic(Path::new(LUKS_BOOT_REGISTRY_FILE), &bytes, 0o600)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_libvirt_domain_uuid(value: &str) -> Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36
+        || ![8, 13, 18, 23].iter().all(|index| bytes[*index] == b'-')
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| [8, 13, 18, 23].contains(&index) || byte.is_ascii_hexdigit())
+    {
+        bail!("configured libvirt domain UUID is invalid")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_secure_libvirt_config_owned_by(
+    path: &Path,
+    owner_uid: u32,
+) -> Result<LibvirtFencingConfig> {
+    use std::os::unix::fs::MetadataExt;
+
+    let parent = path
+        .parent()
+        .context("libvirt fencing configuration has no parent")?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    if !parent_metadata.is_dir()
+        || parent_metadata.file_type().is_symlink()
+        || parent_metadata.uid() != owner_uid
+        || parent_metadata.mode() & 0o022 != 0
+    {
+        bail!("libvirt fencing configuration directory is not securely owned")
+    }
+    let metadata =
+        fs::symlink_metadata(path).context("read libvirt fencing configuration metadata")?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.len() > 64 * 1024
+    {
+        bail!("libvirt fencing configuration is not a secure root-owned regular file")
+    }
+    let bytes = fs::read(path).context("read libvirt fencing configuration")?;
+    let config: LibvirtFencingConfig =
+        serde_json::from_slice(&bytes).context("parse libvirt fencing configuration")?;
+    if config.clusters.is_empty() {
+        bail!("libvirt fencing configuration has no cluster allowlist")
+    }
+    let valid_identity = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    let mut configured_domains = BTreeSet::new();
+    for (cluster, nodes) in &config.clusters {
+        if !valid_identity(cluster) || nodes.is_empty() {
+            bail!("libvirt fencing cluster allowlist has no nodes")
+        }
+        for (node, domain_uuid) in nodes {
+            if !valid_identity(node) {
+                bail!("libvirt fencing node identifier is invalid")
+            }
+            validate_libvirt_domain_uuid(domain_uuid)?;
+            if !configured_domains.insert(domain_uuid.to_ascii_lowercase()) {
+                bail!("libvirt fencing domain UUID is assigned more than once")
+            }
+        }
+    }
+    Ok(config)
+}
+
+#[cfg(target_os = "linux")]
+fn decode_fixed_hex<const N: usize>(value: &str, description: &str) -> Result<[u8; N]> {
+    if value.len() != N * 2 {
+        bail!("{description} has an invalid encoded length")
+    }
+    let mut decoded = [0_u8; N];
+    for (index, chunk) in value.as_bytes().chunks_exact(2).enumerate() {
+        let nibble = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        let high = nibble(chunk[0]).context("invalid hexadecimal encoding")?;
+        let low = nibble(chunk[1]).context("invalid hexadecimal encoding")?;
+        decoded[index] = (high << 4) | low;
+    }
+    Ok(decoded)
+}
+
+#[cfg(target_os = "linux")]
+fn read_secure_libvirt_trust_owned_by(path: &Path, owner_uid: u32) -> Result<LibvirtFencingTrust> {
+    use std::os::unix::fs::MetadataExt;
+
+    let parent = path
+        .parent()
+        .context("libvirt trust configuration has no parent")?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    if !parent_metadata.is_dir()
+        || parent_metadata.file_type().is_symlink()
+        || parent_metadata.uid() != owner_uid
+        || parent_metadata.mode() & 0o022 != 0
+    {
+        bail!("libvirt trust configuration directory is not securely owned")
+    }
+    let metadata = fs::symlink_metadata(path).context("inspect libvirt trust configuration")?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.len() > 16 * 1024
+    {
+        bail!("libvirt trust configuration is not a secure owner-owned file")
+    }
+    let bytes = fs::read(path).context("read libvirt trust configuration")?;
+    let trust: LibvirtFencingTrust =
+        serde_json::from_slice(&bytes).context("parse libvirt trust configuration")?;
+    if trust.keys.is_empty()
+        || trust.keys.len() > 32
+        || trust.threshold == 0
+        || trust.threshold > trust.keys.len()
+    {
+        bail!("libvirt fencing trust threshold or key count is invalid")
+    }
+    for (key_id, encoded_key) in &trust.keys {
+        if key_id.is_empty()
+            || key_id.len() > 64
+            || !key_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            bail!("libvirt fencing trust key ID is invalid")
+        }
+        let key_bytes = decode_fixed_hex::<32>(encoded_key, "public key")?;
+        VerifyingKey::from_bytes(&key_bytes).context("parse Ed25519 trust key")?;
+    }
+    Ok(trust)
+}
+
+#[cfg(target_os = "linux")]
+fn libvirt_grant_signing_bytes(
+    claims: &homekhelper_privileged::LibvirtFenceGrantClaims,
+) -> Result<Vec<u8>> {
+    let mut bytes = b"HomeKhelper-LibvirtFenceGrant-v1\0".to_vec();
+    bytes.extend(serde_json::to_vec(claims).context("serialize libvirt fencing grant")?);
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn unix_time_seconds() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock predates Unix epoch")?
+        .as_secs())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_libvirt_fence_grant_at(
+    command: &LibvirtFenceCommand,
+    trust_path: &Path,
+    owner_uid: u32,
+    now_unix_seconds: u64,
+) -> Result<()> {
+    use std::collections::BTreeSet;
+
+    homekhelper_privileged::validate_libvirt_fence_command(command)?;
+    let claims = &command.grant.claims;
+    if claims.issued_at_unix_seconds > now_unix_seconds
+        || claims.expires_at_unix_seconds <= now_unix_seconds
+        || claims.expires_at_unix_seconds - claims.issued_at_unix_seconds > 300
+        || now_unix_seconds - claims.issued_at_unix_seconds > 300
+    {
+        bail!("libvirt fencing grant is stale or expired")
+    }
+    let trust = read_secure_libvirt_trust_owned_by(trust_path, owner_uid)?;
+    let message = libvirt_grant_signing_bytes(claims)?;
+    let mut accepted = BTreeSet::new();
+    for signed in &command.grant.signatures {
+        if !accepted.insert(signed.key_id.as_str()) {
+            bail!("libvirt fencing grant repeats a signing key")
+        }
+        let encoded_key = trust
+            .keys
+            .get(&signed.key_id)
+            .context("libvirt fencing grant uses an untrusted key")?;
+        let key_bytes = decode_fixed_hex::<32>(encoded_key, "public key")?;
+        let verifying_key =
+            VerifyingKey::from_bytes(&key_bytes).context("parse Ed25519 trust key")?;
+        let signature_bytes = decode_fixed_hex::<64>(&signed.signature_hex, "signature")?;
+        let signature = Signature::from_bytes(&signature_bytes);
+        verifying_key
+            .verify_strict(&message, &signature)
+            .context("libvirt fencing grant signature is invalid")?;
+    }
+    if accepted.len() < trust.threshold {
+        bail!("libvirt fencing grant does not meet the trusted signing threshold")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_libvirt_fence_ledger_owned_by(path: &Path, owner_uid: u32) -> Result<LibvirtFenceLedger> {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != owner_uid
+                || metadata.mode() & 0o077 != 0
+                || metadata.len() > 256 * 1024
+            {
+                bail!("libvirt fencing ledger is not a secure root-owned file")
+            }
+            let bytes = fs::read(path).context("read libvirt fencing ledger")?;
+            serde_json::from_slice(&bytes).context("parse libvirt fencing ledger")
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(LibvirtFenceLedger::default())
+        }
+        Err(error) => Err(error).context("inspect libvirt fencing ledger"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_libvirt_fence_ledger_owned_by(
+    path: &Path,
+    ledger: &LibvirtFenceLedger,
+    owner_uid: u32,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let bytes = serde_json::to_vec(ledger).context("serialize libvirt fencing ledger")?;
+    if bytes.len() > 256 * 1024 {
+        bail!("libvirt fencing ledger exceeds its size limit")
+    }
+    let parent = path
+        .parent()
+        .context("libvirt fencing ledger has no parent")?;
+    let metadata = fs::symlink_metadata(parent)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != owner_uid
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("libvirt fencing ledger directory is not securely owned")
+    }
+    let temporary = parent.join(format!(".libvirt-fencing-{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .context("create temporary libvirt fencing ledger")?;
+    let result = (|| {
+        file.write_all(&bytes)
+            .context("write libvirt fencing ledger")?;
+        file.sync_all().context("sync libvirt fencing ledger")?;
+        fs::rename(&temporary, path).context("install libvirt fencing ledger")?;
+        File::open(parent)?
+            .sync_all()
+            .context("sync libvirt fencing ledger directory")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn libvirt_command(virsh: &Path, arguments: &[&str]) -> Result<String> {
+    let mut child = Command::new(virsh)
+        .env_clear()
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .args(["--connect", "qemu:///system"])
+        .args(arguments)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("execute fixed libvirt operation")?;
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        Duration::from_secs(10),
+        "fixed libvirt operation",
+    )?;
+    if !status.success() {
+        bail!("fixed libvirt operation failed")
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .context("capture fixed libvirt output")?;
+    let mut output = Vec::new();
+    stdout
+        .take(16 * 1024 + 1)
+        .read_to_end(&mut output)
+        .context("read fixed libvirt output")?;
+    if output.len() > 16 * 1024 {
+        bail!("libvirt returned unexpectedly large output")
+    }
+    String::from_utf8(output).context("libvirt returned non-UTF-8 output")
+}
+
+#[cfg(target_os = "linux")]
+fn validate_libvirt_persistent_off(virsh: &Path, domain_uuid: &str) -> Result<()> {
+    validate_libvirt_domain_uuid(domain_uuid)?;
+    let domain_state = libvirt_command(virsh, &["domstate", "--domain", domain_uuid])?;
+    if domain_state.trim() != "shut off" {
+        bail!("allowlisted libvirt domain is not shut off")
+    }
+    let info = libvirt_command(virsh, &["dominfo", "--domain", domain_uuid])?;
+    let has_uuid = info.lines().any(|line| {
+        line.split_once(':').is_some_and(|(key, value)| {
+            key.trim() == "UUID" && value.trim().eq_ignore_ascii_case(domain_uuid)
+        })
+    });
+    let autostart_disabled = info.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(key, value)| key.trim() == "Autostart" && value.trim() == "disable")
+    });
+    if !has_uuid || !autostart_disabled {
+        bail!("libvirt did not confirm exact UUID and persistent autostart disablement")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct LibvirtFenceLock(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for LibvirtFenceLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = File::open(parent).and_then(|directory| directory.sync_all());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_libvirt_fence_lock(path: &Path, owner_uid: u32) -> Result<LibvirtFenceLock> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent = path
+        .parent()
+        .context("libvirt fencing lock has no parent")?;
+    let metadata = fs::symlink_metadata(parent)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != owner_uid
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("libvirt fencing lock directory is not securely owned")
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .context("libvirt fencing lock is held or unavailable")?;
+    writeln!(file, "pid={}", std::process::id())?;
+    file.sync_all()?;
+    File::open(parent)?.sync_all()?;
+    Ok(LibvirtFenceLock(path.to_path_buf()))
+}
+
+#[cfg(target_os = "linux")]
+fn fence_libvirt_domain_with(
+    command: &LibvirtFenceCommand,
+    backend: &LibvirtFenceBackend<'_>,
+) -> Result<LibvirtFenceReceipt> {
+    let _lock = acquire_libvirt_fence_lock(backend.lock_path, backend.owner_uid)?;
+    verify_libvirt_fence_grant_at(
+        command,
+        backend.trust_path,
+        backend.owner_uid,
+        backend.now_unix_seconds,
+    )?;
+    let config = read_secure_libvirt_config_owned_by(backend.config_path, backend.owner_uid)?;
+    let domain_uuid = config
+        .clusters
+        .get(&command.cluster_id)
+        .and_then(|nodes| nodes.get(&command.node_id))
+        .context("requested node is not in the libvirt fencing allowlist")?
+        .clone();
+    let mut ledger = read_libvirt_fence_ledger_owned_by(backend.ledger_path, backend.owner_uid)?;
+    let ledger_key = format!("{}:{}", command.cluster_id, command.node_id);
+    if let Some(previous) = ledger.fences.get(&ledger_key) {
+        if previous.cluster_id != command.cluster_id {
+            bail!("node identity is already fenced under a different cluster")
+        }
+        if command.authority_epoch < previous.authority_epoch {
+            bail!("libvirt fence request would roll back the authority epoch")
+        }
+        if command.authority_epoch == previous.authority_epoch
+            && previous.operation_id != command.operation_id
+        {
+            bail!("libvirt fence epoch is already bound to another operation")
+        }
+    }
+    if let Err(error) = libvirt_command(backend.virsh, &["autostart", "--disable", &domain_uuid]) {
+        return Err(error).context("disable persistent libvirt autostart");
+    }
+    let state = libvirt_command(backend.virsh, &["domstate", "--domain", &domain_uuid])?;
+    if state.trim() != "shut off" {
+        libvirt_command(backend.virsh, &["destroy", "--domain", &domain_uuid])
+            .context("force-stop allowlisted libvirt domain")?;
+    }
+    validate_libvirt_persistent_off(backend.virsh, &domain_uuid)?;
+
+    let record = LibvirtFenceRecord {
+        cluster_id: command.cluster_id.clone(),
+        node_id: command.node_id.clone(),
+        domain_uuid: domain_uuid.clone(),
+        authority_epoch: command.authority_epoch,
+        operation_id: command.operation_id.clone(),
+    };
+    ledger.fences.insert(ledger_key, record);
+    write_libvirt_fence_ledger_owned_by(backend.ledger_path, &ledger, backend.owner_uid)
+        .context("durably record persistent libvirt fence")?;
+    Ok(LibvirtFenceReceipt {
+        cluster_id: command.cluster_id.clone(),
+        node_id: command.node_id.clone(),
+        domain_uuid,
+        authority_epoch: command.authority_epoch,
+        operation_id: command.operation_id.clone(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn verify_libvirt_fence_with(
+    command: &LibvirtFenceCommand,
+    backend: &LibvirtFenceBackend<'_>,
+) -> Result<LibvirtFenceReceipt> {
+    let _lock = acquire_libvirt_fence_lock(backend.lock_path, backend.owner_uid)?;
+    verify_libvirt_fence_grant_at(
+        command,
+        backend.trust_path,
+        backend.owner_uid,
+        backend.now_unix_seconds,
+    )?;
+    let config = read_secure_libvirt_config_owned_by(backend.config_path, backend.owner_uid)?;
+    let domain_uuid = config
+        .clusters
+        .get(&command.cluster_id)
+        .and_then(|nodes| nodes.get(&command.node_id))
+        .context("requested node is not in the libvirt fencing allowlist")?;
+    let ledger = read_libvirt_fence_ledger_owned_by(backend.ledger_path, backend.owner_uid)?;
+    let ledger_key = format!("{}:{}", command.cluster_id, command.node_id);
+    let record = ledger
+        .fences
+        .get(&ledger_key)
+        .context("no durable libvirt fencing record exists")?;
+    if record.cluster_id != command.cluster_id
+        || record.domain_uuid != *domain_uuid
+        || record.authority_epoch != command.authority_epoch
+        || record.operation_id != command.operation_id
+    {
+        bail!("durable libvirt fencing record does not match the request")
+    }
+    validate_libvirt_persistent_off(backend.virsh, domain_uuid)?;
+    Ok(LibvirtFenceReceipt {
+        cluster_id: command.cluster_id.clone(),
+        node_id: command.node_id.clone(),
+        domain_uuid: domain_uuid.clone(),
+        authority_epoch: command.authority_epoch,
+        operation_id: command.operation_id.clone(),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -7028,21 +7705,68 @@ fn openvscode_inspected_name_matches(inspected_name: &str, expected_name: &str) 
     inspected_name == expected_name
 }
 
-fn container_network_exists(binary: &str, network: &str) -> Result<bool> {
+const HOMEKHELPER_MANAGED_NETWORK_LABEL: &str = "io.homekhelper.managed";
+const HOMEKHELPER_MANAGED_NETWORK_VALUE: &str = "true";
+
+fn homekhelper_network_create_arguments(network: &str) -> [String; 5] {
+    [
+        "network".into(),
+        "create".into(),
+        "--label".into(),
+        format!("{HOMEKHELPER_MANAGED_NETWORK_LABEL}={HOMEKHELPER_MANAGED_NETWORK_VALUE}"),
+        network.to_owned(),
+    ]
+}
+
+fn container_network_is_homekhelper_owned(binary: &str, network: &str) -> Result<Option<bool>> {
     let mut child = system_command(binary)
-        .args(["network", "inspect", network])
-        // Runtime network inspection may include arbitrary container metadata. This check only
-        // needs the exit status, so never stream it to the helper journal or buffer it in memory.
-        .stdout(Stdio::null())
+        .args([
+            "network",
+            "inspect",
+            "--format",
+            "{{json .Labels}}",
+            network,
+        ])
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("inspect container network {network}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("container network label stdout was not captured")?;
+    let capture = std::thread::spawn(move || drain_bounded(stdout, 64 * 1024));
     let status = wait_for_child_with_timeout(
         &mut child,
         Duration::from_secs(30),
         "inspect container network",
     )?;
-    Ok(status.success())
+    if !status.success() {
+        let _ = capture.join();
+        return Ok(None);
+    }
+    let output = join_capture(capture, "container network label inspection")?;
+    if output.exceeded {
+        bail!("container network labels exceed the inspection limit")
+    }
+    Ok(Some(parse_homekhelper_managed_network_labels(
+        &output.bytes,
+    )?))
+}
+
+fn parse_homekhelper_managed_network_labels(bytes: &[u8]) -> Result<bool> {
+    let labels: serde_json::Value =
+        serde_json::from_slice(bytes).context("container network labels are not valid JSON")?;
+    let Some(labels) = labels.as_object() else {
+        if labels.is_null() {
+            return Ok(false);
+        }
+        bail!("container network labels have an unexpected format")
+    };
+    Ok(labels
+        .get(HOMEKHELPER_MANAGED_NETWORK_LABEL)
+        .and_then(serde_json::Value::as_str)
+        == Some(HOMEKHELPER_MANAGED_NETWORK_VALUE))
 }
 
 /// Lifecycle operations used by the UI's transactional Compose flow must converge after a
@@ -10275,6 +10999,10 @@ fn main() -> Result<()> {
                 PrivilegedResponse::PowerScheduled { action } => {
                     println!("{}", serde_json::to_string(&action)?);
                 }
+                response @ (PrivilegedResponse::LibvirtNodeFenced { .. }
+                | PrivilegedResponse::LibvirtFenceVerified { .. }) => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
                 PrivilegedResponse::GenerationJobStarted { job_id } => println!("{job_id}"),
                 PrivilegedResponse::ApfsVolumeManaged { volume } => {
                     println!("{}", serde_json::to_string(&volume)?);
@@ -10336,6 +11064,236 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(target_os = "linux")]
+    fn test_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_test_fence_trust(path: &Path, signing_key: &ed25519_dalek::SigningKey) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let public_key = test_hex(signing_key.verifying_key().as_bytes());
+        fs::write(
+            path,
+            format!("{{\"threshold\":1,\"keys\":{{\"trusted-a\":\"{public_key}\"}}}}"),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signed_test_fence_command(
+        signing_key: &ed25519_dalek::SigningKey,
+        node_id: &str,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> LibvirtFenceCommand {
+        use ed25519_dalek::Signer;
+
+        let claims = homekhelper_privileged::LibvirtFenceGrantClaims {
+            version: 1,
+            cluster_id: "cluster-a".into(),
+            node_id: node_id.into(),
+            authority_epoch: 2,
+            operation_id: "transfer-2".into(),
+            issued_at_unix_seconds: issued_at,
+            expires_at_unix_seconds: expires_at,
+        };
+        let bytes = libvirt_grant_signing_bytes(&claims).unwrap();
+        let signature = signing_key.sign(&bytes);
+        LibvirtFenceCommand {
+            cluster_id: claims.cluster_id.clone(),
+            node_id: claims.node_id.clone(),
+            authority_epoch: claims.authority_epoch,
+            operation_id: claims.operation_id.clone(),
+            grant: homekhelper_privileged::SignedLibvirtFenceGrant {
+                claims,
+                signatures: vec![homekhelper_privileged::LibvirtFenceGrantSignature {
+                    key_id: "trusted-a".into(),
+                    signature_hex: test_hex(&signature.to_bytes()),
+                }],
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn libvirt_grants_require_trusted_unexpired_signatures_bound_to_request() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-libvirt-grants-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let trust = root.join("keys.json");
+        let trusted_key = ed25519_dalek::SigningKey::from_bytes(&[21; 32]);
+        let wrong_key = ed25519_dalek::SigningKey::from_bytes(&[22; 32]);
+        write_test_fence_trust(&trust, &trusted_key);
+        let owner_uid = fs::metadata(&root).unwrap().uid();
+
+        let valid = signed_test_fence_command(&trusted_key, "node-old", 1_000, 1_200);
+        assert!(verify_libvirt_fence_grant_at(&valid, &trust, owner_uid, 1_100).is_ok());
+
+        let mut tampered = valid.clone();
+        tampered.grant.claims.operation_id = "transfer-tampered".into();
+        tampered.operation_id = "transfer-tampered".into();
+        assert!(verify_libvirt_fence_grant_at(&tampered, &trust, owner_uid, 1_100).is_err());
+
+        let wrong_signer = signed_test_fence_command(&wrong_key, "node-old", 1_000, 1_200);
+        assert!(verify_libvirt_fence_grant_at(&wrong_signer, &trust, owner_uid, 1_100).is_err());
+
+        let expired = signed_test_fence_command(&trusted_key, "node-old", 900, 1_000);
+        assert!(verify_libvirt_fence_grant_at(&expired, &trust, owner_uid, 1_001).is_err());
+
+        let stale = signed_test_fence_command(&trusted_key, "node-old", 100, 500);
+        assert!(verify_libvirt_fence_grant_at(&stale, &trust, owner_uid, 1_100).is_err());
+
+        use ed25519_dalek::Signer;
+        let quorum_key = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
+        let quorum_public = test_hex(quorum_key.verifying_key().as_bytes());
+        let trusted_public = test_hex(trusted_key.verifying_key().as_bytes());
+        fs::write(
+            &trust,
+            format!(
+                "{{\"threshold\":2,\"keys\":{{\"trusted-a\":\"{trusted_public}\",\"trusted-b\":\"{quorum_public}\"}}}}"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&trust, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut quorum_grant = valid.clone();
+        let quorum_signature =
+            quorum_key.sign(&libvirt_grant_signing_bytes(&valid.grant.claims).unwrap());
+        quorum_grant
+            .grant
+            .signatures
+            .push(homekhelper_privileged::LibvirtFenceGrantSignature {
+                key_id: "trusted-b".into(),
+                signature_hex: test_hex(&quorum_signature.to_bytes()),
+            });
+        assert!(verify_libvirt_fence_grant_at(&quorum_grant, &trust, owner_uid, 1_100).is_ok());
+        quorum_grant.grant.signatures.pop();
+        assert!(verify_libvirt_fence_grant_at(&quorum_grant, &trust, owner_uid, 1_100).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn libvirt_fencing_disables_autostart_records_durable_receipt_and_rechecks_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-libvirt-fence-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.join("config.json");
+        let ledger = root.join("ledger.json");
+        let lock = root.join("fencing.lock");
+        let trust = root.join("keys.json");
+        let virsh = root.join("virsh");
+        let state = root.join("domain-state");
+        let autostart = root.join("autostart-state");
+        let log = root.join("virsh.log");
+        let domain_uuid = "12345678-abcd-90ef-1234-567890abcdef";
+        let node_config =
+            format!("{{\"clusters\":{{\"cluster-a\":{{\"node-old\":\"{domain_uuid}\"}}}}}}");
+        fs::write(&config, node_config).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        write_test_fence_trust(&trust, &signing_key);
+        fs::write(&state, "running\n").unwrap();
+        fs::write(&autostart, "enabled\n").unwrap();
+        let script = format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" = --connect ] && [ \"$2\" = qemu:///system ]\nshift 2\ncase \"$1\" in\n  autostart) [ \"$2\" = --disable ] && [ \"$3\" = '{domain_uuid}' ]; echo disable > '{}' ;;\n  domstate) [ \"$3\" = '{domain_uuid}' ]; cat '{}' ;;\n  destroy) [ \"$2\" = --domain ] && [ \"$3\" = '{domain_uuid}' ]; echo 'shut off' > '{}' ;;\n  dominfo) [ \"$2\" = --domain ] && [ \"$3\" = '{domain_uuid}' ]; printf 'Name: test\\nUUID: {domain_uuid}\\nAutostart: '; cat '{}' ;;\n  *) exit 23 ;;\nesac\n",
+            log.display(),
+            autostart.display(),
+            state.display(),
+            state.display(),
+            autostart.display()
+        );
+        fs::write(&virsh, script).unwrap();
+        fs::set_permissions(&virsh, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner_uid = fs::metadata(&root).unwrap().uid();
+        let command = signed_test_fence_command(&signing_key, "node-old", 1_000, 1_200);
+        let backend = LibvirtFenceBackend {
+            config_path: &config,
+            ledger_path: &ledger,
+            lock_path: &lock,
+            trust_path: &trust,
+            virsh: &virsh,
+            owner_uid,
+            now_unix_seconds: 1_100,
+        };
+
+        let receipt = fence_libvirt_domain_with(&command, &backend).unwrap();
+        assert_eq!(receipt.domain_uuid, domain_uuid);
+        assert_eq!(fs::read_to_string(&state).unwrap().trim(), "shut off");
+        assert_eq!(fs::read_to_string(&autostart).unwrap().trim(), "disable");
+        assert!(ledger.exists());
+        assert_eq!(
+            verify_libvirt_fence_with(&command, &backend).unwrap(),
+            receipt
+        );
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("--connect qemu:///system autostart --disable"));
+        assert!(calls.contains("--connect qemu:///system destroy --domain"));
+        assert!(calls.contains("--connect qemu:///system dominfo --domain"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn libvirt_fencing_fails_closed_on_stale_epochs_locked_state_and_unallowlisted_nodes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-libvirt-deny-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.join("config.json");
+        let ledger = root.join("ledger.json");
+        let lock = root.join("fencing.lock");
+        let trust = root.join("keys.json");
+        let virsh = root.join("virsh");
+        let domain_uuid = "12345678-abcd-90ef-1234-567890abcdef";
+        fs::write(
+            &config,
+            format!("{{\"clusters\":{{\"cluster-a\":{{\"node-old\":\"{domain_uuid}\"}}}}}}"),
+        )
+        .unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        write_test_fence_trust(&trust, &signing_key);
+        // The fake provider refuses every command. These cases must be rejected before it runs.
+        fs::write(&virsh, "#!/bin/sh\nexit 99\n").unwrap();
+        fs::set_permissions(&virsh, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner_uid = fs::metadata(&root).unwrap().uid();
+        let command = signed_test_fence_command(&signing_key, "node-other", 1_000, 1_200);
+        let backend = LibvirtFenceBackend {
+            config_path: &config,
+            ledger_path: &ledger,
+            lock_path: &lock,
+            trust_path: &trust,
+            virsh: &virsh,
+            owner_uid,
+            now_unix_seconds: 1_100,
+        };
+        assert!(fence_libvirt_domain_with(&command, &backend).is_err());
+        assert!(!ledger.exists());
+        fs::write(&lock, "stale lock\n").unwrap();
+        assert!(fence_libvirt_domain_with(&command, &backend).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn named_tpm_credential_rejects_untrusted_names_before_spawning() {
@@ -10485,6 +11443,35 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn container_network_ownership_requires_the_homekhelper_label() {
+        assert_eq!(
+            homekhelper_network_create_arguments("media-private"),
+            [
+                "network",
+                "create",
+                "--label",
+                "io.homekhelper.managed=true",
+                "media-private"
+            ]
+        );
+        assert!(
+            parse_homekhelper_managed_network_labels(br#"{"io.homekhelper.managed":"true"}"#)
+                .unwrap()
+        );
+        assert!(
+            !parse_homekhelper_managed_network_labels(br#"{"io.homekhelper.managed":"false"}"#)
+                .unwrap()
+        );
+        assert!(
+            !parse_homekhelper_managed_network_labels(br#"{"com.example.owner":"homekhelper"}"#)
+                .unwrap()
+        );
+        assert!(!parse_homekhelper_managed_network_labels(b"null").unwrap());
+        assert!(parse_homekhelper_managed_network_labels(b"[]").is_err());
+        assert!(parse_homekhelper_managed_network_labels(b"not-json").is_err());
     }
 
     #[test]
@@ -11303,6 +12290,37 @@ mod tests {
     }
 
     #[test]
+    fn external_firewall_ipv6_requires_an_exact_stable_local_global_address() {
+        let inventory = serde_json::json!([
+            {
+                "ifname": "eth-test",
+                "addr_info": [
+                    {"family":"inet6","scope":"global","local":"2001:db8::20","flags":[]},
+                    {"family":"inet6","scope":"global","local":"2001:db8::21","flags":["temporary"]},
+                    {"family":"inet6","scope":"link","local":"fe80::1","flags":[]}
+                ]
+            }
+        ]);
+        let local = parse_local_global_ipv6_addresses(&inventory).unwrap();
+        let stable: std::net::Ipv6Addr = "2001:db8::20".parse().unwrap();
+        assert_eq!(local, BTreeSet::from([stable]));
+
+        validate_global_ipv6_destinations(&BTreeSet::from([stable]), &local).unwrap();
+        let not_local: std::net::Ipv6Addr = "2001:db8::22".parse().unwrap();
+        assert!(validate_global_ipv6_destinations(&BTreeSet::from([not_local]), &local).is_err());
+
+        let binding = ExternalFirewallBinding {
+            exposure_id: "v6-site".into(),
+            address: stable.into(),
+            port: 443,
+        };
+        assert!(homekhelper_privileged::validate_external_firewall_bindings(&[binding]).is_ok());
+        assert!(is_global_unicast_ipv6("2001:db8::20".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fd00::20".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fe80::20".parse().unwrap()));
+    }
+
+    #[test]
     fn nftables_parser_and_atomic_plan_accept_only_exact_owned_rules() {
         let binding = ExternalFirewallBinding {
             exposure_id: "photos".into(),
@@ -11334,6 +12352,15 @@ mod tests {
             )
             .is_err()
         );
+        let ipv6 = ExternalFirewallBinding {
+            exposure_id: "photos-v6".into(),
+            address: "2001:db8::20".parse().unwrap(),
+            port: 443,
+        };
+        assert!(
+            homekhelper_privileged::validate_external_firewall_bindings(&[ipv6.clone()]).is_ok()
+        );
+        assert!(nft_rule_command(&ipv6).starts_with("ip6 daddr 2001:db8::20 tcp dport 443"));
     }
 
     #[test]

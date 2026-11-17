@@ -311,6 +311,10 @@ impl ShareApplier for UnixSocketShareApplier {
                 PrivilegedResponse::PowerScheduled { .. } => {
                     bail!("privileged share helper returned an unexpected power response")
                 }
+                PrivilegedResponse::LibvirtNodeFenced { .. }
+                | PrivilegedResponse::LibvirtFenceVerified { .. } => {
+                    bail!("privileged share helper returned an unexpected fencing response")
+                }
                 PrivilegedResponse::TpmCredential { .. } => {
                     bail!("privileged share helper returned an unexpected TPM response")
                 }
