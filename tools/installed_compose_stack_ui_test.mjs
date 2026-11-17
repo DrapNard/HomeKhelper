@@ -945,6 +945,12 @@ const composeEditor = source.slice(composeEditorStart, composeEditorEnd);
 assert.ok(composeEditor.includes("recoveryButton.textContent = 'Inspect current state'"));
 assert.ok(composeEditor.includes('recoveryButton.hidden = false'));
 assert.ok(composeEditor.includes('apply.disabled = true;'));
+assert.ok(
+  composeEditor.includes(
+    'recoveryButton.onclick = async () => {\n    recoveryButton.disabled = true;\n    recoveryPanel.hidden = false;',
+  ),
+  'post-failure inspection results are revealed when the user requests them',
+);
 
 console.log(
   'Installed Compose edit, confirmation, preflight, post-check, and recovery inspection tests passed.',

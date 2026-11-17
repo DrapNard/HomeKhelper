@@ -11674,6 +11674,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
   recoveryButton.hidden = true;
   recoveryButton.onclick = async () => {
     recoveryButton.disabled = true;
+    recoveryPanel.hidden = false;
     recoveryResult.replaceChildren();
     const loading = document.createElement('p');
     loading.className = 'hint';
