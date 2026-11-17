@@ -345,6 +345,30 @@ for target in "${install_targets[@]}"; do
 done
 sync -f "$rollback_directory"
 state_units=(homekhelper-privileged.service homekhelperd.service homekhelper-builder.service)
+buildd_units=()
+capture_active_buildd_units() {
+    local buildd_unit buildd_load buildd_active buildd_sub
+    declare -A seen_buildd_units=()
+    while read -r buildd_unit buildd_load buildd_active buildd_sub; do
+        [[ $buildd_unit =~ ^homekhelper-buildd@[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.service$ ]] || continue
+        [[ $buildd_active == active || $buildd_active == activating ]] || continue
+        [[ -z ${seen_buildd_units[$buildd_unit]+x} ]] || continue
+        seen_buildd_units[$buildd_unit]=1
+        buildd_units+=("$buildd_unit")
+        state_units+=("$buildd_unit")
+        active_before[$buildd_unit]=true
+    done < <(systemctl list-units --all --type=service --no-legend \
+        'homekhelper-buildd@*.service' 2>/dev/null || true)
+}
+resume_buildd_units() {
+    local buildd_unit
+    for buildd_unit in "${buildd_units[@]}"; do
+        # buildd is a oneshot instance and becomes inactive after finishing. `start --no-block`
+        # replays the same durable request UUID without waiting for the deployment to finish.
+        systemctl start --no-block "$buildd_unit"
+    done
+}
+capture_active_buildd_units
 declare -A seen_luks_boot_units=()
 while read -r luks_boot_unit luks_boot_state luks_boot_preset; do
     [[ $luks_boot_unit =~ ^homekhelper-luks-boot@[a-z0-9-]+\.service$ ]] || continue
@@ -362,7 +386,9 @@ if [[ $worker_units_present == true ]]; then
     state_units+=(homekhelper-wasm-component-worker.service homekhelper-wasm-component-worker.socket)
 fi
 for unit in "${state_units[@]}"; do
-    if systemctl is-active --quiet "$unit"; then active_before[$unit]=true; else active_before[$unit]=false; fi
+    if [[ -z ${active_before[$unit]+x} ]]; then
+        if systemctl is-active --quiet "$unit"; then active_before[$unit]=true; else active_before[$unit]=false; fi
+    fi
     enabled_before[$unit]=$(systemctl is-enabled "$unit" 2>/dev/null || true)
 done
 
@@ -494,7 +520,11 @@ finish_install() {
             done
             for unit in "${state_units[@]}"; do
                 if [[ ${active_before[$unit]:-false} == true ]]; then
-                    systemctl restart "$unit" >/dev/null 2>&1 || rollback_failed=true
+                    if [[ $unit =~ ^homekhelper-buildd@ ]]; then
+                        systemctl start --no-block "$unit" >/dev/null 2>&1 || rollback_failed=true
+                    else
+                        systemctl restart "$unit" >/dev/null 2>&1 || rollback_failed=true
+                    fi
                 else
                     systemctl stop "$unit" >/dev/null 2>&1 || true
                 fi
@@ -537,6 +567,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 transaction_started=true
+if ((${#buildd_units[@]} > 0)); then
+    # Stop dispatch before stopping the captured workers. This prevents the daemon from creating a
+    # new UUID worker while its executable and unit template are being replaced.
+    if ! stop_transaction_units homekhelperd.service "${buildd_units[@]}"; then
+        printf '%s\n' 'Could not stop the daemon and active generation workers before upgrade.' >&2
+        exit 1
+    fi
+fi
 # Install the recovery code before writing the container migration marker, so an interrupted
 # migration is always interpreted by a recovery helper that understands that marker.
 install_atomically "$recovery_helper" "$recovery_target" 0755
@@ -562,6 +600,7 @@ install_atomically "$inventory_source" "$installed_inventory" 0644
 # optional binary exists.
 systemd-analyze verify "$unit_directory/homekhelperd.service" \
     "$unit_directory/homekhelper-privileged.service" \
+    "$unit_directory/homekhelper-buildd@.service" \
     "$unit_directory/homekhelper-builder.service" \
     "$unit_directory/homekhelper-webdav.service" \
     "$unit_directory/mnt-homekhelper-storage.mount" \
@@ -604,6 +643,7 @@ if [[ ${active_before[homekhelper-builder.service]:-false} == true ]]; then
     systemctl restart homekhelper-builder.service
     systemctl is-active --quiet homekhelper-builder.service
 fi
+resume_buildd_units
 if [[ $filesystem != btrfs ]]; then
     printf '%s\n' "warning: installed on ${filesystem:-unknown}; SnapshotFS guarantees are unavailable." >&2
 fi

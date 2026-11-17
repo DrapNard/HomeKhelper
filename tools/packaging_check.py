@@ -52,6 +52,25 @@ def check_systemd() -> None:
     if service.get("ExecStart") != "/usr/bin/homekhelper-generation-resolver --execute":
         raise RuntimeError("systemd unit must use the fixed generation resolver executable")
 
+    parser.read(ROOT / "packaging/systemd/homekhelper-buildd@.service")
+    buildd = parser["Service"]
+    expected_buildd = {
+        "Type": "oneshot",
+        "User": "root",
+        "Group": "root",
+        "ExecStart": "/usr/bin/homekhelper-buildd %i",
+        "TimeoutStartSec": "5min",
+        "Restart": "on-abnormal",
+        "RestartSec": "3s",
+    }
+    for key, value in expected_buildd.items():
+        if buildd.get(key) != value:
+            raise RuntimeError(f"buildd unit must set {key}={value}")
+    installer = (ROOT / "packaging/install-debian.sh").read_text()
+    verify_block = installer.split("systemd-analyze verify", 1)[1].split("\nif [[", 1)[0]
+    if '"$unit_directory/homekhelper-buildd@.service"' not in verify_block:
+        raise RuntimeError("Debian installer must validate the signed-generation worker unit")
+
 
 def check_component_worker_systemd() -> None:
     parser = configparser.ConfigParser(interpolation=None)
@@ -629,10 +648,12 @@ def check_daemon_unit_in_isolated_root() -> None:
         root = Path(directory)
         unit_path = root / "etc/systemd/system/homekhelperd.service"
         privileged_unit_path = root / "etc/systemd/system/homekhelper-privileged.service"
+        buildd_unit_path = root / "etc/systemd/system/homekhelper-buildd@.service"
         luks_unit_path = root / "etc/systemd/system/homekhelper-luks-boot@.service"
         mount_unit_path = root / "etc/systemd/system/mnt-homekhelper-storage.mount"
         resolver = root / "usr/bin/homekhelper-generation-resolver"
         helper = root / "usr/bin/homekhelper-privileged"
+        buildd = root / "usr/bin/homekhelper-buildd"
         corec = root / "usr/bin/corec"
         mountpoint = root / "mnt/homekhelper/storage"
         unit_path.parent.mkdir(parents=True)
@@ -662,13 +683,16 @@ def check_daemon_unit_in_isolated_root() -> None:
         (root / "var/lib/homekhelper-privileged/luks-boot/credentials").mkdir(parents=True)
         shutil.copy2(unit, unit_path)
         shutil.copy2(ROOT / "packaging/systemd/homekhelper-privileged.service", privileged_unit_path)
+        shutil.copy2(ROOT / "packaging/systemd/homekhelper-buildd@.service", buildd_unit_path)
         shutil.copy2(ROOT / "packaging/systemd/homekhelper-luks-boot@.service", luks_unit_path)
         shutil.copy2(ROOT / "packaging/systemd/mnt-homekhelper-storage.mount", mount_unit_path)
         resolver.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        buildd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         corec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         resolver.chmod(0o755)
         helper.chmod(0o755)
+        buildd.chmod(0o755)
         corec.chmod(0o755)
         result = subprocess.run(
             [
@@ -677,6 +701,7 @@ def check_daemon_unit_in_isolated_root() -> None:
                 "verify",
                 "/etc/systemd/system/homekhelperd.service",
                 "/etc/systemd/system/homekhelper-privileged.service",
+                "/etc/systemd/system/homekhelper-buildd@.service",
                 "/etc/systemd/system/homekhelper-luks-boot@.service",
                 "/etc/systemd/system/mnt-homekhelper-storage.mount",
             ],

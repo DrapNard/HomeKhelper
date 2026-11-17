@@ -32,9 +32,39 @@ done
 [[ -d $root_directory && ! -L $root_directory ]] || fail 'root must be a real directory'
 root_directory=$(cd -- "$root_directory" && pwd -P)
 [[ $root_directory != / || $EUID -eq 0 ]] || fail 'system recovery must run as root'
+
+# The journal contains only allowlisted relative targets, but every parent component still needs
+# to remain inside the selected installation root. Checking only the final directory misses an
+# earlier symlink (for example ROOT/var -> another volume), which can redirect both discovery and
+# recovery writes outside the root supplied by the operator.
+ensure_real_directory_chain() {
+    local directory=$1 relative component current
+    local -a components=()
+    if [[ $root_directory == / ]]; then
+        [[ $directory == /* ]] || fail 'recovery path is outside the installation root'
+        relative=${directory#/}
+    else
+        [[ $directory == "$root_directory"/* ]] \
+            || fail 'recovery path is outside the installation root'
+        relative=${directory#"$root_directory"/}
+    fi
+    current=$root_directory
+    IFS=/ read -r -a components <<< "$relative"
+    for component in "${components[@]}"; do
+        [[ -n $component && $component != . && $component != .. ]] \
+            || fail 'recovery path contains an invalid directory component'
+        current="$current/$component"
+        [[ ! -L $current ]] || fail "recovery path contains a symbolic-link directory: $component"
+        if [[ -e $current ]]; then
+            [[ -d $current ]] || fail "recovery path component is not a directory: $component"
+        fi
+    done
+}
+
 if [[ $lock_already_held != true ]]; then
     command -v flock >/dev/null 2>&1 || fail 'flock is required to serialize installer recovery'
     lock_directory="$root_directory/run/homekhelper-installer"
+    ensure_real_directory_chain "$lock_directory"
     [[ ! -L "$root_directory/run" ]] || fail 'recovery lock parent must not be a symbolic link'
     [[ ! -L $lock_directory ]] || fail 'recovery lock directory must not be a symbolic link'
     if [[ ! -e $root_directory/run ]]; then
@@ -61,6 +91,7 @@ elif [[ $root_directory != / || $EUID -ne 0 ]]; then
     fail '--lock-held is reserved for the root system installer'
 fi
 rollback_parent="$root_directory/var/tmp"
+ensure_real_directory_chain "$rollback_parent"
 [[ -d $rollback_parent && ! -L $rollback_parent ]] || exit 0
 mapfile -t pending_directories < <(
     find "$rollback_parent" -mindepth 1 -maxdepth 1 -type d \
@@ -68,6 +99,7 @@ mapfile -t pending_directories < <(
 )
 if ((${#pending_directories[@]} == 0)); then
     migration_marker="$root_directory/var/lib/homekhelper-privileged/container-root-migration-v1.pending"
+    ensure_real_directory_chain "$(dirname -- "$migration_marker")"
     if [[ -e $migration_marker || -L $migration_marker ]]; then
         [[ -f $migration_marker && ! -L $migration_marker ]] \
             || fail 'container-root migration marker is unsafe; preserve both state paths for manual recovery'
@@ -196,6 +228,12 @@ while IFS=' ' read -r record field_a field_b field_c field_d extra; do
             case "$unit" in
                 homekhelper-privileged.service|homekhelperd.service|homekhelper-builder.service|\
                 homekhelper-wasm-component-worker.service|homekhelper-wasm-component-worker.socket) ;;
+                homekhelper-buildd@*.service)
+                    buildd_request_id=${unit#homekhelper-buildd@}
+                    buildd_request_id=${buildd_request_id%.service}
+                    [[ $buildd_request_id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+                        || fail "recovery manifest contains an invalid buildd request unit: $unit"
+                    ;;
                 homekhelper-luks-boot@*.service)
                     luks_boot_id=${unit#homekhelper-luks-boot@}
                     luks_boot_id=${luks_boot_id%.service}
@@ -285,6 +323,7 @@ done
 # Validate the separate container-root migration journal before stopping any service. A malformed
 # journal must not leave a healthy installation stopped when recovery refuses to proceed.
 migration_marker="$root_directory/var/lib/homekhelper-privileged/container-root-migration-v1.pending"
+ensure_real_directory_chain "$(dirname -- "$migration_marker")"
 if [[ -e $migration_marker || -L $migration_marker ]]; then
     [[ -f $migration_marker && ! -L $migration_marker ]] \
         || fail 'container-root migration marker is unsafe; preserve both state paths for manual recovery'
@@ -295,6 +334,8 @@ if [[ -e $migration_marker || -L $migration_marker ]]; then
         || fail 'container-root migration marker is invalid; preserve both state paths for manual recovery'
     legacy_container="$root_directory/var/lib/homekhelper/privileged-containers"
     new_container="$root_directory/var/lib/homekhelper-privileged/containers"
+    ensure_real_directory_chain "$(dirname -- "$legacy_container")"
+    ensure_real_directory_chain "$(dirname -- "$new_container")"
     if [[ -e $legacy_container || -L $legacy_container ]]; then
         [[ ! -L $legacy_container && -d $legacy_container \
             && ! -e $new_container && ! -L $new_container ]] \
@@ -362,6 +403,7 @@ fi
 for index in "${!target_paths[@]}"; do
     relative_path=${target_paths[$index]}
     path="$root_directory/$relative_path"
+    ensure_real_directory_chain "$(dirname -- "$path")"
     key=_${relative_path//\//_}
     if [[ ${target_presence[$index]} == present ]]; then
         snapshot="$pending/$key"
@@ -408,7 +450,15 @@ done
 for index in "${!service_names[@]}"; do
     unit=${service_names[$index]}
     if [[ ${service_active_states[$index]} == active ]]; then
-        systemctl restart "$unit" >/dev/null 2>&1 || fail "cannot restart restored $unit"
+        if [[ $unit == homekhelper-buildd@*.service ]]; then
+            # These request-scoped services are Type=oneshot jobs. Resume the same UUID without
+            # making recovery wait for a full plugin build to finish.
+            systemctl start --no-block "$unit" >/dev/null 2>&1 \
+                || fail "cannot resume restored build request $unit"
+            continue
+        else
+            systemctl restart "$unit" >/dev/null 2>&1 || fail "cannot restart restored $unit"
+        fi
         systemctl is-active --quiet "$unit" || fail "restored service did not remain active: $unit"
     else
         systemctl stop "$unit" >/dev/null 2>&1 || true

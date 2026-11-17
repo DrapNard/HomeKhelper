@@ -226,6 +226,46 @@ make_v2_luks_fixture "$v2_root" "$v2_transaction"
 grep -Fxq 'enable homekhelper-luks-boot@archive.service' "$TEST_SYSTEMCTL_LOG"
 [[ ! -e $v2_root/var/tmp/$v2_transaction ]]
 
+# A request-scoped buildd unit is restored with the same UUID, asynchronously, because the
+# template is a oneshot job and recovery must not wait for its build to finish.
+readonly buildd_root="$temporary_root/buildd-root"
+readonly buildd_transaction='homekhelper-installer-rollback.buildd'
+readonly buildd_request_id='248e892d-13a1-4c65-ae04-3a19ce8a5a76'
+mkdir -p -- "$buildd_root"
+make_fixture "$buildd_root" "$buildd_transaction"
+sed -i '$d' "$buildd_root/var/tmp/$buildd_transaction/manifest"
+printf 'service homekhelper-buildd@%s.service active disabled\n' "$buildd_request_id" \
+    >> "$buildd_root/var/tmp/$buildd_transaction/manifest"
+printf '%s\n' ready >> "$buildd_root/var/tmp/$buildd_transaction/manifest"
+chmod 0600 "$buildd_root/var/tmp/$buildd_transaction/manifest"
+: > "$TEST_SYSTEMCTL_LOG"
+"$recovery_helper" --recover --root "$buildd_root" > "$temporary_root/buildd-recovery.out"
+grep -Fxq "stop homekhelper-buildd@$buildd_request_id.service" "$TEST_SYSTEMCTL_LOG"
+grep -Fxq "start --no-block homekhelper-buildd@$buildd_request_id.service" "$TEST_SYSTEMCTL_LOG"
+! grep -Fxq "restart homekhelper-buildd@$buildd_request_id.service" "$TEST_SYSTEMCTL_LOG"
+[[ ! -e $buildd_root/var/tmp/$buildd_transaction ]]
+
+# Reject malformed buildd unit instances before stopping any service.
+readonly invalid_buildd_root="$temporary_root/invalid-buildd-root"
+readonly invalid_buildd_transaction='homekhelper-installer-rollback.invalid-buildd'
+mkdir -p -- "$invalid_buildd_root"
+make_fixture "$invalid_buildd_root" "$invalid_buildd_transaction"
+sed -i '$d' "$invalid_buildd_root/var/tmp/$invalid_buildd_transaction/manifest"
+printf '%s\n' 'service homekhelper-buildd@not-a-uuid.service active disabled' \
+    >> "$invalid_buildd_root/var/tmp/$invalid_buildd_transaction/manifest"
+printf '%s\n' ready >> "$invalid_buildd_root/var/tmp/$invalid_buildd_transaction/manifest"
+chmod 0600 "$invalid_buildd_root/var/tmp/$invalid_buildd_transaction/manifest"
+: > "$TEST_SYSTEMCTL_LOG"
+if "$recovery_helper" --recover --root "$invalid_buildd_root" \
+    > "$temporary_root/invalid-buildd.out" 2>&1; then
+    printf '%s\n' 'recovery accepted a malformed buildd request UUID' >&2
+    exit 1
+fi
+grep -Fq 'recovery manifest contains an invalid buildd request unit' \
+    "$temporary_root/invalid-buildd.out"
+[[ ! -s $TEST_SYSTEMCTL_LOG ]]
+[[ -d $invalid_buildd_root/var/tmp/$invalid_buildd_transaction ]]
+
 # If systemd cannot stop the running daemon, recovery must not replace its executable or discard
 # the journal. The operator can retry once the stop failure is resolved.
 readonly stop_failure_root="$temporary_root/stop-failure-root"
@@ -401,5 +441,40 @@ grep -Fq 'restored daemon health endpoint returned a non-ok response: {"status":
     "$temporary_root/unhealthy.out"
 grep -Fxq 'previous daemon' "$unhealthy_root/usr/bin/homekhelperd"
 [[ -d $unhealthy_root/var/tmp/$unhealthy_transaction ]]
+
+# Do not discover or delete rollback journals through a symlinked parent directory.
+readonly symlink_var_root="$temporary_root/symlink-var-root"
+readonly symlink_var_external="$temporary_root/symlink-var-external"
+mkdir -p -- "$symlink_var_root" "$symlink_var_external/var/tmp/homekhelper-installer-rollback.external"
+chmod 0700 "$symlink_var_external/var/tmp/homekhelper-installer-rollback.external"
+printf '%s\n' 'valuable external recovery evidence' \
+    > "$symlink_var_external/var/tmp/homekhelper-installer-rollback.external/manifest.tmp"
+ln -s "$symlink_var_external/var" "$symlink_var_root/var"
+if "$recovery_helper" --recover --root "$symlink_var_root" \
+    > "$temporary_root/symlink-var.out" 2>&1; then
+    printf '%s\n' 'recovery followed a symlinked var directory outside the installation root' >&2
+    exit 1
+fi
+grep -Fq 'recovery path contains a symbolic-link directory: var' "$temporary_root/symlink-var.out"
+grep -Fxq 'valuable external recovery evidence' \
+    "$symlink_var_external/var/tmp/homekhelper-installer-rollback.external/manifest.tmp"
+
+# A journal that names a normal allowlisted target must also refuse a symlinked target parent.
+readonly symlink_target_root="$temporary_root/symlink-target-root"
+readonly symlink_target_external="$temporary_root/symlink-target-external"
+readonly symlink_target_transaction='homekhelper-installer-rollback.symlink-target'
+mkdir -p -- "$symlink_target_root" "$symlink_target_external"
+make_fixture "$symlink_target_root" "$symlink_target_transaction"
+mv -- "$symlink_target_root/usr" "$symlink_target_external/usr"
+ln -s "$symlink_target_external/usr" "$symlink_target_root/usr"
+if "$recovery_helper" --recover --root "$symlink_target_root" \
+    > "$temporary_root/symlink-target.out" 2>&1; then
+    printf '%s\n' 'recovery restored a target through a symlinked parent directory' >&2
+    exit 1
+fi
+grep -Fq 'install target parent is unavailable or unsafe: usr/bin/homekhelperd' \
+    "$temporary_root/symlink-target.out"
+grep -Fxq 'new daemon' "$symlink_target_external/usr/bin/homekhelperd"
+[[ -d $symlink_target_root/var/tmp/$symlink_target_transaction ]]
 
 printf '%s\n' 'interrupted install restoration, permissions, service state and fail-closed conflict handling passed in temporary roots.'
