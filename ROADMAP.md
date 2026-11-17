@@ -68,8 +68,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** native callback resource authorization now uses bounded, callback-scoped central
   authorizer decisions. Further least-privilege host services remain.
 - **Partial:** ABI v3 WIT components can return typed, bounded UI trees and the component worker
-  executes and validates a real `run-ui` component. Packaged custom UI module lifecycle and the
-  broader generated guest API remain.
+  executes and validates a real `run-ui` component. Signed WASM packages now carry bounded,
+  data-only UI contributions through install/enable/disable/remove. The broader generated guest API
+  and component result lifecycle remain.
 - **Partial:** signed package registry, dependency solver and deterministic generation manifests
   are implemented. A resource-capped optional remote builder client exists; production remote
   builder deployment and cross-host hermetic reproducibility remain.
@@ -92,9 +93,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ### Remaining
 
-- **Partial:** container/app subvolume lifecycle, compression policy, disk migration and
-  backup-aware storage moves.
-- **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM.
+- **Partial:** container/app subvolume lifecycle and compression are implemented, and their
+  mutations now require per-volume `storage.manage` authorization. Disk migration and
+  backup-aware storage moves remain.
+- **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM. The orphan-snapshot
+  cleanup gate now covers nested-subvolume refusal; that updated VM scenario still needs a run.
 - **Planned:** encrypted volume, mount and volume-management providers via the helper.
 - **Deferred:** APFS snapshot rollback only with a safe public implementation and real macOS
   tests. Managed workload-volume deletion is implemented and covered separately; it is not a
@@ -204,12 +207,12 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Done:** dnsmasq and Unbound optional providers apply compatible DNS/filter intent; blocklist
   sources are bounded, cached and scheduler-compatible.
 - **Partial:** Nodes have signed enrollment, HTTPS transport, primary-secondary policy delivery,
-  failed-endpoint withdrawal and on-demand mesh discovery. Endpoint affinity now scopes by trusted
+  failed-endpoint withdrawal and event-driven mesh discovery with bounded retry/refresh. Endpoint affinity now scopes by trusted
   source IP as well as user and app, so separate client networks can choose distinct nearby nodes;
   affinity affects routing only, never authorization. Newly imported signed endpoint revisions now
   relay through configured peers, duplicate revisions stop cycles, and equivocation at one sequence
-  is quarantined with its route removed. Continuous discovery and broader conflict resolution
-  remain.
+  is quarantined with its route removed. Broader conflict resolution remains. The latest discovery
+  refresh changes still need the updated signed three-node VM gate.
 - **Done:** `tools/nodes_three_vm_e2e.sh` is an opt-in isolated three-node QEMU
   acceptance gate. It provisions a full private three-edge topology through loopback-bound QEMU
   sockets, gives each node a separate disposable QCOW2 Btrfs disk, and cleans all VM artefacts on

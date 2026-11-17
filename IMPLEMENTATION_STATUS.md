@@ -2,6 +2,30 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Focused Linux completion pass — 2026-11-17
+
+- Compose import/export now preserves private TCP/UDP ports separately from explicitly published
+  ports; a host port is required for publication. Docker and Podman volume mutations, plus catalog
+  storage-policy changes, require the central `storage.manage` decision per app volume.
+- Node discovery retries with bounded backoff and refreshes known signed advertisements before
+  expiry without running a timer when no resources need refresh. The offline three-node gate now
+  verifies a standalone Debian 13 base image and its package set before provisioning.
+- Signed WASM package manifests can declare bounded, data-only UI contributions. The daemon
+  validates and registers them only while the plugin is enabled; disabling or removing the plugin
+  removes its UI contributions.
+- SecretStore recovery can rebind a lost TPM wrapper from the separate recovery key without
+  rewriting encrypted records. The test uses a fake TPM provider; real dual-wrapper TPM lifecycle
+  coverage remains outstanding.
+- Builder-client setup/removal now stages credentials and rolls back service/configuration changes
+  on restart failure. Install recovery flushes its snapshot files and journal before replacing
+  system files. Samba validation now rejects invalid account plans before passdb lookup or service
+  mutation. ACL and unified-backup UI partial-failure cases are surfaced and recoverable.
+- Verification on this worktree: complete offline workspace tests passed with one Cargo job pinned
+  to one CPU; workspace strict Clippy, `cargo fmt --check`, `npm run check`, admin/Compose UI
+  regressions, packaging checks, installer recovery, shell syntax, documentation checks, and
+  `git diff --check` passed. The updated Btrfs orphan-cleanup and three-node offline gates were not
+  run in VMs; a new signed candidate-wide acceptance run is still required.
+
 ## Focused follow-up verification — 2026-11-16
 
 - The removable-media backup workspace now has a dedicated plan editor, enable/disable and
