@@ -7839,6 +7839,94 @@ mod tests {
         assert!(mapped_remote_power_subject(&core, "different-source-name", user.id).is_err());
     }
 
+    #[tokio::test]
+    async fn remote_power_handoff_api_checks_local_acls_audits_and_calls_only_mock_power() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "local-power-operator",
+                "Local Power Operator",
+                "local-power-operator-password-long-enough",
+                false,
+            )
+            .unwrap();
+        for (id, resource) in [
+            ("remote-node-power", "node:node-b"),
+            ("remote-host-power", "host:power"),
+        ] {
+            core.policy
+                .upsert_rule(&AclRule {
+                    id: id.into(),
+                    priority: 100,
+                    subject: homekhelper_core::AclSubject::User(user.username.clone()),
+                    resource: resource.into(),
+                    action: "power.reboot".into(),
+                    effect: homekhelper_core::AclEffect::Allow,
+                })
+                .unwrap();
+        }
+        let node_plugin = Arc::new(RemotePowerHandoffTestPlugin {
+            local_user_id: user.id,
+            consumed: AtomicBool::new(false),
+        });
+        let power_plugin = Arc::new(MockSystemPowerPlugin {
+            invocations: AtomicUsize::new(0),
+        });
+        core.plugins.register(node_plugin).await.unwrap();
+        core.plugins.register(power_plugin.clone()).await.unwrap();
+
+        let request_id = uuid::Uuid::new_v4();
+        let handoff = serde_json::json!({
+            "version": 1,
+            "issuer_node_id": "node-a",
+            "audience_node_id": "node-b",
+            "subject_id": uuid::Uuid::new_v4(),
+            "subject_username": "source-name-may-differ",
+            "resource": "node:node-b",
+            "action": "power.reboot",
+            "confirmation": "REBOOT NODE node-b",
+            "request_id": request_id,
+            "nonce": "42".repeat(32),
+            "signature": "fixture-signature",
+        });
+        let state = State(ApiState::new(Arc::clone(&core), false, true));
+        let response = remote_power_handoff(state.clone(), Json(handoff.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["scheduled"], "reboot");
+        assert_eq!(payload["node_id"], "node-b");
+        assert_eq!(payload["request_id"], request_id.to_string());
+        assert_eq!(power_plugin.invocations.load(Ordering::SeqCst), 1);
+
+        let replay = remote_power_handoff(state, Json(handoff)).await;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            power_plugin.invocations.load(Ordering::SeqCst),
+            1,
+            "replay must not reach the power provider"
+        );
+
+        let audit = core.audit.list(20).unwrap();
+        assert!(audit.iter().any(|record| {
+            record.subject == user.username
+                && record.resource == "node:node-b"
+                && record.action == "power.reboot"
+                && record.allowed
+                && record.reason.contains(&request_id.to_string())
+        }));
+        assert!(audit.iter().any(|record| {
+            record.subject == user.username
+                && record.resource == "node:node-b"
+                && record.action == "power.reboot"
+                && !record.allowed
+                && record.reason.contains("replayed")
+        }));
+    }
+
     #[derive(Default)]
     struct StaticInvocationAuthorizer {
         results: BTreeMap<(String, String), bool>,
@@ -8944,6 +9032,167 @@ mod tests {
                 }
                 _ => anyhow::bail!("unknown app route operation"),
             }
+        }
+    }
+
+    struct RemotePowerHandoffTestPlugin {
+        local_user_id: uuid::Uuid,
+        consumed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Plugin for RemotePowerHandoffTestPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "nodes.core".into(),
+                name: "Remote power API fixture".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            [
+                ("validate_remote_power_handoff_claims", "nodes.view"),
+                ("resolve_remote_power_user", "nodes.manage"),
+                ("authorize_remote_power_handoff", "power.reboot"),
+                ("consume_remote_power_handoff", "power.reboot"),
+            ]
+            .into_iter()
+            .map(|(id, capability)| PluginOperation {
+                id: id.into(),
+                title: "Remote power fixture".into(),
+                description: "API integration test only".into(),
+                kind: OperationKind::Command,
+                capability: capability.into(),
+                input_example: serde_json::json!({}),
+            })
+            .collect()
+        }
+
+        async fn invoke(
+            &self,
+            operation: &str,
+            input: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            match operation {
+                "validate_remote_power_handoff_claims" => {
+                    let handoff = input
+                        .get("handoff")
+                        .and_then(serde_json::Value::as_object)
+                        .ok_or_else(|| anyhow::anyhow!("handoff required"))?;
+                    anyhow::ensure!(
+                        handoff.get("signature").and_then(serde_json::Value::as_str)
+                            == Some("fixture-signature"),
+                        "fixture signature did not match"
+                    );
+                    Ok(serde_json::json!({
+                        "issuer_node_id":handoff["issuer_node_id"],
+                        "audience_node_id":handoff["audience_node_id"],
+                        "subject_id":handoff["subject_id"],
+                        "subject_username":handoff["subject_username"],
+                        "resource":handoff["resource"],
+                        "action":handoff["action"],
+                        "request_id":handoff["request_id"],
+                        "confirmation":handoff["confirmation"],
+                    }))
+                }
+                "resolve_remote_power_user" => Ok(serde_json::json!({
+                    "target_user_id":self.local_user_id,
+                })),
+                _ => anyhow::bail!("unknown remote power fixture operation"),
+            }
+        }
+
+        async fn invoke_with_context(
+            &self,
+            operation: &str,
+            input: serde_json::Value,
+            context: InvocationContext,
+        ) -> anyhow::Result<serde_json::Value> {
+            anyhow::ensure!(context.subject.id == self.local_user_id);
+            let handoff = input
+                .get("handoff")
+                .ok_or_else(|| anyhow::anyhow!("handoff required"))?;
+            anyhow::ensure!(handoff["resource"] == "node:node-b");
+            anyhow::ensure!(handoff["action"] == "power.reboot");
+            anyhow::ensure!(context.can("node:node-b", "power.reboot").await?);
+            anyhow::ensure!(context.can("host:power", "power.reboot").await?);
+            match operation {
+                "authorize_remote_power_handoff" => Ok(serde_json::json!({"authorized":true})),
+                "consume_remote_power_handoff" => {
+                    anyhow::ensure!(
+                        !self.consumed.swap(true, Ordering::SeqCst),
+                        "handoff replayed"
+                    );
+                    Ok(serde_json::json!({"authorized":true}))
+                }
+                _ => anyhow::bail!("unknown remote power fixture operation"),
+            }
+        }
+    }
+
+    struct MockSystemPowerPlugin {
+        invocations: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Plugin for MockSystemPowerPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "system.core".into(),
+                name: "Mock system power provider".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            [("reboot", "power.reboot"), ("poweroff", "power.shutdown")]
+                .into_iter()
+                .map(|(id, capability)| PluginOperation {
+                    id: id.into(),
+                    title: "Mock host power action".into(),
+                    description: "Never contacts the host in API tests".into(),
+                    kind: OperationKind::Command,
+                    capability: capability.into(),
+                    input_example: serde_json::json!({"confirmation":"REBOOT THIS HOST"}),
+                })
+                .collect()
+        }
+
+        fn operation_resource(
+            &self,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> anyhow::Result<String> {
+            let confirmation = match operation {
+                "reboot" => "REBOOT THIS HOST",
+                "poweroff" => "POWER OFF THIS HOST",
+                _ => anyhow::bail!("unknown power operation"),
+            };
+            anyhow::ensure!(input["confirmation"] == confirmation);
+            Ok("host:power".into())
+        }
+
+        async fn invoke_with_context(
+            &self,
+            operation: &str,
+            input: serde_json::Value,
+            context: InvocationContext,
+        ) -> anyhow::Result<serde_json::Value> {
+            let capability = match operation {
+                "reboot" if input["confirmation"] == "REBOOT THIS HOST" => "power.reboot",
+                "poweroff" if input["confirmation"] == "POWER OFF THIS HOST" => "power.shutdown",
+                _ => anyhow::bail!("mock provider rejected untyped power request"),
+            };
+            anyhow::ensure!(context.can("host:power", capability).await?);
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({"scheduled":operation}))
         }
     }
 

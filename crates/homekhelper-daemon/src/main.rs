@@ -3989,6 +3989,26 @@ mod tests {
                     "resource_prefix":"file:/",
                     "action":"file.read"
                 }]
+            }, {
+                "operation": {
+                    "id": "check-log",
+                    "title": "Check optional log access",
+                    "description": "Receive logging only when separately authorized.",
+                    "kind": "query",
+                    "capability": "app.open",
+                    "input_example": {"resource":"worker", "target":"private"}
+                },
+                "host_capabilities": ["log"],
+                "primary_resource": {
+                    "json_pointer":"/resource",
+                    "resource_prefix":"app:",
+                    "action":"app.open"
+                },
+                "authorization_requirements": [{
+                    "json_pointer":"/target",
+                    "resource_prefix":"file:/",
+                    "action":"file.read"
+                }]
             }]
         });
         fs::write(
@@ -4050,7 +4070,7 @@ mod tests {
             .await
             .unwrap();
         let plugin = core.plugins.get("example.native-v4-policy").unwrap();
-        assert_eq!(plugin.operations().len(), 1);
+        assert_eq!(plugin.operations().len(), 2);
         let input = serde_json::json!({"resource":"worker", "target":"private"});
         assert_eq!(
             plugin.operation_resource("check", &input).unwrap(),
@@ -4116,6 +4136,74 @@ mod tests {
         assert!(
             !nested.allowed,
             "nested resource ACL must deny before invoke"
+        );
+
+        // Exercise the entire signed-generation -> native adapter -> central authorizer path.
+        // Operation permissions have already been checked above; the adapter must still ask the
+        // central authorizer before exposing any optional host callback to the native plugin.
+        core.policy
+            .upsert_rule(&homekhelper_core::AclRule {
+                id: "native-v4-target-allow".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let decisions = [
+            homekhelper_plugin_api::InvocationAuthorizationDecision {
+                resource: "app:worker".into(),
+                action: "app.open".into(),
+                allowed: true,
+            },
+            homekhelper_plugin_api::InvocationAuthorizationDecision {
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                allowed: true,
+            },
+        ];
+        let invocation_context = || {
+            homekhelper_plugin_api::InvocationContext::new(
+                subject.clone(),
+                homekhelper_api::core_invocation_authorizer(core.clone(), subject.clone()),
+            )
+            .with_authorized_decisions(decisions.clone())
+            .unwrap()
+        };
+        let plugin = core.plugins.get("example.native-v4-policy").unwrap();
+        let input = serde_json::json!({"resource":"worker", "target":"private"});
+        assert_eq!(
+            plugin
+                .invoke_with_context("check", input.clone(), invocation_context())
+                .await
+                .unwrap(),
+            serde_json::json!({"allowed":true,"missing":false})
+        );
+        assert_eq!(
+            plugin
+                .invoke_with_context("check-log", input.clone(), invocation_context())
+                .await
+                .unwrap(),
+            serde_json::json!({"allowed":true,"missing":false,"logged":false}),
+            "a signed host capability is a request, not an ACL grant"
+        );
+        core.policy
+            .upsert_rule(&homekhelper_core::AclRule {
+                id: "native-v4-log-allow".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "plugin:example.native-v4-policy".into(),
+                action: "plugin.host.log".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        assert_eq!(
+            plugin
+                .invoke_with_context("check-log", input, invocation_context())
+                .await
+                .unwrap(),
+            serde_json::json!({"allowed":true,"missing":false,"logged":true})
         );
         core.plugins.shutdown().await.unwrap();
         fs::remove_dir_all(root).unwrap();

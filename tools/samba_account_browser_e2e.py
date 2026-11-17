@@ -86,6 +86,15 @@ def main() -> None:
                       ?.closest('article.app-manager-card');
                     let card = await waitFor(findAccountCard, 'new Samba account plan');
 
+                    const provision = [...card.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Create or apply password');
+                    if (!provision) throw new Error('Samba password provisioning action is missing');
+                    provision.click();
+                    await waitFor(
+                      () => document.querySelector('#toast')?.textContent.trim() === 'Samba account password applied',
+                      'successful SecretStore-backed Samba provisioning',
+                    );
+
                     const changeReference = [...card.querySelectorAll('button')]
                       .find(button => button.textContent.trim() === 'Change password reference');
                     if (!changeReference) throw new Error('reference edit action is missing');
@@ -164,6 +173,7 @@ def main() -> None:
                     return JSON.stringify({{
                       login: login.status,
                       createVisible: true,
+                      provisionedViaUi: true,
                       rotatedReferenceVisible: true,
                       enableDisableConfirmed: confirmations.length === 1 && confirmations[0] === disableConfirmation,
                       removalConfirmationMatched: confirmations.length === 2 && confirmations[1] === removeConfirmation,
@@ -176,6 +186,7 @@ def main() -> None:
         expected = {
             "login": 200,
             "createVisible": True,
+            "provisionedViaUi": True,
             "rotatedReferenceVisible": True,
             "enableDisableConfirmed": True,
             "removalConfirmationMatched": True,

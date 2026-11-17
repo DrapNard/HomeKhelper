@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import ssl
 import socket
 import subprocess
 import time
+import urllib.error
+import urllib.request
 
 from ui_browser_vm_e2e import DevTools, evaluate, page_websocket_url
 
@@ -20,10 +24,66 @@ PASSWORD = os.environ["HOMEKHELPER_PASSKEY_TEST_PASSWORD"]
 RECOVERY_CODE = os.environ["HOMEKHELPER_PASSKEY_RECOVERY_CODE"]
 CA_CERTIFICATE = Path(os.environ["HOMEKHELPER_PASSKEY_CA_CERTIFICATE"])
 CHROMIUM = os.environ.get("HOMEKHELPER_CHROMIUM", "/usr/bin/chromium")
+RECOVERED_PASSWORD = "passkey test recovered password 123"
+
+
+def json_request(
+    opener: urllib.request.OpenerDirector,
+    path: str,
+    *,
+    method: str = "GET",
+    body: dict[str, object] | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, object]]:
+    payload = json.dumps(body).encode() if body is not None else None
+    request_headers = {"accept": "application/json", **(headers or {})}
+    if body is not None:
+        request_headers.setdefault("content-type", "application/json")
+    request = urllib.request.Request(
+        f"{BASE_URL}{path}", data=payload, headers=request_headers, method=method
+    )
+    try:
+        response = opener.open(request, timeout=10)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        encoded = response.read()
+        try:
+            value = json.loads(encoded) if encoded else {}
+        except json.JSONDecodeError:
+            value = {}
+        if not isinstance(value, dict):
+            value = {}
+        return response.status, value
 
 
 def main() -> None:
     profile = Path(f"/tmp/homekhelper-passkey-browser-{secrets.token_hex(12)}")
+    parallel_session_cookies = http.cookiejar.CookieJar()
+    parallel_session_opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(
+            context=ssl.create_default_context(cafile=str(CA_CERTIFICATE))
+        ),
+        urllib.request.HTTPCookieProcessor(parallel_session_cookies),
+    )
+    parallel_login_status, _ = json_request(
+        parallel_session_opener,
+        "/api/v1/auth/login",
+        method="POST",
+        body={"username": "passkey-test", "password": PASSWORD},
+    )
+    if parallel_login_status != 200:
+        raise RuntimeError(
+            f"parallel browser session could not be established ({parallel_login_status})"
+        )
+    parallel_session_status, _ = json_request(
+        parallel_session_opener, "/api/v1/auth/session"
+    )
+    if parallel_session_status != 200:
+        raise RuntimeError(
+            f"parallel browser session was not authenticated ({parallel_session_status})"
+        )
+
     nss_database = profile / ".pki" / "nssdb"
     nss_database.mkdir(parents=True)
     subprocess.run(
@@ -327,7 +387,7 @@ def main() -> None:
                     }}
                     recoveryForm.elements.username.value = 'passkey-test';
                     recoveryForm.elements.recovery_code.value = {json.dumps(RECOVERY_CODE)};
-                    const recoveredPassword = 'passkey test recovered password 123';
+                    const recoveredPassword = {json.dumps(RECOVERED_PASSWORD)};
                     recoveryForm.elements.new_password.value = recoveredPassword;
                     recoveryForm.elements.password_confirmation.value = recoveredPassword;
                     await recoveryForm.onsubmit({{
@@ -377,8 +437,74 @@ def main() -> None:
             or not isinstance(result.get("tokenExpiresAt"), int)
         ):
             raise RuntimeError(f"unexpected passkey ceremony result: {result}")
+
+        # The visible recovery form above consumes the root-issued code and replaces the
+        # password. Verify the resulting account-wide revocation through a second independent
+        # HTTPS cookie jar, then prove the old password and one-use code cannot be replayed.
+        revoked_session_status, _ = json_request(
+            parallel_session_opener, "/api/v1/auth/session"
+        )
+        replay_opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(
+                context=ssl.create_default_context(cafile=str(CA_CERTIFICATE))
+            )
+        )
+        replay_status, _ = json_request(
+            replay_opener,
+            "/api/v1/auth/recovery/challenge",
+            method="POST",
+            body={"username": "passkey-test", "recovery_code": RECOVERY_CODE},
+            headers={"origin": BASE_URL},
+        )
+        old_password_opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(
+                context=ssl.create_default_context(cafile=str(CA_CERTIFICATE))
+            )
+        )
+        old_password_status, _ = json_request(
+            old_password_opener,
+            "/api/v1/auth/login",
+            method="POST",
+            body={"username": "passkey-test", "password": PASSWORD},
+        )
+        new_password_cookies = http.cookiejar.CookieJar()
+        new_password_opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(
+                context=ssl.create_default_context(cafile=str(CA_CERTIFICATE))
+            ),
+            urllib.request.HTTPCookieProcessor(new_password_cookies),
+        )
+        new_password_status, _ = json_request(
+            new_password_opener,
+            "/api/v1/auth/login",
+            method="POST",
+            body={
+                "username": "passkey-test",
+                "password": RECOVERED_PASSWORD,
+            },
+        )
+        recovered_session_status, _ = json_request(
+            new_password_opener, "/api/v1/auth/session"
+        )
+        if (
+            revoked_session_status != 401
+            or replay_status != 401
+            or old_password_status != 401
+            or new_password_status != 200
+            or recovered_session_status != 200
+        ):
+            raise RuntimeError(
+                "browser recovery did not revoke prior sessions, consume its one-use code, "
+                "and replace the password "
+                f"(session={revoked_session_status}, replay={replay_status}, "
+                f"old_password={old_password_status}, new_password={new_password_status}, "
+                f"new_session={recovered_session_status})"
+            )
         devtools.command("WebAuthn.removeVirtualAuthenticator", authenticatorId=authenticator)
-        print("Passkey HTTPS browser VM integration test passed.")
+        print(
+            "Passkey and browser recovery HTTPS integration passed "
+            "(prior sessions revoked, recovery code single-use, replacement password accepted)."
+        )
     finally:
         if devtools is not None:
             devtools.close()
